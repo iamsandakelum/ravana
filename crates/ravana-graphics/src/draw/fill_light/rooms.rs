@@ -917,7 +917,6 @@ fn asking(gloss: Gloss) -> Settings {
         sky_seen: true,
         game_cones: true,
         sky_far: true,
-        sky_floor: true,
         sky_steady: true,
         cover: true,
     }
@@ -1700,11 +1699,10 @@ fn the_level_follows_a_cut() {
 /// F11: in the glass room the eye looks around level, 45 degrees left,
 /// ahead and 45 degrees right, and the ceiling and walls just under the
 /// picture's top are kept in the memory; pitched 10 degrees down, the
-/// ceiling above the picture, the floor's ways above the picture take the
-/// ceiling and walls the memory holds, not the sky the top row shows, so
-/// with a dark estimate the floor's diffuse light is held down as under any
-/// roof; with the memory not asked, as before, the top row's sky keeps the
-/// game's light on it.
+/// ceiling above the picture, with a dark estimate the floor's diffuse
+/// light is held down as under any roof, with the memory asked or not: no
+/// share of the sky floors it, so the sky the top row shows keeps none of
+/// the game's light on it.
 #[test]
 fn the_memory_keeps_the_sky_above_the_picture_honest() {
     let Some((host, _turn)) = card() else {
@@ -1741,7 +1739,7 @@ fn the_memory_keeps_the_sky_above_the_picture_honest() {
     let remembered = floor(true);
     assert!(remembered <= 0.1, "with the memory: {remembered}");
     let top_row = floor(false);
-    assert!(top_row >= 0.4, "as before: {top_row}");
+    assert!(top_row <= 0.1, "without the memory: {top_row}");
 }
 
 /// The rooms the sky's tests judge give enough texels each way: the glass
@@ -1890,48 +1888,6 @@ fn a_wall_beside_a_figure_keeps_its_diffuse_light() {
     assert!(creased <= 0.88, "in the creases: {creased}");
 }
 
-/// The halo, scene 4: in deep shade, where the game's own light stands far
-/// over the estimate and the share of the sky a place sees floors it, the
-/// ground 0.3 to 0.4 metres before the bike keeps at least 0.85 of open
-/// ground's light with surfaces nearer than two metres left to the game's
-/// cones, and at most 0.8 with the bike holding its ways.
-#[test]
-fn ground_before_a_bike_in_deep_shade_keeps_its_light() {
-    let Some((host, _turn)) = card() else {
-        return;
-    };
-    let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 5.0);
-    let before = [[-2.3, 0.0, 8.6], [-2.0, 0.0, 8.7], [-1.7, 0.0, 8.6]];
-    let open = [[-2.3, 0.0, 6.0], [-2.0, 0.0, 6.2], [-1.7, 0.0, 6.0]];
-    let kept = |far: bool| {
-        let passes = Passes::new(host).unwrap();
-        let seen = Seen::new(host, (&shaded_lot(0.04, 0.04), eye), 1.0, 8.0);
-        let settings = Settings {
-            sky_far: far,
-            ..asking(Gloss::UNSET)
-        };
-        let light = seen.lifted(host, &passes, &settings, 20);
-        let mean = |points: &[[f32; 3]]| {
-            points
-                .iter()
-                .map(|&point| around_point(&light, (eye, PICTURE), point))
-                .sum::<f32>()
-                / 3.0
-        };
-        mean(&before) / mean(&open).max(1e-9)
-    };
-    let far = kept(true);
-    let near = kept(false);
-    assert!(
-        far >= 0.85,
-        "near surfaces left to the game's cones: {far}, all holding: {near}"
-    );
-    assert!(
-        near <= 0.8,
-        "the bike holding its ways: {near}, left to the cones: {far}"
-    );
-}
-
 /// Thin poles before a low wall under the sky: ground sending out 0.05
 /// under a sky of 2, a wall 12 metres ahead and 3 high, and seven poles
 /// 0.15 metres wide and 8 high, a metre and a half apart, standing 2 to 4
@@ -2005,15 +1961,30 @@ fn grid_depths(room: &Room, eye: Eye) -> Vec<Option<f32>> {
     depths
 }
 
+/// The poles under a canopy: the poles 2.2 metres high, and a canopy 2.4
+/// metres up over the left half of them and of the wall, from 6 to 13
+/// metres ahead and from 8 metres left to straight ahead, so the ground
+/// under it sees the sky past its edge through the poles.
+fn roofed_poles() -> Room {
+    let mut room = poles();
+    for pole in room.blocks.iter_mut().skip(2) {
+        pole.high[1] = 2.2;
+    }
+    room.blocks
+        .push(block([-8.0, 2.4, 6.0], [0.0, 2.6, 13.0], 0.05));
+    room
+}
+
 /// How far the share of the sky the lift reads moves at each point of the
-/// grid as the poles are seen through 32 frames of the game's jitter, 16
-/// of Halton's points twice, steady or not as `steady` says: of the points
+/// grid under the roofed poles' canopy as they are seen through 32 frames
+/// of the game's jitter, 16 of Halton's points twice, steady or not as
+/// `steady` says: of the points a ceiling stands over in the first frame
 /// that show a depth within three hundredths of the first frame's in every
 /// frame, the most and the 99th hundredth of each one's largest move from
 /// one frame to the next over the last 16 frames, their mean, and how many
 /// points there are.
 fn shares_moved(host: &Host, steady: bool) -> [f32; 4] {
-    let room = poles();
+    let room = roofed_poles();
     let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 0.0);
     let passes = Passes::new(host).unwrap();
     let settings = Settings {
@@ -2021,6 +1992,7 @@ fn shares_moved(host: &Host, steady: bool) -> [f32; 4] {
         ..asking(Gloss::UNSET)
     };
     let mut shares: Vec<Vec<f32>> = Vec::new();
+    let mut covered: Vec<bool> = Vec::new();
     let mut depths = Vec::new();
     for frame in 0..32_u32 {
         let phase = frame % 16;
@@ -2031,21 +2003,21 @@ fn shares_moved(host: &Host, steady: bool) -> [f32; 4] {
         let seen = Seen::new(host, (&room, jittered), 1.0, 8.0);
         seen.lifted(host, &passes, &settings, 1);
         let read = if steady { 16 } else { 12 };
-        shares.push(
-            grid_floats(host, &passes)
-                .chunks(20)
-                .map(|point| point[read])
-                .collect(),
-        );
+        let floats = grid_floats(host, &passes);
+        if frame == 0 {
+            covered = floats.chunks(20).map(|point| point[13] > 0.5).collect();
+        }
+        shares.push(floats.chunks(20).map(|point| point[read]).collect());
         depths.push(grid_depths(&room, jittered));
     }
     let mut largest: Vec<f32> = (0..depths[0].len())
         .filter(|&point| {
-            depths[0][point].is_some_and(|first| {
-                depths.iter().all(|frame| {
-                    frame[point].is_some_and(|depth| (depth - first).abs() <= 0.03 * first)
+            covered[point]
+                && depths[0][point].is_some_and(|first| {
+                    depths.iter().all(|frame| {
+                        frame[point].is_some_and(|depth| (depth - first).abs() <= 0.03 * first)
+                    })
                 })
-            })
         })
         .map(|point| {
             (17..32)
@@ -2064,12 +2036,11 @@ fn shares_moved(host: &Host, steady: bool) -> [f32; 4] {
 }
 
 /// The steady share holds still under the game's jitter: among thin poles
-/// standing before a low wall under the sky, at the points of the grid
-/// that show the same depth every frame, the share of the sky the lift
-/// reads moves from one frame to the next at most a tenth, and a twentieth
-/// at the 99th hundredth of them (on the card 0.042 and 0.028), where each
-/// point's own share of eight ways flips by an eighth and more (0.375 and
-/// 0.25).
+/// under a canopy, at the covered points of the grid that show the same
+/// depth every frame, the share of the sky the lift reads moves from one
+/// frame to the next at most a tenth, and a twentieth at the 99th hundredth
+/// of them, where each point's own share of eight ways flips by an eighth
+/// and more.
 #[test]
 #[expect(
     clippy::print_stdout,

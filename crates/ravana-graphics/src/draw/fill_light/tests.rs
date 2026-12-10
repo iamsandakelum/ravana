@@ -15,8 +15,8 @@ use super::find::{
 };
 use super::passes::{
     GAME_LENS, GRID_BYTES, Lens, MODE_ALPHA, MODE_CAMERA, MODE_CONES, MODE_COVER, MODE_FAR,
-    MODE_FLOOR, MODE_HELD, MODE_ORIGIN, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, MODE_STEADY,
-    Passes, Rays, Step, TILE_BYTES, constants, lens_from, rows_half_height, steps,
+    MODE_HELD, MODE_ORIGIN, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, MODE_STEADY, Passes, Rays,
+    Step, TILE_BYTES, constants, lens_from, rows_half_height, steps,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
@@ -61,7 +61,6 @@ fn asking(amount: Amount, reflected: Option<Reflected>) -> Settings {
         sky_seen: true,
         game_cones: true,
         sky_far: true,
-        sky_floor: true,
         sky_steady: true,
         cover: true,
     }
@@ -586,7 +585,6 @@ fn constants_carry_the_reflections_words() {
             | MODE_HELD
             | MODE_CONES
             | MODE_FAR
-            | MODE_FLOOR
             | MODE_STEADY
             | MODE_COVER
     );
@@ -607,7 +605,6 @@ fn constants_carry_the_reflections_words() {
             | MODE_HELD
             | MODE_CONES
             | MODE_FAR
-            | MODE_FLOOR
             | MODE_STEADY
             | MODE_COVER
     );
@@ -622,7 +619,6 @@ fn constants_carry_the_reflections_words() {
         sky_seen: false,
         game_cones: false,
         sky_far: false,
-        sky_floor: false,
         sky_steady: false,
         cover: false,
         ..asked
@@ -803,7 +799,6 @@ fn host_structures_keep_the_fill_light_off() {
         sky_seen: true,
         game_cones: true,
         sky_far: true,
-        sky_floor: true,
         sky_steady: true,
         cover: true,
     };

@@ -216,10 +216,6 @@ pub const MODE_CONES: u32 = 256;
 /// held only by a surface at least two metres off.
 pub const MODE_FAR: u32 = 512;
 
-/// The mode's bit for the lift holding the game's own light never below
-/// the share of the sky a place sees.
-pub const MODE_FLOOR: u32 = 1024;
-
 /// The mode's bit for the steady share of the sky.
 pub const MODE_STEADY: u32 = 2048;
 
@@ -461,8 +457,8 @@ pub fn steps(
 /// The mode the passes run in over `targets` with `settings`, for
 /// reflection rays of `layer`: the room's light, the alpha layer, the sky
 /// kept, the shading, the share of the sky taken from the memory, the
-/// holders' light, the game's cones, the far sky, the sky's floor, the
-/// steady share and the covered places as the settings ask, and the
+/// holders' light, the game's cones, the far sky, the steady share and
+/// the covered places as the settings ask, and the
 /// glass's depth and the camera's rows as `targets` bind them.
 pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
     [
@@ -476,7 +472,6 @@ pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
         (settings.gloss.held, MODE_HELD),
         (settings.game_cones, MODE_CONES),
         (settings.sky_far, MODE_FAR),
-        (settings.sky_floor, MODE_FLOOR),
         (settings.sky_steady, MODE_STEADY),
         (settings.cover, MODE_COVER),
     ]

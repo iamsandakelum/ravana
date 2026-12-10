@@ -1,7 +1,7 @@
 //! The fill light's passes on the card over pictures of a floor, the tiles
-//! and the grid made from nothing so that the estimate is dark: under the
-//! open sky the floor's diffuse light keeps the game's own, and under a
-//! roof the ceiling holds it down to the estimate as before.
+//! and the grid made from nothing so that the estimate is dark: the
+//! floor's diffuse light is held down to the estimate under the open sky as
+//! under a roof, no share of the sky flooring it.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -417,7 +417,6 @@ fn after_passes(
         sky_seen: true,
         game_cones: true,
         sky_far: true,
-        sky_floor: true,
         sky_steady: true,
         cover: true,
     };
@@ -474,11 +473,11 @@ fn floor_texels(size: [u32; 2]) -> impl Iterator<Item = usize> {
 }
 
 /// On the card, with the estimate dark, the floor's diffuse light under the
-/// open sky keeps much of the game's own, as most of its ways reach the
-/// sky, where the ceiling held it down to the estimate before; under a
-/// roof none of them do, and the ceiling holds it down as before.
+/// open sky is held down to the estimate as under a roof: the share of the
+/// sky its ways reach floors none of it, so open ground keeps no more of the
+/// game's own light than the ceiling over the estimate lets stand.
 #[test]
-fn open_ground_keeps_the_games_light_under_the_sky() {
+fn open_ground_is_held_down_as_any_place() {
     let _turn = crate::tests::host::CARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -504,7 +503,7 @@ fn open_ground_keeps_the_games_light_under_the_sky() {
     );
     for at in floor_texels(PICTURE) {
         let (open, roofed) = (grey_of(open[at]), grey_of(roofed[at]));
-        assert!((0.15..=0.5).contains(&open), "open at {at}: {open}");
+        assert!(open < 0.05, "open at {at}: {open}");
         assert!(roofed < 0.05, "roofed at {at}: {roofed}");
     }
 }
