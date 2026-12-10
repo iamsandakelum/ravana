@@ -148,6 +148,11 @@ pub struct PcTexture {
     /// buffer and one plane but not between a colour and a depth-stencil
     /// texture.
     through: Option<Buffer>,
+    /// The title memory it stands for, its address and bytes; none for a
+    /// twin or streamed levels.
+    title: (u64, u64),
+    /// For a twin, whether an unordered view has named it to write.
+    named: AtomicBool,
     /// A twin's depth copy.
     of: OnceLock<Weak<PcTexture>>,
     /// A depth copy's sides behind the other after the lists submitted so
@@ -1038,6 +1043,8 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             twin,
             plane,
             through,
+            title: (state.address(), whole),
+            named: AtomicBool::new(false),
             of: OnceLock::new(),
             behind: AtomicU32::new(0),
             grown: AtomicBool::new(side.grown.swap(false, Ordering::AcqRel)),
@@ -1670,10 +1677,7 @@ pub fn plane_copies(depth: &PcTexture) -> bool {
 /// without a twin.
 pub fn written_side(copy: &Arc<PcTexture>, words: Option<&[u32; 10]>) -> Arc<PcTexture> {
     let Some(plane) = &copy.plane else {
-        return copy
-            .twin
-            .as_ref()
-            .map_or_else(|| Arc::clone(copy), Arc::clone);
+        return copy.twin.as_ref().map_or_else(|| Arc::clone(copy), named);
     };
     let stencil = words.is_some_and(|words| {
         let slice = match words[1] {
@@ -1684,9 +1688,58 @@ pub fn written_side(copy: &Arc<PcTexture>, words: Option<&[u32; 10]>) -> Arc<PcT
         slice == 1 || matches!(words[0], 22 | 47 | 60..=64)
     });
     match &copy.twin {
-        Some(twin) if stencil => Arc::clone(twin),
-        _ => Arc::clone(plane),
+        Some(twin) if stencil => named(twin),
+        _ => named(plane),
     }
+}
+
+/// `twin`, noted as named by an unordered view to write, for the census of
+/// the copies the card writes.
+fn named(twin: &Arc<PcTexture>) -> Arc<PcTexture> {
+    twin.named.store(true, Ordering::Relaxed);
+    Arc::clone(twin)
+}
+
+/// A copy of a texture the card writes, for the census of the title's alias
+/// pool: the title memory it stands for, its bytes on the card, its twins
+/// and their bytes, and of those the ones an unordered view has named and
+/// their bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Written {
+    /// The title memory it stands for: its address and bytes.
+    pub title: (u64, u64),
+    /// Its bytes on the card.
+    pub bytes: u64,
+    /// Its twins and their bytes.
+    pub twins: (u64, u64),
+    /// The twins an unordered view has named and their bytes.
+    pub named: (u64, u64),
+}
+
+/// Every live copy on the card of a texture the card renders to, holds
+/// depth in or writes, as [`Written`].
+pub fn written() -> Vec<Written> {
+    let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    live.iter()
+        .filter_map(|(_, copy)| copy.upgrade())
+        .filter(|copy| !copy.in_pc && copy.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0)
+        .map(|copy| {
+            let mut written = Written {
+                title: copy.title,
+                bytes: copy.bytes,
+                ..Written::default()
+            };
+            for twin in copy.twin.iter().chain(&copy.plane) {
+                written.twins.0 += 1;
+                written.twins.1 += twin.bytes;
+                if twin.named.load(Ordering::Relaxed) {
+                    written.named.0 += 1;
+                    written.named.1 += twin.bytes;
+                }
+            }
+            written
+        })
+        .collect()
 }
 
 /// The format an unordered view asking `asked` takes of a twin in
@@ -1728,15 +1781,11 @@ fn through_of(host: &Host, texture: &ID3D12Resource) -> Option<Buffer> {
     factory::make(host, factory::Kind::Unordered, bytes)
 }
 
-/// A colour twin, in `format`, of a depth texture of `description`
-/// shaders also write: a texture of its shape with unordered access
-/// alone, made in that state on the card with the high residency priority,
-/// resident, its mapping waited for and named; none when the card refuses
-/// it, warned of with the card's error and the run ended for a lost
-/// device.
-#[track_caller]
-fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Option<Arc<PcTexture>> {
-    let shape = D3D12_RESOURCE_DESC {
+/// The host shape of a colour twin in `format` of a depth texture of
+/// `description`: its size, levels and slices, one sample, with unordered
+/// access alone.
+fn twin_shape(description: &ResourceDescription, format: u32) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION(description.dimension.cast_signed()),
         Alignment: 0,
         Width: description.width,
@@ -1750,7 +1799,18 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         Flags: D3D12_RESOURCE_FLAGS(UNORDERED.cast_signed()),
-    };
+    }
+}
+
+/// A colour twin, in `format`, of a depth texture of `description`
+/// shaders also write: a texture of its shape with unordered access
+/// alone, made in that state on the card with the high residency priority,
+/// resident, its mapping waited for and named; none when the card refuses
+/// it, warned of with the card's error and the run ended for a lost
+/// device.
+#[track_caller]
+fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Option<Arc<PcTexture>> {
+    let shape = twin_shape(description, format);
     let properties = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -1822,6 +1882,8 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         twin: None,
         plane: None,
         through: None,
+        title: (0, 0),
+        named: AtomicBool::new(false),
         of: OnceLock::new(),
         behind: AtomicU32::new(0),
         grown: AtomicBool::new(false),
@@ -1893,6 +1955,8 @@ pub fn card_levels(
         twin: None,
         plane: None,
         through: None,
+        title: (0, 0),
+        named: AtomicBool::new(false),
         of: OnceLock::new(),
         behind: AtomicU32::new(0),
         grown: AtomicBool::new(false),

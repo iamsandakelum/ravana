@@ -2,7 +2,10 @@
 //! most bytes first with their memory, and on the card a buffer counted at
 //! the line that asked for it until its last reference goes.
 
-use super::{Site, held, short, told, totals};
+use std::collections::HashSet;
+
+use super::{Side, Site, Split, held, short, split, told, totals};
+use crate::resource::copies::Written;
 
 /// A file is told from its crate's `src` on, whichever slash the build
 /// used; a path with no `src` is told whole.
@@ -101,4 +104,68 @@ fn sites_are_summed_by_maker() {
     assert_eq!(super::card_parts(&sites), (4 << 20, 10 << 20));
     assert!(super::is_texture("twin of a depth texture"));
     assert!(!super::is_texture("named buffer"));
+}
+
+/// Copies of textures the card writes split by the pool: a member's title
+/// range is in the pool's span, its pages counted once where two members
+/// show the same page, its pages no view shows told apart; a copy with no
+/// title memory, a twin's side or streamed levels', is the rest's and
+/// shows nothing; the twins and those named are summed over both.
+#[test]
+fn written_copies_split_by_the_pool() {
+    let page = 64 << 10;
+    let pool = 0x10_0000_0000_u64;
+    let copy = |at: u64, bytes: u64, twins: (u64, u64), named: (u64, u64)| Written {
+        title: (at, bytes),
+        bytes: bytes / 2,
+        twins,
+        named,
+    };
+    let written = [
+        copy(pool, 2 * page, (1, 100), (1, 100)),
+        copy(pool + 0x1000_0000, 2 * page, (0, 0), (0, 0)),
+        copy(0x20_0000_0000, page, (2, 300), (0, 0)),
+        copy(0, 0, (0, 0), (0, 0)),
+    ];
+    let shown = |at: u64, bytes: u64, pages: &mut HashSet<(u64, u64)>| {
+        let first = u64::from(at >= pool + 0x1000_0000);
+        let count = bytes / page;
+        let mut unshown = 0;
+        for index in 0..count {
+            if at == 0x20_0000_0000 && index == 0 {
+                unshown += page;
+                continue;
+            }
+            pages.insert((7, (first + index) * page));
+        }
+        unshown
+    };
+    let got = split(
+        &written,
+        |at, _| (pool..pool + 0x2000_0000).contains(&at),
+        shown,
+    );
+    assert_eq!(
+        got,
+        Split {
+            pool: Side {
+                copies: 2,
+                bytes: 2 * page,
+                title: 4 * page,
+                pages: 3 * page,
+                unshown: 0,
+                twins: 100,
+            },
+            other: Side {
+                copies: 2,
+                bytes: page / 2,
+                title: page,
+                pages: 0,
+                unshown: page,
+                twins: 300,
+            },
+            twins: (3, 400),
+            named: (1, 100),
+        }
+    );
 }
