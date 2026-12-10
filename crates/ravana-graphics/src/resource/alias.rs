@@ -7,13 +7,18 @@
 //! it: the writer's texels copied whole into a buffer at the writer's
 //! footprints and from the buffer into the placed texture's copy at its
 //! own, the two alike in every part's offset, size and pitch, and the copy
-//! counted filled, as an upload fills one, so views show it at once.
+//! counted filled, as an upload fills one, so views show it at once. The
+//! buffer is cut from the kept heaps for its list alone and goes back once
+//! the card has run the list, unless `RAVANA_ALIAS_FILLS_KEPT=0`, where
+//! each placed copy keeps a buffer of its own for good: one for every
+//! placed copy ever filled, 59 of them and 114 MiB after 330 s of play.
 
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
+use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
     D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -46,9 +51,39 @@ const WRITTEN: u32 = RENDER_TARGET | DEPTH_STENCIL | UNORDERED;
 /// let go as it frees them.
 static WRITERS: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// The buffers alias copies go through, by the placed copy's serial.
+/// The buffers alias copies go through, by the placed copy's serial, with
+/// `RAVANA_ALIAS_FILLS_KEPT=0`.
 static BUFFERS: LazyLock<Mutex<HashMap<u64, Buffer>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Whether the buffer an alias copy goes through is cut from the kept
+/// heaps for its list alone: `RAVANA_ALIAS_FILLS_KEPT`, on unless 0; with
+/// 0 each placed copy keeps a buffer of its own.
+static ALIAS_FILLS_KEPT: Flag = Flag::new("RAVANA_ALIAS_FILLS_KEPT", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread cuts alias copies' buffers from the
+    /// kept heaps whatever the switch says; the switch rules with none.
+    pub(crate) static KEPT_TESTED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether alias copies' buffers are cut from the kept heaps: a test's
+/// choice on its thread, else `RAVANA_ALIAS_FILLS_KEPT`.
+fn kept() -> bool {
+    #[cfg(test)]
+    if let Some(kept) = KEPT_TESTED.get() {
+        return kept;
+    }
+    ALIAS_FILLS_KEPT.on()
+}
+
+/// The placed copies keeping a buffer of their own for alias copies.
+#[cfg(test)]
+pub(crate) fn own_buffers() -> usize {
+    BUFFERS.lock().unwrap_or_else(PoisonError::into_inner).len()
+}
 
 /// Whether a writer and a placed texture that differ was said.
 static UNLIKE_SAID: AtomicBool = AtomicBool::new(false);
@@ -234,9 +269,14 @@ fn copy_part(
 }
 
 /// The buffer the alias copies of the placed copy `serial` go through, at
-/// least `total` bytes in the card's own memory; none when the card gives
-/// none.
+/// least `total` bytes in the card's own memory: one cut from the kept
+/// heaps for the list alone, which the list holds until the card has run
+/// it, or with `RAVANA_ALIAS_FILLS_KEPT=0` the placed copy's own, kept for
+/// its later fills; none when the card gives none.
 fn buffer_for(host: &Host, serial: u64, total: u64) -> Option<Buffer> {
+    if kept() {
+        return factory::make_for_lists(host, Kind::Unordered, total);
+    }
     let mut buffers = BUFFERS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(buffer) = buffers.get(&serial).filter(|buffer| buffer.size >= total) {
         return Some(buffer.clone());

@@ -52,6 +52,7 @@ use super::factory::{self, Kind};
 use crate::host::Host;
 
 mod merge;
+mod seen;
 
 /// Whether the heap may be fed: `RAVANA_HEAP_FEED`, on unless 0.
 static HEAP_FEED: Flag = Flag::new("RAVANA_HEAP_FEED", Rule::OnUnlessZero);
@@ -561,7 +562,17 @@ fn fill(host: &Host, copy: &Arc<Copy>) -> bool {
         crate::output::meter::add_speaker(speak);
     }
     tracing::info!(target: "d3d12", start = format_args!("{start:#x}"), length, "the title's graphics heap is one buffer on the card, fed from title memory at the title's statements through the copy queue; nothing compared, nothing fetched back, nothing asked of the write log");
+    seen::filled(from, to - from);
     true
+}
+
+/// The fed heap's use for the ledger, counted while allocations are: its
+/// bytes and the bytes of its 64 KiB tiles the title stated written since
+/// the start, those holding a byte other than zero at the first fill,
+/// those only the card writes, and all of them together; none before the
+/// heap was filled so.
+pub fn used() -> Option<[u64; 5]> {
+    seen::used()
 }
 
 impl Feed {
@@ -744,6 +755,9 @@ pub fn written(address: usize, length: usize, event: Event) {
     if last != 0 && (address >= last || end <= first) {
         return;
     }
+    if super::ledger::on() {
+        seen::stated(address, end);
+    }
     let mut at = address;
     let mut made: Option<Made> = None;
     let mut refused_once = false;
@@ -834,6 +848,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((from, to)),
         }
     }
+    seen::cards_own(&joined);
     feed().cards_own = joined;
 }
 
