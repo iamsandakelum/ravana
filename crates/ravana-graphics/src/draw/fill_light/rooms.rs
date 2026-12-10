@@ -1856,7 +1856,10 @@ fn shaded_lot(bike: f32, figure: f32) -> Room {
 /// 0.75 of open ground nearer the eye before a bike a little darker than
 /// the ground, no more than open ground before a bright one, and at most
 /// 0.4 before a dark one; with it off, at most 0.4 before the bike a
-/// little darker than the ground, the dark blob around it.
+/// little darker than the ground, the dark blob around it. The sky above
+/// the picture is left out: the open ground's ways head just above its
+/// top, where the eye saw the sky, and the halo is judged against the
+/// stand-in they keep without it.
 #[test]
 fn reflections_before_an_object_take_its_light() {
     let Some((host, _turn)) = card() else {
@@ -1871,16 +1874,20 @@ fn reflections_before_an_object_take_its_light() {
         let light = seen.reflected(host, &passes, &asking(gloss), 20);
         mean_at(&light, eye, &before) / mean_at(&light, eye, &open).max(1e-9)
     };
-    let alike = kept(Gloss::UNSET, 0.04);
+    let halo = Gloss {
+        sky_above: false,
+        ..Gloss::UNSET
+    };
+    let alike = kept(halo, 0.04);
     assert!(alike >= 0.75, "before a bike like the ground: {alike}");
-    let bright = kept(Gloss::UNSET, 0.2);
+    let bright = kept(halo, 0.2);
     assert!(bright <= 1.05, "before a bright bike: {bright}");
-    let dark = kept(Gloss::UNSET, 0.005);
+    let dark = kept(halo, 0.005);
     assert!(dark <= 0.4, "before a dark bike: {dark}");
     let unheld = kept(
         Gloss {
             held: false,
-            ..Gloss::UNSET
+            ..halo
         },
         0.04,
     );
