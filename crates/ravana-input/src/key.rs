@@ -176,13 +176,14 @@ pub const F4: Key = Key::scan(0x3E, false);
 /// F9, Ravana's switch for the mouse's capture.
 pub const F9: Key = Key::scan(0x43, false);
 
-/// Keys Ravana keeps: F1 to F4 for its panels and menu, F9, the Windows
-/// keys and Print Screen.
-const RESERVED: [Key; 8] = [
+/// Keys Ravana keeps: F1 to F4 for its panels and menu, F7 for first
+/// person, F9, the Windows keys and Print Screen.
+const RESERVED: [Key; 9] = [
     Key::scan(0x3B, false),
     Key::scan(0x3C, false),
     Key::scan(0x3D, false),
     F4,
+    Key::scan(0x41, false),
     F9,
     Key::scan(0x5B, true),
     Key::scan(0x5C, true),
@@ -512,9 +513,11 @@ mod tests {
         assert_ne!(Key::mouse(1), Key::mouse(2));
         assert!(Key::named("F1").unwrap().is_reserved());
         assert!(Key::named("F4").unwrap().is_reserved());
+        assert!(Key::named("F7").unwrap().is_reserved());
         assert!(Key::named("F9").unwrap().is_reserved());
         assert!(Key::named("LWin").unwrap().is_reserved());
         assert!(!Key::named("F5").unwrap().is_reserved());
+        assert!(!Key::named("F8").unwrap().is_reserved());
         assert!(LALT.is_alt() && RALT.is_alt() && !LCTRL.is_alt());
     }
 }

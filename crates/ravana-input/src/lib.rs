@@ -38,6 +38,7 @@ pub mod settings;
 mod sony;
 pub mod trace;
 pub mod triggers;
+pub mod view;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -51,10 +52,11 @@ pub use pad::Pad;
 pub use panels::on_panel_key;
 
 /// Handles a message of the game's window, on its thread: Ravana's panel
-/// keys first, then the mouse's capture; the answer when the message is
-/// handled here.
+/// keys first, then its first-person key, then the mouse's capture; the
+/// answer when the message is handled here.
 pub fn window_message(window: usize, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     panels::window_message(message, wparam, lparam)
+        .or_else(|| view::window_message(message, wparam, lparam))
         .or_else(|| capture::window_message(window, message, wparam, lparam))
 }
 
