@@ -738,7 +738,7 @@ When the game stops, Ravana shows the reason and saves the log in `%LOCALAPPDATA
 | A stop at the story's loading screen with *no sound device* | No playback device in Windows | Turn on any playback device. A virtual one works. |
 | *the PC ran out of memory* or *the PC reached its commit limit* | Not enough commit | Close other programs and use a system-managed page file. |
 | *the game's own data check failed* or *damaged game files of the right size* | Incomplete or damaged dump | Copy the dump again. |
-| *the card's device was removed* with `ray_tracing = "hardware"` | Known fault in hardware ray tracing | Use `off` or `software`. |
+| *the card's device was removed* with `ray_tracing = "hardware"` | A structure build stopped the GPU in earlier tests; hours of play since ran without it | Send the log and a crash dump (below). `off` or `software` avoids it. |
 | The picture tears | Refresh rate not a multiple of 30, without variable refresh | See [Displays and laptops](#displays-and-laptops). |
 | *the game checked something and gave up*, *the game read memory that was not there* or *a library the game needs was not found* | Usually a feature Ravana lacks | Report it with the log. |
 
