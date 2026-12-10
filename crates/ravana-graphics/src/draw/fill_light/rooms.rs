@@ -5,11 +5,12 @@
 //! and the memory kept from frame to frame as in a run. The stand-in holds
 //! still as the view turns past an opening, darkens before dark furniture
 //! and under a table but not behind it, mirrors a bike or a figure in the
-//! shade with no dark halo around it, keeps the sky only where the reflected
-//! way reaches it inside the picture, gives glass its own shading from its
-//! own depth, keeps a mirror's light whole, and the room's level settles
-//! where the room's own light lies however dark its furniture or bright its
-//! windows, and follows a cut within a few frames. With the settled hold a
+//! shade with no dark halo around it, keeps the sky where the reflected way
+//! reaches it inside the picture or leaves the picture's top where the eye
+//! saw the sky, but not under a ceiling it never saw, gives glass its own
+//! shading from its own depth, keeps a mirror's light whole, and the room's
+//! level settles where the room's own light lies however dark its furniture
+//! or bright its windows, and follows a cut within a few frames. With the settled hold a
 //! lamp flashing beside a wall at night leaves the wall's light steady.
 
 use std::ffi::c_void;
@@ -930,6 +931,7 @@ const MAINS: Gloss = Gloss {
     room: false,
     shade: None,
     sky_kept: false,
+    sky_above: false,
     held: false,
 };
 
@@ -1341,15 +1343,16 @@ fn by_reflected_way(room: &Room, eye: Eye, grounds: &[usize]) -> (Vec<usize>, Ve
 /// RC1, scenes 1 and 6: in a room whose glass wall 6 metres ahead shows
 /// the sky in the picture's top row while its ceiling lies just above the
 /// picture, pitched 10 degrees down, and down a corridor to a doorway onto
-/// the sky, every floor texel whose reflected way leaves through the top or
-/// meets a surface holds at most twice the room's light, the doorway's
-/// light none of it; under the glass wall every texel whose way heads for
-/// the sky inside the picture, the ground outside, keeps the sky the misses
-/// left within a twentieth, and with the sky not kept takes the room's
-/// light. Past the doorway the ground lies too far for the picture to give
-/// it a slope, so only its hold is judged.
+/// the sky, every texel of the floor under the ceiling whose reflected way
+/// leaves through the top or meets a surface holds at most twice the
+/// room's light, the doorway's light none of it, as the eye never saw what
+/// lies above the picture; under the glass wall every texel whose way
+/// heads for the sky inside the picture, the ground outside, keeps the sky
+/// the misses left within a twentieth, and with the sky not kept takes the
+/// room's light. Past the doorway the ground lies too far for the picture
+/// to give it a slope, so only its hold is judged.
 #[test]
-fn reflections_keep_the_sky_only_inside_the_picture() {
+fn reflections_keep_no_sky_under_a_ceiling_never_seen() {
     let Some((host, _turn)) = card() else {
         return;
     };
@@ -1367,7 +1370,8 @@ fn reflections_keep_the_sky_only_inside_the_picture() {
             0,
         ),
     ] {
-        let (reaching, leaving) = by_reflected_way(&room, eye, &grounds);
+        let (reaching, _) = by_reflected_way(&room, eye, &grounds);
+        let (_, leaving) = by_reflected_way(&room, eye, &grounds[..1]);
         assert!(
             reaching.len() >= least && leaving.len() >= 100,
             "{} reaching, {} held",
@@ -1502,6 +1506,61 @@ fn wet_ground_keeps_the_sky_under_the_open_sky() {
     );
     let dark = measured(&walled, Gloss::UNSET, 0.0);
     assert!(dark <= 0.01, "dark before the wall: {dark}");
+}
+
+/// Wet ground beside an overpass: a deck 7 metres up over everything more
+/// than 1.5 metres to the left, the ground and the deck lit 0.5 under the
+/// sky. The eye looks up 30 degrees for 30 frames, the sky ahead and the
+/// deck's underside to the left in view, then down 12 degrees, so the
+/// reflected ways of the ground 5 to 7 metres ahead head above the
+/// picture's top, which shows the sky right of the deck. The open ground
+/// to the right keeps the sky the misses left within a twentieth; the
+/// ground under the deck, whose ways meet it, keeps under a tenth of it;
+/// with the sky above off the open ground keeps under a tenth too, as
+/// before.
+#[test]
+fn wet_ground_beside_an_overpass_keeps_the_sky_above_the_picture() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let overpass = Room {
+        blocks: vec![
+            block([-400.0, -0.1, -50.0], [400.0, 0.0, 800.0], 1.0),
+            block([-400.0, 7.0, -50.0], [-1.5, 8.0, 800.0], 1.0),
+        ],
+        sky: 1.0,
+        panes: Vec::new(),
+    };
+    let up = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, -30.0);
+    let down = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 12.0);
+    let open = floor_points(&[5.0, 6.0, 7.0], &[1.0, 1.5, 2.0]);
+    let covered = floor_points(&[6.0, 7.0], &[-3.0, -2.5]);
+    let measured = |gloss: Gloss| {
+        let passes = Passes::new(host).unwrap();
+        let settings = asking(gloss);
+        let looking_up = Seen::new(host, (&overpass, up), 0.5, 0.5);
+        looking_up.reflected(host, &passes, &settings, 30);
+        let looking_down = Seen::new(host, (&overpass, down), 0.5, 0.5);
+        let light = looking_down.reflected(host, &passes, &settings, 2);
+        (
+            mean_at(&light, down, &open),
+            mean_at(&light, down, &covered),
+        )
+    };
+    let (kept, under) = measured(Gloss::UNSET);
+    assert!(
+        (kept - MISSED).abs() <= 0.05 * MISSED,
+        "open ground: {kept}"
+    );
+    assert!(under <= 0.1 * MISSED, "under the deck: {under}");
+    let (unkept, _) = measured(Gloss {
+        sky_above: false,
+        ..Gloss::UNSET
+    });
+    assert!(
+        unkept <= 0.1 * MISSED,
+        "open ground with no sky above: {unkept}"
+    );
 }
 
 /// The coffee table: in the hall a couch 2.4 metres wide, 0.8 high and 0.9
