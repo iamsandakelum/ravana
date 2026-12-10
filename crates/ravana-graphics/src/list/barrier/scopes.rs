@@ -310,6 +310,36 @@ pub unsafe fn read_whole(count: u32, groups: *const TitleGroup) -> (Read, Vec<Ti
     (read, entries)
 }
 
+/// Whether a texture entry of the call `(count, groups)` of the title's
+/// names a resource `named` picks; none for a call [`read`] takes as one
+/// full barrier.
+///
+/// # Safety
+///
+/// As [`read`].
+pub unsafe fn names(count: u32, groups: *const TitleGroup, named: impl Fn(usize) -> bool) -> bool {
+    if groups.is_null() || count > MOST_GROUPS {
+        return false;
+    }
+    let length = usize::try_from(count).unwrap_or(0);
+    let groups = unsafe { std::slice::from_raw_parts(groups, length) };
+    groups
+        .iter()
+        .filter(|group| {
+            group.kind == TEXTURES
+                && group.records != 0
+                && group.count != 0
+                && group.count <= MOST_RECORDS
+        })
+        .any(|group| {
+            let records = usize::try_from(group.count).unwrap_or(0);
+            let at = std::ptr::with_exposed_provenance::<TitleTexture>(group.records);
+            unsafe { std::slice::from_raw_parts(at, records) }
+                .iter()
+                .any(|record| named(record.resource))
+        })
+}
+
 /// What the call `(count, groups)` of the title's comes to, its texture
 /// entries kept whole in `whole` when given, else taken as scopes.
 ///

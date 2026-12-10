@@ -298,7 +298,8 @@ impl Drop for Resource {
     /// and a texture's read-back buffer and place among the writers alias
     /// copies read from, then
     /// gives its memory back: a committed block to the title's allocator
-    /// with the same attributes, a placed resource's reference to its heap.
+    /// with the same attributes, a placed resource's reference to its heap;
+    /// one at an address leaves the alias pool's members.
     fn drop(&mut self) {
         let object = Object::<Self>::address_of(self);
         crate::descriptor::table::released(object);
@@ -324,10 +325,11 @@ impl Drop for Resource {
             Backing::Placed { heap, .. } => {
                 unsafe { object::release::<Heap>(std::ptr::with_exposed_provenance_mut(heap)) };
             }
-            Backing::At { .. } => {
+            Backing::At { address } => {
                 if let Some(token) = self.token() {
                     super::tokens::layer().object_gone(token);
                 }
+                super::shared::gone(object, address as u64);
             }
         }
     }
@@ -695,7 +697,9 @@ const WRITING_LAYOUTS: [u32; 9] = [2, 3, 4, 8, 10, 20, 23, 26, 29];
 /// it leaves the pick to the library, said when made in a layout that
 /// writes, and the token living while it does. A texture the title makes
 /// through its device, at no token, is noted as its own object at that
-/// address, which the placed views of its memory are left to. Made while
+/// address, which the placed views of its memory are left to; one it makes
+/// there in the alias pool, a texture the card writes or a buffer, is a
+/// member of the pool's shared memory (`super::shared`). Made while
 /// the game makes a streamed buffer with an allotment, at the arena
 /// address of its bytes, it lies at the allotment
 /// (`crate::memory::allotted::making`).
@@ -762,14 +766,12 @@ pub unsafe extern "system" fn create_at(
     if loaded && made == S_OK {
         tokens.object_made(token);
     }
-    if made == S_OK
-        && !loaded
-        && !device.is_null()
-        && !out.is_null()
-        && description.dimension != BUFFER
-    {
+    if made == S_OK && !loaded && !device.is_null() && !out.is_null() {
         let object = unsafe { out.read() }.expose_provenance();
-        super::locks::note_addressed(object, token);
+        super::shared::member(object, token, &description);
+        if description.dimension != BUFFER {
+            super::locks::note_addressed(object, token);
+        }
     }
     made
 }

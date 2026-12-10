@@ -1,0 +1,467 @@
+//! The alias pool's layout: which members share the title's memory, and
+//! where the packing places them; on the card, copies over the same memory
+//! reading only what each wrote, and a copy given up left alone.
+
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
+
+use super::{One, PAGE, Refusal, Shares, buffer_shape, offset_of, pack, refuses, same, shares_of};
+use crate::list::barrier::laid::record;
+use crate::list::barrier::layouts::{
+    COPY_DEST, GENERIC_READ, RENDER_TARGET, SHADER_RESOURCE, UNDEFINED, WHOLE,
+};
+use crate::list::barrier::scopes::{self, LAYOUTS, SCOPES, Scope, TitleGroup, TitleTexture};
+use crate::list::handoff::{Run, Side};
+use crate::list::host::HostList;
+use crate::memory::factory::{Buffer, Kind, make};
+use crate::object::S_OK;
+use crate::resource::copies::{Ask, PcTexture, copy_of};
+use crate::resource::formats::ResourceDescription;
+use crate::resource::objects::create_at;
+
+/// A mebibyte.
+const MIB: u64 = 1 << 20;
+
+/// A run of section `section` in its page `page`, from `from` to `to`
+/// bytes into the page.
+fn run(section: u64, page: u64, from: u64, to: u64) -> (u64, u64, u64) {
+    (section, page * PAGE + from, page * PAGE + to)
+}
+
+/// A member of `size` bytes on `alignment` in heap `heap`.
+const fn one(size: u64, alignment: u64, heap: usize) -> One {
+    One {
+        size,
+        alignment,
+        heap,
+    }
+}
+
+/// Members share where their runs hold a byte in common: two in one page
+/// apart share nothing, one over both shares with each, the same page of
+/// another section shares nothing, and a last byte held by two is shared.
+#[test]
+fn members_share_only_bytes_they_both_hold() {
+    let first = [run(1, 0, 0, 4096)];
+    let second = [run(1, 0, 4096, 8192)];
+    let third = [run(1, 0, 1024, 6000), run(1, 1, 0, PAGE)];
+    let fourth = [run(2, 0, 0, PAGE)];
+    let fifth = [run(1, 1, PAGE - 1, PAGE)];
+    let runs: [&[(u64, u64, u64)]; 5] = [&first, &second, &third, &fourth, &fifth];
+    let shares = shares_of(&runs);
+    let pairs: Vec<(usize, usize)> = (0..5)
+        .flat_map(|a| (a + 1..5).map(move |b| (a, b)))
+        .filter(|&(a, b)| shares.get(a, b))
+        .collect();
+    assert_eq!(pairs, [(0, 2), (1, 2), (2, 4)]);
+    assert!(shares.get(2, 0) && shares.get(4, 2));
+    assert!(!shares.get(0, 0) && !shares.get(3, 3));
+}
+
+/// Largest first, a member lies over those it shares with and past those
+/// it does not, on its alignment: the second over the first, the one
+/// sharing with neither past both, and the last, sharing only with the
+/// second, past the first and the one after it on its 4 MiB.
+#[test]
+fn members_overlap_only_those_they_share_with() {
+    let ones = [
+        one(8 * MIB, PAGE, 0),
+        one(4 * MIB, PAGE, 0),
+        one(2 * MIB, 4 * MIB, 0),
+        one(3 * MIB, PAGE, 0),
+    ];
+    let mut shares = Shares::new(ones.len());
+    shares.set(0, 1);
+    shares.set(1, 2);
+    let (offsets, tops) = pack(&ones, &shares, 1);
+    assert_eq!(offsets, [0, 0, 12 * MIB, 8 * MIB]);
+    assert_eq!(tops, [14 * MIB]);
+}
+
+/// Members all over one page lie over each other from the start, the heap
+/// as large as the largest of them.
+#[test]
+fn members_of_one_page_lie_together() {
+    let ones = [
+        one(MIB, PAGE, 0),
+        one(6 * MIB, PAGE, 0),
+        one(3 * MIB, PAGE, 0),
+    ];
+    let runs = [run(7, 3, 0, PAGE)];
+    let shown: [&[(u64, u64, u64)]; 3] = [&runs, &runs, &runs];
+    let (offsets, tops) = pack(&ones, &shares_of(&shown), 1);
+    assert_eq!(offsets, [0, 0, 0]);
+    assert_eq!(tops, [6 * MIB]);
+}
+
+/// Each heap is packed alone: members of different heaps never meet, each
+/// heap's top its own, and a heap no member takes stays empty.
+#[test]
+fn heaps_are_packed_apart() {
+    let ones = [
+        one(4 * MIB, PAGE, 0),
+        one(2 * MIB, PAGE, 2),
+        one(MIB, PAGE, 0),
+    ];
+    let (offsets, tops) = pack(&ones, &Shares::new(ones.len()), 3);
+    assert_eq!(offsets, [0, 0, 4 * MIB]);
+    assert_eq!(tops, [5 * MIB, 0, 2 * MIB]);
+}
+
+/// However members share, two that do not never overlap in a heap, and
+/// each lies on its alignment under its heap's top.
+#[test]
+fn packing_keeps_unshared_members_apart() {
+    let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for round in 0..20 {
+        let count = 50 + usize::try_from(next() % 250).unwrap();
+        let mut runs: Vec<Vec<(u64, u64, u64)>> = Vec::with_capacity(count);
+        let mut ones = Vec::with_capacity(count);
+        for _ in 0..count {
+            let first = next() % 512;
+            let pages = 1 + next() % 64;
+            let section = 1 + next() % 2;
+            runs.push(
+                (first..first + pages)
+                    .map(|page| run(section, page, 0, PAGE))
+                    .collect(),
+            );
+            let alignment = if next() % 8 == 0 { 4 * MIB } else { PAGE };
+            let heap = usize::try_from(next() % 2).unwrap();
+            ones.push(one((1 + next() % 96) * PAGE, alignment, heap));
+        }
+        let shown: Vec<&[(u64, u64, u64)]> = runs.iter().map(Vec::as_slice).collect();
+        let shares = shares_of(&shown);
+        let (offsets, tops) = pack(&ones, &shares, 2);
+        for a in 0..count {
+            assert_eq!(offsets[a] % ones[a].alignment, 0);
+            assert!(offsets[a] + ones[a].size <= tops[ones[a].heap]);
+            for b in a + 1..count {
+                let meet = ones[a].heap == ones[b].heap
+                    && offsets[a] < offsets[b] + ones[b].size
+                    && offsets[b] < offsets[a] + ones[a].size;
+                assert!(
+                    !meet || shares.get(a, b),
+                    "round {round}: members {a} and {b} overlap and share nothing"
+                );
+            }
+        }
+    }
+}
+
+/// Shapes alike but for their alignment are the same; another width is
+/// not.
+#[test]
+fn shapes_alike_but_for_alignment_are_the_same() {
+    let mut shape = buffer_shape(PAGE);
+    let mut aligned = shape;
+    aligned.Alignment = PAGE;
+    assert!(same(&shape, &aligned));
+    shape.Width = 2 * PAGE;
+    assert!(!same(&shape, &aligned));
+}
+
+/// A call's texture entries are asked by resource, those of a call taken
+/// as one full barrier not at all.
+#[test]
+fn calls_tell_the_textures_they_name() {
+    let entries = [0x40_usize, 0x80].map(|resource| TitleTexture {
+        sync: [0, 0],
+        access: [0, 0],
+        layout: [UNDEFINED, COPY_DEST],
+        resource,
+        range: WHOLE,
+        flags: 0,
+        pad: 0,
+    });
+    let groups = [TitleGroup {
+        kind: 1,
+        count: 2,
+        records: entries.as_ptr().expose_provenance(),
+    }];
+    let names = |wanted: usize| unsafe { scopes::names(1, groups.as_ptr(), |at| at == wanted) };
+    assert!(names(0x80) && !names(0xC0));
+    assert!(!unsafe { scopes::names(1, std::ptr::null(), |_| true) });
+}
+
+/// The title's object at `address` of the alias pool: a render target of 64
+/// by 32 texels of R8G8B8A8, made in the render-target layout through the
+/// device, as the title makes its own.
+fn pool_target(address: u64) -> *mut c_void {
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 32,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        flags: 0x1,
+        ..ResourceDescription::default()
+    };
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::without_provenance_mut(8),
+            address,
+            &raw const description,
+            RENDER_TARGET,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// A title entry of the whole texture `resource` from `layout[0]` to
+/// `layout[1]`, with `sync` and `access`.
+const fn entry(
+    resource: usize,
+    sync: [u32; 2],
+    access: [u32; 2],
+    layout: [u32; 2],
+) -> TitleTexture {
+    TitleTexture {
+        sync,
+        access,
+        layout,
+        resource,
+        range: WHOLE,
+        flags: 0,
+        pad: 0,
+    }
+}
+
+/// Records on `list` the title taking `object`, whose copy is `copy`, into
+/// use from no layout to copy-dest behind every copy recorded before, the
+/// bytes of `upload` copied into it, and its barrier from there to shader
+/// resource.
+fn write(list: &mut HostList, object: *mut c_void, copy: &PcTexture, upload: &Buffer) {
+    let resource = object.expose_provenance();
+    let copies = Scope {
+        sync: [0x200, 0x200],
+        access: [0x800, 0x400],
+    };
+    let into = entry(
+        resource,
+        [0, 0x200],
+        [0x8000_0000, 0x400],
+        [UNDEFINED, COPY_DEST],
+    );
+    unsafe { record(list, &[copies], &[into]) };
+    copy_between(list, first_of(copy.texture()), rows_of(&upload.resource));
+    let read = entry(
+        resource,
+        [0x200, 0x1],
+        [0x400, 0x80],
+        [COPY_DEST, SHADER_RESOURCE],
+    );
+    unsafe { record(list, &[], &[read]) };
+}
+
+/// The place of the first level of a 64 by 32 texture of R8G8B8A8 in
+/// `buffer`, at a 256-byte pitch.
+fn rows_of(buffer: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(buffer.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT(28),
+                    Width: 64,
+                    Height: 32,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            },
+        },
+    }
+}
+
+/// The first subresource of `texture`.
+fn first_of(texture: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(texture.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    }
+}
+
+/// Records on `list` the copy of `from` into `to`, the two let go after.
+fn copy_between(
+    list: &HostList,
+    to: D3D12_TEXTURE_COPY_LOCATION,
+    from: D3D12_TEXTURE_COPY_LOCATION,
+) {
+    unsafe {
+        list.list()
+            .CopyTextureRegion(&raw const to, 0, 0, 0, &raw const from, None);
+    }
+    drop(ManuallyDrop::into_inner(to.pResource));
+    drop(ManuallyDrop::into_inner(from.pResource));
+}
+
+/// Closes `list` and runs it alone on `host`, its laid copies taking the
+/// layouts its barriers leave them in.
+fn run_alone(host: &crate::host::Host, mut list: HostList) {
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+}
+
+/// An upload buffer on `host` holding `bytes`.
+fn upload_of(host: &crate::host::Host, bytes: &[u8]) -> Buffer {
+    let upload = make(host, Kind::Upload, 256 * 32).unwrap();
+    assert!(ravana_sys::safe::write(upload.cpu, bytes));
+    upload
+}
+
+/// The bytes of the 64 by 32 texels at a 256-byte pitch `buffer` holds.
+fn landed(buffer: &Buffer) -> Vec<u8> {
+    let read = std::ptr::with_exposed_provenance::<u8>(buffer.cpu);
+    unsafe { std::slice::from_raw_parts(read, 256 * 32) }.to_vec()
+}
+
+/// The layout every subresource of the laid copy `copy` is in, as the
+/// lists submitted so far leave it.
+fn kept_layout(copy: &PcTexture) -> Option<u32> {
+    copy.laid()?
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .layout_of(WHOLE)
+}
+
+/// Releases the title object at `object`, its last reference.
+fn release_last(object: *mut c_void) {
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { crate::tests::method(object, 0x10) };
+    assert_eq!(unsafe { release(object) }, 0);
+}
+
+/// On the card at both barrier levels with the pool shared: two targets of
+/// the alias pool over the same section pages are placed at one offset, a
+/// third over other pages apart, each copy starting in no layout. The first
+/// and the third are written; the second, taken into use over the first,
+/// is written with stale bytes of the first's in its memory, and the first
+/// is left in no layout, refused by Ravana's own readers. In a third list
+/// the second and third are read, then the first is taken back into use,
+/// written and read: each reads exactly the bytes it was given, the second
+/// untouched by anything done to the first before it was taken back; the
+/// second is given up in turn, a discard of the first passed with the
+/// discard flag keeps its layout, and the debug layer, when it is on, says
+/// nothing.
+#[test]
+fn members_sharing_memory_read_only_what_they_wrote() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    for (round, level) in [SCOPES, LAYOUTS].into_iter().enumerate() {
+        scopes::TESTED.store(level, Ordering::Relaxed);
+        super::TESTED.set(true);
+        let base = 0x7731_0000_0000_usize + round * (64 << 20);
+        let section = 0x00A1_0000 + 2 * u64::try_from(round).unwrap();
+        ravana_watch::notices::reserved(base, 16 << 20, (0x23, 0x2404));
+        for (at, shown) in [(0, section), (4 << 20, section), (8 << 20, section + 1)] {
+            ravana_watch::notices::view_mapped(base + at, 1 << 20, shown, 0);
+        }
+        let addresses = [0, 4 << 20, 8 << 20].map(|at| u64::try_from(base + at).unwrap());
+        let objects = addresses.map(pool_target);
+        let copies = objects.map(|object| {
+            unsafe { copy_of(object.expose_provenance(), Ask::Make) }
+                .unwrap()
+                .0
+        });
+        assert!(copies.iter().all(|copy| copy.shared()));
+        let offsets = addresses.map(offset_of);
+        assert_eq!(offsets[0], offsets[1]);
+        assert_ne!(offsets[0], offsets[2]);
+        assert!(
+            copies
+                .iter()
+                .all(|copy| kept_layout(copy) == Some(UNDEFINED))
+        );
+        let patterns = [0x35_u8, 0xC6, 0x5A, 0x93].map(|fill| {
+            (0..256 * 32_u32)
+                .map(|at| u8::try_from(at % 251).unwrap() ^ fill)
+                .collect::<Vec<u8>>()
+        });
+        let uploads = patterns.each_ref().map(|bytes| upload_of(host, bytes));
+        let back = [(); 3].map(|()| make(host, Kind::ReadBack, 256 * 32).unwrap());
+        let [first, second, apart] = &copies;
+        let mut list = HostList::fresh(host).unwrap();
+        write(&mut list, objects[0], first, &uploads[0]);
+        write(&mut list, objects[2], apart, &uploads[2]);
+        run_alone(host, list);
+        let mut list = HostList::fresh(host).unwrap();
+        write(&mut list, objects[1], second, &uploads[1]);
+        assert!(list.given_up(first));
+        run_alone(host, list);
+        assert_eq!(kept_layout(first), Some(UNDEFINED));
+        assert!(refuses(first, Refusal::ReadBack));
+        assert!(!refuses(second, Refusal::ReadBack));
+        let mut list = HostList::fresh(host).unwrap();
+        copy_between(
+            &list,
+            rows_of(&back[1].resource),
+            first_of(second.texture()),
+        );
+        copy_between(&list, rows_of(&back[2].resource), first_of(apart.texture()));
+        write(&mut list, objects[0], first, &uploads[3]);
+        copy_between(&list, rows_of(&back[0].resource), first_of(first.texture()));
+        list.discard(first, &[WHOLE]);
+        assert_eq!(
+            list.laid().last().map(|lay| lay.layout),
+            Some([UNDEFINED, GENERIC_READ])
+        );
+        run_alone(host, list);
+        assert_eq!(landed(&back[1]), patterns[1]);
+        assert_eq!(landed(&back[2]), patterns[2]);
+        assert_eq!(landed(&back[0]), patterns[3]);
+        assert_eq!(kept_layout(second), Some(UNDEFINED));
+        assert_eq!(kept_layout(first), Some(GENERIC_READ));
+        assert_eq!(crate::removal::layer_messages(host.device()), None);
+        drop(copies);
+        for object in objects {
+            release_last(object);
+        }
+        ravana_watch::notices::unmapping(base, 16 << 20);
+        ravana_watch::notices::freed(base, 16 << 20);
+    }
+    scopes::TESTED.store(0, Ordering::Relaxed);
+    super::TESTED.set(false);
+}

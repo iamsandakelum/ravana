@@ -39,7 +39,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
     D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device,
-    ID3D12Device10, ID3D12GraphicsCommandList, ID3D12Pageable, ID3D12Resource,
+    ID3D12Device10, ID3D12GraphicsCommandList, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -149,6 +149,11 @@ pub struct PcTexture {
     /// buffer and one plane but not between a colour and a depth-stencil
     /// texture.
     through: Option<Buffer>,
+    /// The title memory it stands for, its address and bytes; none for a
+    /// twin or streamed levels.
+    title: (u64, u64),
+    /// For a twin, whether an unordered view has named it to write.
+    named: AtomicBool,
     /// A twin's depth copy.
     of: OnceLock<Weak<PcTexture>>,
     /// A depth copy's sides behind the other after the lists submitted so
@@ -182,6 +187,18 @@ pub struct PcTexture {
     /// Where it lies in the card's blocks; none for one made apart or in
     /// the PC's memory.
     spot: Option<super::pool::Spot>,
+    /// Whether it lies in a heap of the alias pool's (`super::shared`).
+    memory: Memory,
+}
+
+/// Whether a copy's memory is its own or the alias pool's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Memory {
+    /// Its own, or a piece of a block of the pool of textures.
+    Own,
+    /// A heap of the alias pool's, over memory the copies of other members
+    /// share where the title shares theirs (`super::shared`).
+    Shared,
 }
 
 /// How a copy's state or layout is kept as lists use it.
@@ -258,6 +275,20 @@ impl PcTexture {
     /// throughout, so no use of Ravana's moves it.
     pub fn by_title(&self) -> bool {
         !matches!(self.moves, Moves::ByUses)
+    }
+
+    /// Whether it lies in a heap of the alias pool's, over memory the
+    /// copies of other members share where the title shares theirs: laid
+    /// out and moved by the title's barriers at either barrier level
+    /// (`super::shared`).
+    pub fn shared(&self) -> bool {
+        self.memory == Memory::Shared
+    }
+
+    /// The title address of the texture it is a copy of; 0 for a twin or
+    /// levels only the card holds.
+    pub fn title_address(&self) -> u64 {
+        self.title.0
     }
 
     /// Its state after the lists submitted so far as legacy barriers know
@@ -1093,6 +1124,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
                 bytes,
                 in_pc,
                 spot,
+                shared,
             },
             base,
             coarse,
@@ -1101,7 +1133,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             side.refused.store(true, Ordering::Release);
             return None;
         };
-        let start = start_of(state, base);
+        let start = start_of(state, base, shared);
         name_copy(&texture, state, base, in_pc);
         let whole = layout(state.description()).map_or(bytes, |texture| texture.size);
         super::levels::count(base, bytes, whole);
@@ -1130,6 +1162,8 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             twin,
             plane,
             through,
+            title: (state.address(), whole),
+            named: AtomicBool::new(false),
             of: OnceLock::new(),
             behind: AtomicU32::new(0),
             grown: AtomicBool::new(side.grown.swap(false, Ordering::AcqRel)),
@@ -1139,15 +1173,19 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             coarse_for_room: coarse,
             made: Instant::now(),
             card_held: false,
-            moves: moves_of(start, state.description(), format),
+            moves: moves_of(start, state.description(), format, shared),
             taken_out: AtomicBool::new(false),
             spot,
+            memory: if shared { Memory::Shared } else { Memory::Own },
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
             tracing::info!(target: "d3d12", made, "PC copies of the title's textures made");
         }
         let copy = Arc::new(copy);
+        if shared {
+            super::shared::note_copy(state.address(), &copy);
+        }
         for twin in copy.twin.iter().chain(&copy.plane) {
             let _ = twin.of.set(Arc::downgrade(&copy));
         }
@@ -1163,9 +1201,10 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
 }
 
 /// The host texture of a copy of the texture `state` from level `base`,
-/// made coarse for room when `coarse`, as [`make_texture`] makes it, with
-/// the level it starts at and whether it starts coarse for room. With
-/// `RAVANA_POOL_BUDGET=1` a copy for the card's memory that the pool's
+/// made coarse for room when `coarse`: placed in the alias pool's shared
+/// heaps where [`shared_copy`] places it, else as [`make_texture`] makes
+/// it, with the level it starts at and whether it starts coarse for room.
+/// With `RAVANA_POOL_BUDGET=1` a copy for the card's memory that the pool's
 /// blocks cannot take, none having a free piece for it and no other block
 /// fitting under the card's line, is made from the levels that fit 256 KiB
 /// instead, as [`super::levels::small_base`] says, in the blocks' free space
@@ -1176,12 +1215,15 @@ fn make_copy(
     state: &Resource,
     (base, coarse): (u32, bool),
 ) -> Option<(Made, u32, bool)> {
+    if let Some(made) = shared_copy(host, state, base) {
+        return Some((made, base, coarse));
+    }
     let description = state.description();
     let make = |base: u32| {
         make_texture(
             host,
             &super::levels::cut(description, base),
-            start_of(state, base),
+            start_of(state, base, false),
             state.clear_value(),
         )
     };
@@ -1197,6 +1239,51 @@ fn make_copy(
     let small = super::levels::small_base(description, base);
     super::pool::note_made_small();
     make(small).map(|made| (made, small, coarse || small > base))
+}
+
+/// The host texture of a copy of the title texture `state` from level
+/// `base` placed in the alias pool's shared heaps (`super::shared`): a whole
+/// copy of a texture the card writes whose member has a place there, in
+/// the layout its creation layout comes to, as the title's barriers then
+/// move it at either barrier level; none otherwise, or where the host
+/// refuses it, the copy then made as any other.
+fn shared_copy(host: &Host, state: &Resource, base: u32) -> Option<Made> {
+    let description = state.description();
+    if base != 0 || description.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) == 0 {
+        return None;
+    }
+    let (shape, format) = texture_shape(host, description);
+    let (heap, offset) = super::shared::texture(host, state.address(), &shape)?;
+    let Start::Laid(layout) = start_of(state, base, true) else {
+        return None;
+    };
+    let clear = host_clear(host, description, state.clear_value());
+    let device = host.device();
+    let bytes =
+        unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
+    let made = placed_laid(device, (&heap, offset), &shape, layout, clear.as_ref());
+    let Some(texture) = made
+        .ok()
+        .filter(|texture| super::shared::hold(texture, &heap))
+    else {
+        crate::failure::if_lost(|| {
+            format!(
+                "placing a host texture of {}x{} in format {format} in the alias pool's heap",
+                description.width, description.height
+            )
+        });
+        super::shared::refused();
+        return None;
+    };
+    Some(Made {
+        texture,
+        format,
+        initial: COMMON,
+        bytes,
+        in_pc: false,
+        spot: None,
+        shared: true,
+    })
 }
 
 /// Takes out of `slot` a copy no upload filled whose read found the memory
@@ -1762,10 +1849,7 @@ pub fn plane_copies(depth: &PcTexture) -> bool {
 /// without a twin.
 pub fn written_side(copy: &Arc<PcTexture>, words: Option<&[u32; 10]>) -> Arc<PcTexture> {
     let Some(plane) = &copy.plane else {
-        return copy
-            .twin
-            .as_ref()
-            .map_or_else(|| Arc::clone(copy), Arc::clone);
+        return copy.twin.as_ref().map_or_else(|| Arc::clone(copy), named);
     };
     let stencil = words.is_some_and(|words| {
         let slice = match words[1] {
@@ -1776,9 +1860,58 @@ pub fn written_side(copy: &Arc<PcTexture>, words: Option<&[u32; 10]>) -> Arc<PcT
         slice == 1 || matches!(words[0], 22 | 47 | 60..=64)
     });
     match &copy.twin {
-        Some(twin) if stencil => Arc::clone(twin),
-        _ => Arc::clone(plane),
+        Some(twin) if stencil => named(twin),
+        _ => named(plane),
     }
+}
+
+/// `twin`, noted as named by an unordered view to write, for the census of
+/// the copies the card writes.
+fn named(twin: &Arc<PcTexture>) -> Arc<PcTexture> {
+    twin.named.store(true, Ordering::Relaxed);
+    Arc::clone(twin)
+}
+
+/// A copy of a texture the card writes, for the census of the title's alias
+/// pool: the title memory it stands for, its bytes on the card, its twins
+/// and their bytes, and of those the ones an unordered view has named and
+/// their bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Written {
+    /// The title memory it stands for: its address and bytes.
+    pub title: (u64, u64),
+    /// Its bytes on the card.
+    pub bytes: u64,
+    /// Its twins and their bytes.
+    pub twins: (u64, u64),
+    /// The twins an unordered view has named and their bytes.
+    pub named: (u64, u64),
+}
+
+/// Every live copy on the card of a texture the card renders to, holds
+/// depth in or writes, as [`Written`].
+pub fn written() -> Vec<Written> {
+    let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    live.iter()
+        .filter_map(|(_, copy)| copy.upgrade())
+        .filter(|copy| !copy.in_pc && copy.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0)
+        .map(|copy| {
+            let mut written = Written {
+                title: copy.title,
+                bytes: copy.bytes,
+                ..Written::default()
+            };
+            for twin in copy.twin.iter().chain(&copy.plane) {
+                written.twins.0 += 1;
+                written.twins.1 += twin.bytes;
+                if twin.named.load(Ordering::Relaxed) {
+                    written.named.0 += 1;
+                    written.named.1 += twin.bytes;
+                }
+            }
+            written
+        })
+        .collect()
 }
 
 /// The format an unordered view asking `asked` takes of a twin in
@@ -1820,15 +1953,11 @@ fn through_of(host: &Host, texture: &ID3D12Resource) -> Option<Buffer> {
     factory::make(host, factory::Kind::Unordered, bytes)
 }
 
-/// A colour twin, in `format`, of a depth texture of `description`
-/// shaders also write: a texture of its shape with unordered access
-/// alone, made in that state on the card with the high residency priority,
-/// resident, its mapping waited for and named; none when the card refuses
-/// it, warned of with the card's error and the run ended for a lost
-/// device.
-#[track_caller]
-fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Option<Arc<PcTexture>> {
-    let shape = D3D12_RESOURCE_DESC {
+/// The host shape of a colour twin in `format` of a depth texture of
+/// `description`: its size, levels and slices, one sample, with unordered
+/// access alone.
+fn twin_shape(description: &ResourceDescription, format: u32) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION(description.dimension.cast_signed()),
         Alignment: 0,
         Width: description.width,
@@ -1842,7 +1971,18 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         Flags: D3D12_RESOURCE_FLAGS(UNORDERED.cast_signed()),
-    };
+    }
+}
+
+/// A colour twin, in `format`, of a depth texture of `description`
+/// shaders also write: a texture of its shape with unordered access
+/// alone, made in that state on the card with the high residency priority,
+/// resident, its mapping waited for and named; none when the card refuses
+/// it, warned of with the card's error and the run ended for a lost
+/// device.
+#[track_caller]
+fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Option<Arc<PcTexture>> {
+    let shape = twin_shape(description, format);
     let properties = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -1914,6 +2054,8 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         twin: None,
         plane: None,
         through: None,
+        title: (0, 0),
+        named: AtomicBool::new(false),
         of: OnceLock::new(),
         behind: AtomicU32::new(0),
         grown: AtomicBool::new(false),
@@ -1926,6 +2068,7 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         moves: Moves::ByUses,
         taken_out: AtomicBool::new(false),
         spot: None,
+        memory: Memory::Own,
     }))
 }
 
@@ -1948,6 +2091,7 @@ pub fn card_levels(
         bytes,
         in_pc,
         spot,
+        ..
     } = make_texture(host, description, Start::State(COPY_DEST), [0; 5])?;
     if spot.is_none()
         && !in_pc
@@ -1985,6 +2129,8 @@ pub fn card_levels(
         twin: None,
         plane: None,
         through: None,
+        title: (0, 0),
+        named: AtomicBool::new(false),
         of: OnceLock::new(),
         behind: AtomicU32::new(0),
         grown: AtomicBool::new(false),
@@ -1997,6 +2143,7 @@ pub fn card_levels(
         moves: Moves::ByUses,
         taken_out: AtomicBool::new(false),
         spot,
+        memory: Memory::Own,
     });
     CARD_LEVELS
         .lock()
@@ -2163,6 +2310,8 @@ struct Made {
     /// Where it lies in the card's blocks; none for one made apart or in
     /// the PC's memory.
     spot: Option<super::pool::Spot>,
+    /// Whether it lies in a heap of the alias pool's.
+    shared: bool,
 }
 
 /// How a host texture is first laid.
@@ -2214,37 +2363,14 @@ fn make_texture(
     start: Start,
     clear: [u32; 5],
 ) -> Option<Made> {
-    let refused = refusals(host);
-    let stands_in = |format: u32| {
-        STAND_IN_FORMATS
-            .iter()
-            .position(|&known| known == format)
-            .is_some_and(|at| refused[at])
-    };
     let flags = host_flags(description.flags);
-    let format = host_format(description.format, description.flags, stands_in);
+    let (shape, format) = texture_shape(host, description);
     let (initial, laid) = match start {
         Start::State(state) => (initial_state(state, flags), None),
         Start::Common => (COMMON, None),
         Start::Laid(layout) => (COMMON, Some(layout)),
     };
-    let shape = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION(description.dimension.cast_signed()),
-        Alignment: 0,
-        Width: description.width,
-        Height: description.height,
-        DepthOrArraySize: description.depth_or_array,
-        MipLevels: description.mips,
-        Format: DXGI_FORMAT(format.cast_signed()),
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: description.samples.max(1),
-            Quality: description.quality,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-        Flags: D3D12_RESOURCE_FLAGS(flags.cast_signed()),
-    };
-    let wants_clear = flags & (RENDER_TARGET | DEPTH_STENCIL) != 0 && clear[0] != 0;
-    let clear_value = wants_clear.then(|| clear_of(clear, description.flags, stands_in));
+    let clear_value = host_clear(host, description, clear);
     let device = host.device();
     let bytes =
         unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
@@ -2311,7 +2437,59 @@ fn make_texture(
         bytes,
         in_pc,
         spot: None,
+        shared: false,
     })
+}
+
+/// The host texture a copy of the title texture of `description` is made
+/// as on `host`, with its host format: the PC's flags, and the PC's
+/// format with its stand-in where the host neither renders to it nor
+/// writes it through typed unordered access.
+pub fn texture_shape(host: &Host, description: &ResourceDescription) -> (D3D12_RESOURCE_DESC, u32) {
+    let refused = refusals(host);
+    let flags = host_flags(description.flags);
+    let format = host_format(description.format, description.flags, |known| {
+        stands_in(refused, known)
+    });
+    let shape = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION(description.dimension.cast_signed()),
+        Alignment: 0,
+        Width: description.width,
+        Height: description.height,
+        DepthOrArraySize: description.depth_or_array,
+        MipLevels: description.mips,
+        Format: DXGI_FORMAT(format.cast_signed()),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: description.samples.max(1),
+            Quality: description.quality,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAGS(flags.cast_signed()),
+    };
+    (shape, format)
+}
+
+/// The clear value a copy of the title texture of `description` is made
+/// with on `host`: the title's `clear`, its format the host's, where the
+/// copy renders or holds depth and the title gave one; none otherwise.
+fn host_clear(
+    host: &Host,
+    description: &ResourceDescription,
+    clear: [u32; 5],
+) -> Option<D3D12_CLEAR_VALUE> {
+    let refused = refusals(host);
+    let flags = host_flags(description.flags);
+    (flags & (RENDER_TARGET | DEPTH_STENCIL) != 0 && clear[0] != 0)
+        .then(|| clear_of(clear, description.flags, |known| stands_in(refused, known)))
+}
+
+/// Whether `format` takes its stand-in on a host that refuses each of
+/// [`STAND_IN_FORMATS`] as `refused` says.
+fn stands_in(refused: [bool; 3], format: u32) -> bool {
+    STAND_IN_FORMATS
+        .iter()
+        .position(|&known| known == format)
+        .is_some_and(|at| refused[at])
 }
 
 /// What a texture made apart from the pool's blocks is, as the ledger of
@@ -2372,19 +2550,7 @@ fn laid_committed(
     made: &mut Option<ID3D12Resource>,
 ) -> windows::core::Result<()> {
     let device = device.cast::<ID3D12Device10>()?;
-    let shape = D3D12_RESOURCE_DESC1 {
-        Dimension: shape.Dimension,
-        Alignment: shape.Alignment,
-        Width: shape.Width,
-        Height: shape.Height,
-        DepthOrArraySize: shape.DepthOrArraySize,
-        MipLevels: shape.MipLevels,
-        Format: shape.Format,
-        SampleDesc: shape.SampleDesc,
-        Layout: shape.Layout,
-        Flags: shape.Flags,
-        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
-    };
+    let shape = shape_of(shape);
     unsafe {
         device.CreateCommittedResource3(
             std::ptr::from_ref(properties),
@@ -2399,14 +2565,59 @@ fn laid_committed(
     }
 }
 
+/// Makes on `device` a texture of `shape` placed at `offset` in `heap`,
+/// first in the barrier layout `layout`, with `clear` as its clear value,
+/// as the title's barriers then move it.
+fn placed_laid(
+    device: &ID3D12Device,
+    (heap, offset): (&ID3D12Heap, u64),
+    shape: &D3D12_RESOURCE_DESC,
+    layout: u32,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+) -> windows::core::Result<ID3D12Resource> {
+    let device = device.cast::<ID3D12Device10>()?;
+    let shape = shape_of(shape);
+    let mut made: Option<ID3D12Resource> = None;
+    unsafe {
+        device.CreatePlacedResource2(
+            heap,
+            offset,
+            &raw const shape,
+            D3D12_BARRIER_LAYOUT(layout.cast_signed()),
+            clear.map(std::ptr::from_ref),
+            None,
+            &raw mut made,
+        )
+    }?;
+    made.ok_or_else(windows::core::Error::empty)
+}
+
+/// `shape` as a newer description, with no sampler feedback region.
+fn shape_of(shape: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC1 {
+    D3D12_RESOURCE_DESC1 {
+        Dimension: shape.Dimension,
+        Alignment: shape.Alignment,
+        Width: shape.Width,
+        Height: shape.Height,
+        DepthOrArraySize: shape.DepthOrArraySize,
+        MipLevels: shape.MipLevels,
+        Format: shape.Format,
+        SampleDesc: shape.SampleDesc,
+        Layout: shape.Layout,
+        Flags: shape.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    }
+}
+
 /// How a copy of the title texture `state` starting at level `base` is
-/// first laid: with the title's barriers passed with their layouts, a
+/// first laid: with the title's barriers passed with their layouts, or for
+/// a copy `shared` in the alias pool's heaps at either barrier level, a
 /// whole copy of a texture the title writes, as a target, a depth target
 /// or through unordered views, in the layout its creation layout comes to
 /// on the copy's flags, and any other copy in the common layout; else in
 /// the state the texture was made in.
-fn start_of(state: &Resource, base: u32) -> Start {
-    if !crate::list::barrier::with_layouts() {
+fn start_of(state: &Resource, base: u32, shared: bool) -> Start {
+    if !shared && !crate::list::barrier::with_layouts() {
         return Start::State(state.creation_state());
     }
     let description = state.description();
@@ -2420,9 +2631,11 @@ fn start_of(state: &Resource, base: u32) -> Start {
 
 /// How a copy first laid as `start`, of a texture of `description` in its
 /// host `format`, is kept: by the title's barriers from its layout, every
-/// level, slice and plane of the copy in it; never, in the common layout;
-/// or by Ravana's uses.
-fn moves_of(start: Start, description: &ResourceDescription, format: u32) -> Moves {
+/// level, slice and plane of the copy in it, or from no layout for one
+/// `shared` in the alias pool's heaps, whose memory holds what another
+/// copy left until the title takes it into use; never, in the common
+/// layout; or by Ravana's uses.
+fn moves_of(start: Start, description: &ResourceDescription, format: u32, shared: bool) -> Moves {
     match start {
         Start::State(_) => Moves::ByUses,
         Start::Common => Moves::Never,
@@ -2438,6 +2651,7 @@ fn moves_of(start: Start, description: &ResourceDescription, format: u32) -> Mov
                 1
             };
             let shape = [super::formats::levels(description), slices, planes];
+            let layout = if shared { layouts::UNDEFINED } else { layout };
             Moves::ByTitle(Mutex::new(Kept::new(layout, shape)))
         }
     }
@@ -2491,6 +2705,7 @@ fn from_pool(
         bytes,
         in_pc,
         spot,
+        shared: false,
     })
 }
 

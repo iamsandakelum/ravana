@@ -5,7 +5,8 @@
 //! makes and every view it maps or takes away; guards, landings and the
 //! game's stores beside guards ask it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use ravana_sys::section::{Section, View as OwnView};
@@ -408,6 +409,55 @@ pub fn runs_shown(at: usize, len: usize, out: &mut Vec<(usize, usize)>) {
     }
 }
 
+/// Adds to `pages` each 64 KiB page of a section that `[at, at + len)`
+/// shows, as the section and the page's offset in it, so pages the game
+/// shows at several addresses count once; the bytes of the range's pages
+/// no view shows.
+pub fn pages_shown<S: BuildHasher>(
+    at: usize,
+    len: usize,
+    pages: &mut HashSet<(u64, u64), S>,
+) -> usize {
+    let hold = read();
+    let first = at - at % BLOCK;
+    let end = at.saturating_add(len);
+    let mut unshown = 0;
+    let mut page = first;
+    while page < end {
+        match hold.as_ref().and_then(|book| view_at(book, page)) {
+            Some((start, view)) => {
+                pages.insert((view.section, view.offset + (page - start) as u64));
+            }
+            None => unshown += BLOCK,
+        }
+        page += BLOCK;
+    }
+    unshown
+}
+
+/// Adds to `out` the section bytes `[at, at + len)` shows, a run for each
+/// 64 KiB page it touches that a view shows: the section, and the offsets
+/// in it of the run's first byte and of the byte past its last; the bytes
+/// of the range no view shows.
+pub fn sections_shown(at: usize, len: usize, out: &mut Vec<(u64, u64, u64)>) -> usize {
+    let hold = read();
+    let end = at.saturating_add(len);
+    let mut unshown = 0;
+    let mut from = at;
+    while from < end {
+        let next = (from - from % BLOCK).saturating_add(BLOCK).min(end);
+        match hold.as_ref().and_then(|book| view_at(book, from)) {
+            Some((start, view)) => {
+                let offset = view.offset + (from - start) as u64;
+                out.push((view.section, offset, offset + (next - from) as u64));
+            }
+            None => unshown += next - from,
+        }
+        from = next;
+    }
+    unshown
+}
+
 /// Whether section `id` was made committed; `None` when unknown.
 pub fn committed(id: u64) -> Option<bool> {
     read()
@@ -415,3 +465,6 @@ pub fn committed(id: u64) -> Option<bool> {
         .and_then(|book| book.sections.get(&id))
         .map(|kept| kept.committed)
 }
+
+#[cfg(test)]
+mod tests;

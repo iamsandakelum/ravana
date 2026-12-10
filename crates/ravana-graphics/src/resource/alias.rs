@@ -309,6 +309,10 @@ pub unsafe fn fill(host: &Host, list: &mut HostList, object: usize, address: u64
     let Some(writer) = writer_of(address, &description) else {
         return false;
     };
+    if list.given_up(&writer) {
+        super::shared::refusal(super::shared::Refusal::AliasFill);
+        return false;
+    }
     unsafe { copies::want_level(object, 0) };
     let Some((placed, _)) = (unsafe { copies::copy_of(object, Ask::Make) }) else {
         return false;

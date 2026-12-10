@@ -10,9 +10,13 @@
 //! `RAVANA_CARD_LEDGER=1` lines of their own tell each site, the blocks'
 //! pieces told apart in the pool's own figures. What no maker names is the
 //! card's use less these: the driver's own, the libraries' and the swap
-//! chain's.
+//! chain's. A line of its own then splits the copies of textures the card
+//! writes by the title's alias pool, whose addresses share few physical
+//! pages: those in it with the title memory they span and the distinct
+//! pages shown under it, the rest, and their twins with those an unordered
+//! view has named.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
@@ -73,9 +77,9 @@ fn change(site: Site, bytes: u64, taking: bool) {
     }
 }
 
-/// Counts `object`, a resource or a heap, `bytes` of the card's own memory
-/// when `card`, else of the PC's, under `what` and the line that asked for
-/// it, until its last reference goes.
+/// Counts `object`, a resource or heap of the device, `bytes` of the
+/// card's own memory when `card`, else of the PC's, under `what` and the
+/// line that asked for it, until its last reference goes.
 #[track_caller]
 pub fn hold(object: &ID3D12Object, what: &'static str, card: bool, bytes: u64) {
     let asked = std::panic::Location::caller();
@@ -226,6 +230,106 @@ pub fn tell(card: (u64, u64)) {
     for (pool, held) in [("card", own), ("small", small)] {
         tracing::info!(target: "d3d12", pool, blocks = held.blocks, under_tenth = held.filled[0], under_quarter = held.filled[1], under_half = held.filled[2], under_three_quarters = held.filled[3], fuller = held.filled[4], largest_free_mib = mib(held.largest.0), largest_free_summed_mib = mib(held.largest.1), with_copies_in_use = held.kinds[0], with_card_levels = held.kinds[1], only_idle_copies = held.kinds[2], held_by_nothing_counted = held.kinds[3], idle_mib = mib(held.bytes[0]), in_use_mib = mib(held.bytes[1]), card_levels_mib = mib(held.bytes[2]), uncounted_mib = mib(held.bytes[3]), levels_in_card_blocks_mib = mib(levels[0]), levels_in_small_blocks_mib = mib(levels[1]), levels_elsewhere_mib = mib(levels[2]), "what holds the texture pool's blocks (RAVANA_CARD_LEDGER)");
     }
+    tell_written();
+}
+
+/// The copies of textures the card writes on one side of the title's alias
+/// pool: how many, their bytes, the title memory their ranges span, the
+/// bytes of the distinct pages shown under them, the bytes of their pages
+/// no view shows, and their twins' bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Side {
+    /// The copies.
+    pub copies: u64,
+    /// Their bytes on the card.
+    pub bytes: u64,
+    /// The title memory their ranges span.
+    pub title: u64,
+    /// The bytes of the distinct pages shown under them, each counted once.
+    pub pages: u64,
+    /// The bytes of their pages no view shows.
+    pub unshown: u64,
+    /// Their twins' bytes.
+    pub twins: u64,
+}
+
+/// The copies of textures the card writes split by the title's alias pool,
+/// with their twins and those an unordered view has named.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Split {
+    /// Those whose title memory lies in the pool.
+    pub pool: Side,
+    /// The rest.
+    pub other: Side,
+    /// The twins and their bytes.
+    pub twins: (u64, u64),
+    /// The twins an unordered view has named and their bytes.
+    pub named: (u64, u64),
+}
+
+/// The 64 KiB the view book counts pages in.
+const PAGE: u64 = 64 << 10;
+
+/// `written` split by the title's alias pool: a copy is in it where
+/// `in_pool` says so of its title range, and `shown` adds to a set the
+/// pages each side's ranges show, giving the bytes of their pages no view
+/// shows, so a page two members share counts once.
+pub fn split(
+    written: &[crate::resource::copies::Written],
+    in_pool: impl Fn(u64, u64) -> bool,
+    mut shown: impl FnMut(u64, u64, &mut HashSet<(u64, u64)>) -> u64,
+) -> Split {
+    let mut split = Split::default();
+    let mut pages = [HashSet::new(), HashSet::new()];
+    for copy in written {
+        let (at, bytes) = copy.title;
+        let member = bytes != 0 && in_pool(at, bytes);
+        let index = usize::from(!member);
+        let side = if member {
+            &mut split.pool
+        } else {
+            &mut split.other
+        };
+        side.copies += 1;
+        side.bytes += copy.bytes;
+        side.title += bytes;
+        side.twins += copy.twins.1;
+        if bytes != 0 {
+            side.unshown += shown(at, bytes, &mut pages[index]);
+        }
+        split.twins.0 += copy.twins.0;
+        split.twins.1 += copy.twins.1;
+        split.named.0 += copy.named.0;
+        split.named.1 += copy.named.1;
+    }
+    let page_bytes = |set: &HashSet<(u64, u64)>| {
+        u64::try_from(set.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(PAGE)
+    };
+    split.pool.pages = page_bytes(&pages[0]);
+    split.other.pages = page_bytes(&pages[1]);
+    split
+}
+
+/// Tells the copies of textures the card writes split by the title's alias
+/// pool ([`split`]), by the reservation holding each one's title memory and
+/// the view book's pages.
+fn tell_written() {
+    let mib = |bytes: u64| bytes >> 20;
+    let written = crate::resource::copies::written();
+    let split = split(
+        &written,
+        |at, bytes| super::census::of(at, bytes, false) == super::census::Class::Pool,
+        |at, bytes, pages| {
+            let (Ok(at), Ok(bytes)) = (usize::try_from(at), usize::try_from(bytes)) else {
+                return 0;
+            };
+            u64::try_from(ravana_watch::views::pages_shown(at, bytes, pages)).unwrap_or(0)
+        },
+    );
+    let (pool, other) = (split.pool, split.other);
+    tracing::info!(target: "d3d12", pool_copies = pool.copies, pool_copies_mib = mib(pool.bytes), pool_title_mib = mib(pool.title), pool_pages_mib = mib(pool.pages), pool_unshown_mib = mib(pool.unshown), pool_twins_mib = mib(pool.twins), other_copies = other.copies, other_copies_mib = mib(other.bytes), other_title_mib = mib(other.title), other_pages_mib = mib(other.pages), other_twins_mib = mib(other.twins), twins = split.twins.0, twins_mib = mib(split.twins.1), twins_named = split.named.0, twins_named_mib = mib(split.named.1), "the copies of textures the card writes, by the title's alias pool: those whose title memory lies in it, with the title memory they span, the distinct pages shown under it and what no page shows, and their twins; the rest; and the twins, with those an unordered view has named (RAVANA_CARD_LEDGER)");
 }
 
 #[cfg(test)]
