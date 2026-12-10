@@ -1087,7 +1087,10 @@ impl Watch {
         picture: Measured<'_>,
         (slot, frame, draws): (usize, u64, u64),
     ) -> Option<usize> {
-        let copy = depth_of(frame).filter(|_| self.open(slot));
+        let site = crate::resource::shared::Refusal::FrameWatch;
+        let copy = depth_of(frame)
+            .filter(|_| self.open(slot))
+            .filter(|copy| !crate::resource::shared::refuses(copy, site));
         let format = copy.as_deref().and_then(|copy| {
             let shape = unsafe { copy.texture().GetDesc() };
             depth_view(copy.format()).filter(|_| shape.SampleDesc.Count == 1)

@@ -3,8 +3,37 @@
 
 use std::collections::HashSet;
 
-use super::{forget, note_view, pages_shown};
+use super::{forget, note_view, pages_shown, sections_shown};
 use crate::quiet::BLOCK;
+
+/// A range across two views tells the section bytes under it a run per
+/// page, from the byte it starts at to the one it ends at, the second
+/// view's runs where it shows its section, and the part past both views
+/// as unshown.
+#[test]
+fn sections_shown_per_page() {
+    let _serial = crate::tests::serial();
+    let section = 0x0091_0002;
+    let first = 0x7f20_0000_0000_usize;
+    note_view(first, 2 * BLOCK, section, 4 * BLOCK as u64);
+    note_view(first + 2 * BLOCK, BLOCK, section, 0);
+    let mut runs = Vec::new();
+    let unshown = sections_shown(first + 100, 3 * BLOCK + 50, &mut runs);
+    let page = BLOCK as u64;
+    assert_eq!(
+        runs,
+        [
+            (section, 4 * page + 100, 5 * page),
+            (section, 5 * page, 6 * page),
+            (section, 0, page)
+        ]
+    );
+    assert_eq!(unshown, 150);
+    forget(first, 3 * BLOCK);
+    runs.clear();
+    assert_eq!(sections_shown(first, BLOCK, &mut runs), BLOCK);
+    assert_eq!(runs, [] as [(u64, u64, u64); 0]);
+}
 
 /// Two views showing one section, the second from the first's second page,
 /// give three pages between them, the page they share once; a range

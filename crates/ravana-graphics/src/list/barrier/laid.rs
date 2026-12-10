@@ -39,6 +39,10 @@ use crate::resource::copies::{self, Ask, PcTexture};
 
 const _: () = assert!(size_of::<TitleTexture>() == size_of::<D3D12_TEXTURE_BARRIER>());
 
+/// A texture barrier's discard flag, `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`:
+/// from no layout, the subresources' compression set up afresh.
+const DISCARD: u32 = 0x1;
+
 /// Whether a layout is unordered access on the PC's direct lists.
 const fn unordered(layout: u32) -> bool {
     matches!(
@@ -61,19 +65,51 @@ pub const fn twin_crossing(from: u32, to: u32) -> Option<bool> {
 
 /// The texture barrier the title's entry `entry` comes to on the laid copy
 /// `copy`, each side as the PC takes it on the copy's flags, its stages and
-/// accesses as [`known_or_any`] has them.
+/// accesses as [`known_or_any`] has them; one taking a copy in the alias
+/// pool's heaps into use from no layout given the discard flag, so its
+/// compression starts afresh rather than from what another copy left in
+/// its memory, behind all work before it, as that memory's last use may be
+/// another copy's, which barriers naming other resources do not order it
+/// after.
 pub fn on_copy(entry: &TitleTexture, copy: &PcTexture) -> TitleTexture {
     let entry = &known_or_any(entry);
     let flags = copy.flags();
     let [before, after] =
         [0, 1].map(|at| layouts::side(entry.layout[at], entry.access[at], entry.sync[at], flags));
+    let taken = taken_into_use(entry, copy);
     TitleTexture {
-        sync: [before.2, after.2],
-        access: [before.1, after.1],
+        sync: [if taken { scopes::SYNC_ALL } else { before.2 }, after.2],
+        access: [if taken { ACCESS_NO_ACCESS } else { before.1 }, after.1],
         layout: [before.0, after.0],
         resource: copy.texture().as_raw().addr(),
         range: entry.range,
-        flags: entry.flags,
+        flags: if taken {
+            entry.flags | DISCARD
+        } else {
+            entry.flags
+        },
+        pad: 0,
+    }
+}
+
+/// Whether `entry` takes `copy`, a copy in the alias pool's heaps, into
+/// use: from no layout to a layout.
+fn taken_into_use(entry: &TitleTexture, copy: &PcTexture) -> bool {
+    copy.shared() && entry.layout[0] == UNDEFINED && entry.layout[1] != UNDEFINED
+}
+
+/// The barrier taking the subresources `range` of `copy`, a copy in the
+/// alias pool's heaps found in `layout`, from no layout to that one with
+/// the discard flag behind all work before it, for a discard of the
+/// title's.
+pub fn discarded(copy: &PcTexture, range: [u32; 6], layout: u32) -> TitleTexture {
+    TitleTexture {
+        sync: [scopes::SYNC_ALL, scopes::SYNC_ALL],
+        access: [ACCESS_NO_ACCESS, scopes::ACCESS_COMMON],
+        layout: [UNDEFINED, layout],
+        resource: copy.texture().as_raw().addr(),
+        range,
+        flags: DISCARD,
         pad: 0,
     }
 }
@@ -120,6 +156,9 @@ pub fn known_or_any(entry: &TitleTexture) -> TitleTexture {
 /// copied there, as one `Barrier` call of global and texture barriers, the
 /// twins of depth copies brought up ahead of and behind it, and the
 /// layouts the texture barriers leave kept by the list for its submission.
+/// A copy in the alias pool's heaps taken into use leaves every copy whose
+/// place overlaps its own, and that the call does not name, in no layout
+/// from there in the list, as the title gave them up.
 /// The title barrier counts get the call recorded, and the texture entries
 /// given as global barriers that were dropped or made full.
 ///
@@ -135,8 +174,15 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
     let mut barriers: Vec<TitleTexture> = Vec::with_capacity(entries.len());
     let mut twins: Vec<(Arc<PcTexture>, bool)> = Vec::new();
     let (mut dropped, mut made_full) = (0, 0);
+    let (mut named, mut taken): (Vec<usize>, Vec<Arc<PcTexture>>) = (Vec::new(), Vec::new());
+    let every = super::with_layouts();
     for entry in entries {
-        let found = unsafe { copies::copy_of(entry.resource, Ask::Make) };
+        let ask = if every || crate::resource::shared::names_texture(entry.resource) {
+            Ask::Make
+        } else {
+            Ask::Peek
+        };
+        let found = unsafe { copies::copy_of(entry.resource, ask) };
         let Some((copy, _)) = found.filter(|(copy, _)| copy.laid().is_some()) else {
             tally(Counted::Globals, 1);
             let (were_dropped, were_full) = (read.dropped, read.full);
@@ -158,6 +204,11 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
             }
         }
         let barrier = on_copy(entry, &copy);
+        named.push(Arc::as_ptr(&copy).addr());
+        if taken_into_use(entry, &copy) {
+            crate::resource::shared::taken_into_use(entry.flags & DISCARD != 0);
+            taken.push(Arc::clone(&copy));
+        }
         host.lay(
             copy,
             barrier.range,
@@ -166,6 +217,7 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
         );
         barriers.push(barrier);
     }
+    give_up(host, &taken, &named);
     tally(
         Counted::Laid,
         u64::try_from(barriers.len()).unwrap_or(u64::MAX),
@@ -185,6 +237,20 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
     for (depth, _) in twins.iter().filter(|(_, into)| *into) {
         tally(Counted::TwinsIn, 1);
         host.twins_at_entry(depth, true);
+    }
+}
+
+/// Leaves on `host` each copy whose place in the alias pool's heaps
+/// overlaps that of one of `taken`, copies the call took into use, in no
+/// layout from there in the list, but those the call names, `named`: the
+/// title gave them up as it took the other into use.
+fn give_up(host: &mut HostList, taken: &[Arc<PcTexture>], named: &[usize]) {
+    for copy in taken {
+        for other in crate::resource::shared::overlapping(copy) {
+            if !named.contains(&Arc::as_ptr(&other).addr()) {
+                host.lay(other, layouts::WHOLE, [UNDEFINED, UNDEFINED], false);
+            }
+        }
     }
 }
 

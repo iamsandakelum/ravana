@@ -96,9 +96,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     left
 }
 
-/// Makes `object` run `then` once the last reference to it goes, through
-/// a tag set as its private data under `key`: whether the object took the
-/// tag, `then` dropped unrun when it did not.
+/// Makes `object`, a resource, heap or other object of the device, run
+/// `then` once the last reference to it goes, through a tag set as its
+/// private data under `key`: whether the object took the tag, `then`
+/// dropped unrun when it did not.
 pub fn hold(object: &ID3D12Object, key: &GUID, then: Then) -> bool {
     let made = Box::into_raw(Box::new(Tag {
         methods: &METHODS,

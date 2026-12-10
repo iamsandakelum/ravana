@@ -77,9 +77,9 @@ fn change(site: Site, bytes: u64, taking: bool) {
     }
 }
 
-/// Counts `object`, a resource or a heap, `bytes` of the card's own memory
-/// when `card`, else of the PC's, under `what` and the line that asked for
-/// it, until its last reference goes.
+/// Counts `object`, a resource or heap of the device, `bytes` of the
+/// card's own memory when `card`, else of the PC's, under `what` and the
+/// line that asked for it, until its last reference goes.
 #[track_caller]
 pub fn hold(object: &ID3D12Object, what: &'static str, card: bool, bytes: u64) {
     let asked = std::panic::Location::caller();

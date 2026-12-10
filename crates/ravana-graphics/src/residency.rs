@@ -283,13 +283,15 @@ pub fn heap_flags(flags: D3D12_HEAP_FLAGS) -> D3D12_HEAP_FLAGS {
 static PLACED_TOLD: AtomicBool = AtomicBool::new(false);
 
 /// Whether `object` is a resource placed in memory Ravana keeps, a buffer
-/// cut from a kept heap or a texture cut from a block: it takes no
-/// residency call or priority of its own, as its heap took them, and the
-/// device is removed for an invalid call when it is given one. Warned of
-/// the first time.
+/// cut from a kept heap, a texture cut from a block or a copy placed in a
+/// heap of the alias pool's: it takes no residency call or priority of its
+/// own, as its heap took them, and the device is removed for an invalid
+/// call when it is given one. Warned of the first time.
 fn placed(object: &ID3D12Pageable) -> bool {
     let placed = object.cast::<ID3D12Resource>().is_ok_and(|resource| {
-        crate::memory::heaps::is_cut(&resource) || crate::resource::pool::pooled(&resource)
+        crate::memory::heaps::is_cut(&resource)
+            || crate::resource::pool::pooled(&resource)
+            || crate::resource::shared::placed(&resource)
     });
     if placed && !PLACED_TOLD.swap(true, Ordering::Relaxed) {
         tracing::warn!(target: "d3d12", "a resource placed in memory Ravana keeps was given a residency call or priority of its own; its heap holds both, so the call is left out");

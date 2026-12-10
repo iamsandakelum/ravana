@@ -23,6 +23,7 @@ pub mod prints;
 pub mod read_backs;
 pub mod release;
 pub mod room;
+pub mod shared;
 pub mod sizes;
 pub mod sources;
 pub mod targets;
