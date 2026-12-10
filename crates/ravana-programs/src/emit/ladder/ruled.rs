@@ -172,12 +172,14 @@ const OWN_BARRIERS: [(u64, u32); 2] =
 /// the card, the seven other cascade and misc renderers and the five misc
 /// renderers of the local lights' shadows; then the two light clusterings,
 /// widened programs of one console wave a group that run faster so on the
-/// card. Eight other programs whose code moves values between lanes by DPP
-/// rows, permlanes and lane reads are left to their own rules: the two ray
-/// bin offsets, the diffusion and density gathers, the water's optical
-/// depth, the BVH fallback of the indirect light, the raster shadows' tile
-/// clear and the shadow masks that sample hair on screen.
-const LANE_PAIRS: [u64; 20] = [
+/// card; then eight programs whose code moves values between lanes by DPP
+/// rows, permlanes and lane reads, each on its own rule with lane pairs
+/// off: the two ray bin offsets, the diffusion and density gathers, the
+/// water's optical depth and the BVH fallback of the indirect light, one
+/// console wave a group; the raster shadows' tile clear, four console
+/// waves a group sharing memory; and the shadow masks that sample hair on
+/// screen, one console wave a group sharing memory.
+const LANE_PAIRS: [u64; 28] = [
     0xF133_E35E_FED2_A48A,
     0x20B7_8EE1_2ECD_B57D,
     0xCE79_E9EB_A7AE_0348,
@@ -198,6 +200,14 @@ const LANE_PAIRS: [u64; 20] = [
     0x56F3_BF2D_9388_E5A7,
     0xD3E5_B737_EA7C_C150,
     0x55D2_BCE9_1EC9_ABCC,
+    0x2809_DB6C_31DE_483D,
+    0x9D1D_228B_02E5_6A96,
+    0xCE23_78E5_E871_1AAD,
+    0x1369_8681_2880_CEAD,
+    0xA929_1095_52CE_1E84,
+    0xF8F7_1293_0C60_6707,
+    0x0C02_8454_B585_43F0,
+    0x2889_C213_28C6_9E58,
 ];
 
 /// The programs whose stripped forms keep the branches they leave out as
@@ -370,14 +380,14 @@ mod tests {
     }
 
     /// The programs that move values between lanes by DPP rows,
-    /// permlanes and lane reads run on their own rules, not two console
-    /// lanes a host thread: the ray bin offsets, the water's optical
-    /// depth, the BVH fallback and the raster shadows' tile clear widened
-    /// first, the density and diffusion gathers widened after their exact
-    /// forms, and the hair shadow masks in the order every other program
-    /// takes.
+    /// permlanes and lane reads run two console lanes a host thread, each
+    /// on its own rule with lane pairs off: the ray bin offsets, the
+    /// water's optical depth, the BVH fallback and the raster shadows'
+    /// tile clear widened first, the density and diffusion gathers widened
+    /// after their exact forms, and the hair shadow masks in the order
+    /// every other program takes.
     #[test]
-    fn lane_crossing_programs_keep_their_own_rules() {
+    fn lane_crossing_programs_run_two_lanes_a_thread() {
         let widened = [
             0x2809_DB6C_31DE_483D,
             0x9D1D_228B_02E5_6A96,
@@ -386,14 +396,14 @@ mod tests {
             0x0C02_8454_B585_43F0,
         ];
         for key in widened {
-            assert!(!lane_paired(key), "{key:016x}");
+            assert!(lane_paired(key), "{key:016x}");
             assert_eq!(ruled(key), Some(Ruled::WaveFirst), "{key:016x}");
         }
         for key in [0x1369_8681_2880_CEAD, 0xCE23_78E5_E871_1AAD] {
-            assert!(!lane_paired(key), "{key:016x}");
+            assert!(lane_paired(key), "{key:016x}");
             assert_eq!(ruled(key), Some(Ruled::AfterExact), "{key:016x}");
         }
-        assert!(!lane_paired(0x2889_C213_28C6_9E58));
+        assert!(lane_paired(0x2889_C213_28C6_9E58));
         assert_eq!(ruled(0x2889_C213_28C6_9E58), None);
     }
 
