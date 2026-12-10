@@ -157,6 +157,20 @@ pub fn note_read(reader: Reader, at: u64, length: u64) {
 static COUNTED_COPIES: std::sync::Mutex<Vec<(u64, u64, std::sync::Weak<Copy>)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// The title ranges, start and length, of the copies made while
+/// allocations were counted that live now, for the ledger's census of the
+/// pool's pages.
+pub fn ranges() -> Vec<(u64, u64)> {
+    let mut copies = COUNTED_COPIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    copies.retain(|(_, _, copy)| copy.strong_count() > 0);
+    copies
+        .iter()
+        .map(|&(start, length, _)| (start, length))
+        .collect()
+}
+
 /// The copies made while allocations were counted that live now, their
 /// bytes, and the bytes of title memory they stand for, each byte once:
 /// as much more as the first is than the last, the buffers over the same

@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use super::{Side, Site, Split, held, short, split, told, totals};
+use super::{Buffers, Side, Site, Split, buffers, held, short, split, told, totals};
 use crate::resource::copies::Written;
 
 /// A file is told from its crate's `src` on, whichever slash the build
@@ -168,4 +168,39 @@ fn written_copies_split_by_the_pool() {
             named: (1, 100),
         }
     );
+}
+
+/// The pool's buffers count each page their ranges show once, a page two
+/// of them show among them, and of those the pages the textures' copies
+/// show too; a buffer of no bytes shows none but is counted.
+#[test]
+fn buffers_count_their_pages_once_beside_the_textures() {
+    let page = 64 << 10;
+    let first = 0x10_0000_0000_u64;
+    let second = first + 0x10_0000;
+    let textures: HashSet<(u64, u64)> = [(7, 0), (7, page)].into_iter().collect();
+    let shown = |at: u64, bytes: u64, pages: &mut HashSet<(u64, u64)>| {
+        assert_ne!(bytes, 0);
+        let firsts = if at == first {
+            [page, 2 * page]
+        } else {
+            [2 * page, 2 * page]
+        };
+        pages.extend(firsts.into_iter().map(|offset| (7, offset)));
+        0
+    };
+    let got = buffers(
+        &[(first, 2 * page), (second, page), (second + page, 0)],
+        &textures,
+        shown,
+    );
+    assert_eq!(
+        got,
+        Buffers {
+            copies: 3,
+            pages: 2 * page,
+            shared: page,
+        }
+    );
+    assert_eq!(buffers(&[], &textures, shown), Buffers::default());
 }

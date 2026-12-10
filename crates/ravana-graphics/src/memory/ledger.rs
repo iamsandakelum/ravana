@@ -17,6 +17,7 @@
 //! view has named.
 
 use std::collections::{BTreeMap, HashSet};
+use std::hash::BuildHasher;
 use std::sync::{Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
@@ -267,8 +268,28 @@ pub struct Split {
     pub named: (u64, u64),
 }
 
+/// The pool's buffers beside the copies of its textures the card writes:
+/// how many, the bytes of the distinct pages their title ranges show, and
+/// of those the bytes of the pages the textures' copies show too.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Buffers {
+    /// The buffers.
+    pub copies: u64,
+    /// The bytes of the distinct pages their title ranges show.
+    pub pages: u64,
+    /// The bytes of those pages the textures' copies show too.
+    pub shared: u64,
+}
+
 /// The 64 KiB the view book counts pages in.
 const PAGE: u64 = 64 << 10;
+
+/// The bytes of `count` pages.
+fn page_bytes(count: usize) -> u64 {
+    u64::try_from(count)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(PAGE)
+}
 
 /// `written` split by the title's alias pool: a copy is in it where
 /// `in_pool` says so of its title range, and `shown` adds to a set the
@@ -277,8 +298,18 @@ const PAGE: u64 = 64 << 10;
 pub fn split(
     written: &[crate::resource::copies::Written],
     in_pool: impl Fn(u64, u64) -> bool,
-    mut shown: impl FnMut(u64, u64, &mut HashSet<(u64, u64)>) -> u64,
+    shown: impl FnMut(u64, u64, &mut HashSet<(u64, u64)>) -> u64,
 ) -> Split {
+    split_with_pages(written, in_pool, shown).0
+}
+
+/// `written` split by the title's alias pool, as [`split`] has it, with the
+/// pages the pool's copies show, each once.
+pub fn split_with_pages(
+    written: &[crate::resource::copies::Written],
+    in_pool: impl Fn(u64, u64) -> bool,
+    mut shown: impl FnMut(u64, u64, &mut HashSet<(u64, u64)>) -> u64,
+) -> (Split, HashSet<(u64, u64)>) {
     let mut split = Split::default();
     let mut pages = [HashSet::new(), HashSet::new()];
     for copy in written {
@@ -302,34 +333,53 @@ pub fn split(
         split.named.0 += copy.named.0;
         split.named.1 += copy.named.1;
     }
-    let page_bytes = |set: &HashSet<(u64, u64)>| {
-        u64::try_from(set.len())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(PAGE)
-    };
-    split.pool.pages = page_bytes(&pages[0]);
-    split.other.pages = page_bytes(&pages[1]);
-    split
+    split.pool.pages = page_bytes(pages[0].len());
+    split.other.pages = page_bytes(pages[1].len());
+    let [pool, _] = pages;
+    (split, pool)
+}
+
+/// The pool's buffers over the title ranges `ranges`, beside `textures`,
+/// the pages the copies of the pool's textures show: `shown` adds to a set
+/// the pages a range shows, so a page two buffers show counts once, and a
+/// range of no bytes shows none.
+pub fn buffers<S: BuildHasher>(
+    ranges: &[(u64, u64)],
+    textures: &HashSet<(u64, u64), S>,
+    mut shown: impl FnMut(u64, u64, &mut HashSet<(u64, u64)>) -> u64,
+) -> Buffers {
+    let mut pages = HashSet::new();
+    for &(at, bytes) in ranges.iter().filter(|&&(_, bytes)| bytes != 0) {
+        shown(at, bytes, &mut pages);
+    }
+    Buffers {
+        copies: u64::try_from(ranges.len()).unwrap_or(u64::MAX),
+        pages: page_bytes(pages.len()),
+        shared: page_bytes(pages.iter().filter(|page| textures.contains(page)).count()),
+    }
 }
 
 /// Tells the copies of textures the card writes split by the title's alias
 /// pool ([`split`]), by the reservation holding each one's title memory and
-/// the view book's pages.
+/// the view book's pages, with the pool's buffers beside them
+/// ([`buffers`]).
 fn tell_written() {
     let mib = |bytes: u64| bytes >> 20;
     let written = crate::resource::copies::written();
-    let split = split(
+    let shown = |at: u64, bytes: u64, pages: &mut HashSet<(u64, u64)>| {
+        let (Ok(at), Ok(bytes)) = (usize::try_from(at), usize::try_from(bytes)) else {
+            return 0;
+        };
+        u64::try_from(ravana_watch::views::pages_shown(at, bytes, pages)).unwrap_or(0)
+    };
+    let (split, pool_pages) = split_with_pages(
         &written,
         |at, bytes| super::census::of(at, bytes, false) == super::census::Class::Pool,
-        |at, bytes, pages| {
-            let (Ok(at), Ok(bytes)) = (usize::try_from(at), usize::try_from(bytes)) else {
-                return 0;
-            };
-            u64::try_from(ravana_watch::views::pages_shown(at, bytes, pages)).unwrap_or(0)
-        },
+        shown,
     );
+    let buffers = buffers(&super::owned::ranges(), &pool_pages, shown);
     let (pool, other) = (split.pool, split.other);
-    tracing::info!(target: "d3d12", pool_copies = pool.copies, pool_copies_mib = mib(pool.bytes), pool_title_mib = mib(pool.title), pool_pages_mib = mib(pool.pages), pool_unshown_mib = mib(pool.unshown), pool_twins_mib = mib(pool.twins), other_copies = other.copies, other_copies_mib = mib(other.bytes), other_title_mib = mib(other.title), other_pages_mib = mib(other.pages), other_twins_mib = mib(other.twins), twins = split.twins.0, twins_mib = mib(split.twins.1), twins_named = split.named.0, twins_named_mib = mib(split.named.1), "the copies of textures the card writes, by the title's alias pool: those whose title memory lies in it, with the title memory they span, the distinct pages shown under it and what no page shows, and their twins; the rest; and the twins, with those an unordered view has named (RAVANA_CARD_LEDGER)");
+    tracing::info!(target: "d3d12", pool_copies = pool.copies, pool_copies_mib = mib(pool.bytes), pool_title_mib = mib(pool.title), pool_pages_mib = mib(pool.pages), pool_unshown_mib = mib(pool.unshown), pool_twins_mib = mib(pool.twins), pool_buffers = buffers.copies, pool_buffer_pages_mib = mib(buffers.pages), pool_pages_both_mib = mib(buffers.shared), other_copies = other.copies, other_copies_mib = mib(other.bytes), other_title_mib = mib(other.title), other_pages_mib = mib(other.pages), other_twins_mib = mib(other.twins), twins = split.twins.0, twins_mib = mib(split.twins.1), twins_named = split.named.0, twins_named_mib = mib(split.named.1), "the copies of textures the card writes, by the title's alias pool: those whose title memory lies in it, with the title memory they span, the distinct pages shown under it and what no page shows, and their twins; the pool's buffers, the distinct pages they show and of those the pages the textures show too; the rest; and the twins, with those an unordered view has named (RAVANA_CARD_LEDGER)");
 }
 
 #[cfg(test)]
