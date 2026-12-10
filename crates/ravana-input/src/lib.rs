@@ -35,6 +35,7 @@ pub mod panels;
 pub mod press;
 mod raw;
 pub mod settings;
+mod sony;
 pub mod trace;
 
 use std::path::PathBuf;

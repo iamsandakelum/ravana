@@ -59,6 +59,7 @@ use crate::panels;
 use crate::press::Schedule;
 use crate::raw;
 use crate::settings::{MenuCursor, Prompts};
+use crate::sony;
 use crate::trace::Trace;
 
 /// How often the thread wakes when nothing reports.
@@ -207,6 +208,7 @@ fn lift() {
 /// Reads the devices for as long as the process runs.
 fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
     lift();
+    sony::start();
     let mut input = Input {
         window: window(),
         schedule: Schedule::asked(),
@@ -770,6 +772,9 @@ fn controllers(slots: &mut [Slot; SLOTS]) -> Pad {
                 gamepad.sThumbRY,
             ],
         ));
+    }
+    if CONNECTED.load(Ordering::Relaxed) == 0 {
+        merged = merged.merged(sony::pad());
     }
     merged
 }
