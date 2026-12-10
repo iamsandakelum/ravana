@@ -134,6 +134,9 @@ pub struct Settings {
     pub hold_time: f32,
     /// How far the walk key lets keys push the left stick, of 1.
     pub walk_scale: f32,
+    /// Whether the game's first-person view is asked for, as the file
+    /// sets it; F7 switches it in between.
+    pub first_person: bool,
     /// The mouse.
     pub mouse: Mouse,
 }
@@ -150,6 +153,7 @@ impl Default for Settings {
             aim: Aim::Hold,
             hold_time: 0.5,
             walk_scale: 0.4,
+            first_person: false,
             mouse: Mouse::default(),
         }
     }
@@ -354,11 +358,13 @@ fn read_setting(
         }),
         "hold_time" => number(key, value, 0.25..=2.0).map(|seconds| settings.hold_time = seconds),
         "walk_scale" => number(key, value, 0.1..=1.0).map(|scale| settings.walk_scale = scale),
+        "first_person" => switch(key, value).map(|on| settings.first_person = on),
         _ => Err(Problem::at(
             span,
             format!(
                 "{key} is not a setting of [controls]; the settings are prompts, menu_cursor, \
-                 view_button, layout, aim, hold_time, walk_scale and the tables mouse and {}",
+                 view_button, layout, aim, hold_time, walk_scale, first_person and the tables \
+                 mouse and {}",
                 layer_names()
             ),
         )),
@@ -599,9 +605,11 @@ mod tests {
         assert_eq!(settings.layout, Layout::Experimental);
         assert_eq!(settings.aim, Aim::Toggle);
         assert!((settings.hold_time - 0.75).abs() < 1e-6);
-        let (walking, problems) = parse("[controls]\nwalk_scale = 0.6\n");
+        let (walking, problems) = parse("[controls]\nwalk_scale = 0.6\nfirst_person = true\n");
         assert_eq!(problems, Vec::new());
         assert!((walking.settings.walk_scale - 0.6).abs() < 1e-6);
+        assert!(walking.settings.first_person);
+        assert!(!super::Settings::default().first_person);
         let (pinned, problems) = parse("[controls]\nprompts = \"playstation\"\n");
         assert_eq!(problems, Vec::new());
         assert_eq!(pinned.settings.prompts, Prompts::PlayStation);

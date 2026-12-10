@@ -267,6 +267,7 @@ impl Input {
         let now = crate::gameinput::now();
         let elapsed = self.started.elapsed();
         let table = bindings::current();
+        crate::view::follow(table.settings().first_person);
         let sony = sony::pad();
         let controllers = controllers(&mut self.slots, sony);
         if self.menu.toggles(&controllers, now) {

@@ -26,6 +26,7 @@ mod copy_back;
 mod cpu;
 mod crash;
 mod exit;
+mod first_person;
 mod graph;
 mod heap;
 mod image;
@@ -423,6 +424,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     camera::install(base, BUILD.get());
     map::install(base, BUILD.get());
     pad_effects::install(base, BUILD.get());
+    first_person::install(base, BUILD.get());
     views::install(base, BUILD.get());
     graph::install(base, BUILD.get());
     shape::install(base, BUILD.get());

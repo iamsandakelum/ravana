@@ -365,6 +365,7 @@ The run panel shows the frame rate, memory, pipelines, streaming and start-up ev
 | <kbd>F2</kbd> | Full panel: frame rate and what limits it, picture settings, GPU, memory, CPU and history graphs |
 | <kbd>F3</kbd> | Extended figures: frame-time breakdown, GPU clock, temperature and power (NVIDIA only), VRAM use, submission thread, uploads, draws and ray-tracing work |
 | <kbd>F4</kbd> | Settings menu. On a controller, press View and Menu together. |
+| <kbd>F7</kbd> | First-person view on or off |
 | <kbd>F9</kbd> | Release or capture the mouse |
 
 These keys never reach the game. Panel text follows Windows' display scaling, and `[overlay] size` adjusts it. <kbd>Alt</kbd>+<kbd>F4</kbd> still closes the game.
@@ -481,6 +482,7 @@ layout = "experimental"   # first controller layout: experimental, standard or e
 aim = "hold"              # or "toggle"
 hold_time = 0.5           # seconds a long press holds its button, 0.25 to 2
 walk_scale = 0.4          # how far the walk key lets the left stick go, 0.1 to 1
+first_person = false      # the game's first-person view; F7 switches it during play
 
 [controls.mouse]
 sensitivity = 4.0         # 0.05 to 100
@@ -506,7 +508,7 @@ handbrake = ["Space"]
 - The situations are `on_foot`, `aiming`, `passenger`, `driving`, `bicycle`, `aircraft`, `swimming`, `parachute`, `melee`, `unknown`, `wheel`, `phone`, `dialog`, `menu`, `map`, `text_entry` and `overlay`. `unknown` applies when Ravana cannot read the game's state. `dialog` applies over the situation beneath on the game's pop-up screens and further pauses, where <kbd>Enter</kbd> or a left click accepts and <kbd>Backspace</kbd> or a right click goes back; every other key does what it does beneath.
 - `aiming`, `passenger`, `swimming`, `parachute`, `melee` and `unknown` inherit changes to `on_foot`. `driving` inherits the `on_foot` actions it shares. `bicycle` and `aircraft` inherit from `driving`, and `map` from `menu`.
 - Swimming, the parachute and melee are not detected yet, so changes to them have no effect for now. The phone's keys apply while its screen shows: <kbd>Enter</kbd> or a left click selects, <kbd>Backspace</kbd>, <kbd>Esc</kbd> or a right click goes back, and the arrows or the wheel move through its lists.
-- Key names follow a US layout, such as `LShift`, `RCtrl`, `Num0`, `PageDown`, `Mouse4` and `WheelUp`. <kbd>F1</kbd> to <kbd>F4</kbd>, <kbd>F9</kbd>, the Windows keys and <kbd>Print Screen</kbd> are reserved for Ravana.
+- Key names follow a US layout, such as `LShift`, `RCtrl`, `Num0`, `PageDown`, `Mouse4` and `WheelUp`. <kbd>F1</kbd> to <kbd>F4</kbd>, <kbd>F7</kbd>, <kbd>F9</kbd>, the Windows keys and <kbd>Print Screen</kbd> are reserved for Ravana.
 - Ravana reports errors with their line and column before the game starts: a key your file uses twice in one situation, a reserved key, a long press on a wheel notch, or <kbd>Enter</kbd> or <kbd>Esc</kbd> reassigned in menus. A file with an error is not applied.
 - A key you bind takes the place of a default that used it in that situation, so new default keys never break your file. The log names each key taken and any action left with none.
 - Edits apply within a second, during play too.
