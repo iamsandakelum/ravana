@@ -3,10 +3,12 @@
 //! the game draws is swapped for the number of a picture of keys: when the
 //! game says which of its inputs the prompt is for and prompts know it,
 //! the key of that input's action, in the action's own situation; else the
-//! key bound to the icon's button in the situation in effect. Otherwise the
-//! number is kept, and the game draws its own. Reading is lock-free and
-//! allocates nothing; a new binding table is answered with a new remap,
-//! built once by whichever game thread first sees it.
+//! key bound to the icon's button in the situation in effect. While a
+//! PlayStation pad is in use, an icon the pad shows its own way is swapped
+//! for the pad's picture. Otherwise the number is kept, and the game draws
+//! its own. Reading is lock-free and allocates nothing; a new binding table
+//! is answered with a new remap, built once by whichever game thread first
+//! sees it.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -42,6 +44,8 @@ pub enum How {
     Input(Layer),
     /// The key bound to the icon's button in the situation in effect.
     Button,
+    /// A PlayStation pad's picture of the icon.
+    PlayStation,
 }
 
 /// The picture a prompt's icon shows, and where it came from.
@@ -57,6 +61,10 @@ pub struct Shown {
 /// The pictures the movie the game holds was spliced with.
 static CATALOGUE: OnceLock<Catalogue> = OnceLock::new();
 
+/// A PlayStation pad's pictures among them, by the game's icon number; 0
+/// where the game's own is kept.
+static PLAYSTATION: OnceLock<Row> = OnceLock::new();
+
 /// The remap in effect; remaps are kept for as long as the game runs, as
 /// a game thread may still read one.
 static ACTIVE: AtomicPtr<Remap> = AtomicPtr::new(std::ptr::null_mut());
@@ -71,6 +79,7 @@ static SERVED: AtomicBool = AtomicBool::new(false);
 /// Keeps `catalogue` as the pictures icons are swapped for; the first one
 /// kept stays.
 pub fn keep(catalogue: Catalogue) {
+    let _ = PLAYSTATION.set(catalogue.playstation());
     let _ = CATALOGUE.set(catalogue);
 }
 
@@ -169,25 +178,45 @@ pub(crate) fn tell_layout(number: i32, input: Option<u32>) {
 }
 
 /// The picture to draw for the game's icon `number` of a prompt for the
-/// game's input named by the hash `input`, when the game says: its
-/// action's key when the action presses the icon's one button, else the
-/// key bound to the button in the situation in effect, else the game's
-/// own.
+/// game's input named by the hash `input`, when the game says: while the
+/// keyboard and mouse are in use, the picture of its keys; while a
+/// PlayStation pad is, the pad's picture of the icon; else, or when there
+/// is none, the game's own.
 #[must_use]
 pub(crate) fn shown(number: i32, input: Option<u32>) -> Shown {
     let kept = Shown {
         number,
         how: How::Game,
     };
-    if !SERVED.load(Ordering::Acquire) || device::current() != Device::Keyboard {
+    if !SERVED.load(Ordering::Acquire) {
         return kept;
     }
     let Some(slot) = usize::try_from(number).ok().filter(|&at| at < NUMBERS) else {
         return kept;
     };
-    let Some(remap) = active() else {
-        return kept;
-    };
+    match device::current() {
+        Device::Keyboard => keyed(number, slot, input),
+        Device::PlayStation => PLAYSTATION
+            .get()
+            .and_then(|row| row.get(slot))
+            .copied()
+            .filter(|&picture| picture != 0)
+            .map(|picture| Shown {
+                number: picture,
+                how: How::PlayStation,
+            }),
+        Device::Controller => None,
+    }
+    .unwrap_or(kept)
+}
+
+/// The picture of keys for the game's icon `number`, at `slot` of a remap
+/// row, of a prompt for the game's input named by the hash `input`: its
+/// action's key when the action presses the icon's one button, else the
+/// key bound to the button in the situation in effect; `None` when the
+/// keys have no picture there.
+fn keyed(number: i32, slot: usize, input: Option<u32>) -> Option<Shown> {
+    let remap = active()?;
     let stack = context::stack_index();
     if let Some(found) = input.and_then(hint::position)
         && let Some(&[control]) = icon::controls(number)
@@ -202,10 +231,10 @@ pub(crate) fn shown(number: i32, input: Option<u32>) -> Shown {
                     .find(|choice| choice.control == control)
             })
     {
-        return Shown {
+        return Some(Shown {
             number: choice.picture,
             how: How::Input(choice.layer),
-        };
+        });
     }
     remap
         .rows
@@ -213,7 +242,7 @@ pub(crate) fn shown(number: i32, input: Option<u32>) -> Shown {
         .and_then(|row| row.get(slot))
         .copied()
         .filter(|&picture| picture != 0)
-        .map_or(kept, |picture| Shown {
+        .map(|picture| Shown {
             number: picture,
             how: How::Button,
         })
@@ -239,7 +268,9 @@ mod tests {
     /// number not a pad icon, and every prompt while a controller is in
     /// use, keep the game's own picture. At the wheel an input prompts do
     /// not know drawn on both sticks pressed shows one picture of E and C
-    /// held together, where a known input's two pictures stay apart.
+    /// held together, where a known input's two pictures stay apart. While
+    /// a PlayStation pad is in use A shows the pad's cross, and a stick's
+    /// directions keep the game's picture.
     #[test]
     fn shows_by_input_then_by_button() {
         let catalogue =
@@ -249,6 +280,7 @@ mod tests {
             catalogue.number(&picture).unwrap()
         };
         let (f, tab, space, enter) = (number("F"), number("Tab"), number("Space"), number("Enter"));
+        let cross = catalogue.number(&Picture::playstation(30)).unwrap();
         keep(catalogue);
         served(true);
         device::publish(Device::Keyboard, 1);
@@ -324,5 +356,14 @@ mod tests {
                 how: How::Game
             }
         );
+        device::publish(Device::PlayStation, 3);
+        assert_eq!(
+            shown(30, entering),
+            Shown {
+                number: cross,
+                how: How::PlayStation
+            }
+        );
+        assert_eq!(shown(17, None).how, How::Game);
     }
 }

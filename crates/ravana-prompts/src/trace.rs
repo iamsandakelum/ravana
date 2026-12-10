@@ -156,12 +156,12 @@ const fn of_the_world(layer: Layer) -> bool {
     matches!(layer.kind(), Kind::Base)
 }
 
-/// Logs the prompt icon `number` of `path`, for the input `input` when
-/// the game named one, shown as `shown`: always when the switch asks and
-/// it was not logged before, and the first few times an action of the
-/// world is shown while the keys follow a menu.
+/// Logs the prompt icon `number` of `path` shown as a picture of keys, for
+/// the input `input` when the game named one, shown as `shown`: always
+/// when the switch asks and it was not logged before, and the first few
+/// times an action of the world is shown while the keys follow a menu.
 pub(crate) fn prompt(path: Path, input: Option<u32>, number: i32, shown: Shown) {
-    if shown.how == How::Game || icon::controls(number).is_none() {
+    if matches!(shown.how, How::Game | How::PlayStation) || icon::controls(number).is_none() {
         return;
     }
     let stack = context::stack_index();
@@ -200,7 +200,7 @@ pub(crate) fn prompt(path: Path, input: Option<u32>, number: i32, shown: Shown) 
     }
     let from = match shown.how {
         How::Input(layer) => format!("the input's action, {}", layer.words()),
-        How::Button | How::Game => String::from("the button"),
+        How::Button | How::Game | How::PlayStation => String::from("the button"),
     };
     let drawn = icon::controls(number).map_or_else(String::new, |controls| {
         controls

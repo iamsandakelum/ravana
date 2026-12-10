@@ -6,7 +6,9 @@
 //! the height of its button letters, and the signs a keyboard prints for
 //! Shift, Enter, Backspace, Tab, Caps Lock and the arrows. Each prompt
 //! shows the key of the game's own action it is for, when the game says
-//! which of its inputs that is, and the key of its button otherwise.
+//! which of its inputs that is, and the key of its button otherwise. While
+//! a PlayStation pad is in use the movie's pictures of its buttons are
+//! shown instead of the game's, drawn in the same style.
 
 pub mod art;
 pub mod catalogue;
@@ -16,6 +18,7 @@ pub mod layout;
 pub mod legend;
 pub mod mouse;
 pub mod outline;
+mod playstation;
 pub mod remap;
 pub mod splice;
 pub mod symbols;

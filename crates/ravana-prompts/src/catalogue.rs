@@ -1,8 +1,10 @@
-//! Every picture the keyboard and mouse may need, numbered after the
-//! game's own icons: one for each set of keys any situation's bindings
-//! give any icon, then one for every single key, so that a key rebound
-//! while the game runs still has its picture. Numbers start at
-//! [`FIRST`], well clear of the game's own, which stop below 60.
+//! Every picture prompts may need, numbered after the game's own icons:
+//! first a PlayStation pad's pictures of the icons it shows its own way,
+//! whose numbers no binding moves; then for the keyboard and mouse one for
+//! each set of keys any situation's bindings give any icon, and one for
+//! every single key, so that a key rebound while the game runs still has
+//! its picture. Numbers start at [`FIRST`], well clear of the game's own,
+//! which stop below 60.
 
 use std::collections::HashMap;
 
@@ -14,6 +16,7 @@ use ravana_input::key::Key;
 use ravana_input::layer::{Layer, Stack};
 
 use crate::art::{Form, Ink, Picture};
+use crate::playstation;
 
 /// The number of the first picture.
 pub const FIRST: i32 = 1000;
@@ -56,11 +59,15 @@ pub struct Catalogue {
 }
 
 impl Catalogue {
-    /// The pictures `table` calls for in every situation, then every single
-    /// key, each drawn by `draw`; a picture `draw` cannot draw is left out.
+    /// A PlayStation pad's pictures, then the pictures `table` calls for in
+    /// every situation, then every single key, each drawn by `draw`; a
+    /// picture `draw` cannot draw is left out.
     #[must_use]
     pub fn new(table: &Table, draw: &dyn Fn(&Picture) -> Option<Ink>) -> Self {
         let mut catalogue = Self::default();
+        for number in playstation::REDRAWN {
+            catalogue.add(Picture::playstation(number), draw);
+        }
         for stack in Stack::all() {
             for number in ICONS {
                 let picture = icon::keys(table, stack, number, Some(Kind::Tap))
@@ -153,6 +160,22 @@ impl Catalogue {
             .collect()
     }
 
+    /// A PlayStation pad's pictures: for each of the game's icon numbers,
+    /// the number of the pad's picture of it, or 0 where the game's own is
+    /// kept.
+    #[must_use]
+    pub(crate) fn playstation(&self) -> Row {
+        let mut row = [0; NUMBERS];
+        for number in playstation::REDRAWN {
+            let found = self.number(&Picture::playstation(number));
+            let slot = usize::try_from(number).ok().and_then(|at| row.get_mut(at));
+            if let (Some(found), Some(slot)) = (found, slot) {
+                *slot = found;
+            }
+        }
+        row
+    }
+
     /// The number of the picture of both sticks' keys under `table` for
     /// each situation, in the order of [`Stack::all`]: 0 where they have
     /// none.
@@ -227,6 +250,7 @@ mod tests {
     use super::{Catalogue, FIRST};
     use crate::art::{self, Ink};
     use crate::layout::tests::Squares;
+    use crate::playstation;
     use ravana_input::action::Control;
     use ravana_input::bindings::Table;
     use ravana_input::hint;
@@ -327,6 +351,25 @@ mod tests {
         );
     }
 
+    /// A PlayStation pad's pictures come first, one for each icon it draws
+    /// its own way, so their numbers do not move with the keys; the icons
+    /// it draws as the game does keep the game's.
+    #[test]
+    fn playstation_pictures_come_first() {
+        let table = Table::build(&Controls::default()).unwrap();
+        let catalogue = Catalogue::new(&table, &draw);
+        let row = catalogue.playstation();
+        for (number, expected) in playstation::REDRAWN.into_iter().zip(FIRST..) {
+            assert_eq!(row[usize::try_from(number).unwrap()], expected, "{number}");
+        }
+        assert_eq!(row[17], 0);
+        assert_eq!(row[58], 0);
+        assert_eq!(
+            catalogue.picture(FIRST),
+            Some(&art::Picture::playstation(playstation::REDRAWN[0]))
+        );
+    }
+
     /// Pictures that cannot be drawn are left out and remap to nothing.
     #[test]
     fn leaves_out_what_cannot_be_drawn() {
@@ -339,5 +382,6 @@ mod tests {
                 .iter()
                 .all(|row| row.iter().all(|&n| n == 0))
         );
+        assert!(catalogue.playstation().iter().all(|&n| n == 0));
     }
 }

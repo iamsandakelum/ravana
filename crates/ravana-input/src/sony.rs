@@ -7,9 +7,10 @@
 //! Bluetooth a pad is first asked for its calibration, which switches it
 //! from its short reports to its full ones. While an XInput pad is
 //! connected these pads are left out, as a remapper may show the same pad
-//! twice. The motors the game runs reach each pad through an output report
-//! of its own, written through a second handle so the reads never hold
-//! the writes up, and the light bar lights when the pad is found.
+//! twice, though their use still tells prompts to show a PlayStation pad's
+//! buttons. The motors the game runs reach each pad through an output
+//! report of its own, written through a second handle so the reads never
+//! hold the writes up, and the light bar lights when the pad is found.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -316,12 +317,13 @@ fn reading(path: &str) -> bool {
 }
 
 /// Every Sony pad read, as one: a button held on any is held, and each
-/// axis is the one pushed furthest.
-pub(crate) fn pad() -> Pad {
-    PADS.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .fold(Pad::default(), |all, &(_, state)| all.merged(state))
+/// axis is the one pushed furthest; none while no Sony pad is read.
+pub(crate) fn pad() -> Option<Pad> {
+    let pads = PADS.lock().unwrap_or_else(PoisonError::into_inner);
+    (!pads.is_empty()).then(|| {
+        pads.iter()
+            .fold(Pad::default(), |all, &(_, state)| all.merged(state))
+    })
 }
 
 /// Starts looking for Sony's pads, once, unless `RAVANA_SONY_PADS=0`.
@@ -674,8 +676,8 @@ mod tests {
         assert_eq!(pad_of(Model::DualShock4, &[0x31; 78], true), None);
     }
 
-    /// Pads read are merged and forgotten when they go; a pad over
-    /// Bluetooth is asked for its full reports by its calibration.
+    /// Pads read are merged, and forgotten when they go, leaving none; a
+    /// pad over Bluetooth is asked for its full reports by its calibration.
     #[test]
     fn merges_and_forgets_pads() {
         let left = Pad {
@@ -691,7 +693,7 @@ mod tests {
         note("one", Some(left));
         note("two", Some(right));
         assert!(reading("one") && reading("two"));
-        let both = pad();
+        let both = pad().unwrap();
         assert_eq!(
             both.buttons & (buttons::A | buttons::B),
             buttons::A | buttons::B
@@ -700,6 +702,7 @@ mod tests {
         note("one", None);
         note("two", None);
         assert!(!reading("one"));
+        assert!(pad().is_none());
         assert_eq!(full_reports(Model::DualSense), (0x05, 41));
         assert_eq!(full_reports(Model::DualShock4), (0x02, 37));
     }

@@ -13,6 +13,7 @@ use crate::layout::{self, Glyphs};
 use crate::legend::{self, Legend, Mouse, SINGLE};
 use crate::mouse;
 use crate::outline::{At, Outline, Rect, round_rect};
+use crate::playstation;
 use crate::symbols;
 
 /// The game's white.
@@ -31,7 +32,7 @@ pub const MIDDLE: At = [32.0, 32.0];
 const LETTER: f64 = 25.65;
 
 /// The ring of the game's own icons.
-const RING: f64 = 3.0;
+pub(crate) const RING: f64 = 3.0;
 
 /// How much of a face's width a legend may take.
 const LEGEND_WIDTH: f64 = 0.86;
@@ -220,6 +221,9 @@ pub enum Form {
     /// The mouse moving, with an arrow for each direction asked for: bits
     /// for up, down, left and right.
     Motion(u8),
+    /// A PlayStation pad's picture of the game's icon of that number,
+    /// with no keys.
+    PlayStation(i32),
 }
 
 /// A picture of a prompt: how its keys stand, and the keys.
@@ -232,6 +236,15 @@ pub struct Picture {
 }
 
 impl Picture {
+    /// A PlayStation pad's picture of the game's icon `number`.
+    #[must_use]
+    pub const fn playstation(number: i32) -> Self {
+        Self {
+            form: Form::PlayStation(number),
+            keys: Vec::new(),
+        }
+    }
+
     /// The picture of icon `number` for `keys`, one for each control it
     /// shows; `None` when no form holds that many keys.
     #[must_use]
@@ -286,12 +299,16 @@ fn motion(glyphs: &dyn Glyphs, ways: u8) -> Option<Ink> {
     Some(ink)
 }
 
-/// `picture` drawn, its legends set in `glyphs`; `None` when a key has no
-/// legend or its form does not hold its keys.
+/// `picture` drawn, its legends set in `glyphs`, a PlayStation pad's as
+/// `playstation::draw` draws it; `None` when a key has no legend, its
+/// form does not hold its keys, or the pad pictures the icon as the game
+/// does.
 #[must_use]
 pub fn draw(glyphs: &dyn Glyphs, picture: &Picture) -> Option<Ink> {
-    if let Form::Motion(ways) = picture.form {
-        return motion(glyphs, ways);
+    match picture.form {
+        Form::Motion(ways) => return motion(glyphs, ways),
+        Form::PlayStation(number) => return playstation::draw(glyphs, number),
+        _ => {}
     }
     let legends = picture
         .keys
@@ -420,8 +437,31 @@ mod tests {
         assert_eq!(ink.fills().len(), 2);
     }
 
-    /// Writes every icon under the default keys in menus, traced, to the
-    /// file `RAVANA_PREVIEW` names, for a look at them without the game.
+    /// `ink`'s fills, traced, as the preview writes them.
+    fn traced(ink: &Ink) -> String {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        for (colour, outlines) in [
+            ("black", &ink.black),
+            ("white", &ink.white),
+            ("grey", &ink.grey),
+        ] {
+            writeln!(text, "fill {colour}").unwrap();
+            for outline in outlines {
+                let points: Vec<String> = outline
+                    .trace(12)
+                    .iter()
+                    .map(|[x, y]| format!("{x:.3},{y:.3}"))
+                    .collect();
+                writeln!(text, "c {}", points.join(" ")).unwrap();
+            }
+        }
+        text
+    }
+
+    /// Writes every icon under the default keys in menus, then a
+    /// PlayStation pad's pictures, traced, to the file `RAVANA_PREVIEW`
+    /// names, for a look at them without the game.
     #[test]
     #[ignore = "writes a file to look at"]
     fn preview() {
@@ -446,21 +486,14 @@ mod tests {
             };
             let names: Vec<&str> = bound.iter().map(|key| key.name()).collect();
             writeln!(text, "icon {number} {}", names.join("+")).unwrap();
-            for (colour, outlines) in [
-                ("black", &ink.black),
-                ("white", &ink.white),
-                ("grey", &ink.grey),
-            ] {
-                writeln!(text, "fill {colour}").unwrap();
-                for outline in outlines {
-                    let points: Vec<String> = outline
-                        .trace(12)
-                        .iter()
-                        .map(|[x, y]| format!("{x:.3},{y:.3}"))
-                        .collect();
-                    writeln!(text, "c {}", points.join(" ")).unwrap();
-                }
-            }
+            text.push_str(&traced(&ink));
+        }
+        for number in crate::playstation::REDRAWN {
+            let Some(ink) = crate::playstation::draw(&font, number) else {
+                continue;
+            };
+            writeln!(text, "icon {number} playstation").unwrap();
+            text.push_str(&traced(&ink));
         }
         std::fs::write(path, text).unwrap();
     }

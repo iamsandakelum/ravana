@@ -10,6 +10,7 @@
 //! down then wait to go up ([`crate::focus`]). What the keys do follows
 //! the situation the game shows; the merged pad goes to the game.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -265,15 +266,17 @@ impl Input {
         let now = crate::gameinput::now();
         let elapsed = self.started.elapsed();
         let table = bindings::current();
-        let controllers = controllers(&mut self.slots);
+        let sony = sony::pad();
+        let controllers = controllers(&mut self.slots, sony);
         if self.menu.toggles(&controllers, now) {
             panels::press(MENU_KEY);
         }
         let open = menu::open();
         let scripted = self.schedule.pad(elapsed);
         self.device_tracker(table);
+        let sony = sony.filter(|_| playstation_prompts());
         if let Some(device) = &mut self.device
-            && device.controller(&controllers.merged(scripted), now)
+            && device.controller(&controllers.merged(scripted), sony.as_ref(), now)
         {
             self.trace.device(device.current(), device.generation());
         }
@@ -498,9 +501,11 @@ impl Input {
         let pinned = match std::env::var("RAVANA_PROMPTS").ok().as_deref() {
             Some("keyboard") => Some(Device::Keyboard),
             Some("controller") => Some(Device::Controller),
+            Some("playstation") => Some(Device::PlayStation),
             _ => match table.settings().prompts {
                 Prompts::Keyboard => Some(Device::Keyboard),
                 Prompts::Controller => Some(Device::Controller),
+                Prompts::PlayStation => Some(Device::PlayStation),
                 Prompts::Auto => None,
             },
         };
@@ -511,7 +516,7 @@ impl Input {
         };
         let tracker = device::Tracker::new(start, pinned);
         device::publish(tracker.current(), 0);
-        tracing::info!(target: "input", device = ?tracker.current(), pinned = pinned.is_some(), "prompts show");
+        tracing::info!(target: "input", device = ?tracker.current(), pinned = pinned.is_some(), playstation = playstation_prompts(), "prompts show");
         self.device = Some(tracker);
     }
 
@@ -736,9 +741,18 @@ struct Slot {
     next_probe: Option<Instant>,
 }
 
-/// The connected controllers' pads, merged; arrivals and departures are
-/// logged.
-fn controllers(slots: &mut [Slot; SLOTS]) -> Pad {
+/// Whether a Sony pad's use shows a PlayStation pad's buttons, unless
+/// `RAVANA_PLAYSTATION_PROMPTS=0`.
+fn playstation_prompts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("RAVANA_PLAYSTATION_PROMPTS").is_none_or(|value| value != "0")
+    })
+}
+
+/// The connected controllers' pads, merged, with Sony's pads, `sony`,
+/// while no XInput pad is connected; arrivals and departures are logged.
+fn controllers(slots: &mut [Slot; SLOTS], sony: Option<Pad>) -> Pad {
     let now = Instant::now();
     let mut merged = Pad::default();
     for (index, slot) in (0_u32..).zip(slots.iter_mut()) {
@@ -773,8 +787,10 @@ fn controllers(slots: &mut [Slot; SLOTS]) -> Pad {
             ],
         ));
     }
-    if CONNECTED.load(Ordering::Relaxed) == 0 {
-        merged = merged.merged(sony::pad());
+    if CONNECTED.load(Ordering::Relaxed) == 0
+        && let Some(sony) = sony
+    {
+        merged = merged.merged(sony);
     }
     merged
 }
