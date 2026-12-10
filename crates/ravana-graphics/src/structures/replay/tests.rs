@@ -4,7 +4,9 @@
 //! card is lost; with names resolved as the work is recorded, as before,
 //! the same work reads structures not built yet.
 
-use super::super::frozen;
+use std::time::Duration;
+
+use super::super::{frozen, timing};
 use super::{Found, Mode, RUNS, Replay, Sending, Watch, meshes, on_the_card, stretch};
 
 /// The runs' sending: each neighbouring pair of a frame's lists swapped by
@@ -18,17 +20,20 @@ const AS_RUN: Sending = Sending {
 };
 
 /// Each lost run replayed in `mode`, its frames sent as the runs sent
-/// theirs, with what it found, by the run's name; none without a card that
-/// answers DXR 1.1.
+/// theirs, with what it found, by the run's name; where `slow`, after work
+/// measured slow taught the budget an eightfold ratio and halved its share
+/// for ten seconds, as heavy load on the card leaves it; none without a
+/// card that answers DXR 1.1.
 #[expect(
     clippy::print_stderr,
     reason = "the replays tell what each found, for the report of the proof"
 )]
-fn replayed(mode: Mode) -> Option<Vec<(&'static str, Found)>> {
+fn replayed(mode: Mode, slow: bool) -> Option<Vec<(&'static str, Found)>> {
     let meshes = meshes(7, 48, 0);
     let mut found = Vec::new();
     for (seed, (name, stretches)) in (1_u64..).zip(RUNS) {
         let outcome = on_the_card(mode, |host| {
+            let _taught = slow.then(|| timing::Lesson::new(8_000, Some(Duration::from_secs(10))));
             Replay::new(host, (mode, AS_RUN), (&meshes, 0), seed).run(stretches)
         })?;
         match outcome {
@@ -49,7 +54,7 @@ fn replayed(mode: Mode) -> Option<Vec<(&'static str, Found)>> {
 /// 250 ms are told, as other processes' work on the card counts in them.
 #[test]
 fn lost_runs_replayed_never_read_unbuilt_on_the_card() {
-    let Some(found) = replayed(Mode::Ordered) else {
+    let Some(found) = replayed(Mode::Ordered, false) else {
         return;
     };
     for (name, found) in found {
@@ -69,7 +74,7 @@ fn lost_runs_replayed_never_read_unbuilt_on_the_card() {
 /// none of it may run on the card.
 #[test]
 fn lost_runs_replayed_unordered_read_unbuilt() {
-    let Some(found) = replayed(Mode::UnorderedJudged) else {
+    let Some(found) = replayed(Mode::UnorderedJudged, false) else {
         return;
     };
     for ((name, found), (_, stretches)) in found.into_iter().zip(RUNS) {
@@ -80,12 +85,34 @@ fn lost_runs_replayed_unordered_read_unbuilt() {
     }
 }
 
+/// The replays judged by their ledger find the same, lists, reads of
+/// structures not built and builds held alike, after work measured slow
+/// taught the budget an eightfold ratio and halved its share, as heavy
+/// load on the card leaves it: they weigh their builds by the estimates
+/// alone.
+#[test]
+fn lost_runs_judged_alike_after_slow_work() {
+    let (Some(untaught), Some(taught)) = (
+        replayed(Mode::UnorderedJudged, false),
+        replayed(Mode::UnorderedJudged, true),
+    ) else {
+        return;
+    };
+    let alike = |found: &[(&'static str, Found)]| -> Vec<(&'static str, u32, u32, u64)> {
+        found
+            .iter()
+            .map(|(name, found)| (*name, found.lists, found.unbuilt_reads, found.held))
+            .collect()
+    };
+    assert_eq!(alike(&untaught), alike(&taught));
+}
+
 /// On the card, the runs' builds and top levels with names resolved as
 /// recorded name bottom levels the card had not built yet in its order,
 /// which its stamps keep it from reading, and lose no card.
 #[test]
 fn lost_runs_replayed_unordered_name_unbuilt_on_the_card() {
-    let Some(found) = replayed(Mode::UnorderedOnCard) else {
+    let Some(found) = replayed(Mode::UnorderedOnCard, false) else {
         return;
     };
     let named: u32 = found
