@@ -290,7 +290,7 @@ pub fn samplers_marked() -> bool {
 
 /// Notes for this thread whether the library `held` the pipeline it was
 /// last asked for.
-fn note_held(held: bool) {
+fn remember_held(held: bool) {
     HELD.with(|cell| cell.set(Some(held)));
 }
 
@@ -461,7 +461,7 @@ impl Library {
     ) -> windows::core::Result<ID3D12PipelineState> {
         if samplers_marked() {
             self.made.fetch_add(1, Ordering::Relaxed);
-            note_held(false);
+            remember_held(false);
             return unsafe { device.CreatePipelineState(stream) };
         }
         let wide = HSTRING::from(name);
@@ -477,7 +477,7 @@ impl Library {
         let short: String = name.chars().take(16).collect();
         if let Ok(pipeline) = loaded {
             self.loaded.fetch_add(1, Ordering::Relaxed);
-            note_held(true);
+            remember_held(true);
             crate::failure::note(format!(
                 "the pipeline library loaded {short} in {:.1} ms",
                 started.elapsed().as_secs_f64() * 1000.0
@@ -489,7 +489,7 @@ impl Library {
         }
         let made: ID3D12PipelineState = unsafe { device.CreatePipelineState(stream) }?;
         self.made.fetch_add(1, Ordering::Relaxed);
-        note_held(false);
+        remember_held(false);
         crate::failure::note(format!(
             "the pipeline library made {short} in {:.1} ms, not holding it",
             started.elapsed().as_secs_f64() * 1000.0
@@ -668,8 +668,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        FOLDER, Gate, big, marked, name, note_held, numbered, samplers_marked, save_interval_for,
-        short_of_memory, take_held, tidy,
+        FOLDER, Gate, big, marked, name, numbered, remember_held, samplers_marked,
+        save_interval_for, short_of_memory, take_held, tidy,
     };
 
     /// A thread takes what the library said of its last pipeline once, and
@@ -678,8 +678,8 @@ mod tests {
     fn a_thread_takes_the_library_word_once() {
         let taken = std::thread::spawn(|| {
             let before = take_held();
-            note_held(false);
-            note_held(true);
+            remember_held(false);
+            remember_held(true);
             (before, take_held(), take_held())
         })
         .join()
