@@ -7,7 +7,7 @@ use crate::action::Control;
 use crate::context::Micros;
 use crate::layer::Layer;
 use crate::pad::Pad;
-use crate::settings::Mouse;
+use crate::settings::{Mouse, MouseIn};
 
 /// The speed that pushes a stick fully at sensitivity 1, in counts a
 /// second: at the default 4, 600 counts a second, a slow sweep.
@@ -123,6 +123,20 @@ impl Look {
     pub(crate) fn upright(self, (dx, dy): (f32, f32)) -> (f32, f32) {
         if self.invert_y { (dx, dy) } else { (dx, -dy) }
     }
+}
+
+/// Whether the mouse drives the left stick on the base layer `layer`
+/// rather than the camera: in the pilot's seat when `mouse` flies, at the
+/// wheel when it steers, and in neither while a free-look key is held,
+/// `looking`.
+#[must_use]
+pub(crate) fn steers(mouse: &Mouse, layer: Layer, looking: bool) -> bool {
+    let moves = match layer {
+        Layer::Aircraft => mouse.flight,
+        Layer::Driving => mouse.steering,
+        _ => MouseIn::Camera,
+    };
+    moves == MouseIn::Stick && !looking
 }
 
 /// How far `pad` pulls the trigger `trigger`: the right one's pull for
@@ -251,12 +265,12 @@ fn counts_f32(counts: i32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Look, Pointer, Speed, Wheel, aims, pull};
+    use super::{Look, Pointer, Speed, Wheel, aims, pull, steers};
     use crate::action::Control;
     use crate::context::Micros;
     use crate::layer::Layer;
     use crate::pad::Pad;
-    use crate::settings::Mouse;
+    use crate::settings::{Mouse, MouseIn};
 
     /// The input thread's step, 4 ms.
     const STEP: Micros = 4_000;
@@ -475,5 +489,22 @@ mod tests {
         };
         assert!((pull(&pad, Control::RightTrigger) - 0.75).abs() < f32::EPSILON);
         assert!((pull(&pad, Control::LeftTrigger) - 0.25).abs() < f32::EPSILON);
+    }
+
+    /// The mouse flies in the pilot's seat and steers at the wheel only
+    /// when set to, nowhere else, and a free-look key gives it back to the
+    /// camera.
+    #[test]
+    fn flies_and_steers_when_set() {
+        let mut mouse = Mouse::default();
+        assert!(!steers(&mouse, Layer::Aircraft, false));
+        mouse.flight = MouseIn::Stick;
+        assert!(steers(&mouse, Layer::Aircraft, false));
+        assert!(!steers(&mouse, Layer::Aircraft, true));
+        assert!(!steers(&mouse, Layer::Driving, false));
+        mouse.steering = MouseIn::Stick;
+        assert!(steers(&mouse, Layer::Driving, false));
+        assert!(!steers(&mouse, Layer::OnFoot, false));
+        assert!(!steers(&mouse, Layer::Passenger, false));
     }
 }

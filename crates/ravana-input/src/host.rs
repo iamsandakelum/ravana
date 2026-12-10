@@ -613,6 +613,12 @@ impl Input {
     ) {
         let mouse = table.settings().mouse;
         let wheel = matches!(context.stack, Stack::Base(_, Some(Layer::Wheel)));
+        let steering = match context.stack {
+            Stack::Base(base, overlay) if overlay != Some(Layer::Wheel) && !context.soft_menu => {
+                motion::steers(&mouse, base, self.mapper.free_look())
+            }
+            _ => false,
+        };
         if wheel != self.wheel_up {
             self.pointer.reset();
             self.wheel_up = wheel;
@@ -624,7 +630,11 @@ impl Input {
             }
             Stack::Base(base, _) if !context.soft_menu => {
                 let look = Look::new(&mouse, base, aiming);
-                if camera::takes(now) {
+                if steering {
+                    camera::clear();
+                    let read = crate::gameinput::delivery().at;
+                    self.speed.step(motion, now, read, look)
+                } else if camera::takes(now) {
                     self.speed.reset();
                     camera::feed(motion, look, (base, &mouse), now);
                     (0.0, 0.0)
@@ -647,7 +657,8 @@ impl Input {
             }
         };
         let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
-        let (stick_x, stick_y) = match looks_with {
+        let driven = if steering { Stick::Left } else { looks_with };
+        let (stick_x, stick_y) = match driven {
             Stick::Left => (&mut keys.left_x, &mut keys.left_y),
             Stick::Right => (&mut keys.right_x, &mut keys.right_y),
         };

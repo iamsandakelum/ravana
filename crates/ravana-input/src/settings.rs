@@ -26,6 +26,17 @@ pub enum Prompts {
     PlayStation,
 }
 
+/// What the mouse moves in a seat it can fly or steer from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouseIn {
+    /// The camera, as in every other seat.
+    #[default]
+    Camera,
+    /// The left stick: the mouse flies or steers, and the free-look key
+    /// hands it back to the camera while held.
+    Stick,
+}
+
 /// What the mouse's pointer does in menus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MenuCursor {
@@ -78,6 +89,10 @@ pub struct Mouse {
     pub recentre_after: f32,
     /// How fast the mouse moves the wheels' pointer.
     pub wheel_cursor: f32,
+    /// What the mouse moves in the pilot's seat.
+    pub flight: MouseIn,
+    /// What the mouse moves at the wheel.
+    pub steering: MouseIn,
 }
 
 impl Default for Mouse {
@@ -92,6 +107,8 @@ impl Default for Mouse {
             recentre: Recentre::AfterIdle,
             recentre_after: 1.5,
             wheel_cursor: 1.0,
+            flight: MouseIn::Camera,
+            steering: MouseIn::Camera,
         }
     }
 }
@@ -397,6 +414,18 @@ fn switch(key: &str, value: &Spanned<DeValue<'_>>) -> Result<bool, Problem> {
         .ok_or_else(|| Problem::at(value.span(), format!("{key} is true or false")))
 }
 
+/// What the mouse moves, as `value` says for `key`.
+fn mouse_in(key: &str, value: &Spanned<DeValue<'_>>) -> Result<MouseIn, Problem> {
+    match value.get_ref().as_str() {
+        Some("camera") => Ok(MouseIn::Camera),
+        Some("stick") => Ok(MouseIn::Stick),
+        _ => Err(Problem::at(
+            value.span(),
+            format!("{key} is one of camera, stick"),
+        )),
+    }
+}
+
 /// Reads `[controls.mouse]` into `mouse`.
 fn read_mouse(value: &Spanned<DeValue<'_>>, mouse: &mut Mouse, problems: &mut Vec<Problem>) {
     let Some(table) = value.get_ref().as_table() else {
@@ -413,6 +442,8 @@ fn read_mouse(value: &Spanned<DeValue<'_>>, mouse: &mut Mouse, problems: &mut Ve
             "recentre_after" => number(key, value, 0.0..=30.0).map(|n| mouse.recentre_after = n),
             "invert_y" => switch(key, value).map(|on| mouse.invert_y = on),
             "zoom_slows" => switch(key, value).map(|on| mouse.zoom_slows = on),
+            "flight" => mouse_in(key, value).map(|moves| mouse.flight = moves),
+            "steering" => mouse_in(key, value).map(|moves| mouse.steering = moves),
             "recentre" => match value.get_ref().as_str() {
                 Some("never") => {
                     mouse.recentre = Recentre::Never;
@@ -436,7 +467,7 @@ fn read_mouse(value: &Spanned<DeValue<'_>>, mouse: &mut Mouse, problems: &mut Ve
                 format!(
                     "{key} is not a setting of [controls.mouse]; the settings are \
                      sensitivity, aiming, vehicles, invert_y, zoom_slows, recentre, \
-                     recentre_after and wheel_cursor"
+                     recentre_after, wheel_cursor, flight and steering"
                 ),
             )),
         };
@@ -548,7 +579,7 @@ fn distance(a: &str, b: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Aim, Problem, Prompts, Recentre, closest, parse};
+    use super::{Aim, MouseIn, Problem, Prompts, Recentre, closest, parse};
     use crate::key::Key;
     use crate::layer::{Layer, ViewButton};
     use crate::layout::Layout;
@@ -574,6 +605,14 @@ mod tests {
         let (pinned, problems) = parse("[controls]\nprompts = \"playstation\"\n");
         assert_eq!(problems, Vec::new());
         assert_eq!(pinned.settings.prompts, Prompts::PlayStation);
+        let (flying, problems) =
+            parse("[controls.mouse]\nflight = \"stick\"\nsteering = \"camera\"\n");
+        assert_eq!(problems, Vec::new());
+        assert_eq!(flying.settings.mouse.flight, MouseIn::Stick);
+        assert_eq!(flying.settings.mouse.steering, MouseIn::Camera);
+        assert_eq!(super::Mouse::default().flight, MouseIn::Camera);
+        let (_, problems) = parse("[controls.mouse]\nsteering = \"wheel\"\n");
+        assert_eq!(problems.len(), 1);
         assert!((super::Settings::default().walk_scale - 0.4).abs() < 1e-6);
         assert!((settings.mouse.sensitivity - 2.0).abs() < 1e-6);
         assert!(settings.mouse.invert_y);

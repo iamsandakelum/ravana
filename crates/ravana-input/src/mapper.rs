@@ -243,6 +243,8 @@ pub struct Mapper {
     /// Whether the next step lets go of every control no key holds at
     /// once, the window having lost the keyboard and mouse.
     at_once: bool,
+    /// Whether a free-look key was held at the last step.
+    free_look: bool,
 }
 
 impl Default for Mapper {
@@ -257,6 +259,7 @@ impl Default for Mapper {
             fired: None,
             presses: 0,
             at_once: false,
+            free_look: false,
         }
     }
 }
@@ -342,6 +345,7 @@ impl Mapper {
         let mut reached = [false; CONTROLS];
         let mut sticks = [Pushes::default(); 2];
         let mut walk = false;
+        let mut free_look = false;
         for (index, state) in self.keys.iter().enumerate() {
             if !state.down || state.arms_at.is_some() {
                 continue;
@@ -369,6 +373,7 @@ impl Mapper {
                     }
                 }
                 Some(Output::Walk) => walk = true,
+                Some(Output::FreeLook) => free_look = true,
                 Some(Output::Sticks) => {
                     for stick in BOTH_STICKS {
                         held[stick.index()] = true;
@@ -378,6 +383,7 @@ impl Mapper {
                 _ => {}
             }
         }
+        self.free_look = free_look;
         if BOTH_STICKS.iter().all(|stick| reached[stick.index()]) {
             for stick in BOTH_STICKS {
                 held[stick.index()] = true;
@@ -516,7 +522,7 @@ impl Mapper {
                     self.pressers[stick.index()].owe(now);
                 }
             }
-            Output::Axis(_) | Output::Walk | Output::Nothing => {}
+            Output::Axis(_) | Output::Walk | Output::FreeLook | Output::Nothing => {}
         }
     }
 
@@ -579,6 +585,12 @@ impl Mapper {
             return;
         };
         self.pressers[control.index()].owe(now);
+    }
+
+    /// Whether a free-look key was held at the last step.
+    #[must_use]
+    pub(crate) const fn free_look(&self) -> bool {
+        self.free_look
     }
 
     /// Lets go of every key, as when the window loses the focus; a long

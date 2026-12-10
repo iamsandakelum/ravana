@@ -235,6 +235,8 @@ pub enum Target {
     Walk,
     /// Presses both sticks at once, as the special ability asks.
     Sticks,
+    /// Hands the mouse back to the camera while it flies or steers.
+    FreeLook,
     /// Nothing: its keys are swallowed.
     Nothing,
 }
@@ -245,7 +247,7 @@ impl Target {
     pub const fn control(self) -> Option<Control> {
         match self {
             Self::Press(control, _) | Self::Axis(control) => Some(control),
-            Self::Walk | Self::Sticks | Self::Nothing => None,
+            Self::Walk | Self::Sticks | Self::FreeLook | Self::Nothing => None,
         }
     }
 }

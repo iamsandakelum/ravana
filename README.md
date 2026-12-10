@@ -421,6 +421,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 - Keys follow the situation: on foot, driving, flying or in menus. Each maps to one of the game's own actions, so taps and holds behave like the controller buttons.
 - On-screen prompts show your keys in the game's icon style. They switch to controller buttons as soon as you use a controller, and to PlayStation buttons when that controller is a DualSense or DualShock 4. `RAVANA_PLAYSTATION_PROMPTS=0` keeps the Xbox buttons.
 - The mouse pushes the right stick, so the game's stick puzzles answer to it, and in menus it scrolls and turns previews. `RAVANA_MOUSE_CAMERA=1` makes it turn the camera one to one instead.
+- The mouse can fly in the pilot's seat and steer at the wheel instead of turning the camera. Set `flight = "stick"` or `steering = "stick"` under `[controls.mouse]`. While it flies or steers, hold <kbd>Mouse4</kbd> or <kbd>Right Alt</kbd> to look around.
 - In menus, <kbd>Enter</kbd> or a left click accepts, <kbd>Esc</kbd>, <kbd>Backspace</kbd> or a right click goes back, and the wheel scrolls. Menus have no hover pointer yet.
 - When the game asks for text, such as a name, a box shows over the picture. Type it and press <kbd>Enter</kbd>, or <kbd>Esc</kbd> to back out. `RAVANA_TEXT_ENTRY=0` takes the game's suggestion instead.
 - On the full map the map's own cursor follows the mouse, and the Windows pointer is hidden. A left click selects what is under the cursor, a left or middle drag pans the map, and the wheel zooms around the pointer. A right click or <kbd>M</kbd> goes back and closes the map, and the side buttons switch tabs. `RAVANA_MAP_MOUSE=0` turns this off.
@@ -490,6 +491,8 @@ zoom_slows = true         # the game's zoom slows the mouse
 recentre = "after_idle"   # when a vehicle camera swings back: after_idle, never or always
 recentre_after = 1.5      # idle seconds before it swings back, 0 to 30
 wheel_cursor = 1.0        # pointer speed on the weapon and radio wheels, 0.05 to 20
+flight = "camera"         # or "stick": the mouse flies in the pilot's seat
+steering = "camera"       # or "stick": the mouse steers at the wheel
 
 [controls.on_foot]
 jump = ["Space", "Mouse4"]

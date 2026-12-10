@@ -31,6 +31,9 @@ pub enum Output {
     Walk,
     /// Presses both sticks while the key is held, at least a frame.
     Sticks,
+    /// Hands the mouse back to the camera while held, where it flies or
+    /// steers.
+    FreeLook,
     /// Nothing: the key is swallowed.
     Nothing,
 }
@@ -55,7 +58,7 @@ impl Output {
             | Self::Tap(control)
             | Self::HoldOnly(control)
             | Self::Axis(control) => Some(control),
-            Self::Walk | Self::Sticks | Self::Nothing => None,
+            Self::Walk | Self::Sticks | Self::FreeLook | Self::Nothing => None,
         }
     }
 }
@@ -770,6 +773,7 @@ fn outputs_of(
             Target::Axis(control) => Output::Axis(control),
             Target::Walk => Output::Walk,
             Target::Sticks => Output::Sticks,
+            Target::FreeLook => Output::FreeLook,
             Target::Nothing => Output::Nothing,
         };
         if key.is_wheel() && matches!(output, Output::HoldOnly(_)) {
