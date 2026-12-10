@@ -4,10 +4,10 @@
 //! direction picks the slot.
 
 use crate::action::Control;
-use crate::context::Micros;
-use crate::layer::Layer;
+use crate::context::{Context, Micros};
+use crate::layer::{Layer, Stack};
 use crate::pad::Pad;
-use crate::settings::{Mouse, MouseIn};
+use crate::settings::{Mouse, MouseIn, UnarmedClick};
 
 /// The speed that pushes a stick fully at sensitivity 1, in counts a
 /// second: at the default 4, 600 counts a second, a slow sweep.
@@ -139,6 +139,17 @@ pub(crate) fn steers(mouse: &Mouse, layer: Layer, looking: bool) -> bool {
     moves == MouseIn::Stick && !looking
 }
 
+/// Whether a held left button also punches: `mouse` asking for it, on foot
+/// with nothing over it and no soft menu, `context`, and the hands known
+/// to be empty, `unarmed`; never while a weapon is in hand or unread.
+#[must_use]
+pub(crate) fn punches(mouse: &Mouse, context: Context, unarmed: Option<bool>) -> bool {
+    mouse.unarmed_click == UnarmedClick::Melee
+        && context.stack == Stack::Base(Layer::OnFoot, None)
+        && !context.soft_menu
+        && unarmed == Some(true)
+}
+
 /// How far `pad` pulls the trigger `trigger`: the right one's pull for
 /// the right trigger, the left one's for any other.
 pub(crate) const fn pull(pad: &Pad, trigger: Control) -> f32 {
@@ -265,11 +276,14 @@ fn counts_f32(counts: i32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Look, Pointer, Speed, Wheel, aims, pull, steers};
+    use super::{Look, Pointer, Speed, Wheel, aims, pull, punches, steers};
     use crate::action::Control;
+    use crate::context::Context;
     use crate::context::Micros;
     use crate::layer::Layer;
+    use crate::layer::Stack;
     use crate::pad::Pad;
+    use crate::settings::UnarmedClick;
     use crate::settings::{Mouse, MouseIn};
 
     /// The input thread's step, 4 ms.
@@ -506,5 +520,33 @@ mod tests {
         assert!(steers(&mouse, Layer::Driving, false));
         assert!(!steers(&mouse, Layer::OnFoot, false));
         assert!(!steers(&mouse, Layer::Passenger, false));
+    }
+
+    /// The left button punches on foot with empty hands only, not with a
+    /// weapon, an unread weapon, the wheel open, in a vehicle or when the
+    /// setting says it only attacks.
+    #[test]
+    fn punches_with_empty_hands_on_foot() {
+        let mut mouse = Mouse::default();
+        let at = |stack| Context {
+            stack,
+            soft_menu: false,
+        };
+        let on_foot = at(Stack::Base(Layer::OnFoot, None));
+        assert!(punches(&mouse, on_foot, Some(true)));
+        assert!(!punches(&mouse, on_foot, Some(false)));
+        assert!(!punches(&mouse, on_foot, None));
+        assert!(!punches(
+            &mouse,
+            at(Stack::Base(Layer::OnFoot, Some(Layer::Wheel))),
+            Some(true)
+        ));
+        assert!(!punches(
+            &mouse,
+            at(Stack::Base(Layer::Driving, None)),
+            Some(true)
+        ));
+        mouse.unarmed_click = UnarmedClick::Attack;
+        assert!(!punches(&mouse, on_foot, Some(true)));
     }
 }

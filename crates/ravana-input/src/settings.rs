@@ -37,6 +37,16 @@ pub enum MouseIn {
     Stick,
 }
 
+/// What the left button does on foot with empty hands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnarmedClick {
+    /// It punches: the melee action's button is pressed with it.
+    #[default]
+    Melee,
+    /// It only attacks, as with a weapon.
+    Attack,
+}
+
 /// What the mouse's pointer does in menus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MenuCursor {
@@ -93,6 +103,8 @@ pub struct Mouse {
     pub flight: MouseIn,
     /// What the mouse moves at the wheel.
     pub steering: MouseIn,
+    /// What the left button does on foot with empty hands.
+    pub unarmed_click: UnarmedClick,
 }
 
 impl Default for Mouse {
@@ -109,6 +121,7 @@ impl Default for Mouse {
             wheel_cursor: 1.0,
             flight: MouseIn::Camera,
             steering: MouseIn::Camera,
+            unarmed_click: UnarmedClick::Melee,
         }
     }
 }
@@ -450,6 +463,20 @@ fn read_mouse(value: &Spanned<DeValue<'_>>, mouse: &mut Mouse, problems: &mut Ve
             "zoom_slows" => switch(key, value).map(|on| mouse.zoom_slows = on),
             "flight" => mouse_in(key, value).map(|moves| mouse.flight = moves),
             "steering" => mouse_in(key, value).map(|moves| mouse.steering = moves),
+            "unarmed_click" => match value.get_ref().as_str() {
+                Some("melee") => {
+                    mouse.unarmed_click = UnarmedClick::Melee;
+                    Ok(())
+                }
+                Some("attack") => {
+                    mouse.unarmed_click = UnarmedClick::Attack;
+                    Ok(())
+                }
+                _ => Err(Problem::at(
+                    value.span(),
+                    "unarmed_click is one of melee, attack",
+                )),
+            },
             "recentre" => match value.get_ref().as_str() {
                 Some("never") => {
                     mouse.recentre = Recentre::Never;
@@ -473,7 +500,7 @@ fn read_mouse(value: &Spanned<DeValue<'_>>, mouse: &mut Mouse, problems: &mut Ve
                 format!(
                     "{key} is not a setting of [controls.mouse]; the settings are \
                      sensitivity, aiming, vehicles, invert_y, zoom_slows, recentre, \
-                     recentre_after, wheel_cursor, flight and steering"
+                     recentre_after, wheel_cursor, flight, steering and unarmed_click"
                 ),
             )),
         };
@@ -585,7 +612,7 @@ fn distance(a: &str, b: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Aim, MouseIn, Problem, Prompts, Recentre, closest, parse};
+    use super::{Aim, MouseIn, Problem, Prompts, Recentre, UnarmedClick, closest, parse};
     use crate::key::Key;
     use crate::layer::{Layer, ViewButton};
     use crate::layout::Layout;
@@ -619,6 +646,10 @@ mod tests {
         assert_eq!(flying.settings.mouse.flight, MouseIn::Stick);
         assert_eq!(flying.settings.mouse.steering, MouseIn::Camera);
         assert_eq!(super::Mouse::default().flight, MouseIn::Camera);
+        assert_eq!(super::Mouse::default().unarmed_click, UnarmedClick::Melee);
+        let (attacking, problems) = parse("[controls.mouse]\nunarmed_click = \"attack\"\n");
+        assert_eq!(problems, Vec::new());
+        assert_eq!(attacking.settings.mouse.unarmed_click, UnarmedClick::Attack);
         let (_, problems) = parse("[controls.mouse]\nsteering = \"wheel\"\n");
         assert_eq!(problems.len(), 1);
         assert!((super::Settings::default().walk_scale - 0.4).abs() < 1e-6);

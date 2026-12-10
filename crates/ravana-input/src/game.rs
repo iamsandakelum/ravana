@@ -38,6 +38,15 @@ const INDEX: u32 = 0x1_FFFF;
 /// The type part of a handle.
 const HANDLE_TYPE: u32 = 0x3E_0000;
 
+/// The ped component that holds the weapon in hand.
+const WEAPON: usize = 0x4B;
+
+/// Where that component holds the hash of the weapon in hand.
+const WEAPON_HASH_AT: usize = 0x1714;
+
+/// The hash of the fists: no weapon in hand.
+const UNARMED: u32 = 0xA271_9263;
+
 /// A whole pointer that can point at the game's heap: canonical, past the
 /// first 64 KiB, aligned to `align`.
 const fn pointer(at: u64, align: u64) -> bool {
@@ -126,14 +135,15 @@ impl Live {
     }
 
     /// The component `component` of the entity `index` in a table of
-    /// `stride` components per entity, slot map `map` and pools `pools`.
+    /// `stride` components per entity, slot map `map` and pools `pools`,
+    /// and the size of its pool's elements.
     fn component(
         index: usize,
         stride: usize,
         map: u64,
         pools: u64,
         component: usize,
-    ) -> Option<usize> {
+    ) -> Option<(usize, u64)> {
         if !(1..=512).contains(&stride)
             || component >= stride
             || !pointer(map, 2)
@@ -152,11 +162,21 @@ impl Live {
             return None;
         }
         let at = base.checked_add(u64::from(slot).checked_mul(size)?)?;
-        pointer(at, 4).then(|| address(at)).flatten()
+        pointer(at, 4)
+            .then(|| address(at))
+            .flatten()
+            .map(|at| (at, size))
     }
 
     /// The ped component `component` of the ped with `handle`.
     fn ped_component(&self, handle: u32, component: usize) -> Option<usize> {
+        self.ped_component_sized(handle, component)
+            .map(|(at, _)| at)
+    }
+
+    /// The ped component `component` of the ped with `handle`, and the
+    /// size of its pool's elements.
+    fn ped_component_sized(&self, handle: u32, component: usize) -> Option<(usize, u64)> {
         if handle & HANDLE_TYPE != 0x6_0000 || handle & INDEX == INDEX {
             return None;
         }
@@ -247,7 +267,7 @@ impl Live {
         let map = probe::read_u64(registry + 0x20)?;
         let pools = probe::read_u64(registry + 0x30)?;
         let index = usize::try_from(handle & INDEX).ok()?;
-        let Some(seats) = Self::component(index, stride, map, pools, usize::from(slot)) else {
+        let Some((seats, _)) = Self::component(index, stride, map, pools, usize::from(slot)) else {
             return Some(false);
         };
         let manager = seats + 0x40;
@@ -324,6 +344,27 @@ impl Live {
         probe::read_f32(address(first)? + 4)
     }
 
+    /// Whether the weapon component at `at`, its elements `size` bytes,
+    /// holds the fists; `None` when it is too small to hold the weapon's
+    /// hash or cannot be read.
+    fn empty_hands(at: usize, size: u64) -> Option<bool> {
+        if size < u64::try_from(WEAPON_HASH_AT + 4).ok()? {
+            return None;
+        }
+        Some(probe::read_u32(at + WEAPON_HASH_AT)? == UNARMED)
+    }
+
+    /// Whether the player at `player` has empty hands; `None` when its
+    /// weapon cannot be read.
+    fn unarmed(&self, player: u64) -> Option<bool> {
+        if !Self::entity_is(player, PED)? {
+            return None;
+        }
+        let handle = probe::read_u32(address(player)? + 0x9C)?;
+        let (at, size) = self.ped_component_sized(handle, WEAPON)?;
+        Self::empty_hands(at, size)
+    }
+
     /// Where the player at `player` sits.
     fn seat(&self, player: u64) -> Option<Seat> {
         if !Self::entity_is(player, PED)? {
@@ -376,6 +417,11 @@ impl GameView for Live {
             home_menu: self.shows(table, screens.home_menu)?,
             credits: self.shows(table, screens.credits)?,
             seat,
+            unarmed: if player == 0 {
+                None
+            } else {
+                self.unarmed(player)
+            },
         })
     }
 }
@@ -398,7 +444,7 @@ impl GameView for Fake {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fake, GameView, Live, pointer};
+    use super::{Fake, GameView, Live, UNARMED, WEAPON_HASH_AT, pointer};
     use crate::context::{Seat, Signals};
     use ravana_title::sites::{HUD_COUNT, HUD_ENTRIES, HUD_STATE_SLOT, InputSites};
 
@@ -479,5 +525,20 @@ mod tests {
         assert_eq!(live.signals(), None);
         memory[global(0x38)] = 0x10;
         assert_eq!(Live::new(base, sites).signals(), None);
+    }
+
+    /// The weapon component holds the fists when its hash is theirs, a
+    /// weapon otherwise, and says nothing when too small to hold the hash.
+    #[test]
+    fn reads_empty_hands() {
+        assert!(ravana_sys::probe::install());
+        let mut component = vec![0_u8; 0x1800];
+        component[WEAPON_HASH_AT..WEAPON_HASH_AT + 4].copy_from_slice(&UNARMED.to_le_bytes());
+        let at = component.as_ptr().addr();
+        assert_eq!(Live::empty_hands(at, 0x1800), Some(true));
+        assert_eq!(Live::empty_hands(at, 0x100), None);
+        component[WEAPON_HASH_AT] ^= 1;
+        let at = component.as_ptr().addr();
+        assert_eq!(Live::empty_hands(at, 0x1800), Some(false));
     }
 }

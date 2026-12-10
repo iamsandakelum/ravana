@@ -2,6 +2,7 @@
 //! frame at 30 frames a second, as the game does.
 
 use super::{Delivery, Event, Mapper};
+use crate::action::Control;
 use crate::bindings::Table;
 use crate::context::{Context, Micros};
 use crate::key::Key;
@@ -176,6 +177,25 @@ fn held_buttons_do_not_change_meaning() {
     run.step(&[Event::Down(key("Space"))]);
     run.wait(200_000);
     assert_eq!(run.last.buttons & pad::A, pad::A);
+}
+
+/// With empty hands the left button holds the melee button too, for as
+/// long as it is held; without, it only attacks.
+#[test]
+fn the_left_button_can_punch() {
+    let mut run = Run::new(ON_FOOT);
+    run.mapper.left_also(Some(Control::B));
+    run.step(&[Event::Down(key("Mouse1"))]);
+    run.wait(60_000);
+    assert_eq!(run.last.buttons & pad::B, pad::B);
+    assert!(run.last.right_trigger > 0.5);
+    run.step(&[Event::Up(key("Mouse1"))]);
+    run.wait(200_000);
+    assert_eq!(run.last.buttons & pad::B, 0);
+    run.mapper.left_also(None);
+    run.step(&[Event::Down(key("Mouse1"))]);
+    run.wait(60_000);
+    assert_eq!(run.last.buttons & pad::B, 0);
 }
 
 /// Mouse4 at the wheel is a free-look key: held, it presses nothing and

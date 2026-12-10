@@ -67,6 +67,9 @@ pub struct Signals {
     pub credits: bool,
     /// Where the player sits.
     pub seat: Seat,
+    /// Whether the player's hands are empty, as the weapon in hand says;
+    /// `None` when that cannot be read.
+    pub unarmed: Option<bool>,
 }
 
 /// The layers in effect, and whether the mouse is freed though the keys
