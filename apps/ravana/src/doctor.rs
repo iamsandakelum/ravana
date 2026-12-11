@@ -141,11 +141,8 @@ enum Build {
 /// What the checks found of the BCPack tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tables {
-    /// Not imported, and this program carries none.
+    /// Not imported.
     Missing,
-    /// Not imported yet, but this program carries them, so a start copies
-    /// them in.
-    Carried,
     /// Imported: the tables Ravana knows.
     Known,
     /// Imported, but not the tables Ravana knows.
@@ -185,10 +182,7 @@ fn probe(config: &Config) -> Facts {
         home_refused: ravana_core::guard::ensure_writable(&config.home, config.game_dir.as_deref())
             .err()
             .map(|error| error.to_string()),
-        tables: tables(
-            &config.data_dir().join(TABLES_FILE),
-            crate::tables::carried().is_some(),
-        ),
+        tables: tables(&config.data_dir().join(TABLES_FILE)),
     }
 }
 
@@ -230,15 +224,10 @@ fn build(path: &Path) -> Build {
     }
 }
 
-/// Whether the BCPack tables at `path` are imported and unaltered, or, when
-/// they are not there, whether this program `carried` them.
-fn tables(path: &Path, carried: bool) -> Tables {
+/// Whether the BCPack tables at `path` are imported and unaltered.
+fn tables(path: &Path) -> Tables {
     let Ok(bytes) = std::fs::read(path) else {
-        return if carried {
-            Tables::Carried
-        } else {
-            Tables::Missing
-        };
+        return Tables::Missing;
     };
     let digest = Sha256::digest(&bytes)
         .iter()
@@ -940,23 +929,14 @@ fn home_row(home: &str, refused: Option<&str>) -> Row {
     }
 }
 
-/// The BCPack row: the tables imported and checked, built into this
-/// program for a start to copy in, missing, or changed.
+/// The BCPack row: the tables imported and checked, missing, or changed,
+/// with the import of a copy one has where they are not right.
 fn tables_row(tables: Tables) -> Row {
     match tables {
         Tables::Known => Row::status(
             Mark::Done,
             "BCPack",
             vec![plain("tables imported and checked")],
-        ),
-        Tables::Carried => Row::status(
-            Mark::Done,
-            "BCPack",
-            vec![
-                plain("tables built into ravana.exe"),
-                dot(),
-                plain("a start copies them in"),
-            ],
         ),
         Tables::Missing => Row::status(
             Mark::Warning,
@@ -971,7 +951,8 @@ fn tables_row(tables: Tables) -> Row {
             Mark::Failed,
             "BCPack",
             vec![plain(
-                "not the tables Ravana knows: ravana get bcpack replaces them",
+                "not the tables Ravana knows: ravana get bcpack FILE replaces them with a copy \
+                 you have",
             )],
         ),
     }
@@ -1279,18 +1260,29 @@ pub(crate) mod tests {
         );
     }
 
-    /// Tables this program carries read as done, a start copying them in;
-    /// an NVIDIA driver older than the oldest Ravana is known to work with
-    /// warns with the release to update to, and the README's PC's does not.
+    /// Tables missing warn and tables that are not the ones Ravana knows
+    /// fail, each naming the import of a copy one has; an NVIDIA driver
+    /// older than the oldest Ravana is known to work with warns with the
+    /// release to update to, and the README's PC's does not.
     #[test]
-    fn words_carried_tables_and_old_drivers() {
-        let mut carried = fixture();
-        carried.tables = Tables::Carried;
-        let (mark, text) = row(&carried, "BCPack").unwrap();
-        assert_eq!(mark, Mark::Done);
-        assert!(
-            text.contains("tables built into ravana.exe · a start copies them in"),
-            "{text}"
+    fn words_tables_and_old_drivers() {
+        let mut missing = fixture();
+        missing.tables = Tables::Missing;
+        let (mark, text) = row(&missing, "BCPack").unwrap();
+        assert_eq!(mark, Mark::Warning);
+        assert_eq!(
+            text,
+            "not imported: streamed textures need the tables · ravana get bcpack FILE imports \
+             a copy you have"
+        );
+        let mut changed = fixture();
+        changed.tables = Tables::Changed;
+        let (mark, text) = row(&changed, "BCPack").unwrap();
+        assert_eq!(mark, Mark::Failed);
+        assert_eq!(
+            text,
+            "not the tables Ravana knows: ravana get bcpack FILE replaces them with a copy you \
+             have"
         );
         let mut old = fixture();
         if let Some(card) = old.cards.as_mut().ok().and_then(|cards| cards.first_mut()) {

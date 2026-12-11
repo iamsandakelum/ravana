@@ -223,7 +223,7 @@ pub(crate) const fn row(meaning: Meaning) -> Option<(Mark, &'static str)> {
         Meaning::BcpackLoaded => (Mark::Info, "the game is loading the story"),
         Meaning::BcpackMissing => (
             Mark::Warning,
-            "streamed textures need the BCPack tables: ravana get bcpack",
+            "streamed textures need the BCPack tables: ravana get bcpack FILE",
         ),
         Meaning::Suspending => (Mark::Info, "the game is saving before it closes"),
         Meaning::SuspendLate => (Mark::Warning, "the game took too long to save"),

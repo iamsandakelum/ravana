@@ -252,8 +252,8 @@ pub(crate) mod tests {
 │ » doctor      checks this PC and the game dump; changes nothing              │
 │ » paths       shows where Ravana reads the game and keeps its own files      │
 │ » controls    lists every key of every situation and what it presses         │
-│ » get         downloads dlss, fsr, d3d12 or aftermath from its maker, puts   │
-│               bcpack in place, or imports bcpack FILE                        │
+│ » get         downloads dlss, fsr, d3d12 or aftermath from its maker, or     │
+│               imports bcpack FILE, a copy you have                           │
 │ » census      lists what the game's program and libraries ask of the system  │
 │ » shaders     decodes and translates every shader the game ships; changes    │
 │               nothing in the game's folder                                   │
@@ -367,7 +367,8 @@ pub(crate) mod tests {
 
     /// A command's help says it in full and lists its own options, or the
     /// values its argument takes: get names what it gets, bcpack with the
-    /// file it takes, and has no options of its own; doctor has neither.
+    /// file of one's own it takes, as Ravana ships and downloads no tables,
+    /// and has no options of its own; doctor has neither.
     #[test]
     fn commands_in_full() {
         let line = Cli::command();
@@ -382,11 +383,19 @@ pub(crate) mod tests {
             "» aftermath   NVIDIA's Nsight Aftermath library, for the graphics driver's dumps of \
              a lost card",
             "» bcpack      Microsoft's BCPack decoder tables, which the game's streamed \
-             textures need, built into ravana.exe, or a FILE you have, checked by their \
-             SHA-256 hash",
+             textures need, from a FILE you have, checked by its size and SHA-256 hash; \
+             Ravana ships and downloads none",
         ] {
             assert!(get.contains(&String::from(said)), "{said}: {get:#?}");
         }
+        assert!(
+            get[2].ends_with(
+                "bcpack FILE imports the BCPack tables from a copy you have into Ravana's data \
+                 folder, and bcpack alone says where that copy goes; Ravana ships and downloads \
+                 none"
+            ),
+            "{get:#?}"
+        );
         assert_eq!(
             get.last().map(String::as_str),
             Some("no options of its own  the options for every command work too")

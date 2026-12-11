@@ -81,7 +81,7 @@ impl Row {
                 "Microsoft's newer Direct3D 12 runtime, from nuget.org and checked by known hashes and Microsoft's signature. Windows 11 has a current one already."
             }
             Self::Tables => {
-                r"Microsoft's BCPack decoder tables, which the game's streamed textures need: without them faces, bodies and much of the world draw black. Copied from ravana.exe, or imported, into %LOCALAPPDATA%\Ravana\data, checked by SHA-256."
+                r"Microsoft's BCPack decoder tables, which the game's streamed textures need: without them faces, bodies and much of the world draw black. Ravana ships none: import your own copy into %LOCALAPPDATA%\Ravana\data, checked by SHA-256."
             }
         }
     }
@@ -488,8 +488,9 @@ pub(crate) mod tests {
 
     /// The BCPack tables' row reads ready with what they are once they are
     /// imported and checked, and not here with what needs them before; it
-    /// has no values, no default, nothing a start leaves, and the arrows
-    /// change nothing on it.
+    /// says Ravana ships none and the user imports their own copy, and has
+    /// no values, no default, nothing a start leaves, and the arrows change
+    /// nothing on it.
     #[test]
     fn the_tables_row_reads_whether_they_are_here() {
         let pc = laptop();
@@ -513,11 +514,12 @@ pub(crate) mod tests {
         );
         assert_eq!(Row::Tables.label(), "get BCPack");
         assert!(
-            Row::Tables
-                .about()
-                .contains(r"Copied from ravana.exe, or imported, into %LOCALAPPDATA%\Ravana\data")
+            Row::Tables.about().contains(
+                r"Ravana ships none: import your own copy into %LOCALAPPDATA%\Ravana\data"
+            )
         );
         assert!(!Row::Tables.about().contains("Downloads"));
+        assert!(!Row::Tables.about().contains("ravana.exe"));
         assert!(Row::Tables.honoured());
         assert_eq!(choices(Row::Tables, &config, missing), Vec::<Choice>::new());
         assert_eq!(default_words(Row::Tables, &config, missing), None);

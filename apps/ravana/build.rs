@@ -1,9 +1,8 @@
 //! Exports the Optimus hints, embeds the application manifest, the icon and
 //! the version details Windows shows for the program, and, for a
-//! single-file build, the runtime library named by `RAVANA_EMBED_RUNTIME`
-//! and the BCPack tables named by `RAVANA_EMBED_TABLES`. The icon and
-//! version details go into a resource file written here, so no resource
-//! compiler is needed.
+//! single-file build, the runtime library named by `RAVANA_EMBED_RUNTIME`.
+//! The icon and version details go into a resource file written here, so
+//! no resource compiler is needed.
 
 use std::path::Path;
 
@@ -22,8 +21,8 @@ const LANGUAGE: u16 = 0x0409;
 /// The string table's language and code page (UTF-16) as one key.
 const STRING_TABLE: &str = "040904B0";
 
-/// Emits the linker arguments and the switches and paths of an embedded
-/// runtime library and embedded BCPack tables.
+/// Emits the linker arguments and the switch and path of an embedded
+/// runtime library.
 ///
 /// # Errors
 ///
@@ -31,18 +30,11 @@ const STRING_TABLE: &str = "040904B0";
 /// cannot be written.
 fn main() -> Result<(), String> {
     println!("cargo::rustc-check-cfg=cfg(embedded_runtime)");
-    println!("cargo::rustc-check-cfg=cfg(embedded_tables)");
     println!("cargo::rerun-if-env-changed=RAVANA_EMBED_RUNTIME");
-    println!("cargo::rerun-if-env-changed=RAVANA_EMBED_TABLES");
     if let Ok(runtime) = std::env::var("RAVANA_EMBED_RUNTIME") {
         println!("cargo::rerun-if-changed={runtime}");
         println!("cargo::rustc-cfg=embedded_runtime");
         println!("cargo::rustc-env=RAVANA_RUNTIME_PATH={runtime}");
-    }
-    if let Ok(tables) = std::env::var("RAVANA_EMBED_TABLES") {
-        println!("cargo::rerun-if-changed={tables}");
-        println!("cargo::rustc-cfg=embedded_tables");
-        println!("cargo::rustc-env=RAVANA_TABLES_PATH={tables}");
     }
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let manifest = Path::new(&manifest_dir).join("ravana.exe.manifest");

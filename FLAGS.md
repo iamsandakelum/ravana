@@ -790,8 +790,6 @@ alone.
 | `RAVANA_RELAUNCHED_FROM` | When the game asks to be started again, the old process, which the new one waits up to 30 seconds to end |
 | `RAVANA_EMBED_RUNTIME` | Set by `cargo xtask dist`: the runtime library it built, for `ravana.exe`'s build to carry inside it |
 | `RAVANA_RUNTIME_PATH` | The same library, handed to the compiler by `ravana.exe`'s build script |
-| `RAVANA_EMBED_TABLES` | Set by `cargo xtask dist` when the data folder of the home that builds holds the BCPack tables: that file, for `ravana.exe`'s build to carry inside it |
-| `RAVANA_TABLES_PATH` | The same file, handed to the compiler by `ravana.exe`'s build script |
 | `RAVANA_PROGRAMS_SOURCE`, `RAVANA_PROGRAMS_SWITCHES` | Made by the new translator's build: a hash of its code, its tests, comments and layout left out, and the switches its code reads, for the translation fingerprint; a build whose translator changed only in its tests or comments keeps the translations and the pipeline library already made |
 
 ## Keeping this list whole
