@@ -796,7 +796,8 @@ pub enum SweepPart {
     Pools = 5,
     /// The kept heaps buffers are cut from.
     Heaps = 6,
-    /// The lines told: the card's memory itemized and where memory goes.
+    /// The lines told, where the meter's thread does not tell them: the
+    /// card's memory itemized and where memory goes.
     Lines = 7,
 }
 
@@ -1175,7 +1176,8 @@ fn tell_spill(host: &Host) {
 /// the pieces the card is done with and let go of empty heaps past one. A
 /// line told when any went, what
 /// fills the card's memory and whether it spills at most once a second,
-/// and where memory goes every five seconds. Windows telling that the card's budget
+/// and where memory goes every five seconds, told on the meter's thread
+/// unless `RAVANA_METER_ASIDE=0`. Windows telling that the card's budget
 /// changed brings the sweep forward to the next submission. It passes
 /// while the room's turn is held, which a test setting the figures itself
 /// holds.
@@ -1269,12 +1271,34 @@ pub fn sweep(host: &Host) {
     let over = memory.is_some_and(|memory| super::pool::over(memory.used, memory.budget));
     crate::memory::heaps::sweep(host, (over, short));
     laps.lap(SweepPart::Heaps);
+    if crate::output::meter::aside() {
+        static SPEAKING: std::sync::Once = std::sync::Once::new();
+        SPEAKING.call_once(|| crate::output::meter::add_speaker(speak_memory));
+    } else {
+        tell_lines(host, now, short);
+    }
+    laps.lap(SweepPart::Lines);
+}
+
+/// Tells what fills the card's memory of `host` and whether it spills at
+/// most once a second, and where memory goes every five seconds, at `now`,
+/// the PC short of memory when `short`.
+fn tell_lines(host: &Host, now: u64, short: bool) {
     if itemized_due(now, ITEMIZED.load(Ordering::Relaxed)) {
         ITEMIZED.store(now.max(1), Ordering::Relaxed);
         tell_spill(host);
     }
     tell(now, short);
-    laps.lap(SweepPart::Lines);
+}
+
+/// The sweep's lines each meter second, told on the meter's own thread
+/// as [`tell_lines`] tells them, so the submitting thread waits for none:
+/// what fills the card's memory and where memory goes, once the host is
+/// made.
+fn speak_memory(_frames: u64, _long: bool) {
+    if let Some(host) = crate::host::made() {
+        tell_lines(host, now_ms(), short());
+    }
 }
 
 /// Lets go of the windows on title memory idle as long as the PC's free

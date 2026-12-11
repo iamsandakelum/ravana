@@ -8,10 +8,18 @@
 //! follows the frame rate. The lines are written as the old
 //! runtime's heartbeat is, a message and named figures. Every present the
 //! title makes is counted, whether a picture shows or not, so the frame
-//! rate is the title's own.
+//! rate is the title's own. The meter speaks on a thread of its own unless
+//! `RAVANA_METER_ASIDE=0`, so the present that ends a second waits for
+//! none of its lines.
 
-use std::sync::{Mutex, PoisonError};
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+
+use ravana_core::switches::{Flag, Rule};
+use ravana_sys::cpu::Priority;
 
 use super::caption;
 use super::costs::{PARTS, Part};
@@ -111,10 +119,156 @@ static COUNTED: Mutex<Option<Counted>> = Mutex::new(None);
 pub(crate) static SPEAKS_TESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the meter speaks on a thread of its own, so the present that
+/// ends a second waits for none of its lines: `RAVANA_METER_ASIDE`, on
+/// unless 0.
+static ASIDE: Flag = Flag::new("RAVANA_METER_ASIDE", Rule::OnUnlessZero);
+
+/// The most seconds waiting for the meter's thread; one handed past them
+/// leaves the oldest unspoken, counted.
+pub(crate) const WAITING_MOST: usize = 4;
+
+/// Seconds handed to a thread that speaks them, and its wake.
+#[derive(Debug)]
+pub(crate) struct Handed {
+    /// The seconds waiting, the oldest first, each with the window its
+    /// caption follows.
+    waiting: Mutex<VecDeque<(Second, usize)>>,
+    /// Woken as a second is handed.
+    came: Condvar,
+    /// The seconds left unspoken as newer ones came, so far.
+    dropped: AtomicU64,
+}
+
+impl Handed {
+    /// None handed.
+    pub(crate) const fn new() -> Self {
+        Self {
+            waiting: Mutex::new(VecDeque::new()),
+            came: Condvar::new(),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// Hands `second`, with the window its caption follows, to the thread;
+    /// with [`WAITING_MOST`] waiting the oldest of them goes unspoken,
+    /// counted.
+    pub(crate) fn hand(&self, second: Second, window: usize) {
+        {
+            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            if waiting.len() >= WAITING_MOST {
+                waiting.pop_front();
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            waiting.push_back((second, window));
+        }
+        self.came.notify_one();
+    }
+
+    /// The oldest second waiting, with its window, waited for.
+    pub(crate) fn next(&self) -> (Second, usize) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(next) = waiting.pop_front() {
+                return next;
+            }
+            waiting = self
+                .came
+                .wait(waiting)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// The seconds left unspoken so far.
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Speaks each second handed by `speak`, in the order handed, for ever,
+    /// saying the first time seconds went unspoken.
+    pub(crate) fn serve(&self, speak: fn(&Second, usize)) {
+        let mut said = false;
+        loop {
+            let (second, window) = self.next();
+            speak(&second, window);
+            if !said && self.dropped() > 0 {
+                said = true;
+                tracing::warn!(target: "host", dropped = self.dropped(), "the meter's thread fell behind: seconds went unspoken");
+            }
+        }
+    }
+}
+
+/// The seconds handed to the meter's thread.
+static HANDED: Handed = Handed::new();
+
+/// Whether the meter's thread runs, started at the first ask.
+static STARTED: OnceLock<bool> = OnceLock::new();
+
+/// Whether the meter speaks on its own thread: as `RAVANA_METER_ASIDE`
+/// says, never in tests, whose meter speaks where it counts; the sweep's
+/// lines are told on it as well.
+pub(crate) fn aside() -> bool {
+    !cfg!(test) && ASIDE.on()
+}
+
+/// Starts `serve` on a thread named `name`, placed as [`place`] places
+/// it, its panic ending the run as one on the present's thread would;
+/// whether it started, warned of when Windows refuses the thread.
+pub(crate) fn start(name: &str, serve: fn()) -> bool {
+    let spawned = std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            place();
+            if catch_unwind(AssertUnwindSafe(serve)).is_err() {
+                crate::failure::fail("the meter's thread panicked");
+            }
+        });
+    if let Err(error) = &spawned {
+        tracing::warn!(target: "host", %error, "the meter has no thread: it speaks where the presents are counted");
+    }
+    spawned.is_ok()
+}
+
+/// Places the calling thread, the meter's: above normal, as Ravana's
+/// helpers and the frame's threads run, so it is never left waiting
+/// behind lesser work while it holds a lock they take, and off the
+/// fastest cores, where those threads run, on a processor that mixes core
+/// kinds.
+fn place() {
+    if let Err(error) = ravana_sys::cpu::set_current_thread_priority(Priority::AboveNormal) {
+        tracing::debug!(target: "host", %error, "the meter's thread keeps its priority");
+    }
+    let others = ravana_sys::cpu::efficiency_sets().unwrap_or_default();
+    if others.is_empty() {
+        return;
+    }
+    if let Err(error) = ravana_sys::cpu::keep_current_thread_on(&others) {
+        tracing::debug!(target: "host", %error, "the meter's thread runs on any core");
+    }
+}
+
+/// Speaks every second handed to the meter's thread, for ever.
+fn serve_handed() {
+    HANDED.serve(speak);
+}
+
+/// Hands `second`, with the window its caption follows, to the meter's
+/// thread, started at the first; speaks it here where the thread did not
+/// start.
+fn hand(second: Second, window: usize) {
+    if *STARTED.get_or_init(|| start("ravana-meter", serve_handed)) {
+        HANDED.hand(second, window);
+    } else {
+        speak(&second, window);
+    }
+}
+
 /// Counts a present the title made at `now` in the meter and the
 /// launcher's live panel's vitals; once a second has passed the meter
-/// speaks, the caption of `window` (an address; 0 for none) following it,
-/// in tests only where one asks, `SPEAKS_TESTED`.
+/// speaks, the caption of `window` (an address; 0 for none) following it:
+/// on its own thread, [`aside`], else here, in tests only where one asks,
+/// `SPEAKS_TESTED`.
 pub fn count(now: Instant, window: usize) {
     let spoken = {
         let mut counted = COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -135,10 +289,14 @@ pub fn count(now: Instant, window: usize) {
     };
     if let Some(second) = spoken {
         #[cfg(test)]
-        if !SPEAKS_TESTED.load(std::sync::atomic::Ordering::Relaxed) {
+        if !SPEAKS_TESTED.load(Ordering::Relaxed) {
             return;
         }
-        speak(&second, window);
+        if aside() {
+            hand(second, window);
+        } else {
+            speak(&second, window);
+        }
     }
 }
 
