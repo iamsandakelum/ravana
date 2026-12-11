@@ -1,10 +1,12 @@
-//! Read-only access to values under `HKEY_LOCAL_MACHINE`.
+//! Read-only access to values under `HKEY_LOCAL_MACHINE`, and to when a
+//! key there was last written.
 
 use std::ffi::c_void;
 
+use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ,
-    RegGetValueW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
+    RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW,
 };
 use windows::core::PCWSTR;
 
@@ -157,9 +159,50 @@ pub(crate) fn read_binary(subkey: &str, name: &str) -> Option<Vec<u8>> {
     Some(buffer)
 }
 
+/// When the key `HKEY_LOCAL_MACHINE\<subkey>` or a value of it was last
+/// written, in hundreds of nanoseconds from 1601 as Windows' clock counts;
+/// `None` when the key is missing or does not open.
+pub fn written(subkey: &str) -> Option<u64> {
+    let subkey = to_wide(subkey);
+    let mut key = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_QUERY_VALUE,
+            &raw mut key,
+        )
+    };
+    if opened.is_err() {
+        return None;
+    }
+    let mut time = FILETIME::default();
+    let asked = unsafe {
+        RegQueryInfoKeyW(
+            key,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&raw mut time),
+        )
+    };
+    let _ = unsafe { RegCloseKey(key) };
+    asked
+        .is_ok()
+        .then(|| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{read_dword, read_string, read_strings};
+    use super::{read_dword, read_string, read_strings, written};
 
     /// The key every Windows installation has, for the tests.
     const CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
@@ -187,5 +230,16 @@ mod tests {
     fn missing_values_are_none() {
         assert_eq!(read_dword(CURRENT_VERSION, "RavanaDoesNotExist"), None);
         assert_eq!(read_dword(CURRENT_VERSION, "CurrentBuildNumber"), None);
+    }
+
+    /// A key every Windows installation has was written once, after 2000
+    /// and not after now; a key that is not there gives `None`.
+    #[test]
+    fn reads_when_a_key_was_written() {
+        let from_2000 = 125_911_584_000_000_000_u64;
+        let now = crate::clock::now();
+        let when = written(CURRENT_VERSION).unwrap();
+        assert!((from_2000..=now).contains(&when), "{when}");
+        assert_eq!(written(r"SOFTWARE\RavanaDoesNotExist"), None);
     }
 }

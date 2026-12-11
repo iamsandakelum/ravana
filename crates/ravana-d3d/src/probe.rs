@@ -1,7 +1,13 @@
-//! Adapter, display and Direct3D 12 capability queries.
+//! Adapter, display and Direct3D 12 capability queries, and the rule that
+//! picks the card the game runs on: the first hardware card whose name
+//! holds `RAVANA_ADAPTER`, else the one with the most memory of its own.
+//! Windows' first card is often the processor's own graphics, where a
+//! device made without naming a card would run.
 
 use std::ffi::c_void;
 use std::fmt;
+
+use ravana_core::switches::Text;
 
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
@@ -266,6 +272,45 @@ pub struct Adapter {
     pub capabilities: Option<Capabilities>,
 }
 
+/// Text the name of the card the game runs on holds, where it is not the
+/// one with the most memory of its own.
+static ADAPTER: Text = Text::new("RAVANA_ADAPTER");
+
+/// Which of `cards` (names and own memory, in Windows' order) is chosen:
+/// the first whose name holds `named` in any case, trimmed, empty text
+/// counting as none; else the one with the most own memory, the first of
+/// equals.
+pub fn choose(cards: &[(&str, u64)], named: Option<&str>) -> Option<usize> {
+    let named = named
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_lowercase);
+    let by_name = named.and_then(|named| {
+        cards
+            .iter()
+            .position(|(name, _)| name.to_lowercase().contains(&named))
+    });
+    by_name.or_else(|| {
+        cards
+            .iter()
+            .enumerate()
+            .fold(
+                None,
+                |best: Option<(usize, u64)>, (index, &(_, memory))| match best {
+                    Some((_, most)) if memory <= most => best,
+                    _ => Some((index, memory)),
+                },
+            )
+            .map(|(index, _)| index)
+    })
+}
+
+/// Which of `cards`, the hardware cards' names and own memory in Windows'
+/// order, the game runs on: as [`choose`] picks with `RAVANA_ADAPTER`.
+pub fn chosen(cards: &[(&str, u64)]) -> Option<usize> {
+    choose(cards, ADAPTER.get())
+}
+
 /// The graphics card Ravana makes its device on, as known without making
 /// one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,36 +364,65 @@ pub fn main_display() -> Option<(u32, u32)> {
     main_output().map(|output| (output.width, output.height))
 }
 
-/// The graphics card DXGI ranks first for high performance, which Ravana
-/// makes its device on: its name, maker, LUID, memory and driver, without
-/// making a device.
+/// The graphics card Ravana makes its device on: of the hardware cards in
+/// Windows' order, the one [`chosen`] picks, with its name, maker, LUID,
+/// memory and driver, without making a device.
 ///
 /// # Errors
 ///
-/// Returns an error when DXGI cannot create a factory or finds no adapter.
+/// Returns an error when DXGI cannot create a factory or list the cards,
+/// or finds no hardware card.
 pub fn preferred_card() -> D3dResult<Card> {
     let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
         .map_err(|source| D3dError::new("CreateDXGIFactory2", source))?;
-    let adapter: IDXGIAdapter4 =
-        unsafe { factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }
-            .map_err(|source| D3dError::new("EnumAdapterByGpuPreference", source))?;
-    let description =
-        unsafe { adapter.GetDesc3() }.map_err(|source| D3dError::new("GetDesc3", source))?;
+    let mut cards = Vec::new();
+    for index in 0_u32.. {
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(adapter) => adapter,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(error) => return Err(D3dError::new("EnumAdapters1", error)),
+        };
+        let adapter: IDXGIAdapter4 = adapter
+            .cast()
+            .map_err(|source| D3dError::new("QueryInterface", source))?;
+        let description =
+            unsafe { adapter.GetDesc3() }.map_err(|source| D3dError::new("GetDesc3", source))?;
+        if description.Flags.0 & DXGI_ADAPTER_FLAG3_SOFTWARE.0 == 0 {
+            cards.push((adapter, description));
+        }
+    }
+    let names: Vec<String> = cards
+        .iter()
+        .map(|(_, description)| wide_text(&description.Description))
+        .collect();
+    let listed: Vec<(&str, u64)> = names
+        .iter()
+        .zip(&cards)
+        .map(|(name, (_, description))| {
+            (
+                name.as_str(),
+                u64::try_from(description.DedicatedVideoMemory).unwrap_or(0),
+            )
+        })
+        .collect();
+    let none = || D3dError::new("EnumAdapters1", DXGI_ERROR_NOT_FOUND.into());
+    let index = chosen(&listed).ok_or_else(none)?;
+    let ((adapter, description), name) = cards.get(index).zip(names.get(index)).ok_or_else(none)?;
     Ok(Card {
-        name: wide_text(&description.Description),
-        vendor: Vendor::of_adapter(description.VendorId, &wide_text(&description.Description)),
+        name: name.clone(),
+        vendor: Vendor::of_adapter(description.VendorId, name),
         luid: luid_number(description.AdapterLuid),
         memory: u64::try_from(description.DedicatedVideoMemory).unwrap_or(0),
-        driver: driver_version(&adapter),
+        driver: driver_version(adapter),
     })
 }
 
-/// The name and driver of the adapter DXGI ranks first for high
-/// performance, which Ravana makes its device on, without making a device.
+/// The name and driver of the card Ravana makes its device on,
+/// [`preferred_card`], without making a device.
 ///
 /// # Errors
 ///
-/// Returns an error when DXGI cannot create a factory or finds no adapter.
+/// Returns an error as [`preferred_card`] does.
 pub fn preferred_adapter() -> D3dResult<(String, Option<DriverVersion>)> {
     preferred_card().map(|card| (card.name, card.driver))
 }
@@ -557,7 +631,9 @@ pub(crate) fn wide_text(units: &[u16]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DriverVersion, Vendor, adapters, main_display, main_output, preferred_card};
+    use super::{
+        DriverVersion, Vendor, adapters, choose, main_display, main_output, preferred_card,
+    };
 
     /// The packed driver version splits into its four parts and NVIDIA's
     /// release number.
@@ -616,15 +692,41 @@ mod tests {
         }
     }
 
-    /// The card Ravana runs on is named the way the full list names it.
+    /// The card Ravana runs on is a hardware card of the full list, named
+    /// and numbered as the list has it; while `RAVANA_ADAPTER` names none,
+    /// no other hardware card has more memory of its own.
     #[test]
     fn preferred_card_is_listed() {
         let card = preferred_card().unwrap();
-        assert!(
-            adapters()
-                .unwrap()
-                .iter()
-                .any(|adapter| adapter.name == card.name)
-        );
+        let listed = adapters().unwrap();
+        assert!(listed.iter().any(|adapter| adapter.name == card.name
+            && adapter.luid == card.luid
+            && !adapter.software));
+        if std::env::var_os("RAVANA_ADAPTER").is_none() {
+            assert!(
+                listed
+                    .iter()
+                    .filter(|adapter| !adapter.software)
+                    .all(|adapter| adapter.dedicated_video_memory <= card.memory)
+            );
+        }
+    }
+
+    /// The card is chosen by a name it holds, in any case, else by the most
+    /// memory of its own, the first of equals; a name nothing holds falls
+    /// back to memory, and no cards choose nothing.
+    #[test]
+    fn the_card_is_chosen() {
+        let cards = [
+            ("Built-in Graphics 770", 128 << 20),
+            ("Discrete Card 12 GB", 12 << 30),
+            ("Second Discrete Card", 12 << 30),
+        ];
+        assert_eq!(choose(&cards, None), Some(1));
+        assert_eq!(choose(&cards, Some("  built-IN ")), Some(0));
+        assert_eq!(choose(&cards, Some("second")), Some(2));
+        assert_eq!(choose(&cards, Some("absent")), Some(1));
+        assert_eq!(choose(&cards, Some("   ")), Some(1));
+        assert_eq!(choose(&[], Some("card")), None);
     }
 }

@@ -15,7 +15,8 @@
 //! first, and the credits go only when not even the row chosen and the keys
 //! fit with them. Below 94 columns the right pane folds under the list; a
 //! console too narrow for a frame gets the same in the compact form. Text
-//! wraps rather than being cut, and a note leaves out its last parts whole.
+//! wraps rather than being cut, a note leaves out its last parts whole and
+//! a step its advice.
 
 use std::time::SystemTime;
 
@@ -62,6 +63,11 @@ const GAME_VALUE: usize = 20;
 /// The rows a long list keeps when folded before the section of the row
 /// chosen under it shortens: as many as the settings page lists.
 const LIST_LEAST: usize = 15;
+
+/// The rows a long list keeps when folded while the screen has news, which
+/// the section under it shows whole first: the row chosen, and a row each
+/// side saying how many more there are.
+const NEWS_LIST_LEAST: usize = 3;
 
 /// The choices a right pane keeps at the least, as many as the longest of
 /// the game's scales lists with the game's own; a longer list narrows
@@ -522,7 +528,10 @@ fn shortened(room: usize, keys: usize) -> Layout {
 /// wide, framed when `framed` and compact otherwise, at most `room` lines
 /// tall: the facts a row each, as many as fit once the right pane has its
 /// least, then the rest of its steps; on a lower console the right pane
-/// shortens, then goes, then the list scrolls, then the credits go.
+/// shortens, then goes, then the list scrolls, then the credits go. While
+/// the screen has news, the right pane shortens only to the lines that
+/// show the news whole, [`news_least`], and the list scrolls below its
+/// floor to [`NEWS_LIST_LEAST`] rows to keep them, before the news goes.
 fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
     let mut view = View::of(screen, inner, inner);
     inline_rows(&mut view.pane, inner);
@@ -542,6 +551,9 @@ fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
     let about = about_rows(&view.about, inner);
     let list = view.list.len();
     let (least, full) = every_row(&view.held, inner, true);
+    let news = news_least(screen, &view.pane, about.len(), inner);
+    let least = least.max(news);
+    let full = full.max(least);
     let total = |facts: usize, list: usize, right: usize, credits: bool| {
         let sections = [1, facts, list, right, keys];
         let count = sections.iter().filter(|&&lines| lines > 0).count();
@@ -554,6 +566,7 @@ fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
     };
     let facts_lines = |shown: usize| heights[..shown].iter().sum::<usize>();
     let floor = list.min(LIST_LEAST);
+    let kept = news.max(1);
     let (shown, list, right, credits) = if total(0, list, least, framed) <= room {
         let shown = (0..=facts.len())
             .rev()
@@ -566,7 +579,18 @@ fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
         .find(|&rows| total(0, rows, least, framed) <= room)
     {
         (0, rows, least, framed)
-    } else if let Some(right) = (1..least)
+    } else if let Some(right) = (kept..least)
+        .rev()
+        .find(|&right| total(0, floor, right, framed) <= room)
+    {
+        (0, floor, right, framed)
+    } else if news > 0
+        && let Some(rows) = (list.min(NEWS_LIST_LEAST)..floor)
+            .rev()
+            .find(|&rows| total(0, rows, news, framed) <= room)
+    {
+        (0, rows, news, framed)
+    } else if let Some(right) = (1..kept.min(least))
         .rev()
         .find(|&right| total(0, floor, right, framed) <= room)
     {
@@ -594,6 +618,19 @@ fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
         .credits(credits)
 }
 
+/// The least lines the folded section of the row chosen, its pane `pane`,
+/// takes `width` columns wide to show `screen`'s news whole, the news
+/// `about` lines: its heading, the news, and a line of what follows, as
+/// [`right_rows`] keeps the news only with a line after it; none without
+/// news.
+fn news_least(screen: &Screen, pane: &Pane, about: usize, width: usize) -> usize {
+    if screen.news.is_some() {
+        pane.heading.height(width) + about + 1
+    } else {
+        0
+    }
+}
+
 /// `pane`'s choices, when it has them on one line, wrapped `width` columns
 /// wide into rows of their own, the one set kept in view.
 fn inline_rows(pane: &mut Pane, width: usize) {
@@ -609,20 +646,21 @@ fn inline_rows(pane: &mut Pane, width: usize) {
 /// The least lines of the right pane `width` columns wide with `about`
 /// lines of what the row does in it: its heading, those lines, every
 /// choice up to [`CHOICES_LEAST`], the first heading of what Enter does and
-/// the step of the setting chosen, which tells of `topic`.
+/// the step of the setting chosen, which tells of `topic`, with its advice.
 fn right_least(pane: &Pane, about: usize, width: usize, topic: Option<Topic>) -> usize {
     let first = pane.plans.first().map_or(0, |plan| {
         1 + plan
             .steps
             .iter()
             .find(|step| topic.is_some() && step.topic == topic)
-            .map_or(0, |step| step_rows(step, width).len())
+            .map_or(0, |step| step_rows(step, width, true).len())
     });
     pane.heading.height(width) + about + pane.choices.len().min(CHOICES_LEAST) + first
 }
 
 /// The most lines the right pane `width` columns wide takes with `about`
-/// lines of what the row does in it: all it has.
+/// lines of what the row does in it: all it has, every step with its
+/// advice.
 fn right_full(pane: &Pane, about: usize, width: usize) -> usize {
     let plans: usize = pane
         .plans
@@ -631,7 +669,7 @@ fn right_full(pane: &Pane, about: usize, width: usize) -> usize {
             1 + plan
                 .steps
                 .iter()
-                .map(|step| step_rows(step, width).len())
+                .map(|step| step_rows(step, width, true).len())
                 .sum::<usize>()
         })
         .sum();
@@ -641,9 +679,9 @@ fn right_full(pane: &Pane, about: usize, width: usize) -> usize {
 /// The right pane's rows for `height` lines, `width` columns wide, with
 /// `about`'s rows of what the row does: its heading, those rows, the
 /// choices and what Enter does, as many steps as fit, the step telling of
-/// `topic` always among them. With too few lines the steps go first, the
-/// last first, then their headings, then the choices narrow around the one
-/// set, then what the row does goes.
+/// `topic` always among them. With too few lines the steps' advice goes
+/// first, then the steps, the last first, then their headings, then the
+/// choices narrow around the one set, then what the row does goes.
 fn right_rows(
     pane: &Pane,
     about: &[Row],
@@ -686,44 +724,46 @@ fn window(rows: &[Row], current: Option<usize>, shown: usize) -> Vec<Row> {
 }
 
 /// The rows of `plans` in `budget` lines, `width` columns wide: each
-/// plan's heading, then its steps in their order, those that fit, the step
-/// telling of `topic` kept first; the last plan's steps go before an
-/// earlier one's.
+/// plan's heading, then its steps in their order, those that fit, each
+/// with its advice where that fits too, the step telling of `topic` kept
+/// first; the last plan's steps go before an earlier one's.
 fn plan_rows(plans: &[Plan], budget: usize, width: usize, topic: Option<Topic>) -> Vec<Row> {
     let mut budget = budget;
     let mut rows = Vec::new();
+    let chosen = |step: &Step| topic.is_some() && step.topic == topic;
     for plan in plans {
         if budget == 0 {
             break;
         }
         rows.push(plan_heading(plan));
         budget -= 1;
-        let steps: Vec<(Vec<Row>, bool)> = plan
+        let mut kept = plan
             .steps
             .iter()
-            .map(|step| {
-                (
-                    step_rows(step, width),
-                    topic.is_some() && step.topic == topic,
-                )
-            })
-            .collect();
-        let kept = steps
-            .iter()
-            .find(|(_, chosen)| *chosen)
-            .map_or(0, |(lines, _)| lines.len());
-        let kept = if kept <= budget { kept } else { 0 };
-        budget -= kept;
-        for (lines, chosen) in steps {
-            if chosen && kept > 0 {
+            .find(|step| chosen(step))
+            .and_then(|step| fitted(step, budget, width));
+        budget -= kept.as_ref().map_or(0, Vec::len);
+        for step in &plan.steps {
+            if chosen(step)
+                && let Some(lines) = kept.take()
+            {
                 rows.extend(lines);
-            } else if lines.len() <= budget {
+            } else if let Some(lines) = fitted(step, budget, width) {
                 budget -= lines.len();
                 rows.extend(lines);
             }
         }
     }
     rows
+}
+
+/// `step`'s rows `width` columns wide in at most `budget` lines: with its
+/// advice where they fit, else without it; none where neither fits.
+fn fitted(step: &Step, budget: usize, width: usize) -> Option<Vec<Row>> {
+    [true, false]
+        .into_iter()
+        .map(|advised| step_rows(step, width, advised))
+        .find(|lines| lines.len() <= budget)
 }
 
 /// The heading of what Enter does: the key in bold and what it does.
@@ -737,10 +777,10 @@ fn plan_heading(plan: &Plan) -> Row {
     Row::text(pieces)
 }
 
-/// A step's rows `width` columns wide: a quiet mark, then its text in its
-/// tone, wrapped under itself.
-fn step_rows(step: &Step, width: usize) -> Vec<Row> {
-    panel::wrap(&step.text, width.saturating_sub(2).max(1))
+/// A step's rows `width` columns wide: a quiet mark, then what it says in
+/// its tone, its advice too when `advised`, wrapped under itself.
+fn step_rows(step: &Step, width: usize, advised: bool) -> Vec<Row> {
+    panel::wrap(&step.says(advised), width.saturating_sub(2).max(1))
         .into_iter()
         .enumerate()
         .map(|(index, line)| {
@@ -1106,21 +1146,7 @@ fn settings_note(screen: &Screen, row: Item) -> String {
         }
         Item::Setting(_) => settings_detail(screen, row),
     };
-    sentence(&words)
-}
-
-/// `words` as a sentence: its first letter a capital, a full stop at its
-/// end; nothing for no words.
-fn sentence(words: &str) -> String {
-    let mut characters = words.chars();
-    let Some(first) = characters.next() else {
-        return String::new();
-    };
-    let mut text: String = first.to_uppercase().chain(characters).collect();
-    if !text.ends_with('.') {
-        text.push('.');
-    }
-    text
+    model::sentence(&words)
 }
 
 /// The right pane of the setting `row`, `width` columns wide: its name and
@@ -1190,8 +1216,10 @@ const fn uses(extra: Extra) -> &'static str {
 /// The settings page's facts, two to a line: the card and the display the
 /// game goes on, named where there are several, at the mode chosen, the
 /// card's memory and driver, warned of when the driver is older than the
-/// oldest Ravana is known to work with, and the saves, the game and the
-/// backups, the settings file and the logs of the last start.
+/// oldest Ravana is known to work with, and hardware-accelerated GPU
+/// scheduling warned of where it keeps DLSS's frames from being made; and
+/// the saves, the game and the backups, the settings file and the logs of
+/// the last start.
 fn settings_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
     let pc = &screen.pc;
     let card = match &pc.card {
@@ -1227,6 +1255,9 @@ fn settings_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
         } else {
             memory.push(piece(Tone::Plain, format!("driver {driver}")));
         }
+    }
+    if pc.scheduling_off().is_some() {
+        memory.push(piece(Tone::Warning, "scheduling off"));
     }
     let game = match &screen.game {
         Some(game) => vec![piece(Tone::Plain, panel::glued(&game.folder))],
@@ -2083,17 +2114,19 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use ravana_core::choices;
-    use ravana_core::graphics::RayTracing;
+    use ravana_core::graphics::{FrameGeneration, RayTracing};
     use ravana_core::panel::{
         COLOURED, Glyphs, NARROWEST, PLAIN, Tone, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_sys::clock::Local;
+    use ravana_sys::scheduling::{Scheduling, Standing};
 
     use super::{day_words, left_width, render};
     use crate::get::Extra;
     use crate::guard::widths;
     use crate::launch::logs::{Count, Log, Logs};
-    use crate::launch::model::Row as Item;
+    use crate::launch::model::tests::UNSCHEDULED;
+    use crate::launch::model::{self, Row as Item};
     use crate::launch::saves::{AUTOMATIC, Backup, Places, Save, Shelf};
     use crate::launch::tests::screen;
     use crate::launch::{Build, Page, Screen};
@@ -2352,6 +2385,205 @@ mod tests {
         assert!(coloured.contains("\x1b[33mdriver"), "{coloured}");
     }
 
+    /// Whether the line of `lines`, drawn in colour, that shows `text` is
+    /// drawn in the warning tone.
+    fn warned(lines: &[String], text: &str) -> bool {
+        lines
+            .iter()
+            .find(|line| visible(line).contains(text))
+            .is_some_and(|line| line.contains("\x1b[33m"))
+    }
+
+    /// The screen the design draws with hardware-accelerated GPU
+    /// scheduling off on the RTX card, as it opens, the news warning of it.
+    fn unscheduled() -> Screen {
+        let mut screen = designed();
+        screen.pc.scheduling = Some(UNSCHEDULED);
+        screen.news = model::opening_news(&screen.pc);
+        screen
+    }
+
+    /// With hardware-accelerated GPU scheduling off on the RTX card, the
+    /// screen opens with the warning in the band, in the warning tone in
+    /// place of what the row does, and scheduling off beside the driver in
+    /// the warning tone too, the frame as the design's; once a key takes
+    /// the news away, the fact stays and the band says what the row does.
+    #[test]
+    fn opens_warning_that_scheduling_is_off() {
+        let screen = unscheduled();
+        let (_, news) = screen.news.clone().unwrap();
+        let drawn = render(&screen, 118, 32, &PLAIN);
+        assert_eq!(shape(&drawn), shape(&render(&designed(), 118, 32, &PLAIN)));
+        assert_eq!(
+            band_of(&drawn).join(" "),
+            format!("{news} Auto by default.")
+        );
+        let text = drawn.join("\n");
+        assert!(
+            text.contains("│           8 GB · driver 621.47 · scheduling off   "),
+            "{text}"
+        );
+        let coloured = render(&screen, 118, 32, &COLOURED);
+        assert!(warned(
+            &coloured,
+            "Hardware-accelerated GPU scheduling is off"
+        ));
+        assert!(warned(&coloured, "Turn it on in Windows"));
+        assert!(
+            coloured.join("\n").contains("\x1b[33mscheduling"),
+            "{coloured:#?}"
+        );
+        let mut later = screen;
+        later.news = None;
+        let drawn = render(&later, 118, 32, &PLAIN);
+        assert!(drawn.join("\n").contains("· scheduling off"));
+        assert_eq!(
+            band_of(&drawn),
+            band_of(&render(&designed(), 118, 32, &PLAIN))
+        );
+    }
+
+    /// With scheduling off, frame generation chosen lists each of DLSS's
+    /// frames as needing GPU scheduling, in the warning tone; asking for
+    /// DLSS's frames, its row warns that GPU scheduling is off, short where
+    /// chosen, and at the sizes consoles open at, the designs' and the
+    /// README's, its pane keeps every choice, then what Enter does with the
+    /// step saying no frames are generated and why, as with scheduling on,
+    /// and how to turn it on whole or not at all; at the README's size and
+    /// Windows' own console size the step says how. On a console tall
+    /// enough the step says how at every width, folded and compact too;
+    /// chosen or not, the lines align at every width.
+    #[test]
+    fn frame_generation_says_why_without_scheduling() {
+        let mut screen = unscheduled();
+        screen.news = None;
+        screen.row = row_of(choices::Setting::FrameGeneration);
+        let drawn = render(&screen, 118, 40, &PLAIN);
+        assert!(
+            drawn
+                .iter()
+                .any(|line| line.contains("DLSS 2x ") && line.contains("needs GPU scheduling")),
+            "{drawn:#?}"
+        );
+        assert!(warned(
+            &render(&screen, 118, 40, &COLOURED),
+            "needs GPU scheduling"
+        ));
+        screen.config.graphics.frame_generation = FrameGeneration::Dlss2x;
+        let text = render(&screen, 118, 40, &PLAIN).join("\n");
+        assert!(
+            text.contains("│ » frame generation  < DLSS 2x > · scheduling off "),
+            "{text}"
+        );
+        let brief = "· no frames generated: GPU scheduling is off";
+        let step = format!("{brief}; {}", crate::words::SCHEDULING_ON);
+        let mut on = designed();
+        on.row = screen.row;
+        on.config.graphics.frame_generation = FrameGeneration::Dlss2x;
+        for (columns, rows) in
+            SIZES
+                .into_iter()
+                .chain([(120, 30), (118, 30), (120, 28), (100, 30), (96, 27)])
+        {
+            let lines = render(&screen, columns, rows, &PLAIN);
+            let right = right_pane(&lines, columns);
+            assert!(
+                right_pane(&render(&on, columns, rows, &PLAIN), columns)
+                    .contains("Enter starts the game")
+            );
+            assert!(
+                right.contains("Enter starts the game") && right.contains("AMD FSR 2x"),
+                "{columns}x{rows}: {right}"
+            );
+            assert!(
+                (1..Item::ALL.len()).all(|left| !right.contains(&format!("and {left} more"))),
+                "{columns}x{rows}: {right}"
+            );
+            let right = flowed(&right);
+            assert!(right.contains(brief), "{columns}x{rows}: {right}");
+            assert!(
+                right.contains(&step) || !right.contains(&format!("{brief};")),
+                "{columns}x{rows}: {right}"
+            );
+        }
+        for (columns, rows) in [(96, 27), (120, 30)] {
+            let right = flowed(&right_pane(
+                &render(&screen, columns, rows, &PLAIN),
+                columns,
+            ));
+            assert!(right.contains(&step), "{columns}x{rows}: {right}");
+        }
+        for columns in (40..=NARROWEST).chain(widths().map(|width| width + 1)) {
+            let lines = render(&screen, columns, 60, &PLAIN);
+            let drawn = if columns >= 94 {
+                right_pane(&lines, columns)
+            } else {
+                lines
+                    .iter()
+                    .map(|line| visible(line).replace('│', " "))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            assert!(flowed(&drawn).contains(&step), "{columns}: {drawn}");
+        }
+        aligned(&screen);
+        screen.row = 0;
+        let text = render(&screen, 118, 40, &PLAIN).join("\n");
+        assert!(
+            text.contains("│   frame generation    DLSS 2x · GPU scheduling off "),
+            "{text}"
+        );
+        aligned(&screen);
+    }
+
+    /// Every word of the warning the screen opens with is drawn at every
+    /// width from 40 columns to 300, framed, folded or compact, with each
+    /// row chosen, on consoles from 22 rows up, the folded list scrolling to
+    /// keep it, as the news is never cut; so too the warnings of a restart
+    /// to come and of a switch Windows kept off, at 22 rows; and their
+    /// lines align at every width.
+    #[test]
+    fn the_scheduling_warning_never_cuts() {
+        let off = |switch| {
+            let mut screen = designed();
+            screen.pc.scheduling = Some(Scheduling::Supported {
+                on: false,
+                by_default: false,
+                switch,
+            });
+            screen.news = model::opening_news(&screen.pc);
+            screen
+        };
+        let rows_chosen = [0, row_of(choices::Setting::RayTracing), Item::ALL.len() - 1];
+        for (mut screen, rows_chosen, heights) in [
+            (
+                off(Standing::Agrees),
+                &rows_chosen[..],
+                &[22, 25, 30, 80][..],
+            ),
+            (off(Standing::Restart), &rows_chosen[..1], &[22][..]),
+            (off(Standing::Unheeded), &rows_chosen[..1], &[22][..]),
+        ] {
+            let (_, news) = screen.news.clone().unwrap();
+            for &row in rows_chosen {
+                screen.row = row;
+                for columns in (40..=NARROWEST).chain(widths().map(|width| width + 1)) {
+                    for &rows in heights {
+                        let drawn: String = render(&screen, columns, rows, &PLAIN)
+                            .iter()
+                            .map(|line| visible(line))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        for word in news.split(' ') {
+                            assert!(drawn.contains(word), "{columns}x{rows} {row}: {word}");
+                        }
+                    }
+                }
+            }
+            aligned(&screen);
+        }
+    }
+
     /// Days read as people say them, across the turn of a month and a
     /// year.
     #[test]
@@ -2553,7 +2785,8 @@ mod tests {
     /// At every height from 2 rows to 60 and every width [`widths`] gives,
     /// no row between the frame's edges is empty but the lines a section
     /// keeps its height with whichever row is chosen, which come after all
-    /// it shows, on every page, with a download chosen, with long news and
+    /// it shows, on every page, with a download chosen, with long news, with
+    /// the warning the screen opens with where GPU scheduling is off, and
     /// without the game's facts; no frame takes the console's last row, and
     /// every line is the frame's width.
     #[test]
@@ -2577,6 +2810,7 @@ mod tests {
                 ..game_page(screen())
             },
             told,
+            unscheduled(),
         ];
         for screen in &screens {
             for width in widths() {
@@ -2851,20 +3085,38 @@ mod tests {
     const SIZES: [(usize, usize); 5] = [(96, 26), (118, 32), (118, 33), (162, 40), (119, 30)];
 
     /// At each size the frame is laid out by the console alone: with every
-    /// row chosen in turn, on every page, the frame is as tall and the rules
-    /// between its sections stand on the same lines, so the facts, the
-    /// panes, the band and the keys keep their heights whichever row is
-    /// chosen; at the user's console the settings page shows all four lines
-    /// of facts and the band.
+    /// row chosen in turn, on every page, with the warning the screen opens
+    /// with where GPU scheduling is off too, and with DLSS's frames asked
+    /// for while it is off, the frame is as tall and the rules between its
+    /// sections stand on the same lines, so the facts, the panes, the band
+    /// and the keys keep their heights whichever row is chosen; at the
+    /// user's console the settings page shows all four lines of facts and
+    /// the band.
     #[test]
     fn the_frame_never_moves_with_the_row_chosen() {
         let saves = on_page(designed(), Page::Saves);
         let log = on_page(designed(), Page::Log);
         let game = game_page(designed());
+        let asking = |row| {
+            let mut screen = Screen {
+                row,
+                ..unscheduled()
+            };
+            screen.news = None;
+            screen.config.graphics.frame_generation = FrameGeneration::Dlss2x;
+            screen
+        };
         let pages: Vec<Vec<Screen>> = vec![
             (0..Item::ALL.len())
                 .map(|row| Screen { row, ..designed() })
                 .collect(),
+            (0..Item::ALL.len())
+                .map(|row| Screen {
+                    row,
+                    ..unscheduled()
+                })
+                .collect(),
+            (0..Item::ALL.len()).map(asking).collect(),
             (0..game.offered.len())
                 .map(|game_row| Screen {
                     game_row,
@@ -2926,6 +3178,12 @@ mod tests {
             .join(" ")
     }
 
+    /// `text` with each run of spaces made one, so a text wrapped over
+    /// lines reads as one line.
+    fn flowed(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     /// Every word of what the row chosen does and its name is drawn at every
     /// width from 40 columns to 300, framed, folded or compact, on a console
     /// tall enough, as wrapped text is never cut; and with two panes the
@@ -2936,7 +3194,7 @@ mod tests {
         for row in 0..Item::ALL.len() {
             screen.row = row;
             let setting = Item::ALL[row];
-            let shown = crate::launch::model::shown(setting, &screen.config, screen.here());
+            let shown = model::shown(setting, &screen.config, screen.here());
             let words: Vec<&str> = setting
                 .about()
                 .split(' ')

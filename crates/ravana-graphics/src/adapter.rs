@@ -1,18 +1,12 @@
-//! The card the title's work runs on: the first hardware adapter whose
-//! description holds `RAVANA_ADAPTER` (in any case, trimmed; empty counts
-//! as unset), else the hardware adapter with the most video memory of its
-//! own, the first of equals. Windows' first adapter is often the
-//! processor's own graphics, where a device made without naming an
-//! adapter would run.
+//! The card the title's work runs on: of the hardware adapters in Windows'
+//! order, the one the probe's rule picks, [`ravana_d3d::probe::chosen`],
+//! so the launch screen, the doctor and the game's process all name the
+//! card the device is made on.
 
-use ravana_core::switches::Text;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1,
     IDXGIFactory1,
 };
-
-/// Text the chosen adapter's description holds.
-static NAMED: Text = Text::new("RAVANA_ADAPTER");
 
 /// A hardware adapter, its description and its own video memory.
 #[derive(Debug, Clone)]
@@ -23,34 +17,6 @@ pub struct Card {
     pub name: String,
     /// Its own video memory, in bytes.
     pub own_memory: u64,
-}
-
-/// Which of `cards` (names and own memory, in Windows' order) is chosen:
-/// the first whose name holds `named` in any case, else the one with the
-/// most own memory, the first of equals.
-pub fn choose(cards: &[(&str, u64)], named: Option<&str>) -> Option<usize> {
-    let named = named
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_lowercase);
-    let by_name = named.and_then(|named| {
-        cards
-            .iter()
-            .position(|(name, _)| name.to_lowercase().contains(&named))
-    });
-    by_name.or_else(|| {
-        cards
-            .iter()
-            .enumerate()
-            .fold(
-                None,
-                |best: Option<(usize, u64)>, (index, &(_, memory))| match best {
-                    Some((_, most)) if memory <= most => best,
-                    _ => Some((index, memory)),
-                },
-            )
-            .map(|(index, _)| index)
-    })
 }
 
 /// The hardware adapters, in Windows' order.
@@ -82,7 +48,7 @@ pub fn chosen() -> Option<Card> {
         .iter()
         .map(|card| (card.name.as_str(), card.own_memory))
         .collect();
-    let index = choose(&listed, NAMED.get())?;
+    let index = ravana_d3d::probe::chosen(&listed)?;
     Some(cards.swap_remove(index))
 }
 

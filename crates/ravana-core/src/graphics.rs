@@ -867,6 +867,11 @@ impl RtxSeries {
         !matches!(self, Self::None)
     }
 
+    /// Whether the card makes DLSS's frames: an RTX 40 or 50.
+    pub const fn makes_frames(self) -> bool {
+        matches!(self, Self::Forty | Self::Fifty)
+    }
+
     /// The frame generation a start offers on the card: off, DLSS's two
     /// frames on an RTX 40, and up to six on an RTX 50.
     pub const fn frames(self) -> &'static [FrameGeneration] {
@@ -1599,11 +1604,14 @@ mod tests {
     }
 
     /// Each series offers its frames, off on every card, two on an RTX 40
-    /// and up to six on an RTX 50; a choice the card cannot make is held
-    /// to what it makes, and the game is told so: six on an RTX 40 as two,
-    /// two on an RTX 30 as off; off and FSR's stay as they are.
+    /// and up to six on an RTX 50, which alone make DLSS's frames; a choice
+    /// the card cannot make is held to what it makes, and the game is told
+    /// so: six on an RTX 40 as two, two on an RTX 30 as off; off and FSR's
+    /// stay as they are.
     #[test]
     fn frames_held_to_the_card() {
+        assert!(RtxSeries::Forty.makes_frames() && RtxSeries::Fifty.makes_frames());
+        assert!(!RtxSeries::Older.makes_frames() && !RtxSeries::None.makes_frames());
         assert_eq!(RtxSeries::None.frames(), [FrameGeneration::Off]);
         assert_eq!(RtxSeries::Older.frames(), [FrameGeneration::Off]);
         assert_eq!(

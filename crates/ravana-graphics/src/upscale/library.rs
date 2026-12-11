@@ -445,14 +445,16 @@ fn card_runs(library: &Library, feature: u32, name: &str) -> Result<(), &'static
     }
 }
 
-/// Logs what DLSS needs of Windows and the driver, and what was found.
+/// Logs what DLSS's upscaling needs of Windows and the driver, and what
+/// was found: whether it needs hardware-accelerated GPU scheduling, not
+/// whether scheduling is on, which the host's line about the card says.
 fn tell_needs(library: &Library, supported: bool) {
     let mut needs = abi::Needs::empty();
     let code = unsafe { (library.requirements)(abi::DLSS, &raw mut needs) };
     if code != 0 {
         return;
     }
-    let scheduling = needs.flags & abi::NEEDS_SCHEDULING != 0;
+    let scheduling_needed = needs.flags & abi::NEEDS_SCHEDULING != 0;
     let no_vsync = needs.flags & abi::NEEDS_NO_VSYNC != 0;
     tracing::info!(
         target: "d3d12",
@@ -461,7 +463,7 @@ fn tell_needs(library: &Library, supported: bool) {
         windows_needed = %needs.versions[1],
         driver = %needs.versions[2],
         driver_needed = %needs.versions[3],
-        scheduling,
+        scheduling_needed,
         no_vsync,
         "what DLSS needs of this PC"
     );
