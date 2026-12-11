@@ -513,6 +513,7 @@ impl Room {
             depth_size: HALF,
             origin: None,
             camera: None,
+            kept: None,
         };
         self.follow(list, Program::Emitted, &kept, settings);
     }
@@ -623,6 +624,7 @@ fn lifts_dark_texels() {
             depth_size: PICTURE,
             origin: None,
             camera: None,
+            kept: None,
         };
         room.follow(&pc, Program::Diffuse, &lifted, &settings);
         let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
@@ -693,6 +695,7 @@ fn lifted_quarters(host: &Host, settings: &Settings) -> [[f32; 3]; 4] {
         depth_size: PICTURE,
         origin: None,
         camera: None,
+        kept: None,
     };
     room.follow(&pc, Program::Diffuse, &lifted, settings);
     let back = factory::make(host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
@@ -826,6 +829,7 @@ fn floor_beside_a_box(cones: bool) {
             depth_size: PICTURE,
             origin: None,
             camera: None,
+            kept: None,
         };
         room.follow(&pc, Program::Diffuse, &lifted, &alone);
         let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
@@ -886,6 +890,7 @@ fn caps_the_haze() {
             depth_size: PICTURE,
             origin: None,
             camera: None,
+            kept: None,
         };
         room.follow(&pc, Program::Diffuse, &lifted, &settings);
         let capped = Targets {
@@ -896,6 +901,7 @@ fn caps_the_haze() {
             depth_size: volume,
             origin: None,
             camera: None,
+            kept: None,
         };
         room.follow(&pc, Program::Haze, &capped, &settings);
         let rows = volume[1] * u32::from(slices);
@@ -947,6 +953,7 @@ fn fills_reflections() {
             depth_size: PICTURE,
             origin: None,
             camera: None,
+            kept: None,
         };
         room.follow(&pc, Program::Reflections, &filled, &settings);
         let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * HALF[1])).unwrap();
@@ -1116,6 +1123,7 @@ impl SkyEdge {
             depth_size: WIDE_HALF,
             origin: None,
             camera: None,
+            kept: None,
         };
         follow(list, passes, (Program::Emitted, &kept), settings, lens);
         let lifted = Targets {
@@ -1126,6 +1134,7 @@ impl SkyEdge {
             depth_size: WIDE,
             origin: None,
             camera: None,
+            kept: None,
         };
         follow(list, passes, (Program::Diffuse, &lifted), settings, lens);
         let filled = Targets {
@@ -1136,6 +1145,7 @@ impl SkyEdge {
             depth_size: WIDE,
             origin: None,
             camera: None,
+            kept: None,
         };
         follow(
             list,
@@ -1374,6 +1384,7 @@ impl Hall {
             depth_size: WIDE_HALF,
             origin: None,
             camera: None,
+            kept: None,
         };
         follow(&pc, passes, (Program::Emitted, &kept), settings, lens);
         let lifted = Targets {
@@ -1384,6 +1395,7 @@ impl Hall {
             depth_size: WIDE,
             origin: None,
             camera: None,
+            kept: None,
         };
         follow(&pc, passes, (Program::Diffuse, &lifted), settings, lens);
         let pitch = WIDE[0] * 4;

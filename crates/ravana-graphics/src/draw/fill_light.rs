@@ -88,6 +88,17 @@
 //! the sky as the view turns down to it; each of these at 0 gives the
 //! reflections as they were before it.
 //!
+//! The reflections' passes read the picture's depth the miss program is
+//! given. Where the game gives it none of the picture's size, a texture of
+//! one texel in its place, as in the opening's rooms and at times in the
+//! open, they read the depth the opaque surfaces' reflection pre-pass read,
+//! kept by a pass right after that program while the game has the depth
+//! ready for that program's read (`RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`). At
+//! 0 they read, as before, a view of the depth in the frame's table that
+//! the miss program does not read and nothing readies for a read at its
+//! turn; with that, the opening's rooms showed the game's sky on their
+//! glossy floors, tables and counters.
+//!
 //! `RAVANA_AMBIENT` is unset, `0` or `off` for the title's own light, a
 //! share of the estimate, or `constant:` and a level for an even light,
 //! shaded in creases only with `RAVANA_AMBIENT_GAME_CONES` at 0; the
@@ -152,6 +163,11 @@ static CREASES: Text = Text::new("RAVANA_AMBIENT_SHADE");
 /// Whether reflections take the room's light by direction:
 /// `RAVANA_AMBIENT_SPECULAR_ROOM`, on unless 0.
 static ROOM: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_ROOM", Rule::OnUnlessZero);
+
+/// Whether the reflections' passes read the depth the reflections' pre-pass
+/// read, kept, where the miss program is given no depth of the picture's
+/// size: `RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`, on unless 0.
+static KEPT_DEPTH: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH", Rule::OnUnlessZero);
 
 /// How reflections are shaded: `RAVANA_AMBIENT_SPECULAR_SHADE`.
 static SPECULAR_SHADE: Text = Text::new("RAVANA_AMBIENT_SPECULAR_SHADE");
@@ -250,6 +266,12 @@ static UNFOUND_SAID: AtomicBool = AtomicBool::new(false);
 /// Whether a program whose image or depth did not suit was said.
 static UNSUITED_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Whether the reflections' depth taken from the one kept was said.
+static KEPT_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether the pre-pass's depth being kept was said.
+static KEEPING_SAID: AtomicBool = AtomicBool::new(false);
+
 /// The reflections' programs whose views were told for want of an image
 /// or depth.
 static UNFOUND_TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -264,7 +286,7 @@ const TALLY_SECONDS: f32 = 10.0;
 /// Since the last line of what came after each program, a program each in
 /// [`Program::ALL`]'s order: the dispatches the fill light ran after and
 /// those it left as the title made them.
-static COUNTS: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+static COUNTS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
 
 /// The keeper's dispatches met so far, followed or left: one a frame the
 /// title draws the world in. The frames begun outnumber them while it
@@ -292,20 +314,30 @@ pub enum Program {
     /// The miss program of the reflection rays, not the volumetric or the
     /// screen probes' one.
     Reflections,
+    /// The pre-pass of the reflection rays of opaque surfaces, which reads
+    /// the picture's depth as the miss program after it may not.
+    PrePass,
 }
 
 impl Program {
     /// Every program, in the order the line of what came after each tells
     /// them.
-    pub const ALL: [Self; 4] = [Self::Emitted, Self::Diffuse, Self::Reflections, Self::Haze];
+    pub const ALL: [Self; 5] = [
+        Self::Emitted,
+        Self::Diffuse,
+        Self::PrePass,
+        Self::Reflections,
+        Self::Haze,
+    ];
 
     /// Its place in [`Program::ALL`].
     pub const fn index(self) -> usize {
         match self {
             Self::Emitted => 0,
             Self::Diffuse => 1,
-            Self::Reflections => 2,
-            Self::Haze => 3,
+            Self::PrePass => 2,
+            Self::Reflections => 3,
+            Self::Haze => 4,
         }
     }
 }
@@ -322,6 +354,9 @@ pub struct Known {
     /// The reflections' miss program's, which its containers follow with
     /// the eight hex digits of a variant and `_`.
     pub reflections: Named,
+    /// The opaque surfaces' reflection pre-pass's, which begins the names
+    /// of its variants.
+    pub pre_pass: Named,
 }
 
 /// The title's names.
@@ -342,6 +377,10 @@ const TITLE: Known = Known {
         length: 11,
         hash: 0x7471_fc99_f17a_0d35,
     },
+    pre_pass: Named {
+        length: 20,
+        hash: 0x29d3_7b3d_c140_318a,
+    },
 };
 
 /// The program a compute container is, among those the fill light
@@ -351,8 +390,9 @@ pub fn program(container: &[u8]) -> Option<Program> {
 }
 
 /// The program of `known` a container is: the first whose name it holds,
-/// in the order the diffuse resolve, the keeper, the haze pass, then the
-/// reflections' miss program followed by a variant.
+/// in the order the diffuse resolve, the keeper, the haze pass, the opaque
+/// surfaces' reflection pre-pass, then the reflections' miss program
+/// followed by a variant.
 pub fn program_among(container: &[u8], known: &Known) -> Option<Program> {
     if names(container, known.diffuse) {
         Some(Program::Diffuse)
@@ -360,6 +400,8 @@ pub fn program_among(container: &[u8], known: &Known) -> Option<Program> {
         Some(Program::Emitted)
     } else if names(container, known.haze) {
         Some(Program::Haze)
+    } else if names(container, known.pre_pass) {
+        Some(Program::PrePass)
     } else if names_variant(container, known.reflections) {
         Some(Program::Reflections)
     } else {
@@ -661,9 +703,10 @@ pub enum Left {
 
 /// The share of the estimate and the even level the fill light gives
 /// after `program` with `settings`, a frame's light `sampled` or not yet:
-/// the reflections take theirs, the keeper samples even when only the
-/// reflections ask, and the rest take the amount; an estimate waits for a
-/// frame's light, and the haze for a ceiling and no even light. With a
+/// the reflections take theirs, their pre-pass has its depth kept whenever
+/// they are asked for, giving nothing, the keeper samples even when only
+/// the reflections ask, and the rest take the amount; an estimate waits for
+/// a frame's light, and the haze for a ceiling and no even light. With a
 /// floor the resolve is lifted to it with no estimate while none is asked
 /// or no frame's light is sampled yet.
 ///
@@ -675,6 +718,10 @@ pub fn plan(program: Program, settings: &Settings, sampled: bool) -> Result<(f32
         (Program::Reflections, _, reflected) => {
             let reflected = reflected.ok_or(Left::Unasked)?;
             (reflected.share, reflected.sky)
+        }
+        (Program::PrePass, _, reflected) => {
+            reflected.ok_or(Left::Unasked)?;
+            return Ok((0.0, 0.0));
         }
         (Program::Emitted, Amount::Off, Some(_)) => (0.0, 0.0),
         (Program::Diffuse, Amount::Off, _) if settings.floor > 0.0 => (0.0, 0.0),
@@ -716,6 +763,11 @@ pub struct Targets {
     /// The camera's rows the reflections' program reads, a raw buffer
     /// view; none where the passes read none.
     pub camera: Option<u64>,
+    /// The card address of the depth the reflections' pre-pass read, kept:
+    /// where the pass after the pre-pass keeps it, and where the passes
+    /// after the reflections read the picture's depth in place of the
+    /// depth's view; none where neither.
+    pub kept: Option<u64>,
 }
 
 /// Whether the ray-tracing structure builder runs, so the title's rays
@@ -740,11 +792,13 @@ pub fn layer(roots: &[Root], resources: &[Binding]) -> u32 {
 
 /// After a dispatch of `made` recorded on `pc` of `host`, with the list's
 /// `state` and title `heaps`: the fill light's passes when the program is
-/// one it follows, an `indirect` dispatch only for the reflections, while
-/// anything is asked of it and the structure builder does not run. The
-/// image and depth are found in the program's tables and judged before the
-/// estimate is planned, and only then readied and bound; whatever is
-/// missing leaves the program's output as the title made it.
+/// one it follows, an `indirect` dispatch only for the reflections and
+/// their pre-pass, while anything is asked of it and the structure builder
+/// does not run. The image and depth are found in the program's tables and
+/// judged before the estimate is planned, and only then readied and bound;
+/// whatever is missing leaves the program's output as the title made it.
+/// After the pre-pass its depth is kept, while the reflections are asked
+/// for.
 pub(crate) fn after_dispatch(
     host: &Host,
     pc: &mut HostList,
@@ -759,11 +813,16 @@ pub(crate) fn after_dispatch(
         return;
     };
     let settings = settings();
-    if (indirect && program != Program::Reflections) || !settings.asked() || builder_runs() {
+    let indirect_followed = matches!(program, Program::Reflections | Program::PrePass);
+    if (indirect && !indirect_followed) || !settings.asked() || builder_runs() {
         return;
     }
     let roots = state.compute.as_slice();
     let resources = first_stage.translation.resources.as_slice();
+    if program == Program::PrePass {
+        keep_depth(host, pc, (roots, heaps), (resources, &made.name), settings);
+        return;
+    }
     let rays = layer(roots, resources);
     if program == Program::Reflections && !settings.follows_layer(rays) {
         tally(Outcome::Water, settings);
@@ -775,12 +834,12 @@ pub(crate) fn after_dispatch(
     }
     let view_heap = unsafe { find::title_heap(heaps[0]) };
     let tables = find::Tables::new(roots, view_heap, resources);
-    let (image, depth) = tables.look(program);
+    let (image, depth) = picture(&tables, program);
     let (Some(image), Some(depth)) = (image, depth) else {
         unfound(program, &tables, &made.name, settings);
         return;
     };
-    if !find::suits(program, &image.shape, &depth.shape) {
+    if !find::suits(program, &image.shape, &depth.shape()) {
         if !UNSUITED_SAID.swap(true, Ordering::Relaxed) {
             tracing::info!(target: "d3d12", ?program, format = image.shape.format, "the fill light leaves a program as it is: its image or depth is not of the format or size it takes");
         }
@@ -819,7 +878,7 @@ pub(crate) fn after_dispatch(
     }
     if FOLLOWED.fetch_add(1, Ordering::Relaxed) < FOLLOWED_TOLD {
         let rows = camera.map_or_else(|| String::from("none"), |(_, address)| rows_told(address));
-        tracing::info!(target: "d3d12", ?program, layer, size = ?targets.size, share, even, image = ?image.place, depth = ?depth.place, depth_size = ?targets.depth_size, depth_format = depth.shape.format, origin = targets.origin.is_some(), camera = %rows, "the fill light follows a program of the title's");
+        tracing::info!(target: "d3d12", ?program, layer, size = ?targets.size, share, even, image = ?image.place, depth = %depth.told(), depth_size = ?targets.depth_size, depth_format = depth.shape().format, origin = targets.origin.is_some(), camera = %rows, "the fill light follows a program of the title's");
     }
     if crate::output::card_times::on() {
         pc.time_work(host, crate::output::card_times::Program::Own("fill light"));
@@ -844,6 +903,97 @@ pub(crate) fn after_dispatch(
         }
         tally(Outcome::Ran(rays), settings);
     }
+}
+
+/// The image and the depth the passes after `program` take from `tables`:
+/// for the reflections, where their program reads no depth of twice the
+/// image's size, the depth their pre-pass read, kept last at twice its
+/// size a texel either way, where `RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`
+/// leaves it on, said once, else a depth of the frame's table as before.
+fn picture(
+    tables: &find::Tables<'_>,
+    program: Program,
+) -> (Option<find::Hit>, Option<find::Depth>) {
+    let kept_on = program == Program::Reflections && KEPT_DEPTH.on();
+    let (image, depth) = tables.look(program, !kept_on);
+    if depth.is_some() || !kept_on {
+        return (image, depth.map(find::Depth::View));
+    }
+    let kept = image
+        .zip(passes::kept())
+        .and_then(|(image, (address, size))| {
+            let shape = find::kept_shape(size);
+            find::twice(&shape, &image.shape).then_some(find::Depth::Kept { address, shape })
+        });
+    if kept.is_some() {
+        if !KEPT_SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(target: "d3d12", "the fill light takes the reflections' depth from the one their pre-pass read, kept, as their own program reads none of the picture's size");
+        }
+        return (image, kept);
+    }
+    let (image, depth) = tables.look(program, true);
+    (image, depth.map(find::Depth::View))
+}
+
+/// After a dispatch of the reflections' pre-pass, recorded on `pc` of
+/// `host` with the compute `roots` and title `heaps` bound, its program
+/// reading `resources` and named `name`: the depth it reads kept in the
+/// fill light's buffer of its size by a pass right after it, while the
+/// reflections are asked for and `RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`
+/// leaves it on; said the first time. Its dispatch is counted followed, or
+/// left where its depth or the buffer cannot be had.
+fn keep_depth(
+    host: &Host,
+    pc: &mut HostList,
+    (roots, heaps): (&[Root], [usize; 2]),
+    (resources, name): (&[Binding], &str),
+    settings: &Settings,
+) {
+    let program = Program::PrePass;
+    if !KEPT_DEPTH.on() || plan(program, settings, true).is_err() {
+        return;
+    }
+    if heaps[0] == 0 {
+        count(program, false);
+        return;
+    }
+    let view_heap = unsafe { find::title_heap(heaps[0]) };
+    let tables = find::Tables::new(roots, view_heap, resources);
+    let Some(depth) = tables.picture_depth() else {
+        unfound(program, &tables, name, settings);
+        return;
+    };
+    let Ok(width) = u32::try_from(depth.shape.width) else {
+        count(program, false);
+        return;
+    };
+    let size = [width, depth.shape.height];
+    let Some(passes) = passes::shared(host) else {
+        count(program, false);
+        return;
+    };
+    let Some(kept) = passes::keep_at(host, size) else {
+        count(program, false);
+        return;
+    };
+    let Some(targets) = find::keeping(host, pc, (roots, heaps), depth, kept) else {
+        unfound(program, &tables, name, settings);
+        return;
+    };
+    if !KEEPING_SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(target: "d3d12", place = ?depth.place, size = ?size, format = depth.shape.format, "the fill light keeps the depth the reflections' pre-pass reads, for the reflections' passes later in the frame");
+    }
+    if crate::output::card_times::on() {
+        pc.time_work(host, crate::output::card_times::Program::Own("fill light"));
+    }
+    follow(
+        pc.list(),
+        passes,
+        (program, OPAQUE_LAYER),
+        &targets,
+        (0.0, 0.0),
+        settings,
+    );
 }
 
 /// The camera's rows read from the title's memory at `address`, the first
@@ -1129,7 +1279,7 @@ fn count(program: Program, followed: bool) {
 /// Each program's counts `counts`, in [`Program::ALL`]'s order: the
 /// dispatches the fill light ran after and those it left, as the line of
 /// what came after each program tells them.
-pub fn counted(counts: &[[u64; 2]; 4]) -> String {
+pub fn counted(counts: &[[u64; 2]; 5]) -> String {
     Program::ALL
         .iter()
         .zip(counts)

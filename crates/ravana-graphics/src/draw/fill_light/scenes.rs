@@ -404,6 +404,7 @@ fn after_passes(
         depth_size: PICTURE,
         origin: None,
         camera: None,
+        kept: None,
     };
     let settings = Settings {
         amount: Amount::Estimate(share),

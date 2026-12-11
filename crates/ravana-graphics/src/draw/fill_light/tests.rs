@@ -15,8 +15,9 @@ use super::find::{
 };
 use super::passes::{
     GAME_LENS, GRID_BYTES, Lens, MODE_ABOVE, MODE_ALPHA, MODE_CAMERA, MODE_CONES, MODE_COVER,
-    MODE_FAR, MODE_HELD, MODE_HOLD_SETTLE, MODE_ORIGIN, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY,
-    MODE_STEADY, Passes, Rays, Step, TILE_BYTES, constants, lens_from, rows_half_height, steps,
+    MODE_FAR, MODE_HELD, MODE_HOLD_SETTLE, MODE_KEPT, MODE_ORIGIN, MODE_ROOM, MODE_SEEN,
+    MODE_SHADE, MODE_SKY, MODE_STEADY, Passes, Rays, Step, TILE_BYTES, constants, kept_bytes,
+    lens_from, rows_half_height, steps,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
@@ -43,6 +44,7 @@ fn known() -> Known {
         emitted: named(b"CS_Surface_Glow"),
         haze: named(b"CS_Fog_Light_Add"),
         reflections: named(b"CS_RayMiss_"),
+        pre_pass: named(b"CS_Mirror_Prepare_Solid"),
     }
 }
 
@@ -136,7 +138,8 @@ fn reads_haze_and_creases() {
 }
 
 /// Spec 09 case 31: programs are known by the first name a container holds
-/// in the order the diffuse resolve, the keeper and the haze pass; the
+/// in the order the diffuse resolve, the keeper, the haze pass and the
+/// reflections' pre-pass, whose name begins its variants' names; the
 /// reflections' name counts only followed by eight hex digits and `_`, not
 /// inside a longer name nor cut short by the container's end.
 #[test]
@@ -153,6 +156,15 @@ fn knows_programs_by_name() {
     );
     assert_eq!(of(b"..CS_Surface_Glow_77aa.."), Some(Program::Emitted));
     assert_eq!(of(b"CS_Fog_Light_Add"), Some(Program::Haze));
+    assert_eq!(
+        of(b"..CS_Mirror_Prepare_Solid_Screen_1a2b3c4d_Main.."),
+        Some(Program::PrePass)
+    );
+    assert_eq!(
+        of(b"..CS_Mirror_Prepare_Solid_1a2b3c4d_Main.."),
+        Some(Program::PrePass)
+    );
+    assert_eq!(of(b"..CS_Mirror_Prepare_Glass_1a2b3c4d_.."), None);
     assert_eq!(
         of(b"..CS_RayMiss_9f8e7d6c_Main.."),
         Some(Program::Reflections)
@@ -216,6 +228,12 @@ fn plans_what_each_program_gets() {
     let nothing = asking(Amount::Off, None);
     assert!(!nothing.asked() && estimate.asked() && only_mirrors.asked());
     assert_eq!(plan(Program::Emitted, &nothing, true), Err(Left::Unasked));
+    assert_eq!(plan(Program::PrePass, &only_mirrors, false), Ok((0.0, 0.0)));
+    assert_eq!(plan(Program::PrePass, &estimate, true), Ok((0.0, 0.0)));
+    assert_eq!(
+        plan(Program::PrePass, &asking(Amount::Estimate(0.6), None), true),
+        Err(Left::Unasked)
+    );
 }
 
 /// The floor reads a finite level above zero, no higher than the most,
@@ -308,10 +326,10 @@ fn counts_each_program() {
     for (at, program) in Program::ALL.into_iter().enumerate() {
         assert_eq!(program.index(), at);
     }
-    let counts = [[64, 0], [64, 1], [126, 0], [0, 5]];
+    let counts = [[64, 0], [64, 1], [63, 2], [126, 0], [0, 5]];
     assert_eq!(
         counted(&counts),
-        "Emitted 64, 0; Diffuse 64, 1; Reflections 126, 0; Haze 0, 5"
+        "Emitted 64, 0; Diffuse 64, 1; PrePass 63, 2; Reflections 126, 0; Haze 0, 5"
     );
 }
 
@@ -320,13 +338,14 @@ fn counts_each_program() {
 #[test]
 fn places_and_depths() {
     assert_eq!(
-        (
-            light_place(Program::Diffuse).slot,
-            light_place(Program::Diffuse).dword
-        ),
-        (1, 176)
+        light_place(Program::Diffuse).map(|place| (place.slot, place.dword)),
+        Some((1, 176))
     );
-    assert_eq!(light_place(Program::Reflections).dword, 104);
+    assert_eq!(
+        light_place(Program::Reflections).map(|place| place.dword),
+        Some(104)
+    );
+    assert_eq!(light_place(Program::PrePass), None);
     assert!(depth_like(&flat(19, 8, 8)) && depth_like(&flat(45, 8, 8)));
     assert!(!depth_like(&flat(41, 8, 8)));
     let volume = Shape {
@@ -417,6 +436,7 @@ fn passes_and_groups() {
         depth_size: [1281, 719],
         origin: None,
         camera: None,
+        kept: None,
     };
     assert_eq!(
         steps(Program::Emitted, &targets, (false, Rays::Estimate)),
@@ -443,7 +463,17 @@ fn passes_and_groups() {
         steps(Program::Reflections, &targets, (false, Rays::Estimate))[2],
         (Step::Reflect, [161, 90, 1])
     );
+    let picture = Targets {
+        depth_size: [1472, 832],
+        kept: Some(5),
+        ..targets
+    };
+    assert_eq!(
+        steps(Program::PrePass, &picture, (false, Rays::OpaqueRoom)),
+        [(Step::Keep, [184, 104, 1])]
+    );
     assert_eq!((TILE_BYTES, GRID_BYTES), (1_081_440, 1_152_000));
+    assert_eq!(kept_bytes([1472, 832]), 4_898_816);
 }
 
 /// A camera reads from a near plane above zero and a vertical field of
@@ -509,6 +539,7 @@ fn constants_in_order() {
         depth_size: [1920, 1080],
         origin: None,
         camera: None,
+        kept: None,
     };
     let settings = Settings {
         creases: [0.5, 2.0],
@@ -558,10 +589,11 @@ fn specular_shade_reads_its_parts() {
 }
 
 /// The constants' last three words carry the mode, the room's light, the
-/// alpha layer, the sky kept inside the picture and above it, the shading, the glass's depth, the camera's
-/// rows, the memory's sky, the holders' light and the game's cones as the
-/// settings ask and the targets bind them, and the shading's share and
-/// reach, 1 and 0 without it; the first thirteen do not change with them.
+/// alpha layer, the sky kept inside the picture and above it, the shading,
+/// the glass's depth, the camera's rows, the memory's sky, the holders'
+/// light, the game's cones and the kept depth as the settings ask and the
+/// targets bind them, and the shading's share and reach, 1 and 0 without
+/// it; the first thirteen do not change with them.
 #[test]
 fn constants_carry_the_reflections_words() {
     let plain = Targets {
@@ -572,10 +604,12 @@ fn constants_carry_the_reflections_words() {
         depth_size: [1472, 832],
         origin: None,
         camera: None,
+        kept: None,
     };
     let bound = Targets {
         origin: Some(7),
         camera: Some(9),
+        kept: Some(11),
         ..plain
     };
     let asked = asking(Amount::Off, None);
@@ -599,6 +633,7 @@ fn constants_carry_the_reflections_words() {
             | MODE_COVER
             | MODE_HOLD_SETTLE
             | MODE_ABOVE
+            | MODE_KEPT
     );
     assert_eq!(
         all[14..]
@@ -666,6 +701,7 @@ fn steps_by_layer() {
         depth_size: [1472, 832],
         origin: None,
         camera: None,
+        kept: None,
     };
     let over = [92, 52, 1];
     assert_eq!(
@@ -705,7 +741,7 @@ fn steps_by_layer() {
         steps(Program::Diffuse, &targets, (false, Rays::OpaqueRoom)),
         steps(Program::Diffuse, &targets, (false, Rays::Estimate))
     );
-    assert_eq!(Step::ALL.len(), 10);
+    assert_eq!(Step::ALL.len(), 11);
 }
 
 /// The camera's rows are told by their columns, the rays for the right
