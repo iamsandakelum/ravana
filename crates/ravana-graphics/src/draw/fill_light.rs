@@ -89,26 +89,31 @@
 //! reflections as they were before it.
 //!
 //! The reflections' passes read the picture's depth the opaque surfaces'
-//! reflection pre-pass, the fifth program followed, read, kept by a pass
-//! right after that program, at the game's own read of it
+//! reflection pre-pass, the fifth program followed, read, kept by a pass right
+//! after that program, at the game's own read of it
 //! (`RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`), before any depth view the miss
 //! program is given (`RAVANA_AMBIENT_SPECULAR_KEPT_FIRST`). The kept depth
-//! counts only once its pass is recorded, a buffer for each size it is kept
-//! at, and only within two frames begun of the one it was kept in. In the
-//! house of the story's start the place the miss program reads a depth at
-//! holds at times a 32-bit view of the picture's size, at others a texture
-//! of one texel, as in the opening's rooms and at times in the open. That
-//! view shows no surface on the floors, glass and tables: read before the
-//! kept depth, the passes left the misses' sky on every floor texel, the
-//! same white frost as with no stand-in at all, and gave glass the sky or
-//! the room's light texel by texel, a mosaic of blocks, as no way they
-//! marched met a surface; in the same rooms, with the kept depth read,
-//! floors and glass took the room's light. At 0 the view is read first, as
-//! before. Where neither suits nor any depth is kept lately they read a
-//! view of the depth in the frame's table, one the miss program does not
-//! read itself, which left the opening's rooms the same frost. That the
-//! view at the miss program's depth place shows no surface is inferred from
-//! runs, not measured on the card.
+//! counts only once its pass is recorded, a buffer for each size it is kept at,
+//! and only within two frames begun of the one it was kept in. In runs in the
+//! house of the story's start the place the miss program reads a depth at held
+//! a 32-bit view of the picture's size while the game traced reflections on
+//! water, the lake outside in view, and a texture of one texel otherwise, as in
+//! the opening's rooms and at times in the open. Read before the kept depth,
+//! that view showed no surface on the floors, glass and tables: the passes left
+//! the misses' sky on every floor texel, as white as with no stand-in at all,
+//! and gave glass the sky or the room's light texel by texel, a mosaic of
+//! blocks, as no way they marched met a surface; in frames where the place held
+//! one texel and the kept depth was read, in other views of the same rooms,
+//! floors and glass took the room's light. That the view shows no surface is
+//! inferred from those runs, not measured on the card. With water in view the
+//! passes, the room's level and its memory work as they do elsewhere, where
+//! over that view the passes left every texel as the misses made it and the
+//! level stood still: wet and glossy ground by water keeps the sky only where
+//! the sky's switches keep it, and the particles' hold follows the level as it
+//! moves. At 0 the view is read first, as before. Where neither suits nor any
+//! depth is kept lately they read a view of the depth in the frame's table, one
+//! the miss program does not read itself, which left the opening's rooms the
+//! same frost.
 //!
 //! The sixth program followed is the last pass over the light the game
 //! draws transparent surfaces and particles with, a volume of the view its
@@ -832,6 +837,15 @@ pub fn plan(program: Program, settings: &Settings, sampled: bool) -> Result<(f32
     Ok((share, even))
 }
 
+/// Whether the passes after a program [`plan`] gives `planned` look in its
+/// tables for an image and a depth: not where nothing is asked of them
+/// after it or the haze is left as it is, so no depth is sought or said
+/// for such a program; one waiting for a frame's light still is, so what
+/// it lacks is told.
+pub fn looks(planned: Result<(f32, f32), Left>) -> bool {
+    !matches!(planned, Err(Left::Unasked | Left::Haze))
+}
+
 /// What the passes after a program read and write: PC descriptor handles
 /// in the view heap the list has set, and the sizes of their copies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -884,11 +898,13 @@ pub fn layer(roots: &[Root], resources: &[Binding]) -> u32 {
 /// `state` and title `heaps`: the fill light's passes when the program is
 /// one it follows, an `indirect` dispatch only for the reflections and
 /// their pre-pass, while anything is asked of it and the structure builder
-/// does not run. The image and depth are found in the program's tables and
-/// judged before the estimate is planned, and only then readied and bound;
-/// whatever is missing leaves the program's output as the title made it.
-/// After the pre-pass its depth is kept, while the reflections are asked
-/// for.
+/// does not run. A program nothing is asked of after it, or a haze left as
+/// it is, is left before its tables are looked in, so no depth is sought
+/// or said for it; else the image and depth are found in the program's
+/// tables and judged, the estimate waiting for a frame's light, and only
+/// then readied and bound; whatever is missing leaves the program's output
+/// as the title made it. After the pre-pass its depth is kept, while the
+/// reflections are asked for.
 pub(crate) fn after_dispatch(
     host: &Host,
     pc: &mut HostList,
@@ -918,6 +934,10 @@ pub(crate) fn after_dispatch(
         tally(Outcome::Water, settings);
         return;
     }
+    let planned = plan(program, settings, SAMPLED.load(Ordering::Relaxed));
+    if !looks(planned) {
+        return;
+    }
     if heaps[0] == 0 {
         count(program, false);
         return;
@@ -940,13 +960,9 @@ pub(crate) fn after_dispatch(
         count(program, false);
         return;
     };
-    let (share, even) = match plan(program, settings, SAMPLED.load(Ordering::Relaxed)) {
-        Ok(planned) => planned,
-        Err(Left::Early) => {
-            early(program, settings);
-            return;
-        }
-        Err(Left::Unasked | Left::Haze) => return,
+    let Ok((share, even)) = planned else {
+        early(program, settings);
+        return;
     };
     let layer = if program == Program::Reflections {
         rays

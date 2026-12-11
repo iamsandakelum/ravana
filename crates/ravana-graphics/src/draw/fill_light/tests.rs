@@ -23,7 +23,7 @@ use super::passes::{
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
     Amount, FLOOR_MOST, Gloss, Known, Left, OPAQUE_LAYER, PARTICLES_UNSET, Program, Reflected,
-    Settings, Targets, counted, haze_ceiling, layer, layer_names, particles_ceiling, plan,
+    Settings, Targets, counted, haze_ceiling, layer, layer_names, looks, particles_ceiling, plan,
     program_among, read_amount, read_creases, read_floor, read_haze, read_reflected,
     under_fallback,
 };
@@ -312,6 +312,38 @@ fn the_particles_ceiling_asks_for_nothing_alone() {
         assert_eq!(plan(Program::Particles, &beside, true), Ok((2.0, 0.0)));
         assert_eq!(plan(Program::Particles, &beside, false), Err(Left::Early));
     }
+}
+
+/// With light for dark areas asked and reflections left to the game, as
+/// `RAVANA_AMBIENT_SPECULAR=0` leaves them, the reflections' and their
+/// pre-pass's tables are not looked in, so no depth of theirs is sought or
+/// said, nor the haze's without a ceiling; the reflections asked for are
+/// looked in before a frame's light is sampled too, so what they lack is
+/// told, and so are the programs given light.
+#[test]
+fn programs_nothing_is_asked_of_are_not_looked_in() {
+    let mirrors = Some(Reflected {
+        share: 1.0,
+        sky: 0.0,
+    });
+    let unmirrored = asking(Amount::Estimate(0.8), None);
+    for program in [Program::Reflections, Program::PrePass] {
+        assert!(
+            !looks(plan(program, &unmirrored, true)),
+            "{program:?} looked in"
+        );
+    }
+    let no_haze = Settings {
+        haze: 0.0,
+        ..unmirrored
+    };
+    assert!(!looks(plan(Program::Haze, &no_haze, true)));
+    for program in [Program::Diffuse, Program::Emitted] {
+        assert!(looks(plan(program, &unmirrored, true)), "{program:?}");
+    }
+    let mirrored = asking(Amount::Estimate(0.8), mirrors);
+    assert!(looks(plan(Program::Reflections, &mirrored, false)));
+    assert!(looks(plan(Program::Reflections, &mirrored, true)));
 }
 
 /// The floor reads a finite level above zero, no higher than the most,
