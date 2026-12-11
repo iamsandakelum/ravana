@@ -1,13 +1,14 @@
 //! A recording run's progress, shared without a lock: the recording's
 //! driver says each step it starts and how long it lasts where it knows,
-//! the book counts the pipelines it holds and learns, when the render
-//! phases are made and when it is recorded, and the cover over the picture
-//! and the file beside the book read it all as one [`Snapshot`], the share
-//! of the bar shown only ever moving forward. A step said after a later
-//! one is passed over, so the step never goes back either.
+//! and whether it went on without seeing the game's first screen; the book
+//! counts the pipelines it holds and learns, when the render phases are
+//! made and when it is recorded; and the cover over the picture and the
+//! file beside the book read it all as one [`Snapshot`], the share of the
+//! bar shown only ever moving forward. A step said after a later one is
+//! passed over, so the step never goes back either.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
 
 use ravana_core::recording::{FILE, Snapshot, Step};
@@ -23,8 +24,12 @@ static STEP: AtomicU64 = AtomicU64::new(0);
 /// The share of the bar shown, in thousandths.
 static SHOWN: AtomicU16 = AtomicU16::new(0);
 
-/// The pipelines the book holds.
+/// The most pipelines the book was counted to hold.
 static HOLDS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the driver went on from the first screen without the logo's
+/// look seeing it.
+static UNSEEN: AtomicBool = AtomicBool::new(false);
 
 /// The pipelines the book held when it was last said whole, plus one; 0
 /// while not known.
@@ -74,9 +79,18 @@ pub fn step(step: Step, lasts: Option<Duration>) {
     });
 }
 
-/// Counts `count` pipelines in the book.
+/// Says the driver goes on from the first screen without the logo's look
+/// having seen it; said before that step, so a reader of the step reads
+/// this too.
+pub fn unseen() {
+    UNSEEN.store(true, Ordering::Release);
+}
+
+/// Counts `count` pipelines in the book, the most counted kept: a run's
+/// book only grows, so a count taken from its files as the run starts
+/// never takes back one the open book gave.
 pub(super) fn holds(count: usize) {
-    HOLDS.store(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
+    HOLDS.fetch_max(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
 }
 
 /// Says a whole book held `count` pipelines when it was last counted.
@@ -97,6 +111,7 @@ pub fn snapshot() -> Snapshot {
         expected: EXPECTED.load(Ordering::Relaxed).checked_sub(1),
         phases: phases_at(),
         last_new: Duration::from_millis(LAST_NEW.load(Ordering::Relaxed)),
+        unseen: UNSEEN.load(Ordering::Acquire),
     }
 }
 
@@ -115,13 +130,20 @@ pub(super) fn tell(folder: &Path) {
     let _ = std::fs::write(folder.join(FILE), now.line(shown(&now)));
 }
 
+/// Takes away the progress told in [`FILE`] in `folder`, as a recording
+/// run ends itself or a later start finds what one ended before it could
+/// left; nothing where there is none.
+pub fn forget(folder: &Path) {
+    let _ = std::fs::remove_file(folder.join(FILE));
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use ravana_core::recording::{Snapshot, Step};
+    use ravana_core::recording::{FILE, Snapshot, Step};
 
-    use super::{shown, snapshot, step, unword, word};
+    use super::{forget, holds, shown, snapshot, step, tell, unseen, unword, word};
 
     /// A step's word holds its number, its length to a tenth of a second
     /// rounded up and when it began to the millisecond; a step of no known
@@ -181,5 +203,35 @@ mod tests {
         assert!(settling(56, 57).reached() < 760);
         assert_eq!(shown(&settling(56, 57)), 760);
         assert_eq!(shown(&settling(56, 80)), 937);
+    }
+
+    /// The book's count keeps the most counted, so a smaller count said
+    /// after a larger one, as the files counted at the start may be after
+    /// the open book's, never takes it back; the first screen read as not
+    /// seen once the driver says so.
+    #[test]
+    fn keeps_the_most_counted() {
+        holds(60_486);
+        holds(12);
+        assert!(snapshot().book >= 60_486);
+        holds(60_490);
+        assert!(snapshot().book >= 60_490);
+        unseen();
+        assert!(snapshot().unseen);
+    }
+
+    /// The progress told beside the book reads back as a whole line, and is
+    /// taken away again; taking away what is not there does nothing.
+    #[test]
+    fn tells_and_takes_away() {
+        let folder = std::env::temp_dir().join(format!("ravana-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        tell(&folder);
+        let told = std::fs::read_to_string(folder.join(FILE)).unwrap();
+        assert!(Snapshot::read(&told).is_some(), "{told}");
+        forget(&folder);
+        assert!(!folder.join(FILE).exists());
+        forget(&folder);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

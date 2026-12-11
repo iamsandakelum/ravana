@@ -2348,8 +2348,9 @@ fn record_book(
 /// `shown` thousandths of its bar shown, saying what the cover over the
 /// game's picture says: the step's place with the bar, what the run does
 /// and the percentage; under them the pipelines learned and the book's
-/// count, against a whole book's where one was counted; then whether the
-/// render phases are made, the time taken and the time left.
+/// count, against a whole book's where [`Snapshot::against`] gives one;
+/// then whether the render phases are made, the time taken and the time
+/// left.
 fn recording_row(now: &Snapshot, shown: u16) -> Row {
     let mut counts = vec![
         plain(progress::grouped(now.learned)),
@@ -4089,10 +4090,12 @@ pub(crate) mod tests {
     /// what the cover over its picture says: the step's place with the bar
     /// at the share shown, what the run does and the percentage; under
     /// them the pipelines learned and the book's count, against a whole
-    /// book's where one was counted; then whether the render phases are
-    /// made, the time taken and the time left. Settling, it tells how long
-    /// nothing new came. On a panel 80 columns wide every line of every
-    /// step reads whole, with counts as long as a book's.
+    /// book's where one was counted and the book holds fewer; then whether
+    /// the render phases are made, the time taken and the time left.
+    /// Settling, it tells how long nothing new came, and at the first
+    /// screen that the driver went on without seeing it. On a panel 80
+    /// columns wide every line of every step reads whole, with counts as
+    /// long as a book's.
     #[test]
     fn the_line_follows_the_recording() {
         let now = Snapshot {
@@ -4145,9 +4148,33 @@ pub(crate) mod tests {
         let longest = Snapshot {
             learned: 188_798,
             book: 188_798,
-            expected: Some(188_798),
+            expected: Some(188_799),
+            unseen: true,
             ..settling
         };
+        let widest = drawn(&recording_row(&longest, 999), 296);
+        assert!(
+            widest.contains("188,798 learned · 188,798 of about 188,799 in the book"),
+            "{widest}"
+        );
+        let past = Snapshot {
+            book: 190_000,
+            ..longest
+        };
+        let alone = drawn(&recording_row(&past, 999), 296);
+        assert!(
+            alone.contains("188,798 learned · 190,000 in the book"),
+            "{alone}"
+        );
+        let unseen = Snapshot {
+            step: Step::FirstScreen,
+            ..longest
+        };
+        let going_on = drawn(&recording_row(&unseen, 110), 296);
+        assert!(
+            going_on.contains("first screen not seen: going on · 11%"),
+            "{going_on}"
+        );
         for step in Step::ALL {
             for at in [now, longest] {
                 let row = recording_row(&Snapshot { step, ..at }, 1_000);

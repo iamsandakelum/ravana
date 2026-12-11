@@ -1,16 +1,17 @@
 //! Spec 09 3.17's book in a folder of its own: a graphics pipeline and a
 //! compute one noted, their shared shader held once, read back by number
 //! into records of the same keys; a torn tail cut when the book opens; an
-//! entry that does not read whole refused; the containers a flush appends
-//! read back where they lie, their hashes checked.
+//! entry that does not read whole refused; the book's files counted as a
+//! recording starts as the open book counts them; the containers a flush
+//! appends read back where they lie, their hashes checked.
 
 use std::io::Write as _;
 
 use std::time::Duration;
 
 use super::{
-    Entry, PIPELINES, SHADERS, WHOLE, flush, lies_at, note_in, open_in, pipeline_record, read_back,
-    read_book, read_entry, record_of, recorded, whole,
+    Entry, PIPELINES, SHADERS, WHOLE, flush, held_on_disk, lies_at, note_in, open_in,
+    pipeline_record, read_back, read_book, read_entry, record_of, recorded, whole, whole_count,
 };
 use crate::pipeline::intern;
 use crate::pipeline::record::Record;
@@ -115,6 +116,32 @@ fn whole_once_marked() {
     assert!(!whole(&folder));
     std::fs::write(folder.join(WHOLE), "3\n").unwrap();
     assert!(whole(&folder));
+}
+
+/// A recording run counts the book its files hold as it starts, as the
+/// book counts them once open: each key once, a torn tail left out; a
+/// folder with no book counts none. The count of a whole book reads from
+/// the file beside it, and one that does not read gives none.
+#[test]
+fn counts_the_book_on_disk() {
+    let folder = folder("counts");
+    assert_eq!(held_on_disk(&folder), None);
+    std::fs::create_dir_all(&folder).unwrap();
+    let stages = [(0_u8, [7_u8; 32])];
+    let mut bytes = Vec::new();
+    for key in [[1; 16], [2; 16], [1; 16]] {
+        bytes.extend(pipeline_record(key, &stages, None));
+    }
+    bytes.extend([9, 0, 0]);
+    std::fs::write(folder.join(PIPELINES), &bytes).unwrap();
+    assert_eq!(held_on_disk(&folder), Some(2));
+    assert_eq!(open_in(&folder).unwrap().keys.len(), 2);
+    assert_eq!(whole_count(&folder), None);
+    std::fs::write(folder.join(WHOLE), "88798\n").unwrap();
+    assert_eq!(whole_count(&folder), Some(88_798));
+    std::fs::write(folder.join(WHOLE), "whole\n").unwrap();
+    assert_eq!(whole_count(&folder), None);
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// The containers a flush appends are known on disk where their bytes lie:

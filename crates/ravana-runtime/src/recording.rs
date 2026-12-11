@@ -13,9 +13,11 @@
 //! keys, mouse and pads go nowhere (`ravana-input`), and the run's sound
 //! is muted while it records, and a mark beside the book
 //! says so until it is given back, so a start after a recording that was
-//! ended before it could give the sound back gives it back. Each step the
-//! driver starts is said to the book's progress with how long it lasts,
-//! for the cover and the warm to show.
+//! ended before it could give the sound back gives it back, and takes away
+//! the progress that recording told beside the book. Each step the driver
+//! starts is said to the book's progress with how long it lasts, for the
+//! cover and the warm to show, and that it went on without seeing the
+//! game's first screen where so.
 
 use std::time::Duration;
 
@@ -70,10 +72,13 @@ const MUTED: &str = "recording-muted.txt";
 
 /// Mutes the sound and starts the driver on a thread of its own when this
 /// run records the book; otherwise gives back the sound a recording left
-/// muted.
+/// muted and takes away the progress one left told beside the book.
 pub(crate) fn start() {
     if !book::recording() {
         unmute_left();
+        if let Some(folder) = book::folder() {
+            progress::forget(&folder);
+        }
         return;
     }
     mute(true);
@@ -167,6 +172,9 @@ fn drive() {
         LAST_PRESS,
     ) && start_screen_seen();
     tracing::info!(target: "input", seen, seconds = opened_for().as_secs(), "the recording presses past the first screens");
+    if !seen {
+        progress::unseen();
+    }
     progress::step(Step::FirstScreen, Some(SETTLE));
     std::thread::sleep(SETTLE);
     progress::step(Step::Notices, Some(NOTICE_READ + NEXT_SCREEN));

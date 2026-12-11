@@ -20,9 +20,9 @@ use super::worker::{LEAST_HEIGHT, letter_height, letters_for};
 /// The cover's panel at `progress`, `shown` thousandths of its bar shown:
 /// that it is not play and what Ravana does; the bar with its percentage,
 /// set as wide as 100 per cent so the bar keeps its length, the step and
-/// what the run does in it, the pipelines learned, the
-/// book's count against a whole book's where one was counted, whether the
-/// render phases are made, the time taken and the time left; that the
+/// what the run does in it, the pipelines learned, the book's count
+/// against a whole book's where [`Snapshot::against`] gives one, whether
+/// the render phases are made, the time taken and the time left; that the
 /// player's input goes nowhere and the sound is off, that it ends by
 /// itself, and the foot.
 pub(super) fn panel(progress: &Snapshot, shown: u16) -> Panel {
@@ -119,10 +119,22 @@ mod tests {
     /// The recording at each of its stages, with the thousandths of the bar
     /// shown and counts as long as a book's: at its start; past the legal
     /// notices; waiting for the render phases, a whole book's count known;
-    /// settling at its longest, near the run's limit; and done.
+    /// settling at its longest, near the run's limit; done; and going on
+    /// from a first screen the driver never saw.
     fn stages() -> Vec<(Snapshot, u16)> {
         let start = Snapshot {
             elapsed: at(3),
+            ..Snapshot::start()
+        };
+        let unseen = Snapshot {
+            step: Step::FirstScreen,
+            elapsed: at(17),
+            began: at(16),
+            lasts: Some(at(2)),
+            learned: 123_456,
+            book: 160_012,
+            expected: Some(188_798),
+            unseen: true,
             ..Snapshot::start()
         };
         let notices = Snapshot {
@@ -156,7 +168,7 @@ mod tests {
             elapsed: at(300),
             ..settling
         };
-        [start, notices, phases, settling, done]
+        [start, notices, phases, settling, done, unseen]
             .into_iter()
             .map(|snapshot| (snapshot, snapshot.reached()))
             .collect()
@@ -189,7 +201,8 @@ mod tests {
     /// run does in it, the pipelines learned, the book's count, alone or
     /// against a whole book's, whether the render phases are made, the time
     /// taken and the time left, then the lines on the input and the end,
-    /// and the foot.
+    /// and the foot. The settling at its end reads 99 per cent, and only
+    /// the last step 100; a first screen the driver never saw is told so.
     #[test]
     fn says_the_progress() {
         let stages = stages();
@@ -218,13 +231,24 @@ mod tests {
         let early = texts(&panel(&notices, 85));
         assert_eq!(early[4], "85|  8%");
         assert_eq!(texts(&panel(&notices, 185))[4], "185| 18%");
-        assert_eq!(early[5], "step 3 of 8 · passing the legal notices|");
+        assert_eq!(early[5], "step 3 of 8 · passing any legal notices|");
         assert_eq!(early[7], "In the book|41,234");
         let (settling, shown) = stages[3];
         let late = texts(&panel(&settling, shown));
         assert_eq!(late[5], "step 7 of 8 · settling: nothing new for 0:12|");
         assert_eq!(late[8], "Render phases made|yes");
         assert_eq!(late[9], "4:59 elapsed|about 0:01 left");
+        let ended = Snapshot {
+            elapsed: at(317),
+            ..settling
+        };
+        assert_eq!(texts(&panel(&ended, ended.reached()))[4], "999| 99%");
+        let (unseen, shown) = stages[5];
+        let going_on = texts(&panel(&unseen, shown));
+        assert_eq!(
+            going_on[5],
+            "step 2 of 8 · first screen not seen: going on|"
+        );
         let (done, shown) = stages[4];
         let closing = texts(&panel(&done, shown));
         assert_eq!(closing[4], "1000|100%");

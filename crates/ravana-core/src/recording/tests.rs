@@ -1,11 +1,12 @@
 //! A recording run's progress: its steps and their words, the share of
-//! the bar each step fills and how, the bar shown never going back, the
-//! time left at each stage, totals known and not, and the line the run
-//! tells its progress in.
+//! the bar each step fills and how, the bar shown never going back and
+//! reading 100 only once done, the time left at each stage, totals known
+//! and not, and the line the run tells its progress in.
 
 use std::time::Duration;
 
 use super::{Left, MOST, QUIET, STEPS, Shown, Snapshot, Step, WHOLE, percent};
+use crate::panel::grouped;
 
 /// `seconds` as a duration.
 const fn at(seconds: u64) -> Duration {
@@ -36,7 +37,9 @@ fn settling(phases: u64, last_new: u64, elapsed: u64) -> Snapshot {
 
 /// The steps are numbered 1 to 8 in the order the run takes them, each
 /// with its words, and no number outside them names one; a step's place
-/// reads "step n of 8".
+/// reads "step n of 8". The screens the driver presses past blind are
+/// told as they may not show; the first screen as seen, or as not seen
+/// where the driver went on without it, which no other step tells.
 #[test]
 fn numbers_the_steps() {
     assert_eq!(usize::from(STEPS), Step::ALL.len());
@@ -51,17 +54,43 @@ fn numbers_the_steps() {
     let phases = on(Step::Phases, (30, 40), None);
     assert_eq!(phases.place(), "step 6 of 8");
     assert_eq!(phases.doing(), "waiting for the render phases");
+    let first = on(Step::FirstScreen, (7, 8), Some(2));
+    assert_eq!(first.doing(), "at the game's first screen");
+    let unseen = Snapshot {
+        unseen: true,
+        ..first
+    };
+    assert_eq!(unseen.doing(), "first screen not seen: going on");
     assert_eq!(
-        on(Step::FirstScreen, (7, 8), Some(2)).doing(),
-        "at the game's first screen"
+        on(Step::Notices, (9, 12), Some(10)).doing(),
+        "passing any legal notices"
     );
+    assert_eq!(
+        on(Step::Boxes, (19, 20), Some(8)).doing(),
+        "ticking any boxes shown"
+    );
+    for step in Step::ALL {
+        let later = Snapshot {
+            step,
+            unseen: true,
+            ..phases
+        };
+        let said = Snapshot {
+            unseen: false,
+            ..later
+        };
+        if step != Step::FirstScreen {
+            assert_eq!(later.doing(), said.doing(), "{step:?}");
+        }
+    }
 }
 
 /// The shares follow one another from 0 to the whole bar, each step's
 /// starting where the last ended; a step of a known length fills its share
 /// as its time passes and stops at its end; a wait of no known length
 /// fills half its share in ten seconds and never all of it; the settling
-/// fills its share as the quiet window runs down; the last fills the bar.
+/// fills its share as the quiet window runs down, up to a thousandth short
+/// of the whole bar; the last fills the bar.
 #[test]
 fn fills_each_step_in_its_share() {
     let starts: Vec<u16> = Step::ALL
@@ -85,8 +114,42 @@ fn fills_each_step_in_its_share() {
     assert!(on(Step::Phases, (30, 299), None).reached() < 520);
     assert_eq!(settling(40, 40, 40).reached(), 520);
     assert_eq!(settling(40, 40, 55).reached(), 760);
-    assert_eq!(settling(40, 40, 70).reached(), WHOLE);
+    assert_eq!(settling(40, 40, 70).reached(), WHOLE - 1);
+    assert_eq!(settling(40, 40, 400).reached(), WHOLE - 1);
     assert_eq!(on(Step::Done, (75, 75), None).reached(), WHOLE);
+}
+
+/// Only the last step reads 100 per cent: the settling at the end of its
+/// quiet window reads 99, and a pipeline new to the book then, which
+/// starts the window again before the run sees it recorded, holds the bar
+/// at 99 beside the whole window left, not at 100; once done it reads
+/// 100. No step but the last reaches the whole bar at any time.
+#[test]
+fn reads_100_only_when_done() {
+    let mut shown = Shown::default();
+    let ending = settling(40, 40, 70);
+    assert_eq!(ending.left(), Left::About(Duration::ZERO));
+    assert_eq!(percent(shown.reach(ending.reached())), 99);
+    let again = settling(40, 70, 70);
+    assert_eq!(again.left(), Left::About(QUIET));
+    assert_eq!(percent(shown.reach(again.reached())), 99);
+    assert_eq!(percent(shown.reach(settling(40, 70, 99).reached())), 99);
+    let done = on(Step::Done, (100, 100), None);
+    assert_eq!(percent(shown.reach(done.reached())), 100);
+    for step in Step::ALL {
+        for elapsed in [0, 1, 30, 299, 300, 10_000] {
+            let late = Snapshot {
+                step,
+                phases: Some(Duration::ZERO),
+                ..on(step, (0, elapsed), Some(1))
+            };
+            assert_eq!(
+                late.reached() == WHOLE,
+                step == Step::Done,
+                "{step:?} at {elapsed} s"
+            );
+        }
+    }
 }
 
 /// The bar shown only moves forward: a new pipeline in the settling starts
@@ -160,8 +223,9 @@ fn estimates_the_time_left() {
 }
 
 /// The book's count reads alone while no whole book was ever counted, and
-/// against that count once one was; the render phases read made or not
-/// yet.
+/// against that count once one was while the book holds fewer; once it
+/// holds as many or more, that count is no total to reach and the book's
+/// reads alone again. The render phases read made or not yet.
 #[test]
 fn reads_totals_known_and_not() {
     let unknown = Snapshot {
@@ -180,16 +244,22 @@ fn reads_totals_known_and_not() {
     assert_eq!(known.held(), "60,012 of about 88,798");
     assert_eq!(known.against().as_deref(), Some("of about 88,798"));
     assert_eq!(known.phases_made(), "yes");
+    for book in [88_798, 90_100] {
+        let past = Snapshot { book, ..known };
+        assert_eq!(past.against(), None, "{book}");
+        assert_eq!(past.held(), grouped(book));
+    }
 }
 
 /// The line the run tells its progress in reads back as it was, with the
-/// thousandths shown; one cut short, without its end, or naming no step is
-/// refused, and the thousandths read never pass the whole bar. Times as
-/// long as a line can hold, or a step under a millisecond long, still give
-/// a share inside the step's and the time left.
+/// thousandths shown and whether the first screen went unseen; one cut
+/// short, without its end, naming no step or with a yes that is neither 0
+/// nor 1 is refused, and the thousandths read never pass the whole bar.
+/// Times as long as a line can hold, or a step under a millisecond long,
+/// still give a share inside the step's and the time left.
 #[test]
 fn reads_back_its_line() {
-    let longest = "step=6 elapsed=18446744073709551615 began=0 lasts=- learned=0 book=0 expected=- phases=- last_new=0 shown=0 end";
+    let longest = "step=6 elapsed=18446744073709551615 began=0 lasts=- learned=0 book=0 expected=- phases=- last_new=0 unseen=0 shown=0 end";
     let (late, _) = Snapshot::read(longest).unwrap();
     assert!((390..520).contains(&late.reached()), "{}", late.reached());
     assert_eq!(late.left(), Left::AtMost(Duration::ZERO));
@@ -198,7 +268,7 @@ fn reads_back_its_line() {
         phases: Some(Duration::ZERO),
         ..late
     };
-    assert_eq!(settled.reached(), WHOLE);
+    assert_eq!(settled.reached(), WHOLE - 1);
     let brief = Snapshot {
         lasts: Some(Duration::from_micros(500)),
         ..on(Step::Notices, (9, 9), None)
@@ -214,17 +284,22 @@ fn reads_back_its_line() {
         expected: Some(88_798),
         phases: Some(Duration::from_millis(38_914)),
         last_new: Duration::from_millis(40_002),
+        unseen: true,
     };
     let line = snapshot.line(641);
     assert!(line.ends_with(" end\n"), "{line}");
+    assert!(line.contains(" unseen=1 "), "{line}");
     assert_eq!(Snapshot::read(&line), Some((snapshot, 641)));
     let early = on(Step::Notices, (9, 12), Some(10));
+    assert!(early.line(130).contains(" unseen=0 "));
     assert_eq!(Snapshot::read(&early.line(130)), Some((early, 130)));
     let cut = &line[..line.len() - 6];
     assert_eq!(Snapshot::read(cut), None);
     assert_eq!(Snapshot::read(""), None);
     assert_eq!(Snapshot::read(&line.replace("step=7", "step=9")), None);
     assert_eq!(Snapshot::read(&line.replace("book=83487 ", "")), None);
+    assert_eq!(Snapshot::read(&line.replace("unseen=1", "unseen=2")), None);
+    assert_eq!(Snapshot::read(&line.replace("unseen=1 ", "")), None);
     let over = Snapshot::read(&snapshot.line(4_000)).map(|(_, shown)| shown);
     assert_eq!(over, Some(WHOLE));
 }

@@ -7,8 +7,9 @@
 //! measured: a step of a known length fills its share as its time passes,
 //! another wait fills half of it in [`PACE`] and never all of it, the
 //! settling fills it as the quiet window runs down, and the last fills
-//! the bar. The run tells its progress in [`FILE`] beside the book, a
-//! line of `key=value` words, for the warm that started it.
+//! the bar, which no other step reaches. The run tells its progress in
+//! [`FILE`] beside the book, a line of `key=value` words, for the warm
+//! that started it, and takes the file away as it ends itself.
 
 use std::time::Duration;
 
@@ -47,11 +48,14 @@ const END: &str = "end";
 pub enum Step {
     /// The game starts; the driver waits for its first screen.
     Starting = 1,
-    /// The driver waits on the game's first screen.
+    /// The driver waits on the game's first screen, or goes on 14 s after
+    /// the game opened its input without the logo's look seeing it.
     FirstScreen = 2,
-    /// Down, then A 7 s later: past a new profile's legal notices.
+    /// Down, then A 7 s later: past a new profile's legal notices, where
+    /// they show; the driver cannot see them.
     Notices = 3,
-    /// A, Down, A, Down and A: the next screen's two boxes ticked.
+    /// A, Down, A, Down and A: the next screen's two boxes ticked, where
+    /// it shows.
     Boxes = 4,
     /// The first A at the start screen.
     Story = 5,
@@ -87,13 +91,14 @@ impl Step {
         Self::ALL.get(usize::from(number).checked_sub(1)?).copied()
     }
 
-    /// What the run does in it.
+    /// What the run does in it; of the screens the driver presses past
+    /// blind, only as much as holds where they do not show.
     pub const fn words(self) -> &'static str {
         match self {
             Self::Starting => "waiting for the game to start",
             Self::FirstScreen => "at the game's first screen",
-            Self::Notices => "passing the legal notices",
-            Self::Boxes => "ticking the boxes",
+            Self::Notices => "passing any legal notices",
+            Self::Boxes => "ticking any boxes shown",
             Self::Story => "starting the story",
             Self::Phases => "waiting for the render phases",
             Self::Settling => "settling",
@@ -165,6 +170,9 @@ pub struct Snapshot {
     pub phases: Option<Duration>,
     /// When the book last took a pipeline new to it.
     pub last_new: Duration,
+    /// Whether the driver went on from the first screen without the
+    /// logo's look ever seeing it.
+    pub unseen: bool,
 }
 
 impl Snapshot {
@@ -180,14 +188,22 @@ impl Snapshot {
             expected: None,
             phases: None,
             last_new: Duration::ZERO,
+            unseen: false,
         }
     }
 
     /// The share of the bar it reached, in thousandths: its step's start,
-    /// then as much of the step's share as the step filled.
+    /// then as much of the step's share as the step filled; short of the
+    /// whole bar until the run is done, so only the last step reads 100 per
+    /// cent.
     pub fn reached(&self) -> u16 {
         let (start, end) = self.step.share();
-        start + self.filled(end - start)
+        let reached = start + self.filled(end - start);
+        if self.step == Step::Done {
+            reached
+        } else {
+            reached.min(WHOLE - 1)
+        }
     }
 
     /// How much of a share `length` thousandths long the step filled: a
@@ -242,19 +258,23 @@ impl Snapshot {
     }
 
     /// What the run does now: the step's words, the settling's with how
-    /// long no new pipeline came, short enough for a status row's text on
-    /// a console 80 columns wide with the percentage after it.
+    /// long no new pipeline came, and at the first screen that the driver
+    /// went on without seeing it where so; short enough for a status row's
+    /// text on a console 80 columns wide with the percentage after it.
     pub fn doing(&self) -> String {
         match (self.step, self.quiet()) {
             (Step::Settling, Some(quiet)) => {
                 format!("settling: nothing new for {}", clock(quiet, false))
+            }
+            (Step::FirstScreen, _) if self.unseen => {
+                String::from("first screen not seen: going on")
             }
             (step, _) => step.words().to_owned(),
         }
     }
 
     /// The pipelines the book holds, and the count a whole book held where
-    /// known: "60,012", "60,012 of about 88,798".
+    /// [`Snapshot::against`] gives it: "60,012", "60,012 of about 88,798".
     pub fn held(&self) -> String {
         match self.against() {
             Some(against) => format!("{} {against}", grouped(self.book)),
@@ -262,9 +282,12 @@ impl Snapshot {
         }
     }
 
-    /// The count a whole book held, where known: "of about 88,798".
+    /// The count a whole book held, where known and still above the book's
+    /// count: "of about 88,798"; none once the book holds as many, as that
+    /// count is then no total the run still works towards.
     pub fn against(&self) -> Option<String> {
         self.expected
+            .filter(|&expected| expected > self.book)
             .map(|expected| format!("of about {}", grouped(expected)))
     }
 
@@ -278,8 +301,8 @@ impl Snapshot {
     }
 
     /// The line [`FILE`] holds for it with `shown` thousandths of the bar
-    /// shown: `key=value` words, times in milliseconds and a dash for
-    /// none, then [`END`].
+    /// shown: `key=value` words, times in milliseconds, a dash for none and
+    /// 1 for yes, then [`END`].
     pub fn line(&self, shown: u16) -> String {
         let time = |value: Option<Duration>| {
             value.map_or_else(|| String::from("-"), |at| millis(at).to_string())
@@ -287,7 +310,7 @@ impl Snapshot {
         let count =
             |value: Option<u64>| value.map_or_else(|| String::from("-"), |count| count.to_string());
         format!(
-            "step={} elapsed={} began={} lasts={} learned={} book={} expected={} phases={} last_new={} shown={shown} {END}\n",
+            "step={} elapsed={} began={} lasts={} learned={} book={} expected={} phases={} last_new={} unseen={} shown={shown} {END}\n",
             self.step.number(),
             millis(self.elapsed),
             millis(self.began),
@@ -297,6 +320,7 @@ impl Snapshot {
             count(self.expected),
             time(self.phases),
             millis(self.last_new),
+            u8::from(self.unseen),
         )
     }
 
@@ -328,6 +352,11 @@ impl Snapshot {
             expected: maybe("expected")?,
             phases: maybe("phases")?.map(Duration::from_millis),
             last_new: Duration::from_millis(number("last_new")?),
+            unseen: match number("unseen")? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
         };
         Some((snapshot, shown))
     }

@@ -18,7 +18,8 @@
 //! recording run or in play, `known-whole.txt` beside the book says it
 //! holds both batches, so a warm records it no more. A recording run's
 //! progress, [`progress`], is shared with the cover over its picture and
-//! told every half second beside the book for the warm that started it.
+//! told every half second beside the book for the warm that started it,
+//! until the run ends itself.
 //!
 //! The containers the book holds on disk, those it found and those its
 //! writer appended, are where a shader's container is read back by its
@@ -563,40 +564,62 @@ fn whole_count(folder: &Path) -> Option<u64> {
         .ok()
 }
 
-/// Watches a recording run, `RAVANA_RECORD_BOOK=1`: its progress is told
-/// beside the book every half second, against the count of a whole book
-/// where one was counted; once it is recorded, the last step is told, the
-/// book appended to, said, and the run handed to `end`, which ends the
-/// process. Nothing without the switch.
+/// The pipelines the book's file in `folder` holds, each key once, up to
+/// its last whole entry, as opening the book counts them; none where the
+/// file does not read.
+fn held_on_disk(folder: &Path) -> Option<usize> {
+    let mut file = File::open(folder.join(PIPELINES)).ok()?;
+    let (entries, _) = pipeline_entries(&mut file).ok()?;
+    Some(
+        entries
+            .iter()
+            .map(|entry| entry.key)
+            .collect::<HashSet<_>>()
+            .len(),
+    )
+}
+
+/// Watches a recording run, `RAVANA_RECORD_BOOK=1`, on a thread of its
+/// own: it first counts the book its files hold and the count of a whole
+/// book where one was counted, so the progress tells the book's count
+/// before the game notes a pipeline; then its progress is told beside the
+/// book every half second; once it is recorded, the last step is said, the
+/// book appended to, the progress told beside it taken away, and the run
+/// handed to `end`, which ends the process. Nothing without the switch.
 pub fn end_when_recorded(end: fn()) {
     if !RECORD_BOOK.on() {
         return;
     }
     LazyLock::force(&STARTED);
-    let folder = folder();
-    if let Some(count) = folder.as_deref().and_then(whole_count) {
-        progress::expect(count);
-    }
     tracing::info!(target: "pipelines", "a run recording the book: it ends itself once the game has made its render phases and the book has then taken nothing new for 30 s, or after 5 minutes");
     let _ = std::thread::Builder::new()
         .name(String::from("ravana book recording"))
         .spawn(move || {
+            let folder = folder();
+            if let Some(folder) = &folder {
+                if let Some(count) = held_on_disk(folder) {
+                    progress::holds(count);
+                }
+                if let Some(count) = whole_count(folder) {
+                    progress::expect(count);
+                }
+            }
             loop {
                 std::thread::sleep(LOOK_EVERY);
                 let elapsed = STARTED.elapsed();
                 let last_new = Duration::from_millis(LAST_NEW.load(Ordering::Relaxed));
-                let done = recorded(elapsed, phases_at(), last_new);
-                if done {
+                if recorded(elapsed, phases_at(), last_new) {
                     progress::step(Step::Done, None);
-                }
-                if let Some(folder) = &folder {
-                    progress::tell(folder);
-                }
-                if done {
                     flush_now();
+                    if let Some(folder) = &folder {
+                        progress::forget(folder);
+                    }
                     tracing::info!(target: "pipelines", added = ADDED.load(Ordering::Relaxed), seconds = elapsed.as_secs(), phases = phases_at().is_some(), "the book is recorded: the run ends itself");
                     end();
                     return;
+                }
+                if let Some(folder) = &folder {
+                    progress::tell(folder);
                 }
             }
         });
