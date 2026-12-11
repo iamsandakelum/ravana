@@ -1,9 +1,11 @@
 //! Moments on the PC's local clock, as Windows' time zone settings give
-//! them, such as when a save was written.
+//! them, such as when a save was written; and the time now and when the PC
+//! started, as Windows' clock counts them.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 /// Hundreds of nanoseconds from 1601, where Windows' clock starts, to 1970.
@@ -49,11 +51,26 @@ pub fn local(moment: SystemTime) -> Option<Local> {
     })
 }
 
+/// The time now, in hundreds of nanoseconds from 1601 as Windows' clock
+/// counts.
+pub fn now() -> u64 {
+    let now = unsafe { GetSystemTimeAsFileTime() };
+    (u64::from(now.dwHighDateTime) << 32) | u64::from(now.dwLowDateTime)
+}
+
+/// When the PC last started, in hundreds of nanoseconds from 1601 as
+/// Windows' clock counts: the time now less the time since, sleep
+/// included, which a restart alone sets back to nothing.
+pub fn started() -> u64 {
+    let since = unsafe { GetTickCount64() };
+    now().saturating_sub(since.saturating_mul(10_000))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use super::local;
+    use super::{local, now, started};
 
     /// A moment converts to a date within a day of the UTC one, whatever
     /// the PC's time zone.
@@ -64,5 +81,16 @@ mod tests {
         assert_eq!((here.year, here.month), (2026, 12));
         assert!((1..=3).contains(&here.day), "{here:?}");
         assert!(local(UNIX_EPOCH - Duration::from_secs(1)).is_none());
+    }
+
+    /// The time now is the system clock's, within a second, and the PC
+    /// started before it, after 2000.
+    #[test]
+    fn tells_now_and_the_start() {
+        let clock = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let ticks = super::FROM_1601 + u64::try_from(clock.as_nanos() / 100).unwrap();
+        assert!(now().abs_diff(ticks) < 10_000_000, "{} {ticks}", now());
+        let start = started();
+        assert!((125_911_584_000_000_000..now()).contains(&start), "{start}");
     }
 }

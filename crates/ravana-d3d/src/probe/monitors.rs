@@ -11,7 +11,7 @@ use ravana_sys::display;
 
 /// Every monitor on the desktop now, the main one first: who each is, the
 /// card that drives it, its modes, and its variable refresh on the card
-/// DXGI ranks first for high performance, which Ravana draws on.
+/// Ravana draws on, [`super::preferred_card`].
 pub fn monitors() -> Vec<Monitor> {
     let vendor = super::preferred_card().map_or(0, |card| card.vendor.pci_id());
     display::monitors()

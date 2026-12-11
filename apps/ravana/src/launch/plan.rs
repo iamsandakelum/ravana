@@ -83,6 +83,9 @@ impl Topic {
 pub(crate) struct Step {
     /// What happens.
     pub(crate) text: String,
+    /// What to do about it, said after the text where the pane has the
+    /// lines for it; empty for nothing.
+    pub(crate) advice: String,
     /// Its tone.
     pub(crate) tone: Tone,
     /// What it tells of, for a step of a start.
@@ -94,6 +97,7 @@ impl Step {
     fn of(topic: Topic, text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
+            advice: String::new(),
             tone: Tone::Plain,
             topic: Some(topic),
         }
@@ -103,8 +107,19 @@ impl Step {
     fn plain(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
+            advice: String::new(),
             tone: Tone::Plain,
             topic: None,
+        }
+    }
+
+    /// What it says: its text, then its advice after a semicolon when
+    /// `advised` and it has any.
+    pub(crate) fn says(&self, advised: bool) -> String {
+        if advised && !self.advice.is_empty() {
+            format!("{}; {}", self.text, self.advice)
+        } else {
+            self.text.clone()
         }
     }
 }
@@ -229,6 +244,7 @@ fn saves(screen: &Screen) -> Step {
         (false, _, _) => {
             return Step {
                 text: String::from("no game was found: Ravana says why and stops"),
+                advice: String::new(),
                 tone: Tone::Warning,
                 topic: Some(Topic::Saves),
             };
@@ -459,6 +475,7 @@ fn display(screen: &Screen) -> Step {
     }
     Step {
         text,
+        advice: String::new(),
         tone,
         topic: Some(Topic::Display),
     }
@@ -502,19 +519,27 @@ fn pace(screen: &Screen) -> String {
 
 /// Frame generation's step: as [`frames_made`] words it, or in the warning
 /// tone none, where hardware-accelerated GPU scheduling keeps the DLSS
-/// frames asked for from being made, and why.
+/// frames asked for from being made, and why: off, with how to turn it on
+/// as its advice; turned on, waiting for the PC to restart; or kept off by
+/// Windows though its switch is on.
 fn frames(screen: &Screen) -> Step {
     let Some(off) = screen.here().dlss_frames_off(&screen.config) else {
         return Step::of(Topic::Frames, frames_made(screen));
     };
-    let text = match off {
-        SchedulingOff::Off => "no frames generated: hardware-accelerated GPU scheduling is off",
-        SchedulingOff::UntilRestart => {
-            "no frames generated until the PC restarts, which turns GPU scheduling on"
-        }
+    let (text, advice) = match off {
+        SchedulingOff::Off => (
+            "no frames generated: GPU scheduling is off",
+            crate::words::SCHEDULING_ON,
+        ),
+        SchedulingOff::UntilRestart => (
+            "no frames generated until the PC restarts, which turns GPU scheduling on",
+            "",
+        ),
+        SchedulingOff::Unheeded => ("no frames generated: Windows kept GPU scheduling off", ""),
     };
     Step {
         text: String::from(text),
+        advice: String::from(advice),
         tone: Tone::Warning,
         topic: Some(Topic::Frames),
     }
@@ -1030,59 +1055,73 @@ mod tests {
 
     /// With hardware-accelerated GPU scheduling off on the RTX card, DLSS's
     /// frames asked for are not generated, said in the warning tone with
-    /// why, before DLSS's files are fetched too; turned on since the PC
-    /// started, they wait for a restart. AMD FSR's frames and none at all
-    /// read as before, in the plain tone.
+    /// why, how to turn it on its advice, before DLSS's files are fetched
+    /// too; where Windows kept it off though its switch is on, that it did;
+    /// turned on since the PC started, they wait for a restart. AMD FSR's
+    /// frames and none at all read as before, in the plain tone, with no
+    /// advice. A step says its advice after its text only when advised.
     #[test]
     fn dlss_frames_wait_for_scheduling() {
         use crate::launch::model::tests::UNSCHEDULED;
-        use ravana_sys::scheduling::Scheduling;
+        use ravana_sys::scheduling::{Scheduling, Standing};
         let mut chosen = screen();
         chosen.pc.scheduling = Some(UNSCHEDULED);
         chosen.config.graphics.frame_generation = FrameGeneration::Dlss2x;
         let step = |screen: &Screen| {
             let step = start(screen, false).steps.swap_remove(8);
             assert_eq!(step.topic, Some(Topic::Frames));
-            (step.text, step.tone)
+            (step.says(false), step.says(true), step.tone)
         };
+        let off = "no frames generated: GPU scheduling is off";
         let warned = (
-            String::from("no frames generated: hardware-accelerated GPU scheduling is off"),
+            String::from(off),
+            format!("{off}; {}", crate::words::SCHEDULING_ON),
             Tone::Warning,
+        );
+        assert_eq!(
+            warned.1,
+            "no frames generated: GPU scheduling is off; turn it on in Windows Settings > System \
+             > Display > Graphics, then restart the PC"
         );
         assert_eq!(step(&chosen), warned);
         chosen.kept = vec![Extra::Dlss];
         assert_eq!(step(&chosen), warned);
+        let alone = |text: &str, tone| (String::from(text), String::from(text), tone);
         chosen.pc.scheduling = Some(Scheduling::Supported {
             on: false,
             by_default: false,
-            restart: true,
+            switch: Standing::Unheeded,
         });
         assert_eq!(
             step(&chosen),
-            (
-                String::from(
-                    "no frames generated until the PC restarts, which turns GPU scheduling on"
-                ),
+            alone(
+                "no frames generated: Windows kept GPU scheduling off",
+                Tone::Warning
+            )
+        );
+        chosen.pc.scheduling = Some(Scheduling::Supported {
+            on: false,
+            by_default: false,
+            switch: Standing::Restart,
+        });
+        assert_eq!(
+            step(&chosen),
+            alone(
+                "no frames generated until the PC restarts, which turns GPU scheduling on",
                 Tone::Warning
             )
         );
         chosen.config.graphics.frame_generation = FrameGeneration::Off;
         assert_eq!(
             step(&chosen),
-            (
-                String::from("no frames generated between the game's"),
-                Tone::Plain
-            )
+            alone("no frames generated between the game's", Tone::Plain)
         );
         chosen.config.graphics.frame_generation = FrameGeneration::Fsr2x;
         chosen.config.graphics.upscaling = Some(Upscaling::Fsr(FsrMode::Quality));
         chosen.kept = vec![Extra::Fsr];
         assert_eq!(
             step(&chosen),
-            (
-                String::from("AMD FSR shows 2 frames for each drawn"),
-                Tone::Plain
-            )
+            alone("AMD FSR shows 2 frames for each drawn", Tone::Plain)
         );
     }
 

@@ -354,8 +354,9 @@ impl Preset {
 
 /// What the settings' values are read against: the PC's main display, its
 /// monitors and card, the card's RTX series and whether it is an AMD card,
-/// the game's build, whether its ray-tracing structures are built and
-/// whether DLSS's and AMD FSR's files are here.
+/// whether hardware-accelerated GPU scheduling is off on it, the game's
+/// build, whether its ray-tracing structures are built and whether DLSS's
+/// and AMD FSR's files are here.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent facts about the PC, the build and the files here"
@@ -384,6 +385,10 @@ pub struct Context<'a> {
     /// Whether the card is an AMD card, which Ravana's choice of upscaling
     /// takes AMD FSR on.
     pub amd: bool,
+    /// Whether hardware-accelerated GPU scheduling, which DLSS's frames
+    /// need, is not in effect on the card: off, or turned on and waiting
+    /// for the PC to restart; false where it is on or not known.
+    pub scheduling_off: bool,
     /// Whether Ravana knows the game's build.
     pub known: bool,
     /// Whether the game's ray-tracing structures are built, so its own rays
@@ -523,6 +528,10 @@ const FSR_FRAMES_ALONE: &str = "needs DLSS or AMD FSR upscaling";
 /// [`FSR_FRAMES_ALONE`] made short, for a list of settings.
 const FSR_FRAMES_ALONE_BRIEF: &str = "needs DLSS or FSR";
 
+/// What DLSS's frames read where hardware-accelerated GPU scheduling is
+/// off, which they need.
+const NEEDS_SCHEDULING: &str = "needs GPU scheduling";
+
 /// The frame generation a card of `series` makes: DLSS's as the card
 /// offers them, then AMD FSR's two, which any card makes.
 fn frames_offered(series: RtxSeries) -> Vec<FrameGeneration> {
@@ -553,10 +562,11 @@ fn frames_held(frames: FrameGeneration) -> String {
 
 /// How frame generation reads with `config` against `context`: a choice
 /// the card cannot make held to what it makes, saying so; DLSS choosing
-/// its frames as not in this build yet; DLSS's or AMD FSR's frames needing
-/// their files where they are not here, and FSR's an upscaling of DLSS or
-/// FSR, whose depth and motion vectors it reads, where the game's own
-/// upscaler runs.
+/// its frames as not in this build yet; DLSS's frames needing
+/// hardware-accelerated GPU scheduling where it is off, a warning; DLSS's
+/// or AMD FSR's frames needing their files where they are not here, and
+/// FSR's an upscaling of DLSS or FSR, whose depth and motion vectors it
+/// reads, where the game's own upscaler runs.
 fn frames_shown(config: &Config, context: Context<'_>) -> Shown {
     let asked = config.graphics.frame_generation;
     let words = frames_words(asked);
@@ -575,6 +585,9 @@ fn frames_shown(config: &Config, context: Context<'_>) -> Shown {
             Shown::parts(words, &[FSR_FRAMES_ALONE], FSR_FRAMES_ALONE_BRIEF)
         }
         FrameGeneration::Off | FrameGeneration::Fsr2x => Shown::new(words, ""),
+        _ if context.scheduling_off => {
+            Shown::parts(words, &[NEEDS_SCHEDULING], "scheduling off").warned()
+        }
         _ if !context.dlss => {
             Shown::parts(words, &["needs its files", "get DLSS below"], "no files")
         }
@@ -1799,9 +1812,9 @@ fn shown_rate(config: &Config, context: Context<'_>) -> u32 {
 
 /// The frames frame generation shows for each frame the game draws. It
 /// is one when frame generation does not run: off, DLSS's own choice
-/// (not in this build), DLSS frames without DLSS files or a DLSS
-/// upscaling, or FSR frames without FSR files or beside the game's own
-/// upscaler.
+/// (not in this build), DLSS frames without DLSS files, a DLSS upscaling
+/// or hardware-accelerated GPU scheduling, or FSR frames without FSR files
+/// or beside the game's own upscaler.
 fn frames_made(config: &Config, context: Context<'_>) -> u32 {
     let runs = context.series.caps(config.graphics.frame_generation);
     let upscaler = config.graphics.upscaling_runs(context.card_facts());
@@ -1811,6 +1824,7 @@ fn frames_made(config: &Config, context: Context<'_>) -> u32 {
         Some(FrameKind::Dlss) => {
             runs != FrameGeneration::DlssDynamic
                 && context.dlss
+                && !context.scheduling_off
                 && matches!(upscaler, Upscaling::Dlss(_))
         }
     };
@@ -2430,6 +2444,7 @@ mod tests {
             card_memory: 8 << 30,
             series: RtxSeries::Fifty,
             amd: false,
+            scheduling_off: false,
             known: true,
             structures: false,
             dlss: false,
@@ -3629,6 +3644,68 @@ mod tests {
         assert_eq!(config.graphics.frame_generation, FrameGeneration::Off);
     }
 
+    /// With hardware-accelerated GPU scheduling off, each of DLSS's frames
+    /// on an RTX 50 or 40 warns that it needs it, before the files DLSS
+    /// lacks, short as scheduling off; DLSS choosing its frames stays not
+    /// in this build yet, and off and AMD FSR's two read as before. On an
+    /// RTX 30 two still reads off on this card.
+    #[test]
+    fn dlss_frames_need_scheduling() {
+        let mut config = config(PathBuf::from("home"));
+        let fifty = Context {
+            dlss: true,
+            scheduling_off: true,
+            ..laptop()
+        };
+        let forty = Context {
+            series: RtxSeries::Forty,
+            ..fifty
+        };
+        assert_eq!(
+            warned_out(&choices(Setting::FrameGeneration, &config, fifty)),
+            [
+                "off | ",
+                "!DLSS 2x | needs GPU scheduling",
+                "!DLSS 3x | needs GPU scheduling",
+                "!DLSS 4x | needs GPU scheduling",
+                "!DLSS 5x | needs GPU scheduling",
+                "!DLSS 6x | needs GPU scheduling",
+                "DLSS dynamic | not in this build yet",
+                "AMD FSR 2x | needs its files · get FSR below",
+            ]
+        );
+        assert_eq!(
+            warned_out(&choices(Setting::FrameGeneration, &config, forty)),
+            [
+                "off | ",
+                "!DLSS 2x | needs GPU scheduling",
+                "AMD FSR 2x | needs its files · get FSR below",
+            ]
+        );
+        config.graphics.frame_generation = FrameGeneration::Dlss2x;
+        for context in [
+            fifty,
+            Context {
+                dlss: false,
+                ..fifty
+            },
+        ] {
+            let read = shown(Setting::FrameGeneration, &config, context);
+            assert_eq!(
+                (read.note_text().as_str(), read.brief.as_str(), read.warning),
+                ("needs GPU scheduling", "scheduling off", true)
+            );
+        }
+        let thirty = Context {
+            series: RtxSeries::Older,
+            ..fifty
+        };
+        assert_eq!(
+            shown(Setting::FrameGeneration, &config, thirty).note_text(),
+            "off on this card"
+        );
+    }
+
     /// The presets set frame generation off, which every card offers, so
     /// they step through all four on any card.
     #[test]
@@ -4396,10 +4473,11 @@ mod tests {
     /// A TV's refresh rates against the frames a second shown. At 30 a
     /// second, 120, 60 and 30 Hz are even, 50 Hz needs variable refresh, and
     /// 25 and 24 Hz drop frames (a warning). With DLSS frame generation at
-    /// 2x the display shows 60 a second, so 50 and 30 Hz drop frames too.
-    /// On an Intel-driven 100 Hz monitor whose last full-screen start went
-    /// through Windows, 100 Hz judders (a warning) and the note names the
-    /// 60 Hz it lists.
+    /// 2x the display shows 60 a second, so 50 and 30 Hz drop frames too;
+    /// with hardware-accelerated GPU scheduling off DLSS makes no frames,
+    /// and the rates read as at 30 again. On an Intel-driven 100 Hz monitor
+    /// whose last full-screen start went through Windows, 100 Hz judders (a
+    /// warning) and the note names the 60 Hz it lists.
     #[test]
     fn refresh_rates_read_against_the_frames_shown() {
         let tv = monitor(
@@ -4443,6 +4521,19 @@ mod tests {
                 "60 Hz | even at 60 a second",
                 "!50 Hz | below 60: frames are dropped",
                 "!30 Hz | below 60: frames are dropped",
+            ]
+        );
+        let unscheduled = Context {
+            scheduling_off: true,
+            ..fetched
+        };
+        assert_eq!(
+            warned_out(&choices(Setting::RefreshRate, &set, unscheduled))[1..5],
+            [
+                "120 Hz | even at 30 a second",
+                "60 Hz | even at 30 a second",
+                "50 Hz | wants variable refresh",
+                "30 Hz | even at 30 a second",
             ]
         );
         let office = monitor(

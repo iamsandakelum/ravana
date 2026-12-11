@@ -1,9 +1,10 @@
 //! Hardware-accelerated GPU scheduling on a card: whether the card and its
 //! driver support it and whether it is on now, as the kernel reports it,
 //! and the switch Windows keeps for it in the registry, which takes effect
-//! only when the PC restarts. Where the switch is set and the card says
-//! otherwise, the restart is still to come. Where the kernel does not say,
-//! the switch alone tells.
+//! only when the PC restarts. Where the switch is set the other way from
+//! what the card has, a restart is still to come if the switch was written
+//! since the PC started; if it was written before, Windows did not follow
+//! it. Where the kernel does not say, the switch alone tells.
 
 use windows::Wdk::Graphics::Direct3D::{
     D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO, D3DKMT_WDDM_2_7_CAPS,
@@ -12,7 +13,7 @@ use windows::Wdk::Graphics::Direct3D::{
 };
 use windows::Win32::Foundation::LUID;
 
-use crate::registry;
+use crate::{clock, registry};
 
 /// The registry key that holds the switch, under `HKEY_LOCAL_MACHINE`.
 pub const KEY: &str = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
@@ -45,7 +46,7 @@ pub struct Caps {
 impl Caps {
     /// The caps `bits`, the value of `D3DKMT_WDDM_2_7_CAPS`, give; its
     /// other bits are left.
-    pub const fn of_bits(bits: u32) -> Self {
+    const fn of_bits(bits: u32) -> Self {
         Self {
             supported: bits & SUPPORTED != 0,
             enabled: bits & ENABLED != 0,
@@ -68,7 +69,7 @@ pub enum Switch {
 
 impl Switch {
     /// The switch a registry value of `value` sets; none read is unset.
-    pub const fn of_value(value: Option<u32>) -> Self {
+    const fn of_value(value: Option<u32>) -> Self {
         match value {
             Some(2) => Self::On,
             Some(1) => Self::Off,
@@ -79,6 +80,44 @@ impl Switch {
     /// The switch as the registry holds it now.
     pub fn read() -> Self {
         Self::of_value(registry::read_dword(KEY, VALUE))
+    }
+
+    /// The switch in a word or two, for the log.
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Unset => "not set",
+        }
+    }
+}
+
+/// How the switch stands against what the card has now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Set as the card has it, or not set.
+    Agrees,
+    /// Set the other way since the PC started: the next restart turns the
+    /// card so.
+    Restart,
+    /// Set the other way before the PC started: Windows did not follow it.
+    Unheeded,
+}
+
+impl Standing {
+    /// How `switch` stands against a card on now when `on`, the switch's
+    /// key written since the PC started when `turned`.
+    pub const fn of(on: bool, switch: Switch, turned: bool) -> Self {
+        let against = match switch {
+            Switch::On => !on,
+            Switch::Off => on,
+            Switch::Unset => false,
+        };
+        match (against, turned) {
+            (false, _) => Self::Agrees,
+            (true, true) => Self::Restart,
+            (true, false) => Self::Unheeded,
+        }
     }
 }
 
@@ -93,31 +132,27 @@ pub enum Scheduling {
         on: bool,
         /// Whether Windows' own policy has it on for the card.
         by_default: bool,
-        /// Whether the switch was turned the other way since the PC
-        /// started, so the next restart turns it so.
-        restart: bool,
+        /// How the switch stands against it.
+        switch: Standing,
     },
     /// The kernel did not say: the switch alone tells.
     Switch(Switch),
 }
 
 impl Scheduling {
-    /// The state `caps` and `switch` give: unsupported where the kernel
-    /// says the card does not support it; supported, with a restart to
-    /// come where the switch is set the other way from what the card has
-    /// now; the switch alone where the kernel did not say.
-    pub const fn of(caps: Option<Caps>, switch: Switch) -> Self {
+    /// The state `caps` and `switch` give, the switch's key written since
+    /// the PC started when `turned`: unsupported where the kernel says the
+    /// card does not support it; supported, the switch standing against it
+    /// as [`Standing::of`] says; the switch alone where the kernel did not
+    /// say.
+    pub const fn of(caps: Option<Caps>, switch: Switch, turned: bool) -> Self {
         match caps {
             None => Self::Switch(switch),
             Some(caps) if !caps.supported => Self::Unsupported,
             Some(caps) => Self::Supported {
                 on: caps.enabled,
                 by_default: caps.by_default,
-                restart: match switch {
-                    Switch::On => !caps.enabled,
-                    Switch::Off => caps.enabled,
-                    Switch::Unset => false,
-                },
+                switch: Standing::of(caps.enabled, switch, turned),
             },
         }
     }
@@ -126,8 +161,62 @@ impl Scheduling {
     /// part over its low part, as the kernel reports it and the registry
     /// holds the switch.
     pub fn read(luid: u64) -> Self {
-        Self::of(caps(luid), Switch::read())
+        Self::of(caps(luid), Switch::read(), turned())
     }
+
+    /// Whether it is off on the card: supported and off now, whatever the
+    /// switch says, or the switch alone turned off where the kernel does
+    /// not say.
+    pub const fn off(self) -> bool {
+        matches!(
+            self,
+            Self::Supported { on: false, .. } | Self::Switch(Switch::Off)
+        )
+    }
+
+    /// The state in a few words, for the log.
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::Unsupported => "not supported",
+            Self::Supported {
+                on: true,
+                switch: Standing::Agrees,
+                ..
+            } => "on",
+            Self::Supported {
+                on: false,
+                switch: Standing::Agrees,
+                ..
+            } => "off",
+            Self::Supported {
+                on: true,
+                switch: Standing::Restart,
+                ..
+            } => "on until the PC restarts",
+            Self::Supported {
+                on: false,
+                switch: Standing::Restart,
+                ..
+            } => "off until the PC restarts",
+            Self::Supported {
+                on: true,
+                switch: Standing::Unheeded,
+                ..
+            } => "on though switched off",
+            Self::Supported {
+                on: false,
+                switch: Standing::Unheeded,
+                ..
+            } => "off though switched on",
+            Self::Switch(_) => "not reported",
+        }
+    }
+}
+
+/// Whether the switch's key was written since the PC started; so too where
+/// when it was written does not read.
+fn turned() -> bool {
+    registry::written(KEY).is_none_or(|written| written >= clock::started())
 }
 
 /// The kernel's id of the card `luid`, its high part over its low part.
@@ -178,7 +267,7 @@ fn caps_bits(adapter: u32) -> Option<u32> {
 mod tests {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 
-    use super::{Caps, Scheduling, Switch, caps, kernel_luid};
+    use super::{Caps, Scheduling, Standing, Switch, caps, kernel_luid, turned};
 
     /// Each of the three bits reads alone, with the others or none, and
     /// the bits past them are left: 0xB, as an RTX card with scheduling
@@ -211,39 +300,140 @@ mod tests {
         for value in [None, Some(0), Some(3), Some(u32::MAX)] {
             assert_eq!(Switch::of_value(value), Switch::Unset, "{value:?}");
         }
+        assert_eq!(
+            [Switch::On, Switch::Off, Switch::Unset].map(Switch::words),
+            ["on", "off", "not set"]
+        );
+    }
+
+    /// A switch set as the card has it, or not set, agrees whenever it was
+    /// written; set the other way, it is a restart to come when written
+    /// since the PC started, and unheeded when written before.
+    #[test]
+    fn stands_against_the_card() {
+        for turned in [false, true] {
+            for on in [false, true] {
+                assert_eq!(Standing::of(on, Switch::Unset, turned), Standing::Agrees);
+            }
+            assert_eq!(Standing::of(true, Switch::On, turned), Standing::Agrees);
+            assert_eq!(Standing::of(false, Switch::Off, turned), Standing::Agrees);
+        }
+        assert_eq!(Standing::of(false, Switch::On, true), Standing::Restart);
+        assert_eq!(Standing::of(true, Switch::Off, true), Standing::Restart);
+        assert_eq!(Standing::of(false, Switch::On, false), Standing::Unheeded);
+        assert_eq!(Standing::of(true, Switch::Off, false), Standing::Unheeded);
     }
 
     /// A card that does not support it reads unsupported whatever the
-    /// switch says; one that does reads on or off as the kernel says, a
-    /// restart to come only where the switch is set the other way, never
-    /// while it is unset; where the kernel does not say, the switch alone.
+    /// switch says and whenever it was written; one that does reads on or
+    /// off as the kernel says, by Windows' policy or not, the switch
+    /// standing against it; where the kernel does not say, the switch
+    /// alone. Off is a card supporting it with it off now, or the switch
+    /// alone turned off.
     #[test]
     fn decodes_each_state() {
         let switches = [Switch::On, Switch::Off, Switch::Unset];
-        for switch in switches {
-            for bits in [0, 2, 4, 6] {
-                assert_eq!(
-                    Scheduling::of(Some(Caps::of_bits(bits)), switch),
-                    Scheduling::Unsupported,
-                    "{bits} {switch:?}"
-                );
+        for turned in [false, true] {
+            for switch in switches {
+                for bits in [0, 2, 4, 6] {
+                    let read = Scheduling::of(Some(Caps::of_bits(bits)), switch, turned);
+                    assert_eq!(read, Scheduling::Unsupported, "{bits} {switch:?}");
+                    assert!(!read.off());
+                }
+                let alone = Scheduling::of(None, switch, turned);
+                assert_eq!(alone, Scheduling::Switch(switch));
+                assert_eq!(alone.off(), switch == Switch::Off);
             }
-            assert_eq!(Scheduling::of(None, switch), Scheduling::Switch(switch));
         }
-        let read = |bits: u32, switch| Scheduling::of(Some(Caps::of_bits(bits)), switch);
-        let state = |on, by_default, restart| Scheduling::Supported {
+        let read =
+            |bits: u32, switch, turned| Scheduling::of(Some(Caps::of_bits(bits)), switch, turned);
+        let state = |on, by_default, switch| Scheduling::Supported {
             on,
             by_default,
-            restart,
+            switch,
         };
-        assert_eq!(read(0b011, Switch::On), state(true, false, false));
-        assert_eq!(read(0b011, Switch::Off), state(true, false, true));
-        assert_eq!(read(0b011, Switch::Unset), state(true, false, false));
-        assert_eq!(read(0b001, Switch::On), state(false, false, true));
-        assert_eq!(read(0b001, Switch::Off), state(false, false, false));
-        assert_eq!(read(0b001, Switch::Unset), state(false, false, false));
-        assert_eq!(read(0b101, Switch::Unset), state(false, true, false));
-        assert_eq!(read(0b111, Switch::Off), state(true, true, true));
+        assert_eq!(
+            read(0b011, Switch::On, true),
+            state(true, false, Standing::Agrees)
+        );
+        assert_eq!(
+            read(0b011, Switch::Off, true),
+            state(true, false, Standing::Restart)
+        );
+        assert_eq!(
+            read(0b011, Switch::Off, false),
+            state(true, false, Standing::Unheeded)
+        );
+        assert_eq!(
+            read(0b011, Switch::Unset, true),
+            state(true, false, Standing::Agrees)
+        );
+        assert_eq!(
+            read(0b001, Switch::On, true),
+            state(false, false, Standing::Restart)
+        );
+        assert_eq!(
+            read(0b001, Switch::On, false),
+            state(false, false, Standing::Unheeded)
+        );
+        assert_eq!(
+            read(0b001, Switch::Off, false),
+            state(false, false, Standing::Agrees)
+        );
+        assert_eq!(
+            read(0b001, Switch::Unset, false),
+            state(false, false, Standing::Agrees)
+        );
+        assert_eq!(
+            read(0b101, Switch::Unset, false),
+            state(false, true, Standing::Agrees)
+        );
+        assert_eq!(
+            read(0b111, Switch::Off, true),
+            state(true, true, Standing::Restart)
+        );
+        for switch in switches {
+            for turned in [false, true] {
+                assert!(read(0b001, switch, turned).off());
+                assert!(read(0b101, switch, turned).off());
+                assert!(!read(0b011, switch, turned).off());
+                assert!(!read(0b111, switch, turned).off());
+            }
+        }
+    }
+
+    /// Each state reads in its own words.
+    #[test]
+    fn words_each_state() {
+        let state = |on, switch| Scheduling::Supported {
+            on,
+            by_default: false,
+            switch,
+        };
+        let read = [
+            Scheduling::Unsupported,
+            state(true, Standing::Agrees),
+            state(false, Standing::Agrees),
+            state(true, Standing::Restart),
+            state(false, Standing::Restart),
+            state(true, Standing::Unheeded),
+            state(false, Standing::Unheeded),
+            Scheduling::Switch(Switch::Off),
+        ]
+        .map(Scheduling::words);
+        assert_eq!(
+            read,
+            [
+                "not supported",
+                "on",
+                "off",
+                "on until the PC restarts",
+                "off until the PC restarts",
+                "on though switched off",
+                "off though switched on",
+                "not reported",
+            ]
+        );
     }
 
     /// A card's id splits into the kernel's low and high parts.
@@ -258,7 +448,8 @@ mod tests {
 
     /// Every card DXGI lists opens by its id and says something or nothing,
     /// never on without support, and reads as a state the same way twice;
-    /// an id no card has says nothing.
+    /// an id no card has says nothing. The switch's key was written since
+    /// the PC started exactly when its time is after the start.
     #[test]
     fn reads_this_pcs_cards() {
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
@@ -275,5 +466,7 @@ mod tests {
         }
         assert!(seen > 0);
         assert_eq!(caps(0), None);
+        let written = crate::registry::written(super::KEY).unwrap();
+        assert_eq!(turned(), written >= crate::clock::started());
     }
 }

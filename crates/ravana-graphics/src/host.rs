@@ -17,6 +17,7 @@ use ravana_core::switches::{Flag, Rule, Text};
 use ravana_d3d::probe::Vendor;
 use ravana_programs::emit::switches::{host_float, host_wave, rdna_float};
 use ravana_programs::lower::options::HostFacts;
+use ravana_sys::scheduling::{Scheduling, Switch};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_1, D3D_SHADER_MODEL_6_6,
@@ -749,6 +750,7 @@ impl Host {
         let software = !description.as_ref().is_some_and(on_a_card);
         if let Some(description) = description.as_ref().filter(|_| !software) {
             tracing::info!(target: "d3d12", card = wide(&description.Description), own_mib = description.DedicatedVideoMemory >> 20, "the title's work runs on this card");
+            tell_scheduling(description);
         }
         fit(&device)?;
         crate::pipeline::samplers::prime(&device);
@@ -889,6 +891,16 @@ fn on_a_card(description: &DXGI_ADAPTER_DESC1) -> bool {
     description.Flags & flags == 0
         && description.VendorId != MICROSOFT
         && description.DedicatedVideoMemory > 0
+}
+
+/// Logs hardware-accelerated GPU scheduling on the card `description`
+/// tells of, which DLSS's frame generation needs: as the card's kernel
+/// driver reports it, and Windows' switch for it.
+fn tell_scheduling(description: &DXGI_ADAPTER_DESC1) {
+    let id = description.AdapterLuid;
+    let luid = (u64::from(id.HighPart.cast_unsigned()) << 32) | u64::from(id.LowPart);
+    let state = Scheduling::read(luid);
+    tracing::info!(target: "d3d12", state = state.words(), switch = Switch::read().words(), "hardware-accelerated GPU scheduling on this card");
 }
 
 /// The highest shader model `device` takes up to 6.6, `major.minor`, or

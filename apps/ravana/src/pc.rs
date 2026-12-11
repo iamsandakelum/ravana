@@ -11,7 +11,7 @@ use ravana_core::graphics::{CardFacts, RtxSeries, amd_card};
 use ravana_core::monitor::Monitor;
 use ravana_core::routes::{self, Routes};
 use ravana_d3d::probe;
-use ravana_sys::scheduling::{Scheduling, Switch};
+use ravana_sys::scheduling::{Scheduling, Standing};
 
 use crate::get::Extra;
 
@@ -23,6 +23,8 @@ pub(crate) enum SchedulingOff {
     Off,
     /// It is turned on, and takes effect once the PC restarts.
     UntilRestart,
+    /// It was turned on before the PC started, and Windows kept it off.
+    Unheeded,
 }
 
 /// This PC, as the settings see it.
@@ -123,29 +125,31 @@ impl Pc {
     /// What keeps DLSS's frames from being made on a card that makes them,
     /// an RTX 40 or 50, for want of hardware-accelerated GPU scheduling:
     /// off where the card supports it, or where its driver does not say and
-    /// the switch is turned off; or turned on, waiting for the PC to
-    /// restart. None on any other card, which DLSS makes no frames on, and
-    /// where scheduling is on, not supported or not known.
+    /// the switch is turned off; turned on, waiting for the PC to restart;
+    /// or turned on before the PC started and kept off by Windows. None on
+    /// any other card, which DLSS makes no frames on, and where scheduling
+    /// is on, not supported or not known.
     pub(crate) fn scheduling_off(&self) -> Option<SchedulingOff> {
-        if !self.series().makes_frames() {
+        let scheduling = self.scheduling?;
+        if !self.series().makes_frames() || !scheduling.off() {
             return None;
         }
-        match self.scheduling? {
+        Some(match scheduling {
             Scheduling::Supported {
-                on: false,
-                restart: false,
+                switch: Standing::Restart,
+                ..
+            } => SchedulingOff::UntilRestart,
+            Scheduling::Supported {
+                switch: Standing::Unheeded,
+                ..
+            } => SchedulingOff::Unheeded,
+            Scheduling::Supported {
+                switch: Standing::Agrees,
                 ..
             }
-            | Scheduling::Switch(Switch::Off) => Some(SchedulingOff::Off),
-            Scheduling::Supported {
-                on: false,
-                restart: true,
-                ..
-            } => Some(SchedulingOff::UntilRestart),
-            Scheduling::Supported { on: true, .. }
             | Scheduling::Unsupported
-            | Scheduling::Switch(Switch::On | Switch::Unset) => None,
-        }
+            | Scheduling::Switch(_) => SchedulingOff::Off,
+        })
     }
 
     /// What the upscaling left to Ravana is chosen by on this PC with the
@@ -165,7 +169,7 @@ impl Pc {
 mod tests {
     use ravana_core::graphics::RtxSeries;
     use ravana_core::routes::{FILE, Route, Routes};
-    use ravana_sys::scheduling::{Scheduling, Switch};
+    use ravana_sys::scheduling::{Scheduling, Standing, Switch};
 
     use super::{Pc, SchedulingOff};
     use crate::get::Extra;
@@ -260,17 +264,18 @@ mod tests {
     /// Scheduling keeps DLSS's frames from being made on an RTX 40 or 50
     /// alone: off where the card supports it, or where the switch alone
     /// says off; until a restart where the switch was turned on since the
-    /// PC started; and nothing where it is on, not supported, not known, or
-    /// the switch alone says on or nothing. On an RTX 30, an AMD or an
+    /// PC started; unheeded where it was turned on before; and nothing
+    /// where it is on, whatever the switch says, not supported, not known,
+    /// or the switch alone says on or nothing. On an RTX 30, an AMD or an
     /// Intel card, or with no card known, nothing keeps them, as none are
     /// made there.
     #[test]
     fn scheduling_keeps_dlss_frames_off() {
-        let supported = |on, restart| {
+        let supported = |on, switch| {
             Some(Scheduling::Supported {
                 on,
                 by_default: false,
-                restart,
+                switch,
             })
         };
         let with = |name: &str, scheduling| Pc {
@@ -283,7 +288,7 @@ mod tests {
             "NVIDIA GeForce RTX 4090",
         ] {
             assert_eq!(
-                with(card, supported(false, false)).scheduling_off(),
+                with(card, supported(false, Standing::Agrees)).scheduling_off(),
                 Some(SchedulingOff::Off)
             );
             assert_eq!(
@@ -291,12 +296,17 @@ mod tests {
                 Some(SchedulingOff::Off)
             );
             assert_eq!(
-                with(card, supported(false, true)).scheduling_off(),
+                with(card, supported(false, Standing::Restart)).scheduling_off(),
                 Some(SchedulingOff::UntilRestart)
             );
+            assert_eq!(
+                with(card, supported(false, Standing::Unheeded)).scheduling_off(),
+                Some(SchedulingOff::Unheeded)
+            );
             for scheduling in [
-                supported(true, false),
-                supported(true, true),
+                supported(true, Standing::Agrees),
+                supported(true, Standing::Restart),
+                supported(true, Standing::Unheeded),
                 Some(Scheduling::Unsupported),
                 Some(Scheduling::Switch(Switch::On)),
                 Some(Scheduling::Switch(Switch::Unset)),
@@ -315,13 +325,13 @@ mod tests {
             "Intel(R) Arc(TM) A770 Graphics",
         ] {
             assert_eq!(
-                with(card, supported(false, false)).scheduling_off(),
+                with(card, supported(false, Standing::Agrees)).scheduling_off(),
                 None,
                 "{card}"
             );
         }
         let unnamed = Pc {
-            scheduling: supported(false, false),
+            scheduling: supported(false, Standing::Agrees),
             ..Pc::default()
         };
         assert_eq!(unnamed.scheduling_off(), None);

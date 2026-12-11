@@ -143,6 +143,7 @@ impl<'a> Here<'a> {
             card_memory: self.pc.card_memory,
             series: self.pc.series(),
             amd: self.pc.amd(),
+            scheduling_off: self.pc.scheduling_off().is_some(),
             known: self.known,
             structures: false,
             dlss: self.kept.contains(&Extra::Dlss),
@@ -192,8 +193,8 @@ pub(crate) const NEEDLESS_BRIEF: &str = "Windows has it";
 
 /// How frame generation reads in the list with `config` where `here` says:
 /// as [`choices::shown`] reads it, but warning that hardware-accelerated
-/// GPU scheduling is off, and what to do, where it keeps the DLSS frames
-/// asked for from being made.
+/// GPU scheduling is off, and what to do or why, where it keeps the DLSS
+/// frames asked for from being made.
 fn frames_shown(config: &Config, here: Here<'_>) -> Shown {
     let shown = choices::shown(Setting::FrameGeneration, config, here.context());
     let Some(off) = here.dlss_frames_off(config) else {
@@ -202,6 +203,7 @@ fn frames_shown(config: &Config, here: Here<'_>) -> Shown {
     let (todo, brief) = match off {
         SchedulingOff::Off => ("turn it on in Windows", "scheduling off"),
         SchedulingOff::UntilRestart => ("restart the PC", "restart the PC"),
+        SchedulingOff::Unheeded => ("Windows kept it off", "scheduling off"),
     };
     Shown {
         note: vec![String::from("GPU scheduling off"), String::from(todo)],
@@ -213,7 +215,8 @@ fn frames_shown(config: &Config, here: Here<'_>) -> Shown {
 
 /// What the screen says as it opens on `pc`: a warning where
 /// hardware-accelerated GPU scheduling keeps DLSS's frames from being made,
-/// saying what to do; none elsewhere.
+/// saying what to do, or why where Windows did not follow its switch; none
+/// elsewhere.
 pub(crate) fn opening_news(pc: &Pc) -> Option<(Tone, String)> {
     let said = match pc.scheduling_off()? {
         SchedulingOff::Off => format!(
@@ -223,22 +226,11 @@ pub(crate) fn opening_news(pc: &Pc) -> Option<(Tone, String)> {
         SchedulingOff::UntilRestart => String::from(
             "Hardware-accelerated GPU scheduling is turned on but not in effect yet, so DLSS Frame Generation cannot run. Restart the PC to turn it on.",
         ),
+        SchedulingOff::Unheeded => String::from(
+            "Hardware-accelerated GPU scheduling is turned on in Windows Settings, but Windows kept it off when the PC started, so DLSS Frame Generation cannot run.",
+        ),
     };
     Some((Tone::Warning, said))
-}
-
-/// What frame generation's right pane says where `off` keeps DLSS's frames
-/// from being made: why, and what to do.
-pub(crate) fn scheduling_said(off: SchedulingOff) -> String {
-    match off {
-        SchedulingOff::Off => format!(
-            "DLSS's frames need hardware-accelerated GPU scheduling, which is off: {}",
-            crate::words::SCHEDULING_ON
-        ),
-        SchedulingOff::UntilRestart => String::from(
-            "DLSS's frames need hardware-accelerated GPU scheduling, which takes effect once the PC restarts",
-        ),
-    }
 }
 
 /// `words` as a sentence: its first letter a capital, a full stop at its
@@ -345,7 +337,7 @@ pub(crate) mod tests {
     use ravana_core::panel::Tone;
     use ravana_core::settings::Change;
     use ravana_core::{Config, Console, Output};
-    use ravana_sys::scheduling::{Scheduling, Switch};
+    use ravana_sys::scheduling::{Scheduling, Standing, Switch};
 
     use super::{Here, Row, choices, default_words, opening_news, reset, shown, step};
     use crate::get::Extra;
@@ -469,7 +461,7 @@ pub(crate) mod tests {
     pub(crate) const SCHEDULED: Scheduling = Scheduling::Supported {
         on: true,
         by_default: false,
-        restart: false,
+        switch: Standing::Agrees,
     };
 
     /// Hardware-accelerated GPU scheduling supported and off, as a card
@@ -477,7 +469,7 @@ pub(crate) mod tests {
     pub(crate) const UNSCHEDULED: Scheduling = Scheduling::Supported {
         on: false,
         by_default: false,
-        restart: false,
+        switch: Standing::Agrees,
     };
 
     /// The laptop this was tested on: an 8 GB RTX 5070 with
@@ -629,15 +621,18 @@ pub(crate) mod tests {
 
     /// With hardware-accelerated GPU scheduling off on the laptop's RTX 50,
     /// frame generation asking for DLSS's frames keeps its value and warns
-    /// that scheduling is off and what to do: turn it on, or restart where
-    /// it was turned on since the PC started, a warning that wins over the
-    /// files DLSS lacks. Off, AMD FSR's frames, scheduling on and an RTX 30,
-    /// which makes none of DLSS's frames, read as the shared list reads
-    /// them.
+    /// that scheduling is off and what to do: turn it on, restart where it
+    /// was turned on since the PC started, or that Windows kept it off where
+    /// it was turned on before, a warning that wins over the files DLSS
+    /// lacks; the settings are read against scheduling off. Off, AMD FSR's
+    /// frames, scheduling on and an RTX 30, which makes none of DLSS's
+    /// frames, read as the shared list reads them.
     #[test]
     fn frame_generation_warns_without_scheduling() {
         let mut pc = laptop();
+        assert!(!here(&pc).context().scheduling_off);
         pc.scheduling = Some(UNSCHEDULED);
+        assert!(here(&pc).context().scheduling_off);
         let mut config = config(PathBuf::from("home"));
         config.graphics.frame_generation = FrameGeneration::Dlss2x;
         let read = frames_read(&pc, &config, &[Extra::Dlss]);
@@ -654,13 +649,27 @@ pub(crate) mod tests {
         pc.scheduling = Some(Scheduling::Supported {
             on: false,
             by_default: true,
-            restart: true,
+            switch: Standing::Restart,
         });
         let restart = frames_read(&pc, &config, &[Extra::Dlss]);
         assert_eq!(restart.note_text(), "GPU scheduling off · restart the PC");
         assert_eq!(
             (restart.brief.as_str(), restart.warning),
             ("restart the PC", true)
+        );
+        pc.scheduling = Some(Scheduling::Supported {
+            on: false,
+            by_default: false,
+            switch: Standing::Unheeded,
+        });
+        let unheeded = frames_read(&pc, &config, &[Extra::Dlss]);
+        assert_eq!(
+            unheeded.note_text(),
+            "GPU scheduling off · Windows kept it off"
+        );
+        assert_eq!(
+            (unheeded.brief.as_str(), unheeded.warning),
+            ("scheduling off", true)
         );
         pc.scheduling = Some(UNSCHEDULED);
         for frames in [FrameGeneration::Off, FrameGeneration::Fsr2x] {
@@ -703,9 +712,10 @@ pub(crate) mod tests {
 
     /// The screen opens with a warning where scheduling keeps DLSS's frames
     /// from being made: off, it says what it costs and where Windows keeps
-    /// the switch; turned on since the PC started, that the PC must restart.
-    /// With scheduling on, not supported or not known, on an AMD card or an
-    /// RTX 30, it opens with no news.
+    /// the switch; turned on since the PC started, that the PC must restart;
+    /// turned on before, that Windows kept it off. With scheduling on,
+    /// whatever its switch says, not supported or not known, on an AMD card
+    /// or an RTX 30, it opens with no news.
     #[test]
     fn opens_with_a_warning_without_scheduling() {
         let mut pc = laptop();
@@ -717,26 +727,57 @@ pub(crate) mod tests {
                 Tone::Warning,
                 String::from(
                     "Hardware-accelerated GPU scheduling is off, so DLSS Frame Generation cannot \
-                     run. Turn it on in Windows Settings > System > Display > Graphics > Advanced \
-                     graphics settings, then restart the PC."
+                     run. Turn it on in Windows Settings > System > Display > Graphics, then \
+                     restart the PC."
                 )
             ))
         );
         pc.scheduling = Some(Scheduling::Switch(Switch::Off));
-        assert!(opening_news(&pc).is_some());
-        pc.scheduling = Some(Scheduling::Supported {
-            on: false,
-            by_default: false,
-            restart: true,
-        });
+        assert_eq!(
+            opening_news(&pc),
+            opening_news(&Pc {
+                scheduling: Some(UNSCHEDULED),
+                ..laptop()
+            })
+        );
+        let off = |switch| {
+            Some(Scheduling::Supported {
+                on: false,
+                by_default: false,
+                switch,
+            })
+        };
+        pc.scheduling = off(Standing::Restart);
         let (tone, said) = opening_news(&pc).unwrap();
         assert_eq!(tone, Tone::Warning);
         assert!(
             said.ends_with("cannot run. Restart the PC to turn it on."),
             "{said}"
         );
+        pc.scheduling = off(Standing::Unheeded);
+        assert_eq!(
+            opening_news(&pc),
+            Some((
+                Tone::Warning,
+                String::from(
+                    "Hardware-accelerated GPU scheduling is turned on in Windows Settings, but \
+                     Windows kept it off when the PC started, so DLSS Frame Generation cannot run."
+                )
+            ))
+        );
         for scheduling in [
+            Some(Scheduling::Supported {
+                on: true,
+                by_default: false,
+                switch: Standing::Restart,
+            }),
+            Some(Scheduling::Supported {
+                on: true,
+                by_default: false,
+                switch: Standing::Unheeded,
+            }),
             Some(Scheduling::Unsupported),
+            Some(Scheduling::Switch(Switch::On)),
             Some(Scheduling::Switch(Switch::Unset)),
             None,
         ] {

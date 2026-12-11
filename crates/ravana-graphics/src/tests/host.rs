@@ -1,9 +1,10 @@
-//! The PC's device under the console's: the card chosen, the view limit,
-//! the float forms, the memory cap, the action log and the timeout policy
-//! (spec 03 cases 8.25 and 8.27, spec 12 3.27, spec 05 3.11.1), and on
-//! WARP and the card, the device made with its facts, memory made resident
-//! and its mapping waited for, a fence's way back to its device (spec 08
-//! case 8.8), and a copy run at once on the device's queue.
+//! The PC's device under the console's: the card chosen as the probe
+//! chooses it, the view limit, the float forms, the memory cap, the action
+//! log and the timeout policy (spec 03 cases 8.25 and 8.27, spec 12 3.27,
+//! spec 05 3.11.1), and on WARP and the card, the device made with its
+//! facts, memory made resident and its mapping waited for, a fence's way
+//! back to its device (spec 08 case 8.8), and a copy run at once on the
+//! device's queue.
 
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
@@ -23,7 +24,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
-use crate::adapter::{self, choose};
+use crate::adapter;
 use crate::failure::{self, policy_warning, shown};
 use crate::host::{Host, float_forms};
 use crate::views::{CAPPED, TWINNED, ViewLimit, WHOLE, limit};
@@ -44,22 +45,23 @@ pub(crate) fn pc_held_by(maker: &str) -> u64 {
         .map_or(0, |&(_, bytes)| bytes)
 }
 
-/// The card is chosen by a name it holds, in any case, else by the most
-/// memory of its own, the first of equals; a name nothing holds falls
-/// back to memory, and no cards choose nothing.
+/// The card the device is made on is the one the launch screen, the
+/// doctor and the game's settings menu read, the probe's: the same name
+/// and the same id, or none for both.
 #[test]
-fn the_card_is_chosen() {
-    let cards = [
-        ("Built-in Graphics 770", 128 << 20),
-        ("Discrete Card 12 GB", 12 << 30),
-        ("Second Discrete Card", 12 << 30),
-    ];
-    assert_eq!(choose(&cards, None), Some(1));
-    assert_eq!(choose(&cards, Some("  built-IN ")), Some(0));
-    assert_eq!(choose(&cards, Some("second")), Some(2));
-    assert_eq!(choose(&cards, Some("absent")), Some(1));
-    assert_eq!(choose(&cards, Some("   ")), Some(1));
-    assert_eq!(choose(&[], Some("card")), None);
+fn the_card_is_the_probes() {
+    let chosen = adapter::chosen().map(|card| {
+        let description = unsafe { card.adapter.GetDesc1() }.unwrap();
+        let id = description.AdapterLuid;
+        (
+            card.name,
+            (u64::from(id.HighPart.cast_unsigned()) << 32) | u64::from(id.LowPart),
+        )
+    });
+    let probed = ravana_d3d::probe::preferred_card()
+        .ok()
+        .map(|card| (card.name, card.luid));
+    assert_eq!(chosen, probed);
 }
 
 /// Spec 05 3.11.1: twins and 2^21 views where they are wanted and a heap

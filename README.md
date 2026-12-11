@@ -293,7 +293,7 @@ The launch screen shows your PC and game, and lists Ravana's settings with the v
 
 The `preset` row sets upscaling, frame generation and textures together. The `as the console` preset uses the game's own upscaler. The `quality`, `balanced` and `performance` presets use the DLSS mode of that name on an RTX GPU, and the AMD FSR mode of that name on other GPUs. `performance` also loads textures on demand. All presets turn frame generation off.
 
-On an RTX 40 or 50 GPU, DLSS Frame Generation needs hardware-accelerated GPU scheduling. When it is off, the launch screen opens with a warning and shows `scheduling off` beside the driver. The `frame generation` row warns too while it is set to DLSS. Turn scheduling on in **Settings > System > Display > Graphics > Advanced graphics settings**, then restart the PC. AMD FSR frame generation runs without it.
+On an RTX 40 or 50 GPU, DLSS Frame Generation needs hardware-accelerated GPU scheduling. When it is off, the launch screen opens with a warning and shows `scheduling off` beside the driver. The DLSS choices of the `frame generation` row say they need it, and the row warns while it is set to DLSS. Turn on **Hardware-accelerated GPU scheduling** in **Settings > System > Display > Graphics**, then restart the PC. On Windows 11 23H2 and older, the switch is under **Change default graphics settings** on that page. AMD FSR frame generation runs without it.
 
 ### First start
 
@@ -750,7 +750,7 @@ When the game stops, Ravana shows the reason and saves the log in `%LOCALAPPDATA
 | *the PC ran out of memory* or *the PC reached its commit limit* | Not enough commit | Close other programs and use a system-managed page file. |
 | *the game's own data check failed* or *damaged game files of the right size* | Incomplete or damaged dump | Copy the dump again. |
 | *the card's device was removed* with `ray_tracing = "hardware"` | A structure build stopped the GPU in earlier tests; hours of play since ran without it | Send the log and a crash dump (below). `off` or `software` avoids it. |
-| DLSS Frame Generation does not run | Hardware-accelerated GPU scheduling is off | Turn it on in **Settings > System > Display > Graphics > Advanced graphics settings**, then restart the PC. The `scheduling` row of `ravana doctor` shows its state. |
+| DLSS Frame Generation does not run | Hardware-accelerated GPU scheduling is off | Turn on **Hardware-accelerated GPU scheduling** in **Settings > System > Display > Graphics**, then restart the PC. The `scheduling` row of `ravana doctor` shows its state. |
 | The picture tears | Refresh rate not a multiple of 30, without variable refresh | See [Displays and laptops](#displays-and-laptops). |
 | *the game checked something and gave up*, *the game read memory that was not there* or *a library the game needs was not found* | Usually a feature Ravana lacks | Report it with the log. |
 
