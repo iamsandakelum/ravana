@@ -1,7 +1,7 @@
 > [!IMPORTANT]
 > **The goal:** 30+ real, native frames per second on GPUs with 8 GB of VRAM, with no frame generation doing the heavy lifting. Every frame you see should be one the game actually rendered. Alongside that, Ravana aims for far leaner use of VRAM and RAM, so an 8 GB laptop GPU still has room to breathe, and it keeps improving from there. Ravana is the work of one person, built over many sleepless nights.
 >
-> **Always download from [Releases](https://github.com/iamsandakelum/ravana/releases), and that goes for the source code too.** Releases are builds that have been checked end to end. The main branch is my workbench: experiments land there every day, some of them half-finished. I break things there on purpose, so they don't break on your PC. Better be safe.
+> **Always build from a release's source code, from [Releases](https://github.com/iamsandakelum/ravana/releases).** Releases are versions that have been checked end to end. They carry the source code only, so you build `ravana.exe` yourself; [Building](#building) says how. The main branch is my workbench: experiments land there every day, some of them half-finished. I break things there on purpose, so they don't break on your PC. Better be safe.
 
 <div align="center">
 
@@ -21,7 +21,7 @@ game's own code on your PC.
 <img alt="AMD Radeon RX 6000, 7000 and 9000 series, in testing" src="https://img.shields.io/badge/AMD%20Radeon-RX%206000%20%C2%B7%207000%20%C2%B7%209000%20%C2%B7%20in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
 <img alt="Works offline" src="https://img.shields.io/badge/works-offline-2EA043?style=flat-square">
 <img alt="Licence GPL-3.0 or later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-A42E2B?style=flat-square">
-<a href="https://github.com/iamsandakelum/ravana/releases"><img alt="Download the latest release" src="https://img.shields.io/badge/download-latest%20release-2EA043?style=flat-square"></a>
+<a href="https://github.com/iamsandakelum/ravana/releases"><img alt="The latest release, source code" src="https://img.shields.io/badge/latest%20release-source%20code-2EA043?style=flat-square"></a>
 
 <sub><b>WORKS TODAY</b></sub><br>
 <img alt="DLSS 4.5 Super Resolution and DLAA" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-2EA043?style=flat-square&logo=nvidia&logoColor=white">
@@ -64,7 +64,7 @@ Ravana runs the Xbox Series version of a supported game on Windows. The game's o
 You need your own legally obtained copy of the game. Ravana contains no game files and never will. It works offline and never writes to the game folder.
 
 > [!IMPORTANT]
-> Ravana is in early development. The story plays, but not smoothly yet: about 12 to 17 fps on the reference laptop (RTX 5070 Laptop GPU). The current goal is a steady 30 fps without frame generation.
+> Ravana is in early development. The story plays, but not smoothly everywhere yet: on the reference laptop (RTX 5070 Laptop GPU), light scenes hold 30 fps and the busiest fall to about 20. The current goal is a steady 30 fps without frame generation.
 
 ## Contents
 
@@ -118,15 +118,11 @@ The game runs at 30 fps. For even frame pacing, set the display to a multiple of
 
 Run these commands in Command Prompt, in the folder that holds `ravana.exe`.
 
-### 1. Get ravana.exe
+### 1. Build ravana.exe
 
-Download `ravana.exe` from the [Releases page](https://github.com/iamsandakelum/ravana/releases). Each release lists its SHA-256 hash. Check your download against it:
+Releases carry the source code only, with no ready-made `ravana.exe`. Build it from the latest release on the [Releases page](https://github.com/iamsandakelum/ravana/releases), as [Building](#building) says. The result is `target\dist\ravana.exe`.
 
-```cmd
-certutil -hashfile ravana.exe SHA256
-```
-
-Copy `ravana.exe` into the game folder, the one that contains `MicrosoftGame.Config`, and it finds the game by itself. To keep it elsewhere, use `--game-dir` or `[paths] game_dir`. To build it yourself, see [Building](#building).
+Copy `ravana.exe` into the game folder, the one that contains `MicrosoftGame.Config`, and it finds the game by itself. To keep it elsewhere, use `--game-dir` or `[paths] game_dir`.
 
 ### 2. Check your PC
 
@@ -794,7 +790,7 @@ Ravana runs the game's own renderer at Series X or Series S settings. Three defa
 
 ### Why is it a single file?
 
-The runtime DLL is built into `ravana.exe` and written to the cache when the game starts. There is nothing else to install.
+The runtime DLL is built into `ravana.exe` and written to the cache when the game starts. Apart from your own copy of the BCPack tables, there is nothing else to install.
 
 ### Is this legal?
 
@@ -813,9 +809,11 @@ Ravana is not affiliated with any of their makers. You are responsible for using
 
 | Reference laptop | Today | Goal |
 |---|---|---|
-| Frame rate in the story | About 12 to 17 fps | A steady 30 fps without frame generation |
+| Frame rate in the story | 30 fps in light scenes, about 20 in the busiest | A steady 30 fps without frame generation |
 | RAM used by the game | About 14 GB | 12 GB |
 | Pipeline stalls | Every pipeline is built before play | None |
+
+Today's figures are from 0.3.0-beta4: Series S profile, DLSS Performance, ray tracing off. In the busiest scenes, Ravana's own work on the CPU holds the frame back, not the GPU. The next release cuts that work; its effect in play is not measured yet.
 
 Frames from frame generation do not count toward the 30 fps goal.
 
@@ -876,13 +874,15 @@ winget install Rustlang.Rustup
 winget install Microsoft.VisualStudio.2022.BuildTools --override "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive"
 ```
 
-Then, in a new Command Prompt:
+Then, in a new Command Prompt, clone the latest release's tag from the [Releases page](https://github.com/iamsandakelum/ravana/releases), here `v0.3.0-beta4`, and build it:
 
 ```cmd
-git clone https://github.com/iamsandakelum/ravana
+git clone --branch v0.3.0-beta4 https://github.com/iamsandakelum/ravana
 cd ravana
 cargo xtask dist
 ```
+
+A release's **Source code (zip)** works too: unpack it and run `cargo xtask dist` in its folder.
 
 The result is `target\dist\ravana.exe`, a single file with the runtime built in. It contains no BCPack tables.
 
