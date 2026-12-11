@@ -48,6 +48,20 @@
 //! sends it puts every copy cut before that on the copy queue ahead of its
 //! first lists, sending itself what the sender's passes have not, unless
 //! `RAVANA_FEED_SENT_APART=0`.
+//!
+//! Where the fed heap's passes are promised to submissions
+//! (`RAVANA_FEED_PROMISED`, decided once as the sender starts), every send
+//! of the heap is a pass of the copy queue's lane of its own, made in the
+//! turn of sends from the handing of its value to its signal, so the
+//! lane's values are signalled in the order handed out, and no pass holds
+//! small writes. A submission sent apart is promised the next pass, which
+//! takes every copy cut before the promise, and its lists wait on the card
+//! for exactly that pass; its preparing thread makes the pass itself where
+//! the one promised before was not begun or more than 32 MiB wait, and
+//! promises nothing where nothing waits, and a thread about to wait for
+//! the card makes a pass owed and not begun itself, so nothing the card
+//! runs waits on a pass no thread makes. Upload memory is free again past
+//! the lane's own fence.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
@@ -56,7 +70,7 @@ use ravana_core::switches::{Flag, Rule};
 
 use super::arena::{Arenas, Made, Piece, Want};
 use super::copy::Copy;
-use super::copy_queue::{self, Up};
+use super::copy_queue::{self, Lane, Up};
 use super::factory::{self, Kind};
 use crate::host::Host;
 
@@ -110,6 +124,16 @@ const PASS_COPIES: usize = 1_024;
 /// size.
 const PASS_BYTES: u64 = 4 << 20;
 
+/// The bytes waiting at which a submission's thread makes a pass of the
+/// fed heap's lane itself rather than promise one.
+const HELP_BYTES: u64 = 32 << 20;
+
+/// Since the line last spoke, of the fed heap's lane: the passes a
+/// submission's thread made itself, the submissions that found a pass
+/// promised before owed, and the passes threads about to wait for the card
+/// made.
+static LANE_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// Whether the tests feed the heap whatever the switch says.
 #[cfg(test)]
 pub(crate) static TESTED: AtomicBool = AtomicBool::new(false);
@@ -128,6 +152,23 @@ fn switched_on() -> bool {
 /// heap: its transient pool and frame heaps, with the pools and record
 /// regions beside them.
 pub const HEAP_FLAGS: u64 = 0x27;
+
+/// The lane of the copy queue the fed heap's copies go in: their own where
+/// its passes are promised to submissions, decided once as the sender
+/// starts, else the shared one.
+fn lane() -> Lane {
+    if super::sender::promised() {
+        Lane::Fed
+    } else {
+        Lane::Shared
+    }
+}
+
+/// The value of the fence of the fed heap's lane the card has passed:
+/// upload memory noted taken by a value of that lane is free again past it.
+fn done() -> u64 {
+    copy_queue::finished_on(lane())
+}
 
 /// What the title's announcement was, for the counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -631,7 +672,7 @@ impl Feed {
         let length = u64::try_from(to - from).unwrap_or(u64::MAX);
         let source = match self.small_room(to - from) {
             Some((chunk, bytes)) => Source::Scratch { chunk, bytes },
-            None => Source::Piece(self.arenas.cut_from(length, made, copy_queue::finished())?),
+            None => Source::Piece(self.arenas.cut_from(length, made, done())?),
         };
         let into = match &source {
             Source::Piece(piece) => piece.cpu(),
@@ -983,13 +1024,16 @@ fn free_turn() -> Option<MutexGuard<'static, merge::Grains>> {
 pub fn send(host: &Host) -> bool {
     WANTING.fetch_add(1, Ordering::AcqRel);
     let began = std::time::Instant::now();
-    let turn = turn();
+    let mut turn = turn();
     TURN_WAITED.fetch_add(
         u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
     WANTING.fetch_sub(1, Ordering::AcqRel);
-    send_cut(turn, (false, false), |ups, own| {
+    if lane() == Lane::Fed {
+        return fed_pass(&mut turn, false, host).0;
+    }
+    send_cut(&mut turn, (false, false), |ups, own| {
         copy_queue::send(host, ups, own)
     })
 }
@@ -1018,14 +1062,18 @@ pub fn send_through(host: &Host, needed: u64) -> bool {
         return false;
     }
     WANTING.fetch_add(1, Ordering::AcqRel);
-    let turn = turn();
+    let mut turn = turn();
     WANTING.fetch_sub(1, Ordering::AcqRel);
     if SENT_THROUGH.load(Ordering::Acquire) >= needed {
         return false;
     }
-    let sent = send_cut(turn, (false, false), |ups, own| {
-        copy_queue::send(host, ups, own)
-    });
+    let sent = if lane() == Lane::Fed {
+        fed_pass(&mut turn, false, host).0
+    } else {
+        send_cut(&mut turn, (false, false), |ups, own| {
+            copy_queue::send(host, ups, own)
+        })
+    };
     #[cfg(test)]
     if sent {
         SENT_APART.fetch_add(1, Ordering::Relaxed);
@@ -1040,10 +1088,14 @@ pub fn send_through(host: &Host, needed: u64) -> bool {
 /// submission's send wants the turn or another send has it,
 /// [`free_turn`], and else every small write of the first 1,024 copies or
 /// 4 MiB queued, ringing the sender again where 256 copies or a mebibyte
-/// are left.
+/// are left. Where the fed heap's passes are promised to submissions, a
+/// pass of their lane, [`fed_pass`], holding nothing, which waits for the
+/// turn while a promised pass is owed.
 pub fn send_early(host: &Host) -> bool {
     let keeps_up = super::sender::keeps_up();
-    let turn = if keeps_up {
+    let promised = lane() == Lane::Fed;
+    let owed = promised && copy_queue::owed_fed() != 0;
+    let mut turn = if keeps_up && !owed {
         let Some(turn) = free_turn() else {
             return false;
         };
@@ -1051,10 +1103,15 @@ pub fn send_early(host: &Host) -> bool {
     } else {
         turn()
     };
-    let holding = HOLD.on() && !keeps_up;
-    let sent = send_cut(turn, (holding, keeps_up), |ups, own| {
-        copy_queue::send(host, ups, own)
-    });
+    let sent = if promised {
+        fed_pass(&mut turn, keeps_up, host).0
+    } else {
+        let holding = HOLD.on() && !keeps_up;
+        send_cut(&mut turn, (holding, keeps_up), |ups, own| {
+            copy_queue::send(host, ups, own)
+        })
+    };
+    drop(turn);
     if keeps_up && feed().bell() {
         super::sender::ring();
     }
@@ -1064,21 +1121,118 @@ pub fn send_early(host: &Host) -> bool {
 /// [`send`] for a sender pass promised to submissions: the copies go in
 /// `pass`, and the pieces are marked with its value.
 pub fn send_in(pass: &mut copy_queue::Pass, host: &Host) -> bool {
-    send_cut(turn(), (false, false), |ups, own| {
+    send_cut(&mut turn(), (false, false), |ups, own| {
         copy_queue::send_in(pass, host, ups, own).then(|| pass.value())
     })
+}
+
+/// One pass of the fed heap's own lane on `host`, in the turn of sends
+/// `turn` holds from its beginning to its signal, as every pass of that
+/// lane is made, by the sender, a submission's thread or a thread about to
+/// wait for the card: its value handed as it begins, the one promised to
+/// the next pass where one is owed, then every copy cut so far taken, or
+/// with `capped` and nothing promised those of the first [`PASS_COPIES`]
+/// or [`PASS_BYTES`], laid out with no small write held and put in the
+/// lane, its fence signalled behind them, or with nothing sent signalled
+/// only where the value was promised; the pieces noted taken by the value.
+/// Whether anything was sent, and the value signalled.
+fn fed_pass(
+    turn: &mut MutexGuard<'static, merge::Grains>,
+    capped: bool,
+    host: &Host,
+) -> (bool, Option<u64>) {
+    let Some(begun) = copy_queue::begin_fed(host) else {
+        return (false, None);
+    };
+    let mut signalled = None;
+    let sent = send_cut(turn, (false, capped && !begun.owed()), |ups, own| {
+        signalled = copy_queue::put_fed(host, begun, ups, own);
+        signalled
+    });
+    if signalled.is_none() && begun.owed() {
+        signalled = copy_queue::put_fed(host, begun, &[], Vec::new());
+    }
+    (sent, signalled)
+}
+
+/// The turn of sends where no other thread has it, never waited for.
+fn try_turn() -> Option<MutexGuard<'static, merge::Grains>> {
+    match SEND_TURN.try_lock() {
+        Ok(turn) => Some(turn),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The value of the fed heap's lane a submission prepared on `host` now
+/// waits for on the card, where its passes are promised to submissions:
+/// every copy cut so far goes up in a pass of that value or below. Where
+/// no other thread has the turn of sends: with nothing queued and nothing
+/// owed, the lane's last value signalled; where a pass promised before is
+/// owed, not begun, or more than 32 MiB wait, the pass this thread makes
+/// itself, nothing more promised. Else the value promised to the next
+/// pass, the one owed while one is, the sender woken for it. Never waits
+/// for the turn; the submissions that found a pass owed and the passes made
+/// here are counted.
+pub fn promised_for(host: &Host) -> u64 {
+    if copy_queue::owed_fed() != 0 {
+        LANE_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(mut turn) = try_turn() {
+        let owed = copy_queue::owed_fed() != 0;
+        if !owed && !QUEUED.load(Ordering::Acquire) {
+            return copy_queue::sent_on(Lane::Fed);
+        }
+        if owed || feed().backlog.1 > HELP_BYTES {
+            LANE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            let (_, signalled) = fed_pass(&mut turn, false, host);
+            return signalled.unwrap_or_else(|| copy_queue::sent_on(Lane::Fed));
+        }
+    }
+    super::sender::promise_fed(host).unwrap_or(0)
+}
+
+/// Makes the fed heap's promised pass, where one is owed and not begun,
+/// before a thread waits for the card on `host`, so nothing the card runs
+/// waits on a pass no thread makes: the turn of sends waited for, as a
+/// submission's send waits, and the pass made on this thread unless
+/// another thread made it meanwhile, counted. Nothing where the fed heap's
+/// passes are not promised to submissions or none is owed.
+pub fn settle(host: &Host) {
+    if lane() != Lane::Fed || copy_queue::owed_fed() == 0 {
+        return;
+    }
+    WANTING.fetch_add(1, Ordering::AcqRel);
+    let mut turn = turn();
+    WANTING.fetch_sub(1, Ordering::AcqRel);
+    if copy_queue::owed_fed() == 0 {
+        return;
+    }
+    LANE_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+    let _ = fed_pass(&mut turn, false, host);
+}
+
+/// [`settle`] on the process's host, where a pass is owed and the host is
+/// made.
+pub fn settle_made() {
+    if copy_queue::owed_fed() == 0 {
+        return;
+    }
+    if let Some(host) = crate::host::made() {
+        settle(host);
+    }
 }
 
 /// Takes the held small writes and every copy cut so far, or with `capped`
 /// those of the first [`PASS_COPIES`] or [`PASS_BYTES`] queued, plans them
 /// with [`lay_out`] and passes them to `send` with their dedicated
-/// buffers, in the turn of sends `turn` holds. Arena pieces are marked with
-/// the value `send` returns. With `holding`, the small writes [`lay_out`]
-/// keeps are held again. Every copy cut before those taken, or before the
-/// first held again, is then sent, [`SENT_THROUGH`]. Returns whether
-/// anything was sent.
+/// buffers, in the turn of sends `turn` holds, which the caller keeps.
+/// Arena pieces are marked with the value `send` returns. With `holding`,
+/// the small writes [`lay_out`] keeps are held again. Every copy cut
+/// before those taken, or before the first held again, is then sent,
+/// [`SENT_THROUGH`]. Returns whether anything was sent.
 fn send_cut(
-    mut turn: MutexGuard<'static, merge::Grains>,
+    turn: &mut MutexGuard<'static, merge::Grains>,
     (holding, capped): (bool, bool),
     send: impl FnOnce(&[Up<'_>], Vec<factory::Buffer>) -> Option<u64>,
 ) -> bool {
@@ -1091,7 +1245,7 @@ fn send_cut(
         return false;
     };
     let taken = entries.len();
-    let (outs, kept) = lay_out(entries, holding, &mut turn);
+    let (outs, kept) = lay_out(entries, holding, turn);
     let through = kept
         .iter()
         .map(|held| held.small.number)
@@ -1283,10 +1437,7 @@ fn span_pieces(lengths: &[u64]) -> Vec<Piece> {
         let mut held = feed();
         let mut wanted = None;
         for &length in lengths.get(pieces.len()..).unwrap_or_default() {
-            match held
-                .arenas
-                .cut_from(length, &mut made, copy_queue::finished())
-            {
+            match held.arenas.cut_from(length, &mut made, done()) {
                 Ok(piece) => pieces.push(piece),
                 Err(want) => {
                     wanted = Some(want);
@@ -1404,7 +1555,10 @@ fn speak(frames: u64, _long: bool) {
 
 /// Logs the last second's merge counts over `frames` frames: copies taken
 /// by sends, copies uploaded, small writes merged, and small writes over
-/// the caps. Copies taken and uploaded per frame also go to the panels.
+/// the caps; and of the heap's own lane the passes submissions' threads
+/// made themselves, the submissions that found a promised pass owed and
+/// the passes threads about to wait for the card made. Copies taken and
+/// uploaded per frame also go to the panels.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's copies are far below 2^52"
@@ -1413,12 +1567,15 @@ fn merged(frames: u64) {
     let [taken, sent, merged, past] = MERGES
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
+    let [helps, owed, settles] = LANE_COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
     let per = frames.max(1) as f64;
     crate::output::overlay::fed_second(taken as f64 / per, sent as f64 / per);
-    if taken == 0 && past == 0 {
+    if taken == 0 && past == 0 && helps == 0 && owed == 0 && settles == 0 {
         return;
     }
-    tracing::info!(target: "d3d12", taken, sent, merged, past_caps = past, "fed heap copies in the last second: taken by sends and uploaded after merging small writes (RAVANA_FEED_MERGE)");
+    tracing::info!(target: "d3d12", taken, sent, merged, past_caps = past, helps, owed, settles, "fed heap copies in the last second: taken by sends and uploaded after merging small writes (RAVANA_FEED_MERGE); and of its passes promised to submissions (RAVANA_FEED_PROMISED) those the submitting thread made itself, the submissions that found one promised before still owed, and those threads about to wait for the card made");
 }
 
 #[cfg(test)]

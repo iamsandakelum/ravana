@@ -1,18 +1,23 @@
 //! The title's graphics heap fed on the card: made over the heap's
 //! reservation at the first ask once the hooks are in, filled whole, fed at
 //! the title's statements outside the card's own ranges, sent up ahead of
-//! the lists, and never refreshed nor declared written by a list.
+//! the lists, and never refreshed nor declared written by a list. The
+//! tests in processes of their own decide as `RAVANA_FEED_PROMISED` says
+//! whether the heap's passes are promised to submissions, with no sender:
+//! each runs with it on and at 0.
 
 use std::sync::{Arc, PoisonError};
 
 use super::{
-    Cut, Event, Feed, HEAP_FLAGS, Scratch, cards_own, cut_until, holds, hooked, made, queued, send,
-    send_early, send_through, written,
+    Cut, Event, Feed, HEAP_FLAGS, Scratch, cards_own, cut_until, holds, hooked, made, promised_for,
+    queued, send, send_early, send_through, settle, written,
 };
 use crate::list::host::HostList;
 use crate::memory::arena::{Arenas, Want};
 use crate::memory::copy::Copy;
+use crate::memory::copy_queue::{self, Lane};
 use crate::memory::factory::{Buffer, Kind, make};
+use crate::memory::sender::decide_lane_tested;
 
 /// The `bytes` bytes from `at` of `resource` on the card, read back by a
 /// list run at once.
@@ -346,12 +351,26 @@ fn small_writes_go_up_merged_byte_for_byte() {
     crate::tests::in_own_process(MERGED_CHILD);
 }
 
+/// [`small_writes_go_up_merged_byte_for_byte`] with the passes not
+/// promised to submissions, `RAVANA_FEED_PROMISED=0`.
+#[test]
+fn small_writes_go_up_merged_byte_for_byte_in_the_shared_lane() {
+    crate::tests::in_own_process_with(MERGED_CHILD, &[("RAVANA_FEED_PROMISED", "0")]);
+}
+
 /// [`small_writes_go_up_merged_byte_for_byte`] with the sender pass holding
 /// the trailing small writes for the next send,
-/// `RAVANA_SENDER_KEEPS_UP=0`.
+/// `RAVANA_SENDER_KEEPS_UP=0`, the passes not promised to submissions, as
+/// promised passes hold none.
 #[test]
 fn small_writes_held_by_a_pass_go_up_merged_byte_for_byte() {
-    crate::tests::in_own_process_with(MERGED_CHILD, &[("RAVANA_SENDER_KEEPS_UP", "0")]);
+    crate::tests::in_own_process_with(
+        MERGED_CHILD,
+        &[
+            ("RAVANA_SENDER_KEEPS_UP", "0"),
+            ("RAVANA_FEED_PROMISED", "0"),
+        ],
+    );
 }
 
 /// The body of [`small_writes_go_up_merged_byte_for_byte`]. It makes the
@@ -373,6 +392,7 @@ fn merged_child() {
     let Some(host) = crate::host::host() else {
         return;
     };
+    decide_lane_tested();
     let size = 256 << 10;
     let placement = ravana_sys::vm::Placement {
         lowest: 0x1D_0000_0000,
@@ -443,10 +463,32 @@ fn random_writes_go_up_byte_for_byte() {
     crate::tests::in_own_process(RANDOM_CHILD);
 }
 
+/// [`random_writes_go_up_byte_for_byte`] with the passes not promised to
+/// submissions, `RAVANA_FEED_PROMISED=0`.
+#[test]
+fn random_writes_go_up_byte_for_byte_in_the_shared_lane() {
+    crate::tests::in_own_process_with(RANDOM_CHILD, &[("RAVANA_FEED_PROMISED", "0")]);
+}
+
 /// [`random_writes_go_up_byte_for_byte`] with sender passes holding the
-/// trailing small writes, `RAVANA_SENDER_KEEPS_UP=0`.
+/// trailing small writes, `RAVANA_SENDER_KEEPS_UP=0`, the passes not
+/// promised to submissions, as promised passes hold none.
 #[test]
 fn random_writes_held_by_passes_go_up_byte_for_byte() {
+    crate::tests::in_own_process_with(
+        RANDOM_CHILD,
+        &[
+            ("RAVANA_SENDER_KEEPS_UP", "0"),
+            ("RAVANA_FEED_PROMISED", "0"),
+        ],
+    );
+}
+
+/// [`random_writes_go_up_byte_for_byte`] with the passes promised to
+/// submissions made by a sender that does not keep up with the cuts,
+/// `RAVANA_SENDER_KEEPS_UP=0`: they wait for the turn and take every copy.
+#[test]
+fn random_writes_in_promised_passes_not_kept_up_go_up_byte_for_byte() {
     crate::tests::in_own_process_with(RANDOM_CHILD, &[("RAVANA_SENDER_KEEPS_UP", "0")]);
 }
 
@@ -503,13 +545,15 @@ fn assert_holds(read: &[u8], wanted: &[u8], round: usize) {
 /// The body of [`random_writes_go_up_byte_for_byte`]: the fed heap over a
 /// 512 KiB reservation filled with 0x11, then rounds of announcements of a
 /// byte value each, mostly small, some large, at random places, sends of
-/// every kind between them, and after each round a submission's send, or
-/// its send apart, and a read back of the card buffer, which must match
-/// every write applied in cut order, the host's queue told to wait for the
-/// copy queue's fence at the last send's value and the fence past it. A
-/// sender pass that keeps up with the cuts leaves nothing queued; a send
-/// apart leaves every copy cut before it sent, and finds nothing to send
-/// right after a submission's send.
+/// every kind between them, with the passes promised to submissions
+/// promises too, and after each round a submission's send, or its send
+/// apart and with the passes promised a wait's settling, and a read back
+/// of the card buffer, which must match every write applied in cut order,
+/// the host's queue told to wait for the fence of the heap's lane at the
+/// last send's value and the fence past it, nothing left owed. A sender
+/// pass that keeps up with the cuts leaves nothing queued; a send apart
+/// leaves every copy cut before it sent, and finds nothing to send right
+/// after a submission's send.
 #[test]
 fn random_child() {
     if !crate::tests::own_process(RANDOM_CHILD) {
@@ -523,6 +567,8 @@ fn random_child() {
     let Some(host) = crate::host::host() else {
         return;
     };
+    let promised = decide_lane_tested();
+    let lane = if promised { Lane::Fed } else { Lane::Shared };
     let size = 512 << 10;
     let Some((memory, copy)) = fed_heap(host, size) else {
         return;
@@ -575,6 +621,14 @@ fn random_child() {
                         super::SENT_THROUGH.load(std::sync::atomic::Ordering::Acquire) >= needed
                     );
                 }
+                3 if promised => {
+                    let need = promised_for(host);
+                    let sent = copy_queue::sent_on(Lane::Fed);
+                    assert!(
+                        need == sent || (need > sent && copy_queue::owed_fed() == need),
+                        "round {round}: {need} against {sent}"
+                    );
+                }
                 _ => {}
             }
         }
@@ -582,18 +636,19 @@ fn random_child() {
             send(host);
         } else {
             send_through(host, cut_until());
+            settle(host);
         }
+        assert_eq!(copy_queue::owed_fed(), 0, "round {round}");
         let read = read_back(
             host,
             &copy.shader_buffer().resource,
             0,
             u64::try_from(size).unwrap(),
         );
-        let sent = crate::memory::copy_queue::sent();
+        let sent = copy_queue::sent_on(lane);
         assert!(sent > 0, "round {round}");
         assert!(
-            crate::memory::copy_queue::waited() >= sent
-                && crate::memory::copy_queue::finished() >= sent,
+            copy_queue::waited_on(lane) >= sent && copy_queue::finished_on(lane) >= sent,
             "round {round}"
         );
         assert_holds(&read, &wanted, round);
@@ -614,11 +669,25 @@ fn a_submission_sent_apart_reads_the_bytes_announced_before_it() {
 }
 
 /// [`a_submission_sent_apart_reads_the_bytes_announced_before_it`] with the
+/// passes not promised to submissions, `RAVANA_FEED_PROMISED=0`: the thread
+/// that sends the submission sends the copies.
+#[test]
+fn a_submission_sent_apart_in_the_shared_lane_reads_the_bytes_announced_before_it() {
+    crate::tests::in_own_process_with(APART_CHILD, &[("RAVANA_FEED_PROMISED", "0")]);
+}
+
+/// [`a_submission_sent_apart_reads_the_bytes_announced_before_it`] with the
 /// copies sent while the submission is prepared,
-/// `RAVANA_FEED_SENT_APART=0`.
+/// `RAVANA_FEED_SENT_APART=0`, the passes not promised to submissions.
 #[test]
 fn a_submission_sending_its_copies_reads_the_bytes_announced_before_it() {
-    crate::tests::in_own_process_with(APART_CHILD, &[("RAVANA_FEED_SENT_APART", "0")]);
+    crate::tests::in_own_process_with(
+        APART_CHILD,
+        &[
+            ("RAVANA_FEED_SENT_APART", "0"),
+            ("RAVANA_FEED_PROMISED", "0"),
+        ],
+    );
 }
 
 /// A run on `host` as the title's queue numbered `title` makes it, alone on
@@ -652,8 +721,11 @@ fn run_reading(host: &crate::host::Host, copy: &Copy, size: u64, title: usize) -
 /// round's last overlapping the one before, then a run whose one list
 /// copies the whole card buffer into a read-back buffer. Once the run is
 /// sent and the card has run it, the read-back buffer must hold every
-/// write applied in cut order; with the switch on the thread that sent the
-/// run sent the copies, else none.
+/// write applied in cut order. With the passes promised to submissions the
+/// run waited for a pass of the heap's lane, which the wait for the card
+/// made, nothing left owed, and the thread that sent it sent nothing; else
+/// with `RAVANA_FEED_SENT_APART` on that thread sent the copies, and with
+/// it at 0 none.
 #[test]
 fn apart_child() {
     if !crate::tests::own_process(APART_CHILD) {
@@ -667,6 +739,7 @@ fn apart_child() {
     let Some(host) = crate::host::host() else {
         return;
     };
+    let promised = decide_lane_tested();
     let size = 256 << 10;
     let Some((memory, copy)) = fed_heap(host, size) else {
         return;
@@ -676,7 +749,7 @@ fn apart_child() {
     if !crate::list::send::on(host) {
         return;
     }
-    let apart = super::sent_apart();
+    let apart = super::sent_apart() && !promised;
     let mut wanted = vec![0x11_u8; size];
     let mut seed = 0xA9A2_75EE_u64;
     let mut next = |below: usize| {
@@ -707,6 +780,7 @@ fn apart_child() {
             wanted[at..at + length].fill(byte);
         }
         let sent_apart = super::SENT_APART.load(std::sync::atomic::Ordering::Acquire);
+        let passed = copy_queue::sent_on(Lane::Fed);
         let back = run_reading(
             host,
             &copy,
@@ -715,9 +789,274 @@ fn apart_child() {
         );
         let made_apart = super::SENT_APART.load(std::sync::atomic::Ordering::Acquire) > sent_apart;
         assert_eq!(made_apart, apart, "round {round}");
+        assert_eq!(
+            copy_queue::sent_on(Lane::Fed) > passed,
+            promised,
+            "round {round}"
+        );
+        assert_eq!(copy_queue::owed_fed(), 0, "round {round}");
         let read = unsafe {
             std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(back.cpu), size)
         };
         assert_holds(read, &wanted, round);
     }
+}
+
+/// The child test of a promised pass no sender makes, in a process of its
+/// own as the fed heap's card buffer is made once a process.
+const SETTLE_CHILD: &str = "memory::feed::tests::settle_child";
+
+/// On the card, the fed heap's passes promised to submissions with no
+/// sender: a list put on the host's queue behind a promised pass waits on
+/// the card for it, and the wait for the card on the same thread makes the
+/// pass first, so it ends, the list reading every byte announced before
+/// the promise.
+#[test]
+fn a_wait_for_the_card_makes_the_promised_pass_its_lists_wait_for() {
+    crate::tests::in_own_process(SETTLE_CHILD);
+}
+
+/// The body of
+/// [`a_wait_for_the_card_makes_the_promised_pass_its_lists_wait_for`]: the
+/// fed heap over a 256 KiB reservation filled with 0x11, small and large
+/// writes announced and a pass promised for them, which a submission's
+/// send makes; with nothing queued and nothing owed no pass is promised,
+/// the value waited for the last signalled. A write more, the next pass
+/// promised and no pass made, a list copying the card buffer out goes on
+/// the host's queue behind that pass, which the card has not passed; the
+/// host's run of nothing then ends, the pass made, nothing owed, and the
+/// list read every write. Nothing where the passes are not promised.
+#[test]
+fn settle_child() {
+    if !crate::tests::own_process(SETTLE_CHILD) {
+        return;
+    }
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !decide_lane_tested() {
+        return;
+    }
+    let size = 256 << 10;
+    let Some((memory, copy)) = fed_heap(host, size) else {
+        return;
+    };
+    let mut wanted = vec![0x11_u8; size];
+    for (at, length, byte) in [
+        (0x1000, 0x40, 0x31),
+        (0x1020, 0x80, 0x32),
+        (0x8000, 0x6000, 0x33),
+        (0x9000, 0x10, 0x34),
+    ] {
+        assert!(ravana_sys::safe::write(memory + at, &vec![byte; length]));
+        written(memory + at, length, Event::WriteBack);
+        wanted[at..at + length].fill(byte);
+    }
+    let fill = promised_for(host);
+    assert!(fill > 0 && copy_queue::owed_fed() == fill);
+    send(host);
+    assert_eq!(copy_queue::owed_fed(), 0);
+    assert_eq!(promised_for(host), copy_queue::sent_on(Lane::Fed));
+    assert_eq!(copy_queue::owed_fed(), 0);
+    assert!(ravana_sys::safe::write(memory + 0x2000, &[0x35; 0x100]));
+    written(memory + 0x2000, 0x100, Event::WriteBack);
+    wanted[0x2000..0x2100].fill(0x35);
+    let need = promised_for(host);
+    assert!(need > fill && copy_queue::owed_fed() == need);
+    let back = make(host, Kind::ReadBack, u64::try_from(size).unwrap()).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
+    unsafe {
+        list.list().CopyBufferRegion(
+            &back.resource,
+            0,
+            &copy.shader_buffer().resource,
+            0,
+            u64::try_from(size).unwrap(),
+        );
+    }
+    assert!(list.close().is_ok());
+    host.queue_lists_needing(
+        (crate::host::HostQueue::Main, None),
+        &[list.command_list()],
+        Some(need),
+    );
+    let short = copy_queue::finished_on(Lane::Fed) < need;
+    assert!(host.run_now(&[]).is_ok());
+    list.recycle();
+    assert!(
+        short,
+        "the card passed the promised pass before it was made"
+    );
+    assert_eq!(copy_queue::owed_fed(), 0);
+    assert!(copy_queue::finished_on(Lane::Fed) >= need);
+    let read = unsafe {
+        std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(back.cpu), size)
+    };
+    assert_holds(read, &wanted, 0);
+}
+
+/// The child test of passes made by two threads at once, in a process of
+/// its own as the fed heap's card buffer is made once a process.
+const MAKERS_CHILD: &str = "memory::feed::tests::makers_child";
+
+/// On the card, the fed heap's passes promised to submissions: while one
+/// thread announces writes, one makes the sender's passes and another a
+/// submission's promises and passes of its own, each pausing at random,
+/// and the lane's values are signalled in rising order whoever makes the
+/// passes; after each round the card buffer holds every write in the order
+/// cut, so no upload memory was cut again before the card had read it.
+#[test]
+fn passes_made_by_two_threads_at_once_go_up_in_order() {
+    crate::tests::in_own_process(MAKERS_CHILD);
+}
+
+/// Waits a random while, by `seed`, of up to 63 yields, so threads making
+/// passes meet in every order.
+fn pause(seed: &mut u64) {
+    *seed = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    for _ in 0..(*seed >> 58) {
+        std::thread::yield_now();
+    }
+}
+
+/// What a thread making the fed heap's passes did: its calls, the passes
+/// it sent anything in, and for a submission's thread the calls that left
+/// a pass promised and those that found one owed and left none.
+type Made = [u64; 3];
+
+/// Makes sender passes on `host` until `stop`, pausing at random by `seed`
+/// between them: what it did.
+fn sender_passes(
+    host: &'static crate::host::Host,
+    stop: &std::sync::atomic::AtomicBool,
+    mut seed: u64,
+) -> Made {
+    let mut made = [0; 3];
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        made[0] += 1;
+        made[1] += u64::from(send_early(host));
+        pause(&mut seed);
+    }
+    made
+}
+
+/// Asks on `host`, until `stop`, for the value a submission waits for, as
+/// a submission's thread does, pausing at random by `seed` between asks:
+/// what it did.
+fn submission_asks(
+    host: &'static crate::host::Host,
+    stop: &std::sync::atomic::AtomicBool,
+    mut seed: u64,
+) -> Made {
+    let mut made = [0; 3];
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        let before = copy_queue::owed_fed();
+        let need = promised_for(host);
+        let after = copy_queue::owed_fed();
+        made[0] += 1;
+        made[1] += u64::from(after != 0 && after == need);
+        made[2] += u64::from(before != 0 && after == 0);
+        pause(&mut seed);
+    }
+    made
+}
+
+/// The body of [`passes_made_by_two_threads_at_once_go_up_in_order`]: the
+/// fed heap over a 1 MiB reservation filled with 0x11, then rounds in which
+/// this thread announces thousands of writes, mostly small, a few large, a
+/// pause after each, while one thread makes sender passes and another asks
+/// for the value a submission waits for, promising or making passes; after
+/// each round a submission's send and a read back that must hold every
+/// write in cut order, nothing owed. Every value the lane signalled rose
+/// over the last, thousands of passes were signalled, and each thread made
+/// passes: the sender's sent, a submission's promised and found owed.
+/// Nothing where the passes are not promised.
+#[test]
+fn makers_child() {
+    if !crate::tests::own_process(MAKERS_CHILD) {
+        return;
+    }
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !decide_lane_tested() {
+        return;
+    }
+    let size = 1 << 20;
+    let Some((memory, copy)) = fed_heap(host, size) else {
+        return;
+    };
+    let mut wanted = vec![0x11_u8; size];
+    let mut seed = 0x0DD5_EED5_u64;
+    let mut byte = 0x20_u8;
+    let (mut sender, mut asker) = ([0_u64; 3], [0_u64; 3]);
+    for round in 0..8_u64 {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let passes = scope.spawn(|| sender_passes(host, &stop, 0x5E4D + round));
+            let asks = scope.spawn(|| submission_asks(host, &stop, 0x4E1F + round));
+            for _ in 0..20_000_usize {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let draw = usize::try_from(seed >> 33).unwrap();
+                let length = if draw % 64 == 0 {
+                    4_097 + draw % 30_000
+                } else {
+                    1 + draw % 256
+                };
+                let at = (draw / 7) % (size - length);
+                byte = byte.wrapping_add(1).max(0x20);
+                assert!(ravana_sys::safe::write(memory + at, &vec![byte; length]));
+                written(memory + at, length, Event::WriteBack);
+                wanted[at..at + length].fill(byte);
+                pause(&mut seed);
+            }
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            for (total, made) in sender.iter_mut().zip(passes.join().unwrap()) {
+                *total += made;
+            }
+            for (total, made) in asker.iter_mut().zip(asks.join().unwrap()) {
+                *total += made;
+            }
+        });
+        send(host);
+        assert_eq!(copy_queue::owed_fed(), 0, "round {round}");
+        let read = read_back(
+            host,
+            &copy.shader_buffer().resource,
+            0,
+            u64::try_from(size).unwrap(),
+        );
+        assert_holds(&read, &wanted, usize::try_from(round).unwrap());
+    }
+    let signals = copy_queue::FED_SIGNALS_TESTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let backwards = signals.windows(2).position(|pair| pair[0] >= pair[1]);
+    assert_eq!(
+        backwards,
+        None,
+        "signals {:?}",
+        &signals[..signals.len().min(64)]
+    );
+    let made = format!(
+        "{} signalled, sender {sender:?}, submission {asker:?}",
+        signals.len()
+    );
+    assert!(signals.len() > 1_000, "{made}");
+    assert!(sender[1] > 100 && asker[1] > 0 && asker[2] > 0, "{made}");
 }

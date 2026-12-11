@@ -439,19 +439,29 @@ fn speak_ahead(frames: u64, _long: bool) {
     let early_passes = crate::memory::sender::passes_taken();
     let early_ms = waited(crate::memory::sender::pass_micros_taken());
     let aside = crate::memory::sender::aside();
-    tracing::info!(target: "host", aside, clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, feed_turn_ms = %feed_turn, allotments_ms = ms(Ahead::Allotments), allotments_lock_ms = %allotments_lock, allotments_waited_ms = %allotments_waited, allotments_mapped_ms = %allotments_mapped, allotments_sent_ms = %allotments_sent, registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), structures_ms = ms(Ahead::Structures), closes_ms = ms(Ahead::Closes), early_passes, early_ms = %early_ms, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies, or where the submission is sent apart how far their cuts reach (RAVANA_FEED_SENT_APART), and of them the same wait and the wait for the turn of sends a sender pass held, and the allotments' bytes sent, those the sender's passes did not send between submissions (RAVANA_ALLOTMENTS_EARLY), and of them the wait for the allotments' lock, the wait for bytes other threads were taking, the tile mappings worked out and the send, the texture registry's and the streamed levels' drains, and what the lists did to the book of ray-tracing structures sent with their top levels' tables filled, and the buffer objects' closes made so far that helpers had not taken, taken or waited for (RAVANA_CLOSES_ASIDE); and the sender's passes between submissions that sent anything, in the second, and the milliseconds a frame all its passes took; with the sender doing all of the sending (RAVANA_SENDS_ASIDE), the objects' sweep alone, its pass promised in the fed heap's place, the waits its own and no allotments");
+    tracing::info!(target: "host", aside, clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, feed_turn_ms = %feed_turn, allotments_ms = ms(Ahead::Allotments), allotments_lock_ms = %allotments_lock, allotments_waited_ms = %allotments_waited, allotments_mapped_ms = %allotments_mapped, allotments_sent_ms = %allotments_sent, registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), structures_ms = ms(Ahead::Structures), closes_ms = ms(Ahead::Closes), early_passes, early_ms = %early_ms, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies, or where the submission is sent apart the pass of their lane promised to it or made for it (RAVANA_FEED_PROMISED) or how far their cuts reach (RAVANA_FEED_SENT_APART), and of them the same wait and the wait for the turn of sends a sender pass held, and the allotments' bytes sent, those the sender's passes did not send between submissions (RAVANA_ALLOTMENTS_EARLY), and of them the wait for the allotments' lock, the wait for bytes other threads were taking, the tile mappings worked out and the send, the texture registry's and the streamed levels' drains, and what the lists did to the book of ray-tracing structures sent with their top levels' tables filled, and the buffer objects' closes made so far that helpers had not taken, taken or waited for (RAVANA_CLOSES_ASIDE); and the sender's passes between submissions that sent anything, in the second, and the milliseconds a frame all its passes took; with the sender doing all of the sending (RAVANA_SENDS_ASIDE), the objects' sweep alone, its pass promised in the fed heap's place, the waits its own and no allotments");
 }
 
 /// The fed heap's copies ahead of a submission's lists on `host`: where
-/// it is sent apart, how far the cuts reach noted for the thread that
-/// sends it, which puts them on the copy queue ahead of its lists
+/// it is sent apart and the fed heap's passes are promised to submissions
+/// (`RAVANA_FEED_PROMISED`), the value of the pass its lists wait for on
+/// the card noted for the thread that sends it, the pass promised or made
+/// here, [`crate::memory::feed::promised_for`], but while
+/// `RAVANA_RACED_CONSTANTS=1` takes the constants' bytes as a submission's
+/// own send goes; else where sent apart how far the cuts reach noted for
+/// that thread, which puts them on the copy queue ahead of its lists
 /// (`RAVANA_FEED_SENT_APART`); else sent now. Whether any went now.
 fn send_fed(host: &Host) -> bool {
-    if super::send::collecting()
-        && crate::memory::feed::sent_apart()
-        && super::send::collect_fed(crate::memory::feed::cut_until())
-    {
-        return false;
+    if super::send::collecting() {
+        if crate::memory::sender::promised() && !crate::list::raced::on() {
+            super::send::collect_promised(crate::memory::feed::promised_for(host));
+            return false;
+        }
+        if crate::memory::feed::sent_apart()
+            && super::send::collect_fed(crate::memory::feed::cut_until())
+        {
+            return false;
+        }
     }
     crate::memory::feed::send(host)
 }

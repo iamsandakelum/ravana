@@ -10,7 +10,7 @@ use windows::core::Interface;
 
 use super::{
     Handing, Lane, Up, begin_fed, bucket, bucket_top, finished_on, joins, pass, percentile,
-    promise, put_fed, runs, send, send_in, sent_on, tell, waited, waited_on,
+    promise, promise_fed, put_fed, runs, send, send_in, sent_on, tell, waited, waited_on,
 };
 use crate::memory::arena::{Arenas, Piece, Want};
 use crate::memory::factory::{Buffer, Kind, make};
@@ -484,6 +484,47 @@ fn promise_times_fall_in_quarter_doublings() {
     assert_eq!(percentile(&times, 98), bucket_top(bucket(900)));
     assert_eq!(percentile(&times, 99), bucket_top(bucket(30_000)));
     assert_eq!(percentile(&[0; super::BUCKETS], 50), 0);
+}
+
+/// On the card: a submission promised a pass of the fed heap's lane, the
+/// pass begun with that value and the next submission promised the pass
+/// after it, the first's list put on the host's queue behind its own pass
+/// tells that queue the first value, not the second; both passes signal
+/// with nothing to send, as promised, and the list runs.
+#[test]
+fn a_list_is_told_its_own_fed_pass() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let first = promise_fed(host).unwrap();
+    let begun = begin_fed(host).unwrap();
+    let second = promise_fed(host).unwrap();
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    assert!(list.close().is_ok());
+    host.queue_lists_needing(
+        (crate::host::HostQueue::Main, None),
+        &[list.command_list()],
+        Some(first),
+    );
+    let told = waited_on(Lane::Fed);
+    let signalled = put_fed(host, begun, &[], Vec::new());
+    let next = begin_fed(host).unwrap();
+    let then = put_fed(host, next, &[], Vec::new());
+    assert!(host.run_now(&[]).is_ok());
+    list.recycle();
+    assert_eq!((begun.value(), begun.owed()), (first, true));
+    assert!(second > first);
+    assert_eq!(
+        told, first,
+        "the queue was told {told}, the pass was {first}"
+    );
+    assert_eq!(signalled, Some(first));
+    assert_eq!((next.value(), then), (second, Some(second)));
+    assert_eq!(super::owed_fed(), 0);
+    assert!(finished_on(Lane::Fed) >= second);
 }
 
 /// The test of sends that overlap, touch and come out of order, run in a
