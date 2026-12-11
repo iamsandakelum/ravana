@@ -520,8 +520,10 @@ impl ReadyAt {
 /// were last made readable at, held until the list is reset.
 #[derive(Debug, Default)]
 pub struct FreshTables {
-    /// The first slot, the title handle and the readying of each, by key.
-    made: HashMap<FreshKey, (u32, u64, Option<ReadyAt>)>,
+    /// The first slot, the title handle and the readying of each, by key,
+    /// hashed in a few multiplications as each table made afresh a call
+    /// reads is looked up.
+    made: HashMap<FreshKey, (u32, u64, Option<ReadyAt>), BuildHasherDefault<Spread>>,
     /// The tables the latest bind took, made or found again: root slot,
     /// first slot and how many.
     latest: Vec<(u8, u32, u32)>,

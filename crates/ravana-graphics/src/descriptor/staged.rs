@@ -332,8 +332,10 @@ fn stale_reason(
 /// The shards of a region's index, by record.
 const SHARDS: usize = 64;
 
-/// The places of a region's front, a power of two.
-const FRONT: usize = 1 << 16;
+/// The places of a region's front, a power of two: four for each view a
+/// busy frame makes and keeps standing eight frames, so few standing views
+/// share a place and find each other's gone.
+const FRONT: usize = 1 << 18;
 
 /// A shard of a region's index: its views by record, hashed through
 /// [`crate::list::host::Spread`].

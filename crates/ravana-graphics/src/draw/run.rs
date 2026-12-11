@@ -91,6 +91,12 @@ static LIST_DIFFERED_SAID: AtomicBool = AtomicBool::new(false);
 /// readied again was said.
 static SEEN_DIFFERED_SAID: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// The words of the table list being made on this thread, kept for the
+    /// next, so making one takes one allocation, its own.
+    static LIST_WORDS: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 /// Counts a dispatch flagged as counted in threads as groups at `0`.
 static THREAD_DIMENSIONS: Flag = Flag::new("RAVANA_THREAD_DIMENSIONS", Rule::OnUnlessZero);
 
@@ -805,7 +811,9 @@ impl CardHeaps<'_> {
         let answers = table::answers();
         let frame = crate::queue::presents();
         let host = self.host;
-        let mut words = Vec::with_capacity(usize::try_from(table.count).ok()?);
+        let mut words = LIST_WORDS.take();
+        words.clear();
+        words.reserve(usize::try_from(table.count).ok()?);
         for number in 0..table.count {
             let title_slot = first_title + number;
             let Some(handle) = heap.handle(title_slot).filter(|_| number < inside) else {
@@ -873,7 +881,9 @@ impl CardHeaps<'_> {
             };
             words.push(slot);
         }
-        Some(words.into())
+        let made = Arc::from(words.as_slice());
+        LIST_WORDS.set(words);
+        Some(made)
     }
 
     /// The staged slot for the constant view `view` (address and size) of
