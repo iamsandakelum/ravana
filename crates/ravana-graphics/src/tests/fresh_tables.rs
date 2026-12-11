@@ -518,27 +518,30 @@ fn records_read_once_bind_as_before() {
 #[test]
 fn readied_views_stand_by_kind() {
     use crate::descriptor::pc::Rests;
-    use crate::draw::tables::{Readied, stands};
+    use crate::draw::tables::{Readied, Rested, stands};
     let stamp = [1, 2, 3, 4];
     let moved = [5, 2, 3, 4];
     let written = [5, 6, 3, 4];
+    let memory = Rested::Memory {
+        at: 0,
+        span: (0, 0),
+        opened: None,
+    };
     for by_kind in [false, true] {
+        let ways = (by_kind, false, false);
         let mut readied = Readied::default();
-        assert_eq!(readied.again(stamp, (10, false), by_kind), None);
-        readied.rests((10, false), Rests::Memory);
-        assert_eq!(readied.again(stamp, (20, false), by_kind), None);
+        assert_eq!(readied.again(stamp, (10, false), ways), None);
+        readied.rests((10, false), memory.clone());
+        assert_eq!(readied.again(stamp, (20, false), ways), None);
+        assert_eq!(readied.again(stamp, (10, false), ways), Some(Rests::Memory));
         assert_eq!(
-            readied.again(stamp, (10, false), by_kind),
-            Some(Rests::Memory)
-        );
-        assert_eq!(
-            readied.again(stamp, (20, false), by_kind),
+            readied.again(stamp, (20, false), ways),
             Some(Rests::Textures)
         );
         let kept = by_kind.then_some(Rests::Memory);
-        assert_eq!(readied.again(moved, (10, false), by_kind), kept);
-        assert_eq!(readied.again(moved, (20, false), by_kind), None);
-        assert_eq!(readied.again(written, (10, false), by_kind), None);
+        assert_eq!(readied.again(moved, (10, false), ways), kept);
+        assert_eq!(readied.again(moved, (20, false), ways), None);
+        assert_eq!(readied.again(written, (10, false), ways), None);
     }
     assert!(stands(stamp, stamp, (true, false)));
     assert!(stands(stamp, moved, (false, true)));

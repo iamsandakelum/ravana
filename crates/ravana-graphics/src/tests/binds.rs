@@ -21,7 +21,11 @@
 //! standing by region and named for mirrored slots whose card views show
 //! older records, and the memory table's answers kept by region, over
 //! a ring as large as the card's view heap, its tables filled in the
-//! mirrored slots and then past them.
+//! mirrored slots and then past them. A third binds the way main does
+//! while a move of the memory table's answers over other memory and an
+//! event making slots again come every ten calls, as play brings such
+//! moves, with views readied once standing on what they rest on alone,
+//! `RAVANA_READY_STANDS`, and without.
 
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
@@ -59,6 +63,14 @@ use crate::resource::objects::{Resource, create_at};
 
 /// Calls a frame.
 const CALLS: usize = 4_000;
+
+/// Calls between the moves the third bench brings: one of the memory
+/// table's answers over other memory and one event making slots again.
+const CHURN: usize = 10;
+
+/// Title memory no bench reads, which the third bench's moves of the
+/// memory table's answers reach.
+const CHURNED: u64 = 0x7E5D_0000_0000;
 
 /// Calls a list.
 const PER_LIST: usize = 20;
@@ -590,6 +602,13 @@ struct Ways {
     /// With main's newer ways, staged views looked up through their
     /// region's front first, with no lock.
     front: bool,
+    /// With main's newer ways, views readied once standing on what they
+    /// rest on alone, `RAVANA_READY_STANDS`.
+    stands: bool,
+    /// A move of the memory table's answers over other memory and an event
+    /// making slots again every [`CHURN`] calls, outside the time binding
+    /// takes.
+    churn: bool,
 }
 
 impl Ways {
@@ -604,6 +623,8 @@ impl Ways {
         kept_tables: false,
         lists: false,
         front: true,
+        stands: true,
+        churn: false,
     };
 
     /// No way on.
@@ -617,6 +638,8 @@ impl Ways {
         kept_tables: false,
         lists: false,
         front: true,
+        stands: false,
+        churn: false,
     };
 
     /// Every way main binds with: every way on but the marks and kept
@@ -642,15 +665,20 @@ impl Ways {
         crate::draw::tables::KIND_TESTED.set(self.lists);
         crate::memory::table::BY_REGION_TESTED.set((self.lists, false));
         crate::descriptor::staged::FRONT_TESTED.set(self.front);
+        crate::draw::tables::STANDS_TESTED.set(self.lists && self.stands);
     }
 
     /// What the ways are called on the bench's lines.
     fn told(self) -> &'static str {
         if self.lists {
-            return if self.front {
-                "as main binds"
-            } else {
-                "as main binds, views looked up under their shards' locks"
+            return match (self.front, self.stands, self.churn) {
+                (false, ..) => "as main binds, views looked up under their shards' locks",
+                (true, true, false) => "as main binds",
+                (true, false, false) => "as main binds, readied views not standing alone",
+                (true, true, true) => "as main binds, memory and slots moving",
+                (true, false, true) => {
+                    "as main binds, memory and slots moving, readied views not standing alone"
+                }
             };
         }
         match (
@@ -736,6 +764,10 @@ fn bind_part(
             state.compute[0] = Root::Constants(vec![index, index ^ 0x55, material, 0]);
             for (place, handle) in tables.into_iter().enumerate() {
                 state.compute[2 + place] = Root::Table(handle);
+            }
+            if ways.churn && call % CHURN == 0 {
+                crate::memory::table::answers_moved_over(CHURNED, 0x40);
+                crate::descriptor::pc::views_moved_elsewhere();
             }
             let buffer = |index: u32| scene.buffers[usize::try_from(index % BUFFERS).unwrap_or(0)];
             state.compute[5] = Root::View(buffer(material) + 512);
@@ -961,6 +993,75 @@ fn binds_frames_through_lists() {
             } else {
                 tell(
                     &format!("all three tables {name}, {}", ways.told()),
+                    &bind_frames(host, &scene, (&made, ways), span),
+                    CALLS * FRAMES,
+                );
+            }
+        }
+    }
+    forget_heap(heap_at(scene.ring));
+    let pointer = std::ptr::with_exposed_provenance_mut::<c_void>;
+    assert_eq!(unsafe { release::<DescriptorHeap>(pointer(scene.ring)) }, 0);
+    assert_eq!(
+        unsafe { release::<DescriptorHeap>(pointer(scene.records)) },
+        0
+    );
+    for &made in &scene.objects {
+        assert_eq!(unsafe { release::<Resource>(pointer(made)) }, 0);
+    }
+}
+
+/// The bench of main's way while memory and slots move: microseconds a call
+/// takes to bind its three tables through lists, frame by frame, over a
+/// ring as large as the card's view heap, the tables filled past its
+/// mirrored slots, while a move of the memory table's answers over other
+/// memory and an event making slots again come every [`CHURN`] calls, with
+/// views readied once standing on what they rest on alone and without, on
+/// one thread and then on [`THREADS`] threads at once.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release"]
+fn binds_through_lists_while_memory_and_slots_move() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    ravana_watch::place_helper();
+    let slots = host.views().views;
+    let scene = scene_sized(slots, true);
+    let mirrored = heap_at(scene.ring)
+        .card_ref()
+        .map_or(slots, |pc| pc.sizing().mirrored);
+    let made = pipeline(host, [true; 3], true);
+    let span = (mirrored, RING.min(slots - mirrored));
+    let moving = Ways {
+        churn: true,
+        ..Ways::MAIN
+    };
+    let alone = [
+        moving,
+        Ways {
+            stands: false,
+            ..moving
+        },
+    ];
+    for crowded in [false, true] {
+        for ways in alone.into_iter().chain(alone) {
+            if span.1 < RECORDS * u32::try_from(THREADS).unwrap_or(1) {
+                continue;
+            }
+            let _ = crate::draw::binder::take_parts();
+            let _ = crate::draw::run::take_fresh_parts();
+            if crowded {
+                tell(
+                    &format!("all three tables on {THREADS} threads, {}", ways.told()),
+                    &bind_crowded(host, &scene, (&made, ways), span),
+                    CALLS * FRAMES * THREADS,
+                );
+            } else {
+                tell(
+                    &format!("all three tables, {}", ways.told()),
                     &bind_frames(host, &scene, (&made, ways), span),
                     CALLS * FRAMES,
                 );

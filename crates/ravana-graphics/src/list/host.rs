@@ -494,6 +494,12 @@ pub struct HostList {
     /// written, as a view made readable before may need its copy wanted
     /// again.
     moves: u64,
+    /// What its asks for title memory read since the readying under way
+    /// began, for the view readied to stand on, `RAVANA_READY_STANDS`.
+    asked: Asked,
+    /// The texture's copy the readying under way read, for the view readied
+    /// to stand on while it is still the texture's, `RAVANA_READY_STANDS`.
+    copy_read: Option<Arc<PcTexture>>,
     /// What it asks of title memory at submission, in order.
     steps: Vec<Step>,
     /// Where the refresh of each copy asked since the last title copy lies
@@ -645,6 +651,74 @@ pub struct OneView {
     pub elements: u32,
 }
 
+/// What a readying of a record's view begins at, read before it reads
+/// anything, for [`HostList::rested`] to tell what the view rests on.
+#[derive(Debug, Clone, Copy)]
+pub struct Readying {
+    /// The memory table's answers.
+    answers: u64,
+    /// The slots rebuilt by events.
+    views: u64,
+    /// The write locks opened on buffer objects the processor writes.
+    opened: u64,
+}
+
+impl Readying {
+    /// The memory table's answers it began at.
+    pub const fn answers(self) -> u64 {
+        self.answers
+    }
+}
+
+/// What a list's asks for title memory read since a readying began, as
+/// [`refresh_in`] and [`fed_use`] note them.
+#[derive(Debug, Default)]
+struct Asked {
+    /// Whether any copy of title memory was asked.
+    any: bool,
+    /// The buffer objects the processor writes whose copies were.
+    objects: ObjectRead,
+}
+
+/// The buffer objects the processor writes whose copies a list's asks for
+/// title memory read since a readying began, as [`fed_use`] notes them.
+#[derive(Debug, Default)]
+enum ObjectRead {
+    /// None.
+    #[default]
+    None,
+    /// One, with its opens, closes and uploads counted before its lock was
+    /// first looked at.
+    One(Arc<memory::uploaded::Object>, u64),
+    /// More than one.
+    Many,
+}
+
+impl ObjectRead {
+    /// Notes `object` read, its opens, closes and uploads counted at
+    /// `events` before its lock was looked at.
+    fn note(&mut self, object: Arc<memory::uploaded::Object>, events: u64) {
+        *self = match std::mem::take(self) {
+            Self::None => Self::One(object, events),
+            Self::One(known, at) if Arc::ptr_eq(&known, &object) => {
+                Self::One(known, at.min(events))
+            }
+            Self::One(..) | Self::Many => Self::Many,
+        };
+    }
+
+    /// What a view readied from `opened`, the write locks opened on all
+    /// such objects when its readying began, rests on for what it read:
+    /// the one object's events, or all objects' opened locks for more.
+    fn rested(self, opened: u64) -> Option<crate::draw::tables::Opened> {
+        match self {
+            Self::None => None,
+            Self::One(object, events) => Some(crate::draw::tables::Opened::Object(object, events)),
+            Self::Many => Some(crate::draw::tables::Opened::Anywhere(opened)),
+        }
+    }
+}
+
 /// A copy a PC list moves.
 #[derive(Debug)]
 pub struct Noted {
@@ -743,23 +817,25 @@ fn speak_early(_frames: u64, _long: bool) {
 }
 
 /// The parts of a list a refresh changes: the buffer objects its commands
-/// read with a write lock open, the step of each copy it brings up to
-/// date, and its steps.
-type Refreshing<'a> = (
-    &'a mut Vec<Arc<memory::uploaded::Object>>,
-    &'a mut HashMap<u64, usize>,
-    &'a mut Vec<Step>,
-);
+/// read with a write lock open and those the readying under way read, the
+/// step of each copy it brings up to date, and its steps.
+type Refreshing<'a> = (OpenUses<'a>, &'a mut HashMap<u64, usize>, &'a mut Vec<Step>);
+
+/// The buffer objects a list's commands read with a write lock open, and
+/// what the readying under way asked.
+type OpenUses<'a> = (&'a mut Vec<Arc<memory::uploaded::Object>>, &'a mut Asked);
 
 /// [`HostList::refresh`] over the parts of a list it changes: `length`
 /// bytes of `copy` from `address` asked to be brought up to date at
-/// submission, a reference of the copy taken only by a new step.
+/// submission, a reference of the copy taken only by a new step, the ask
+/// noted for the readying under way.
 fn refresh_in(
-    (open_uses, refreshing, steps): Refreshing<'_>,
+    ((open_uses, asked), refreshing, steps): Refreshing<'_>,
     copy: &Arc<memory::copy::Copy>,
     (address, length): (u64, u64),
 ) {
-    if fed_use(open_uses, copy) {
+    asked.any = true;
+    if fed_use((open_uses, asked), copy) {
         return;
     }
     let end = address.saturating_add(length);
@@ -775,18 +851,22 @@ fn refresh_in(
 }
 
 /// Whether `copy` is the title's graphics heap fed on the card, which no
-/// refresh brings up: then the buffer object behind it, when a write lock
-/// on it is open, is noted among `open_uses`, once.
-fn fed_use(open_uses: &mut Vec<Arc<memory::uploaded::Object>>, copy: &memory::copy::Copy) -> bool {
+/// refresh brings up: then the buffer object behind it, if any, is noted
+/// as read, its events counted before its lock is looked at, and when a
+/// write lock on it is open, noted among `open_uses`, once.
+fn fed_use((open_uses, asked): OpenUses<'_>, copy: &memory::copy::Copy) -> bool {
     if !copy.is_fed() {
         return false;
     }
-    if let Some(object) = copy.object().filter(|object| object.lock_open())
-        && !open_uses.iter().any(|known| Arc::ptr_eq(known, &object))
-    {
+    let Some(object) = copy.object() else {
+        return true;
+    };
+    let events = object.events();
+    if object.lock_open() && !open_uses.iter().any(|known| Arc::ptr_eq(known, &object)) {
         memory::uploaded::used_open();
-        open_uses.push(object);
+        open_uses.push(Arc::clone(&object));
     }
+    asked.objects.note(object, events);
     true
 }
 
@@ -851,6 +931,8 @@ impl HostList {
             backlog: None,
             readied: crate::draw::tables::Readied::default(),
             moves: 0,
+            asked: Asked::default(),
+            copy_read: None,
             steps: Vec::new(),
             refreshing: HashMap::new(),
             declared: Vec::new(),
@@ -1076,41 +1158,161 @@ impl HostList {
     /// What the view of record `key` depends on, if this list readied it
     /// since its inputs last changed (`RAVANA_READY_ONCE=1`). `stores` says
     /// whether a storing stage reads it. The inputs are the list's texture
-    /// state changes and title memory writes, the memory table's answers,
-    /// and slots rebuilt by events. With `RAVANA_READY_BY_KIND=1`, texture
-    /// state changes do not count for views that depend on no texture.
-    /// Otherwise notes the view as readied and returns `None`. Always
-    /// `None` for record 0 or with the switch off.
+    /// state changes and title memory writes, and either the memory table's
+    /// answers and slots rebuilt by events, or with `RAVANA_READY_STANDS`
+    /// what the view itself rests on ([`crate::draw::tables::Rested`]).
+    /// With `RAVANA_READY_BY_KIND=1`, texture state changes do not count for
+    /// views that depend on no texture. Otherwise notes the view as readied
+    /// and returns `None`. Always `None` for record 0 or with the switch
+    /// off.
     pub fn readied(&mut self, key: u64, stores: bool) -> Option<Rests> {
         if key == 0 {
             return None;
         }
-        let stamp = self.ready_stamp()?;
-        let by_kind = crate::draw::tables::ready_by_kind();
-        self.readied.again(stamp, (key, stores), by_kind)
+        let stamp = self.records_stamp()?;
+        let ways = (
+            crate::draw::tables::ready_by_kind(),
+            crate::draw::tables::ready_stands(),
+            memory::table::by_region(),
+        );
+        self.readied.again(stamp, (key, stores), ways)
     }
 
-    /// Notes what the readied view of record `key`, read by a storing
-    /// stage or not as `stores` says, depends on. A view is noted as
-    /// resting on textures as it is readied, so only one resting on memory
-    /// alone is looked up again.
-    pub fn rests(&mut self, key: u64, stores: bool, rests: Rests) {
-        if key != 0 && rests != Rests::Textures {
-            self.readied.rests((key, stores), rests);
+    /// Notes what the readied view of record `key`, read by a storing stage
+    /// or not as `stores` says, rests on, as [`HostList::rested`] told it.
+    /// Without `RAVANA_READY_STANDS` only its kind is kept.
+    pub fn rests(&mut self, key: u64, stores: bool, rested: crate::draw::tables::Rested) {
+        if key == 0 {
+            return;
+        }
+        let rested = if crate::draw::tables::ready_stands() {
+            rested
+        } else if rested.kind() == Rests::Textures {
+            crate::draw::tables::Rested::Pending
+        } else {
+            crate::draw::tables::Rested::Memory {
+                at: 0,
+                span: (0, 0),
+                opened: None,
+            }
+        };
+        self.readied.rests((key, stores), rested);
+    }
+
+    /// What a readying about to begin rests on before it reads anything:
+    /// the memory table's answers, slots rebuilt by events and the write
+    /// locks opened on buffer objects the processor writes; the copy a
+    /// readying before read, and what it asked, let go.
+    pub fn readying(&mut self) -> Readying {
+        self.copy_read = None;
+        self.asked = Asked::default();
+        Readying {
+            answers: memory::table::answers(),
+            views: crate::descriptor::pc::views_moves(),
+            opened: memory::uploaded::opened(),
         }
     }
 
+    /// What the readying begun at `readying` of `view`, the record's view
+    /// as decoded, rests on, `rests` by kind: a view of memory its memory
+    /// at the answers read before, with the write locks on the buffer
+    /// objects the processor writes whose copies it read; a resource or
+    /// unordered view of a texture the texture's copy it read; any other
+    /// view the answers and the slots rebuilt by events then, as does a
+    /// view of memory whose readying asked no copy of it, as no copy was
+    /// had, so it is readied again as often as before.
+    pub fn rested(
+        &mut self,
+        readying: Readying,
+        rests: Rests,
+        view: Option<&crate::descriptor::view::TitleView>,
+    ) -> crate::draw::tables::Rested {
+        use crate::descriptor::view::TitleView;
+        use crate::draw::tables::Rested;
+        let copy = self.copy_read.take();
+        let asked = std::mem::take(&mut self.asked);
+        let events = Rested::Events {
+            answers: readying.answers,
+            views: readying.views,
+        };
+        match rests {
+            Rests::Memory | Rests::Objects => {
+                let span = crate::descriptor::pc::memory_span(view);
+                if span != (0, 0) && !asked.any {
+                    return events;
+                }
+                Rested::Memory {
+                    at: readying.answers,
+                    span,
+                    opened: asked.objects.rested(readying.opened),
+                }
+            }
+            Rests::Textures => match (copy, view) {
+                (Some(copy), Some(TitleView::Resource { .. } | TitleView::Unordered { .. })) => {
+                    Rested::Copy(copy)
+                }
+                _ => events,
+            },
+        }
+    }
+
+    /// Notes `copy` as the texture's copy the readying under way read, for
+    /// the view readied to stand on.
+    pub fn read_copy(&mut self, copy: Arc<PcTexture>) {
+        self.copy_read = Some(copy);
+    }
+
     /// The stamp of what the views this list's binds made readable rest
-    /// on, with `RAVANA_READY_ONCE=1`: the list's copies' states and
-    /// writes of title memory, the table's answers and slots made again
-    /// by events; none with the switch off.
-    pub fn ready_stamp(&self) -> Option<[u64; 4]> {
+    /// on as a set, with `RAVANA_READY_ONCE=1`: the list's copies' states
+    /// and writes of title memory, and without `RAVANA_READY_STANDS` the
+    /// table's answers and slots made again by events; none with the
+    /// switch off.
+    fn records_stamp(&self) -> Option<[u64; 4]> {
         crate::draw::tables::ready_once().then(|| {
+            if crate::draw::tables::ready_stands() {
+                [self.moves, self.scratch.written(), 0, 0]
+            } else {
+                [
+                    self.moves,
+                    self.scratch.written(),
+                    memory::table::answers(),
+                    crate::descriptor::pc::views_moves(),
+                ]
+            }
+        })
+    }
+
+    /// The stamp of what the views a table made readable rest on, with
+    /// `RAVANA_READY_ONCE=1`: the list's copies' states and writes of title
+    /// memory, the table's answers, slots made again by events and, with
+    /// `RAVANA_READY_STANDS`, the write locks opened on buffer objects;
+    /// none with the switch off. With `RAVANA_READY_STANDS` and `before`,
+    /// the stamp read before the table's views were readied, the moves of
+    /// what lies outside the list are taken from it, so none that came
+    /// while they were readied is missed.
+    pub fn ready_stamp(&self, before: Option<[u64; 5]>) -> Option<[u64; 5]> {
+        crate::draw::tables::ready_once().then(|| {
+            let stands = crate::draw::tables::ready_stands();
+            let outside = before.filter(|_| stands).map_or_else(
+                || {
+                    [
+                        memory::table::answers(),
+                        crate::descriptor::pc::views_moves(),
+                        if stands {
+                            memory::uploaded::opened()
+                        } else {
+                            0
+                        },
+                    ]
+                },
+                |before| [before[2], before[3], before[4]],
+            );
             [
                 self.moves,
                 self.scratch.written(),
-                memory::table::answers(),
-                crate::descriptor::pc::views_moves(),
+                outside[0],
+                outside[1],
+                outside[2],
             ]
         })
     }
@@ -1691,7 +1893,11 @@ impl HostList {
     /// and the submission copies them in from the take's copy.
     pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         refresh_in(
-            (&mut self.open_uses, &mut self.refreshing, &mut self.steps),
+            (
+                (&mut self.open_uses, &mut self.asked),
+                &mut self.refreshing,
+                &mut self.steps,
+            ),
             copy,
             (address, length),
         );
@@ -1783,7 +1989,7 @@ impl HostList {
             let asked = coming.wait();
             let mut found = Vec::with_capacity(asked.spans.len());
             for (copy, from, to) in &asked.spans {
-                if to > from && !fed_use(&mut self.open_uses, copy) {
+                if to > from && !fed_use((&mut self.open_uses, &mut self.asked), copy) {
                     found.push(refresh_step(copy, (*from, to - from)));
                 }
             }
@@ -1949,7 +2155,11 @@ impl HostList {
         let rest = (start + bytes).checked_sub(address)?;
         let asked = if length == 0 { rest } else { length.min(rest) };
         refresh_in(
-            (&mut self.open_uses, &mut self.refreshing, &mut self.steps),
+            (
+                (&mut self.open_uses, &mut self.asked),
+                &mut self.refreshing,
+                &mut self.steps,
+            ),
             &copy,
             (address, asked),
         );
@@ -1985,7 +2195,11 @@ impl HostList {
         let (start, bytes) = copy.range();
         let rest = (start + bytes).checked_sub(address)?;
         refresh_in(
-            (&mut self.open_uses, &mut self.refreshing, &mut self.steps),
+            (
+                (&mut self.open_uses, &mut self.asked),
+                &mut self.refreshing,
+                &mut self.steps,
+            ),
             &copy,
             (address, rest),
         );
@@ -2516,6 +2730,8 @@ impl HostList {
         self.found.clear();
         self.readied.clear();
         self.moves = self.moves.wrapping_add(1);
+        self.copy_read = None;
+        self.asked = Asked::default();
         self.states.clear();
         self.state_places.clear();
         self.steps.clear();

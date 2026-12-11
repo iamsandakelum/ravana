@@ -35,6 +35,7 @@ mod pipeline;
 mod placed;
 mod queue;
 mod rays;
+mod readied;
 mod removal;
 mod resource;
 mod ring;

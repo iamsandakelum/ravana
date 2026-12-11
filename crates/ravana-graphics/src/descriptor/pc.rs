@@ -1454,6 +1454,13 @@ pub fn views_moves() -> u64 {
     VIEWS_MOVED.load(Ordering::Acquire)
 }
 
+/// Notes that slots are made again or null by an event elsewhere, as an
+/// event does, for the tests and benches.
+#[cfg(test)]
+pub(crate) fn views_moved_elsewhere() {
+    views_moved();
+}
+
 /// What [`make_slot_in`] left in a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Slot {
@@ -1890,11 +1897,16 @@ pub const UNORDERED_ACCESS: u32 = 0x8;
 
 /// What a readied view depends on besides title memory, the memory table
 /// and slots rebuilt by events. Constant and buffer views depend on nothing
-/// more. Texture views also depend on the list's texture state changes.
+/// more, but those read through a buffer object the processor writes also
+/// depend on the write locks opened on it. Texture views also depend on
+/// the list's texture state changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rests {
     /// Title memory only.
     Memory,
+    /// Title memory read through a buffer object the processor writes, and
+    /// the write locks opened on it, as a list's readied views tell it.
+    Objects,
     /// The list's texture state changes too.
     Textures,
 }
@@ -1973,8 +1985,9 @@ pub fn readable_decoded(
 /// shader-resource view of a texture whose copy is still its texture's,
 /// with nothing a lookup of it would change, has that copy's upload asked
 /// and the copy wanted in the state shaders read it, as
-/// [`readable_decoded`] has for such a view, its use noted for the sweep,
-/// with no lookup of the copy under its texture's lock. A described buffer
+/// [`readable_decoded`] has for such a view, its use noted for the sweep
+/// and the copy noted on the list as the one its readying read, with no
+/// lookup of the copy under its texture's lock. A described buffer
 /// view showing a copy of title memory has its own bytes asked up to date
 /// in that copy, the copy its slot shows, and declared written there when
 /// it is an unordered view a storing stage reads, as [`readable_decoded`]
@@ -1995,6 +2008,7 @@ pub fn readable_kept(
             unsafe { copies::ask_upload_of(list, resource, copy) };
             let state = list.targets.read_state(copy);
             list.want(copy, state);
+            list.read_copy(Arc::clone(copy));
             Rests::Textures
         }
         (
@@ -2164,8 +2178,9 @@ fn read_placed(
 /// Makes the resource object at `resource` readable by the commands of
 /// `list` through a shader-resource view, or through an unordered view
 /// described by `description` that stores or not when `unordered` is
-/// given, as [`readable`] says. Returns [`Rests::Memory`] for a buffer and
-/// [`Rests::Textures`] otherwise.
+/// given, as [`readable`] says, a texture's copy noted on the list as the
+/// one its readying read ([`HostList::read_copy`]). Returns
+/// [`Rests::Memory`] for a buffer and [`Rests::Textures`] otherwise.
 ///
 /// # Safety
 ///
@@ -2187,6 +2202,7 @@ unsafe fn read_resource(
             copy.mark_written();
             let written = copies::written_side(&copy, description.as_ref());
             list.want(&written, UNORDERED_ACCESS);
+            list.read_copy(copy);
         }
         return Rests::Textures;
     }
@@ -2194,6 +2210,7 @@ unsafe fn read_resource(
         unsafe { copies::ask_upload_of(list, resource, &copy) };
         let state = list.targets.read_state(&copy);
         list.want(&copy, state);
+        list.read_copy(copy);
     }
     Rests::Textures
 }
