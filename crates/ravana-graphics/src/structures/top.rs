@@ -3,9 +3,12 @@
 //! view names, kept alive with the bottom levels it names by the list that
 //! binds it, or, where none was built there, an empty top level of
 //! Ravana's own, built once on a list of its own and waited for before any
-//! bind can name it, so every ray misses there. A program reading its hits'
-//! corners also binds each top level's instance array, kept alive with the
-//! copies it names, or the pool's array of no instances, and the pool.
+//! bind can name it, so every ray misses there. A top level built again in
+//! its range before the card runs the dispatch is what it traces there,
+//! its bottom levels kept by the list building it and by the one building
+//! the next over it. A program reading its hits' corners also binds each
+//! top level's instance array, kept alive with the copies it names, or the
+//! pool's array of no instances, and the pool.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};

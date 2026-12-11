@@ -41,9 +41,17 @@
 //! it is sent, in the order the card runs them (`book`), and every build
 //! or copy takes a range of its own, as the card may still read the one
 //! standing for a list sent before; only an update in place writes where
-//! its source lies. A list keeps every range it builds, copies or reads,
-//! and a top level those of the bottom levels its instances may name, so
-//! no range is used again while anything may still read it.
+//! its source lies, and, unless `RAVANA_RT_TOPS_IN_PLACE=0`, a top level
+//! built whole where the top level standing at its address lies when that
+//! range takes it. A dispatch binds a top level's range as it is recorded,
+//! often before the list building that top level again is sent, and the
+//! card runs it after that build: the title builds its top levels every
+//! frame around where the camera stands, so one bound from the frame
+//! before would put every traced thing off by the camera's movement since.
+//! A list keeps every range it builds, copies or reads, a top level those
+//! of the bottom levels its instances may name, and a top level built in
+//! place those of the one it lies over, so no range is used again while
+//! anything may still read it.
 //!
 //! A geometry in the console's packed index format or of its quantised
 //! positions is unpacked on the card first into 16-bit indices or 32-bit
@@ -136,8 +144,22 @@ static OWN_COMPACTION: Flag = Flag::new("RAVANA_RT_OWN_COMPACTION", Rule::OnUnle
 /// `RAVANA_RT_MEMORY_BOUND`, on unless 0.
 static MEMORY_BOUND: Flag = Flag::new("RAVANA_RT_MEMORY_BOUND", Rule::OnUnlessZero);
 
+/// Whether a top level built whole is built in the range of the top level
+/// the list finds standing at its address where that takes it, its range
+/// made with room for more instances: `RAVANA_RT_TOPS_IN_PLACE`, on unless
+/// 0.
+static TOPS_IN_PLACE: Flag = Flag::new("RAVANA_RT_TOPS_IN_PLACE", Rule::OnUnlessZero);
+
+/// The instances a top level's range and array take room for at least
+/// while top levels are built in place.
+const TOP_ROOM_LEAST: u32 = 64;
+
 #[cfg(test)]
 thread_local! {
+    /// Whether a test on this thread builds each top level in a range of
+    /// its own, as `RAVANA_RT_TOPS_IN_PLACE=0` has it; off for every other
+    /// test.
+    static TOPS_MOVED_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether a test on this thread compacts on Ravana's own, as the
     /// switch says; off for every other test.
     static OWN_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -978,10 +1000,9 @@ impl Ready {
         (PIECE * u64::from(self.instances)).next_multiple_of(CUT)
     }
 
-    /// The dwords of its instance array: its count, then an entry for each
-    /// instance, room for one at least.
+    /// The dwords of its instance array ([`array_words`]).
     fn array_words(&self) -> u64 {
-        (1 + ARRAY_ENTRY * u64::from(self.instances)).max(ARRAY_LEAST)
+        array_words(self.instances)
     }
 
     /// Writes its transforms and the instances the processor read into
@@ -1065,19 +1086,24 @@ fn record_given(host: &Host, list: &mut HostList, jobs: Vec<Given<'_>>, rehydrat
 /// `items`, each of the job `job` tells, in their order, cut into runs the
 /// card may do side by side, each recorded after the one before it has
 /// ended: a job begins a new run where it reads, as an update's source, a
-/// structure a job of the run updates in place, or updates in place one a
-/// job of the run reads or updates in place. Every other build writes a
-/// range of its own and an update reads its source as the list found it
-/// before the run, so no other pair meets.
+/// structure a job of the run writes in place, or writes in place one a
+/// job of the run reads or writes in place. An update whose destination
+/// is its source writes in place, and while top levels are built in place
+/// so may any top level, at its destination, as one built whole there
+/// does. Every other build writes a range of its own and an update reads
+/// its source as the list found it before the run, so no other pair
+/// meets.
 fn apart<'a, T: Copy>(items: &[T], job: impl Fn(T) -> &'a Job) -> Vec<Vec<T>> {
     let mut runs: Vec<Vec<T>> = Vec::new();
     let (mut in_place, mut read) = (HashSet::new(), HashSet::new());
+    let rebuilt = tops_in_place();
     for &item in items {
         let job = job(item);
         let update = job.flags & UPDATE != 0 && job.source != 0;
-        let writes = update && job.source == job.destination;
+        let top = rebuilt && matches!(job.inputs, Ok(Inputs::Top(_)));
+        let writes = (update && job.source == job.destination) || top;
         let meets = (update && in_place.contains(&job.source))
-            || (writes && read.contains(&job.destination));
+            || (writes && (read.contains(&job.destination) || in_place.contains(&job.destination)));
         if meets || runs.is_empty() {
             runs.push(Vec::new());
             in_place.clear();
@@ -1176,7 +1202,7 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[Given<'_>], rehydrate:
             count_top(&one);
         }
         list.keep_alive(Arc::clone(&one.range) as Kept);
-        if let Some(held) = &one.held {
+        for held in one.held.iter().chain(&one.overwritten) {
             list.keep_alive(Arc::clone(held) as Kept);
         }
         if let Some(from) = &one.from {
@@ -1653,6 +1679,11 @@ struct Placed {
     scratch: u64,
     /// A top level's table of the bottom levels standing.
     held: Option<Arc<instances::Fill>>,
+    /// The table of the top level a top level built whole in place lies
+    /// over, which the list keeps until its reset: the lists the card runs
+    /// before it read that top level through the range, whatever top level
+    /// they found there as they were recorded.
+    overwritten: Option<Arc<instances::Fill>>,
     /// A bottom level's geometries as its build reads them.
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// A top level's instances made on the card before its build.
@@ -1737,7 +1768,14 @@ impl Placed {
 /// built for updates with the same flags, in place when its destination is
 /// its source, else a full build; any but an update in place in a range of
 /// its own, as a list the card runs before this one may still read the one
-/// standing there. None, refused, without room.
+/// standing there, but a top level built whole while top levels are built
+/// in place, which lies where the top level the list finds at its address
+/// lies when that range and its instance array take it, else in a range
+/// and an array with room for [`top_room`] instances. A dispatch binds a
+/// top level's range as it is recorded, which may be before the list
+/// building it again is sent, and the card runs that dispatch after the
+/// build, so there it traces what the title built last at that address,
+/// as on the console. None, refused, without room.
 fn placed(
     host: &Host,
     list: &mut HostList,
@@ -1775,24 +1813,31 @@ fn placed(
         .as_ref()
         .filter(|_| in_place)
         .map(|&(_, stamp)| stamp);
-    let (range, from, scratch) = match standing {
-        Some((source, _)) => {
-            inputs.Flags =
-                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS((flags | UPDATE).cast_signed());
-            let range = if in_place {
-                Arc::clone(&source)
-            } else {
-                room(host, list, job.destination, source.len())?
-            };
-            (range, Some(source), info.UpdateScratchDataSizeInBytes)
-        }
-        None => (
-            room(host, list, job.destination, info.ResultDataMaxSizeInBytes)?,
-            None,
-            info.ScratchDataSizeInBytes,
-        ),
+    let roomy = top && standing.is_none() && tops_in_place();
+    let overwritten = roomy
+        .then(|| over_standing(list, job.destination, (&info, made)))
+        .flatten();
+    let (range, from, scratch) = if let Some((source, _)) = standing {
+        inputs.Flags =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS((flags | UPDATE).cast_signed());
+        let range = if in_place {
+            Arc::clone(&source)
+        } else {
+            room(host, list, job.destination, source.len())?
+        };
+        (range, Some(source), info.UpdateScratchDataSizeInBytes)
+    } else {
+        let range = match &overwritten {
+            Some(standing) => Arc::clone(&standing.range),
+            None if roomy => room(host, list, job.destination, top_bytes(device, &inputs))?,
+            None => room(host, list, job.destination, info.ResultDataMaxSizeInBytes)?,
+        };
+        (range, None, info.ScratchDataSizeInBytes)
     };
-    let copy = copy_of(host, list, (job, made, top), in_place);
+    let copy = overwritten
+        .as_ref()
+        .and_then(|standing| standing.copy.clone())
+        .or_else(|| copy_of(host, list, (job, made, top), (in_place, roomy)));
     let making = top.then(|| instances::Making {
         source: made.source,
         count: made.instances,
@@ -1817,6 +1862,7 @@ fn placed(
         inputs,
         scratch: scratch.max(1).div_ceil(slabs::ALIGNMENT) * slabs::ALIGNMENT,
         held: made.held.clone(),
+        overwritten: overwritten.and_then(|standing| standing.held),
         geometries: made.geometries.clone(),
         making,
         copy,
@@ -1826,18 +1872,60 @@ fn placed(
     })
 }
 
+/// The top level `list` finds standing at title address `destination`
+/// that a top level built whole, made ready as `made`, lies over in place:
+/// one whose range takes the card's size for it in `info` and whose
+/// instance array, where it has one, takes its array; none for another.
+fn over_standing(
+    list: &HostList,
+    destination: u64,
+    (info, made): (
+        &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+        &Ready,
+    ),
+) -> Option<Structure> {
+    let array = (4 * made.array_words()).next_multiple_of(16);
+    book::get(list, destination).filter(|standing| {
+        standing.top
+            && standing.range.len() >= info.ResultDataMaxSizeInBytes
+            && standing
+                .copy
+                .as_ref()
+                .is_none_or(|piece| piece.len() >= array)
+    })
+}
+
+/// The bytes on `device` of the range a top level of `inputs` built whole
+/// takes while top levels are built in place: the card's size for
+/// [`top_room`] of its instances.
+fn top_bytes(
+    device: &ID3D12Device5,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> u64 {
+    let roomy = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        NumDescs: top_room(inputs.NumDescs),
+        ..*inputs
+    };
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    unsafe {
+        device.GetRaytracingAccelerationStructurePrebuildInfo(&raw const roomy, &raw mut info);
+    };
+    info.ResultDataMaxSizeInBytes
+}
+
 /// The piece of the pool on `host` that `job`, made ready as `made`,
 /// writes for `list`: a top level's instance array, with room for one
 /// entry at least, which a program reads where its instance is past the
 /// array, or a bottom level's copy of its triangles; for an update `in
 /// place`, the one standing at its destination when that is its size,
 /// else a new one, as a list the card runs before this one may still read
-/// the one standing; none when no room is left.
+/// the one standing, a top level's with room for [`top_room`] instances
+/// where it is `roomy`; none when no room is left.
 fn copy_of(
     host: &Host,
     list: &HostList,
     (job, made, top): (&Job, &Ready, bool),
-    in_place: bool,
+    (in_place, roomy): (bool, bool),
 ) -> Option<Arc<positions::Piece>> {
     let len = if top {
         4 * made.array_words()
@@ -1853,7 +1941,12 @@ fn copy_of(
         .filter(|structure| structure.top == top)
         .and_then(|structure| structure.copy)
         .filter(|piece| piece.len() == len.next_multiple_of(16));
-    standing.or_else(|| positions::take(host, len))
+    let taken = if roomy {
+        4 * array_words(top_room(made.instances))
+    } else {
+        len
+    };
+    standing.or_else(|| positions::take(host, taken))
 }
 
 /// The host inputs of a structure of `count` items, a top level's
@@ -2375,8 +2468,8 @@ fn called_shape(job: &Job) -> u64 {
 /// as [`placed`] finds it [`updatable`], as far as the call tells, an
 /// update of the job's level, built for updates with the job's host flags,
 /// whose call named the geometries the job's names ([`called_shape`]).
-/// [`placed`] builds any other whole, in a range of its own, so it weighs
-/// as a build.
+/// [`placed`] builds any other whole, a bottom level in a range of its
+/// own, so it weighs as a build.
 fn refits(job: &Job, (top, flags, called): (bool, u32, u64)) -> bool {
     let wanted = crate::rays::host_flags(job.flags) & !UPDATE;
     job.flags & UPDATE != 0
@@ -2411,11 +2504,12 @@ fn count_top(one: &Placed) {
     COUNTS[TOP_INSTANCES].fetch_add(u64::from(one.count), Ordering::Relaxed);
 }
 
-/// A range of `len` bytes on `host` for a structure at title address
-/// `destination`, always a new one: a list the card runs before the one
-/// writing it may still read the range standing there, or a list recorded
-/// earlier and sent later may read it after; none, refused on `list`, when
-/// no room is left.
+/// A new range of `len` bytes on `host` for a structure at title address
+/// `destination`, for every build but an update in place and a top level
+/// built in place ([`placed`]): a list the card runs before the one
+/// writing it may still read the range of a bottom level standing there
+/// through a top level built over it; none, refused on `list`, when no
+/// room is left.
 fn room(host: &Host, list: &mut HostList, destination: u64, len: u64) -> Option<Arc<Range>> {
     let range = slabs::take(host, len);
     if range.is_none() {
@@ -2431,6 +2525,31 @@ fn compacted_len(source: &Structure) -> Option<u64> {
     let size = source.compacted.as_ref()?.read();
     let len = size.div_ceil(slabs::ALIGNMENT) * slabs::ALIGNMENT;
     (size > 0 && len <= source.range.len()).then_some(len)
+}
+
+/// Whether top levels built whole are built in place: the switch, and in a
+/// test unless its thread turned it off.
+fn tops_in_place() -> bool {
+    #[cfg(test)]
+    if TOPS_MOVED_TESTED.get() {
+        return false;
+    }
+    TOPS_IN_PLACE.on()
+}
+
+/// The dwords of the instance array of a top level of `instances`: its
+/// count, then an entry for each instance, room for one at least.
+fn array_words(instances: u32) -> u64 {
+    (1 + ARRAY_ENTRY * u64::from(instances)).max(ARRAY_LEAST)
+}
+
+/// The instances a top level of `instances` built whole takes room for
+/// while top levels are built in place: the next power of two of them,
+/// [`TOP_ROOM_LEAST`] at least, so the builds after it at its address with
+/// more instances, up to that, lie in its range too.
+fn top_room(instances: u32) -> u32 {
+    let least = instances.max(TOP_ROOM_LEAST);
+    least.checked_next_power_of_two().unwrap_or(least)
 }
 
 /// Whether bottom levels are compacted on Ravana's own: the switch, and in

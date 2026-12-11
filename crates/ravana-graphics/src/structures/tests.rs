@@ -3,8 +3,9 @@
 //! the card, levels built, updated, copied and refused, built from the
 //! console's packed indices and quantised positions, ended as the title
 //! gives their memory back, compacted, the reasons an instance names
-//! none, instances named before the card built their bottom level, and
-//! held builds built from their inputs as they were at their call; each
+//! none, instances named before the card built their bottom level, top
+//! levels built again in the range a dispatch bound before, and held
+//! builds built from their inputs as they were at their call; each
 //! card test ends with the debug layer, when it is on, having said
 //! nothing.
 
@@ -1403,6 +1404,110 @@ fn what_a_list_builds_is_seen_at_once_with_the_switch_off() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// The card address of the top level the lists sent so far leave at title
+/// address `top`, of its instance array, and its table of bottom levels.
+fn top_at(top: u64) -> (u64, Option<u64>, std::sync::Arc<super::instances::Fill>) {
+    let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let structure = book.get(&top).unwrap();
+    let array = structure.copy.as_deref().and_then(super::positions::gpu);
+    (
+        structure.range.gpu(),
+        array,
+        structure.held.clone().unwrap(),
+    )
+}
+
+/// On the card: a top level built whole again at its address with more
+/// instances, up to the room its first build took, lies in the range and
+/// the instance array the one standing there lies in, so a dispatch bound
+/// to it before the list building it again is sent binds where that build
+/// writes, as on the console, where the card runs the dispatch after the
+/// build; the card gives the top level built there a size within its
+/// range, and the list building it keeps the table of the one it lies over
+/// until its reset. One with more instances than that room takes a range
+/// and an array of their own. With `RAVANA_RT_TOPS_IN_PLACE=0` every top
+/// level built whole takes a range of its own, and a dispatch bound before
+/// its list is sent keeps the one standing before.
+#[test]
+fn top_levels_are_built_again_in_place_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, top) = (0x7EA0_0000_0000_u64, 0x7EA0_0010_0000_u64);
+    let tops = |count: u32| {
+        job(
+            top,
+            0,
+            0,
+            Inputs::Top(Instances {
+                at: 0,
+                count,
+                read: vec![instance(bottom); usize::try_from(count).unwrap()],
+            }),
+        )
+    };
+    let bottom_job = job(
+        bottom,
+        0,
+        0,
+        Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+    );
+    let mut first = HostList::fresh(host).unwrap();
+    recorded(host, &mut first, &[tops(1), bottom_job], false);
+    ran(host, first);
+    let (standing, array, table) = top_at(top);
+    assert!(array.is_some());
+    let mut binding = HostList::fresh(host).unwrap();
+    assert_eq!(
+        super::top::bound_on(host, &mut binding, Some(top)),
+        Some(standing)
+    );
+    let mut again = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut again, &[tops(super::TOP_ROOM_LEAST)], false);
+    submitted(&mut again);
+    let (rebuilt, rebuilt_array, rebuilt_table) = top_at(top);
+    assert_eq!((rebuilt, rebuilt_array), (standing, array));
+    assert!(!std::sync::Arc::ptr_eq(&rebuilt_table, &table));
+    binding.recycle();
+    let kept = std::sync::Arc::strong_count(&table);
+    ran(host, again);
+    assert_eq!(std::sync::Arc::strong_count(&table), kept - 1);
+    let length = {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        book.get(&top).unwrap().range.len()
+    };
+    let sizes = sizes_on_the_card(host, HostList::fresh(host).unwrap(), &[top]);
+    assert!(sizes[0] > 0 && sizes[0] <= length, "{sizes:?} {length}");
+    let mut grown = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut grown, &[tops(super::TOP_ROOM_LEAST + 1)], false);
+    submitted(&mut grown);
+    let (moved, moved_array, _) = top_at(top);
+    assert!(moved != standing && moved_array != array);
+    ran(host, grown);
+    super::TOPS_MOVED_TESTED.set(true);
+    let mut binding = HostList::fresh(host).unwrap();
+    let before = super::top::bound_on(host, &mut binding, Some(top));
+    assert_eq!(before, Some(moved));
+    let mut apart = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut apart, &[tops(1)], false);
+    submitted(&mut apart);
+    let (own, _, _) = top_at(top);
+    super::TOPS_MOVED_TESTED.set(false);
+    assert!(own != moved && before == Some(moved));
+    binding.recycle();
+    ran(host, apart);
+    assert_eq!(host.removed(), None);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// A level is cut where one job meets another's work in place: an update
 /// reading a structure a job before it in the run updates in place, and
 /// an update in place of one a job before it in the run reads, begin runs
@@ -1427,6 +1532,42 @@ fn work_in_place_is_cut_apart() {
         .collect();
     assert_eq!(runs, [vec![x], vec![y, z], vec![x, z]]);
     assert_eq!(super::apart(&[], |job: &Job| job).len(), 0);
+}
+
+/// While top levels are built in place, a top level built whole writes
+/// the range at its address: a second one at that address begins a run of
+/// its own, one at another address shares the run, and so does an update
+/// reading another address. With `RAVANA_RT_TOPS_IN_PLACE=0` each takes a
+/// range of its own and they share one run.
+#[test]
+fn top_levels_built_in_place_are_cut_apart() {
+    let (x, y, z) = (0x7E90_0000_0000_u64, 0x7E90_0010_0000, 0x7E90_0020_0000);
+    let instances = || {
+        Inputs::Top(Instances {
+            at: 0,
+            count: 0,
+            read: Vec::new(),
+        })
+    };
+    let built = |destination| job(destination, 0, 0, instances());
+    let jobs = [
+        built(x),
+        built(y),
+        job(z, ALLOW_UPDATE | UPDATE, z, instances()),
+        built(x),
+        built(y),
+    ];
+    let level: Vec<&Job> = jobs.iter().collect();
+    let runs = || -> Vec<Vec<u64>> {
+        super::apart(&level, |job| job)
+            .iter()
+            .map(|run| run.iter().map(|job| job.destination).collect())
+            .collect()
+    };
+    assert_eq!(runs(), [vec![x, y, z], vec![x, y]]);
+    super::TOPS_MOVED_TESTED.set(true);
+    assert_eq!(runs(), [vec![x, y, z, x, y]]);
+    super::TOPS_MOVED_TESTED.set(false);
 }
 
 /// A level's builds are cut into chunks of at most 64; with the cost

@@ -955,9 +955,12 @@ fn the_screen_probes_further_traces_end_at_the_wall() {
 
 /// The card's time for the screen probes' first walk stepped bounded
 /// beside taking every triangle as opaque, as before, 4,096 groups of 32
-/// rays, median of nine: in a room of opaque walls alone, where the bound
-/// adds a query to each ray, and before eight squares of the class the
-/// body passes over. Run by hand with `--ignored`.
+/// rays, median of nine: in a room of opaque walls alone, where the look
+/// for the nearest opaque triangle ends where the walk's own query found
+/// its triangle; before a wall behind [`CLUTTER`] small opaque triangles,
+/// where the card walks many boxes to find the nearest; and before eight
+/// squares of the class the body passes over. Run by hand with
+/// `--ignored`.
 #[test]
 #[ignore = "a measurement, printed: run with --ignored --nocapture"]
 #[expect(
@@ -971,10 +974,16 @@ fn screen_probes_timed() {
         .collect();
     layers.push((9.0, true, 0, true));
     let squares_before = layered(&layers);
+    let cluttered = clutter();
     let Some(mut gpu) = cards().into_iter().next() else {
         return;
     };
-    for (name, scene) in [("room", &room), ("eight squares", &squares_before)] {
+    let scenes = [
+        ("room", &room),
+        ("clutter", &cluttered),
+        ("eight squares", &squares_before),
+    ];
+    for (name, scene) in scenes {
         let Some(top) = top_level(&mut gpu, scene) else {
             return;
         };
