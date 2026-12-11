@@ -2,7 +2,8 @@
 //! the jobs are made here and done on the test's thread, with flights on
 //! for it; why the line parks at a memory wait under a flight's writes;
 //! what a patient line passes while flights in the air may meet its
-//! memory waits; and the seconds that tell where its thread waited.
+//! memory waits, and how it waits for a value the processor stores; and
+//! the seconds that tell where its thread waited.
 
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
@@ -531,22 +532,73 @@ impl flights::Lands for Writes {
     }
 }
 
+/// The queues the patient line's card tests put their work in.
+const TEST_QUEUES: [usize; 3] = [0x7E57_0A10, 0x7E57_0A20, 0x7E57_0A30];
+
+/// The address of `place`, a wait's place in the test's memory.
+fn address_of(place: &std::sync::atomic::AtomicU64) -> u64 {
+    u64::try_from(place.as_ptr().expose_provenance()).unwrap()
+}
+
+/// A wait for the 64-bit value at `address` to equal `reference`.
+const fn equal(address: u64, reference: u64) -> crate::list::wait::ValueWait {
+    crate::list::wait::ValueWait {
+        address,
+        compare: 3,
+        reference,
+        wide: true,
+    }
+}
+
+/// A job of `queue` that waits for `wait`, put now.
+fn memory_job(queue: usize, wait: crate::list::wait::ValueWait) -> LineJob {
+    LineJob::new(
+        queue,
+        Work::Memory {
+            wait,
+            put: Instant::now(),
+        },
+    )
+}
+
+/// A present of `queue` with nothing to show, counted as work not done.
+fn present_job(queue: usize) -> LineJob {
+    use crate::queue::present::{Placement, Present};
+    UNDONE.fetch_add(1, Ordering::AcqRel);
+    let present = Present {
+        frame: 0,
+        base: None,
+        overlay: None,
+        parameters: 0,
+        placements: [Placement::NONE; 2],
+    };
+    LineJob::new(queue, Work::Present(present))
+}
+
+/// Lets the test queues go.
+fn forget_test_queues() {
+    for queue in TEST_QUEUES {
+        super::forget(queue);
+        crate::list::beside::forget(queue);
+    }
+}
+
 /// On the card with flights on for this thread, at the stage whose presents
 /// wait for no landing, the choice of a line patient with no time to spare,
 /// a present behind a queue's memory wait:
 /// while a flight in the air may write the wait's place, as its shaders
 /// declare, the wait is one a landing may meet and is not passed; another
 /// queue's wait whose value a flight in the air writes is met by it and
-/// goes; once the flights have landed and memory still does not meet the
-/// first wait, nothing to come may meet it, and the line passes it by
-/// force, the present after it.
+/// goes, a wait a landing will meet, which a line with flights' values
+/// not counted as met would leave to the landing; once the flights have
+/// landed and memory still does not meet the first wait, nothing to come
+/// may meet it, and the line passes it by force, the present after it.
 #[test]
 fn a_patient_line_leaves_waits_flights_may_meet_to_their_landing() {
     use crate::list::host::Deferred;
-    use crate::list::wait::ValueWait;
     use crate::queue::line::SubmitLine;
-    use crate::queue::present::{Placement, Present};
     use crate::queue::values::Written;
+    use std::sync::atomic::AtomicU64;
     use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE;
     let _turn = crate::tests::host::CARD
         .lock()
@@ -555,33 +607,9 @@ fn a_patient_line_leaves_waits_flights_may_meet_to_their_landing() {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let places = (Box::new(0_u64), Box::new(0_u64));
-    let address =
-        |place: &u64| u64::try_from(std::ptr::from_ref(place).expose_provenance()).unwrap();
-    let (first, second) = (address(&places.0), address(&places.1));
-    let equal = |address, reference| ValueWait {
-        address,
-        compare: 3,
-        reference,
-        wide: true,
-    };
-    let queues = [0x7E57_0A10_usize, 0x7E57_0A20, 0x7E57_0A30];
-    let memory = |queue: usize, wait: ValueWait| {
-        LineJob::new(
-            queue,
-            Work::Memory {
-                wait,
-                put: Instant::now(),
-            },
-        )
-    };
-    let present = Present {
-        frame: 0,
-        base: None,
-        overlay: None,
-        parameters: 0,
-        placements: [Placement::NONE; 2],
-    };
+    let places = (Box::new(AtomicU64::new(0)), Box::new(AtomicU64::new(0)));
+    let (first, second) = (address_of(&places.0), address_of(&places.1));
+    let queues = TEST_QUEUES;
     let line = SubmitLine::<LineJob>::new(true).patient(Some(std::time::Duration::ZERO));
     let look = || line.look(line.limit());
     flights::force_stage(3);
@@ -592,12 +620,8 @@ fn a_patient_line_leaves_waits_flights_may_meet_to_their_landing() {
     unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
     let value = host.signal_next().unwrap();
     flights::fly(value, &[(first, first + 8)], 1, Box::new(Nothing));
-    line.put(queues[0], vec![memory(queues[0], equal(first, 5))]);
-    line.put(
-        queues[1],
-        vec![LineJob::new(queues[1], Work::Present(present))],
-    );
-    UNDONE.fetch_add(1, Ordering::AcqRel);
+    line.put(queues[0], vec![memory_job(queues[0], equal(first, 5))]);
+    line.put(queues[1], vec![present_job(queues[1])]);
     look();
     let first_stand = Stand::Memory(equal(first, 5), queues[0]);
     let under_writes = (line.counts(), LineJob::lands(&first_stand));
@@ -608,7 +632,9 @@ fn a_patient_line_leaves_waits_flights_may_meet_to_their_landing() {
     };
     let value = host.signal_next().unwrap();
     flights::fly(value, &[], 1, Box::new(Writes(vec![seven])));
-    line.put(queues[2], vec![memory(queues[2], equal(second, 7))]);
+    let second_stand = Stand::Memory(equal(second, 7), queues[2]);
+    let landing_meets = LineJob::lands(&second_stand);
+    line.put(queues[2], vec![memory_job(queues[2], equal(second, 7))]);
     look();
     let met_in_the_air = line.counts();
     unsafe { blocker.Signal(1) }.unwrap();
@@ -617,13 +643,78 @@ fn a_patient_line_leaves_waits_flights_may_meet_to_their_landing() {
     look();
     let passed = line.counts();
     flights::force(false);
-    for queue in queues {
-        super::forget(queue);
-        crate::list::beside::forget(queue);
-    }
+    forget_test_queues();
     assert_eq!(under_writes, ((1, 0, 2), true));
+    assert!(landing_meets, "a flight's value meets the wait on landing");
     assert_eq!(met_in_the_air, (1, 0, 2));
     assert_eq!(landed, (false, false));
     assert_eq!(passed, (0, 0, 0));
-    assert_eq!((*places.0, *places.1), (0, 0));
+    assert_eq!(
+        (
+            places.0.load(Ordering::Acquire),
+            places.1.load(Ordering::Acquire)
+        ),
+        (0, 0)
+    );
+}
+
+/// On the card with flights on for this thread, at the stage whose presents
+/// wait for no landing: the game's line is as patient as the switch says,
+/// and a line patient for the 100 milliseconds the switch gives unless set
+/// holds a present behind a queue's wait for a value the processor stores
+/// only after the present was put, no flight writing its place: the first
+/// look leaves it, which begins the wait's stand, no landing to come; the
+/// store frees the wait, nothing passed, and the present goes after it. A
+/// wait for a value never stored stands at the first look too and is
+/// passed by force once it has stood the patience, the present after it,
+/// its place as it was.
+#[test]
+fn a_patient_line_waits_for_a_value_the_processor_stores() {
+    use crate::queue::line::SubmitLine;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    if crate::host::host().is_none() {
+        return;
+    }
+    let places = (Box::new(AtomicU64::new(0)), Box::new(AtomicU64::new(0)));
+    let (first, second) = (address_of(&places.0), address_of(&places.1));
+    let queues = TEST_QUEUES;
+    let patience = Duration::from_millis(super::WAIT_FORCE_MS_DEFAULT);
+    let games = super::line().map(SubmitLine::patience);
+    let line = SubmitLine::<LineJob>::new(true).patient(Some(patience));
+    let look = || line.look(line.limit());
+    let told = || super::FORCED_TOLD.load(Ordering::Acquire);
+    flights::force_stage(3);
+    flights::drain();
+    let before = told();
+    line.put(queues[0], vec![memory_job(queues[0], equal(first, 5))]);
+    line.put(queues[1], vec![present_job(queues[1])]);
+    look();
+    let standing = (
+        line.counts(),
+        LineJob::lands(&Stand::Memory(equal(first, 5), queues[0])),
+    );
+    places.0.store(5, Ordering::Release);
+    look();
+    let stored = (line.counts(), told() - before);
+    line.put(queues[0], vec![memory_job(queues[0], equal(second, 7))]);
+    line.put(queues[1], vec![present_job(queues[1])]);
+    look();
+    let held = line.counts();
+    std::thread::sleep(patience);
+    look();
+    let passed = (line.counts(), told() - before);
+    flights::force(false);
+    forget_test_queues();
+    assert_eq!(games, Some(super::patience()));
+    assert_eq!(standing, ((1, 0, 2), false));
+    assert_eq!(stored, ((0, 0, 0), 0));
+    assert_eq!(held, (1, 0, 2));
+    assert_eq!(passed.0, (0, 0, 0));
+    assert!(passed.1 >= 1, "the wait never stored was not passed");
+    assert_eq!(places.1.load(Ordering::Acquire), 0);
 }

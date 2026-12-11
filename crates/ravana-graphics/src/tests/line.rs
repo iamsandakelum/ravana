@@ -600,14 +600,51 @@ fn a_patient_line_leaves_a_wait_to_its_landing() {
     assert_eq!(record.forced.load(Ordering::Acquire), 1);
 }
 
-/// A patient line passes a wait nothing meets only once a present has
-/// stood behind it for the line's patience with nothing going: a look
-/// before then leaves it, work going meanwhile begins the stand anew, and
-/// once the stand has lasted the patience the wait is passed by force, the
-/// present and the next frame going behind it.
+/// A patient line holds a present behind a wait nothing meets for as long
+/// as its patience lasts, here longer than any test: looks leave the wait,
+/// the frame's work before the present goes, and so does another queue's
+/// work put meanwhile; once the processor stores the value the wait goes
+/// with nothing forced, the present and the next frame behind it.
 #[test]
-fn a_patient_line_passes_a_wait_once_the_present_has_stood() {
-    let patience = Duration::from_millis(400);
+fn a_patient_line_holds_a_present_behind_a_wait_while_other_work_goes() {
+    let (line, record, fence) = patient(Duration::from_secs(600));
+    line.put(2, vec![wait(&fence, 9, &record), run("held", &record)]);
+    let frame = vec![
+        run("draw", &record),
+        present("present", &record),
+        run("next frame", &record),
+    ];
+    line.put(1, frame);
+    look(&line);
+    line.put(3, vec![run("async", &record)]);
+    look(&line);
+    std::thread::sleep(Duration::from_millis(5));
+    look(&line);
+    let standing = (record.ran(), line.counts());
+    fence.store(9, Ordering::Release);
+    look(&line);
+    assert_eq!(
+        standing,
+        (vec![String::from("draw"), String::from("async")], (1, 2, 4))
+    );
+    assert_eq!(
+        record.ran(),
+        ["draw", "async", "held", "present", "next frame"]
+    );
+    assert_eq!(record.forced.load(Ordering::Acquire), 0);
+    assert_eq!(line.counts(), (0, 0, 0));
+}
+
+/// A patient line passes a wait nothing meets once it has stood for the
+/// patience with a present behind it, counted from the first look that
+/// found nothing else free: that look leaves it, and work another queue
+/// puts every half patience, going meanwhile, does not begin the stand
+/// anew, so the wait is passed by force at the first look once the
+/// patience has run, by the second such work at the latest, the present
+/// and the next frame going behind it.
+#[test]
+fn a_patient_line_passes_a_wait_once_it_has_stood_the_patience() {
+    let patience = Duration::from_millis(100);
     let (line, record, fence) = patient(patience);
     line.put(2, vec![wait(&fence, 9, &record), run("held", &record)]);
     let frame = vec![
@@ -617,35 +654,73 @@ fn a_patient_line_passes_a_wait_once_the_present_has_stood() {
     ];
     line.put(1, frame);
     look(&line);
-    std::thread::sleep(patience / 2);
-    look(&line);
-    let early = record.ran();
-    line.put(3, vec![run("async", &record)]);
-    look(&line);
-    std::thread::sleep(patience * 3 / 5);
-    look(&line);
-    let anew = (record.ran(), record.forced.load(Ordering::Acquire));
-    std::thread::sleep(patience * 3 / 5);
-    look(&line);
-    assert_eq!(early, ["draw"]);
-    assert_eq!(anew, (vec![String::from("draw"), String::from("async")], 0));
-    assert_eq!(
-        record.ran(),
-        ["draw", "async", "held", "present", "next frame"]
+    let begun = record.ran();
+    let mut steady = 0;
+    while steady < 8 && !record.ran().iter().any(|name| name == "held") {
+        std::thread::sleep(patience / 2);
+        line.put(3, vec![run(&format!("async {steady}"), &record)]);
+        look(&line);
+        steady += 1;
+    }
+    let expected: Vec<String> = std::iter::once(String::from("draw"))
+        .chain((0..steady).map(|work| format!("async {work}")))
+        .chain(["held", "present", "next frame"].map(String::from))
+        .collect();
+    assert_eq!(begun, ["draw"]);
+    assert!(
+        (1..=2).contains(&steady),
+        "passed after {steady} works of another queue"
     );
+    assert_eq!(record.ran(), expected);
     assert_eq!(record.forced.load(Ordering::Acquire), 1);
+    assert_eq!(line.counts(), (0, 0, 0));
+}
+
+/// A patient line gives each wait a stand of its own, the parts of a
+/// translation sharing their number among them: once the first of two
+/// waits a translation became has stood the patience and is passed, the
+/// second, standing next, is left at that look and the one after, and is
+/// passed only once it has stood the patience itself.
+#[test]
+fn each_wait_of_a_translation_stands_the_patience() {
+    let patience = Duration::from_millis(100);
+    let (line, record, fence) = patient(patience);
+    let gathered = Fence::default();
+    let parts = vec![
+        wait(&fence, 5, &record),
+        run("first", &record),
+        wait(&fence, 9, &record),
+        run("second", &record),
+    ];
+    line.put(2, vec![Fake::Gathering(Arc::clone(&gathered), parts)]);
+    line.put(1, vec![present("present", &record)]);
+    gathered.store(1, Ordering::Release);
+    look(&line);
+    let begun = record.ran();
+    std::thread::sleep(patience);
+    look(&line);
+    let first = (record.ran(), record.forced.load(Ordering::Acquire));
+    look(&line);
+    let second = record.ran();
+    std::thread::sleep(patience);
+    look(&line);
+    assert_eq!(begun, Vec::<String>::new());
+    assert_eq!(first, (vec![String::from("first")], 1));
+    assert_eq!(second, ["first"]);
+    assert_eq!(record.ran(), ["first", "second", "present"]);
+    assert_eq!(record.forced.load(Ordering::Acquire), 2);
     assert_eq!(line.counts(), (0, 0, 0));
 }
 
 /// Served by its thread, a patient line holds a present behind a wait for
 /// a value the processor stores only after the present was put, as the
-/// game's own processor stores a value its frame's lists wait for, at
-/// times after the frame's present: the store frees the wait with nothing
-/// forced and the present goes after it; a value never stored is passed by
-/// force once the present has stood for the patience.
+/// game's processor stores a value its frame's lists wait for, at times
+/// once the line has come to the wait: the store frees the wait with
+/// nothing forced and the present goes after it; a value never stored is
+/// passed by force once the wait has stood for the patience.
 #[test]
 fn a_patient_line_waits_for_a_value_stored_after_the_present() {
-    let patience = Duration::from_millis(400);
+    let patience = Duration::from_secs(1);
     let line = Arc::new(SubmitLine::new(true).patient(Some(patience)));
     let (record, fence) = (Arc::new(Record::default()), Fence::default());
     let server = Arc::clone(&line);
@@ -659,7 +734,7 @@ fn a_patient_line_waits_for_a_value_stored_after_the_present() {
     std::thread::sleep(Duration::from_millis(30));
     let before = record.ran();
     fence.store(1, Ordering::Release);
-    within_a_second(|| record.ran().len() == 2);
+    within(Duration::from_secs(5), || record.ran().len() == 2);
     let stored = record.forced.load(Ordering::Acquire);
     let began = Instant::now();
     let frame = vec![
@@ -668,7 +743,7 @@ fn a_patient_line_waits_for_a_value_stored_after_the_present() {
         present("present 2", &record),
     ];
     line.put(1, frame);
-    within_a_second(|| record.ran().len() == 4);
+    within(Duration::from_secs(5), || record.ran().len() == 4);
     let stood = began.elapsed();
     assert_eq!(before, Vec::<String>::new());
     assert_eq!(stored, 0);
@@ -682,12 +757,14 @@ fn a_patient_line_waits_for_a_value_stored_after_the_present() {
 
 /// Waits until `done` holds, for a second at the most.
 fn within_a_second(done: impl Fn() -> bool) {
+    within(Duration::from_secs(1), done);
+}
+
+/// Waits until `done` holds, for `most` at the most.
+fn within(most: Duration, done: impl Fn() -> bool) {
     let started = Instant::now();
     while !done() {
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "not within a second"
-        );
+        assert!(started.elapsed() < most, "not within {most:?}");
         std::thread::sleep(Duration::from_millis(1));
     }
 }

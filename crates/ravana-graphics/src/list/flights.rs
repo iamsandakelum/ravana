@@ -845,9 +845,12 @@ pub fn meets(wait: &ValueWait) -> Option<bool> {
     found
 }
 
-/// Whether only a landing may meet `wait`, for the line's gaps: flights in
-/// the line or being landed may write its place, or write it with a value
-/// not known before they land. Not counted as a wait met.
+/// Whether a landing still to come may meet `wait`, for the line's gaps
+/// and the waits it passes: flights in the line or being landed write its
+/// place with a value that meets it, or may write it, their shaders or a
+/// value not known before they land. That holds with
+/// `RAVANA_MET_BY_FLIGHTS=0` too, where a wait a flight's value meets
+/// stands until the flight has landed. Not counted as a wait met.
 pub fn waits_for_landing(wait: &ValueWait) -> bool {
     let line = line();
     if line.items.is_empty() && !line.landing {
@@ -857,7 +860,7 @@ pub fn waits_for_landing(wait: &ValueWait) -> bool {
         Item::Flight(flown) => flown.values.as_slice(),
         Item::Signal(..) | Item::Present(..) => &[],
     });
-    met_in(&line.written, line.in_hand.iter().chain(queued), wait).is_none()
+    met_in(&line.written, line.in_hand.iter().chain(queued), wait) != Some(false)
 }
 
 /// Whether a landing still to come may set the title fence at `fence` to

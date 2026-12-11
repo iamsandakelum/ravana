@@ -5,16 +5,17 @@
 //! has gone; and when nothing is free while a present waits, the oldest
 //! wait is passed by force, as the title would otherwise stand at its
 //! present for ever: at once, or, on a patient line, never while a landing
-//! still to come may meet it and only once the present has stood behind it
-//! for the line's patience with nothing going, as a value the title's
-//! processor stores comes a little later than its present at times and the
-//! console's queue waits for it. A submission takes along what follows it
-//! of its own queue, and, when the work says so, the first entries of
-//! other queues that are free submissions given before the first present
-//! in the line, each queue it took from counted as being done until the
-//! group is, so that a signal or mapping put meanwhile goes behind it. The
-//! rules live here, generic over the work, so that tests can run them on a
-//! kind of work of their own.
+//! still to come may meet it and only once it has stood for the line's
+//! patience, from the first look that found it the oldest with nothing
+//! else free and a present behind it, as the line may come to a wait
+//! before the title's processor stores the value it asks for and the
+//! console's queue waits for that store. A submission takes along what
+//! follows it of its own queue, and, when the work says so, the first
+//! entries of other queues that are free submissions given before the
+//! first present in the line, each queue it took from counted as being
+//! done until the group is, so that a signal or mapping put meanwhile goes
+//! behind it. The rules live here, generic over the work, so that tests
+//! can run them on a kind of work of their own.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -440,10 +441,13 @@ struct State<W> {
     parked: bool,
     /// When the first ask came while it was parked.
     asked_at: Option<Instant>,
-    /// On a patient line, since when a present has stood behind the oldest
-    /// wait with nothing going and no landing to come that may meet it;
-    /// none once a step takes anything out.
-    stuck: Option<Instant>,
+    /// On a patient line, the oldest wait a present stands behind, by its
+    /// number, and since when: the first look that found it the oldest,
+    /// nothing else free and no landing to come that may meet it. Work of
+    /// other queues taken out meanwhile leaves the stand as it is; a
+    /// landing to come that may meet the wait ends it, as does the wait
+    /// taken out.
+    stuck: Option<(u64, Instant)>,
 }
 
 impl<W: LineWork> State<W> {
@@ -620,9 +624,10 @@ pub struct SubmitLine<W> {
     moved: Condvar,
     /// Whether the oldest wait is passed by force when a present waits.
     forcing: bool,
-    /// How long a present stands behind the oldest wait, with nothing
-    /// going and no landing to come that may meet the wait, before the wait
-    /// is passed by force; none passes it at once.
+    /// How long the oldest wait stands with a present behind it, from the
+    /// first look that found nothing else free, no landing to come that
+    /// may meet it then or since, before it is passed by force; none
+    /// passes it at once.
     patience: Option<Duration>,
     /// Whether the serving thread is doing work it found free, from a step
     /// that found some to a look that found nothing more.
@@ -660,13 +665,21 @@ impl<W: LineWork> SubmitLine<W> {
 
     /// The line, patient when given `patience`: the oldest wait is passed
     /// by force never while a landing still to come may meet it, and only
-    /// once a present has stood behind it that long with nothing going;
-    /// none passes it at once whenever nothing is free while a present
-    /// waits.
+    /// once it has stood that long with a present behind it, from the first
+    /// look that found nothing else free, work of other queues going
+    /// meanwhile; none passes it at once whenever nothing is free while a
+    /// present waits.
     #[must_use]
     pub const fn patient(mut self, patience: Option<Duration>) -> Self {
         self.patience = patience;
         self
+    }
+
+    /// How long the oldest wait stands with a present behind it before it
+    /// is passed by force; none at once.
+    #[cfg(test)]
+    pub(crate) const fn patience(&self) -> Option<Duration> {
+        self.patience
     }
 
     /// The line, its serving thread's waits counted when `on`: its time
@@ -1158,10 +1171,11 @@ impl<W: LineWork> SubmitLine<W> {
     /// Whether `oldest`, the oldest head, a wait nothing has met while
     /// nothing else is free and a present waits behind it, is passed by
     /// force now: at once on a line that is not patient; on a patient one
-    /// never while a landing still to come may meet it, the present's stand
-    /// begun anew once that has landed, and else once the present has
-    /// stood for the line's patience with nothing going, its stand begun at
-    /// the first look that found it so.
+    /// never while a landing still to come may meet it, which ends its
+    /// stand, and else once it has stood for the line's patience, its stand
+    /// begun at the first look that found it so and kept while work of
+    /// other queues goes; another wait, the parts of a translation sharing
+    /// its number among them, begins its own once this one is taken out.
     fn passes(&self, oldest: &Head<W::Condition>) -> bool {
         let Some(patience) = self.patience else {
             return true;
@@ -1172,15 +1186,22 @@ impl<W: LineWork> SubmitLine<W> {
             state.stuck = None;
             return false;
         }
-        let since = *state.stuck.get_or_insert_with(Instant::now);
+        let since = match state.stuck {
+            Some((stood, since)) if stood == oldest.number => since,
+            _ => {
+                let now = Instant::now();
+                state.stuck = Some((oldest.number, now));
+                now
+            }
+        };
         since.elapsed() >= patience
     }
 
     /// One step: the first free head is taken out and done, a translation
     /// turned into its parts, a submission joined with what follows it of
     /// its queue and, when it joins other queues, with their first entries
-    /// that are free submissions; whether anything was done. Anything taken
-    /// out ends a present's stand behind the oldest wait.
+    /// that are free submissions; whether anything was done. The wait a
+    /// present stands behind, taken out, met or passed, ends its stand.
     fn step(&self, limit: u64) -> bool {
         let (heads, present_waits) = self.heads(limit);
         let Some((number, forced)) = self.choose(&heads, present_waits) else {
@@ -1200,7 +1221,9 @@ impl<W: LineWork> SubmitLine<W> {
         let Some(entry) = state.entries.remove(index) else {
             return false;
         };
-        state.stuck = None;
+        if state.stuck.is_some_and(|(stood, _)| stood == number) {
+            state.stuck = None;
+        }
         if entry.work.is_placeholder() {
             state.expand_at(index, entry);
             drop(state);

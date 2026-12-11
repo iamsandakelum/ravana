@@ -651,14 +651,15 @@ pub const fn presenting_at(presents: u64, last: u64, now: u64) -> bool {
 /// On a queue on the line it goes behind everything
 /// given before it, in every queue, for the line's thread to give to the
 /// output, the call returning once no more presents than the line allows
-/// are in it; the line passes waits nothing meets itself, once the present
-/// has stood behind one for `RAVANA_WAIT_FORCE_MS`. With the line
-/// off, what the queues hold is released first, forced past waits nothing
-/// meets unless `RAVANA_WAIT_FORCE=0`, as waits are not kept across
-/// frames, and the present goes to the output at once, below flights'
-/// stage 3 once they have all landed. While frame generation runs, the
-/// call ends the frame's render submission for the latency markers and its
-/// return starts the next frame's simulation (`crate::upscale::markers`).
+/// are in it; the line passes waits nothing meets itself, once one has
+/// stood with the present behind it for `RAVANA_WAIT_FORCE_MS`. With the
+/// line off, what the queues hold is released first, forced past waits
+/// nothing meets unless `RAVANA_WAIT_FORCE=0`, as waits are not kept
+/// across frames, and the present goes to the output at once, below
+/// flights' stage 3 once they have all landed. While frame generation
+/// runs, the call ends the frame's render submission for the latency
+/// markers and its return starts the next frame's simulation
+/// (`crate::upscale::markers`).
 ///
 /// # Safety
 ///

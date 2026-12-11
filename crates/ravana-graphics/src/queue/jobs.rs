@@ -95,17 +95,18 @@ static DEPTH: Number = Number::new("RAVANA_SUBMIT_DEPTH");
 /// [`DEPTH`] when unset: about two frames of the title's submissions.
 const DEPTH_DEFAULT: usize = 64;
 
-/// How long, in milliseconds, a present stands behind a queue's wait with
-/// nothing going in the line before the wait is passed by force, a wait a
-/// landing still to come may meet never so: `RAVANA_WAIT_FORCE_MS`, 0 the
-/// oldest wait passed at once whenever nothing is free while a present
-/// waits.
+/// How long, in milliseconds, the oldest wait in the line stands with a
+/// present behind it, from the first look that found nothing else free,
+/// before it is passed by force, work of other queues going meanwhile, a
+/// wait a landing still to come may meet never so: `RAVANA_WAIT_FORCE_MS`,
+/// 0 the oldest wait passed at once whenever nothing is free while a
+/// present waits.
 static WAIT_FORCE_MS: Number = Number::new("RAVANA_WAIT_FORCE_MS");
 
-/// [`WAIT_FORCE_MS`] when unset: about three of the title's frames, far
-/// past the few milliseconds the title's processor takes at times to store
-/// a value its frame's lists wait for after their present, and short
-/// enough that a wait nothing will ever meet stops no more than a hitch.
+/// [`WAIT_FORCE_MS`] when unset: three of the title's frames at 30 a
+/// second, for the title's processor to store a value its frame's lists
+/// wait for where the line came to the wait first, and short enough that
+/// a wait nothing will ever meet stops the picture no longer than a hitch.
 const WAIT_FORCE_MS_DEFAULT: u64 = 100;
 
 /// How long a present stands behind a wait before it is passed by force,
@@ -812,13 +813,13 @@ fn passed_by_force(work: &Work, held: Option<std::time::Duration>) {
     match work {
         Work::Fence { fence, value, .. } => {
             let reached = fence.value();
-            tracing::warn!(target: "d3d12", forced, wanted = value, reached, held_ms = format_args!("{held_ms:.1}"), "the line passed a queue's wait at a present: nothing had brought its fence to the value");
+            tracing::warn!(target: "d3d12", forced, wanted = value, reached, queue_held_ms = format_args!("{held_ms:.1}"), "the line passed a queue's wait at a present: nothing had brought its fence to the value");
         }
         Work::Memory { wait, .. } => {
             let there = wait
                 .value_now()
                 .map_or_else(|| String::from("unreadable"), |value| value.to_string());
-            tracing::warn!(target: "d3d12", forced, address = format_args!("{:#x}", wait.address), wanted = wait.reference, %there, held_ms = format_args!("{held_ms:.1}"), "the line passed a queue's wait at a present: memory never held the value");
+            tracing::warn!(target: "d3d12", forced, address = format_args!("{:#x}", wait.address), wanted = wait.reference, %there, queue_held_ms = format_args!("{held_ms:.1}"), "the line passed a queue's wait at a present: memory never held the value");
         }
         Work::Run(_)
         | Work::Joined { .. }
