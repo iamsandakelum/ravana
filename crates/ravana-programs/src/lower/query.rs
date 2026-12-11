@@ -479,12 +479,9 @@ impl Attempt<'_> {
         let join = self.out.module.block();
         self.out.module.branch(start, valid, trace, join);
         self.current = trace;
-        let flags = query_flags(query.walk, walk.flags, self.switches.opaque_rays);
-        let made = self.allocate_query(made_flags(
-            query.walk,
-            walk.flags,
-            self.switches.opaque_rays,
-        ));
+        let (opaque, see_through) = (self.switches.opaque_rays, self.switches.see_through);
+        let flags = query_flags(query.walk, walk.flags, opaque, see_through);
+        let made = self.allocate_query(made_flags(query.walk, walk.flags, opaque, see_through));
         self.trace_ray(made, flags, &ray);
         let entered = self.current;
         self.out.module.jump(entered, walking);
@@ -634,12 +631,9 @@ impl Attempt<'_> {
     fn trace_step(&mut self, op: &Op, query: QueryOp, walk: &Walk) -> Result<(), &'static str> {
         let guard = self.guard()?;
         let ray = self.walk_ray(op, query, walk)?;
-        let flags = query_flags(query.walk, walk.flags, self.switches.opaque_rays);
-        let made = self.allocate_query(made_flags(
-            query.walk,
-            walk.flags,
-            self.switches.opaque_rays,
-        ));
+        let (opaque, see_through) = (self.switches.opaque_rays, self.switches.see_through);
+        let flags = query_flags(query.walk, walk.flags, opaque, see_through);
+        let made = self.allocate_query(made_flags(query.walk, walk.flags, opaque, see_through));
         let valid = self.ray_valid(&ray);
         let traced = match guard {
             Some(guard) => self.binary(Binary::And, guard, valid),

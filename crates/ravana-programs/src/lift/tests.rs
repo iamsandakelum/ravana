@@ -2,12 +2,17 @@
 
 use super::checks::meanings;
 use super::query::{LANE_VIEW, QueryOp, Step};
-use super::table::{OPAQUE, ROOTED, TABLE};
+use super::table::{OPAQUE, ROOTED, SEE_THROUGH, TABLE};
 use super::{
-    CULL_NON_OPAQUE, FORCE_NON_OPAQUE, FORCE_OPAQUE, Meaning, OPACITY, STRUCTURE_VIEWS, key, keys,
-    listed, made_flags, pair_view, program_views, query_flags, vector, view_slot, walk,
+    CULL_BACK_FACING_TRIANGLES, CULL_FRONT_FACING_TRIANGLES, CULL_NON_OPAQUE, FORCE_NON_OPAQUE,
+    FORCE_OPAQUE, Lift, Lifted, Meaning, OPACITY, SKIP_PROCEDURAL_PRIMITIVES, STRUCTURE_VIEWS,
+    SeeThrough, key, keys, listed, made_flags, pair_view, program_views, query_flags, vector,
+    view_slot, walk,
 };
+use crate::emit::switches::{LadderSwitches, host_float};
+use crate::emit::translate::{Options, translate_lifted};
 use crate::isa::effects::Register;
+use crate::lower::options::{HostFacts, LowerSwitches};
 
 /// Every listed walk gives what its query can give, and each pair names
 /// the other.
@@ -225,10 +230,10 @@ fn candidate_steps_write_body_scalars() {
 const CULL_OPAQUE: u32 = 0x40;
 
 /// The queries of the programs whose walks of candidates not opaque hang
-/// the card take every triangle as opaque with the switch on, never with
-/// a second flag of opacity, a query that culls triangles not opaque
-/// keeping its own; every other query, and every query with the switch
-/// off, keeps its walk's flags.
+/// the card take every triangle as opaque with the switch on and no
+/// program skipping them, never with a second flag of opacity, a query
+/// that culls triangles not opaque keeping its own; every other query,
+/// and every query with the switch off, keeps its walk's flags.
 #[test]
 fn opaque_queries_take_one_flag_of_opacity() {
     let opacity = FORCE_OPAQUE | FORCE_NON_OPAQUE | CULL_OPAQUE | CULL_NON_OPAQUE;
@@ -237,8 +242,11 @@ fn opaque_queries_take_one_flag_of_opacity() {
     for listed in TABLE {
         let named = OPAQUE.contains(&listed.key);
         for held in listed.walks {
-            let flags = query_flags(ordinal, held.flags, true);
-            assert_eq!(query_flags(ordinal, held.flags, false), held.flags);
+            let flags = query_flags(ordinal, held.flags, true, SeeThrough::NONE);
+            assert_eq!(
+                query_flags(ordinal, held.flags, false, SeeThrough::NONE),
+                held.flags
+            );
             assert!((flags & opacity).count_ones() <= 1, "{:016x}", listed.key);
             if named && held.flags & CULL_NON_OPAQUE == 0 {
                 assert_eq!(flags, (held.flags & !FORCE_NON_OPAQUE) | FORCE_OPAQUE);
@@ -252,6 +260,141 @@ fn opaque_queries_take_one_flag_of_opacity() {
     assert!(forced > 0);
     for key in OPAQUE {
         assert!(listed(*key), "{key:016x}");
+    }
+}
+
+/// The ray flag that skips triangles, which no listed walk takes.
+const SKIP_TRIANGLES: u32 = 0x100;
+
+/// Whether D3D12 takes `flags` for a query: at most one flag of a
+/// triangle's opacity, one of culling either face and skipping triangles,
+/// and one of skipping triangles and skipping procedural primitives.
+fn d3d12_takes(flags: u32) -> bool {
+    let faces = CULL_BACK_FACING_TRIANGLES | CULL_FRONT_FACING_TRIANGLES | SKIP_TRIANGLES;
+    let skips = SKIP_TRIANGLES | SKIP_PROCEDURAL_PRIMITIVES;
+    [OPACITY, faces, skips]
+        .iter()
+        .all(|&group| (flags & group).count_ones() <= 1)
+}
+
+/// With the opaque switch on, the walks with a body of the programs the
+/// see-through switch holds by default skip the triangles not opaque, each
+/// keeping its other flags, its culling of faces among them, with no flag
+/// taking every triangle as opaque; their walks without a body, which
+/// split their candidates by facing, still take every triangle as opaque,
+/// and every walk of another program traces as with no program held. With
+/// the opaque switch off every walk keeps its flags. D3D12 takes every
+/// query's flags, and a walk not taking each lane's flags makes its query
+/// with the flags it traces with.
+#[test]
+fn see_through_walks_skip_triangles_not_opaque() {
+    let held = SeeThrough::default();
+    let (mut ordinal, mut skipping, mut split) = (0_u32, Vec::new(), 0);
+    for listed in TABLE {
+        let named = SEE_THROUGH.contains(&listed.key);
+        for walked in listed.walks {
+            let flags = query_flags(ordinal, walked.flags, true, held);
+            let forced = query_flags(ordinal, walked.flags, true, SeeThrough::NONE);
+            let off = query_flags(ordinal, walked.flags, false, held);
+            assert_eq!(off, walked.flags, "{:016x}", listed.key);
+            assert!(d3d12_takes(flags), "{:016x}: {flags:#x}", listed.key);
+            if walked.lane_flags.is_none() {
+                assert_eq!(made_flags(ordinal, walked.flags, true, held), flags);
+            }
+            match (named, walked.body.is_some()) {
+                (true, true) => {
+                    assert_eq!(flags, (walked.flags & !OPACITY) | CULL_NON_OPAQUE);
+                    assert_eq!(flags & !OPACITY, walked.flags & !OPACITY);
+                    assert_eq!(flags & FORCE_OPAQUE, 0);
+                    assert_eq!(forced & FORCE_OPAQUE, FORCE_OPAQUE);
+                    skipping.push(listed.key);
+                }
+                (true, false) => {
+                    assert_eq!(flags, forced);
+                    assert_eq!(flags & FORCE_OPAQUE, FORCE_OPAQUE);
+                    assert!(walked.front_distance().is_some());
+                    split += 1;
+                }
+                (false, _) => assert_eq!(flags, forced, "{:016x}", listed.key),
+            }
+            ordinal += 1;
+        }
+    }
+    for key in SEE_THROUGH {
+        assert!(OPAQUE.contains(key) && skipping.contains(key), "{key:016x}");
+    }
+    assert_eq!((skipping.len(), split), (12, 2));
+}
+
+/// The see-through switch unset holds its default programs; set, the
+/// programs of the opaque list whose keys it names, 16 hex digits each,
+/// commas between, case and spaces around each aside, other words and the
+/// keys of programs off that list left out, so `0` holds none.
+#[test]
+fn see_through_reads_program_keys() {
+    assert_eq!(SeeThrough::parse(None), SeeThrough::default());
+    for key in OPAQUE {
+        let held = SeeThrough::default().holds(*key);
+        assert_eq!(held, SEE_THROUGH.contains(key), "{key:016x}");
+    }
+    let probe_shadows = 0xf607_780a_a8e5_02d0;
+    assert!(listed(probe_shadows) && !OPAQUE.contains(&probe_shadows));
+    for text in ["0", "", "none", "1", "41d943415588", "f607780aa8e502d0"] {
+        assert_eq!(SeeThrough::parse(Some(text)), SeeThrough::NONE, "{text}");
+    }
+    let named = SeeThrough::parse(Some(
+        " 41D9434155880E8A ,other,f22a76fcb967ee59,f607780aa8e502d0",
+    ));
+    let (reflections, probes) = (0x41d9_4341_5588_0e8a, 0xf22a_76fc_b967_ee59);
+    assert_eq!(named, SeeThrough::of([reflections, probes]));
+    assert!(named.holds(reflections) && named.holds(probes));
+    assert!(!named.holds(0x6d7f_e774_5ab9_c6d8) && !named.holds(probe_shadows));
+}
+
+/// The programs the see-through switch holds by default, read from the
+/// game's archive and translated for a card of 32-lane waves, lift every
+/// walk and lower to programs the validator takes, with the switch's
+/// default and with it at `0`, the two differing; skipped without
+/// `RAVANA_GAME_DIR`.
+#[test]
+fn see_through_programs_lift_and_validate() {
+    let Some(archive) = crate::pack::tests::game_archive() else {
+        return;
+    };
+    let found: std::collections::BTreeMap<u64, Vec<u8>> = crate::archive::records(&archive)
+        .filter_map(|record| record.unpack().ok())
+        .map(|data| (key(&data), data))
+        .filter(|(short, _)| SEE_THROUGH.contains(short))
+        .collect();
+    assert_eq!(found.len(), SEE_THROUGH.len());
+    let host = HostFacts {
+        float_forms: host_float(None),
+        widest_wave: 32,
+        ..HostFacts::default()
+    };
+    for (short, data) in found {
+        let walks = TABLE
+            .iter()
+            .find(|entry| entry.key == short)
+            .map(|entry| u32::try_from(entry.walks.len()).unwrap());
+        let made = |see_through| {
+            let options = Options {
+                host,
+                switches: LowerSwitches {
+                    see_through,
+                    ..LowerSwitches::default()
+                },
+                ladder: LadderSwitches::default(),
+            };
+            let program = translate_lifted(&data, &options, Lift::On).0.unwrap();
+            assert_eq!(program.lift, walks.map(Lifted::Walks), "{short:016x}");
+            crate::dxil::tests::signed(&program.finished.container)
+        };
+        assert_ne!(
+            made(SeeThrough::default()),
+            made(SeeThrough::NONE),
+            "{short:016x}"
+        );
     }
 }
 
@@ -323,8 +466,8 @@ fn lane_flags_are_read_with_the_ray() {
     let mut taken = 0;
     for listed in TABLE {
         for held in listed.walks {
-            let made = made_flags(ordinal, held.flags, true);
-            let traced = query_flags(ordinal, held.flags, true);
+            let made = made_flags(ordinal, held.flags, true, SeeThrough::default());
+            let traced = query_flags(ordinal, held.flags, true, SeeThrough::default());
             if let Some(vgpr) = held.lane_flags {
                 taken += 1;
                 assert_eq!(made, traced & !OPACITY);

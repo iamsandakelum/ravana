@@ -4513,7 +4513,8 @@ const SCREEN_PROBE_RAYS_NARROW_NEAR: Listed = Listed {
 /// cache's gathers and the sun's distant shadows. While
 /// `RAVANA_RT_OPAQUE` is on, their queries take every triangle as opaque,
 /// so alpha-tested casters such as leaves and fences stop their rays
-/// whole.
+/// whole, but for the walks with a body of the programs
+/// `RAVANA_RT_SEE_THROUGH` lists, which skip those triangles instead.
 pub(super) const OPAQUE: &[u64] = &[
     0xf22a_76fc_b967_ee59,
     0x6d7f_e774_5ab9_c6d8,
@@ -4526,6 +4527,17 @@ pub(super) const OPAQUE: &[u64] = &[
     0xafee_a48b_bb99_13ad,
     0x41d9_4341_5588_0e8a,
     0x9ac4_b1d1_24bf_5473,
+];
+
+/// The programs of [`OPAQUE`] whose walks with a body skip the triangles
+/// not opaque in place of taking every triangle as opaque while
+/// `RAVANA_RT_SEE_THROUGH` is unset: the grid gather that lights
+/// see-through surfaces and the reflections' two traced V-buffers, so a
+/// pane of glass stops none of the rays that light it or that it reflects.
+pub(super) const SEE_THROUGH: &[u64] = &[
+    0x36f0_4a4e_d0ad_1d9b,
+    0x41d9_4341_5588_0e8a,
+    0x6d7f_e774_5ab9_c6d8,
 ];
 
 /// The listed programs whose walks start at a root made constant while
