@@ -19,7 +19,8 @@
 //! detail into each other, runs of indirect executions of one pipeline
 //! recorded as one, the readout of the game's interface composite, what a
 //! PC list was given last of the bind state, so a bind sends only what
-//! changed, the barrier the title leaves out before its exposure
+//! changed, the staged slots a list readied, so it readies each once, the
+//! barrier the title leaves out before its exposure
 //! histogram's sums, and, for diagnosis, a full barrier before the title's
 //! calls and a count of the null views programs read.
 
@@ -55,6 +56,7 @@ pub mod quad_mask;
 pub mod run;
 pub mod runs;
 pub mod scratch;
+pub mod seen;
 pub mod sent;
 pub mod shader_events;
 pub mod stamps;

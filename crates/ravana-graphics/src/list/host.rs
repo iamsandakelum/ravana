@@ -480,6 +480,9 @@ pub struct HostList {
     /// The tables it read through lists and the words of its calls' lists,
     /// until it is reset.
     pub listed: crate::draw::lists::Listed,
+    /// The staged slots it readied, until it is reset,
+    /// `RAVANA_STAGED_SEEN`.
+    pub seen: crate::draw::seen::Seen,
     /// The copies of title memory its binds found by address, kept until
     /// it is reset or the table's answers move, `RAVANA_FIND_MEMO`.
     found: crate::list::found::Found,
@@ -927,6 +930,7 @@ impl HostList {
             tables: crate::draw::tables::FreshTables::default(),
             live: crate::descriptor::staged::Live::default(),
             listed: crate::draw::lists::Listed::default(),
+            seen: crate::draw::seen::Seen::default(),
             found: crate::list::found::Found::default(),
             backlog: None,
             readied: crate::draw::tables::Readied::default(),
@@ -2058,6 +2062,45 @@ impl HostList {
         true
     }
 
+    /// Notes again, among the buffer objects its commands read with a write
+    /// lock open, those of the objects the views of its readied staged
+    /// slots read whose lock is open now, when a write lock opened on such
+    /// an object since it last looked, as readying those views again would
+    /// note them, `RAVANA_STAGED_SEEN`. One load of a counter when none
+    /// opened.
+    pub fn seen_opened(&mut self) {
+        let Some(objects) = self.seen.opened_since(memory::uploaded::opened()) else {
+            return;
+        };
+        for object in objects {
+            if object.in_class()
+                && object.lock_open()
+                && !self
+                    .open_uses
+                    .iter()
+                    .any(|known| Arc::ptr_eq(known, object))
+            {
+                memory::uploaded::used_open();
+                self.open_uses.push(Arc::clone(object));
+            }
+        }
+    }
+
+    /// What its asks of title memory hold of `copy` now: its steps, the
+    /// range the step bringing `copy` up to date reaches since the last
+    /// title copy, and the ranges its shaders write, for a check that a
+    /// readying asked nothing new.
+    pub fn asks_of(&self, copy: &memory::copy::Copy) -> (usize, Option<(u64, u64)>, usize) {
+        let range =
+            self.refreshing
+                .get(&copy.serial())
+                .and_then(|&index| match self.steps.get(index) {
+                    Some(Step::Refresh { from, to, .. }) => Some((*from, *to)),
+                    _ => None,
+                });
+        (self.steps.len(), range, self.declared.len())
+    }
+
     /// Notes the value of the submit fence the submission it goes in was
     /// given, and counts the scratch slots it holds as held on the card,
     /// which takers short of slots may wait for.
@@ -2727,6 +2770,7 @@ impl HostList {
         self.tables.reset();
         self.live.end();
         self.listed.reset();
+        self.seen.clear();
         self.found.clear();
         self.readied.clear();
         self.moves = self.moves.wrapping_add(1);

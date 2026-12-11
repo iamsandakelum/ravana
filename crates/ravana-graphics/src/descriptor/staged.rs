@@ -24,7 +24,11 @@
 //! not make the slot again. With `RAVANA_STAGED_READY=1`, off by default, a list
 //! readies a record whose staged view its front holds from what the view
 //! kept, the view its record names and what it shows, rather than decode
-//! the record and look the texture's copy up again. A view that stands no
+//! the record and look the texture's copy up again. With
+//! `RAVANA_STAGED_SEEN`, on unless 0, a list readies a staged slot it named
+//! from the view made into it, which the slot shows while the list is
+//! live, and only once while what keeps it ready stands, as
+//! `crate::draw::seen` keeps it. A view that stands no
 //! more leaves the index and the front first and then waits, its slot and what it shows with it,
 //! until every list that may have named it has ended: a list is live from
 //! its first ask,
@@ -444,6 +448,39 @@ impl Kept {
     }
 }
 
+/// The view made into a staged slot a list named while live, read where it
+/// lies with no count taken, as [`Region::named`] finds it: it stays while
+/// the list stays live.
+#[derive(Debug, Clone, Copy)]
+pub struct Named {
+    /// The view.
+    entry: std::ptr::NonNull<Entry>,
+}
+
+/// What the view made into a staged slot is: whether it is a constant view,
+/// the view its record names (none for a constant view), what it shows,
+/// and the title memory it reads, as address and bytes, 0 bytes for none.
+pub type NamedParts<'a> = (bool, Option<&'a TitleView>, Option<&'a Held>, (u64, u64));
+
+impl Named {
+    /// What the view is.
+    ///
+    /// # Safety
+    ///
+    /// The list that named the slot is live still, as it is all through
+    /// readying a table: only its reset, or the card having run it, ends
+    /// it.
+    pub unsafe fn parts<'a>(self) -> NamedParts<'a> {
+        let entry = unsafe { self.entry.as_ref() };
+        (
+            entry.at != 0,
+            entry.view.as_ref(),
+            entry.held.as_ref(),
+            entry.span,
+        )
+    }
+}
+
 /// Why staged views end, for the line's counts.
 #[derive(Debug, Clone, Copy)]
 enum End {
@@ -490,6 +527,48 @@ struct Free {
     next: u32,
 }
 
+/// A region's slots: those free, and for each the view made into it, put
+/// as the view is made and taken away as the slot goes back, so a list
+/// that named the slot while live reads there the view the slot shows.
+#[derive(Debug)]
+struct Slots {
+    /// The region's first slot, a slot of the heap.
+    first: u32,
+    /// The free slots.
+    free: Mutex<Free>,
+    /// The view made into each slot, from the first; null for none.
+    views: Box<[AtomicPtr<Entry>]>,
+}
+
+impl Slots {
+    /// The place of the view made into heap slot `slot`; none for a slot
+    /// outside the region.
+    fn view_of(&self, slot: u32) -> Option<&AtomicPtr<Entry>> {
+        let within = usize::try_from(slot.checked_sub(self.first)?).ok()?;
+        self.views.get(within)
+    }
+
+    /// Notes `entry` as the view made into its slot.
+    fn name(&self, entry: &Arc<Entry>) {
+        if let Some(place) = self.view_of(entry.slot) {
+            place.store(Arc::as_ptr(entry).cast_mut(), Ordering::Release);
+        }
+    }
+
+    /// Gives the slot of `entry` back, the view taken away from it first.
+    fn give_back(&self, entry: &Entry) {
+        if let Some(place) = self.view_of(entry.slot) {
+            let _ = place.compare_exchange(
+                std::ptr::from_ref(entry).cast_mut(),
+                std::ptr::null_mut(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        locked(&self.free).given.push(entry.slot);
+    }
+}
+
 /// A view that ended, waiting for the lists that may have named it or read
 /// it through the front: the view, whose slot goes back to its region's
 /// free slots when this is dropped, and what it showed with the view.
@@ -497,15 +576,15 @@ struct Free {
 struct Ended {
     /// The view.
     entry: Arc<Entry>,
-    /// Its region's free slots.
-    free: Arc<Mutex<Free>>,
+    /// Its region's slots.
+    slots: Arc<Slots>,
 }
 
 impl Drop for Ended {
     /// Gives the view's slot back to its region; what it showed goes with
     /// the view.
     fn drop(&mut self) {
-        locked(&self.free).given.push(self.entry.slot);
+        self.slots.give_back(&self.entry);
         WAITING.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -549,7 +628,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// How many kinds of count the line takes.
-const KINDS: usize = 19;
+const KINDS: usize = 21;
 
 /// Views made, found, ended, found standing no more, checked and found by a
 /// check to differ, since the line, by [`MADE`], [`FOUND`], [`ENDED`],
@@ -626,6 +705,25 @@ const FOR_MIRRORED: usize = 17;
 
 /// Where [`COUNTS`] counts records lists readied from their staged views.
 const READIED: usize = 18;
+
+/// Where [`COUNTS`] counts staged slots lists readied from the views made
+/// into them, `RAVANA_STAGED_SEEN`.
+const FROM_SLOTS: usize = 19;
+
+/// Where [`COUNTS`] counts staged slots a list found readied whose
+/// readying again asked something new, `RAVANA_STAGED_SEEN_CHECK`.
+const SLOTS_DIFFERED: usize = 20;
+
+/// Counts a staged slot a list readied from the view made into it.
+pub fn readied_from_slot() {
+    count(FROM_SLOTS);
+}
+
+/// Counts a staged slot a list found readied whose readying again asked
+/// something new.
+pub fn slot_differed() {
+    count_now(SLOTS_DIFFERED);
+}
 
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -733,7 +831,8 @@ impl Drop for Live {
 
 /// The staged region of a view heap: its first slot and its slots, the
 /// index of its views by record in shards, the front its standing views are
-/// found through with no lock, and its free slots.
+/// found through with no lock, its slots free and made with the view made
+/// into each, its order of lists, and its number among the regions.
 #[derive(Debug)]
 pub struct Region {
     /// Its first slot, a slot of the heap.
@@ -747,11 +846,16 @@ pub struct Region {
     /// the view waits for the lists, so a list that reads it after it began
     /// reads a view that waits for it.
     front: Box<[AtomicPtr<Entry>]>,
-    /// Its free slots.
-    free: Arc<Mutex<Free>>,
+    /// Its slots, free and made.
+    slots: Arc<Slots>,
     /// Its order of lists.
     order: Arc<Mutex<Order>>,
+    /// Its number among the regions ever made, none shared.
+    id: u64,
 }
+
+/// The regions made so far.
+static REGIONS_MADE: AtomicU64 = AtomicU64::new(0);
 
 impl Region {
     /// A region of `count` slots from heap slot `first`, all free.
@@ -765,14 +869,47 @@ impl Region {
             front: (0..FRONT)
                 .map(|_| AtomicPtr::new(std::ptr::null_mut()))
                 .collect(),
-            free: Arc::new(Mutex::new(Free::default())),
+            slots: Arc::new(Slots {
+                first,
+                free: Mutex::new(Free::default()),
+                views: (0..count)
+                    .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+                    .collect(),
+            }),
             order: Arc::new(Mutex::new(Order::default())),
+            id: REGIONS_MADE.fetch_add(1, Ordering::Relaxed) + 1,
         }
     }
 
     /// Its first slot and its slots.
     pub fn span(&self) -> (u32, u32) {
         (self.first, self.count)
+    }
+
+    /// Its number among the regions ever made, none shared.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The serial `live` has in its order, where it is live there.
+    pub fn serial(&self, live: &Live) -> Option<u64> {
+        live.places
+            .iter()
+            .find(|(known, _)| Arc::ptr_eq(known, &self.order))
+            .map(|&(_, serial)| serial)
+    }
+
+    /// The view made into heap slot `slot`, for the list whose place in the
+    /// order is `live`, which named the slot while live, to ready from:
+    /// none where the list is not live in the order or no view is made into
+    /// the slot. Read with no lock, it stays while the list stays live, as
+    /// a view that ends waits for every list live then.
+    pub fn named(&self, slot: u32, live: &Live) -> Option<Named> {
+        if !live.live_in(&self.order) {
+            return None;
+        }
+        let seen = self.slots.view_of(slot)?.load(Ordering::Acquire);
+        std::ptr::NonNull::new(seen).map(|entry| Named { entry })
     }
 
     /// Whether heap slot `slot` is one of its slots.
@@ -808,7 +945,7 @@ impl Region {
 
     /// A free slot, taken; none when every slot is taken or waits.
     fn take_free(&self) -> Option<u32> {
-        let mut free = locked(&self.free);
+        let mut free = locked(&self.slots.free);
         if let Some(slot) = free.given.pop() {
             return Some(slot);
         }
@@ -897,7 +1034,7 @@ impl Region {
         self.end(stale, End::Stale);
         let slot = self.take_free()?;
         let Some((held, true, span, view)) = make(slot) else {
-            locked(&self.free).given.push(slot);
+            locked(&self.slots.free).given.push(slot);
             return None;
         };
         let answers = (at != 0 || matches!(held, Some(Held::Memory(_)))).then_some(answers);
@@ -913,6 +1050,7 @@ impl Region {
             view,
             used: AtomicU64::new(frame),
         });
+        self.slots.name(&entry);
         let raced = match locked(self.shard(key)).entry(key) {
             std::collections::hash_map::Entry::Occupied(_) => Some(entry),
             std::collections::hash_map::Entry::Vacant(vacant) => {
@@ -949,7 +1087,7 @@ impl Region {
                     stamp,
                     Ended {
                         entry,
-                        free: Arc::clone(&self.free),
+                        slots: Arc::clone(&self.slots),
                     },
                 ));
             }
@@ -1159,7 +1297,7 @@ fn speak(frames: u64, _long: bool) {
         ("holding", ENDED_HOLDING),
         ("raced", ENDED_RACED),
     ]);
-    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, and the records readied from their staged views (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY)");
+    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), from_slots = per(counts[FROM_SLOTS]), slots_differed = counts[SLOTS_DIFFERED], by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), seen = crate::draw::seen::on(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, the records readied from their staged views, the staged slots lists readied from the views made into them, and those a check found readied with work left in the second (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY, RAVANA_STAGED_SEEN, RAVANA_STAGED_SEEN_CHECK)");
 }
 
 #[cfg(test)]

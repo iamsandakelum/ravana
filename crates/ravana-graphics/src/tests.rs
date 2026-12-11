@@ -43,6 +43,7 @@ mod root_views;
 mod rounds;
 mod samplers;
 mod scratch;
+mod seen;
 mod standin;
 mod starts;
 mod steps;

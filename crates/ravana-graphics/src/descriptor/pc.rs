@@ -2035,6 +2035,55 @@ pub fn readable_kept(
     }
 }
 
+/// Makes the buffer view `view` of a staged slot readable by the commands
+/// of `list` from what the slot shows, `copy`, which it shows while the
+/// list is live: the view's own bytes of `span`, the title memory it
+/// reads, asked up to date in that copy, and declared written there when
+/// it is an unordered view a storing stage reads, as [`readable_decoded`]
+/// has for its record while the view stands, with no lookup and no check
+/// that it stands, as the card reads the copy the slot shows whatever
+/// moved since. A described resource or unordered view of a buffer and a
+/// placed view of buffer memory are readied so. Returns whether the view
+/// is an unordered one; none for any other view, which the caller readies
+/// from its record.
+pub fn readable_staged(
+    list: &mut HostList,
+    view: &TitleView,
+    (copy, span): (&Arc<crate::memory::copy::Copy>, (u64, u64)),
+    stores: bool,
+) -> Option<bool> {
+    let (words, unordered) = match view {
+        &TitleView::Resource {
+            description: Some(words),
+            ..
+        } => (words, false),
+        &TitleView::Unordered {
+            description: Some(words),
+            ..
+        } => (words, true),
+        TitleView::Placed {
+            unordered,
+            resource,
+            view,
+        } if resource[0] == 1 => {
+            let mut words = [0_u32; 10];
+            words.copy_from_slice(&view[..10]);
+            (words, *unordered)
+        }
+        _ => return None,
+    };
+    if span.1 == 0 || words[1] != 1 {
+        return None;
+    }
+    let (from, length) = view_bytes(span, Some(&words), unordered);
+    copy.touch(crate::resource::room::now_ms(), crate::queue::presents());
+    list.refresh(copy, from, length);
+    if unordered && stores {
+        list.declare_written(copy, from, length);
+    }
+    Some(unordered)
+}
+
 /// The title memory a buffer view reads, as address and bytes: the range
 /// [`readable_decoded`] asks to bring up to date for `view`. That is a
 /// constant view's range, a placed buffer view's address and width, or the

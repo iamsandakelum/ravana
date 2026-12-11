@@ -25,7 +25,9 @@
 //! while a move of the memory table's answers over other memory and an
 //! event making slots again come every ten calls, as play brings such
 //! moves, with views readied once standing on what they rest on alone,
-//! `RAVANA_READY_STANDS`, and without.
+//! `RAVANA_READY_STANDS`, and staged slots readied once a list from the
+//! views made into them, `RAVANA_STAGED_SEEN`, with the first alone and
+//! with neither.
 
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
@@ -605,6 +607,9 @@ struct Ways {
     /// With main's newer ways, views readied once standing on what they
     /// rest on alone, `RAVANA_READY_STANDS`.
     stands: bool,
+    /// With main's newer ways, staged slots readied once a list from the
+    /// views made into them, `RAVANA_STAGED_SEEN`.
+    seen: bool,
     /// A move of the memory table's answers over other memory and an event
     /// making slots again every [`CHURN`] calls, outside the time binding
     /// takes.
@@ -624,6 +629,7 @@ impl Ways {
         lists: false,
         front: true,
         stands: true,
+        seen: true,
         churn: false,
     };
 
@@ -639,6 +645,7 @@ impl Ways {
         lists: false,
         front: true,
         stands: false,
+        seen: false,
         churn: false,
     };
 
@@ -666,18 +673,31 @@ impl Ways {
         crate::memory::table::BY_REGION_TESTED.set((self.lists, false));
         crate::descriptor::staged::FRONT_TESTED.set(self.front);
         crate::draw::tables::STANDS_TESTED.set(self.lists && self.stands);
+        crate::draw::seen::TESTED.set((self.lists && self.seen, false));
     }
 
     /// What the ways are called on the bench's lines.
     fn told(self) -> &'static str {
         if self.lists {
-            return match (self.front, self.stands, self.churn) {
+            return match (self.front, self.stands, self.seen, self.churn) {
                 (false, ..) => "as main binds, views looked up under their shards' locks",
-                (true, true, false) => "as main binds",
-                (true, false, false) => "as main binds, readied views not standing alone",
-                (true, true, true) => "as main binds, memory and slots moving",
-                (true, false, true) => {
+                (true, true, true, false) => "as main binds",
+                (true, true, false, false) => {
+                    "as main binds, staged slots readied as their records"
+                }
+                (true, false, true, false) => "as main binds, readied views not standing alone",
+                (true, false, false, false) => {
+                    "as main binds, readied views not standing alone, staged slots readied as their records"
+                }
+                (true, true, true, true) => "as main binds, memory and slots moving",
+                (true, true, false, true) => {
+                    "as main binds, memory and slots moving, staged slots readied as their records"
+                }
+                (true, false, true, true) => {
                     "as main binds, memory and slots moving, readied views not standing alone"
+                }
+                (true, false, false, true) => {
+                    "as main binds, memory and slots moving, readied views not standing alone, staged slots readied as their records"
                 }
             };
         }
@@ -861,6 +881,21 @@ fn parts(calls: usize) -> Option<String> {
     Some(told.join(" "))
 }
 
+/// The line of the staged slots readied from the views made into them a
+/// call, `readied` over `calls` calls, `name`.
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a bench's counts are far below 2^52"
+)]
+fn tell_seen(name: &str, readied: u64, calls: usize) {
+    let calls = f64::from(u32::try_from(calls).unwrap_or(u32::MAX));
+    println!(
+        "staged slots readied from their views, {name}: {:.2} a call",
+        readied as f64 / calls
+    );
+}
+
 /// The line of `frames`' microseconds a call, `name`.
 #[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
 fn tell(name: &str, frames: &[f64], calls: usize) {
@@ -1016,8 +1051,9 @@ fn binds_frames_through_lists() {
 /// ring as large as the card's view heap, the tables filled past its
 /// mirrored slots, while a move of the memory table's answers over other
 /// memory and an event making slots again come every [`CHURN`] calls, with
-/// views readied once standing on what they rest on alone and without, on
-/// one thread and then on [`THREADS`] threads at once.
+/// views readied once standing on what they rest on alone and staged slots
+/// readied once a list from their views, with the first alone and with
+/// neither, on one thread and then on [`THREADS`] threads at once.
 #[test]
 #[ignore = "a bench: run with --ignored --nocapture, in release"]
 fn binds_through_lists_while_memory_and_slots_move() {
@@ -1042,7 +1078,12 @@ fn binds_through_lists_while_memory_and_slots_move() {
     let alone = [
         moving,
         Ways {
+            seen: false,
+            ..moving
+        },
+        Ways {
             stands: false,
+            seen: false,
             ..moving
         },
     ];
@@ -1060,11 +1101,15 @@ fn binds_through_lists_while_memory_and_slots_move() {
                     CALLS * FRAMES * THREADS,
                 );
             } else {
+                crate::draw::seen::COUNTED_TESTED.set([0; 3]);
+                let name = format!("all three tables, {}", ways.told());
                 tell(
-                    &format!("all three tables, {}", ways.told()),
+                    &name,
                     &bind_frames(host, &scene, (&made, ways), span),
                     CALLS * FRAMES,
                 );
+                let counted = crate::draw::seen::COUNTED_TESTED.get();
+                tell_seen(&name, counted[crate::draw::seen::READIED], CALLS * FRAMES);
             }
         }
     }
