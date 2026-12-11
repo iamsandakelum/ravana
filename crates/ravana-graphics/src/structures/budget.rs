@@ -8,7 +8,13 @@
 //! updates counted as updates only where a structure built for updates
 //! stands at their source; a bottom level past what is left waits, unless
 //! no bottom level went yet that frame, when one of up to 250 ms goes alone;
-//! one past 250 ms is never built, refused. With
+//! one past 250 ms is never built, refused. Such an update goes at its call
+//! unless `RAVANA_RT_UPDATES_AT_CALL=0`, whatever is left of the share and
+//! whatever waits, counted, as top levels go: in place, where it takes no
+//! memory, or where the memory bound leaves room. Held, an update left
+//! every top level naming its structure as it stood, so a moving character
+//! or vehicle stayed where it was in every traced ray while builds waited,
+//! for up to 30 frames and more. With
 //! `RAVANA_RT_COST_BUDGET=0` a frame gives instead at most
 //! `RAVANA_RT_BUILDS_PER_FRAME` builds and rehydrates of bottom levels,
 //! 256 unless set, with at most 64 MiB of the indices and positions they
@@ -61,6 +67,11 @@ static COSTED: Flag = Flag::new("RAVANA_RT_COST_BUDGET", Rule::OnUnlessZero);
 /// before the rest: `RAVANA_RT_WANTED_FIRST`, on unless 0.
 static WANTED_FIRST: Flag = Flag::new("RAVANA_RT_WANTED_FIRST", Rule::OnUnlessZero);
 
+/// Whether an update of a structure built for updates standing at its
+/// source goes at its call, never held: `RAVANA_RT_UPDATES_AT_CALL`, on
+/// unless 0.
+static UPDATES_AT_CALL: Flag = Flag::new("RAVANA_RT_UPDATES_AT_CALL", Rule::OnUnlessZero);
+
 /// The frames a build waits before it goes with those wanted.
 const AGED: u64 = 30;
 
@@ -99,6 +110,9 @@ pub(super) struct Caps {
     /// Whether the builds top levels named unbuilt, and those waiting long,
     /// go before the rest.
     pub(super) wanted: bool,
+    /// Whether an update of a structure built for updates standing at its
+    /// source goes at its call, never held.
+    pub(super) updates: bool,
 }
 
 /// What a frame gives as the switches say: none where they ask for all.
@@ -119,6 +133,7 @@ pub(super) fn caps() -> Option<Caps> {
             }
         }),
         wanted: WANTED_FIRST.on(),
+        updates: UPDATES_AT_CALL.on(),
     })
 }
 
@@ -187,6 +202,13 @@ impl Given {
             self.bytes = self.bytes.saturating_add(bytes);
         }
         fits
+    }
+
+    /// Counts an update going at its call, estimated at `nanos`, whatever
+    /// the frame has left.
+    fn take_update(&mut self, nanos: u64) {
+        self.spent = self.spent.saturating_add(nanos);
+        self.refits = self.refits.saturating_add(1);
     }
 }
 
@@ -300,10 +322,13 @@ impl Queue {
     /// the builds waiting that now fit, oldest first, each held with its
     /// inputs as they were at its call where they were kept, then this
     /// call's jobs that fit, its top levels, counted, and refused jobs
-    /// among them; with an estimate, the bottom levels past [`MOST_NANOS`]
-    /// apart, refused; the rest wait, each kept as it is about to be held,
-    /// or going now, past the share and counted, where there is no room to
-    /// keep it. The builds waiting are given as [`Queue::release`] tells,
+    /// among them; where `caps` asks, its updates of structures built for
+    /// updates, in place or within the memory bound, counted, whatever is
+    /// left and whatever waits; with an estimate, the bottom levels past
+    /// [`MOST_NANOS`] apart, refused; the rest wait, each kept as it is
+    /// about to be held, or going now, past the share and counted, where
+    /// there is no room to keep it. The builds waiting are given as
+    /// [`Queue::release`] tells,
     /// the addresses top levels named unbuilt read as a frame begins where
     /// `caps` asks it. A job asked for an address replaces one waiting
     /// there.
@@ -343,6 +368,11 @@ impl Queue {
                 refused.push(job);
             } else {
                 let roomy = ways.room(memory_of(&job));
+                if caps.updates && refit && (roomy || job.destination == job.source) {
+                    self.given.take_update(nanos);
+                    now.push(job);
+                    continue;
+                }
                 if roomy && self.waiting.is_empty() && self.given.admit(&job, caps, (nanos, refit))
                 {
                     now.push(job);
@@ -688,13 +718,15 @@ mod tests {
         jobs.iter().map(|job| job.destination).collect()
     }
 
-    /// Two builds and one update a frame, room for any bytes.
+    /// Two builds and one update a frame, room for any bytes, updates
+    /// waiting as builds do.
     const CAPS: Caps = Caps {
         builds: 2,
         bytes: 1 << 20,
         refits: 1,
         nanos: None,
         wanted: true,
+        updates: false,
     };
 
     /// The frame's estimate given in place of the counts.
@@ -994,5 +1026,81 @@ mod tests {
         let (_, now, _) = queue.split(4, (vec![bottom(0x40, 3, false)], false), CAPS, &mut unkept);
         assert_eq!(at(&now), [0x40]);
         assert_eq!(queue.memory, [2, 1, 1]);
+    }
+
+    /// Where the caps ask, an update of a structure built for updates goes
+    /// at its call behind builds waiting and past the frame's estimate,
+    /// counted against it, and past the counts; in place it goes with no
+    /// room under the memory bound, out of place it waits there, its
+    /// inputs kept; one that runs as a build waits as builds do. Without
+    /// it an update waits behind the builds as a build does.
+    #[test]
+    fn updates_go_at_their_call() {
+        let at_call = Caps {
+            updates: true,
+            ..COSTED
+        };
+        let big = 90_000 * 3;
+        let jobs = || {
+            vec![
+                bottom(0x10, big, false),
+                bottom(0x20, big, false),
+                bottom(0x30, big, false),
+                bottom(0x40, big, false),
+                bottom(0x50, big, true),
+                bottom(0x60, 3, false),
+                bottom(0x70, 3, true),
+            ]
+        };
+        let mut queue = Queue::new();
+        let (_, now, _) = queue.split(1, (jobs(), false), at_call, &mut plainly(flagged));
+        assert_eq!(at(&now), [0x10, 0x20, 0x30, 0x50, 0x70]);
+        assert_eq!(queue.figures(), (2, 2, [0, 0]));
+        let (_, now, _) = queue.split(
+            1,
+            (vec![bottom(0x80, 3, false)], false),
+            at_call,
+            &mut plainly(flagged),
+        );
+        assert_eq!(now.len(), 0);
+        let mut queue = Queue::new();
+        let (_, now, _) = queue.split(1, (jobs(), false), COSTED, &mut plainly(flagged));
+        assert_eq!(at(&now), [0x10, 0x20, 0x30]);
+        assert_eq!(queue.figures().0, 4);
+        let counted = Caps {
+            updates: true,
+            ..CAPS
+        };
+        let updates = vec![
+            bottom(0x10, 3, true),
+            bottom(0x20, 3, true),
+            bottom(0x30, 3, true),
+        ];
+        let (_, now, _) = Queue::new().split(1, (updates, false), counted, &mut plainly(flagged));
+        assert_eq!(at(&now), [0x10, 0x20, 0x30]);
+        let mut witnesses = Vec::new();
+        let mut full = Calls {
+            room: false,
+            ..freezing(&mut witnesses, 1)
+        };
+        let moved = Job {
+            source: 0x90,
+            ..bottom(0xA0, 3, true)
+        };
+        let mut queue = Queue::new();
+        let (_, now, _) = queue.split(
+            1,
+            (vec![bottom(0xB0, 3, true), moved], false),
+            at_call,
+            &mut full,
+        );
+        assert_eq!(at(&now), [0xB0]);
+        assert_eq!((queue.figures().0, queue.memory[0]), (1, 1));
+        let as_builds: fn(&Job) -> (u64, bool) =
+            |job| (crate::structures::cost::of_job(job, false), false);
+        let mut queue = Queue::new();
+        let (_, now, _) = queue.split(1, (jobs(), false), at_call, &mut plainly(as_builds));
+        assert_eq!(at(&now), [0x10, 0x20, 0x30]);
+        assert_eq!(queue.figures().0, 4);
     }
 }
