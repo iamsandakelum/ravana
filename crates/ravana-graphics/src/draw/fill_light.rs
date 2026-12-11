@@ -88,21 +88,32 @@
 //! the sky as the view turns down to it; each of these at 0 gives the
 //! reflections as they were before it.
 //!
-//! The reflections' passes read the picture's depth the miss program is
-//! given. Where the game gives it none of the picture's size, a texture of
-//! one texel in its place, as in the opening's rooms and at times in the
-//! open, they read the depth the opaque surfaces' reflection pre-pass, the
-//! fifth program followed, read, kept by a pass right after that program,
-//! at the game's own read of it (`RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`). The
-//! kept depth counts only once its pass is recorded, a buffer for each size
-//! it is kept at, and only within two frames begun of the one it was kept
-//! in, so a frame whose pre-pass was not kept soon reads the frame's table
-//! again. At 0 they read, as before, a view of the depth in the frame's
-//! table, one the miss program does not read itself; while they read it,
-//! the opening's rooms showed the game's sky on their glossy floors, tables
-//! and counters, as the passes leave the misses' sky wherever the depth
-//! they read shows nothing. That this view shows nothing at the miss
-//! program's turn is inferred, not measured.
+//! The reflections' passes read the picture's depth the opaque surfaces'
+//! reflection pre-pass, the fifth program followed, read, kept by a pass right
+//! after that program, at the game's own read of it
+//! (`RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`), before any depth view the miss
+//! program is given (`RAVANA_AMBIENT_SPECULAR_KEPT_FIRST`). The kept depth
+//! counts only once its pass is recorded, a buffer for each size it is kept at,
+//! and only within two frames begun of the one it was kept in. In runs in the
+//! house of the story's start the place the miss program reads a depth at held
+//! a 32-bit view of the picture's size while the game traced reflections on
+//! water, the lake outside in view, and a texture of one texel otherwise, as in
+//! the opening's rooms and at times in the open. Read before the kept depth,
+//! that view showed no surface on the floors, glass and tables: the passes left
+//! the misses' sky on every floor texel, as white as with no stand-in at all,
+//! and gave glass the sky or the room's light texel by texel, a mosaic of
+//! blocks, as no way they marched met a surface; in frames where the place held
+//! one texel and the kept depth was read, in other views of the same rooms,
+//! floors and glass took the room's light. That the view shows no surface is
+//! inferred from those runs, not measured on the card. With water in view the
+//! passes, the room's level and its memory work as they do elsewhere, where
+//! over that view the passes left every texel as the misses made it and the
+//! level stood still: wet and glossy ground by water keeps the sky only where
+//! the sky's switches keep it, and the particles' hold follows the level as it
+//! moves. At 0 the view is read first, as before. Where neither suits nor any
+//! depth is kept lately they read a view of the depth in the frame's table, one
+//! the miss program does not read itself, which left the opening's rooms the
+//! same frost.
 //!
 //! The sixth program followed is the last pass over the light the game
 //! draws transparent surfaces and particles with, a volume of the view its
@@ -121,8 +132,9 @@
 //! the game's rays bring there, where without rays they took the sky's
 //! whole light. The level moves slowly and alike over the whole volume, so
 //! nothing in it changes in blocks as the view turns. The hold has a switch
-//! of its own, asked for whatever `RAVANA_AMBIENT` and
-//! `RAVANA_AMBIENT_SPECULAR` say.
+//! of its own and runs beside light for dark areas or reflections: with
+//! `RAVANA_AMBIENT` off and `RAVANA_AMBIENT_SPECULAR` unset or `0` it is not
+//! held and the fill light does nothing but a floor asked for.
 //!
 //! `RAVANA_AMBIENT` is unset, `0` or `off` for the title's own light in
 //! dark areas, a share of the estimate, or `constant:` and a level for an
@@ -179,7 +191,8 @@ static HAZE: Text = Text::new("RAVANA_AMBIENT_AIR");
 
 /// The most the light transparent surfaces, particles and the air's haze
 /// are drawn with may be, as a multiple of the room's light at its level,
-/// or of the surfaces' slow mean where no level is kept.
+/// or of the surfaces' slow mean where no level is kept, held only beside
+/// light for dark areas or reflections.
 static PARTICLES: Text = Text::new("RAVANA_AMBIENT_PARTICLES");
 
 /// The multiple of the room's light at its level the particles' light is
@@ -200,9 +213,14 @@ static CREASES: Text = Text::new("RAVANA_AMBIENT_SHADE");
 static ROOM: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_ROOM", Rule::OnUnlessZero);
 
 /// Whether the reflections' passes read the depth the reflections' pre-pass
-/// read, kept, where the miss program is given no depth of the picture's
-/// size: `RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`, on unless 0.
+/// read, kept, where nothing their program is given before it suits:
+/// `RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`, on unless 0.
 static KEPT_DEPTH: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH", Rule::OnUnlessZero);
+
+/// Whether the depth kept from the reflections' pre-pass comes before the
+/// depth views their program is given: `RAVANA_AMBIENT_SPECULAR_KEPT_FIRST`,
+/// on unless 0.
+static KEPT_FIRST: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_KEPT_FIRST", Rule::OnUnlessZero);
 
 /// How reflections are shaded: `RAVANA_AMBIENT_SPECULAR_SHADE`.
 static SPECULAR_SHADE: Text = Text::new("RAVANA_AMBIENT_SPECULAR_SHADE");
@@ -638,8 +656,8 @@ pub struct Settings {
     pub haze: f32,
     /// The most the light transparent surfaces, particles and the air's
     /// haze are drawn with may be, as a multiple of the room's light at its
-    /// level, or of the surfaces' slow mean where no level is kept; 0 for
-    /// what the title has.
+    /// level, or of the surfaces' slow mean where no level is kept, beside
+    /// light for dark areas or reflections; 0 for what the title has.
     pub particles: f32,
     /// The creases' strength and reach in metres.
     pub creases: [f32; 2],
@@ -728,14 +746,12 @@ impl Settings {
     }
 
     /// Whether anything is asked of the fill light: light for dark areas,
-    /// a floor of it, light for reflections, or a ceiling on the
-    /// particles' light, which has a switch of its own and is asked for
-    /// with dark areas and reflections both left to the game.
+    /// a floor of it, or light for reflections. The ceiling on the
+    /// particles' light runs only beside light for dark areas or
+    /// reflections and asks for nothing on its own, so with both left to
+    /// the game it is not held and the fill light does nothing but a floor.
     pub fn asked(&self) -> bool {
-        self.amount != Amount::Off
-            || self.reflected.is_some()
-            || self.floor > 0.0
-            || self.particles > 0.0
+        self.amount != Amount::Off || self.reflected.is_some() || self.floor > 0.0
     }
 
     /// Whether the fill light follows reflection rays of `layer`: the
@@ -772,12 +788,12 @@ pub enum Left {
 /// after `program` with `settings`, a frame's light `sampled` or not yet:
 /// the reflections take theirs, their pre-pass has its depth kept whenever
 /// they are asked for, giving nothing, the particles' light is held under
-/// its ceiling as the share once a frame's light is sampled, the keeper
-/// samples even when only the reflections or the particles ask, and the
-/// rest take the amount; an estimate waits for a frame's light, and the
-/// haze for a ceiling and no even light. With a floor the resolve is lifted
-/// to it with no estimate while none is asked or no frame's light is
-/// sampled yet.
+/// its ceiling as the share once a frame's light is sampled and only while
+/// light for dark areas or reflections is asked, the keeper samples even
+/// when only the reflections ask, and the rest take the amount; an
+/// estimate waits for a frame's light, and the haze for a ceiling and no
+/// even light. With a floor the resolve is lifted to it with no estimate
+/// while none is asked or no frame's light is sampled yet.
 ///
 /// # Errors
 ///
@@ -792,8 +808,8 @@ pub fn plan(program: Program, settings: &Settings, sampled: bool) -> Result<(f32
             reflected.ok_or(Left::Unasked)?;
             return Ok((0.0, 0.0));
         }
-        (Program::Particles, _, _) => {
-            if settings.particles <= 0.0 {
+        (Program::Particles, amount, reflected) => {
+            if settings.particles <= 0.0 || (amount == Amount::Off && reflected.is_none()) {
                 return Err(Left::Unasked);
             }
             return if sampled {
@@ -802,11 +818,7 @@ pub fn plan(program: Program, settings: &Settings, sampled: bool) -> Result<(f32
                 Err(Left::Early)
             };
         }
-        (Program::Emitted, Amount::Off, _)
-            if settings.reflected.is_some() || settings.particles > 0.0 =>
-        {
-            (0.0, 0.0)
-        }
+        (Program::Emitted, Amount::Off, Some(_)) => (0.0, 0.0),
         (Program::Diffuse, Amount::Off, _) if settings.floor > 0.0 => (0.0, 0.0),
         (_, Amount::Off, _) => return Err(Left::Unasked),
         (_, Amount::Estimate(share), _) => (share, 0.0),
@@ -823,6 +835,15 @@ pub fn plan(program: Program, settings: &Settings, sampled: bool) -> Result<(f32
         return Err(Left::Haze);
     }
     Ok((share, even))
+}
+
+/// Whether the passes after a program [`plan`] gives `planned` look in its
+/// tables for an image and a depth: not where nothing is asked of them
+/// after it or the haze is left as it is, so no depth is sought or said
+/// for such a program; one waiting for a frame's light still is, so what
+/// it lacks is told.
+pub fn looks(planned: Result<(f32, f32), Left>) -> bool {
+    !matches!(planned, Err(Left::Unasked | Left::Haze))
 }
 
 /// What the passes after a program read and write: PC descriptor handles
@@ -877,11 +898,13 @@ pub fn layer(roots: &[Root], resources: &[Binding]) -> u32 {
 /// `state` and title `heaps`: the fill light's passes when the program is
 /// one it follows, an `indirect` dispatch only for the reflections and
 /// their pre-pass, while anything is asked of it and the structure builder
-/// does not run. The image and depth are found in the program's tables and
-/// judged before the estimate is planned, and only then readied and bound;
-/// whatever is missing leaves the program's output as the title made it.
-/// After the pre-pass its depth is kept, while the reflections are asked
-/// for.
+/// does not run. A program nothing is asked of after it, or a haze left as
+/// it is, is left before its tables are looked in, so no depth is sought
+/// or said for it; else the image and depth are found in the program's
+/// tables and judged, the estimate waiting for a frame's light, and only
+/// then readied and bound; whatever is missing leaves the program's output
+/// as the title made it. After the pre-pass its depth is kept, while the
+/// reflections are asked for.
 pub(crate) fn after_dispatch(
     host: &Host,
     pc: &mut HostList,
@@ -911,6 +934,10 @@ pub(crate) fn after_dispatch(
         tally(Outcome::Water, settings);
         return;
     }
+    let planned = plan(program, settings, SAMPLED.load(Ordering::Relaxed));
+    if !looks(planned) {
+        return;
+    }
     if heaps[0] == 0 {
         count(program, false);
         return;
@@ -933,13 +960,9 @@ pub(crate) fn after_dispatch(
         count(program, false);
         return;
     };
-    let (share, even) = match plan(program, settings, SAMPLED.load(Ordering::Relaxed)) {
-        Ok(planned) => planned,
-        Err(Left::Early) => {
-            early(program, settings);
-            return;
-        }
-        Err(Left::Unasked | Left::Haze) => return,
+    let Ok((share, even)) = planned else {
+        early(program, settings);
+        return;
     };
     let layer = if program == Program::Reflections {
         rays
@@ -989,11 +1012,12 @@ pub(crate) fn after_dispatch(
 }
 
 /// The image and the depth the passes after `program` take from `tables`:
-/// for the reflections, where their program reads no depth of twice the
-/// image's size, the depth their pre-pass read, kept within
-/// [`passes::KEPT_FRAMES`] frames of this one at twice its size a texel
-/// either way, where `RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH` leaves it on,
-/// said once, else a depth of the frame's table as before.
+/// for the reflections, the depth their pre-pass read, kept within
+/// [`passes::KEPT_FRAMES`] frames of this one at twice the image's size a
+/// texel either way, where `RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH` leaves it
+/// on, before the depth views their program is given while
+/// `RAVANA_AMBIENT_SPECULAR_KEPT_FIRST` leaves that on and after them
+/// otherwise, said once; else a depth of the frame's table as before.
 fn picture(
     tables: &find::Tables<'_>,
     program: Program,
@@ -1005,9 +1029,10 @@ fn picture(
             address,
             shape: find::kept_shape(size),
         });
-    let (image, depth) = tables.look(program, kept);
+    let first = KEPT_FIRST.on();
+    let (image, depth) = tables.look(program, (kept, first));
     if matches!(depth, Some(find::Depth::Kept { .. })) && !KEPT_SAID.swap(true, Ordering::Relaxed) {
-        tracing::info!(target: "d3d12", "the fill light takes the reflections' depth from the one their pre-pass read, kept, as their own program reads none of the picture's size");
+        tracing::info!(target: "d3d12", first, "the fill light takes the reflections' depth from the one their pre-pass read, kept");
     }
     (image, depth)
 }

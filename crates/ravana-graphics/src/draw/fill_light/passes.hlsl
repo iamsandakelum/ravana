@@ -7,8 +7,9 @@
 //
 // The kept depth, a float a texel of the picture row by row, is the depth
 // the reflections' pre-pass reads, kept right after it: with MODE_KEPT the
-// passes read the picture's depth from it, as the reflections' own program
-// reads none of the picture's size where it reads a stand-in of a texel.
+// passes read the picture's depth from it in place of a view the
+// reflections' own program is given, which may show no surface where the
+// picture does.
 //
 // The tiles, 64 by 36 over the picture: from 0 the light each sends out,
 // at TILE_COUNT the slow mean of all of them, from PLACES the point each
