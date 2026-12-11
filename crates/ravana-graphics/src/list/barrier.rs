@@ -13,9 +13,10 @@
 //! records nothing, as the PC's barriers make memory seen, and its wait
 //! for earlier work one global barrier from all work to all work. Records
 //! run as made, where the device takes enhanced barriers, are ordered
-//! after earlier work by one global barrier to the argument fetch; with
-//! `RAVANA_CLAMP_TITLE_ORDERS=1` a barrier of the title's own that orders
-//! the fetch after shaders' writes stands for it, none of Ravana's recorded.
+//! after earlier work by one global barrier to the argument fetch, unless
+//! a barrier of the title's own that orders the fetch after shaders' writes
+//! stands for it, none of Ravana's recorded, as it does unless
+//! `RAVANA_CLAMP_TITLE_ORDERS` is `0`.
 
 pub(crate) mod counts;
 pub mod laid;
@@ -739,12 +740,12 @@ fn time_barrier(host: &mut HostList) {
 /// Whether a barrier of the title's that orders what shaders wrote before
 /// the argument fetch stands for the barrier records executed as made
 /// take, with none of Ravana's recorded for them: `RAVANA_CLAMP_TITLE_ORDERS`,
-/// only with 1.
-static TITLE_ORDERS: Flag = Flag::new("RAVANA_CLAMP_TITLE_ORDERS", Rule::OnlyIfOne);
+/// on unless 0.
+static TITLE_ORDERS: Flag = Flag::new("RAVANA_CLAMP_TITLE_ORDERS", Rule::OnUnlessZero);
 
-/// Tells the clamp of `host`, with `RAVANA_CLAMP_TITLE_ORDERS=1`, that the
-/// title's barrier of scopes `kept`, just recorded, orders what shaders
-/// wrote before the argument fetch, where one of its scopes does,
+/// Tells the clamp of `host`, unless `RAVANA_CLAMP_TITLE_ORDERS` is `0`,
+/// that the title's barrier of scopes `kept`, just recorded, orders what
+/// shaders wrote before the argument fetch, where one of its scopes does,
 /// [`scopes::orders_arguments`].
 fn title_orders(host: &mut HostList, kept: &[scopes::Scope]) {
     if TITLE_ORDERS.on() && scopes::orders_arguments(kept) {
