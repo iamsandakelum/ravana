@@ -2,8 +2,9 @@
 //! System32 where NVIDIA's driver installs it beside its driver interface:
 //! a card's graphics and memory clocks, its heat, the power it draws
 //! against the limit the driver holds it to, what the driver says holds
-//! its clocks down, and the performance state it runs the card in. The driver interface's published header has the
-//! clocks and the heat but no power in watts, which this library gives.
+//! its clocks down, and the performance state it runs the card in. The
+//! driver interface's published header has the clocks and the heat but no
+//! power in watts, which this library gives.
 //! Nothing is fetched or shipped; where the library is missing or does
 //! not start, or knows no card of the PCI ids asked, there is no reading.
 //! Each call takes a moment, so readings belong on a thread of their own.

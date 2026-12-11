@@ -3,8 +3,8 @@
 //! calls: the graphics and memory clocks, the temperature, the power drawn
 //! against the limit the driver holds it to, what the driver says holds
 //! the clocks down, and the performance state it runs the card in. The
-//! frame line tells the last reading and the panels show it. Other makers' cards are not asked, and their figures
-//! stay blank.
+//! frame line tells the last reading and the panels show it. Other makers'
+//! cards are not asked, and their figures stay blank.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
