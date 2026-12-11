@@ -34,7 +34,13 @@
 //! large buffer whose units are all free again then is let go, but for one
 //! on the card kept for the next, and an allotment takes room in the
 //! card's buffers before those in the PC's memory, the fullest first, so
-//! the buffers in the PC's memory and the nearly empty drain and go. With
+//! the buffers in the PC's memory and the nearly empty drain and go.
+//! Between submissions the sender's passes send the copies whose bytes are
+//! in, in the order cut up to the first a thread is still taking, with the
+//! tile mappings due, so a submission's send finds only what came since; a
+//! pass never waits for those bytes nor for the allotments' lock, holding
+//! the lock through its send as a submission's does, so what either sends
+//! later goes behind it (`RAVANA_ALLOTMENTS_EARLY`, on unless 0). With
 //! `RAVANA_ALLOTTED_TILES` (on unless 0, from tiled resources tier 2) a
 //! large buffer on the card is reserved, its tiles given memory only where
 //! allotments lie: the tiles an allotment reaches take memory as it is
@@ -47,7 +53,8 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
+use std::time::Instant;
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::ID3D12Heap;
@@ -75,6 +82,10 @@ static STREAMED_BUFFERS: Flag = Flag::new("RAVANA_STREAMED_BUFFERS", Rule::OnUnl
 /// but one on the card, and allotments take room in the card's buffers
 /// first and the fullest first: `RAVANA_ALLOTTED_TRIM`, on unless 0.
 static ALLOTTED_TRIM: Flag = Flag::new("RAVANA_ALLOTTED_TRIM", Rule::OnUnlessZero);
+
+/// Whether the sender's passes send the copies whose bytes are in between
+/// submissions: `RAVANA_ALLOTMENTS_EARLY`, on unless 0.
+static EARLY: Flag = Flag::new("RAVANA_ALLOTMENTS_EARLY", Rule::OnUnlessZero);
 
 /// Whether the tests make allotments whatever the switch says.
 #[cfg(test)]
@@ -177,13 +188,27 @@ enum Counted {
     TileHeapsGone = 15,
     /// Makings refused for want of a heap for tiles.
     TilesRefused = 16,
+    /// Of the copies sent, those the sender's passes sent between
+    /// submissions.
+    SentEarly = 17,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 17;
+const COUNTED: usize = 18;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
+
+/// Since the line of what goes ahead of a submission's lists last asked,
+/// the microseconds the submissions' sends took waiting for the
+/// allotments' lock, waiting for bytes other threads were still taking,
+/// working out the tile mappings due and sending.
+static SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Each send of the tests: the value of the copy queue's fence it gave,
+/// the numbers of the copies it sent, in order, and its tile mappings.
+#[cfg(test)]
+pub(crate) static SENT_TESTED: Mutex<Vec<(u64, Vec<u64>, usize)>> = Mutex::new(Vec::new());
 
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -347,7 +372,7 @@ pub fn open(base: usize, length: usize) {
 #[cfg(test)]
 pub(crate) fn close() {
     let sent = copy_queue::sent();
-    let waiting = std::time::Instant::now();
+    let waiting = Instant::now();
     while copy_queue::finished() < sent && waiting.elapsed() < std::time::Duration::from_secs(5) {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
@@ -859,6 +884,85 @@ impl State {
             queued.taken = true;
         }
     }
+
+    /// The number below which a send `taking` copies takes those queued:
+    /// for a sender pass between submissions the first copy's still being
+    /// taken, as the copies are queued in the order cut, else the next
+    /// copy's.
+    fn sent_until(&self, taking: Taking) -> u64 {
+        match taking {
+            Taking::Early => self
+                .queued
+                .iter()
+                .find(|queued| !queued.taken)
+                .map_or(self.next_number, |queued| queued.number),
+            Taking::Submission | Taking::Pass => self.next_number,
+        }
+    }
+
+    /// Whether every copy queued below `until` has its bytes.
+    fn taken_before(&self, until: u64) -> bool {
+        !self
+            .queued
+            .iter()
+            .any(|queued| queued.number < until && !queued.taken)
+    }
+}
+
+/// Which copies a send of the allotments takes, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taking {
+    /// A submission's: every copy queued before it, waiting for the bytes
+    /// of those still being taken, its parts timed for the line of what
+    /// goes ahead of a submission's lists.
+    Submission,
+    /// A pass of the sender's that does all of the sending: as a
+    /// submission's, not timed.
+    Pass,
+    /// A pass of the sender's between submissions: the copies queued whose
+    /// bytes are in, in the order cut up to the first still being taken,
+    /// and nothing at all while another thread holds the allotments' lock.
+    Early,
+}
+
+/// The allotments' lock for a send `taking` copies: waited for, the
+/// allotments made empty at the first use, but by a sender pass between
+/// submissions, which takes it only where no other thread holds it.
+fn held_for(taking: Taking) -> Option<MutexGuard<'static, Option<State>>> {
+    if taking != Taking::Early {
+        return Some(state());
+    }
+    match STATE.try_lock() {
+        Ok(held) => Some(held),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Adds the parts of a submission's send between the moments `marks`
+/// gives, its start, the lock taken, the bytes waited for, the mappings
+/// worked out and its end, to [`SPLIT`].
+fn split_timed([began, locked, waited, mapped, sent]: [Instant; 5]) {
+    let parts = [
+        locked.saturating_duration_since(began),
+        waited.saturating_duration_since(locked),
+        mapped.saturating_duration_since(waited),
+        sent.saturating_duration_since(mapped),
+    ];
+    for (total, part) in SPLIT.iter().zip(parts) {
+        total.fetch_add(
+            u64::try_from(part.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// The microseconds the submissions' sends took since the last ask,
+/// taken: waiting for the allotments' lock, waiting for bytes other
+/// threads were still taking, working out the tile mappings due and
+/// sending.
+pub fn split_micros_taken() -> [u64; 4] {
+    std::array::from_fn(|at| SPLIT[at].swap(0, Ordering::Relaxed))
 }
 
 /// Takes `used` bytes of the arena at `system` into upload memory at
@@ -1127,71 +1231,110 @@ pub fn share(object: usize, at: u64) -> bool {
 }
 
 /// Sends on `host`'s copy queue, ahead of a submission, every copy queued
-/// before it, once each has its bytes, in the order cut: the host's queue
-/// runs behind them. A copy for an allotment made again since, or let go,
-/// is dropped; where every copy was, nothing is sent, and the upload
-/// memory they were cut from waits for no send before it is cut again.
+/// before it, once each has its bytes, in the order cut, behind those the
+/// sender's passes sent between submissions: the host's queue runs behind
+/// them. A copy for an allotment made again since, or let go, is dropped;
+/// where every copy was, nothing is sent, and the upload memory they were
+/// cut from waits for no send before it is cut again. The parts of its
+/// time are counted for the line of what goes ahead of a submission's
+/// lists, [`split_micros_taken`].
 pub fn send(host: &Host) {
-    send_cut(|mappings, ups, own| copy_queue::send_mapped(host, mappings, ups, own));
+    send_cut(Taking::Submission, |mappings, ups, own| {
+        copy_queue::send_mapped(host, mappings, ups, own)
+    });
+}
+
+/// Sends on `host`'s copy queue, from a sender pass between submissions,
+/// the copies queued whose bytes are in, in the order cut up to the first
+/// a thread is still taking, behind the tile mappings due, as [`send`]
+/// sends them, so the next submission's send finds only what came since:
+/// nothing with `RAVANA_ALLOTMENTS_EARLY=0`, where no copy is ready, or
+/// while another thread holds the allotments' lock, which it never waits
+/// for. Whether any copy or mapping went.
+pub fn send_early(host: &Host) -> bool {
+    EARLY.on()
+        && send_cut(Taking::Early, |mappings, ups, own| {
+            copy_queue::send_mapped(host, mappings, ups, own)
+        })
 }
 
 /// What [`send`] does, the copies put on the copy queue in `pass`, the
 /// sender's pass of sends, whose value the pieces are noted taken by;
 /// whether any went.
 pub fn send_in(pass: &mut copy_queue::Pass, host: &Host) -> bool {
-    send_cut(|mappings, ups, own| {
+    send_cut(Taking::Pass, |mappings, ups, own| {
         copy_queue::send_in_mapped(pass, host, mappings, ups, own).then(|| pass.value())
     })
 }
 
-/// Every copy queued before now, once each has its bytes, given to `send`
-/// in the order cut with the buffers of their own, those of allotments
-/// made again or let go dropped, behind the tile mappings of reserved
-/// buffers due, the pieces of arenas noted taken by the value `send` gives
-/// and the heaps' tiles mapped to no memory resting behind it; whether any
-/// copy or mapping went.
-fn send_cut(send: impl FnOnce(&[Tile], &[Up<'_>], Vec<Buffer>) -> Option<u64>) -> bool {
+/// The copies queued that a send `taking` them takes, [`State::sent_until`],
+/// once each has its bytes, given to `send` in the order cut with the
+/// buffers of their own, those of allotments made again or let go dropped,
+/// behind the tile mappings of reserved buffers due, the pieces of arenas
+/// noted taken by the value `send` gives and the heaps' tiles mapped to no
+/// memory resting behind it, all under the allotments' lock, so a send
+/// after it gets a higher value and goes behind it on the copy queue; a
+/// sender pass between submissions finding no copy ready does nothing, the
+/// mappings left due. A submission's parts timed, [`split_timed`]. Whether
+/// any copy or mapping went.
+fn send_cut(
+    taking: Taking,
+    send: impl FnOnce(&[Tile], &[Up<'_>], Vec<Buffer>) -> Option<u64>,
+) -> bool {
     if RANGE[1].load(Ordering::Acquire) == 0 {
         return false;
     }
-    let mut held = state();
-    let Some(until) = held.as_ref().map(|state| state.next_number) else {
+    let began = Instant::now();
+    let Some(mut held) = held_for(taking) else {
         return false;
     };
-    while held.as_ref().is_some_and(|state| {
-        state
-            .queued
-            .iter()
-            .any(|queued| queued.number < until && !queued.taken)
-    }) {
+    let locked = Instant::now();
+    let Some(until) = held.as_ref().map(|state| state.sent_until(taking)) else {
+        return false;
+    };
+    while held
+        .as_ref()
+        .is_some_and(|state| !state.taken_before(until))
+    {
         held = TAKEN.wait(held).unwrap_or_else(PoisonError::into_inner);
     }
+    let waited = Instant::now();
     let Some(state) = held.as_mut() else {
         return false;
     };
+    if taking == Taking::Early
+        && state
+            .queued
+            .first()
+            .is_none_or(|queued| queued.number >= until)
+    {
+        return false;
+    }
     state.settle();
     let (sending, kept): (Vec<Queued>, Vec<Queued>) = std::mem::take(&mut state.queued)
         .into_iter()
         .partition(|queued| queued.number < until);
     state.queued = kept;
     let (mappings, freed) = state.mappings();
+    let mapped = Instant::now();
     let (allotments, holders) = (&state.allotments, &state.holders);
-    let ups: Vec<Up<'_>> = sending
+    let going: Vec<(&Queued, &Holder)> = sending
         .iter()
         .filter(|queued| {
             allotments
                 .get(&queued.owner)
                 .is_some_and(|allotment| allotment.id == queued.id)
         })
-        .filter_map(|queued| {
-            let holder = holders.get(&queued.slot)?;
-            Some(Up {
-                to: &holder.buffer.resource,
-                at: queued.at,
-                from: &queued.piece.buffer.resource,
-                offset: queued.piece.offset,
-                length: queued.length,
-            })
+        .filter_map(|queued| holders.get(&queued.slot).map(|holder| (queued, holder)))
+        .collect();
+    let ups: Vec<Up<'_>> = going
+        .iter()
+        .map(|&(queued, holder)| Up {
+            to: &holder.buffer.resource,
+            at: queued.at,
+            from: &queued.piece.buffer.resource,
+            offset: queued.piece.offset,
+            length: queued.length,
         })
         .collect();
     let own: Vec<Buffer> = sending
@@ -1200,7 +1343,16 @@ fn send_cut(send: impl FnOnce(&[Tile], &[Up<'_>], Vec<Buffer>) -> Option<u64>) -
         .map(|queued| queued.piece.buffer.clone())
         .collect();
     let value = send(&mappings, &ups, own).unwrap_or(0);
-    let went = ups.len();
+    #[cfg(test)]
+    SENT_TESTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((
+            value,
+            going.iter().map(|&(queued, _)| queued.number).collect(),
+            mappings.len(),
+        ));
+    let went = u64::try_from(ups.len()).unwrap_or(u64::MAX);
     for queued in &sending {
         state.arenas.taken(queued.piece.arena, value);
     }
@@ -1208,7 +1360,12 @@ fn send_cut(send: impl FnOnce(&[Tile], &[Up<'_>], Vec<Buffer>) -> Option<u64>) -
         state.pool.rest(value, spot);
     }
     drop(held);
-    count(Counted::Sent, u64::try_from(went).unwrap_or(0));
+    count(Counted::Sent, went);
+    match taking {
+        Taking::Early => count(Counted::SentEarly, went),
+        Taking::Submission => split_timed([began, locked, waited, mapped, Instant::now()]),
+        Taking::Pass => {}
+    }
     went > 0 || !mappings.is_empty()
 }
 
@@ -1257,8 +1414,9 @@ pub fn holders_filled() -> (u64, u64, u64, u64, [u64; 5]) {
 /// allotments made and their kibibytes, those sent again after a fill and
 /// their kibibytes, those let go by a release and by their object's end
 /// and those of them resting behind a submission published and not yet
-/// signalled, the makings refused, the copies sent and the kibibytes that
-/// could not be read, the large buffers let go, the tiles of reserved
+/// signalled, the makings refused, the copies sent and of them those the
+/// sender's passes sent between submissions, the kibibytes that could not
+/// be read, the large buffers let go, the tiles of reserved
 /// buffers mapped and mapped to no memory, the heaps made for tiles and
 /// let go, and the makings refused for want of one; and the allotments
 /// living, their mebibytes, the buffers, the reserved ones among them, the
@@ -1318,6 +1476,7 @@ fn speak(_frames: u64, _long: bool) {
         behind = at(Counted::Behind),
         refused = at(Counted::Refused),
         sent = at(Counted::Sent),
+        sent_early = at(Counted::SentEarly),
         unread_kib = at(Counted::Unread) >> 10,
         in_pc = at(Counted::InPc),
         let_go = at(Counted::LetGo),
@@ -1336,7 +1495,7 @@ fn speak(_frames: u64, _long: bool) {
         tiles_held_mib = (tiles_held * tiles::TILE) >> 20,
         tile_heaps,
         tile_heaps_mib = (tile_heaps * tiles::HEAP_BYTES) >> 20,
-        "streamed buffers' allotments on the card in the last second (RAVANA_STREAMED_BUFFERS, RAVANA_ALLOTTED_TILES)"
+        "streamed buffers' allotments on the card in the last second, the copies the sender's passes sent between submissions among those sent (RAVANA_STREAMED_BUFFERS, RAVANA_ALLOTTED_TILES, RAVANA_ALLOTMENTS_EARLY)"
     );
 }
 

@@ -26,6 +26,12 @@
 //! at most 1,024 copies or 4 MiB, so a submission's send never waits out a
 //! long one, and goes again at once where 256 copies or a mebibyte are
 //! left.
+//!
+//! After the fed heap's copies each pass sends the streamed buffers'
+//! allotments' copies whose bytes are in, in the order cut up to the first
+//! a thread is still taking, unless `RAVANA_ALLOTMENTS_EARLY=0`: never
+//! waiting for those bytes nor for the allotments' lock, it leaves what is
+//! not ready, or held, to the submission's send.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -201,11 +207,12 @@ pub fn pass(host: &Host) {
     pass_as(host, aside(), true);
 }
 
-/// One pass on `host`: the buffer objects' uploads, where `objects`, and
-/// the fed heap's copies waiting now sent up on the copy queue, each
-/// memory's in its turn, and when it does all of the sending, `aside`, the
-/// uploads and the allotments' bytes too, in one pass of the copy queue's;
-/// timed, and counted when any sent anything.
+/// One pass on `host`: the buffer objects' uploads, where `objects`, the
+/// fed heap's copies waiting now and the allotments' copies whose bytes
+/// are in sent up on the copy queue, each memory's in its turn, and when
+/// it does all of the sending, `aside`, the uploads and every allotments'
+/// copy too, in one pass of the copy queue's; timed, and counted when any
+/// sent anything.
 fn pass_as(host: &Host, aside: bool, objects: bool) {
     let began = Instant::now();
     let went = if aside {
@@ -220,7 +227,8 @@ fn pass_as(host: &Host, aside: bool, objects: bool) {
     } else {
         let objects = objects && super::uploaded::send_queued(host);
         let fed = super::feed::send_early(host);
-        objects || fed
+        let allotted = super::allotted::send_early(host);
+        objects || fed || allotted
     };
     PASS_MICROS.fetch_add(
         u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),

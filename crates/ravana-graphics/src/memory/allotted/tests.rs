@@ -13,11 +13,13 @@
 //! behind submissions given a value before and not yet signalled; and a
 //! staged view over a buffer let go stands no more; and with large buffers
 //! reserved, only the tiles allotments reach have memory, mapped ahead of
-//! their bytes and mapped to no memory once no allotment reaches them.
+//! their bytes and mapped to no memory once no allotment reaches them; and
+//! a sender pass's send between submissions and a submission's after it
+//! send every copy once, in order, each tile mapped once.
 
 use super::{
     SLOT, TESTED, UNIT, UNITS, answer, ended, filled, fullest, give_units, holds, make, making,
-    named, of_object, send, share, system, to_let_go, whole,
+    named, of_object, send, send_early, share, system, to_let_go, whole,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -690,4 +692,167 @@ fn reserved_buffers_map_tiles_only_where_allotments_lie() {
         "a tile let go still reads its bytes"
     );
     assert_eq!(pool, Some((1, HEAP_TILES)));
+}
+
+/// Marks the copy queued numbered `number`, or the last queued where none
+/// is given, as taken or as still being taken, `taken`, as the thread
+/// taking its bytes would leave it, a send waiting for it told: its
+/// number, none where no such copy is queued.
+fn mark_queued(number: Option<u64>, taken: bool) -> Option<u64> {
+    let mut held = super::state();
+    let state = held.as_mut()?;
+    let queued = match number {
+        Some(number) => state
+            .queued
+            .iter_mut()
+            .find(|queued| queued.number == number),
+        None => state.queued.last_mut(),
+    }?;
+    queued.taken = taken;
+    let number = queued.number;
+    drop(held);
+    super::TAKEN.notify_all();
+    Some(number)
+}
+
+/// A sender pass's send between submissions on `host`, made on a thread of
+/// its own: whether it sent anything, an error where it did not end within
+/// twenty seconds, as one waiting for a lock or for bytes would not.
+fn early_on_its_own(
+    host: &'static crate::host::Host,
+) -> Result<bool, std::sync::mpsc::RecvTimeoutError> {
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tell.send(send_early(host));
+    });
+    told.recv_timeout(std::time::Duration::from_secs(20))
+}
+
+/// On the card, large buffers reserved where the device can: a sender
+/// pass's send between submissions sends nothing while another thread
+/// holds the allotments' lock, never waiting for it, and else at once the
+/// copies whose bytes are in, in the order cut up to the first a thread is
+/// still taking, with the tile mappings due; a second finds nothing ready
+/// past that copy and leaves the mapping due since to the submission's
+/// send, which sends the rest. Every copy goes once, in the order cut, the
+/// pass's under a lower value of the copy queue's fence than the
+/// submission's, each tile an allotment reaches is mapped once, the host's
+/// queue is told to wait for a value covering both, and the card holds
+/// every allotment's bytes.
+#[test]
+fn a_senders_send_and_a_submissions_send_every_copy_once_in_order() {
+    use super::tiles::TESTED as TILES_TESTED;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    TILES_TESTED.store(true, Ordering::Relaxed);
+    let (range, memory) = test_memory(0x7E_0000_0000, 0x1F_F600_0000, 256 << 10);
+    let pattern: Vec<u8> = (0..0x3_0000_usize)
+        .map(|at| u8::try_from(at % 253).unwrap())
+        .collect();
+    assert!(ravana_sys::safe::write(memory, &pattern));
+    TESTED.store(true, Ordering::Relaxed);
+    super::open(range, usize::try_from(2 * SLOT).unwrap());
+    super::SENT_TESTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    let parts = [
+        (0, 0x3010),
+        (0x4000, 0x1_0000),
+        (0x1_8000, 0x2000),
+        (0x2_0000, 0x1_0000),
+    ];
+    let make_part = |index: usize| {
+        let (from, bytes) = parts[index];
+        make(host, 0xA110_0051 + index, memory + from, bytes)
+    };
+    let mut made: Vec<Option<u64>> = (0..3).map(make_part).collect();
+    let reserved = super::state().as_ref().is_some_and(|state| {
+        !state.holders.is_empty() && state.holders.values().all(|holder| holder.tiles.is_some())
+    });
+    let waiting = mark_queued(None, false);
+    let held = super::state();
+    let while_held = early_on_its_own(host);
+    drop(held);
+    let first = early_on_its_own(host);
+    made.push(make_part(3));
+    let second = early_on_its_own(host);
+    mark_queued(waiting, true);
+    send(host);
+    let sends = std::mem::take(
+        &mut *super::SENT_TESTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let figures = tile_figures();
+    let held_bytes: Vec<Option<Vec<u8>>> = made
+        .iter()
+        .zip(parts)
+        .map(|(&at, (_, bytes))| {
+            let at = at?;
+            let copy = answer(at, 16)?;
+            Some(read_back(host, &copy, at, u64::try_from(bytes).unwrap()))
+        })
+        .collect();
+    let told = crate::memory::copy_queue::waited();
+    super::close();
+    TILES_TESTED.store(false, Ordering::Relaxed);
+    TESTED.store(false, Ordering::Relaxed);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+    let _ = unsafe { ravana_sys::vm::free(range, 0, 0x8000) };
+    assert_eq!(
+        while_held,
+        Ok(false),
+        "a pass waited for the allotments' lock, or sent while another thread held it"
+    );
+    assert_eq!(
+        first,
+        Ok(true),
+        "a pass sent nothing, or waited for bytes still being taken"
+    );
+    assert_eq!(
+        second,
+        Ok(false),
+        "a pass sent past a copy still being taken"
+    );
+    let number = waiting.expect("no copy was queued");
+    assert_sent_in_order(&sends, number, reserved, told);
+    assert_eq!(figures, if reserved { (3, 3, 3) } else { (0, 0, 0) });
+    for ((held, (from, bytes)), index) in held_bytes.iter().zip(parts).zip(0..) {
+        assert_eq!(
+            held.as_deref(),
+            Some(&pattern[from..from + bytes]),
+            "allotment {index}"
+        );
+    }
+}
+
+/// Asserts that `sends`, a sender pass's send and a submission's, sent the
+/// copies numbered `number - 2` and `number - 1`, then `number` and
+/// `number + 1`, with two tile mappings then one where the buffer is
+/// `reserved`, the pass's value below the submission's, and that the host's
+/// queue was `told` a value covering both.
+fn assert_sent_in_order(sends: &[(u64, Vec<u64>, usize)], number: u64, reserved: bool, told: u64) {
+    let (mappings_first, mappings_then) = if reserved { (2, 1) } else { (0, 0) };
+    assert_eq!(sends.len(), 2, "sends: {sends:?}");
+    assert_eq!(sends[0].1, [number - 2, number - 1]);
+    assert_eq!(sends[1].1, [number, number + 1]);
+    assert_eq!((sends[0].2, sends[1].2), (mappings_first, mappings_then));
+    assert!(
+        0 < sends[0].0 && sends[0].0 < sends[1].0,
+        "values {} then {}",
+        sends[0].0,
+        sends[1].0
+    );
+    assert!(
+        told >= sends[1].0,
+        "the host's queue was told {told}, the submission's send gave {}",
+        sends[1].0
+    );
 }
