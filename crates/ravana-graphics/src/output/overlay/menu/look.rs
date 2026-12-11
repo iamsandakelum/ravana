@@ -916,7 +916,9 @@ mod tests {
                     .collect();
                 (pieces.join(" "), String::new())
             }
-            Line::Strip { .. } | Line::Bar(_) => (String::from("?"), String::new()),
+            Line::Strip { .. } | Line::Bar(_) | Line::Meter { .. } => {
+                (String::from("?"), String::new())
+            }
         }
     }
 

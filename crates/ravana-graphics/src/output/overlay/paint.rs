@@ -3,9 +3,9 @@
 //! top, each line's text laid over the ground by the letters' coverage and
 //! in capitals only, the rules between sections, the history strips'
 //! filled areas across the panel with their underlined labels over their
-//! left ends, the stacked bars with their parts' names inside, and the rows
+//! left ends, the stacked bars with their parts' names inside, the rows
 //! of tabs over their rule, the open tab framed and joined to what lies
-//! under it. Every
+//! under it, and the meters filled in the strip's colours. Every
 //! line's letters are as large as the rows': titles, labels, names and
 //! notes alike. Text is set by its capitals, not its letters' cells: a
 //! row's capitals stand in the middle of its band, as a title's and a
@@ -32,6 +32,12 @@ const LIGHT: u32 = 150;
 /// The coverage from which a pixel counts as ink when capitals are
 /// measured: half.
 const INK: u8 = 128;
+
+/// The fewest letters' width a meter's bar takes.
+const METER_LEAST: u32 = 10;
+
+/// A meter filled whole, in the thousandths its fill is counted in.
+const METER_WHOLE: u16 = 1_000;
 
 /// The rows of `letters`' cell its capitals' ink takes, top and end, as an
 /// H draws it; the whole cell when it draws none.
@@ -102,7 +108,9 @@ impl Look {
     /// The height of `line`, the gap under it included.
     fn height(&self, line: &Line) -> u32 {
         match line {
-            Line::Text { .. } | Line::Foot { .. } | Line::Heading(_) => self.cell.1 + self.gap,
+            Line::Text { .. } | Line::Foot { .. } | Line::Heading(_) | Line::Meter { .. } => {
+                self.cell.1 + self.gap
+            }
             Line::Strip { .. } => self.strip + self.gap,
             Line::Bar(_) | Line::Tabs(_) => self.tabs(),
         }
@@ -129,6 +137,7 @@ impl Look {
                 (label + 2) * self.cell.0
             }
             Line::Bar(_) => 0,
+            Line::Meter { right, .. } => (letters_in(right) + 1 + METER_LEAST) * self.cell.0,
             Line::Tabs(tabs) => {
                 let letters = tabs
                     .iter()
@@ -467,6 +476,10 @@ pub(super) fn paint(panel: &Panel, letters: &Letters, look: &Look, picture: &mut
                 let bottom = top + letters.cell.1 + 2 * look.pad;
                 tab_row(picture, letters, sides, (top, bottom), tabs);
             }
+            Line::Meter { reached, right } => {
+                let set = top + look.centring();
+                meter(picture, letters, sides, (set, look.caps), (*reached, right));
+            }
         }
         top += look.height(line);
     }
@@ -480,16 +493,53 @@ fn frame(picture: &mut Picture, edge: u32) {
     picture.fill((0, height.saturating_sub(1)), (width, height), EDGE);
     picture.fill((0, 0), (1, height), EDGE);
     picture.fill((width.saturating_sub(1), 0), (width, height), EDGE);
-    let last = width.saturating_sub(1).max(1);
+    let last = width.saturating_sub(1);
     for x in 0..width {
-        let along = x * 510 / last;
-        let (from, to, by) = if along < 255 {
-            (STRIP[0], STRIP[1], along)
-        } else {
-            (STRIP[1], STRIP[2], along - 255)
-        };
-        let by = u8::try_from(by).unwrap_or(u8::MAX);
-        picture.fill((x, 0), (x + 1, edge), blend(from, to, by));
+        picture.fill((x, 0), (x + 1, edge), strip_colour(x, last));
+    }
+}
+
+/// The colour of [`STRIP`] `at` pixels along a run of it whose last pixel
+/// is `last` along: gold at its start, ember in its middle and maroon at
+/// its end.
+fn strip_colour(at: u32, last: u32) -> Colour {
+    let along = at.min(last) * 510 / last.max(1);
+    let (from, to, by) = if along < 255 {
+        (STRIP[0], STRIP[1], along)
+    } else {
+        (STRIP[1], STRIP[2], along - 255)
+    };
+    blend(from, to, u8::try_from(by).unwrap_or(u8::MAX))
+}
+
+/// Draws a meter across `sides` with `letters`, set at `top` as a line of
+/// text is, its capitals taking the rows `caps` of a cell: `figure` ending
+/// at the right edge, and before it, a letter apart, a bar as tall as the
+/// capitals over the track, filled from its left to `reached` thousandths
+/// of its length, each column in the colour [`STRIP`] has as far along
+/// the whole bar.
+fn meter(
+    picture: &mut Picture,
+    letters: &Letters,
+    (left, right): (u32, u32),
+    (top, caps): (u32, (u32, u32)),
+    (reached, figure): (u16, &[Span]),
+) {
+    text(picture, letters, (left, right), top, (&[], figure));
+    let end = right
+        .saturating_sub((letters_in(figure) + 1) * letters.cell.0)
+        .max(left);
+    let (high, low) = (top + caps.0, top + caps.1);
+    picture.fill((left, high), (end, low), TRACK);
+    let length = end - left;
+    let filled = u64::from(length) * u64::from(reached.min(METER_WHOLE)) / u64::from(METER_WHOLE);
+    let last = length.saturating_sub(1);
+    for at in 0..u32::try_from(filled).unwrap_or(length) {
+        picture.fill(
+            (left + at, high),
+            (left + at + 1, low),
+            strip_colour(at, last),
+        );
     }
 }
 
@@ -718,7 +768,7 @@ mod tests {
 
     use super::{Look, Picture, blend, capitals, centred, cover, fuller, paint};
     use crate::output::overlay::panel::{
-        CRIMSON, DIM, EDGE, GOLD, GROUND, LABEL, Line, Panel, Part, SAND, STRIP, TRACK, Tab,
+        CRIMSON, DIM, EDGE, EMBER, GOLD, GROUND, LABEL, Line, Panel, Part, SAND, STRIP, TRACK, Tab,
         TabKind, VALUE, span, value,
     };
 
@@ -1046,6 +1096,53 @@ mod tests {
         assert_eq!(at(&picture, 25, top + 10), TRACK, "its fill");
         assert_eq!(at(&picture, 30, top + 10), LABEL, "its letter");
         assert_eq!(at(&picture, 30, rule - 1), GROUND, "clear of the rule");
+    }
+
+    /// A meter's bar runs from the left margin to a letter before its
+    /// figure, which ends at the right margin, as tall as the capitals with
+    /// the ground above and below; it is filled from its left to its share
+    /// of its length in the strip's colours, gold at its start and maroon
+    /// at its end when whole, the track after; empty it is all track; it
+    /// needs room for its figure, a letter and ten letters of bar.
+    #[test]
+    fn fills_a_meter_in_the_strips_colours() {
+        let letters = letters();
+        let look = Look::of(&letters);
+        let figure = || vec![span("50%", VALUE)];
+        let mut half = Panel::new(24);
+        half.meter(500, figure());
+        let mut picture = Picture::default();
+        paint(&half, &letters, &look, &mut picture);
+        assert_eq!(picture.width, 2 * 18 + 240);
+        let (bar, middle) = (22, 27);
+        assert_eq!(at(&picture, 18, middle), GOLD, "gold at its start");
+        let tip = at(&picture, 117, middle);
+        assert!(
+            tip[1] < GOLD[1] && tip[1] >= EMBER[1],
+            "toward ember: {tip:?}"
+        );
+        assert_eq!(at(&picture, 118, middle), TRACK, "the track after");
+        assert_eq!(at(&picture, 217, middle), TRACK, "to a letter before");
+        assert_eq!(at(&picture, 218, middle), GROUND, "the letter apart");
+        assert_eq!(at(&picture, 228, middle), VALUE, "the figure");
+        assert_eq!(at(&picture, 257, middle), VALUE, "ending at the margin");
+        assert_eq!(at(&picture, 258, middle), GROUND);
+        assert_eq!(at(&picture, 18, bar - 1), GROUND, "above it");
+        assert_eq!(at(&picture, 18, bar), GOLD);
+        assert_eq!(at(&picture, 18, bar + 19), GOLD);
+        assert_eq!(at(&picture, 18, bar + 20), GROUND, "below it");
+        let mut whole = Panel::new(24);
+        whole.meter(1_000, figure());
+        paint(&whole, &letters, &look, &mut picture);
+        assert_eq!(at(&picture, 217, middle), STRIP[2], "maroon at its end");
+        let mut empty = Panel::new(24);
+        empty.meter(0, figure());
+        paint(&empty, &letters, &look, &mut picture);
+        assert_eq!(at(&picture, 18, middle), TRACK, "empty");
+        let mut narrow = Panel::new(2);
+        narrow.meter(0, figure());
+        assert_eq!(look.size(&narrow).0, 2 * 18 + (3 + 1 + 10) * 10);
+        assert!(matches!(narrow.lines[0], Line::Meter { reached: 0, .. }));
     }
 
     /// The cover is the whole output in the ground's colour with the card

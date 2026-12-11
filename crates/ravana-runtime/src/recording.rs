@@ -13,12 +13,17 @@
 //! keys, mouse and pads go nowhere (`ravana-input`), and the run's sound
 //! is muted while it records, and a mark beside the book
 //! says so until it is given back, so a start after a recording that was
-//! ended before it could give the sound back gives it back.
+//! ended before it could give the sound back gives it back, and takes away
+//! the progress that recording told beside the book. Each step the driver
+//! starts is said to the book's progress with how long it lasts, for the
+//! cover and the warm to show, and that it went on without seeing the
+//! game's first screen where so.
 
 use std::time::Duration;
 
+use ravana_core::recording::Step;
 use ravana_graphics::output::start_screen_seen;
-use ravana_graphics::pipeline::book;
+use ravana_graphics::pipeline::book::{self, progress};
 use ravana_input::action::Control;
 use ravana_input::press::{press_now, since_opened};
 
@@ -42,6 +47,16 @@ const NEXT_SCREEN: Duration = Duration::from_secs(3);
 /// The wait between the presses on one screen.
 const BETWEEN: Duration = Duration::from_millis(900);
 
+/// The presses that tick the boxes of the screen after the legal notices
+/// and go on.
+const BOXES: [Control; 5] = [
+    Control::A,
+    Control::Down,
+    Control::A,
+    Control::Down,
+    Control::A,
+];
+
 /// How often A is pressed once the first screens are passed.
 const A_EVERY: Duration = Duration::from_secs(3);
 
@@ -57,10 +72,13 @@ const MUTED: &str = "recording-muted.txt";
 
 /// Mutes the sound and starts the driver on a thread of its own when this
 /// run records the book; otherwise gives back the sound a recording left
-/// muted.
+/// muted and takes away the progress one left told beside the book.
 pub(crate) fn start() {
     if !book::recording() {
         unmute_left();
+        if let Some(folder) = book::folder() {
+            progress::forget(&folder);
+        }
         return;
     }
     mute(true);
@@ -139,8 +157,11 @@ fn opened_for() -> Duration {
     since_opened().unwrap_or_default()
 }
 
-/// Drives the game as the module says, each step logged.
+/// Drives the game as the module says, each step logged and said to the
+/// book's progress as it starts: the first A at the start screen starts
+/// the story, the rest wait for the render phases.
 fn drive() {
+    progress::step(Step::Starting, None);
     if !wait_for(|| since_opened().is_some(), OPEN_LATEST) {
         tracing::warn!(target: "input", "the recording's game never opened its input; nothing is pressed");
         return;
@@ -151,25 +172,29 @@ fn drive() {
         LAST_PRESS,
     ) && start_screen_seen();
     tracing::info!(target: "input", seen, seconds = opened_for().as_secs(), "the recording presses past the first screens");
+    if !seen {
+        progress::unseen();
+    }
+    progress::step(Step::FirstScreen, Some(SETTLE));
     std::thread::sleep(SETTLE);
+    progress::step(Step::Notices, Some(NOTICE_READ + NEXT_SCREEN));
     press(Control::Down);
     std::thread::sleep(NOTICE_READ);
     press(Control::A);
     std::thread::sleep(NEXT_SCREEN);
-    for control in [
-        Control::A,
-        Control::Down,
-        Control::A,
-        Control::Down,
-        Control::A,
-    ] {
+    let boxes = u32::try_from(BOXES.len()).unwrap_or(u32::MAX);
+    progress::step(Step::Boxes, Some(BETWEEN * boxes + NEXT_SCREEN));
+    for control in BOXES {
         press(control);
         std::thread::sleep(BETWEEN);
     }
     std::thread::sleep(NEXT_SCREEN);
+    let mut step = (Step::Story, Some(A_EVERY));
     while opened_for() < LAST_PRESS {
+        progress::step(step.0, step.1);
         press(Control::A);
         std::thread::sleep(A_EVERY);
+        step = (Step::Phases, None);
     }
     tracing::info!(target: "input", phases = book::phases_seen(), "the recording's presses end");
 }

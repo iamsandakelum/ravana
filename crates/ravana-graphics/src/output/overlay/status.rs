@@ -873,7 +873,11 @@ mod tests {
             .filter_map(|line| match line {
                 Line::Text { left, right } => Some(format!("{}|{}", joined(left), joined(right))),
                 Line::Foot { left, .. } => Some(format!("{}|", joined(left))),
-                Line::Heading(_) | Line::Strip { .. } | Line::Bar(_) | Line::Tabs(_) => None,
+                Line::Heading(_)
+                | Line::Strip { .. }
+                | Line::Bar(_)
+                | Line::Tabs(_)
+                | Line::Meter { .. } => None,
             })
             .collect()
     }
@@ -904,6 +908,7 @@ mod tests {
                 }
                 Line::Strip { colour, .. } => vec![*colour],
                 Line::Bar(parts) => parts.iter().map(|part| part.colour).collect(),
+                Line::Meter { right, .. } => right.iter().map(|span| span.colour).collect(),
                 Line::Heading(_) | Line::Tabs(_) => Vec::new(),
             })
             .collect()

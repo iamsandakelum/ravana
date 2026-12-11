@@ -16,7 +16,10 @@
 //! start press, which the run reaches by pressing past the game's first
 //! screens itself (`ravana-runtime`'s recording driver). Once the render phases are made with the book kept, in a
 //! recording run or in play, `known-whole.txt` beside the book says it
-//! holds both batches, so a warm records it no more.
+//! holds both batches, so a warm records it no more. A recording run's
+//! progress, [`progress`], is shared with the cover over its picture and
+//! told every half second beside the book for the warm that started it,
+//! until the run ends itself.
 //!
 //! The containers the book holds on disk, those it found and those its
 //! writer appended, are where a shader's container is read back by its
@@ -43,11 +46,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use ravana_core::recording::{MOST, QUIET, Step};
 use ravana_core::switches::{Flag, Rule};
 
 use super::record::Record;
 use super::state::GraphicsState;
 use super::{STAGES, Shader, intern, library, translation};
+
+pub mod progress;
 
 /// Keeps the book: `RAVANA_PIPELINE_BOOK=1`.
 static PIPELINE_BOOK: Flag = Flag::new("RAVANA_PIPELINE_BOOK", Rule::OnlyIfOne);
@@ -56,13 +62,6 @@ static PIPELINE_BOOK: Flag = Flag::new("RAVANA_PIPELINE_BOOK", Rule::OnlyIfOne);
 /// `RAVANA_RECORD_BOOK=1`, set by the warm that records an empty book by
 /// starting the game.
 static RECORD_BOOK: Flag = Flag::new("RAVANA_RECORD_BOOK", Rule::OnlyIfOne);
-
-/// How long a recording run's book must take nothing new, after the
-/// render phases are made, before the run ends.
-const QUIET: Duration = Duration::from_secs(30);
-
-/// The longest a recording run lasts.
-const MOST_RECORDING: Duration = Duration::from_secs(300);
 
 /// The file beside the book that says it holds the pipelines of the
 /// render phases too: written once they are made with the book kept.
@@ -469,6 +468,7 @@ pub fn note(record: &Record) {
         });
         *book = opened.map_or(Book::Off, |mut open| {
             hand_over(&mut open);
+            progress::holds(open.keys.len());
             let _ = std::thread::Builder::new()
                 .name(String::from("ravana pipeline book"))
                 .spawn(writer);
@@ -477,6 +477,7 @@ pub fn note(record: &Record) {
     }
     if let Book::Open(open) = &mut *book {
         note_in(open, record.key(), record.stages(), record.state());
+        progress::holds(open.keys.len());
     }
 }
 
@@ -495,7 +496,7 @@ pub fn flush_now() {
 /// the render phases' making, `phases` into it, and its last new pipeline,
 /// `last_new` into it.
 pub fn recorded(elapsed: Duration, phases: Option<Duration>, last_new: Duration) -> bool {
-    elapsed >= MOST_RECORDING
+    elapsed >= MOST
         || phases.is_some_and(|phases| elapsed.saturating_sub(phases.max(last_new)) >= QUIET)
 }
 
@@ -518,12 +519,16 @@ fn phases_at() -> Option<Duration> {
     }
 }
 
-/// Notes that the game made its render phases: with the book kept, what it
-/// noted is appended and [`WHOLE`] written beside it, once, as the book
-/// now holds the pipelines of the start and of the render phases.
+/// Notes that the game made its render phases, a recording run settling
+/// from then: with the book kept, what it noted is appended and [`WHOLE`]
+/// written beside it, once, as the book now holds the pipelines of the
+/// start and of the render phases.
 pub fn phases_made() {
     let at = u64::try_from(STARTED.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
     let _ = PHASES_AT.compare_exchange(0, at + 1, Ordering::AcqRel, Ordering::Acquire);
+    if RECORD_BOOK.on() {
+        progress::step(Step::Settling, None);
+    }
     if !PIPELINE_BOOK.on() || SAID_WHOLE.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -549,9 +554,38 @@ pub fn whole(folder: &Path) -> bool {
     folder.join(WHOLE).is_file()
 }
 
-/// Watches a recording run, `RAVANA_RECORD_BOOK=1`: once it is recorded,
-/// the book is appended to, said, and the run handed to `end`, which ends
-/// the process. Nothing without the switch.
+/// The pipelines the book in `folder` held when [`WHOLE`] beside it was
+/// written; none without it, or for one that does not read.
+fn whole_count(folder: &Path) -> Option<u64> {
+    std::fs::read_to_string(folder.join(WHOLE))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The pipelines the book's file in `folder` holds, each key once, up to
+/// its last whole entry, as opening the book counts them; none where the
+/// file does not read.
+fn held_on_disk(folder: &Path) -> Option<usize> {
+    let mut file = File::open(folder.join(PIPELINES)).ok()?;
+    let (entries, _) = pipeline_entries(&mut file).ok()?;
+    Some(
+        entries
+            .iter()
+            .map(|entry| entry.key)
+            .collect::<HashSet<_>>()
+            .len(),
+    )
+}
+
+/// Watches a recording run, `RAVANA_RECORD_BOOK=1`, on a thread of its
+/// own: it first counts the book its files hold and the count of a whole
+/// book where one was counted, so the progress tells the book's count
+/// before the game notes a pipeline; then its progress is told beside the
+/// book every half second; once it is recorded, the last step is said, the
+/// book appended to, the progress told beside it taken away, and the run
+/// handed to `end`, which ends the process. Nothing without the switch.
 pub fn end_when_recorded(end: fn()) {
     if !RECORD_BOOK.on() {
         return;
@@ -561,15 +595,31 @@ pub fn end_when_recorded(end: fn()) {
     let _ = std::thread::Builder::new()
         .name(String::from("ravana book recording"))
         .spawn(move || {
+            let folder = folder();
+            if let Some(folder) = &folder {
+                if let Some(count) = held_on_disk(folder) {
+                    progress::holds(count);
+                }
+                if let Some(count) = whole_count(folder) {
+                    progress::expect(count);
+                }
+            }
             loop {
                 std::thread::sleep(LOOK_EVERY);
                 let elapsed = STARTED.elapsed();
                 let last_new = Duration::from_millis(LAST_NEW.load(Ordering::Relaxed));
                 if recorded(elapsed, phases_at(), last_new) {
+                    progress::step(Step::Done, None);
                     flush_now();
+                    if let Some(folder) = &folder {
+                        progress::forget(folder);
+                    }
                     tracing::info!(target: "pipelines", added = ADDED.load(Ordering::Relaxed), seconds = elapsed.as_secs(), phases = phases_at().is_some(), "the book is recorded: the run ends itself");
                     end();
                     return;
+                }
+                if let Some(folder) = &folder {
+                    progress::tell(folder);
                 }
             }
         });

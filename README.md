@@ -301,7 +301,7 @@ Before play, Ravana prepares the game:
 
 1. It copies the game's executable into its cache and prepares the copy.
 2. It translates the game's shaders on all CPU cores, in about two minutes on the reference laptop. This repeats only when an update changes the translator.
-3. It records the pipelines the game makes. The game opens by itself behind a cover that says it is not gameplay, muted, and goes past its first screens on its own from a copy of your profile. Your keys, mouse and pads are ignored meanwhile. It closes itself after a minute or two. This happens once.
+3. It records the pipelines the game makes. The game opens by itself behind a cover that says it is not gameplay, muted, and goes past its first screens on its own from a copy of your profile. The cover shows a progress bar, the current step, the pipelines learned and the time left. The console shows the same. Your keys, mouse and pads are ignored meanwhile. It closes itself after a minute or two. This happens once.
 4. It builds every pipeline: the game's shipped ones and the ~88,000 it makes. This takes several minutes the first time, and seconds later unless the GPU driver changed.
 
 A warm-up you stop resumes where it stopped.
