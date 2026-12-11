@@ -96,9 +96,6 @@ static COMPUTE_WAIT_MS: Number = Number::new("RAVANA_COMPUTE_WAIT_MS");
 /// Each wait reserves all that is left of the frame's budget unless `0`.
 static PIPELINE_WAIT_SHARED: Flag = Flag::new("RAVANA_PIPELINE_WAIT_SHARED", Rule::OnUnlessZero);
 
-/// Every pipeline started early at its creation at `1`.
-static EARLY_ALL: Flag = Flag::new("RAVANA_EARLY_ALL", Rule::OnlyIfOne);
-
 /// Whether a draw waits for its pipeline only in the frame the pipeline
 /// was first asked for in: `RAVANA_PIPELINE_WAIT_FIRST`, only with 1.
 static WAIT_FIRST: Flag = Flag::new("RAVANA_PIPELINE_WAIT_FIRST", Rule::OnlyIfOne);
@@ -927,9 +924,9 @@ fn waiting() -> usize {
 
 /// Starts `record` at its creation where it should be, spec 09 3.16: a
 /// record making the first scene's inputs as asked for, so it goes to the
-/// screen list; one an earlier run asked for, one new since the warm built
-/// every record, [`super::built::lacks`], or any with `RAVANA_EARLY_ALL=1`,
-/// as early. Its quad-mask variant is started early too where an earlier
+/// screen list; one an earlier run asked for, or one new since the warm
+/// built every record, [`super::built::lacks`], as early. Its quad-mask
+/// variant is started early too where an earlier
 /// run's draws asked for it. One without shaders or left out by choice is
 /// not started.
 pub fn created(record: &Arc<Record>) {
@@ -940,16 +937,20 @@ pub fn created(record: &Arc<Record>) {
     if record.scene_input() {
         CREATED[1].fetch_add(1, Ordering::Relaxed);
         start(record, REQUESTED);
-    } else if EARLY_ALL.on() || {
-        let key = record.key_hex();
-        super::history::wanted_early(&key) || super::built::lacks(&key)
-    } {
+    } else if early(&record.key_hex()) {
         CREATED[1].fetch_add(1, Ordering::Relaxed);
         start(record, EARLY);
     }
     if crate::draw::quad_mask::on() && super::history::wanted_early(&record.masked_key_hex()) {
         start(record.masked(), EARLY);
     }
+}
+
+/// Whether the record of `key` is started early at its creation: an
+/// earlier run asked for it, or it is new since the warm built every
+/// record.
+fn early(key: &str) -> bool {
+    super::history::wanted_early(key) || super::built::lacks(key)
 }
 
 /// Records created so far with stages and not left out, and those of them
