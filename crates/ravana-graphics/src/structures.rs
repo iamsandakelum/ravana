@@ -2675,8 +2675,8 @@ fn speak_peak() {
 /// Tells each second the most card memory host structures took
 /// ([`speak_peak`]); and, on the meter's longer lines, the builds,
 /// updates, rehydrates and copies recorded since the start, the instances
-/// naming no host
-/// structure the card counted, those it found naming one it had not
+/// naming no host structure the card counted and those of them whose own
+/// mask was 0 already, those it found naming one it had not
 /// built yet in its order and those whose transform it found not finite
 /// or past 1e10, the bottom levels left out of top levels'
 /// tables for want of room, the top levels whose instances the
@@ -2723,6 +2723,7 @@ fn speak(_frames: u64, long: bool) {
         rehydrates = counts[REHYDRATES],
         copies = counts[COPIES],
         instances_nameless = nameless,
+        instances_nameless_masked = instances::masked(),
         named_before_built = instances::unbuilt(),
         transforms_unbounded = instances::unbounded(),
         tables_left_out = instances::left_out(),

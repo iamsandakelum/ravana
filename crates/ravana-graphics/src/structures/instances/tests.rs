@@ -14,7 +14,8 @@ use std::sync::{Arc, PoisonError};
 use super::super::positions::NONE;
 use super::super::stamps;
 use super::{
-    Making, SOURCE, Standing, fresh_places, missed, record, sampled, table, unbounded, unbuilt,
+    MASKED, Making, PLACES, SAMPLE, SOURCE, Standing, fresh_places, masked, missed, record,
+    sampled, table, tally_bytes, unbounded, unbuilt,
 };
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Kind, make};
@@ -31,6 +32,17 @@ fn pass_compiles() {
 #[test]
 fn slots_are_read_within_the_stamps() {
     assert!(SOURCE.contains(&format!("SLOTS = {}u;", stamps::SLOTS)));
+}
+
+/// The count of instances naming none whose own mask was 0 lies where the
+/// pass adds it, past the sample's places, within the tally.
+#[test]
+fn the_masked_count_lies_past_the_sample() {
+    assert!(SOURCE.contains(&format!("PLACES = {PLACES}u;")));
+    assert!(SOURCE.contains("MASKED_AT = 16u + 8u * PLACES;"));
+    assert_eq!(SAMPLE, 16);
+    assert_eq!(MASKED, 16 + 8 * usize::try_from(PLACES).unwrap());
+    assert!(u64::try_from(MASKED + 4).unwrap() <= tally_bytes());
 }
 
 /// The places written since a count of them are read oldest first, and of
@@ -54,13 +66,33 @@ fn words(cpu: usize, bytes: usize) -> Vec<u32> {
     unsafe { std::slice::from_raw_parts(pointer, bytes / 4) }.to_vec()
 }
 
-/// On the card: of four instances, the one naming a bottom level with no
+/// The 64 bytes of each instance as the title writes it, of `named`'s
+/// bottom-level address, flags and mask: the transform's words 1 to 12,
+/// the instance's number 7.
+fn titled(named: &[(u64, u8, u8)]) -> Vec<[u8; 64]> {
+    named
+        .iter()
+        .map(|&(name, flags, mask)| {
+            let mut instance = [0_u8; 64];
+            for (at, word) in (0..48).step_by(4).zip(1_u32..) {
+                instance[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            instance[48] = 7;
+            instance[51] = mask;
+            instance[55] = flags;
+            instance[56..].copy_from_slice(&name.to_le_bytes());
+            instance
+        })
+        .collect()
+}
+
+/// On the card: of five instances, the one naming a bottom level with no
 /// copy and the one naming a bottom level with a copy whose slot holds the
 /// stamp the table expects, written by the stamps' pass before, take their
-/// host structures; the one naming neither none, counted once with its
-/// address sampled; the one naming a bottom level whose slot holds another
-/// stamp none, counted as named before built; masks, flags and transforms
-/// as the module says.
+/// host structures; the two naming neither none, each counted with its
+/// address sampled, the one whose own mask was 0 counted apart too; the
+/// one naming a bottom level whose slot holds another stamp none, counted
+/// as named before built; masks, flags and transforms as the module says.
 #[test]
 fn instances_are_made_on_the_card() {
     let _turn = crate::tests::host::CARD
@@ -94,33 +126,25 @@ fn instances_are_made_on_the_card() {
     };
     let table = table(host, 3).unwrap();
     table.write(Arc::new(standing));
-    let mut written = [[0_u8; 64]; 4];
-    let named = [
-        (0x2000_u64, 0x0F_u8),
-        (0x1234, 0xC5),
-        (0x1000, 0x03),
-        (0x3000, 0x01),
-    ];
-    for (instance, (name, flags)) in written.iter_mut().zip(named) {
-        for (at, word) in (0..48).step_by(4).zip(1_u32..) {
-            instance[at..at + 4].copy_from_slice(&word.to_le_bytes());
-        }
-        instance[48..52].copy_from_slice(&0xFF00_0007_u32.to_le_bytes());
-        instance[55] = flags;
-        instance[56..].copy_from_slice(&name.to_le_bytes());
-    }
-    let source = factory::upload(host, 256).unwrap();
+    let written = titled(&[
+        (0x2000, 0x0F, 0xFF),
+        (0x1234, 0xC5, 0xFF),
+        (0x1000, 0x03, 0xFF),
+        (0x3000, 0x01, 0xFF),
+        (0x5678, 0x00, 0x00),
+    ]);
+    let source = factory::upload(host, 512).unwrap();
     super::super::write(&source, 0, written.as_flattened());
     let (made, array) = (
-        make(host, Kind::Shared, 256).unwrap(),
-        make(host, Kind::Shared, 256).unwrap(),
+        make(host, Kind::Shared, 512).unwrap(),
+        make(host, Kind::Shared, 512).unwrap(),
     );
     let (counted, turns) = missed();
-    let early = unbuilt();
+    let (early, hidden) = (unbuilt(), masked());
     let mut list = HostList::fresh(host).unwrap();
     let making = Making {
         source: source.gpu,
-        count: 4,
+        count: 5,
         into: made.gpu,
         array: Some(array.gpu),
     };
@@ -135,13 +159,14 @@ fn instances_are_made_on_the_card() {
     factory::give_back(source);
     factory::give_back(table.upload().clone());
     assert_eq!(stamps::read(stamped.place()), stamp);
-    let instances = words(made.cpu, 256);
+    let instances = words(made.cpu, 320);
     let transform: Vec<u32> = (1..=12).collect();
     for (place, (name, mask, flags)) in [
         (0xBBBB_0000_u32, 0xFF_u32, 0x0F_u32),
         (0, 0, 0x05),
         (0xAAAA_0000, 0xFF, 0x03),
         (0, 0, 0x01),
+        (0, 0, 0x00),
     ]
     .into_iter()
     .enumerate()
@@ -152,15 +177,18 @@ fn instances_are_made_on_the_card() {
         assert_eq!(instance[13] >> 24, flags, "instance {place}");
         assert_eq!(instance[14..], [name, 0], "instance {place}");
     }
-    let entries = words(array.cpu, 212);
-    assert_eq!(entries[0], 4);
-    for (place, copy) in [NONE, NONE, 64, NONE].into_iter().enumerate() {
+    let entries = words(array.cpu, 264);
+    assert_eq!(entries[0], 5);
+    for (place, copy) in [NONE, NONE, 64, NONE, NONE].into_iter().enumerate() {
         let entry = &entries[1 + 13 * place..14 + 13 * place];
         assert_eq!((entry[0], &entry[1..]), (copy, transform.as_slice()));
     }
     let (now, turned) = missed();
-    assert_eq!(now.wrapping_sub(counted), 1);
-    assert_eq!(sampled(turns, turned), [0x1234]);
+    assert_eq!(now.wrapping_sub(counted), 2);
+    let mut named_none = sampled(turns, turned);
+    named_none.sort_unstable();
+    assert_eq!(named_none, [0x1234, 0x5678]);
+    assert_eq!(masked().wrapping_sub(hidden), 1);
     assert_eq!(unbuilt().wrapping_sub(early), 1);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }

@@ -9,7 +9,9 @@
 //! card address of the host structure there; one naming none is given no
 //! structure and a mask of 0, and counted on the card with the address it
 //! named, written in turn over the 4,096 places of a sample, which the
-//! structures' report sorts and the frame's budget builds first (`budget`). One
+//! structures' report sorts and the frame's budget builds first (`budget`),
+//! and counted apart where its own mask was 0 already, as no ray of the
+//! title's meets it then. One
 //! naming a bottom level whose range's slot among the stamps does not hold
 //! the stamp the book gave it names none too, as the card has not built
 //! that structure yet in its order, and is counted apart, named before
@@ -50,6 +52,10 @@ const PLACES: u32 = 4096;
 
 /// Where the tally's sample starts.
 const SAMPLE: usize = 16;
+
+/// Where the tally's count of instances naming no host structure whose
+/// own mask was 0 lies, past the sample.
+const MASKED: usize = SAMPLE + 8 * PLACES as usize;
 
 /// The bytes of a table's head: its count of entries, then three dwords
 /// left 0.
@@ -286,9 +292,11 @@ pub(super) fn left_out() -> u64 {
     LEFT_OUT.load(Ordering::Relaxed)
 }
 
-/// The bytes of the tally: its counts, then its sample's places.
+/// The bytes of the tally: its counts, its sample's places, then the
+/// count of those naming none whose own mask was 0, in 16 bytes of its
+/// own.
 fn tally_bytes() -> u64 {
-    16 + 8 * u64::from(PLACES)
+    16 + 8 * u64::from(PLACES) + 16
 }
 
 /// A table in upload memory on `host` with room for `reach` entries and a
@@ -447,6 +455,13 @@ pub(super) fn named_since(seen: &mut u32) -> Vec<u64> {
     let named = sampled(*seen, turns);
     *seen = turns;
     named
+}
+
+/// Of the instances naming no host structure, those whose own mask was 0
+/// already, so that no ray of the title's met them, that the passes
+/// counted since the start, wrapping past `u32::MAX`.
+pub(super) fn masked() -> u32 {
+    tally_word(MASKED / 4)
 }
 
 /// The instances naming a bottom level the card had not built yet in its
