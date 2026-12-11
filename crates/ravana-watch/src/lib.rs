@@ -35,6 +35,13 @@ mod tests;
 /// Bytes of a block: the unit of guards and of the write log's pages.
 pub const BLOCK: usize = quiet::BLOCK;
 
+/// Plans where the run's threads go, once, before the title starts: with
+/// `RAVANA_LINE_CORE` (on unless 0) a core of the fast ones is kept for the
+/// submission line's thread, every other thread of the process off it.
+pub fn plan_placement() {
+    place::plan();
+}
+
 /// Places the calling thread as a helper of Ravana's that a frame waits
 /// for one by one: at the helpers' priority and, from `RAVANA_FAST_CORES`
 /// 1, on the fast cores, as the write watch's own askers are placed.
@@ -42,8 +49,9 @@ pub fn place_helper() {
     place::place(place::Role::Chain);
 }
 
-/// Places the calling thread as the submission line's: above normal and,
-/// from `RAVANA_FAST_CORES` 1, on the fast cores.
+/// Places the calling thread as the submission line's: at highest priority
+/// on the core kept for it, or with none kept above normal and, from
+/// `RAVANA_FAST_CORES` 1, on the fast cores.
 pub fn place_line() {
     place::place(place::Role::Line);
 }

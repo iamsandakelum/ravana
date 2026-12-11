@@ -449,6 +449,7 @@ fn bootstrap() -> Result<u32, String> {
         ravana_graphics::set_console(console());
         return Ok(ravana_graphics::pipeline::warm::run(spec));
     }
+    ravana_watch::plan_placement();
     ravana_platform::xmem::low::keep();
     ravana_graphics::list::upload::keep_room();
     if !std::arch::is_x86_feature_detected!("avx2") {
