@@ -6,8 +6,9 @@ use super::table::{OPAQUE, ROOTED, SEE_THROUGH, STEPS, TABLE};
 use super::{
     CULL_BACK_FACING_TRIANGLES, CULL_FRONT_FACING_TRIANGLES, CULL_NON_OPAQUE, FORCE_NON_OPAQUE,
     FORCE_OPAQUE, Lift, Lifted, Meaning, OPACITY, SKIP_PROCEDURAL_PRIMITIVES, STEP,
-    STRUCTURE_VIEWS, SeeThrough, Steps, first_ordinal, key, keys, listed, made_flags, pair_view,
-    program_views, query_flags, step_flags, stepped, vector, view_slot, walk,
+    STRUCTURE_VIEWS, SeeThrough, Steps, bound_flags, bounded, first_ordinal, key, keys, listed,
+    made_flags, pair_view, program_views, query_flags, step_flags, stepped, vector, view_slot,
+    walk,
 };
 use crate::emit::switches::{LadderSwitches, host_float};
 use crate::emit::translate::{Options, translate_lifted};
@@ -357,8 +358,8 @@ fn see_through_reads_program_keys() {
 /// The programs the see-through switch holds by default, read from the
 /// game's archive and translated for a card of 32-lane waves, lift every
 /// walk and lower to programs the validator takes, with the switch's
-/// default and with it at `0`, the two differing; skipped without
-/// `RAVANA_GAME_DIR`.
+/// default stepping and skipping and with it at `0`, the three differing;
+/// skipped without `RAVANA_GAME_DIR`.
 #[test]
 fn see_through_programs_lift_and_validate() {
     let Some(archive) = crate::pack::tests::game_archive() else {
@@ -380,11 +381,12 @@ fn see_through_programs_lift_and_validate() {
             .iter()
             .find(|entry| entry.key == short)
             .map(|entry| u32::try_from(entry.walks.len()).unwrap());
-        let made = |see_through| {
+        let made = |see_through, see_through_steps| {
             let options = Options {
                 host,
                 switches: LowerSwitches {
                     see_through,
+                    see_through_steps,
                     ..LowerSwitches::default()
                 },
                 ladder: LadderSwitches::default(),
@@ -393,11 +395,13 @@ fn see_through_programs_lift_and_validate() {
             assert_eq!(program.lift, walks.map(Lifted::Walks), "{short:016x}");
             crate::dxil::tests::signed(&program.finished.container)
         };
-        assert_ne!(
-            made(SeeThrough::default()),
-            made(SeeThrough::NONE),
-            "{short:016x}"
-        );
+        let stepping = made(SeeThrough::default(), true);
+        let skipping = made(SeeThrough::default(), false);
+        let forced = made(SeeThrough::NONE, true);
+        assert_ne!(stepping, skipping, "{short:016x}");
+        assert_ne!(stepping, forced, "{short:016x}");
+        assert_ne!(skipping, forced, "{short:016x}");
+        assert_eq!(forced, made(SeeThrough::NONE, false), "{short:016x}");
     }
 }
 
@@ -538,18 +542,18 @@ fn candidate_steps_write_the_face_and_winding() {
 /// steps switch holds step through their candidates, twenty in all, each
 /// of the 64-bit form, its lanes naming no flags of their own, and traced
 /// with every triangle opaque and no other flag; none with the switch
-/// holding none, with the opaque switch off, or for a program the
-/// see-through switch holds, whose walks skip triangles not opaque
-/// instead. The grid gather, named by the steps switch, steps
-/// through its walks of every triangle only once the see-through switch
-/// lets it go.
+/// holding none, with the opaque switch off, or, with the see-through
+/// programs skipping, for a program the see-through switch holds, whose
+/// walks skip triangles not opaque instead. The grid gather, named by the
+/// steps switch, steps through its walks of every triangle only once the
+/// see-through switch lets it go.
 #[test]
 fn stepped_walks_are_the_gathers_walks_of_every_triangle() {
     let held = Steps::default();
     let (mut ordinal, mut stepping) = (0_u32, 0);
     for listed in TABLE {
         for walked in listed.walks {
-            let steps = stepped(ordinal, true, SeeThrough::default(), held);
+            let steps = stepped(ordinal, true, SeeThrough::default(), held, false);
             let wanted = STEPS.contains(&listed.key)
                 && walked.body.is_some()
                 && walked.flags & FORCE_NON_OPAQUE != 0;
@@ -560,10 +564,16 @@ fn stepped_walks_are_the_gathers_walks_of_every_triangle() {
                 assert_eq!(step_flags(walked.flags), FORCE_OPAQUE);
                 assert!(d3d12_takes(step_flags(walked.flags)));
             }
-            assert!(!stepped(ordinal, false, SeeThrough::default(), held));
-            assert!(!stepped(ordinal, true, SeeThrough::default(), Steps::NONE));
+            assert!(!stepped(ordinal, false, SeeThrough::default(), held, false));
+            assert!(!stepped(
+                ordinal,
+                true,
+                SeeThrough::default(),
+                Steps::NONE,
+                false
+            ));
             let seen_through = SeeThrough::of(STEPS.iter().copied());
-            assert!(!stepped(ordinal, true, seen_through, held));
+            assert!(!stepped(ordinal, true, seen_through, held, false));
             ordinal += 1;
         }
     }
@@ -579,13 +589,71 @@ fn stepped_walks_are_the_gathers_walks_of_every_triangle() {
             place,
             true,
             SeeThrough::default(),
-            Steps::of([grid])
+            Steps::of([grid]),
+            false
         ));
         assert_eq!(
-            stepped(place, true, SeeThrough::NONE, Steps::of([grid])),
+            stepped(place, true, SeeThrough::NONE, Steps::of([grid]), false),
             walked.flags & FORCE_NON_OPAQUE != 0
         );
     }
+}
+
+/// With the see-through programs stepping, every walk of the three
+/// programs the see-through switch holds by default steps besides the
+/// gathers' walks of every triangle: the grid gather's walks of every
+/// triangle as the gathers' do, the walks with a body that cull back faces
+/// and keep each triangle's own opacity bounded by the nearest opaque
+/// triangle, found culling the triangles not opaque, and the two far walks
+/// splitting every triangle by facing; their steps' queries take every
+/// triangle as opaque and keep their culling of faces, and D3D12 takes
+/// every flag they trace with. None of them with the opaque switch off,
+/// with the see-through switch holding none, or with the see-through
+/// programs skipping.
+#[test]
+fn see_through_walks_step_with_their_own_opacity() {
+    let (mut stepping, mut bounded_walks, mut split) = (0, 0, 0);
+    for listed in TABLE {
+        let through = SEE_THROUGH.contains(&listed.key);
+        for (place, walked) in (first_ordinal(listed.key)..).zip(listed.walks) {
+            let steps = stepped(place, true, SeeThrough::default(), Steps::default(), true);
+            let gathers = STEPS.contains(&listed.key)
+                && walked.body.is_some()
+                && walked.flags & FORCE_NON_OPAQUE != 0;
+            assert_eq!(steps, through || gathers, "{:016x} {place}", listed.key);
+            if !through {
+                continue;
+            }
+            stepping += 1;
+            for (opaque, held, seen) in [
+                (false, SeeThrough::default(), true),
+                (true, SeeThrough::NONE, true),
+                (true, SeeThrough::default(), false),
+            ] {
+                assert!(!stepped(place, opaque, held, Steps::NONE, seen));
+            }
+            let traced = step_flags(walked.flags);
+            assert!(d3d12_takes(traced));
+            assert_eq!(traced & OPACITY, FORCE_OPAQUE);
+            assert_eq!(traced & !OPACITY, walked.flags & !OPACITY);
+            match walked.body {
+                Some(_) if bounded(walked.flags) => {
+                    assert_eq!(walked.flags, CULL_BACK_FACING_TRIANGLES);
+                    let bound = bound_flags(walked.flags);
+                    assert_eq!(bound, CULL_BACK_FACING_TRIANGLES | CULL_NON_OPAQUE);
+                    assert!(d3d12_takes(bound));
+                    bounded_walks += 1;
+                }
+                Some(_) => assert_eq!(walked.flags & OPACITY, FORCE_NON_OPAQUE),
+                None => {
+                    assert_eq!(walked.flags, FORCE_NON_OPAQUE);
+                    assert!(walked.front_distance().is_some());
+                    split += 1;
+                }
+            }
+        }
+    }
+    assert_eq!((stepping, bounded_walks, split), (14, 9, 2));
 }
 
 /// A stepped walk's steps read back with their mark, which an unstepped

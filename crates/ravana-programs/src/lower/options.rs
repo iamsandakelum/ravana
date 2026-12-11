@@ -306,6 +306,12 @@ pub struct LowerSwitches {
     /// nearest first, an opaque query a step, so their bodies decide as on
     /// the console.
     pub steps: Steps,
+    /// Whether the programs [`Self::see_through`] holds step through the
+    /// triangles in place of skipping those not opaque: every walk with a
+    /// body, an opaque triangle committing without it where the walk keeps
+    /// each triangle's own opacity, and every walk that splits its
+    /// triangles by facing.
+    pub see_through_steps: bool,
     /// What the title's ray-tracing node tests find: missed while its
     /// structure builder does not run, as its structures are then never
     /// built, a program of shadow rays meeting a stand-in occluder.
@@ -351,6 +357,7 @@ impl Default for LowerSwitches {
             opaque_rays: true,
             see_through: SeeThrough::default(),
             steps: Steps::default(),
+            see_through_steps: true,
             node_tests: NodeTests::Missed,
             amd: AmdForms::ALL,
         }

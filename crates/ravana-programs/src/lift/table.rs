@@ -1995,9 +1995,10 @@ const SCREEN_PROBE_RAYS: Listed = Listed {
 /// instance, geometry, primitive, transform and corners, the corners from
 /// the host's copies of the triangles, give the facing test and the
 /// V-buffer's words. Two pairs of walks share what follows them. Its
-/// seventh walk, of the far structure, culls nothing: an opaque triangle
-/// commits, a non-opaque one facing away commits and one facing the ray
-/// only lowers the distance the code after it compares the pixel's with.
+/// seventh walk, of the far structure, culls nothing and takes every
+/// triangle as not opaque (its state's cull factor 0 at 0xa850 and opacity
+/// bits 2 at 0xa854): one facing away commits and one facing the ray only
+/// lowers the distance the code after it compares the pixel's with.
 const TRACED_VBUFFER: Listed = Listed {
     key: 0x6d7f_e774_5ab9_c6d8,
     walks: &[
@@ -2385,7 +2386,7 @@ const TRACED_VBUFFER: Listed = Listed {
             copies: &[],
             view: 0xa274,
             roots: &[0xa2f4],
-            flags: 0,
+            flags: FORCE_NON_OPAQUE,
             lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
@@ -2473,9 +2474,10 @@ const COLLISION_RAYS: Listed = Listed {
 /// primitive, transform and corners, the corners from the host's copies of
 /// the triangles, give the facing test and the V-buffer's words, and the
 /// two paths join for the hit's primitive. Then the far structure's query,
-/// culling nothing: an opaque triangle commits, a non-opaque one facing
-/// away commits and one facing the ray only lowers the distance the code
-/// after it compares the pixel's with.
+/// culling nothing and taking every triangle as not opaque (its state's
+/// cull factor 0 at 0x5238 and opacity bits 2 at 0x523c): one facing away
+/// commits and one facing the ray only lowers the distance the code after
+/// it compares the pixel's with.
 const REFLECTION_VBUFFER: Listed = Listed {
     key: 0x41d9_4341_5588_0e8a,
     walks: &[
@@ -2627,7 +2629,7 @@ const REFLECTION_VBUFFER: Listed = Listed {
             copies: &[],
             view: 0x4c5c,
             roots: &[0x4cdc],
-            flags: 0,
+            flags: FORCE_NON_OPAQUE,
             lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
@@ -4513,10 +4515,12 @@ const SCREEN_PROBE_RAYS_NARROW_NEAR: Listed = Listed {
 /// cache's gathers and the sun's distant shadows. While
 /// `RAVANA_RT_OPAQUE` is on, their queries take every triangle as opaque,
 /// so alpha-tested casters such as leaves and fences stop their rays
-/// whole, but for the walks with a body of the programs
-/// `RAVANA_RT_SEE_THROUGH` lists, which skip those triangles instead, and
-/// those of the programs `RAVANA_RT_STEPS` lists that take every triangle
-/// as not opaque, which step through them.
+/// whole, but for the walks of the programs `RAVANA_RT_SEE_THROUGH` lists,
+/// which step through every triangle, an opaque one committing without
+/// the body where the walk keeps each triangle's own opacity, or with
+/// `RAVANA_RT_SEE_THROUGH_STEPS` at 0 skip the triangles not opaque in
+/// their walks with a body, and those of the programs `RAVANA_RT_STEPS`
+/// lists that take every triangle as not opaque, which step through them.
 pub(super) const OPAQUE: &[u64] = &[
     0xf22a_76fc_b967_ee59,
     0x6d7f_e774_5ab9_c6d8,
@@ -4531,11 +4535,14 @@ pub(super) const OPAQUE: &[u64] = &[
     0x9ac4_b1d1_24bf_5473,
 ];
 
-/// The programs of [`OPAQUE`] whose walks with a body skip the triangles
-/// not opaque in place of taking every triangle as opaque while
-/// `RAVANA_RT_SEE_THROUGH` is unset: the grid gather that lights
-/// see-through surfaces and the reflections' two traced V-buffers, so a
-/// pane of glass stops none of the rays that light it or that it reflects.
+/// The programs of [`OPAQUE`] whose walks step through every triangle in
+/// place of taking every triangle as opaque while `RAVANA_RT_SEE_THROUGH`
+/// is unset, their bodies deciding for each triangle not opaque as on the
+/// console, or with `RAVANA_RT_SEE_THROUGH_STEPS` at 0 whose walks with a
+/// body skip those triangles: the grid gather that lights see-through
+/// surfaces and the reflections' two traced V-buffers, so the game's own
+/// test, not the forced opacity, decides which leaves, fences and panes
+/// of glass stop the rays that light them or that they reflect.
 pub(super) const SEE_THROUGH: &[u64] = &[
     0x36f0_4a4e_d0ad_1d9b,
     0x41d9_4341_5588_0e8a,
