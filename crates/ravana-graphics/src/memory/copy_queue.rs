@@ -943,10 +943,11 @@ pub fn behind(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> bool {
 /// fence has passed it; the waits for the fed heap's lane are counted.
 /// Whether a wait was put.
 pub fn behind_for(device: &ID3D12Device, queue: &ID3D12CommandQueue, need: Option<u64>) -> bool {
-    let needs = [
-        sent_on(Lane::Shared).max(PROMISED.load(Ordering::Acquire)),
-        need.unwrap_or_else(|| sent_on(Lane::Fed)),
-    ];
+    let needs = needs_of(
+        (sent_on(Lane::Shared), PROMISED.load(Ordering::Acquire)),
+        need,
+        sent_on(Lane::Fed),
+    );
     if needs == [0, 0] {
         return false;
     }
@@ -968,10 +969,13 @@ pub fn behind_for(device: &ID3D12Device, queue: &ID3D12CommandQueue, need: Optio
         return false;
     };
     let mut put = false;
-    for (lane, value) in [Lane::Shared, Lane::Fed].into_iter().zip(needs) {
-        if !tell(told, lane, value) || unsafe { copies.fence(lane).GetCompletedValue() } >= value {
+    let waits = to_wait(told, needs, |lane| unsafe {
+        copies.fence(lane).GetCompletedValue()
+    });
+    for (lane, wait) in [Lane::Shared, Lane::Fed].into_iter().zip(waits) {
+        let Some(value) = wait else {
             continue;
-        }
+        };
         if let Err(error) = unsafe { queue.Wait(copies.fence(lane), value) } {
             crate::failure::fail(&format!(
                 "the host's queue could not be told to wait for the copy queue of bytes sent up: {error}"
@@ -984,6 +988,34 @@ pub fn behind_for(device: &ID3D12Device, queue: &ID3D12CommandQueue, need: Optio
         put = true;
     }
     put
+}
+
+/// What lists queued now wait for of each lane, by [`Lane`]: of the shared
+/// lane the higher of the value signalled behind its last send and the
+/// last promised to a pass, `shared`; of the fed heap's lane the value of
+/// the pass the lists `need`, where one is given, else every pass of the
+/// lane so far, whose last signalled `fed`.
+fn needs_of(shared: (u64, u64), need: Option<u64>, fed: u64) -> [u64; 2] {
+    [shared.0.max(shared.1), need.unwrap_or(fed)]
+}
+
+/// Of each lane, by [`Lane`], the value a host's queue that was told
+/// `told` must now be told to wait for so it waits for `needs`: none where
+/// it was told as much of the lane already, or the lane's fence has passed
+/// it, as `passed` reads it, asked only where the queue was not told as
+/// much; `told` raised to each need either way.
+fn to_wait(told: &mut [u64; 2], needs: [u64; 2], passed: impl Fn(Lane) -> u64) -> [Option<u64>; 2] {
+    let mut waits = [None; 2];
+    for ((lane, value), wait) in [Lane::Shared, Lane::Fed]
+        .into_iter()
+        .zip(needs)
+        .zip(&mut waits)
+    {
+        if tell(told, lane, value) && passed(lane) < value {
+            *wait = Some(value);
+        }
+    }
+    waits
 }
 
 /// Whether a host's queue told, of each lane, the values `told` must be

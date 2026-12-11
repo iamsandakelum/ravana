@@ -37,8 +37,12 @@
 //! the fed heap's passes go in a lane of the copy queue's own and a
 //! submission sent apart is promised the next, which wakes the sender for
 //! it (`super::feed::promised_for`); decided once as the sender starts,
-//! before its first pass, and never changed. A panic in the sender ends
-//! the run, as a promised pass it would have made may be waited for.
+//! before its first pass, and never changed. With a pass owed, the
+//! sender's pass makes it before the buffer objects' uploads. A thread
+//! about to wait for the card leaves an owed pass to the sender where
+//! another thread has the fed heap's turn of sends, so a panic in the
+//! sender ends the run, as a promised pass it would have made may be
+//! waited for.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -270,10 +274,12 @@ pub fn pass(host: &Host) {
 
 /// One pass on `host`: the buffer objects' uploads, where `objects`, the
 /// fed heap's copies waiting now and the allotments' copies whose bytes
-/// are in sent up on the copy queue, each memory's in its turn, and when
-/// it does all of the sending, `aside`, the uploads and every allotments'
-/// copy too, in one pass of the copy queue's; timed, and counted when any
-/// sent anything.
+/// are in sent up on the copy queue, each memory's in its turn, the fed
+/// heap's first where a pass of their lane promised to a submission is
+/// owed, as that submission's lists may wait on the card for it while the
+/// objects' send waits for bytes or its turn; and when it does all of the
+/// sending, `aside`, the uploads and every allotments' copy too, in one
+/// pass of the copy queue's; timed, and counted when any sent anything.
 fn pass_as(host: &Host, aside: bool, objects: bool) {
     let began = Instant::now();
     let went = if aside {
@@ -286,8 +292,10 @@ fn pass_as(host: &Host, aside: bool, objects: bool) {
         });
         went
     } else {
+        let owed = copy_queue::owed_fed() != 0;
+        let fed_first = owed && super::feed::send_early(host);
         let objects = objects && super::uploaded::send_queued(host);
-        let fed = super::feed::send_early(host);
+        let fed = fed_first || (!owed && super::feed::send_early(host));
         let allotted = super::allotted::send_early(host);
         objects || fed || allotted
     };

@@ -9,8 +9,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
 use super::{
-    Handing, Lane, Up, begin_fed, bucket, bucket_top, finished_on, joins, pass, percentile,
-    promise, promise_fed, put_fed, runs, send, send_in, sent_on, tell, waited, waited_on,
+    Handing, Lane, Up, begin_fed, bucket, bucket_top, finished_on, joins, needs_of, pass,
+    percentile, promise, promise_fed, put_fed, runs, send, send_in, sent_on, tell, to_wait, waited,
+    waited_on,
 };
 use crate::memory::arena::{Arenas, Piece, Want};
 use crate::memory::factory::{Buffer, Kind, make};
@@ -461,6 +462,55 @@ fn each_submission_waits_for_its_own_fed_pass() {
     assert!(!tell(&mut told, Lane::Fed, first));
     assert!(!tell(&mut told, Lane::Fed, second));
     assert_eq!(told, [3, second]);
+}
+
+/// What a host's queue is told to wait for as lists are put on it, each
+/// queue told apart: a run's lists put after the next run was promised the
+/// pass after theirs wait for their own pass of the fed heap's lane, the
+/// next run's lists for the next; lists needing no more than the queue was
+/// told, or Ravana's own needing the passes already on the queue, put no
+/// wait; another queue's own lists wait for the passes already on the
+/// queue and the shared lane's value promised, not the fed pass promised;
+/// a lane whose fence has passed a value puts no wait, the value still
+/// told.
+#[test]
+fn a_queue_waits_for_the_fed_pass_its_lists_need() {
+    let mut handing = Handing::new();
+    let first = handing.promise();
+    assert_eq!(handing.begin(), (first, true));
+    let second = handing.promise();
+    let none = |_: Lane| 0;
+    let (mut main, mut other) = ([0, 0], [0, 0]);
+    assert_eq!(
+        to_wait(&mut main, needs_of((3, 0), Some(first), 0), none),
+        [Some(3), Some(first)]
+    );
+    assert_eq!(
+        to_wait(&mut main, needs_of((3, 0), Some(second), first), none),
+        [None, Some(second)]
+    );
+    assert_eq!(
+        to_wait(&mut main, needs_of((3, 0), Some(first), first), none),
+        [None, None]
+    );
+    assert_eq!(
+        to_wait(&mut main, needs_of((3, 0), None, first), none),
+        [None, None]
+    );
+    assert_eq!(
+        to_wait(&mut other, needs_of((3, 5), None, first), none),
+        [Some(5), Some(first)]
+    );
+    let fed_passed = |lane: Lane| if lane == Lane::Fed { second } else { 0 };
+    assert_eq!(
+        to_wait(
+            &mut other,
+            needs_of((3, 5), Some(second), first),
+            fed_passed
+        ),
+        [None, None]
+    );
+    assert_eq!((main, other), ([3, second], [5, second]));
 }
 
 /// The times from a promise to its pass's signal fall in buckets of a
