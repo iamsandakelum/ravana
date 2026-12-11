@@ -189,15 +189,18 @@ The doctor checks Windows, the CPU, memory, power, the sound device, the GPU and
 
 ### 3. The BCPack tables
 
-The game's streamed textures need Microsoft's BCPack decoder tables. Without them, faces, bodies and much of the world render black.
+The game's streamed textures need Microsoft's BCPack decoder tables: one file, `bcpack-tables.bin`, 77,982 bytes. Without it, faces, bodies and much of the world render black.
 
-Ravana does not ship or download these tables. You supply your own copy:
+Ravana does not ship or download this file. Bring your own copy and import it once, before your first start:
 
-- Run `ravana get bcpack <file>`. Ravana checks the file's size and SHA-256, then copies it to `%LOCALAPPDATA%\Ravana\data\bcpack-tables.bin`.
-- Or put the file there yourself. A start checks it the same way.
-- A start also imports a matching file with `bcpack` in its name from beside `ravana.exe`, from Downloads or from the Desktop.
+```cmd
+ravana get bcpack "D:\Files\bcpack-tables.bin"
+```
 
-Without a file, `ravana get bcpack` says where your copy goes. If the tables are missing, a start stops and says what to do.
+- Ravana checks the file's size and SHA-256 and refuses any other file.
+- It copies the file to `%LOCALAPPDATA%\Ravana\data\bcpack-tables.bin`, where every start reads it. Copying the file there yourself works too.
+- `ravana doctor` then shows the tables as ready.
+- Without the tables, a start stops and says what to do.
 
 <details>
 <summary><b>Sample import</b></summary>
@@ -874,25 +877,24 @@ winget install Rustlang.Rustup
 winget install Microsoft.VisualStudio.2022.BuildTools --override "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive"
 ```
 
-Then, in a new Command Prompt, clone the latest release's tag from the [Releases page](https://github.com/iamsandakelum/ravana/releases), here `v0.3.0-beta4`, and build it:
+Then download **Source code (zip)** from the [latest release](https://github.com/iamsandakelum/ravana/releases/latest) and unpack it. In a new Command Prompt, in the unpacked folder, build it:
 
 ```cmd
-git clone --branch v0.3.0-beta4 https://github.com/iamsandakelum/ravana
-cd ravana
 cargo xtask dist
 ```
 
-A release's **Source code (zip)** works too: unpack it and run `cargo xtask dist` in its folder.
-
-The result is `target\dist\ravana.exe`, a single file with the runtime built in. It contains no BCPack tables.
+The result is `target\dist\ravana.exe`, a single file with the runtime built in. It contains no BCPack tables: import your own copy before the first start, as [The BCPack tables](#3-the-bcpack-tables) says.
 
 - `rust-toolchain.toml` pins Rust 1.100.1. Rustup installs it on the first build.
 - The build compiles three HLSL shaders with the Windows SDK's `dxc.exe`, which the C++ build tools install.
 - Builds target `x86-64-v3`, so the result needs a CPU with AVX2.
 
-For development:
+For development, work in a clone of the main branch:
 
 ```cmd
+git clone https://github.com/iamsandakelum/ravana
+cd ravana
+
 rem ravana.exe and ravana_runtime.dll, which must stay side by side
 cargo build --release
 
