@@ -1,11 +1,11 @@
-//! The game's descriptor tables as its fills tell them, behind
-//! `RAVANA_TABLE_FILLS=1`: a flush that needs a table fills it whole in
+//! The game's descriptor tables as its fills tell them, unless
+//! `RAVANA_TABLE_FILLS=0`: a flush that needs a table fills it whole in
 //! one call and binds it on the same thread in the same flush, and nothing
 //! writes it after, so the runtime's code after each fill leaves a note on
 //! its thread, the table's address and its layout, which the bind of that
 //! very address takes. A bind with no note is a table bound again, or one
 //! of the game's persistent tables, written through calls Ravana hears.
-//! With `RAVANA_TABLE_FILLS_ROUNDS=1` as well, each table a bind found its
+//! Unless `RAVANA_TABLE_FILLS_ROUNDS=0`, each table a bind found its
 //! note for is told to the next round of the placed descriptor heaps, which
 //! leaves its slots to the draws that read it: they make each slot they
 //! read, and nothing writes the table again. A line a frame counts the
