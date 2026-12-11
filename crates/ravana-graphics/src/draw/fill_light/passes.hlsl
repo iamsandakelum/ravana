@@ -1,8 +1,14 @@
 // The fill light's passes. Each is compiled alone, with the define that
 // names it, and all of them share one root signature: sixteen constants,
-// the tiles and the grid as root views, and as tables of one view the
-// image the followed program wrote, the picture's depth, the glass's own
-// depth and the rows of the camera the reflections' program reads.
+// the tiles, the grid and the kept depth as root views, and as tables of
+// one view the image the followed program wrote, the picture's depth, the
+// glass's own depth and the rows of the camera the reflections' program
+// reads.
+//
+// The kept depth, a float a texel of the picture row by row, is the depth
+// the reflections' pre-pass reads, kept right after it: with MODE_KEPT the
+// passes read the picture's depth from it, as the reflections' own program
+// reads none of the picture's size where it reads a stand-in of a texel.
 //
 // The tiles, 64 by 36 over the picture: from 0 the light each sends out,
 // at TILE_COUNT the slow mean of all of them, from PLACES the point each
@@ -130,8 +136,9 @@
 #define MODE_COVER 4096
 #define MODE_HOLD_SETTLE 8192
 #define MODE_ABOVE 16384
+#define MODE_KEPT 32768
 
-#define SIGNATURE "RootConstants(num32BitConstants = 16, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t1, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t2, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
+#define SIGNATURE "RootConstants(num32BitConstants = 16, b0), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t1, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t2, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
 cbuffer Fill : register(b0)
 {
@@ -157,14 +164,19 @@ Texture2D<float> origin : register(t1);
 ByteAddressBuffer camera : register(t2);
 RWStructuredBuffer<float4> tiles : register(u1);
 RWStructuredBuffer<float4> grid : register(u2);
+RWStructuredBuffer<float> kept_depth : register(u3);
 
 static const float3 LUMINANCE = float3(0.2126, 0.7152, 0.0722);
 
 // The depth stored at `texel`, read at the nearest texel inside the
-// picture.
+// picture: from the kept depth with MODE_KEPT, else from the depth's view.
 float stored_at(int2 texel)
 {
     int2 inside = clamp(texel, int2(0, 0), int2(depth_size) - 1);
+    if ((mode & MODE_KEPT) != 0)
+    {
+        return kept_depth[inside.y * depth_size.x + inside.x];
+    }
     return depth.Load(int3(inside, 0));
 }
 
@@ -1030,6 +1042,23 @@ float openness(int2 texel, float3 centre, float3 normal, float turn)
     return saturate(1.0 - crease_strength * 2.0 * standing / CREASE_POINTS);
 }
 
+#ifdef KEEP_PASS
+// One thread a texel of the picture's depth: the depth the reflections'
+// pre-pass reads, as its view holds it now, kept for the reflections'
+// passes, which read it later in the frame where their own program reads
+// no depth of the picture.
+[RootSignature(SIGNATURE)]
+[numthreads(8, 8, 1)]
+void keep_depth(uint3 texel : SV_DispatchThreadID)
+{
+    if (any(texel.xy >= depth_size))
+    {
+        return;
+    }
+    kept_depth[texel.y * depth_size.x + texel.x] = depth.Load(int3(texel.xy, 0));
+}
+#endif
+
 #ifdef SAMPLE_PASS
 RWTexture2D<float3> emitted : register(u0);
 
@@ -1514,6 +1543,37 @@ void cap_haze(uint3 cell : SV_DispatchThreadID)
     if (bright > cap)
     {
         haze[cell] = scattered * (cap / bright);
+    }
+}
+#endif
+
+#ifdef PARTICLES_PASS
+RWTexture3D<float3> carried : register(u0);
+
+// One thread a cell of the volume of the light the game draws transparent
+// surfaces and particles with: held under `share` times the room's light at
+// its level, where the light of the surfaces on screen settles, which the
+// sky never moves and windows and lamps move little, alike in every cell,
+// or under the slow mean of the tiles that show surfaces before a level is
+// set, and left as it is before either is first kept. A cell of no number
+// or of no end is left too.
+[RootSignature(SIGNATURE)]
+[numthreads(8, 8, 2)]
+void hold_particles(uint3 cell : SV_DispatchThreadID)
+{
+    uint3 size;
+    carried.GetDimensions(size.x, size.y, size.z);
+    bool level_set = dot(tiles[ROOM_MEAN].rgb, LUMINANCE) >= 0.5;
+    if (any(cell >= size) || !(level_set || tiles[SURFACES_MEAN].a > 0.0))
+    {
+        return;
+    }
+    float cap = share * dot(max(room_light(), 0.0), LUMINANCE);
+    float3 light = carried[cell];
+    float bright = dot(light, LUMINANCE);
+    if (bright > cap && !isinf(bright))
+    {
+        carried[cell] = light * (cap / bright);
     }
 }
 #endif

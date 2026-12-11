@@ -404,11 +404,13 @@ fn after_passes(
         depth_size: PICTURE,
         origin: None,
         camera: None,
+        kept: None,
     };
     let settings = Settings {
         amount: Amount::Estimate(share),
         reflected: Some(Reflected { share, sky: even }),
         haze: 0.0,
+        particles: 0.0,
         creases: [1.0, 0.6],
         floor: 0.0,
         own_only: false,

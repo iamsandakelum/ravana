@@ -5,9 +5,15 @@
 //! reads at its place unless that view shows a stencil plane; else, for the
 //! diffuse resolve, the first depth among its own views of the image's
 //! size, and for the reflections the first 32-bit depth among them of twice
-//! the image's size, then the first of twice its size among the first 200
-//! views of the frame's table, the one in root parameter 0, a depth with
-//! stencil before one without. The keeper and the haze pass read no depth.
+//! the image's size, then the depth their pre-pass read, kept lately at
+//! twice the image's size, then, where none such is kept or with that
+//! switched off, the first of twice its size among the first 200 views of
+//! the frame's table, the one in root parameter 0, a depth with stencil
+//! before one without. The pre-pass's
+//! own depth is the largest 32-bit depth among its own views, which it
+//! reads itself. The keeper, the haze pass and the particles' light's last
+//! pass read no depth; for the last, the image is the R11G11B10 volume at
+//! its place, else the first among its own views.
 //! For the reflections' passes the glass's own depth, which the alpha
 //! layer's rays start from, and the camera's rows the miss program forms
 //! its view rays by are its own views too, each taken only as it suits.
@@ -108,6 +114,10 @@ pub const EMITTED_LIGHT: Place = Place { slot: 1, dword: 16 };
 /// Where the haze pass keeps the light the air scatters.
 pub const HAZE_LIGHT: Place = Place { slot: 1, dword: 32 };
 
+/// Where the particles' light's last pass writes the volume of the light
+/// transparent surfaces and particles are drawn with.
+pub const PARTICLES_LIGHT: Place = Place { slot: 1, dword: 24 };
+
 /// Where the miss program writes the reflected light, half the picture's
 /// size.
 pub const REFLECTED_LIGHT: Place = Place {
@@ -132,13 +142,17 @@ pub const CAMERA_ROWS: Place = Place { slot: 1, dword: 64 };
 /// The bytes the camera's rows reach: the third ends at byte 52.
 pub const CAMERA_BYTES: u64 = 52;
 
-/// The place `program` writes its image at.
-pub const fn light_place(program: Program) -> Place {
+/// The place `program` writes the image the passes after it work on at;
+/// none for the reflections' pre-pass, whose passes work on no image of
+/// its.
+pub const fn light_place(program: Program) -> Option<Place> {
     match program {
-        Program::Diffuse => DIFFUSE_LIGHT,
-        Program::Emitted => EMITTED_LIGHT,
-        Program::Haze => HAZE_LIGHT,
-        Program::Reflections => REFLECTED_LIGHT,
+        Program::Diffuse => Some(DIFFUSE_LIGHT),
+        Program::Emitted => Some(EMITTED_LIGHT),
+        Program::Haze => Some(HAZE_LIGHT),
+        Program::Reflections => Some(REFLECTED_LIGHT),
+        Program::Particles => Some(PARTICLES_LIGHT),
+        Program::PrePass => None,
     }
 }
 
@@ -189,6 +203,87 @@ pub struct Hit {
     pub shape: Shape,
 }
 
+/// Where the passes read the picture's depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Depth {
+    /// A view in the tables the dispatch bound.
+    View(Hit),
+    /// The depth the reflections' pre-pass read, kept: its card address
+    /// and its shape, a float a texel.
+    Kept {
+        /// Its address on the card.
+        address: u64,
+        /// Its shape.
+        shape: Shape,
+    },
+}
+
+impl Depth {
+    /// The shape the passes judge it by.
+    pub fn shape(&self) -> Shape {
+        match self {
+            Self::View(hit) => hit.shape,
+            Self::Kept { shape, .. } => *shape,
+        }
+    }
+
+    /// Where it is read, for the lines telling the programs followed.
+    pub fn told(&self) -> String {
+        match self {
+            Self::View(hit) => format!("{:?}", hit.place),
+            Self::Kept { .. } => String::from("kept from the pre-pass"),
+        }
+    }
+}
+
+/// The shape the depth kept at `size` is judged by: a 2D float of that
+/// size.
+pub fn kept_shape(size: [u32; 2]) -> Shape {
+    Shape {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D.0,
+        width: u64::from(size[0]),
+        height: size[1],
+        layers: 1,
+        format: FLOAT_32,
+    }
+}
+
+/// The depth the reflections' passes read beside their `image`: the view
+/// their program reads at the depth's place, `usual`, where twice the
+/// image's size; else the first of its `own` views of a 32-bit depth that
+/// is; else the depth their pre-pass read, `kept`, where twice its size;
+/// else the view `frame_table` finds, looked for only then.
+pub fn reflections_depth(
+    image: &Shape,
+    (usual, own): (Option<Hit>, impl IntoIterator<Item = Hit>),
+    kept: Option<Depth>,
+    frame_table: impl FnOnce() -> Option<Hit>,
+) -> Option<Depth> {
+    usual
+        .filter(|hit| twice(&hit.shape, image))
+        .or_else(|| {
+            own.into_iter().find(|hit| {
+                depth_like(&hit.shape) && depth_32(hit.shape.format) && twice(&hit.shape, image)
+            })
+        })
+        .map(Depth::View)
+        .or_else(|| kept.filter(|depth| twice(&depth.shape(), image)))
+        .or_else(|| frame_table().map(Depth::View))
+}
+
+/// The largest of the 2D 32-bit depths among `views`, the first of them
+/// where two are as large.
+pub fn largest_depth(views: impl IntoIterator<Item = Hit>) -> Option<Hit> {
+    let texels = |hit: &Hit| hit.shape.width * u64::from(hit.shape.height);
+    views
+        .into_iter()
+        .filter(|hit| depth_like(&hit.shape) && depth_32(hit.shape.format))
+        .fold(None, |largest: Option<Hit>, hit| match largest {
+            Some(kept) if texels(&kept) >= texels(&hit) => Some(kept),
+            _ => Some(hit),
+        })
+}
+
 /// Whether `shape` is a 2D depth of 32 bits with or without stencil, or
 /// of 24 with it.
 pub fn depth_like(shape: &Shape) -> bool {
@@ -211,9 +306,9 @@ pub fn twice(depth: &Shape, image: &Shape) -> bool {
 
 /// Whether the image and depth found suit the passes after `program`: the
 /// diffuse light's format for the resolve and R11G11B10 for the rest; a
-/// volume for the haze pass alone; the depth the image's size, or for the
-/// reflections a 32-bit depth or float from the image's size to four times
-/// its width.
+/// volume for the haze pass and the particles' light alone; the depth the
+/// image's size, or for the reflections a 32-bit depth or float from the
+/// image's size to four times its width.
 pub fn suits(program: Program, image: &Shape, depth: &Shape) -> bool {
     let format = if program == Program::Diffuse {
         DIFFUSE_FORMAT
@@ -229,7 +324,9 @@ pub fn suits(program: Program, image: &Shape, depth: &Shape) -> bool {
         }
         _ => (depth.width, depth.height) == (image.width, image.height),
     };
-    image.format == format && sizes && image.volume() == (program == Program::Haze)
+    image.format == format
+        && sizes
+        && image.volume() == matches!(program, Program::Haze | Program::Particles)
 }
 
 /// Whether `view` reads only a depth's stencil plane: a described shader
@@ -419,20 +516,26 @@ impl<'a> Tables<'a> {
         self.view(place).is_some_and(|view| stencil_plane(&view))
     }
 
-    /// The first of the program's own table descriptors of `kind`, as it
-    /// declares them, whose copy `fits`; shader views of a stencil plane
-    /// passed over.
-    fn scan(&self, kind: ResourceKind, fits: impl Fn(&Shape) -> bool) -> Option<Hit> {
+    /// The program's own table descriptors of `kind` that show a texture,
+    /// as it declares them, each looked at as it is taken; shader views of
+    /// a stencil plane passed over.
+    fn own_views(&self, kind: ResourceKind) -> impl Iterator<Item = Hit> + '_ {
         self.resources
             .iter()
-            .filter(|binding| binding.kind == kind && binding.root == RootKind::Table)
+            .filter(move |binding| binding.kind == kind && binding.root == RootKind::Table)
             .map(|binding| Place {
                 slot: binding.slot,
                 dword: binding.table_offset,
             })
-            .filter(|&place| kind != ResourceKind::Srv || !self.stencil_at(place))
-            .filter_map(|place| self.entry(kind, place))
-            .find(|hit| fits(&hit.shape))
+            .filter(move |&place| kind != ResourceKind::Srv || !self.stencil_at(place))
+            .filter_map(move |place| self.entry(kind, place))
+    }
+
+    /// The first of the program's own table descriptors of `kind`, as it
+    /// declares them, whose copy `fits`; shader views of a stencil plane
+    /// passed over.
+    fn scan(&self, kind: ResourceKind, fits: impl Fn(&Shape) -> bool) -> Option<Hit> {
+        self.own_views(kind).find(|hit| fits(&hit.shape))
     }
 
     /// The depth the program reads at `place`, unless that view shows a
@@ -512,51 +615,71 @@ impl<'a> Tables<'a> {
         Some((CAMERA_ROWS, address))
     }
 
-    /// The image the passes after `program` work on.
+    /// The image the passes after `program` work on: at its place, or for
+    /// the reflections the first R11G11B10 image of the program's own
+    /// views, and for the particles' light the first R11G11B10 volume.
     fn image(&self, program: Program) -> Option<Hit> {
-        let found = self.entry(ResourceKind::Uav, light_place(program));
-        if program != Program::Reflections {
-            return found;
-        }
-        found.or_else(|| {
-            self.scan(ResourceKind::Uav, |shape| {
-                shape.flat() && shape.format == PACKED_FORMAT
-            })
-        })
+        let found = light_place(program).and_then(|place| self.entry(ResourceKind::Uav, place));
+        let fits: fn(&Shape) -> bool = match program {
+            Program::Reflections => |shape| shape.flat() && shape.format == PACKED_FORMAT,
+            Program::Particles => |shape| shape.volume() && shape.format == PACKED_FORMAT,
+            _ => return found,
+        };
+        found.or_else(|| self.scan(ResourceKind::Uav, fits))
     }
 
-    /// The depth the passes after `program` read, with its `image`.
-    fn depth(&self, program: Program, image: Option<Hit>) -> Option<Hit> {
+    /// The picture's depth the reflections' pre-pass reads: the largest of
+    /// the 2D 32-bit depths among its own shader views, stencil planes
+    /// passed over, the first of them where two are as large.
+    pub fn picture_depth(&self) -> Option<Hit> {
+        largest_depth(self.own_views(ResourceKind::Srv))
+    }
+
+    /// The depth the passes after `program` read, with its `image`; for
+    /// the reflections, as [`reflections_depth`] chooses among their
+    /// program's views, the depth their pre-pass read, `kept`, and the
+    /// frame's table.
+    fn depth(&self, program: Program, image: Option<Hit>, kept: Option<Depth>) -> Option<Depth> {
         let image = image.map(|hit| hit.shape);
         match program {
-            Program::Emitted | Program::Haze => None,
-            Program::Diffuse => self.usual_depth(program, DIFFUSE_DEPTH).or_else(|| {
-                let size = image.map(|shape| (shape.width, shape.height));
-                self.scan(ResourceKind::Srv, |shape| {
-                    depth_like(shape) && size == Some((shape.width, shape.height))
+            Program::Emitted | Program::Haze | Program::Particles => None,
+            Program::PrePass => self.picture_depth().map(Depth::View),
+            Program::Diffuse => self
+                .usual_depth(program, DIFFUSE_DEPTH)
+                .or_else(|| {
+                    let size = image.map(|shape| (shape.width, shape.height));
+                    self.scan(ResourceKind::Srv, |shape| {
+                        depth_like(shape) && size == Some((shape.width, shape.height))
+                    })
                 })
-            }),
+                .map(Depth::View),
             Program::Reflections => {
                 let image = image?;
-                self.usual_depth(program, REFLECTED_DEPTH)
-                    .filter(|hit| twice(&hit.shape, &image))
-                    .or_else(|| {
-                        self.scan(ResourceKind::Srv, |shape| {
-                            depth_like(shape) && depth_32(shape.format) && twice(shape, &image)
-                        })
-                    })
-                    .or_else(|| self.frame_depth(&image))
+                reflections_depth(
+                    &image,
+                    (
+                        self.usual_depth(program, REFLECTED_DEPTH),
+                        self.own_views(ResourceKind::Srv),
+                    ),
+                    kept,
+                    || self.frame_depth(&image),
+                )
             }
         }
     }
 
     /// The image and the depth the passes after `program` take, the image
-    /// standing for the depth where they read none.
-    pub fn look(&self, program: Program) -> (Option<Hit>, Option<Hit>) {
+    /// standing for the depth where they read none, and the reflections
+    /// taking the depth their pre-pass read, `kept`, before the frame's
+    /// table; no image after the reflections' pre-pass, which the passes
+    /// write nothing of.
+    pub fn look(&self, program: Program, kept: Option<Depth>) -> (Option<Hit>, Option<Depth>) {
         let image = self.image(program);
         let depth = match program {
-            Program::Emitted | Program::Haze => image,
-            Program::Diffuse | Program::Reflections => self.depth(program, image),
+            Program::Emitted | Program::Haze | Program::Particles => image.map(Depth::View),
+            Program::Diffuse | Program::Reflections | Program::PrePass => {
+                self.depth(program, image, kept)
+            }
         };
         (image, depth)
     }
@@ -642,17 +765,19 @@ fn readied(
 /// The targets of the passes over `image` and `depth`, found in the
 /// tables of `roots` with the title `heaps` bound, readied on `pc` of
 /// `host`: the image for writing and the depth for reading; where the
-/// image stands for the depth, which the passes then read nothing of, the
-/// view heap's null 2D shader view in the depth's place, as a shader view
-/// of the image's unordered view is no view the depth's table takes. The
-/// glass's depth and the camera's rows, where found, are readied for
-/// reading too, each left out where its slot does not show it. None when
-/// the image's or the depth's slot does not show its view.
+/// image stands for the depth, which the passes then read nothing of, or
+/// the depth is the one kept from the reflections' pre-pass, which the
+/// passes read as a root view, the view heap's null 2D shader view in the
+/// depth's place, as a shader view of the image's unordered view is no
+/// view the depth's table takes. The glass's depth and the camera's rows,
+/// where found, are readied for reading too, each left out where its slot
+/// does not show it. None when the image's or the depth's slot does not
+/// show its view.
 pub fn bound(
     host: &Host,
     pc: &mut HostList,
     (roots, heaps): (&[Root], [usize; 2]),
-    (image, depth): (Hit, Hit),
+    (image, depth): (Hit, Depth),
     (origin, camera): (Option<Hit>, Option<Place>),
 ) -> Option<Targets> {
     let view_heap = unsafe { title_heap(heaps[0]) };
@@ -662,20 +787,64 @@ pub fn bound(
         title: heaps,
     };
     let image_slot = readied(&mut card, roots, view_heap, image.place, true)?;
-    let depth_slot = if depth.place == image.place {
-        view_heap.card_side()?.gpu(host.views().null_slot())
-    } else {
-        readied(&mut card, roots, view_heap, depth.place, false)?
+    let null = || {
+        view_heap
+            .card_side()
+            .map(|pc| pc.gpu(host.views().null_slot()))
+    };
+    let (depth_slot, kept) = match depth {
+        Depth::View(hit) if hit.place == image.place => (null()?, None),
+        Depth::View(hit) => (
+            readied(&mut card, roots, view_heap, hit.place, false)?,
+            None,
+        ),
+        Depth::Kept { address, .. } => (null()?, Some(address)),
     };
     let origin_slot = origin.and_then(|hit| readied(&mut card, roots, view_heap, hit.place, false));
     let camera_slot = camera.and_then(|place| readied(&mut card, roots, view_heap, place, false));
+    let shape = depth.shape();
     Some(Targets {
         image: image_slot,
         depth: depth_slot,
         size: [u32::try_from(image.shape.width).ok()?, image.shape.height],
         layers: u32::from(image.shape.layers),
-        depth_size: [u32::try_from(depth.shape.width).ok()?, depth.shape.height],
+        depth_size: [u32::try_from(shape.width).ok()?, shape.height],
         origin: origin_slot,
         camera: camera_slot,
+        kept,
+    })
+}
+
+/// The targets of the pass keeping the picture's depth the reflections'
+/// pre-pass reads, `depth` among the tables of `roots` with the title
+/// `heaps` bound, readied for reading on `pc` of `host`, into the buffer at
+/// card address `kept`: the view heap's null 2D shader view in the image's
+/// place, as the pass writes no image, and the depth's size for both.
+/// None when the depth's slot does not show its view.
+pub fn keeping(
+    host: &Host,
+    pc: &mut HostList,
+    (roots, heaps): (&[Root], [usize; 2]),
+    depth: Hit,
+    kept: u64,
+) -> Option<Targets> {
+    let view_heap = unsafe { title_heap(heaps[0]) };
+    let mut card = CardHeaps {
+        host,
+        list: pc,
+        title: heaps,
+    };
+    let depth_slot = readied(&mut card, roots, view_heap, depth.place, false)?;
+    let null = view_heap.card_side()?.gpu(host.views().null_slot());
+    let size = [u32::try_from(depth.shape.width).ok()?, depth.shape.height];
+    Some(Targets {
+        image: null,
+        depth: depth_slot,
+        size,
+        layers: 1,
+        depth_size: size,
+        origin: None,
+        camera: None,
+        kept: Some(kept),
     })
 }

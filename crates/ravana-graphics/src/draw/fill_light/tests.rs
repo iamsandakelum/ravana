@@ -11,18 +11,21 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::find::{
-    Shape, depth_32, depth_like, light_place, raw_bytes, stencil_plane, suits, twice,
+    Depth, Hit, Place, Shape, depth_32, depth_like, kept_shape, largest_depth, light_place,
+    raw_bytes, reflections_depth, stencil_plane, suits, twice,
 };
 use super::passes::{
-    GAME_LENS, GRID_BYTES, Lens, MODE_ABOVE, MODE_ALPHA, MODE_CAMERA, MODE_CONES, MODE_COVER,
-    MODE_FAR, MODE_HELD, MODE_HOLD_SETTLE, MODE_ORIGIN, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY,
-    MODE_STEADY, Passes, Rays, Step, TILE_BYTES, constants, lens_from, rows_half_height, steps,
+    GAME_LENS, GRID_BYTES, KEPT_FRAMES, KeptDepths, Lens, MODE_ABOVE, MODE_ALPHA, MODE_CAMERA,
+    MODE_CONES, MODE_COVER, MODE_FAR, MODE_HELD, MODE_HOLD_SETTLE, MODE_KEPT, MODE_ORIGIN,
+    MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, MODE_STEADY, Passes, Rays, Step, TILE_BYTES,
+    constants, kept_bytes, lens_from, rows_half_height, steps,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
-    Amount, FLOOR_MOST, Gloss, Known, Left, OPAQUE_LAYER, Program, Reflected, Settings, Targets,
-    counted, haze_ceiling, layer, layer_names, plan, program_among, read_amount, read_creases,
-    read_floor, read_haze, read_reflected, under_fallback,
+    Amount, FLOOR_MOST, Gloss, Known, Left, OPAQUE_LAYER, PARTICLES_UNSET, Program, Reflected,
+    Settings, Targets, counted, haze_ceiling, layer, layer_names, particles_ceiling, plan,
+    program_among, read_amount, read_creases, read_floor, read_haze, read_reflected,
+    under_fallback,
 };
 use crate::descriptor::view::TitleView;
 use crate::list::state::Root;
@@ -43,6 +46,8 @@ fn known() -> Known {
         emitted: named(b"CS_Surface_Glow"),
         haze: named(b"CS_Fog_Light_Add"),
         reflections: named(b"CS_RayMiss_"),
+        pre_pass: named(b"CS_Mirror_Prepare_Solid"),
+        particles: named(b"CS_Glass_Light_Blur"),
     }
 }
 
@@ -54,6 +59,7 @@ fn asking(amount: Amount, reflected: Option<Reflected>) -> Settings {
         amount,
         reflected,
         haze: 1.5,
+        particles: 0.0,
         creases: [1.0, 0.6],
         floor: 0.0,
         own_only: false,
@@ -135,8 +141,22 @@ fn reads_haze_and_creases() {
     assert_eq!(read_creases("strong,0.9"), [1.0, 0.9]);
 }
 
+/// The particles' light is held under twice the room's level where the
+/// switch is unset, under the multiple it gives, and left as the game lit
+/// it for `0`, anything at or below zero and what is no number.
+#[test]
+fn reads_the_particles_ceiling() {
+    assert!((particles_ceiling(None) - PARTICLES_UNSET).abs() < f32::EPSILON);
+    assert!((PARTICLES_UNSET - 2.0).abs() < f32::EPSILON);
+    assert!((particles_ceiling(Some(" 3.5 ")) - 3.5).abs() < f32::EPSILON);
+    for off in ["0", "-1", "off", "", "inf"] {
+        assert!(particles_ceiling(Some(off)).abs() < f32::EPSILON, "{off}");
+    }
+}
+
 /// Spec 09 case 31: programs are known by the first name a container holds
-/// in the order the diffuse resolve, the keeper and the haze pass; the
+/// in the order the diffuse resolve, the keeper, the haze pass and the
+/// reflections' pre-pass, whose name begins its variants' names; the
 /// reflections' name counts only followed by eight hex digits and `_`, not
 /// inside a longer name nor cut short by the container's end.
 #[test]
@@ -153,6 +173,19 @@ fn knows_programs_by_name() {
     );
     assert_eq!(of(b"..CS_Surface_Glow_77aa.."), Some(Program::Emitted));
     assert_eq!(of(b"CS_Fog_Light_Add"), Some(Program::Haze));
+    assert_eq!(
+        of(b"..CS_Mirror_Prepare_Solid_Screen_1a2b3c4d_Main.."),
+        Some(Program::PrePass)
+    );
+    assert_eq!(
+        of(b"..CS_Mirror_Prepare_Solid_1a2b3c4d_Main.."),
+        Some(Program::PrePass)
+    );
+    assert_eq!(of(b"..CS_Mirror_Prepare_Glass_1a2b3c4d_.."), None);
+    assert_eq!(
+        of(b"..CS_Glass_Light_Blur_5e6f7a8b_Main.."),
+        Some(Program::Particles)
+    );
     assert_eq!(
         of(b"..CS_RayMiss_9f8e7d6c_Main.."),
         Some(Program::Reflections)
@@ -216,6 +249,33 @@ fn plans_what_each_program_gets() {
     let nothing = asking(Amount::Off, None);
     assert!(!nothing.asked() && estimate.asked() && only_mirrors.asked());
     assert_eq!(plan(Program::Emitted, &nothing, true), Err(Left::Unasked));
+    assert_eq!(plan(Program::PrePass, &only_mirrors, false), Ok((0.0, 0.0)));
+    let only_particles = Settings {
+        particles: 2.0,
+        ..nothing
+    };
+    assert!(only_particles.asked());
+    assert_eq!(
+        plan(Program::Emitted, &only_particles, false),
+        Ok((0.0, 0.0))
+    );
+    assert_eq!(
+        plan(Program::Particles, &only_particles, true),
+        Ok((2.0, 0.0))
+    );
+    assert_eq!(
+        plan(Program::Particles, &only_particles, false),
+        Err(Left::Early)
+    );
+    assert_eq!(
+        plan(Program::Particles, &estimate, true),
+        Err(Left::Unasked)
+    );
+    assert_eq!(plan(Program::PrePass, &estimate, true), Ok((0.0, 0.0)));
+    assert_eq!(
+        plan(Program::PrePass, &asking(Amount::Estimate(0.6), None), true),
+        Err(Left::Unasked)
+    );
 }
 
 /// The floor reads a finite level above zero, no higher than the most,
@@ -308,10 +368,10 @@ fn counts_each_program() {
     for (at, program) in Program::ALL.into_iter().enumerate() {
         assert_eq!(program.index(), at);
     }
-    let counts = [[64, 0], [64, 1], [126, 0], [0, 5]];
+    let counts = [[64, 0], [64, 1], [63, 2], [126, 0], [0, 5], [64, 0]];
     assert_eq!(
         counted(&counts),
-        "Emitted 64, 0; Diffuse 64, 1; Reflections 126, 0; Haze 0, 5"
+        "Emitted 64, 0; Diffuse 64, 1; PrePass 63, 2; Reflections 126, 0; Haze 0, 5; Particles 64, 0"
     );
 }
 
@@ -320,13 +380,18 @@ fn counts_each_program() {
 #[test]
 fn places_and_depths() {
     assert_eq!(
-        (
-            light_place(Program::Diffuse).slot,
-            light_place(Program::Diffuse).dword
-        ),
-        (1, 176)
+        light_place(Program::Diffuse).map(|place| (place.slot, place.dword)),
+        Some((1, 176))
     );
-    assert_eq!(light_place(Program::Reflections).dword, 104);
+    assert_eq!(
+        light_place(Program::Reflections).map(|place| place.dword),
+        Some(104)
+    );
+    assert_eq!(light_place(Program::PrePass), None);
+    assert_eq!(
+        light_place(Program::Particles).map(|place| (place.slot, place.dword)),
+        Some((1, 24))
+    );
     assert!(depth_like(&flat(19, 8, 8)) && depth_like(&flat(45, 8, 8)));
     assert!(!depth_like(&flat(41, 8, 8)));
     let volume = Shape {
@@ -342,8 +407,9 @@ fn places_and_depths() {
 }
 
 /// The resolve's image is the diffuse light's format at the depth's size,
-/// the others' R11G11B10, the haze pass's alone a volume; the reflections'
-/// depth is 32 bits from their image's size to four times its width.
+/// the others' R11G11B10, the haze pass's and the particles' light's alone
+/// a volume; the reflections' depth is 32 bits from their image's size to
+/// four times its width, the depth kept from the pre-pass among them.
 #[test]
 fn judges_images_and_depths() {
     let light = flat(42, 1920, 1080);
@@ -360,6 +426,18 @@ fn judges_images_and_depths() {
         ..flat(26, 160, 90)
     };
     assert!(suits(Program::Haze, &haze, &haze));
+    let carried = Shape {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D.0,
+        layers: 64,
+        ..flat(26, 32, 16)
+    };
+    assert!(suits(Program::Particles, &carried, &carried));
+    assert!(!suits(Program::Particles, &packed, &packed));
+    assert!(suits(
+        Program::Reflections,
+        &packed,
+        &kept_shape([960, 540])
+    ));
     assert!(suits(Program::Reflections, &packed, &flat(19, 1920, 1080)));
     assert!(suits(Program::Reflections, &packed, &flat(41, 960, 540)));
     assert!(!suits(Program::Reflections, &packed, &flat(44, 1920, 1080)));
@@ -369,6 +447,131 @@ fn judges_images_and_depths() {
         ..flat(0, 4096, 1)
     };
     assert!(!suits(Program::Emitted, &buffer, &buffer));
+}
+
+/// A view at `place` of `shape`, as the tables give it.
+fn hit((slot, dword): (u8, u32), shape: Shape) -> Hit {
+    Hit {
+        place: Place { slot, dword },
+        shape,
+    }
+}
+
+/// The reflections' depth where the opening's rooms give the miss program
+/// a texture of one texel at its place, as the capture of the plaza shows
+/// at the frame table's dword 1000 beside the rays' own linear depth at
+/// half the size: the depth their pre-pass read, kept at the picture's
+/// size, before the frame table's view of the main depth, which is looked
+/// for only where nothing kept suits; with none kept, or one kept at
+/// another size, the frame table's view as before; and a depth of the
+/// picture's size the miss program reads itself, as at times in the open,
+/// before anything kept.
+#[test]
+fn reflections_take_the_kept_depth_before_the_frame_table() {
+    let image = flat(26, 480, 270);
+    let texel = hit((0, 1000), flat(28, 1, 1));
+    let own = [texel, hit((1, 96), flat(41, 480, 270))];
+    let main = hit((0, 752), flat(19, 960, 540));
+    let kept = Depth::Kept {
+        address: 0x5000,
+        shape: kept_shape([960, 540]),
+    };
+    let looked = std::cell::Cell::new(0);
+    let frame_table = || {
+        looked.set(looked.get() + 1);
+        Some(main)
+    };
+    assert_eq!(
+        reflections_depth(&image, (Some(texel), own), Some(kept), frame_table),
+        Some(kept)
+    );
+    assert_eq!(looked.get(), 0);
+    assert_eq!(
+        reflections_depth(&image, (Some(texel), own), None, frame_table),
+        Some(Depth::View(main))
+    );
+    let elsewhere = Depth::Kept {
+        address: 0x5000,
+        shape: kept_shape([1280, 720]),
+    };
+    assert_eq!(
+        reflections_depth(&image, (Some(texel), own), Some(elsewhere), frame_table),
+        Some(Depth::View(main))
+    );
+    assert_eq!(looked.get(), 2);
+    let given = hit((0, 1000), flat(39, 960, 540));
+    assert_eq!(
+        reflections_depth(&image, (Some(given), own), Some(kept), frame_table),
+        Some(Depth::View(given))
+    );
+    let declared = hit((1, 88), flat(40, 960, 540));
+    assert_eq!(
+        reflections_depth(&image, (Some(texel), [texel, declared]), Some(kept), || {
+            None
+        }),
+        Some(Depth::View(declared))
+    );
+    assert_eq!(reflections_depth(&image, (None, []), None, || None), None);
+}
+
+/// The pre-pass's depth is the largest 32-bit depth among its views: the
+/// main depth at the frame table's dword 752 over the depth with stencil
+/// at half its size, the texture of one texel and a 32-bit float of the
+/// picture's size; the first where two are as large; none where it reads
+/// no depth.
+#[test]
+fn the_pre_pass_depth_is_the_largest() {
+    let half = hit((1, 56), flat(20, 480, 270));
+    let main = hit((0, 752), flat(19, 960, 540));
+    let views = [
+        half,
+        hit((0, 1000), flat(28, 1, 1)),
+        main,
+        hit((0, 808), flat(41, 960, 540)),
+    ];
+    assert_eq!(largest_depth(views), Some(main));
+    let twin = hit((0, 760), flat(39, 960, 540));
+    assert_eq!(largest_depth([main, twin]), Some(main));
+    assert_eq!(largest_depth([twin, main]), Some(twin));
+    assert_eq!(largest_depth([hit((0, 808), flat(41, 960, 540))]), None);
+}
+
+/// A depth kept is the reflections' only once its pass is recorded: a
+/// buffer made for a size counts as nothing kept, and a new size's buffer
+/// leaves the one kept before as it was until its own pass; each size has
+/// its own buffer, never another's rows; a depth kept stays the
+/// reflections' for two frames begun after its own and no longer; an empty
+/// size or a buffer the card cannot make gives none.
+#[test]
+fn a_kept_depth_counts_once_its_pass_is_recorded() {
+    let buffers = std::cell::Cell::new(0_u64);
+    let make = |bytes: u64| {
+        buffers.set(buffers.get() + 1);
+        Some((0x1_0000 * buffers.get(), bytes))
+    };
+    let mut book = KeptDepths::<u64>::new();
+    let small = [960, 540];
+    let first = book.buffer(small, make);
+    assert_eq!(first, Some(0x1_0000));
+    assert_eq!(book.fresh(10), None);
+    book.keep(small, 10);
+    assert_eq!(book.fresh(10), Some((0x1_0000, small)));
+    assert_eq!(book.fresh(9), Some((0x1_0000, small)));
+    assert_eq!(book.fresh(10 + KEPT_FRAMES), Some((0x1_0000, small)));
+    assert_eq!(book.fresh(11 + KEPT_FRAMES), None);
+    let large = [1280, 720];
+    assert_eq!(book.buffer(large, make), Some(0x2_0000));
+    assert_eq!(book.fresh(11), Some((0x1_0000, small)));
+    assert_eq!(book.buffer(small, make), Some(0x1_0000));
+    assert_eq!(buffers.get(), 2);
+    book.keep([640, 360], 11);
+    assert_eq!(book.fresh(11), Some((0x1_0000, small)));
+    book.keep(large, 11);
+    assert_eq!(book.fresh(11), Some((0x2_0000, large)));
+    assert_eq!(book.buffer([0, 540], make), None);
+    assert_eq!(book.buffer([640, 360], |_| None), None);
+    assert_eq!(buffers.get(), 2);
+    assert_eq!(kept_bytes(small), 960 * 540 * 4);
 }
 
 /// A shader view reads only a stencil plane in a stencil format or as a
@@ -417,6 +620,7 @@ fn passes_and_groups() {
         depth_size: [1281, 719],
         origin: None,
         camera: None,
+        kept: None,
     };
     assert_eq!(
         steps(Program::Emitted, &targets, (false, Rays::Estimate)),
@@ -443,7 +647,27 @@ fn passes_and_groups() {
         steps(Program::Reflections, &targets, (false, Rays::Estimate))[2],
         (Step::Reflect, [161, 90, 1])
     );
+    let picture = Targets {
+        depth_size: [1472, 832],
+        kept: Some(5),
+        ..targets
+    };
+    assert_eq!(
+        steps(Program::PrePass, &picture, (false, Rays::OpaqueRoom)),
+        [(Step::Keep, [184, 104, 1])]
+    );
+    let carried = Targets {
+        size: [32, 16],
+        layers: 64,
+        depth_size: [32, 16],
+        ..targets
+    };
+    assert_eq!(
+        steps(Program::Particles, &carried, (false, Rays::Estimate)),
+        [(Step::Particles, [4, 2, 32])]
+    );
     assert_eq!((TILE_BYTES, GRID_BYTES), (1_081_440, 1_152_000));
+    assert_eq!(kept_bytes([1472, 832]), 4_898_816);
 }
 
 /// A camera reads from a near plane above zero and a vertical field of
@@ -509,6 +733,7 @@ fn constants_in_order() {
         depth_size: [1920, 1080],
         origin: None,
         camera: None,
+        kept: None,
     };
     let settings = Settings {
         creases: [0.5, 2.0],
@@ -558,10 +783,11 @@ fn specular_shade_reads_its_parts() {
 }
 
 /// The constants' last three words carry the mode, the room's light, the
-/// alpha layer, the sky kept inside the picture and above it, the shading, the glass's depth, the camera's
-/// rows, the memory's sky, the holders' light and the game's cones as the
-/// settings ask and the targets bind them, and the shading's share and
-/// reach, 1 and 0 without it; the first thirteen do not change with them.
+/// alpha layer, the sky kept inside the picture and above it, the shading,
+/// the glass's depth, the camera's rows, the memory's sky, the holders'
+/// light, the game's cones and the kept depth as the settings ask and the
+/// targets bind them, and the shading's share and reach, 1 and 0 without
+/// it; the first thirteen do not change with them.
 #[test]
 fn constants_carry_the_reflections_words() {
     let plain = Targets {
@@ -572,10 +798,12 @@ fn constants_carry_the_reflections_words() {
         depth_size: [1472, 832],
         origin: None,
         camera: None,
+        kept: None,
     };
     let bound = Targets {
         origin: Some(7),
         camera: Some(9),
+        kept: Some(11),
         ..plain
     };
     let asked = asking(Amount::Off, None);
@@ -599,6 +827,7 @@ fn constants_carry_the_reflections_words() {
             | MODE_COVER
             | MODE_HOLD_SETTLE
             | MODE_ABOVE
+            | MODE_KEPT
     );
     assert_eq!(
         all[14..]
@@ -666,6 +895,7 @@ fn steps_by_layer() {
         depth_size: [1472, 832],
         origin: None,
         camera: None,
+        kept: None,
     };
     let over = [92, 52, 1];
     assert_eq!(
@@ -705,7 +935,7 @@ fn steps_by_layer() {
         steps(Program::Diffuse, &targets, (false, Rays::OpaqueRoom)),
         steps(Program::Diffuse, &targets, (false, Rays::Estimate))
     );
-    assert_eq!(Step::ALL.len(), 10);
+    assert_eq!(Step::ALL.len(), 12);
 }
 
 /// The camera's rows are told by their columns, the rays for the right
@@ -807,6 +1037,7 @@ fn host_structures_keep_the_fill_light_off() {
             sky: 0.25,
         }),
         haze: 1.5,
+        particles: 2.0,
         creases: [1.0, 0.6],
         floor: 0.2,
         own_only: false,
@@ -825,6 +1056,7 @@ fn host_structures_keep_the_fill_light_off() {
     assert!(built.floor.abs() < 1e-6);
     assert!(!built.asked());
     assert_eq!((built.haze, built.creases), (0.0, [1.0, 0.6]));
+    assert!(built.particles.abs() < 1e-6);
     for program in Program::ALL {
         assert_eq!(plan(program, &built, true), Err(Left::Unasked));
     }

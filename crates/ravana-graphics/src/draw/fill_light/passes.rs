@@ -1,13 +1,14 @@
 //! The fill light's passes on the card, spec 09 3.19.4 and 3.19.5: compiled
 //! from `passes.hlsl` the first time they are needed, a part at a time,
 //! over the root signature the first part declares, with the tiles and the
-//! grid they keep from frame to frame in the card's own memory, and
-//! recorded after a program in the order it needs, each waiting for the
-//! writes before it.
+//! grid they keep from frame to frame in the card's own memory, the depth
+//! the reflections' pre-pass reads kept beside them at the picture's size,
+//! and recorded after a program in the order it needs, each waiting for
+//! the writes before it.
 
 use std::mem::ManuallyDrop;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER,
@@ -232,6 +233,10 @@ pub const MODE_HOLD_SETTLE: u32 = 8192;
 /// sure it saw the sky that way.
 pub const MODE_ABOVE: u32 = 16384;
 
+/// The mode's bit for the picture's depth read from the depth the
+/// reflections' pre-pass read, kept, in place of the depth's view.
+pub const MODE_KEPT: u32 = 32768;
+
 /// What a reflections' dispatch is filled with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rays {
@@ -269,11 +274,16 @@ pub enum Step {
     Remember,
     /// Takes the room's light by direction over a wide lobe.
     Blur,
+    /// Keeps the picture's depth the reflections' pre-pass reads.
+    Keep,
+    /// Holds the light transparent surfaces and particles are drawn with
+    /// under its ceiling.
+    Particles,
 }
 
 impl Step {
     /// Every pass, in the order the pipelines are kept.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Sample,
         Self::Settle,
         Self::Locate,
@@ -284,6 +294,8 @@ impl Step {
         Self::Reflect,
         Self::Remember,
         Self::Blur,
+        Self::Keep,
+        Self::Particles,
     ];
 
     /// The define its part of the source is compiled with, and its entry.
@@ -299,6 +311,8 @@ impl Step {
             Self::Reflect => ("REFLECT_PASS", "fill_reflections"),
             Self::Remember => ("REMEMBER_PASS", "remember_room"),
             Self::Blur => ("BLUR_PASS", "blur_room"),
+            Self::Keep => ("KEEP_PASS", "keep_depth"),
+            Self::Particles => ("PARTICLES_PASS", "hold_particles"),
         }
     }
 }
@@ -410,6 +424,133 @@ pub fn shared(host: &Host) -> Option<&'static Passes> {
         .as_ref()
 }
 
+/// The frames begun a depth kept stays the reflections' after the frame it
+/// was kept in: a frame's dispatches can be recorded on either side of the
+/// next frame's beginning, so the reflections may come a frame after their
+/// pre-pass, and one more is spared; a depth kept earlier is the picture of
+/// frames gone, as where the pre-pass stopped running.
+pub const KEPT_FRAMES: u64 = 2;
+
+/// The depth kept last: the card address of its buffer, its size, and the
+/// frame begun the pass keeping it was recorded in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptLast {
+    /// The buffer's card address.
+    pub address: u64,
+    /// The picture's size it holds.
+    pub size: [u32; 2],
+    /// The frame begun its pass was recorded in.
+    pub frame: u64,
+}
+
+/// The depths the reflections' pre-pass reads, kept: a buffer `B` for each
+/// size kept at, never one size's rows in another's buffer, all held, as
+/// lists recorded with them may still name them, and the depth kept last.
+/// A buffer counts as kept only once the pass keeping it is recorded.
+#[derive(Debug)]
+pub struct KeptDepths<B> {
+    /// Each size kept at, with its buffer's card address and the buffer.
+    buffers: Vec<([u32; 2], u64, B)>,
+    /// The depth kept last; none before the first.
+    last: Option<KeptLast>,
+}
+
+impl<B> KeptDepths<B> {
+    /// None kept, no buffer made.
+    pub const fn new() -> Self {
+        Self {
+            buffers: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// The card address of the buffer a depth of `size` is kept in: the one
+    /// held for that size, else the one `make` makes for its bytes, held
+    /// from then; none for an empty size or where `make` makes none. The
+    /// depth kept last is unchanged until [`KeptDepths::keep`].
+    pub fn buffer(
+        &mut self,
+        size: [u32; 2],
+        make: impl FnOnce(u64) -> Option<(u64, B)>,
+    ) -> Option<u64> {
+        if let Some(&(_, address, _)) = self.buffers.iter().find(|(held, ..)| *held == size) {
+            return Some(address);
+        }
+        let bytes = kept_bytes(size);
+        if bytes == 0 {
+            return None;
+        }
+        let (address, buffer) = make(bytes)?;
+        self.buffers.push((size, address, buffer));
+        Some(address)
+    }
+
+    /// Notes the depth of `size` kept in its buffer by a pass recorded in
+    /// the frame begun `frame`; nothing where no buffer is held for that
+    /// size.
+    pub fn keep(&mut self, size: [u32; 2], frame: u64) {
+        if let Some(&(_, address, _)) = self.buffers.iter().find(|(held, ..)| *held == size) {
+            self.last = Some(KeptLast {
+                address,
+                size,
+                frame,
+            });
+        }
+    }
+
+    /// The card address and size of the depth kept last, where its pass
+    /// was recorded no more than [`KEPT_FRAMES`] frames before the frame
+    /// begun `frame`; none before the first or where older.
+    pub fn fresh(&self, frame: u64) -> Option<(u64, [u32; 2])> {
+        self.last
+            .filter(|last| frame.saturating_sub(last.frame) <= KEPT_FRAMES)
+            .map(|last| (last.address, last.size))
+    }
+}
+
+impl<B> Default for KeptDepths<B> {
+    /// None kept, no buffer made.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The depths kept on the card.
+static KEPT: Mutex<KeptDepths<Buffer>> = Mutex::new(KeptDepths::new());
+
+/// The bytes a kept depth of `size` takes, a float a texel.
+pub fn kept_bytes(size: [u32; 2]) -> u64 {
+    u64::from(size[0]) * u64::from(size[1]) * 4
+}
+
+/// The card address of the buffer the depth of the reflections' pre-pass,
+/// of `size`, is kept in on `host`: the one held for that size, else one
+/// made for it; none when the card makes none. Nothing counts as kept
+/// until [`kept_now`].
+pub fn keep_buffer(host: &Host, size: [u32; 2]) -> Option<u64> {
+    KEPT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .buffer(size, |bytes| {
+            factory::make(host, Kind::Unordered, bytes).map(|made| (made.gpu, made))
+        })
+}
+
+/// Notes the depth of `size` kept, its pass recorded in the frame begun
+/// `frame`.
+pub fn kept_now(size: [u32; 2], frame: u64) {
+    KEPT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keep(size, frame);
+}
+
+/// The card address of the depth kept last and its size, where kept within
+/// [`KEPT_FRAMES`] frames of the frame begun `frame`.
+pub fn kept(frame: u64) -> Option<(u64, [u32; 2])> {
+    KEPT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .fresh(frame)
+}
+
 /// The passes after `program` over `targets`, each with its groups: after
 /// the keeper, the sampling and the slow mean; after the haze pass, its
 /// ceiling over the volume; after the diffuse resolve, the lift over the
@@ -419,7 +560,9 @@ pub fn shared(host: &Host) -> Option<&'static Passes> {
 /// says, the grid's making and the reflections over their image, the
 /// room's level, its memory and its lobe before the opaque layer's, or the
 /// alpha layer's reflections alone, which take what the opaque layer's
-/// passes kept.
+/// passes kept; after the reflections' pre-pass, its depth kept, over the
+/// depth's size; after the particles' light's last pass, its ceiling over
+/// the volume.
 pub fn steps(
     program: Program,
     targets: &Targets,
@@ -460,6 +603,18 @@ pub fn steps(
             ],
             Rays::AlphaRoom => vec![(Step::Reflect, over_image)],
         },
+        Program::PrePass => {
+            let [across, down] = targets.depth_size;
+            vec![(Step::Keep, [across.div_ceil(8), down.div_ceil(8), 1])]
+        }
+        Program::Particles => vec![(
+            Step::Particles,
+            [
+                width.div_ceil(8),
+                height.div_ceil(8),
+                targets.layers.div_ceil(2),
+            ],
+        )],
     }
 }
 
@@ -468,8 +623,8 @@ pub fn steps(
 /// kept inside the picture and above it, the shading, the share of the
 /// sky taken from the memory, the holders' light, the game's cones, the
 /// far sky, the steady share, the covered places and the settled hold as
-/// the settings ask, and the glass's depth and the camera's rows as
-/// `targets` bind them.
+/// the settings ask, and the glass's depth, the camera's rows and the kept
+/// depth as `targets` bind them.
 pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
     [
         (settings.gloss.room, MODE_ROOM),
@@ -486,6 +641,7 @@ pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
         (settings.cover, MODE_COVER),
         (settings.hold_settle, MODE_HOLD_SETTLE),
         (settings.gloss.sky_above, MODE_ABOVE),
+        (targets.kept.is_some(), MODE_KEPT),
     ]
     .into_iter()
     .filter(|(on, _)| *on)
@@ -546,8 +702,8 @@ fn writes_done() -> D3D12_RESOURCE_BARRIER {
 /// after the writes before them, each after the last: the passes' root
 /// signature and arguments replace the list's compute ones, which the next
 /// bind sets again. The glass's depth and the camera's rows take the
-/// depth's view where `targets` binds none, as the mode then reads
-/// neither.
+/// depth's view where `targets` binds none, and the kept depth the tiles,
+/// as the mode then reads none of them.
 pub fn record(
     list: &ID3D12GraphicsCommandList,
     passes: &Passes,
@@ -561,6 +717,8 @@ pub fn record(
     unsafe { list.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0) };
     unsafe { list.SetComputeRootUnorderedAccessView(1, passes.tiles.gpu) };
     unsafe { list.SetComputeRootUnorderedAccessView(2, passes.grid.gpu) };
+    let kept = targets.kept.unwrap_or(passes.tiles.gpu);
+    unsafe { list.SetComputeRootUnorderedAccessView(3, kept) };
     let image = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: targets.image };
     let depth = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: targets.depth };
     let origin = D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -569,10 +727,10 @@ pub fn record(
     let camera = D3D12_GPU_DESCRIPTOR_HANDLE {
         ptr: targets.camera.unwrap_or(targets.depth),
     };
-    unsafe { list.SetComputeRootDescriptorTable(3, image) };
-    unsafe { list.SetComputeRootDescriptorTable(4, depth) };
-    unsafe { list.SetComputeRootDescriptorTable(5, origin) };
-    unsafe { list.SetComputeRootDescriptorTable(6, camera) };
+    unsafe { list.SetComputeRootDescriptorTable(4, image) };
+    unsafe { list.SetComputeRootDescriptorTable(5, depth) };
+    unsafe { list.SetComputeRootDescriptorTable(6, origin) };
+    unsafe { list.SetComputeRootDescriptorTable(7, camera) };
     for &(step, [x, y, z]) in steps {
         let Some(pipeline) = passes.pipeline(step) else {
             continue;

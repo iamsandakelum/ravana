@@ -3,7 +3,9 @@
 //! out an even 0.5, the keeper's sample and the resolve's lift give dark
 //! texels 0.8 of it, leave lit ones, drop the probes' magenta and hold
 //! stale brightness under four times the estimate; the haze is held under
-//! 1.5 times the light around; reflection rays that found nothing take
+//! 1.5 times the light around; the light particles are drawn with is held
+//! under twice the room's level, which a bright window moves little;
+//! reflection rays that found nothing take
 //! the estimate in place of the sky; thin bars before a bright sky or a
 //! far wall at the far clamp take no light of either, while an open wall
 //! still takes its estimate; and a dark ceiling over a bright floor takes
@@ -105,6 +107,7 @@ fn settings(share: f32, reflected: Option<Reflected>) -> Settings {
         amount: Amount::Estimate(share),
         reflected,
         haze: 1.5,
+        particles: 0.0,
         creases: [1.0, 0.6],
         floor: 0.0,
         own_only: false,
@@ -426,6 +429,9 @@ fn word_at_pitched((back, pitch): (&Buffer, u32), (x, y, z): (u32, u32, u32), he
     unsafe { place.read_volatile() }
 }
 
+/// A rect of an image and the value it is given there, where one is.
+type Patch = Option<(RECT, f32)>;
+
 /// The room on one host: the wall's depth and its shader view, the light
 /// surfaces send out, and the passes.
 struct Room {
@@ -486,6 +492,19 @@ impl Room {
         settings: &Settings,
         step: Option<(RECT, f32)>,
     ) {
+        self.light_with(list, settings, (step, None));
+    }
+
+    /// Records on `list` the room lit as [`Room::light`] does, a `step` of
+    /// the wall at its depth in its rect, and a `window` in the wall sending
+    /// out its light in its rect of the light surfaces send out, each where
+    /// one is given.
+    fn light_with(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        settings: &Settings,
+        (step, window): (Patch, Patch),
+    ) {
         let heaps = [Some(self.views.seen.clone())];
         unsafe { list.SetDescriptorHeaps(&heaps) };
         self.views
@@ -496,6 +515,11 @@ impl Room {
                 .clear_float_in(list, (&self.depth, DEPTH_WRITE), nearer, Some(rect));
         }
         self.views.clear_float(list, (&self.emitted, EMITTED), ROOM);
+        if let Some((rect, sent)) = window {
+            unsafe { list.ResourceBarrier(&[written()]) };
+            self.views
+                .clear_float_in(list, (&self.emitted, EMITTED), sent, Some(rect));
+        }
         let barriers = [
             written(),
             moved(
@@ -513,6 +537,7 @@ impl Room {
             depth_size: HALF,
             origin: None,
             camera: None,
+            kept: None,
         };
         self.follow(list, Program::Emitted, &kept, settings);
     }
@@ -623,6 +648,7 @@ fn lifts_dark_texels() {
             depth_size: PICTURE,
             origin: None,
             camera: None,
+            kept: None,
         };
         room.follow(&pc, Program::Diffuse, &lifted, &settings);
         let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
@@ -693,6 +719,7 @@ fn lifted_quarters(host: &Host, settings: &Settings) -> [[f32; 3]; 4] {
         depth_size: PICTURE,
         origin: None,
         camera: None,
+        kept: None,
     };
     room.follow(&pc, Program::Diffuse, &lifted, settings);
     let back = factory::make(host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
@@ -826,6 +853,7 @@ fn floor_beside_a_box(cones: bool) {
             depth_size: PICTURE,
             origin: None,
             camera: None,
+            kept: None,
         };
         room.follow(&pc, Program::Diffuse, &lifted, &alone);
         let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
@@ -886,6 +914,7 @@ fn caps_the_haze() {
             depth_size: PICTURE,
             origin: None,
             camera: None,
+            kept: None,
         };
         room.follow(&pc, Program::Diffuse, &lifted, &settings);
         let capped = Targets {
@@ -896,6 +925,7 @@ fn caps_the_haze() {
             depth_size: volume,
             origin: None,
             camera: None,
+            kept: None,
         };
         room.follow(&pc, Program::Haze, &capped, &settings);
         let rows = volume[1] * u32::from(slices);
@@ -912,6 +942,163 @@ fn caps_the_haze() {
         for z in 0..u32::from(slices) {
             let now = packed_light(word_at(&back, (17, 9, z), volume[1]));
             assert!(near(now, 0.75, PACKED_MARGIN), "slice {z}: {now:?}");
+        }
+    }
+}
+
+/// How the room is lit before the particles' light is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lit {
+    /// Nothing sampled: no slow mean and no level kept yet.
+    Dark,
+    /// The keeper's passes over the room's even light, which keep its
+    /// surfaces' slow mean and no level.
+    Even,
+    /// The keeper's passes over the room with a window an eighth of the
+    /// picture across its corner sending out sixteen times the room's
+    /// light, and the opaque layer's reflections' passes after them, which
+    /// set the room's level.
+    Window,
+}
+
+/// The light of a volume of the particles' light on `host`, the game's
+/// `glow` in every cell, after the room is lit as `lighting` says and the
+/// volume held under `ceiling` times the room's light: three cells of each
+/// slice, the corners and one between.
+fn particles_held(host: &Host, (glow, ceiling): (f32, f32), lighting: Lit) -> Vec<[f32; 3]> {
+    let volume = [32_u32, 16];
+    let slices = 4_u16;
+    let room = Room::new(host);
+    let device = host.device();
+    let carried = texture(host, DXGI_FORMAT_R11G11B10_FLOAT, volume, slices);
+    room.views.unordered(device, &carried, IMAGE);
+    let mirrored = texture(host, DXGI_FORMAT_R11G11B10_FLOAT, HALF, 1);
+    room.views.unordered(device, &mirrored, IMAGE + 1);
+    let missed = Reflected {
+        share: 1.0,
+        sky: 0.0,
+    };
+    let settings = Settings {
+        particles: ceiling,
+        ..settings(0.8, Some(missed))
+    };
+    let mut list = HostList::make(host).unwrap();
+    let pc = list.list().clone();
+    match lighting {
+        Lit::Dark => unsafe { pc.SetDescriptorHeaps(&[Some(room.views.seen.clone())]) },
+        Lit::Even => room.light(&pc, &settings),
+        Lit::Window => {
+            let corner = RECT {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 18,
+            };
+            room.light_with(&pc, &settings, (None, Some((corner, 16.0 * ROOM))));
+            room.views.clear_float(&pc, (&mirrored, IMAGE + 1), 20.0);
+            unsafe { pc.ResourceBarrier(&[written()]) };
+            let reflected = Targets {
+                image: room.views.gpu(IMAGE + 1),
+                depth: room.views.gpu(DEPTH_READ),
+                size: HALF,
+                layers: 1,
+                depth_size: PICTURE,
+                origin: None,
+                camera: None,
+                kept: None,
+            };
+            room.follow(&pc, Program::Reflections, &reflected, &settings);
+        }
+    }
+    room.views.clear_float(&pc, (&carried, IMAGE), glow);
+    unsafe { pc.ResourceBarrier(&[written()]) };
+    let targets = Targets {
+        image: room.views.gpu(IMAGE),
+        depth: room.views.gpu(NULL_VIEW),
+        size: volume,
+        layers: u32::from(slices),
+        depth_size: volume,
+        origin: None,
+        camera: None,
+        kept: None,
+    };
+    room.follow(&pc, Program::Particles, &targets, &settings);
+    let rows = volume[1] * u32::from(slices);
+    let back = factory::make(host, Kind::ReadBack, u64::from(ROW_PITCH * rows)).unwrap();
+    let barrier = [moved(
+        &carried,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    )];
+    unsafe { pc.ResourceBarrier(&barrier) };
+    let format = DXGI_FORMAT_R11G11B10_FLOAT;
+    copy_out(&pc, (&carried, format), (volume, u32::from(slices)), &back);
+    ran(host, &mut list);
+    (0..u32::from(slices))
+        .flat_map(|z| [(0, 0, z), (17, 9, z), (31, 15, z)])
+        .map(|at| packed_light(word_at(&back, at, volume[1])))
+        .collect()
+}
+
+/// The light transparent surfaces and particles are drawn with, a volume
+/// the game filled with the sky's light, is held at twice the room's
+/// light, its surfaces' slow mean while no level is set, in every cell, the
+/// deepest as the nearest; a volume already under that keeps its light,
+/// with the ceiling at 0 the sky's light stays, and before any of the
+/// room's light is kept the volume is left as the game made it.
+#[test]
+fn holds_the_particles_light() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for host in hosts() {
+        for light in particles_held(&host, (20.0, 2.0), Lit::Even) {
+            assert!(
+                near(light, 2.0 * ROOM, PACKED_MARGIN),
+                "the sky's: {light:?}"
+            );
+        }
+        for light in particles_held(&host, (0.3, 2.0), Lit::Even) {
+            assert!(
+                near(light, 0.3, PACKED_MARGIN),
+                "under the ceiling: {light:?}"
+            );
+        }
+        for light in particles_held(&host, (20.0, 0.0), Lit::Even) {
+            assert!(
+                near(light, 20.0, 20.0 * PACKED_MARGIN),
+                "with no ceiling: {light:?}"
+            );
+        }
+        for light in particles_held(&host, (20.0, 2.0), Lit::Dark) {
+            assert!(
+                near(light, 20.0, 20.0 * PACKED_MARGIN),
+                "before the light: {light:?}"
+            );
+        }
+    }
+}
+
+/// With a window an eighth of the picture sending out sixteen times the
+/// room's light, the particles' light is held at twice the room's level,
+/// the logarithms' mean the window lifts by a factor of 16 to the eighth,
+/// 1.41, in every cell alike, where twice the picture's slow mean, which
+/// the window lifts to 2.9 times the room's light, would leave the dust
+/// in the room over five times its light.
+#[test]
+fn holds_the_particles_light_at_the_rooms_level() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let level = ROOM * 16.0_f32.powf(0.125);
+    let mean = (7.0 * ROOM + 16.0 * ROOM) / 8.0;
+    assert!(2.0 * mean > 5.0 * ROOM && 2.0 * level < 3.0 * ROOM);
+    for host in hosts() {
+        for light in particles_held(&host, (20.0, 2.0), Lit::Window) {
+            assert!(
+                near(light, 2.0 * level, PACKED_MARGIN),
+                "by the window: {light:?}"
+            );
         }
     }
 }
@@ -947,6 +1134,7 @@ fn fills_reflections() {
             depth_size: PICTURE,
             origin: None,
             camera: None,
+            kept: None,
         };
         room.follow(&pc, Program::Reflections, &filled, &settings);
         let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * HALF[1])).unwrap();
@@ -1116,6 +1304,7 @@ impl SkyEdge {
             depth_size: WIDE_HALF,
             origin: None,
             camera: None,
+            kept: None,
         };
         follow(list, passes, (Program::Emitted, &kept), settings, lens);
         let lifted = Targets {
@@ -1126,6 +1315,7 @@ impl SkyEdge {
             depth_size: WIDE,
             origin: None,
             camera: None,
+            kept: None,
         };
         follow(list, passes, (Program::Diffuse, &lifted), settings, lens);
         let filled = Targets {
@@ -1136,6 +1326,7 @@ impl SkyEdge {
             depth_size: WIDE,
             origin: None,
             camera: None,
+            kept: None,
         };
         follow(
             list,
@@ -1374,6 +1565,7 @@ impl Hall {
             depth_size: WIDE_HALF,
             origin: None,
             camera: None,
+            kept: None,
         };
         follow(&pc, passes, (Program::Emitted, &kept), settings, lens);
         let lifted = Targets {
@@ -1384,6 +1576,7 @@ impl Hall {
             depth_size: WIDE,
             origin: None,
             camera: None,
+            kept: None,
         };
         follow(&pc, passes, (Program::Diffuse, &lifted), settings, lens);
         let pitch = WIDE[0] * 4;
