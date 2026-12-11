@@ -42,7 +42,7 @@ use std::time::Instant;
 use ravana_core::switches::{Flag, Number, Rule};
 
 use super::fallback::{self, FenceHold};
-use super::line::{LineWork, SubmitLine, drains_here};
+use super::line::{DOINGS, Doing, GapCounts, LineWork, Park, SubmitLine, drains_here};
 use super::pages::Mapping;
 use super::present::Present;
 use crate::fence;
@@ -55,6 +55,38 @@ use crate::output::costs::{self, Cost};
 /// Whether the title's queues put their work into the line:
 /// `RAVANA_SUBMIT_LINE`, on unless 0.
 static LINE_ON: Flag = Flag::new("RAVANA_SUBMIT_LINE", Rule::OnUnlessZero);
+
+/// Whether where the line's thread waits, and the card's gaps between
+/// flights, are counted and said each second: `RAVANA_LINE_GAPS`, on
+/// unless 0.
+static LINE_GAPS: Flag = Flag::new("RAVANA_LINE_GAPS", Rule::OnUnlessZero);
+
+/// Since the last line of the line's gaps: the title's fence waits put
+/// into the line, and the fence and memory waits it ran as its queues'
+/// first entries.
+static WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Where [`WAITS`] counts the fence waits put in.
+const FENCES_PUT: usize = 0;
+
+/// Where it counts the fence waits run as first entries.
+const FENCES_RUN: usize = 1;
+
+/// Where it counts the memory waits run as first entries.
+const MEMORY_RUN: usize = 2;
+
+/// Whether the line's gaps are counted, `RAVANA_LINE_GAPS`.
+pub(crate) fn gaps_on() -> bool {
+    LINE_GAPS.on()
+}
+
+/// Counts one wait at `kind` of [`WAITS`] while the line's gaps are
+/// counted.
+fn count_wait(kind: usize) {
+    if let Some(count) = WAITS.get(kind).filter(|_| gaps_on()) {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// The most submissions and presents in the line when a submission
 /// returns: `RAVANA_SUBMIT_DEPTH`.
@@ -464,6 +496,17 @@ impl LineWork for LineJob {
         }
     }
 
+    fn parks_at(condition: &Stand) -> Park {
+        match condition {
+            Stand::Fence(..) => Park::Fence,
+            Stand::Memory(wait, _) if crate::list::flights::waits_for_landing(wait) => {
+                Park::Landing
+            }
+            Stand::Memory(..) => Park::Writer,
+            Stand::Lists(_) => Park::Gathering,
+        }
+    }
+
     fn is_present(&self) -> bool {
         matches!(self.work, Work::Present(_))
     }
@@ -620,7 +663,9 @@ impl LineWork for LineJob {
         let holding = work.holding_since(last_done(queue));
         let kind = work.kind_of_work();
         match work {
-            Work::Fence { .. } | Work::Memory { .. } | Work::Lists { .. } => {}
+            Work::Fence { .. } => count_wait(FENCES_RUN),
+            Work::Memory { .. } => count_wait(MEMORY_RUN),
+            Work::Lists { .. } => {}
             Work::Run(run) => {
                 if let Some(host) = crate::host::made() {
                     let which = crate::list::beside::queue_for(host, queue);
@@ -776,7 +821,7 @@ pub(crate) fn wanted() -> bool {
 /// The line, its thread started the first time; none when the thread
 /// cannot start.
 pub(crate) fn line() -> Option<&'static SubmitLine<LineJob>> {
-    let line = LINE.get_or_init(|| SubmitLine::new(super::forces()));
+    let line = LINE.get_or_init(|| SubmitLine::new(super::forces()).measured(gaps_on()));
     SERVED.get_or_init(|| start(line)).then_some(line)
 }
 
@@ -785,6 +830,25 @@ pub(crate) fn line() -> Option<&'static SubmitLine<LineJob>> {
 /// with them, to the card.
 pub fn line_busy() -> bool {
     running().is_some_and(SubmitLine::busy)
+}
+
+/// Notes, while the line's gaps are counted, that the card has run every
+/// flight sent to it, as the relay takes the last in the air: a gap opens
+/// until the next lists are sent. An estimate: the relay sees it late by
+/// its own wake, and with submissions sent apart a flight published and
+/// not sent yet hides the gap before its send.
+pub(crate) fn card_idle() {
+    if let Some(line) = running() {
+        line.card_idle();
+    }
+}
+
+/// Notes, while the line's gaps are counted, that lists went to the card,
+/// which ends its gap.
+pub(crate) fn card_fed() {
+    if let Some(line) = running() {
+        line.card_fed();
+    }
 }
 
 /// The line, when its thread runs; never starts it.
@@ -963,6 +1027,9 @@ pub(crate) unsafe fn wait(queue: usize, fence: *mut c_void, value: u64) -> bool 
     );
     let mut passed = false;
     line.put_behind(queue, job, always, || passed = true);
+    if !passed {
+        count_wait(FENCES_PUT);
+    }
     !passed
 }
 
@@ -1003,6 +1070,13 @@ pub(crate) fn wake() {
     }
 }
 
+/// Has the line looked at again, when its thread runs, as [`wake`] does,
+/// unless its lock is held, which this never waits for: whether it was
+/// asked, or there is no line to ask.
+pub(crate) fn try_wake() -> bool {
+    running().is_none_or(SubmitLine::try_wake)
+}
+
 /// Waits, when the line's thread runs, until everything free in the line
 /// has been done, the wait counted; at once on the line's own thread and
 /// those it waits for.
@@ -1019,31 +1093,60 @@ pub(crate) fn drain() {
     tally(Count::Drains, 1);
 }
 
-/// Tells, a frame over the second's `frames`, what went through the line:
-/// submissions and presents put in, the line's depth at each put on
-/// average and at its most, the time its thread worked, the processor time
-/// it had meanwhile (`on_processor_ms`: worked less this is time it was
-/// ready but not running), and of the worked time the time on
-/// submissions, presents, page mappings and fences, the time the
-/// title's threads waited for room, at presents and in drains, the
-/// drains, the waits passed at presents, and the submissions prepared
-/// alone, those others were joined to and those joined to them, of those
-/// the ones of another queue than their group's first, the depth and the
-/// times handed to Ravana's extended figures while they show; nothing when
-/// nothing went. It also logs the time spent inside `ExecuteCommandLists`.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "a second's counts and microseconds are far below 2^52"
-)]
+/// Tells a meter second of the line, a frame over its `frames`: what went
+/// through the line, as [`speak_counts`] says, and with `RAVANA_LINE_GAPS`
+/// where its thread waited, as [`speak_second`] says.
 fn speak(frames: u64, _long: bool) {
     let counted = COUNTED
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
-    if counted.iter().all(|&count| count == 0) {
-        return;
-    }
-    let of = |kind: Count| counted[kind as usize];
+    speak_second(&counted, running(), frames);
+}
+
+/// Tells a second of the line, a frame over `frames`: `counted`, its
+/// counts, when they counted anything, as [`speak_counts`] says, and while
+/// the gaps of `line`, the line when its thread runs, are counted, those,
+/// taken, whatever `counted` holds, so a second its thread spent parked
+/// with nothing else counted is told too, as [`speak_gaps`] says: the gaps
+/// told.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's frames are far below 2^52"
+)]
+fn speak_second(
+    counted: &[u64; COUNTS],
+    line: Option<&SubmitLine<LineJob>>,
+    frames: u64,
+) -> Option<GapCounts> {
     let frames = frames.max(1) as f64;
+    if counted.iter().any(|&count| count > 0) {
+        speak_counts(counted, frames);
+    }
+    let gaps = line
+        .filter(|line| line.gaps_on())
+        .map(SubmitLine::take_gaps)?;
+    speak_gaps(&gaps, frames);
+    Some(gaps)
+}
+
+/// Tells, a frame over `frames`, what went through the line, from
+/// `counted`: submissions and presents put in, the line's depth at each
+/// put on average and at its most, the time its thread worked, the
+/// processor time it had meanwhile (`on_processor_ms`: worked less this is
+/// time it was ready but not running), and of the worked time the time on
+/// submissions, presents, page mappings and fences, the time the title's
+/// threads waited for room, at presents and in drains, the drains, the
+/// waits passed at presents, and the submissions prepared alone, those
+/// others were joined to and those joined to them, of those the ones of
+/// another queue than their group's first, the depth and the times handed
+/// to Ravana's extended figures while they show. It also logs the time
+/// spent inside `ExecuteCommandLists`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts and microseconds are far below 2^52"
+)]
+fn speak_counts(counted: &[u64; COUNTS], frames: f64) {
+    let of = |kind: Count| counted[kind as usize];
     let per = |kind: Count| of(kind) as f64 / frames;
     let ms = |kind: Count| of(kind) as f64 / 1_000.0 / frames;
     let depth = of(Count::Depth) as f64 / of(Count::Submissions).max(1) as f64;
@@ -1094,6 +1197,54 @@ fn speak(frames: u64, _long: bool) {
         queue_calls = format_args!("{:.1}", per(Count::QueueCalls)),
         execute_ms = format_args!("{:.2}", ms(Count::Executing)),
         "the submission line, a frame"
+    );
+}
+
+/// Tells, a frame over `frames`, where the line's thread spent its time
+/// and the card's gaps between flights fell, from `gaps`: the thread's
+/// milliseconds by what it did, parked by reason among it, the card's gaps
+/// with their milliseconds, the longest, and their milliseconds by what
+/// the thread did in them, the waits that ran out their relook and the
+/// looks after them that found work, the wakes of the parked thread by an
+/// ask with their milliseconds from the ask to the end of the wait on
+/// average and at the longest, and the title's fence waits put into the
+/// line and the fence and memory waits run as first entries of their
+/// queues.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts and microseconds are far below 2^52"
+)]
+fn speak_gaps(gaps: &GapCounts, frames: f64) {
+    let [fences_put, fences_run, memory_run] = WAITS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    let millis = |micros: u64| micros as f64 / 1_000.0 / frames;
+    let split = |bins: &[u64; DOINGS]| {
+        bins.iter()
+            .enumerate()
+            .filter(|&(_, &micros)| micros > 0)
+            .map(|(slot, &micros)| format!("{} {:.2}", Doing::word(slot), millis(micros)))
+            .collect::<Vec<String>>()
+            .join(", ")
+    };
+    let per = |count: u64| format!("{:.1}", count as f64 / frames);
+    let woken = gaps.woken as f64 / 1_000.0 / gaps.wakes.max(1) as f64;
+    tracing::info!(
+        target: "d3d12",
+        line_ms = %split(&gaps.line),
+        card_gaps = per(gaps.gaps),
+        card_gap_ms = format_args!("{:.2}", millis(gaps.card.iter().sum())),
+        card_gap_longest_ms = format_args!("{:.2}", gaps.longest as f64 / 1_000.0),
+        card_gap_line_ms = %split(&gaps.card),
+        relooks = per(gaps.relooks),
+        relooks_found = per(gaps.relooks_found),
+        wakes = per(gaps.wakes),
+        woken_ms = format_args!("{woken:.2}"),
+        woken_longest_ms = format_args!("{:.2}", gaps.woken_longest as f64 / 1_000.0),
+        fences_put = per(fences_put),
+        fences_run = per(fences_run),
+        memory_run = per(memory_run),
+        "where the line's thread spent its time and the card's gaps between flights fell, a frame (RAVANA_LINE_GAPS): the thread's milliseconds by what it did, the card's gaps from the relay's take of the last flight in the air to the next lists sent (an estimate), their milliseconds, the longest and their milliseconds by what the thread did in them, relooks and those whose look found work, wakes by an ask with the time to the end of the wait on average and at the longest, and the title's fence waits put into the line and the fence and memory waits run first of their queues"
     );
 }
 

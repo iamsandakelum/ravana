@@ -238,9 +238,22 @@ pub struct CardSide {
     dirty: Mutex<Unsent>,
     /// Whether it is a window's.
     window: bool,
+    /// Landings' fetches that read it so far, each once it had run.
+    fetched: AtomicU64,
 }
 
 impl CardSide {
+    /// Notes that a landing's fetch, which reads it as the card holds it
+    /// then, later flights' bytes among them, has read it.
+    pub fn note_fetched(&self) {
+        self.fetched.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Landings' fetches that read it so far.
+    pub fn fetched(&self) -> u64 {
+        self.fetched.load(Ordering::Acquire)
+    }
+
     /// Notes `[from, to)` of the PC side changed: joined with the last run
     /// when they overlap or touch.
     pub fn changed(&self, from: u64, to: u64) {
@@ -397,6 +410,7 @@ pub fn grant(host: &Host, size: u64, window: bool) -> Option<CardSide> {
         card,
         dirty: Mutex::new(Unsent::default()),
         window,
+        fetched: AtomicU64::new(0),
     })
 }
 

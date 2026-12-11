@@ -1696,11 +1696,12 @@ fn place_run(host: &Host, drained: bool, landing: &Landing) -> Place {
 /// from then on: the lists from each place in `cuts` on, where a part of
 /// submissions prepared together begins, go in a call of their own, and
 /// the copies behind them of what they declared written in read-back
-/// objects in a call of its own after all of them, so the buffers those
-/// read have left the state of their writes. The upscalings frame
-/// generation noted from the lists are submitted with them. Every call
-/// goes to the host queue `place` names, the first behind its wait for the
-/// other queue's submissions.
+/// objects, and with `RAVANA_FETCH_WITH_FLIGHT` of what they declared
+/// written in copies with card sides, in a call of their own after all of
+/// them, so the buffers those read have left the state of their writes.
+/// The upscalings frame generation noted from the lists are submitted
+/// with them. Every call goes to the host queue `place` names, the first
+/// behind its wait for the other queue's submissions.
 fn queue_stamped(
     host: &Host,
     place: &Place,
@@ -1730,6 +1731,7 @@ fn queue_stamped(
     if let Some(compare) = landing.compare_list(host) {
         lists.push(Some(compare));
     }
+    let copies = landing.copies_list(host);
     if let Some([_, back]) = &stamps {
         lists.push(Some(back.clone()));
     }
@@ -1747,13 +1749,16 @@ fn queue_stamped(
     if from < lists.len() {
         queue_counted(host, which, behind.take().or(Some(0)), &lists[from..]);
     }
+    let mut behind_lists = Vec::new();
     if let Some((list, _, _)) = &landing.readbacks {
-        queue_counted(
-            host,
-            which,
-            behind.take().or(Some(0)),
-            &[list.command_list()],
-        );
+        behind_lists.push(list.command_list());
+    }
+    if copies.is_some() {
+        crate::memory::back::copies_queued(behind_lists.is_empty());
+        behind_lists.push(copies);
+    }
+    if !behind_lists.is_empty() {
+        queue_counted(host, which, behind.take().or(Some(0)), &behind_lists);
     }
     for side in &landing.sides {
         if let Some(number) = side.host.upscale() {
@@ -2032,6 +2037,13 @@ impl Landing {
     /// compared.
     fn compare_list(&mut self, host: &Host) -> Option<ID3D12CommandList> {
         crate::memory::back::compare_list(host, self.plan.as_mut()?)
+    }
+
+    /// The copies of what its lists' shaders are declared to write, for a
+    /// call of its own behind its lists, `RAVANA_FETCH_WITH_FLIGHT`; none
+    /// when nothing is copied.
+    fn copies_list(&mut self, host: &Host) -> Option<ID3D12CommandList> {
+        crate::memory::back::copies_list(host, self.plan.as_mut()?)
     }
 
     /// The title memory its lists' shaders, and the title copies done on

@@ -428,6 +428,7 @@ impl Host {
         let began = Instant::now();
         unsafe { queue.ExecuteCommandLists(lists) };
         crate::queue::jobs::note_execute(began.elapsed());
+        crate::queue::jobs::card_fed();
         self.sent(lists, "a submission");
     }
 
@@ -658,6 +659,7 @@ impl Host {
         }
         between::sending(&self.queue, HostQueue::Main, lists);
         unsafe { self.queue.ExecuteCommandLists(lists) };
+        crate::queue::jobs::card_fed();
         self.sent(lists, "a host submission");
         check("Signal", unsafe {
             self.queue.Signal(&self.submit_fence, value)

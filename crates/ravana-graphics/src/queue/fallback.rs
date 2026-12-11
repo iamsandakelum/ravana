@@ -212,6 +212,12 @@ pub fn add(queue: usize) {
     }
 }
 
+/// Whether any queue holds work behind a wait, which only a release lets
+/// go: with the submission line on, none does.
+pub fn holding() -> bool {
+    !waiting().is_empty()
+}
+
 /// Takes the queue at `queue` out of the waiting set, once no release
 /// pass is looking at it, before its memory goes.
 pub fn remove(queue: usize) {

@@ -222,10 +222,11 @@ fn megabytes(bytes: u64) -> f64 {
 
 /// Says once a meter second what looking for shaders' writes took, when
 /// it took anything: on the processor, the bytes snapshotted, compared
-/// and merged; on the card, the pieces compared and those fetched; and
-/// the milliseconds a frame of `frames` the landings' copying back spent
-/// in its parts.
+/// and merged; on the card, the pieces compared and those fetched; the
+/// milliseconds a frame of `frames` the landings' copying back spent in
+/// its parts; and what landings took from copies made with their flights.
 fn speak(frames: u64, _long: bool) {
+    with_flight::speak(frames);
     let take = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
     let (snapshotted, compared, merged) = (take(&SNAPSHOTTED), take(&COMPARED), take(&MERGED));
     if snapshotted + compared > 0 {
@@ -389,6 +390,10 @@ pub struct Plan {
     /// The last send put on the queue before the lists, which a fetch after
     /// them ran behind.
     behind: u64,
+    /// What a list of its own behind the lists copied of the ranges
+    /// declared, for the landing, `RAVANA_FETCH_WITH_FLIGHT`; none when
+    /// nothing was copied.
+    copied: Option<with_flight::Copied>,
 }
 
 impl Plan {
@@ -820,6 +825,43 @@ pub fn compare_list(host: &Host, plan: &mut Plan) -> Option<ID3D12CommandList> {
     command
 }
 
+/// With `RAVANA_FETCH_WITH_FLIGHT`, the list copying every range a
+/// submission's lists declared written of a copy with a card side into
+/// memory the processor reads, for the landing to take the pieces its
+/// compare flags from there rather than fetch them (`with_flight`): a list
+/// behind every unordered write before it, which the plan keeps, for the
+/// caller to put on the queue in a call of its own behind the call of the
+/// submission's last lists, as the read-back objects' copies go, so the
+/// card sides have left the state of their writes; a copy made in the
+/// compare's own list ran ahead of those writes. Only once `compare_list`
+/// gave every declared piece a pass of a compare that keeps its hashes,
+/// so the compare of each later flight finds whatever it changed after
+/// this one; none otherwise, or when nothing is copied.
+pub fn copies_list(host: &Host, plan: &mut Plan) -> Option<ID3D12CommandList> {
+    if plan.passes.is_empty() || !plan.uncompared.is_empty() || after_mode() != 2 {
+        return None;
+    }
+    let copied = with_flight::Copied::of(host, &plan.declared)?;
+    let copying = closed_on_card(host, |list| {
+        let barrier = [crate::draw::clamp::all_written()];
+        unsafe { list.list().ResourceBarrier(&barrier) };
+        copied.record(list.list());
+    })?;
+    let command = copying.command_list();
+    plan.ahead.push(copying);
+    plan.copied = Some(copied);
+    command
+}
+
+/// Counts the queue call carrying a submission's copies with its flight,
+/// `RAVANA_FETCH_WITH_FLIGHT`: `alone`, a call of their own, one more on
+/// the queue and one more point where the card finishes the submission's
+/// lists before it goes on, as no read-back objects' copies go behind
+/// them; else the call those copies make anyway.
+pub fn copies_queued(alone: bool) {
+    with_flight::queued(alone);
+}
+
 /// Each piece of `run`, a first piece and a count, of `copy`.
 fn whole_run(
     copy: &Arc<Copy>,
@@ -837,31 +879,50 @@ fn whole_run(
 /// flights on the merges follow spec 01 3.13, and every fetch still to be
 /// merged is then known to have come after the plan's last send.
 pub fn after(host: &Host, plan: Plan) {
-    land_plans(host, vec![plan], crate::list::flights::on());
+    land_plans(
+        host,
+        vec![plan],
+        (crate::list::flights::on(), false),
+        &mut |_| {},
+    );
 }
 
 /// After the lists of a batch of flights, the card having run them all,
 /// spec 03 3.10: each plan's lists recycled; the compare results of every
 /// plan read and the pieces flagged under any of them fetched once, in one
 /// list, behind the newest plan's last send, and merged by spec 01 3.13's
-/// rules; then the snapshots of copies without a card side merged, in
-/// order, as a landing's copies on the card come before its others; then
-/// every plan's copies done with their ranges.
-pub fn after_all(host: &Host, plans: Vec<Plan>) {
-    land_plans(host, plans, true);
+/// rules, or with `RAVANA_FETCH_WITH_FLIGHT`, where the batch's one plan
+/// with pieces to fetch copied them with its flight, merged from there
+/// behind that plan's last send; then the snapshots of copies without a
+/// card side merged, in order, as a landing's copies on the card come
+/// before its others; then every plan's copies done with their ranges.
+/// `meanwhile` is given the wait for a fetch on the copy queue, before it
+/// waits, with word of whether the queue is still copying.
+pub fn after_all(host: &Host, plans: Vec<Plan>, meanwhile: super::fetch::Meanwhile<'_>) {
+    land_plans(host, plans, (true, true), meanwhile);
 }
 
 /// Lands `plans` as [`after`] and [`after_all`] say, by spec 01 3.13's
-/// rules when `flying`: one fetch for the pieces any plan's compare
-/// flagged, each piece once, behind the last send of the newest plan, as
-/// the card ran every plan's lists before it.
-fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
+/// rules when `flying`, the first of the pair: one fetch for the pieces
+/// any plan's compare flagged, each piece once, behind the last send of
+/// the newest plan, as the card ran every plan's lists before it; or, for
+/// a batch the relay lands, `relayed`, the second, those pieces merged
+/// from its one plan to fetch's copies with its flight where it made them;
+/// a fetch on the copy queue gives `meanwhile` its wait.
+fn land_plans(
+    host: &Host,
+    plans: Vec<Plan>,
+    (flying, relayed): (bool, bool),
+    meanwhile: super::fetch::Meanwhile<'_>,
+) {
     let behind = plans.iter().map(|plan| plan.behind).max().unwrap_or(0);
     let several = plans.len() > 1;
+    let count = plans.len();
     let mut cut: Vec<(Arc<Copy>, u64, u64)> = Vec::new();
     let mut pieces_flagged = 0_u64;
     let mut done = Vec::with_capacity(plans.len());
     let mut held = Vec::new();
+    let mut fetching = Vec::new();
     for plan in plans {
         let Plan {
             declared,
@@ -872,8 +933,12 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
             words,
             uncompared,
             results,
-            ..
+            behind: own,
+            copied,
         } = plan;
+        if !passes.is_empty() || !uncompared.is_empty() {
+            fetching.push((copied, own));
+        }
         for list in ahead {
             list.recycle();
         }
@@ -899,7 +964,10 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
         });
     }
     FETCHED.fetch_add(pieces_flagged, Ordering::Relaxed);
-    fetch_and_merge(host, &cut, flying.then_some(behind));
+    if !with_flight::land(relayed && flying, count, &fetching, &cut) {
+        fetch_and_merge(host, &cut, flying.then_some(behind), meanwhile);
+    }
+    drop(fetching);
     let snapping = Instant::now();
     if WIDE_BACK.on() {
         let changed = changed_wide(&held);
@@ -982,6 +1050,28 @@ fn cut_to_declared(
 /// Fetches made so far, each one list bringing pieces down.
 pub fn fetches() -> u64 {
     FETCHES[1].load(Ordering::Relaxed)
+}
+
+/// Landings so far that merged the pieces they brought back from copies
+/// made with their flight, `RAVANA_FETCH_WITH_FLIGHT`, with no fetch.
+pub fn from_flights() -> u64 {
+    with_flight::merged()
+}
+
+/// Has compare lists copy what their submissions declared written with the
+/// flight, and the relay land from those copies, or neither, on every
+/// thread, whatever `RAVANA_FETCH_WITH_FLIGHT` says; none goes back to it.
+#[cfg(test)]
+pub fn force_with_flight(on: Option<bool>) {
+    with_flight::force(on);
+}
+
+/// Since the last meter second: the batches the relay landed with plans
+/// while copies with flights were on, and the queue calls those copies
+/// took of their own.
+#[cfg(test)]
+pub fn with_flight_counted() -> (u64, u64) {
+    with_flight::counted()
 }
 
 /// Merges into title memory what shaders changed in the range of `copy`
@@ -1255,8 +1345,14 @@ fn merge_snapshot_parts(
 /// are on; what went in through Ravana's own views of the game's pages is
 /// noted in the log together once all are in, and a copy that alone
 /// landed in a block is noted up to date with it, as the spec's landing
-/// leaves it.
-fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64, u64)], flying: Option<u64>) {
+/// leaves it. Each card side read is noted as fetched. A fetch on the copy
+/// queue gives `meanwhile` its wait.
+fn fetch_and_merge(
+    host: &Host,
+    flagged: &[(Arc<Copy>, u64, u64)],
+    flying: Option<u64>,
+    meanwhile: super::fetch::Meanwhile<'_>,
+) {
     if flagged.is_empty() {
         return;
     }
@@ -1282,7 +1378,7 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64, u64)], flying: Optio
         }
     };
     let fetching = Instant::now();
-    let aside = flying.is_some() && super::fetch::run(host, record);
+    let aside = flying.is_some() && super::fetch::run(host, record, meanwhile);
     if !aside {
         run_on_card(host, |list| record(list.list()));
     }
@@ -1290,22 +1386,51 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64, u64)], flying: Optio
     for count in &FETCHES {
         count.fetch_add(1, Ordering::Relaxed);
     }
+    for (copy, ..) in flagged {
+        if let Some(card) = copy.card() {
+            card.note_fetched();
+        }
+    }
     let merging = Instant::now();
     if LAND.on() {
         land_in_jobs(flagged, &places, fetch.cpu, flying);
         spent_since(1, merging);
         return;
     }
+    merge_each(flagged, &places, fetch.cpu, flying);
+}
+
+/// Merges `flagged`, brought down to `places` of the memory at `cpu`, by
+/// spec 01 3.13's rules for a fetch behind send `flying` when flights are
+/// on: in landing jobs with `RAVANA_LAND`, else one by one here.
+fn merge_fetched(
+    flagged: &[(Arc<Copy>, u64, u64)],
+    places: &[u64],
+    cpu: usize,
+    flying: Option<u64>,
+) {
+    if LAND.on() {
+        land_in_jobs(flagged, places, cpu, flying);
+        return;
+    }
+    merge_each(flagged, places, cpu, flying);
+}
+
+/// Merges `flagged`, brought down to `places` of the memory at `cpu`, one
+/// by one by spec 01 3.13's rules for a fetch behind send `flying` when
+/// flights are on, what went in through Ravana's own views noted once all
+/// are in.
+fn merge_each(flagged: &[(Arc<Copy>, u64, u64)], places: &[u64], cpu: usize, flying: Option<u64>) {
     let mut landings = ravana_watch::merge::Landings::default();
-    for ((copy, ..), (&(from, to), &place)) in flagged.iter().zip(spans.iter().zip(&places)) {
+    for ((copy, from, to), &place) in flagged.iter().zip(places) {
         let length = usize::try_from(to - from).unwrap_or(0);
-        let start = fetch.cpu + usize::try_from(place).unwrap_or(0);
+        let start = cpu + usize::try_from(place).unwrap_or(0);
         let fetched = unsafe {
             std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(start), length)
         };
         match flying {
-            Some(behind) => copy.merge_in_flight(from, fetched, behind, &mut landings),
-            None => copy.merge(from, fetched, &mut landings),
+            Some(behind) => copy.merge_in_flight(*from, fetched, behind, &mut landings),
+            None => copy.merge(*from, fetched, &mut landings),
         }
     }
     hold_landed(flagged, &mut landings);
@@ -1441,6 +1566,8 @@ fn hold_landed(flagged: &[(Arc<Copy>, u64, u64)], landings: &mut ravana_watch::m
         }
     }
 }
+
+mod with_flight;
 
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,7 @@
 //! Spec 03's joined parts as the line's thread takes them, on the card:
 //! the jobs are made here and done on the test's thread, with flights on
-//! for it.
+//! for it; why the line parks at a memory wait under a flight's writes;
+//! and the seconds that tell where its thread waited.
 
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
@@ -9,7 +10,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 use windows::core::Interface;
 
-use super::{ACROSS_TESTED, Count, FenceHold, LineJob, LineWork, UNDONE, Work};
+use super::{ACROSS_TESTED, Count, FenceHold, LineJob, LineWork, Stand, UNDONE, Work};
 use crate::host::Host;
 use crate::list::flights;
 use crate::list::handoff::{Run, Side};
@@ -407,6 +408,30 @@ fn line_time_is_counted_by_kind() {
     );
 }
 
+/// A second in which the line counted nothing else still tells its gaps:
+/// with no count of the line's own, a line of the test's whose gaps are
+/// counted, a gap of the card's opened and closed on it, has its gaps told
+/// and taken, the gap among them, and the fence waits counted in that
+/// second are taken with them; a line whose gaps are not counted, or none,
+/// tells none.
+#[test]
+fn a_second_counting_nothing_else_tells_the_gaps() {
+    use super::{COUNTS, FENCES_PUT, SubmitLine, WAITS, speak_second};
+    let line = SubmitLine::<LineJob>::new(true).measured(true);
+    line.card_idle();
+    line.card_fed();
+    let many = 1_u64 << 40;
+    WAITS[FENCES_PUT].fetch_add(many, Ordering::Relaxed);
+    let told = speak_second(&[0; COUNTS], Some(&line), 1);
+    let left = WAITS[FENCES_PUT].load(Ordering::Relaxed);
+    assert_eq!(told.map(|gaps| gaps.gaps), Some(1));
+    assert!(left < many, "the second's fence waits stayed: {left}");
+    assert_eq!(line.take_gaps().gaps, 0);
+    let unmeasured = SubmitLine::<LineJob>::new(true);
+    assert_eq!(speak_second(&[0; COUNTS], Some(&unmeasured), 1), None);
+    assert_eq!(speak_second(&[0; COUNTS], None, 1), None);
+}
+
 /// The line's processor time is told in milliseconds a frame over the
 /// second's frames, none when the clock went back, and over one frame at
 /// least.
@@ -415,4 +440,73 @@ fn processor_time_is_told_a_frame() {
     assert!((super::processor_ms(3_000_000, 1_000_000, 10.0) - 20.0).abs() < 1e-9);
     assert!(super::processor_ms(5, 9, 10.0).abs() < 1e-9);
     assert!((super::processor_ms(20_000, 0, 0.0) - 2.0).abs() < 1e-9);
+}
+
+/// A flight's landing with nothing to land.
+struct Nothing;
+
+impl flights::Lands for Nothing {
+    /// No plan.
+    fn plan(&mut self) -> Option<crate::memory::back::Plan> {
+        None
+    }
+
+    /// Nothing to land.
+    fn land(self: Box<Self>, _host: &Host) {}
+}
+
+/// On the card with flights on for this thread, for the line's gaps: a
+/// memory wait whose place a flight in the air may write, as its shaders
+/// declare, with no value of its own written there, parks the line for
+/// that flight's landing, which alone can meet it; once the flight has
+/// landed, for its writer. A fence wait parks for its fence.
+#[test]
+fn a_wait_under_a_flights_writes_parks_for_its_landing() {
+    use crate::list::wait::ValueWait;
+    use crate::queue::line::Park;
+    use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let place = Box::new(0_u64);
+    let address = u64::try_from(std::ptr::from_ref(place.as_ref()).expose_provenance()).unwrap();
+    let wait = ValueWait {
+        address,
+        compare: 3,
+        reference: 5,
+        wide: true,
+    };
+    let parks = || LineJob::parks_at(&Stand::Memory(wait, 1));
+    flights::force(true);
+    let blocker: ID3D12Fence =
+        unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    crate::list::send::wait_sent();
+    unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+    let value = host.signal_next().unwrap();
+    flights::fly(value, &[(address, address + 8)], 1, Box::new(Nothing));
+    let in_the_air = parks();
+    let met_in_the_air = flights::meets(&wait);
+    unsafe { blocker.Signal(1) }.unwrap();
+    flights::drain();
+    let landed = parks();
+    flights::force(false);
+    let mut fence = std::ptr::null_mut();
+    let id = ID3D12Fence::IID;
+    let made =
+        unsafe { crate::fence::create(std::ptr::null_mut(), 1, 0, &raw const id, &raw mut fence) };
+    assert_eq!(made, crate::object::S_OK);
+    let held = unsafe { FenceHold::take(fence) };
+    let fenced = LineJob::parks_at(&Stand::Fence(held.clone(), 2));
+    drop(held);
+    unsafe { crate::fence::let_go(fence) };
+    assert_eq!(met_in_the_air, None);
+    assert_eq!(
+        (in_the_air, landed, fenced),
+        (Park::Landing, Park::Writer, Park::Fence)
+    );
+    assert_eq!(*place, 0);
 }
