@@ -106,14 +106,9 @@ pub fn made_for(kind: u32) -> bool {
 
 /// The count of `pc` that tells whether what may write records came since
 /// a pass of clamps opened, or since records executed as made were last
-/// ordered: the title's calls with `RAVANA_CLAMP_PASS_CALLS=1`, else its
-/// copies and clears.
+/// ordered: the title's copies and clears.
 pub fn epoch(pc: &crate::list::host::HostList) -> u64 {
-    if batch::ON_CALLS.on() {
-        pc.title_calls()
-    } else {
-        pc.title_writes()
-    }
+    pc.title_writes()
 }
 
 /// Whether an indirect dispatch whose program takes the folded dispatch's

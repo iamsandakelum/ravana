@@ -125,11 +125,6 @@ pub static TOGETHER: Flag = Flag::new("RAVANA_CLAMP_TOGETHER", Rule::OnUnlessZer
 /// title runs side by side are not held apart by passes of ours.
 pub static PAST_DISPATCHES: Flag = Flag::new("RAVANA_CLAMP_PAST_DISPATCHES", Rule::OnUnlessZero);
 
-/// Whether a pass closes on every call of the title that records, as it did
-/// before it closed on the title's copies and clears alone:
-/// `RAVANA_CLAMP_PASS_CALLS`, only if 1.
-pub static ON_CALLS: Flag = Flag::new("RAVANA_CLAMP_PASS_CALLS", Rule::OnlyIfOne);
-
 /// Whether an execution reading its record from a pass's place reads its
 /// count there too, so one whose record runs nothing is skipped:
 /// `RAVANA_CLAMP_EMPTY`, on unless 0.
