@@ -1061,7 +1061,7 @@ mod tests {
         let mut sheet = Picture::default();
         cover(&card, (6, 4), &mut sheet);
         assert_eq!((sheet.width, sheet.height), (6, 4));
-        assert!(sheet.alpha.is_empty());
+        assert_eq!(sheet.alpha, Vec::<u8>::new());
         let lit: Vec<usize> = sheet
             .pixels
             .iter()
