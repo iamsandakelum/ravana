@@ -1,7 +1,7 @@
-//! The parts of a round that need no card: the slots of told tables and
-//! those a round leaves to the draws.
+//! The parts of a round that need no card: the slots of told tables, those
+//! a round leaves to the draws, and the last seen keys cut by piece.
 
-use super::{Shape, leave_told, slot_ranges};
+use super::{Shape, leave_told, slot_ranges, split_keys};
 
 /// A view heap of 32-byte slots at 1 MiB, over 8 pages of 64 KiB.
 const SHAPE: Shape = Shape {
@@ -46,4 +46,25 @@ fn leaves_the_told_slots_to_the_draws() {
         (4, vec![(1, 11), (17, 7)])
     );
     assert_eq!(leave_told(changed.clone(), &[]), (0, changed));
+}
+
+/// The last seen keys are cut into the pieces' parts in order: a piece
+/// reaching into the one before it starts where that one ends, an empty one
+/// takes nothing, and one reaching past the keys ends at their end.
+#[test]
+fn cuts_the_last_seen_keys_by_piece() {
+    let mut last: Vec<u64> = (0..20).collect();
+    let parts = split_keys(&[(2, 5), (4, 8), (8, 8), (12, 30)], &mut last);
+    let cut: Vec<(u32, Vec<u64>)> = parts
+        .iter()
+        .map(|(first, keys)| (*first, keys.lock().unwrap().to_vec()))
+        .collect();
+    assert_eq!(
+        cut,
+        vec![
+            (2, vec![2, 3, 4]),
+            (5, vec![5, 6, 7]),
+            (12, (12..20).collect())
+        ]
+    );
 }

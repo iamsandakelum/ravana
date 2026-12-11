@@ -5,22 +5,24 @@
 //! which pages of every such heap with a card side were written since the
 //! round before, reads them in pieces of 8 pages over up to six threads,
 //! and compares each slot's record on them with the one it held when last
-//! looked at; only a record that changed is looked at further. A record
-//! that went is made null where its slot shows one. A new record is made
-//! again on the card, over up to six threads, except where draws make it:
-//! a slot a draw read through a table within 8 frames is left to the draws
-//! (spec 05 3.16), as the title builds each draw's tables by copying
-//! records, tens of thousands a frame, and a draw makes each slot it reads
-//! whose record is not the one it shows; a slot of a table the game's fills
-//! told (`super::fills`) is the draws' as well; and a constant or placed
-//! view waits 4 frames for a draw, after which a round makes it unless a
-//! draw reads it through a table by then. A run of pages that cannot be
-//! read is left for the round after its next write, and memory the write
-//! log cannot answer for is looked at whole every round, said once. Each
-//! second the meter is told, a frame, the pages and slots looked at, the
-//! slots made, left to the draws, put to wait and made after it, and the
-//! time spent asking, comparing and making.
+//! looked at, the thread that reads a piece comparing it as it reads with
+//! `RAVANA_SYNC_COMPARE_AS_READ`; only a record that changed is looked at
+//! further. A record that went is made null where its slot shows one. A
+//! new record is made again on the card, over up to six threads, except
+//! where draws make it: a slot a draw read through a table within 8 frames
+//! is left to the draws (spec 05 3.16), as the title builds each draw's
+//! tables by copying records, tens of thousands a frame, and a draw makes
+//! each slot it reads whose record is not the one it shows; a slot of a
+//! table the game's fills told (`super::fills`) is the draws' as well; and
+//! a constant or placed view waits 4 frames for a draw, after which a round
+//! makes it unless a draw reads it through a table by then. A run of pages
+//! that cannot be read is left for the round after its next write, and
+//! memory the write log cannot answer for is looked at whole every round,
+//! said once. Each second the meter is told, a frame, the pages and slots
+//! looked at, the slots made, left to the draws, put to wait and made after
+//! it, and the time spent asking, comparing and making.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -101,6 +103,12 @@ const WAIT_FRAMES: u64 = 4;
 /// `RAVANA_TABLE_FILLS_SEEN`: on unless 0. Without it a round cuts them out
 /// of its runs, and the next round to read their pages finds them new.
 static FILLS_SEEN: Flag = Flag::new("RAVANA_TABLE_FILLS_SEEN", Rule::OnUnlessZero);
+
+/// Whether the thread that reads a piece of 32-byte records in place
+/// compares them with the ones last seen as it reads,
+/// `RAVANA_SYNC_COMPARE_AS_READ`: on unless 0. Without it the keys are read
+/// into a list first and compared on the round's thread after.
+static COMPARE_AS_READ: Flag = Flag::new("RAVANA_SYNC_COMPARE_AS_READ", Rule::OnUnlessZero);
 
 /// The tables the game's fills told that the next round leaves to the
 /// draws besides those told since: those told while a round read. By
@@ -584,8 +592,18 @@ fn read_all(shape: Shape, pieces: &[(u32, u32)]) -> Vec<Option<Vec<u64>>> {
 
 /// The slots of `pieces` of `shape` whose record's key is not the one
 /// `seen` last saw, with the new key, 0 for none, in order of the pieces;
-/// `seen` takes the new keys and the slots read count as looked at.
+/// `seen` takes the new keys and the slots read count as looked at. With
+/// `RAVANA_SYNC_COMPARE_AS_READ`, pieces of 32-byte records read in place
+/// are compared by the threads that read them; else their keys are read
+/// first, and compared here after.
 fn compare(shape: Shape, pieces: &[(u32, u32)], seen: &mut Seen) -> Vec<(u32, u64)> {
+    seen.fit(shape.count);
+    if shape.step == RECORD_BYTES && SYNC_IN_PLACE.on() && COMPARE_AS_READ.on() {
+        let (changed, looked) = changed_as_read(shape, pieces, &mut seen.last);
+        tell(Told::Looked, looked);
+        LOOKED.fetch_add(looked, Ordering::Relaxed);
+        return changed;
+    }
     let mut changed = Vec::new();
     for (&(first, last), keys) in pieces.iter().zip(read_all(shape, pieces)) {
         let Some(keys) = keys else {
@@ -596,6 +614,102 @@ fn compare(shape: Shape, pieces: &[(u32, u32)], seen: &mut Seen) -> Vec<(u32, u6
         changed.extend(seen.changed_keys(shape.count, first, &keys));
     }
     changed
+}
+
+/// The last seen keys of one piece a round compares as it reads: its first
+/// slot and the keys of its slots from there.
+type PieceKeys<'a> = (u32, Mutex<&'a mut [u64]>);
+
+/// The slots of `pieces` of `shape`, of 32-byte records, whose key is not
+/// the one `last` holds, with the new key, in order of slot, and the
+/// records read: each piece read where it lies and compared by the thread
+/// that reads it, over the threads kept for rounds and this one, its part
+/// of `last` taking the new keys. A piece reaching into the one before it
+/// starts where that one ends; a page that cannot be read ends its piece.
+fn changed_as_read(
+    shape: Shape,
+    pieces: &[(u32, u32)],
+    last: &mut [u64],
+) -> (Vec<(u32, u64)>, u64) {
+    let mut pieces = pieces.to_vec();
+    pieces.sort_unstable();
+    let parts = split_keys(&pieces, last);
+    let found: Vec<OnceLock<(u64, Vec<u32>)>> = parts.iter().map(|_| OnceLock::new()).collect();
+    helpers::each(parts.len(), &|index| {
+        if let (Some((first, keys)), Some(place)) = (parts.get(index), found.get(index)) {
+            let mut keys = keys.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = shape.start + u64::from(*first) * shape.step;
+            let _ = place.set(compare_piece(at, &mut keys));
+        }
+    });
+    let mut changed = Vec::new();
+    let mut looked = 0;
+    for ((first, keys), found) in parts.iter().zip(found) {
+        let Some((read, places)) = found.into_inner() else {
+            continue;
+        };
+        looked += read;
+        let keys = keys.lock().unwrap_or_else(PoisonError::into_inner);
+        for place in places {
+            if let Some(&key) = usize::try_from(place).ok().and_then(|at| keys.get(at)) {
+                changed.push((first + place, key));
+            }
+        }
+    }
+    (changed, looked)
+}
+
+/// `last` cut into the parts `pieces` read, each with its first slot, in
+/// order: a piece reaching into the one before it starts where that one
+/// ends, and one past `last` is cut at its end.
+fn split_keys<'a>(pieces: &[(u32, u32)], last: &'a mut [u64]) -> Vec<PieceKeys<'a>> {
+    let mut parts = Vec::with_capacity(pieces.len());
+    let mut rest = last;
+    let mut at = 0_u32;
+    for &(first, end) in pieces {
+        let first = first.max(at);
+        let past = u32::try_from(rest.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(at);
+        let end = end.min(past);
+        if first >= end {
+            continue;
+        }
+        let skip = usize::try_from(first - at).unwrap_or(usize::MAX);
+        let take = usize::try_from(end - first).unwrap_or(usize::MAX);
+        let Some((_, tail)) = std::mem::take(&mut rest).split_at_mut_checked(skip) else {
+            break;
+        };
+        let Some((mine, tail)) = tail.split_at_mut_checked(take) else {
+            break;
+        };
+        parts.push((first, Mutex::new(mine)));
+        rest = tail;
+        at = end;
+    }
+    parts
+}
+
+thread_local! {
+    /// The places a compare found in the last piece this thread read.
+    static PLACES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Compares the 32-byte records at title address `at`, one for each of
+/// `keys`, with them: the records read and the places among them whose key
+/// changed, in order, `keys` taking the new ones.
+fn compare_piece(at: u64, keys: &mut [u64]) -> (u64, Vec<u32>) {
+    let Ok(at) = usize::try_from(at) else {
+        return (0, Vec::new());
+    };
+    PLACES.with_borrow_mut(|places| {
+        if places.len() < keys.len() {
+            places.resize(keys.len(), 0);
+        }
+        let (read, found) = ravana_sys::safe::changed_keys(at, VIEW_TAG, keys, places);
+        let found = places.get(..found).map_or_default(<[u32]>::to_vec);
+        (u64::try_from(read).unwrap_or(u64::MAX), found)
+    })
 }
 
 /// Whether a new record of `slot` is left to the draws in `frame`: a draw

@@ -142,6 +142,42 @@ core::arch::global_asm!(
     "ravana_safe_keys_out:",
     "    mov rax, r8",
     "    ret",
+    ".globl ravana_safe_changed_keys",
+    ".globl ravana_safe_changed_keys_end",
+    ".globl ravana_safe_changed_keys_out",
+    ".p2align 4",
+    "ravana_safe_changed_keys:",
+    "    mov r10, qword ptr [rsp + 40]",
+    "    xor r11d, r11d",
+    "    test r8, r8",
+    "    jz 3f",
+    "1:",
+    "    mov rax, qword ptr [rcx + 4]",
+    "    cmp dword ptr [rcx], r9d",
+    "    cmovne rax, r11",
+    "    cmp rax, qword ptr [rdx]",
+    "    jne 4f",
+    "2:",
+    "    add rcx, 32",
+    "    add rdx, 8",
+    "    dec r8",
+    "    jnz 1b",
+    "3:",
+    "    mov rax, qword ptr [rsp + 48]",
+    "    mov qword ptr [rax], r10",
+    "    xor eax, eax",
+    "    ret",
+    "4:",
+    "    mov qword ptr [rdx], rax",
+    "    mov dword ptr [r10], r8d",
+    "    add r10, 4",
+    "    jmp 2b",
+    "ravana_safe_changed_keys_end:",
+    "ravana_safe_changed_keys_out:",
+    "    mov rax, qword ptr [rsp + 48]",
+    "    mov qword ptr [rax], r10",
+    "    mov rax, r8",
+    "    ret",
 );
 
 unsafe extern "C" {
@@ -182,6 +218,24 @@ unsafe extern "C" {
     fn ravana_safe_keys_end();
     /// Where a fault in [`ravana_safe_keys`] resumes.
     fn ravana_safe_keys_out();
+    /// The compare of `count` 32-byte records from `records` with the keys
+    /// at `last` (see [`changed_keys`]): each record whose key differs has
+    /// its key stored over the last one and the records left at it, itself
+    /// included, stored as a dword at the cursor, which starts at `places`
+    /// and moves on; the cursor's end is stored at `end`. Returns the
+    /// records left, the faulting one included, 0 when all were read.
+    fn ravana_safe_changed_keys(
+        records: usize,
+        last: usize,
+        count: usize,
+        tag: u32,
+        places: usize,
+        end: *mut usize,
+    ) -> u64;
+    /// The end of [`ravana_safe_changed_keys`]'s faulting range.
+    fn ravana_safe_changed_keys_end();
+    /// Where a fault in [`ravana_safe_changed_keys`] resumes.
+    fn ravana_safe_changed_keys_out();
 }
 
 /// Whether the processor runs the AVX2 forms; asked once.
@@ -214,7 +268,7 @@ pub struct Routine {
 }
 
 /// Every routine that touches memory that may vanish.
-fn routines() -> [Routine; 4] {
+fn routines() -> [Routine; 5] {
     [
         Routine {
             start: ravana_safe_copy as *const () as usize,
@@ -235,6 +289,11 @@ fn routines() -> [Routine; 4] {
             start: ravana_safe_keys as *const () as usize,
             end: ravana_safe_keys_end as *const () as usize,
             failed: ravana_safe_keys_out as *const () as usize,
+        },
+        Routine {
+            start: ravana_safe_changed_keys as *const () as usize,
+            end: ravana_safe_changed_keys_end as *const () as usize,
+            failed: ravana_safe_changed_keys_out as *const () as usize,
         },
     ]
 }
@@ -348,6 +407,47 @@ pub fn record_keys(records: usize, tag: u32, keys: &mut [u64]) -> usize {
     }
     let left = unsafe { ravana_safe_keys(records, keys.as_mut_ptr().addr(), keys.len(), tag) };
     keys.len() - usize::try_from(left).unwrap_or(keys.len()).min(keys.len())
+}
+
+/// The most records [`changed_keys`] compares in one call.
+const MOST_COMPARED: usize = 1 << 31;
+
+/// Compares the 32-byte records from `records`, one for each of `last`,
+/// with the keys `last` holds, each read where it lies as [`record_keys`]
+/// reads it, with no branch on what a slot holds: each record whose key
+/// differs gives `last` its key, and its place among the records goes into
+/// `places`, in order from the start. Only as many records as `places` has
+/// room for are compared. The records compared, all of them or those
+/// before a page that could not be read, and the places found.
+pub fn changed_keys(
+    records: usize,
+    tag: u32,
+    last: &mut [u64],
+    places: &mut [u32],
+) -> (usize, usize) {
+    let count = last.len().min(places.len()).min(MOST_COMPARED);
+    if count == 0 {
+        return (0, 0);
+    }
+    let start = places.as_mut_ptr().expose_provenance();
+    let mut end = start;
+    let left = unsafe {
+        ravana_safe_changed_keys(
+            records,
+            last.as_mut_ptr().expose_provenance(),
+            count,
+            tag,
+            start,
+            &raw mut end,
+        )
+    };
+    let found = end.saturating_sub(start) / size_of::<u32>();
+    let total = u32::try_from(count).unwrap_or(u32::MAX);
+    for place in places.iter_mut().take(found) {
+        *place = total.wrapping_sub(*place);
+    }
+    let left = usize::try_from(left).unwrap_or(count).min(count);
+    (count - left, found)
 }
 
 /// Copies `bytes` to `dst`: false when a page could not be written. The
