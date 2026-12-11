@@ -1140,9 +1140,8 @@ fn tell_spill(host: &Host) {
 /// line, idle copies in the PC's memory go too, to be made on the card at
 /// their next use, spec 07 3.14 step 7; and windows on title memory idle as long as
 /// the PC's free memory allows go, spec 01 3.18, and the exact copies'
-/// pool is trimmed, step 1, drained while the PC is short, and with
-/// `RAVANA_UPLOAD_TRIM=1` the pool of upload buffers trimmed to 16 MiB
-/// then; while the card is over its line, windows in its mapped memory
+/// pool is trimmed, step 1, drained while the PC is short; while the
+/// card is over its line, windows in its mapped memory
 /// idle two seconds go back; while it stands past the kept textures'
 /// target, the emptiest blocks textures are cut from leave the card, the
 /// textures in them moved to the blocks that stay, and those blocks keep
@@ -1231,17 +1230,6 @@ pub fn sweep(host: &Host) {
     let_windows_go(now, frame, status);
     laps.lap(SweepPart::Windows);
     trim_pools(host, short, now);
-    if short && crate::memory::factory::trims_when_short() {
-        let floor = crate::memory::factory::POOL_SHORT;
-        let freed = crate::memory::factory::trim_uploads(floor);
-        if freed > 0 {
-            crate::failure::note(format!(
-                "the sweep trimmed the pool of upload buffers by {} MiB, the PC short of memory",
-                freed >> 20
-            ));
-            tracing::info!(target: "d3d12", mib = freed >> 20, kept_mib = floor >> 20, "the pool of upload buffers trimmed while the PC is short of memory");
-        }
-    }
     laps.lap(SweepPart::Pools);
     let over = memory.is_some_and(|memory| super::pool::over(memory.used, memory.budget));
     crate::memory::heaps::sweep(host, (over, short));
