@@ -19,6 +19,13 @@
 //! submissions' turn nor waits for a landing, so a holder of the turn may
 //! wait for published flights to land.
 //! `RAVANA_SUBMIT_SPLIT=0` prepares and sends on one thread.
+//!
+//! The fed heap's copies a submission's lists read go up from the sender
+//! too (`RAVANA_FEED_SENT_APART`): the line's thread notes how far the
+//! cuts reached when it prepared them, and the sender, before it waits
+//! for the record round, makes sure every copy cut before that is on the
+//! copy queue, sending what the early sends have not, so the lists it puts
+//! on the queue go behind them.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -64,6 +71,9 @@ pub struct Collected {
     /// The values of the submit fence taken meanwhile for signals of its
     /// own, among `puts`.
     signals: u64,
+    /// The number below which the fed heap's copies its lists may read
+    /// were cut, which go on the copy queue ahead of them; 0 for none.
+    fed: u64,
 }
 
 /// One thing that would have gone on a queue.
@@ -116,11 +126,12 @@ impl Sending {
         }
     }
 
-    /// Sends it on `host`, spec 03 3.11: the constant views written, its
-    /// record round waited for, the slots that waited for textures made
-    /// again and the held slots showing nothing whose copies its lead-ins
-    /// fill made over them, the calls put on the queue in order, the value
-    /// signalled.
+    /// Sends it on `host`, spec 03 3.11: the constant views written, the
+    /// fed heap's copies its lists may read put on the copy queue where
+    /// they are not yet, its record round waited for, the slots that waited
+    /// for textures made again and the held slots showing nothing whose
+    /// copies its lead-ins fill made over them, the calls put on the queue
+    /// in order, the value signalled.
     fn send(self, host: &Host) {
         let device = host.device();
         for (slot, address, size) in self.collected.views {
@@ -130,6 +141,11 @@ impl Sending {
             };
             let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: slot };
             unsafe { device.CreateConstantBufferView(Some(&raw const description), handle) };
+        }
+        let feeding = Instant::now();
+        if crate::memory::feed::send_through(host, self.collected.fed) {
+            tally(Count::FedMicros, feeding);
+            COUNTS[Count::FedSends as usize].fetch_add(1, Ordering::Relaxed);
         }
         let waiting = Instant::now();
         self.round.wait();
@@ -167,11 +183,15 @@ enum Count {
     RoundMicros,
     /// Microseconds other submissions waited for it.
     WaitedMicros,
+    /// Microseconds it sent the fed heap's copies submissions needed.
+    FedMicros,
+    /// Its sends of the fed heap's copies.
+    FedSends,
 }
 
 /// What the sender counted since its last line, in the order of
 /// [`Count`].
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// The submissions published and not yet sent, oldest first, how many
 /// were published and how many sent.
@@ -251,6 +271,19 @@ pub fn collect(which: HostQueue, after: Option<u64>, lists: &[Option<ID3D12Comma
 /// Whether this thread collects.
 pub fn collecting() -> bool {
     COLLECTED.with_borrow(Option::is_some)
+}
+
+/// Notes for the submission this thread collects for that the fed heap's
+/// copies its lists may read were all cut before the one numbered
+/// `needed`, for the sender to put on the copy queue ahead of them;
+/// whether this thread collects.
+pub fn collect_fed(needed: u64) -> bool {
+    COLLECTED.with_borrow_mut(|collected| {
+        collected.as_mut().is_some_and(|collected| {
+            collected.fed = collected.fed.max(needed);
+            true
+        })
+    })
 }
 
 /// Collects the signal of `value` on the queue `which`, taken under the
@@ -395,15 +428,15 @@ pub fn sent() -> u64 {
 }
 
 /// Tells, a frame over `frames`, what the sender did: submissions sent,
-/// the milliseconds it worked and of them waited for record rounds, and
-/// the milliseconds other submissions waited for it; nothing when it sent
-/// nothing.
+/// the milliseconds it worked and of them waited for record rounds and
+/// sent the fed heap's copies with its sends of them, and the milliseconds
+/// other submissions waited for it; nothing when it sent nothing.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and microseconds are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
-    let [sent, micros, rounds, waited] = COUNTS
+    let [sent, micros, rounds, waited, fed, fed_sends] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     if sent == 0 && waited == 0 {
@@ -411,5 +444,5 @@ fn speak(frames: u64, _long: bool) {
     }
     let frames = frames.max(1) as f64;
     let ms = |micros: u64| format!("{:.1}", micros as f64 / 1_000.0 / frames);
-    tracing::info!(target: "host", sent = format!("{:.1}", sent as f64 / frames), working_ms = ms(micros), rounds_ms = ms(rounds), waited_for_ms = ms(waited), "submissions sent apart per frame (RAVANA_SUBMIT_SPLIT)");
+    tracing::info!(target: "host", sent = format!("{:.1}", sent as f64 / frames), working_ms = ms(micros), rounds_ms = ms(rounds), fed_ms = ms(fed), fed_sends = format!("{:.1}", fed_sends as f64 / frames), waited_for_ms = ms(waited), "submissions sent apart per frame (RAVANA_SUBMIT_SPLIT), and of their work the fed heap's copies they sent (RAVANA_FEED_SENT_APART)");
 }

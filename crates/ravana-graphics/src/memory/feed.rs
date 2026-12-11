@@ -35,13 +35,22 @@
 //! sorts them by address and uploads each run of overlapping or touching
 //! writes as one copy. Gaps are never filled from title memory. The sender
 //! thread can hold small writes until the next submission's send, up to
-//! 4 MiB, so more of them merge. Past 65,536 waiting writes or 16 MiB of
+//! 4 MiB, so more of them merge, where it does not keep up with the cuts
+//! (`RAVANA_SENDER_KEEPS_UP`). Past 65,536 waiting writes or 16 MiB of
 //! cached memory, a small write uses upload memory as before.
 //! `RAVANA_FEED_MERGE=0` turns merging off and `RAVANA_FEED_HOLD=0` turns
-//! holding off.
+//! holding off. A cut that brings the copies waiting to 256 or a mebibyte
+//! rings the sender for a pass, where it keeps up with the cuts; such a
+//! pass leaves the turn of sends to a submission's send that wants it.
+//!
+//! A submission sent apart (`list::send`) sends none of the copies while
+//! it is prepared: it notes how far the cuts reach, and the thread that
+//! sends it puts every copy cut before that on the copy queue ahead of its
+//! first lists, sending itself what the sender's passes have not, unless
+//! `RAVANA_FEED_SENT_APART=0`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -65,6 +74,10 @@ static MERGE: Flag = Flag::new("RAVANA_FEED_MERGE", Rule::OnUnlessZero);
 /// submission's send: `RAVANA_FEED_HOLD`, on unless 0.
 static HOLD: Flag = Flag::new("RAVANA_FEED_HOLD", Rule::OnUnlessZero);
 
+/// Whether a submission sent apart leaves its copies to the thread that
+/// sends it: `RAVANA_FEED_SENT_APART`, on unless 0.
+static APART: Flag = Flag::new("RAVANA_FEED_SENT_APART", Rule::OnUnlessZero);
+
 /// Size of one cached-memory chunk for small writes, in bytes.
 const CHUNK: usize = 1 << 20;
 
@@ -79,6 +92,23 @@ const MOST_SMALL: usize = 65_536;
 /// Maximum bytes of small writes the sender thread holds. Beyond it, the
 /// sender's pass uploads them.
 const MOST_HELD: u64 = 4 << 20;
+
+/// The copies waiting at which the sender is rung for a pass before its
+/// time, where it keeps up with the cuts.
+const RING_COPIES: u32 = 256;
+
+/// The bytes of copies waiting at which the sender is rung, as
+/// [`RING_COPIES`].
+const RING_BYTES: u64 = 1 << 20;
+
+/// The most copies a sender pass that keeps up with the cuts takes, the
+/// rest left queued for the next, so a submission's send never waits out
+/// a long pass.
+const PASS_COPIES: usize = 1_024;
+
+/// The most bytes of copies such a pass takes, its first copy whatever its
+/// size.
+const PASS_BYTES: u64 = 4 << 20;
 
 /// Whether the tests feed the heap whatever the switch says.
 #[cfg(test)]
@@ -331,6 +361,10 @@ struct Feed {
     held: Vec<Held>,
     /// Number of small writes queued or held.
     smalls: usize,
+    /// The copies queued and their bytes, for the sender's bell.
+    backlog: (u32, u64),
+    /// Whether the sender was rung for the copies queued.
+    rung: bool,
 }
 
 /// The feed.
@@ -345,6 +379,8 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     scratch: Scratch::new(),
     held: Vec::new(),
     smalls: 0,
+    backlog: (0, 0),
+    rung: false,
 });
 
 /// Told, while a send waits, when an announcement has taken its copies'
@@ -352,7 +388,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
 static TAKEN: Condvar = Condvar::new();
 
 /// The feed, its lock taken.
-fn feed() -> std::sync::MutexGuard<'static, Feed> {
+fn feed() -> MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -616,8 +652,18 @@ impl Feed {
             number,
             taken: false,
         });
+        self.backlog.0 = self.backlog.0.saturating_add(1);
+        self.backlog.1 = self.backlog.1.saturating_add(length);
         QUEUED.store(true, Ordering::Release);
         Ok(cut)
+    }
+
+    /// Whether the copies queued just reached [`RING_COPIES`] or
+    /// [`RING_BYTES`]: true once until a send takes the queue.
+    fn bell(&mut self) -> bool {
+        let due = !self.rung && (self.backlog.0 >= RING_COPIES || self.backlog.1 >= RING_BYTES);
+        self.rung |= due;
+        due
     }
 
     /// Reserves cached memory for a small write of `length` bytes. Returns
@@ -676,6 +722,20 @@ impl Feed {
         Ok(())
     }
 
+    /// The number below which the copies queued from the first come to at
+    /// most [`PASS_COPIES`] copies and [`PASS_BYTES`] bytes, the first
+    /// whatever its size; the next number where they all do.
+    fn capped_until(&self) -> u64 {
+        let mut bytes = 0_u64;
+        for (count, queued) in self.queued.iter().enumerate() {
+            bytes = bytes.saturating_add(queued.length);
+            if count >= PASS_COPIES || (count > 0 && bytes > PASS_BYTES) {
+                return queued.number;
+            }
+        }
+        self.next
+    }
+
     /// Whether every copy numbered below `until` has its bytes.
     fn taken_before(&self, until: u64) -> bool {
         self.queued
@@ -698,6 +758,11 @@ impl Feed {
         if !self.queued.is_empty() {
             QUEUED.store(true, Ordering::Release);
         }
+        self.backlog = (
+            u32::try_from(self.queued.len()).unwrap_or(u32::MAX),
+            self.queued.iter().map(|left| left.length).sum(),
+        );
+        self.rung = false;
         queued
     }
 }
@@ -736,8 +801,9 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
 /// as `event` announced: cut to the heap's range, their copy into the card
 /// buffer is queued ahead of the next submission, its piece of upload
 /// memory cut under the feed's lock and the bytes as they are now taken
-/// into it with the lock let go, then marked taken; what lies in the
-/// card's own ranges is refused, counted. Before the card buffer is made
+/// into it with the lock let go, then marked taken, the sender rung after
+/// where enough copies wait, [`Feed::bell`]; what lies in the card's own
+/// ranges is refused, counted. Before the card buffer is made
 /// they are dropped, counted, as its first fill carries them. Called from
 /// any title thread. Where a range needs upload memory not yet made, the
 /// lock is let go while it is made on `host` and the announcement goes on
@@ -772,6 +838,7 @@ pub fn written(address: usize, length: usize, event: Event) {
         let (from, to) = (at.max(heap.start), end.min(heap.end));
         let mut wanted: Option<(Want, usize)> = None;
         let mut cuts = Vec::new();
+        let mut ring = false;
         if from < to {
             let pieces = outside(from, to, &held.cards_own);
             let mut kept = 0;
@@ -800,12 +867,16 @@ pub fn written(address: usize, length: usize, event: Event) {
                 }
                 count(REFUSED + 1, u64::try_from(passed - kept).unwrap_or(0));
             }
+            ring = held.bell();
         }
         drop(held);
         drop(made.take());
         if !cuts.is_empty() {
             cuts.iter().copied().for_each(take);
             feed().mark(&cuts);
+        }
+        if ring {
+            super::sender::ring();
         }
         let Some((want, low)) = wanted else {
             return;
@@ -859,53 +930,172 @@ pub fn queued() -> bool {
 
 /// The turn of sends: one at a time, from taking the copies to their
 /// send's fence, so copies cut earlier never go up after later ones and a
-/// submission's send waits for one the sender has begun.
-static SEND_TURN: Mutex<()> = Mutex::new(());
+/// submission's send waits for one the sender has begun; with the grains
+/// the sends' plans mark.
+static SEND_TURN: Mutex<merge::Grains> = Mutex::new(merge::Grains::new());
+
+/// The submissions' sends waiting for the turn of sends, which a sender
+/// pass that keeps up with the cuts leaves it to.
+static WANTING: AtomicU32 = AtomicU32::new(0);
+
+/// The microseconds the submissions' sends waited for the turn of sends,
+/// held by a sender pass, since the last ask.
+static TURN_WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// The number below which every copy cut went up in a send now on the
+/// copy queue, its fence signalled behind it: raised as each send ends,
+/// never past a small write held for the next.
+static SENT_THROUGH: AtomicU64 = AtomicU64::new(0);
+
+/// The sends the threads that send submissions apart made, for the tests.
+#[cfg(test)]
+static SENT_APART: AtomicU64 = AtomicU64::new(0);
+
+/// The turn of sends, waited for.
+fn turn() -> MutexGuard<'static, merge::Grains> {
+    SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The turn of sends for a sender pass that keeps up with the cuts, never
+/// waited for: none while a submission's send wants it or another send has
+/// it, as that send takes the copies.
+fn free_turn() -> Option<MutexGuard<'static, merge::Grains>> {
+    if WANTING.load(Ordering::Acquire) > 0 {
+        return None;
+    }
+    let turn = match SEND_TURN.try_lock() {
+        Ok(turn) => turn,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    (WANTING.load(Ordering::Acquire) == 0).then_some(turn)
+}
 
 /// Sends every copy cut so far to the copy queue on `host`, ahead of a
 /// submission's lists.
 ///
-/// The send waits until announcements still copying their bytes finish.
-/// Small writes, including those the sender thread held, are merged. The
-/// host queue waits behind the copies. Arena pieces are marked as taken by
-/// this send, and dedicated buffers are kept until it completes. Copies
-/// cut during the wait go in the next send. Returns whether anything was
-/// sent.
+/// The send waits for a sender pass that has the turn of sends, counted,
+/// then until announcements still copying their bytes finish. Small
+/// writes, including those the sender thread held, are merged. The host
+/// queue waits behind the copies. Arena pieces are marked as taken by this
+/// send, and dedicated buffers are kept until it completes. Copies cut
+/// during the wait go in the next send. Returns whether anything was sent.
 pub fn send(host: &Host) -> bool {
-    send_cut(false, |ups, own| copy_queue::send(host, ups, own))
+    WANTING.fetch_add(1, Ordering::AcqRel);
+    let began = std::time::Instant::now();
+    let turn = turn();
+    TURN_WAITED.fetch_add(
+        u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    WANTING.fetch_sub(1, Ordering::AcqRel);
+    send_cut(turn, (false, false), |ups, own| {
+        copy_queue::send(host, ups, own)
+    })
+}
+
+/// Whether a submission sent apart leaves the fed heap's copies to the
+/// thread that sends it, [`send_through`]: `RAVANA_FEED_SENT_APART`, but
+/// not while `RAVANA_RACED_CONSTANTS=1` takes the constants' bytes as a
+/// submission's own send goes.
+pub fn sent_apart() -> bool {
+    APART.on() && !crate::list::raced::on()
+}
+
+/// The number the next copy cut takes: every copy a submission prepared
+/// now may need lies below it.
+pub fn cut_until() -> u64 {
+    feed().next
+}
+
+/// Makes sure every copy cut before the one numbered `needed` is on
+/// `host`'s copy queue, ahead of a submission sent apart whose lists come
+/// next: at once where sends took them all, else, in the turn of sends
+/// once a sender pass that has it is done, by a send of every copy cut so
+/// far, as [`send`]. Returns whether it sent anything.
+pub fn send_through(host: &Host, needed: u64) -> bool {
+    if SENT_THROUGH.load(Ordering::Acquire) >= needed {
+        return false;
+    }
+    WANTING.fetch_add(1, Ordering::AcqRel);
+    let turn = turn();
+    WANTING.fetch_sub(1, Ordering::AcqRel);
+    if SENT_THROUGH.load(Ordering::Acquire) >= needed {
+        return false;
+    }
+    let sent = send_cut(turn, (false, false), |ups, own| {
+        copy_queue::send(host, ups, own)
+    });
+    #[cfg(test)]
+    if sent {
+        SENT_APART.fetch_add(1, Ordering::Relaxed);
+    }
+    sent
 }
 
 /// [`send`] for the sender thread's passes. The trailing small writes are
 /// held for the next send while they total at most 4 MiB, unless
-/// `RAVANA_FEED_HOLD=0`.
+/// `RAVANA_FEED_HOLD=0` or the sender keeps up with the cuts
+/// (`RAVANA_SENDER_KEEPS_UP`), when a pass sends nothing where a
+/// submission's send wants the turn or another send has it,
+/// [`free_turn`], and else every small write of the first 1,024 copies or
+/// 4 MiB queued, ringing the sender again where 256 copies or a mebibyte
+/// are left.
 pub fn send_early(host: &Host) -> bool {
-    send_cut(HOLD.on(), |ups, own| copy_queue::send(host, ups, own))
+    let keeps_up = super::sender::keeps_up();
+    let turn = if keeps_up {
+        let Some(turn) = free_turn() else {
+            return false;
+        };
+        turn
+    } else {
+        turn()
+    };
+    let holding = HOLD.on() && !keeps_up;
+    let sent = send_cut(turn, (holding, keeps_up), |ups, own| {
+        copy_queue::send(host, ups, own)
+    });
+    if keeps_up && feed().bell() {
+        super::sender::ring();
+    }
+    sent
 }
 
 /// [`send`] for a sender pass promised to submissions: the copies go in
 /// `pass`, and the pieces are marked with its value.
 pub fn send_in(pass: &mut copy_queue::Pass, host: &Host) -> bool {
-    send_cut(false, |ups, own| {
+    send_cut(turn(), (false, false), |ups, own| {
         copy_queue::send_in(pass, host, ups, own).then(|| pass.value())
     })
 }
 
-/// Takes the held small writes and every copy cut so far, plans them with
-/// [`lay_out`] and passes them to `send` with their dedicated buffers.
-/// Runs in the turn of sends. Arena pieces are marked with the value
-/// `send` returns. With `holding`, the small writes [`lay_out`] keeps are held
-/// again. Returns whether anything was sent.
-fn send_cut(holding: bool, send: impl FnOnce(&[Up], Vec<factory::Buffer>) -> Option<u64>) -> bool {
-    let _turn = SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner);
+/// Takes the held small writes and every copy cut so far, or with `capped`
+/// those of the first [`PASS_COPIES`] or [`PASS_BYTES`] queued, plans them
+/// with [`lay_out`] and passes them to `send` with their dedicated
+/// buffers, in the turn of sends `turn` holds. Arena pieces are marked with
+/// the value `send` returns. With `holding`, the small writes [`lay_out`]
+/// keeps are held again. Every copy cut before those taken, or before the
+/// first held again, is then sent, [`SENT_THROUGH`]. Returns whether
+/// anything was sent.
+fn send_cut(
+    mut turn: MutexGuard<'static, merge::Grains>,
+    (holding, capped): (bool, bool),
+    send: impl FnOnce(&[Up<'_>], Vec<factory::Buffer>) -> Option<u64>,
+) -> bool {
     if !QUEUED.swap(false, Ordering::AcqRel) {
         return false;
     }
-    let entries = take_until_now();
+    let (entries, until) = take_until_now(capped);
     let Some(copy) = FED.get() else {
+        SENT_THROUGH.fetch_max(until, Ordering::AcqRel);
         return false;
     };
     let taken = entries.len();
-    let (outs, kept) = lay_out(entries, holding);
+    let (outs, kept) = lay_out(entries, holding, &mut turn);
+    let through = kept
+        .iter()
+        .map(|held| held.small.number)
+        .fold(until, u64::min);
     MERGES[0].fetch_add(
         u64::try_from(taken - kept.len()).unwrap_or(0),
         Ordering::Relaxed,
@@ -915,14 +1105,14 @@ fn send_cut(holding: bool, send: impl FnOnce(&[Up], Vec<factory::Buffer>) -> Opt
         feed().held.extend(kept);
         QUEUED.store(true, Ordering::Release);
     }
-    let to = copy.shader_buffer().resource.clone();
+    let to = &copy.shader_buffer().resource;
     let base = copy.shader_buffer().at;
-    let ups: Vec<Up> = outs
+    let ups: Vec<Up<'_>> = outs
         .iter()
         .map(|(at, length, piece)| Up {
-            to: to.clone(),
+            to,
             at: base + *at,
-            from: piece.buffer.resource.clone(),
+            from: &piece.buffer.resource,
             offset: piece.offset,
             length: *length,
         })
@@ -937,6 +1127,8 @@ fn send_cut(holding: bool, send: impl FnOnce(&[Up], Vec<factory::Buffer>) -> Opt
     for (_, _, piece) in &outs {
         held.arenas.taken(piece.arena, value);
     }
+    drop(held);
+    SENT_THROUGH.fetch_max(through, Ordering::AcqRel);
     !outs.is_empty()
 }
 
@@ -962,11 +1154,16 @@ enum Planned {
     Merged(Vec<merge::Small>, Vec<merge::Span>),
 }
 
-/// Plans the upload of `entries` with [`merge::plan`]. `holding` applies only
+/// Plans the upload of `entries` with [`merge::plan`], over `grains` with
+/// `RAVANA_COPY_PLANS_SORTED`, else over ranges. `holding` applies only
 /// while the held writes total at most [`MOST_HELD`] bytes. Returns the
 /// steps in order, the held writes, and the chunk of each uploaded small
 /// write.
-fn plan_entries(entries: Vec<Entry>, holding: bool) -> (Vec<Planned>, Vec<Held>, Vec<usize>) {
+fn plan_entries(
+    entries: Vec<Entry>,
+    holding: bool,
+    grains: &mut merge::Grains,
+) -> (Vec<Planned>, Vec<Held>, Vec<usize>) {
     let shape: Vec<(bool, u64, u64)> = entries
         .iter()
         .map(|entry| match entry {
@@ -974,13 +1171,21 @@ fn plan_entries(entries: Vec<Entry>, holding: bool) -> (Vec<Planned>, Vec<Held>,
             Entry::Alone(at, length, _) => (false, *at, *length),
         })
         .collect();
-    let (mut steps, mut left) = merge::plan(&shape, holding);
+    let mut spans = copy_queue::Spans::default();
+    let mut plan = |hold: bool| {
+        if copy_queue::sorted_plans() {
+            merge::plan(&shape, hold, grains)
+        } else {
+            merge::plan(&shape, hold, &mut spans)
+        }
+    };
+    let (mut steps, mut left) = plan(holding);
     let kept_bytes: u64 = left
         .iter()
         .filter_map(|&index| shape.get(index).map(|&(_, _, length)| length))
         .sum();
     if kept_bytes > MOST_HELD {
-        (steps, left) = merge::plan(&shape, false);
+        (steps, left) = plan(false);
     }
     let mut slots: Vec<Option<Entry>> = entries.into_iter().map(Some).collect();
     let mut take = |index: usize| slots.get_mut(index).and_then(Option::take);
@@ -1019,13 +1224,17 @@ fn plan_entries(entries: Vec<Entry>, holding: bool) -> (Vec<Planned>, Vec<Held>,
 /// Turns `entries`, in cut order, into copies in upload order.
 ///
 /// Large copies pass through. Small writes are merged into spans
-/// ([`plan_entries`]). Each span gets an upload piece, and its bytes are
-/// copied there with the lock released. The merged writes' cached memory
-/// is then released. Returns the copies and the held small writes. A span
-/// whose upload memory cannot be made is dropped and counted, as for an
-/// announcement.
-fn lay_out(entries: Vec<Entry>, holding: bool) -> (Vec<Out>, Vec<Held>) {
-    let (planned, kept, chunks) = plan_entries(entries, holding);
+/// ([`plan_entries`], marking `grains`). Each span gets an upload piece,
+/// and its bytes are copied there with the lock released. The merged
+/// writes' cached memory is then released. Returns the copies and the held
+/// small writes. A span whose upload memory cannot be made is dropped and
+/// counted, as for an announcement.
+fn lay_out(
+    entries: Vec<Entry>,
+    holding: bool,
+    grains: &mut merge::Grains,
+) -> (Vec<Out>, Vec<Held>) {
+    let (planned, kept, chunks) = plan_entries(entries, holding, grains);
     let lengths: Vec<u64> = planned
         .iter()
         .filter_map(|planned| match planned {
@@ -1098,12 +1307,18 @@ fn span_pieces(lengths: &[u64]) -> Vec<Piece> {
     pieces
 }
 
-/// Takes the held small writes, then every copy cut so far once all of
-/// them have their bytes. Waits with the lock released, and counts the
-/// wait. The feed stays marked queued if newer copies remain.
-fn take_until_now() -> Vec<Entry> {
+/// Takes the held small writes, then every copy cut so far, or with
+/// `capped` those of the first [`PASS_COPIES`] or [`PASS_BYTES`] queued,
+/// once all of them have their bytes, with the number below which every
+/// copy is taken. Waits with the lock released, and counts the wait. The
+/// feed stays marked queued if copies remain.
+fn take_until_now(capped: bool) -> (Vec<Entry>, u64) {
     let mut held = feed();
-    let until = held.next;
+    let until = if capped {
+        held.capped_until()
+    } else {
+        held.next
+    };
     let began = std::time::Instant::now();
     while !held.taken_before(until) {
         held.waiting += 1;
@@ -1132,7 +1347,7 @@ fn take_until_now() -> Vec<Entry> {
             chunk,
         }),
     }));
-    entries
+    (entries, until)
 }
 
 /// The microseconds sends waited for copies' bytes an announcement was
@@ -1143,6 +1358,12 @@ static WAITED: AtomicU64 = AtomicU64::new(0);
 /// still taking since the last ask, taken.
 pub fn waited_micros() -> u64 {
     WAITED.swap(0, Ordering::Relaxed)
+}
+
+/// The microseconds the submissions' sends waited for the turn of sends a
+/// sender pass held since the last ask, taken.
+pub fn turn_waited_micros() -> u64 {
+    TURN_WAITED.swap(0, Ordering::Relaxed)
 }
 
 /// Tells what the feed queued in the last second, when the heap is fed:

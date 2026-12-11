@@ -7,7 +7,11 @@
 //!
 //! Gaps between writes are never filled from title memory. A span holds
 //! only announced bytes, so no unannounced title write reaches the GPU
-//! early. A large copy is ordered after the small writes it overlaps.
+//! early. A large copy is ordered after the small writes it overlaps. With
+//! `RAVANA_COPY_PLANS_SORTED`, the bytes waiting small writes cover are
+//! marked by grains of 256 bytes rather than kept as ranges in a map: a
+//! large copy sharing a grain with a waiting write is ordered after it,
+//! whether or not they share a byte.
 
 use std::ops::Range;
 
@@ -90,18 +94,150 @@ pub(super) fn lay(span: &Span, writes: &[Small], into: &mut [u8]) {
     let Some(held) = writes.get(span.writes.clone()) else {
         return;
     };
-    let mut order: Vec<&Small> = held.iter().collect();
-    if span.overlapping {
-        order.sort_unstable_by_key(|write| write.number);
-    }
-    for write in order {
-        let place = usize::try_from(write.at - span.at).unwrap_or(usize::MAX);
-        let length = usize::try_from(write.length).unwrap_or(0);
-        let bytes = std::ptr::with_exposed_provenance::<u8>(write.bytes);
-        let bytes = unsafe { std::slice::from_raw_parts(bytes, length) };
-        if let Some(target) = into.get_mut(place..place.saturating_add(length)) {
-            target.copy_from_slice(bytes);
+    if !span.overlapping {
+        for write in held {
+            put(span.at, write, into);
         }
+        return;
+    }
+    let mut order: Vec<&Small> = held.iter().collect();
+    order.sort_unstable_by_key(|write| write.number);
+    for write in order {
+        put(span.at, write, into);
+    }
+}
+
+/// Copies the bytes of `write` into `into`, which starts at destination
+/// offset `start`.
+fn put(start: u64, write: &Small, into: &mut [u8]) {
+    let place = usize::try_from(write.at - start).unwrap_or(usize::MAX);
+    let length = usize::try_from(write.length).unwrap_or(0);
+    let bytes = std::ptr::with_exposed_provenance::<u8>(write.bytes);
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, length) };
+    if let Some(target) = into.get_mut(place..place.saturating_add(length)) {
+        target.copy_from_slice(bytes);
+    }
+}
+
+/// The bytes the waiting small writes of a plan cover, as [`plan`] asks
+/// of them.
+pub(super) trait Cover {
+    /// Forgets every range taken in.
+    fn clear(&mut self);
+
+    /// Takes `[from, to)` in.
+    fn add(&mut self, from: u64, to: u64);
+
+    /// Whether `[from, to)` may share a byte with a range taken in: never
+    /// false where it does.
+    fn meets(&self, from: u64, to: u64) -> bool;
+}
+
+impl Cover for Spans {
+    /// Forgets every range.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Takes `[from, to)` in, joined with the ranges it touches.
+    fn add(&mut self, from: u64, to: u64) {
+        Self::add(self, from, to);
+    }
+
+    /// Whether `[from, to)` shares a byte with a range taken in.
+    fn meets(&self, from: u64, to: u64) -> bool {
+        Self::meets(self, from, to)
+    }
+}
+
+/// The bytes in a grain of [`Grains`].
+const GRAIN: u64 = 256;
+
+/// The most words of 64 grains [`Grains`] keeps, 16 GiB of offsets: a
+/// range past them is not marked, and every range is said to meet one.
+const MOST_WORDS: usize = 1 << 20;
+
+/// The grains of 256 bytes waiting small writes cover, a bit each, the
+/// words set since the last clear noted so a clear touches only those.
+#[derive(Debug)]
+pub(super) struct Grains {
+    /// The bits, 64 grains a word.
+    words: Vec<u64>,
+    /// The words set since the last clear.
+    touched: Vec<usize>,
+    /// Whether a range past [`MOST_WORDS`] was taken in since the last
+    /// clear.
+    beyond: bool,
+}
+
+impl Grains {
+    /// No grain marked.
+    pub(super) const fn new() -> Self {
+        Self {
+            words: Vec::new(),
+            touched: Vec::new(),
+            beyond: false,
+        }
+    }
+
+    /// The words `[from, to)` reaches, each with the bits of its grains
+    /// there; nothing where the range is empty.
+    fn reach(from: u64, to: u64) -> impl Iterator<Item = (usize, u64)> {
+        let first = from / GRAIN;
+        let last = to.saturating_sub(1) / GRAIN;
+        let words = if to > from {
+            first / 64..last / 64 + 1
+        } else {
+            0..0
+        };
+        words.map(move |word| {
+            let low = if word == first / 64 { first % 64 } else { 0 };
+            let high = if word == last / 64 { last % 64 } else { 63 };
+            let mask = (u64::MAX >> (63 - high)) & (u64::MAX << low);
+            (usize::try_from(word).unwrap_or(usize::MAX), mask)
+        })
+    }
+}
+
+impl Cover for Grains {
+    /// Clears the words set since the last clear.
+    fn clear(&mut self) {
+        for &word in &self.touched {
+            if let Some(bits) = self.words.get_mut(word) {
+                *bits = 0;
+            }
+        }
+        self.touched.clear();
+        self.beyond = false;
+    }
+
+    /// Marks the grains `[from, to)` reaches.
+    fn add(&mut self, from: u64, to: u64) {
+        for (word, mask) in Self::reach(from, to) {
+            if word >= MOST_WORDS {
+                self.beyond = true;
+                continue;
+            }
+            if word >= self.words.len() {
+                self.words.resize(word + 1, 0);
+            }
+            let Some(bits) = self.words.get_mut(word) else {
+                continue;
+            };
+            if *bits == 0 {
+                self.touched.push(word);
+            }
+            *bits |= mask;
+        }
+    }
+
+    /// Whether a grain `[from, to)` reaches is marked, or a range was taken
+    /// in past the words kept.
+    fn meets(&self, from: u64, to: u64) -> bool {
+        to > from
+            && (self.beyond
+                || Self::reach(from, to)
+                    .any(|(word, mask)| self.words.get(word).is_some_and(|bits| bits & mask != 0)))
     }
 }
 
@@ -121,10 +257,15 @@ pub(super) enum Step {
 /// waiting writes. A large copy that overlaps none is uploaded at once.
 /// The remaining small writes are merged at the end. With `hold`, they are
 /// returned instead, so the caller can keep them for a later send.
-pub(super) fn plan(copies: &[(bool, u64, u64)], hold: bool) -> (Vec<Step>, Vec<usize>) {
+/// `covered` keeps the bytes the waiting writes cover, cleared first.
+pub(super) fn plan(
+    copies: &[(bool, u64, u64)],
+    hold: bool,
+    covered: &mut impl Cover,
+) -> (Vec<Step>, Vec<usize>) {
+    covered.clear();
     let mut steps = Vec::new();
     let mut pending: Vec<usize> = Vec::new();
-    let mut covered = Spans::default();
     for (index, &(small, at, length)) in copies.iter().enumerate() {
         if small {
             pending.push(index);
@@ -133,7 +274,7 @@ pub(super) fn plan(copies: &[(bool, u64, u64)], hold: bool) -> (Vec<Step>, Vec<u
         }
         if !pending.is_empty() && covered.meets(at, at + length) {
             steps.push(Step::Merged(std::mem::take(&mut pending)));
-            covered = Spans::default();
+            covered.clear();
         }
         steps.push(Step::Alone(index));
     }
@@ -146,7 +287,8 @@ pub(super) fn plan(copies: &[(bool, u64, u64)], hold: bool) -> (Vec<Step>, Vec<u
 
 #[cfg(test)]
 mod tests {
-    use super::{Small, Span, Step, lay, plan, spans};
+    use super::super::super::copy_queue::Spans;
+    use super::{Cover, Grains, Small, Span, Step, lay, plan, spans};
 
     /// Builds small writes from `(number, offset, length)`. Each write's
     /// bytes repeat a value derived from its number and are kept in `held`.
@@ -242,9 +384,17 @@ mod tests {
 
     /// A large copy that overlaps a waiting small write goes after the
     /// merged writes. One that overlaps none goes at once. With `hold`,
-    /// the last small writes are returned instead of merged.
+    /// the last small writes are returned instead of merged. Ranges and
+    /// grains plan these alike.
     #[test]
     fn copies_of_their_own_keep_their_order_against_small_writes() {
+        keep_their_order(&mut Spans::default());
+        keep_their_order(&mut Grains::new());
+    }
+
+    /// The plans [`copies_of_their_own_keep_their_order_against_small_writes`]
+    /// wants, made with `covered`.
+    fn keep_their_order(covered: &mut impl Cover) {
         let copies = [
             (true, 0, 64),
             (false, 1_000, 4_096),
@@ -252,7 +402,7 @@ mod tests {
             (false, 32, 8_192),
             (true, 100, 8),
         ];
-        let (steps, left) = plan(&copies, false);
+        let (steps, left) = plan(&copies, false, covered);
         assert_eq!(
             steps,
             [
@@ -263,12 +413,40 @@ mod tests {
             ]
         );
         assert_eq!(left, Vec::<usize>::new());
-        let (steps, left) = plan(&copies, true);
+        let (steps, left) = plan(&copies, true, covered);
         assert_eq!(
             steps,
             [Step::Alone(1), Step::Merged(vec![0, 2]), Step::Alone(3)]
         );
         assert_eq!(left, [4]);
+    }
+
+    /// Grains mark whole 256-byte grains: a large copy sharing a grain but
+    /// no byte with a waiting small write goes after it, where ranges let
+    /// it go first; a range reaching across words marks each; a clear
+    /// forgets them all.
+    #[test]
+    fn grains_order_a_copy_after_writes_sharing_a_grain() {
+        let copies = [(true, 0, 16), (false, 128, 4_096)];
+        let (steps, _) = plan(&copies, false, &mut Spans::default());
+        assert_eq!(steps, [Step::Alone(1), Step::Merged(vec![0])]);
+        let mut grains = Grains::new();
+        let (steps, _) = plan(&copies, false, &mut grains);
+        assert_eq!(steps, [Step::Merged(vec![0]), Step::Alone(1)]);
+        grains.clear();
+        grains.add(256 * 63, 256 * 65 + 1);
+        assert!(grains.meets(256 * 63, 256 * 63 + 1));
+        assert!(grains.meets(256 * 64, 256 * 64 + 1));
+        assert!(grains.meets(256 * 65 + 200, 256 * 65 + 201));
+        assert!(!grains.meets(256 * 66, 256 * 70));
+        assert!(!grains.meets(0, 256 * 63));
+        assert!(!grains.meets(256 * 64, 256 * 64));
+        grains.clear();
+        assert!(!grains.meets(0, 256 * 1_000));
+        grains.add(1 << 40, (1 << 40) + 16);
+        assert!(grains.meets(0, 1));
+        grains.clear();
+        assert!(!grains.meets(0, 1));
     }
 
     /// Random mixes of small writes and large copies, uploaded as planned,
@@ -323,13 +501,19 @@ mod tests {
                     lay(&span, &writes, &mut card[at..at + length]);
                 }
             };
-            for holding in [false, true] {
+            let mut grains = Grains::new();
+            for (holding, by_grains) in [(false, false), (true, false), (false, true), (true, true)]
+            {
                 let mut card = vec![0_u8; 4_096];
                 let shape: Vec<(bool, u64, u64)> = copies
                     .iter()
                     .map(|&(small, at, length, _)| (small, at, length))
                     .collect();
-                let (steps, left) = plan(&shape, holding);
+                let (steps, left) = if by_grains {
+                    plan(&shape, holding, &mut grains)
+                } else {
+                    plan(&shape, holding, &mut Spans::default())
+                };
                 for step in &steps {
                     match step {
                         Step::Alone(index) => {
@@ -341,7 +525,10 @@ mod tests {
                     }
                 }
                 put(&mut card, &left);
-                assert_eq!(card, wanted, "round {round}, holding {holding}");
+                assert_eq!(
+                    card, wanted,
+                    "round {round}, holding {holding}, grains {by_grains}"
+                );
             }
         }
     }

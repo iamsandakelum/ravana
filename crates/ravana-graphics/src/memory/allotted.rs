@@ -1150,7 +1150,7 @@ pub fn send_in(pass: &mut copy_queue::Pass, host: &Host) -> bool {
 /// buffers due, the pieces of arenas noted taken by the value `send` gives
 /// and the heaps' tiles mapped to no memory resting behind it; whether any
 /// copy or mapping went.
-fn send_cut(send: impl FnOnce(&[Tile], &[Up], Vec<Buffer>) -> Option<u64>) -> bool {
+fn send_cut(send: impl FnOnce(&[Tile], &[Up<'_>], Vec<Buffer>) -> Option<u64>) -> bool {
     if RANGE[1].load(Ordering::Acquire) == 0 {
         return false;
     }
@@ -1174,21 +1174,21 @@ fn send_cut(send: impl FnOnce(&[Tile], &[Up], Vec<Buffer>) -> Option<u64>) -> bo
         .into_iter()
         .partition(|queued| queued.number < until);
     state.queued = kept;
-    let live = |queued: &Queued| {
-        state
-            .allotments
-            .get(&queued.owner)
-            .is_some_and(|allotment| allotment.id == queued.id)
-    };
-    let ups: Vec<Up> = sending
+    let (mappings, freed) = state.mappings();
+    let (allotments, holders) = (&state.allotments, &state.holders);
+    let ups: Vec<Up<'_>> = sending
         .iter()
-        .filter(|queued| live(queued))
+        .filter(|queued| {
+            allotments
+                .get(&queued.owner)
+                .is_some_and(|allotment| allotment.id == queued.id)
+        })
         .filter_map(|queued| {
-            let holder = state.holders.get(&queued.slot)?;
+            let holder = holders.get(&queued.slot)?;
             Some(Up {
-                to: holder.buffer.resource.clone(),
+                to: &holder.buffer.resource,
                 at: queued.at,
-                from: queued.piece.buffer.resource.clone(),
+                from: &queued.piece.buffer.resource,
                 offset: queued.piece.offset,
                 length: queued.length,
             })
@@ -1199,8 +1199,8 @@ fn send_cut(send: impl FnOnce(&[Tile], &[Up], Vec<Buffer>) -> Option<u64>) -> bo
         .filter(|queued| queued.piece.arena.is_none())
         .map(|queued| queued.piece.buffer.clone())
         .collect();
-    let (mappings, freed) = state.mappings();
     let value = send(&mappings, &ups, own).unwrap_or(0);
+    let went = ups.len();
     for queued in &sending {
         state.arenas.taken(queued.piece.arena, value);
     }
@@ -1208,8 +1208,8 @@ fn send_cut(send: impl FnOnce(&[Tile], &[Up], Vec<Buffer>) -> Option<u64>) -> bo
         state.pool.rest(value, spot);
     }
     drop(held);
-    count(Counted::Sent, u64::try_from(ups.len()).unwrap_or(0));
-    !ups.is_empty() || !mappings.is_empty()
+    count(Counted::Sent, u64::try_from(went).unwrap_or(0));
+    went > 0 || !mappings.is_empty()
 }
 
 /// The buffers of allotments for the ledger: how many there are, the
