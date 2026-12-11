@@ -164,6 +164,8 @@ mod split_tests;
 mod stage;
 #[cfg(test)]
 mod stage_tests;
+#[cfg(test)]
+mod stepped_tests;
 mod steps;
 #[cfg(test)]
 mod tests;

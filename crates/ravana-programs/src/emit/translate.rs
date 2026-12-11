@@ -202,7 +202,7 @@ pub fn translate_lifted(
             };
             let mut kept = None;
             if lift == Lift::On {
-                match lift::lifted(lift::key(data), &prepared) {
+                match lift::lifted(lift::key(data), &prepared, &options.switches) {
                     Outcome::Unlisted => {}
                     Outcome::Kept(why) => kept = Some(why),
                     Outcome::Lifted(form, walks) => {

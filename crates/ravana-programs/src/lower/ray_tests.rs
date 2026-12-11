@@ -17,7 +17,7 @@ use super::card::{
 use super::options::{HostFacts, LowerSwitches, NodeTests};
 use crate::emit::binding::{HostWord, WordKind};
 use crate::encode::{LITERAL, Random, int, mimg, mubuf, sop1, sopp, vgpr, vop1, vop2};
-use crate::lift::SeeThrough;
+use crate::lift::{SeeThrough, Steps};
 use crate::node_test::{Kind, MISS, NONE, Ray, answer};
 
 /// The bytes of each lane's node slot: a box node of 32-bit bounds.
@@ -535,18 +535,19 @@ fn unbuilt_roots_skip_walks_or_start_them_at_a_box() {
 }
 
 /// Ray tracing off lowers a program of node tests the same, byte for
-/// byte, whatever the switches of opaque and see-through queries say, in
-/// both forms and whether the node tests miss or read their nodes: only
-/// queries of lifted walks read them.
+/// byte, whatever the switches of opaque, see-through and stepped queries
+/// say, in both forms and whether the node tests miss or read their nodes:
+/// only queries of lifted walks read them.
 #[test]
 fn opaque_queries_leave_kept_walks_alone() {
     for wide in [false, true] {
         let native = viewing(&words(wide), UAV_VIEW, LANES);
         for node_tests in [NodeTests::Missed, NodeTests::Read] {
-            let made = |opaque_rays: bool, see_through: SeeThrough| {
+            let made = |opaque_rays: bool, see_through: SeeThrough, steps: Steps| {
                 let switches = LowerSwitches {
                     opaque_rays,
                     see_through,
+                    steps,
                     node_tests,
                     ..LowerSwitches::default()
                 };
@@ -554,16 +555,18 @@ fn opaque_queries_leave_kept_walks_alone() {
                     .finished
                     .container
             };
-            let plain = made(true, SeeThrough::default());
-            for (opaque_rays, see_through) in [
-                (false, SeeThrough::default()),
-                (true, SeeThrough::NONE),
-                (false, SeeThrough::NONE),
+            let plain = made(true, SeeThrough::default(), Steps::default());
+            for (opaque_rays, see_through, steps) in [
+                (false, SeeThrough::default(), Steps::default()),
+                (true, SeeThrough::NONE, Steps::default()),
+                (false, SeeThrough::NONE, Steps::default()),
+                (true, SeeThrough::default(), Steps::NONE),
+                (false, SeeThrough::NONE, Steps::NONE),
             ] {
                 assert_eq!(
-                    made(opaque_rays, see_through),
+                    made(opaque_rays, see_through, steps),
                     plain,
-                    "wide {wide}, {node_tests:?}, {opaque_rays}, {see_through:?}"
+                    "wide {wide}, {node_tests:?}, {opaque_rays}, {see_through:?}, {steps:?}"
                 );
             }
         }

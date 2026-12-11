@@ -4514,7 +4514,9 @@ const SCREEN_PROBE_RAYS_NARROW_NEAR: Listed = Listed {
 /// `RAVANA_RT_OPAQUE` is on, their queries take every triangle as opaque,
 /// so alpha-tested casters such as leaves and fences stop their rays
 /// whole, but for the walks with a body of the programs
-/// `RAVANA_RT_SEE_THROUGH` lists, which skip those triangles instead.
+/// `RAVANA_RT_SEE_THROUGH` lists, which skip those triangles instead, and
+/// those of the programs `RAVANA_RT_STEPS` lists that take every triangle
+/// as not opaque, which step through them.
 pub(super) const OPAQUE: &[u64] = &[
     0xf22a_76fc_b967_ee59,
     0x6d7f_e774_5ab9_c6d8,
@@ -4538,6 +4540,19 @@ pub(super) const SEE_THROUGH: &[u64] = &[
     0x36f0_4a4e_d0ad_1d9b,
     0x41d9_4341_5588_0e8a,
     0x6d7f_e774_5ab9_c6d8,
+];
+
+/// The programs of [`OPAQUE`] whose walks with a body that take every
+/// triangle as not opaque step through their candidates nearest first, an
+/// opaque query a step, while `RAVANA_RT_STEPS` is unset: the probes' and
+/// the irradiance cache's gathers and the screen probes' rays in both
+/// builds, whose bodies tell back faces, see-through classes and the
+/// inside of geometry apart.
+pub(super) const STEPS: &[u64] = &[
+    0x3592_426e_3e91_42d8,
+    0xb58e_b3ca_6ee4_6427,
+    0xf22a_76fc_b967_ee59,
+    0x9ac4_b1d1_24bf_5473,
 ];
 
 /// The listed programs whose walks start at a root made constant while

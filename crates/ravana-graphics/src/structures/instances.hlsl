@@ -18,7 +18,9 @@
 // structure and its mask is 0, its entry takes NONE, and the tally at u2
 // counts it: dword 0 every such instance, dword 1 the places written, and
 // from byte 16 the address each such instance named, 8 bytes a place, in
-// turn over PLACES places, a group's in one run of places taken at once.
+// turn over PLACES places, a group's in one run of places taken at once;
+// the dword at MASKED_AT, past the places, counts those of them whose own
+// mask was 0 already, which no ray of the title's meets.
 // Found but not built yet, it names no
 // structure either, its mask 0, counted in dword 2. One whose transform
 // holds a word not finite or past 1e10 names none, its transform zeros,
@@ -50,11 +52,13 @@ RWByteAddressBuffer stamps : register(u3);
 
 static const uint NONE = 0xFFFFFFFFu;
 static const uint PLACES = 4096u;
+static const uint MASKED_AT = 16u + 8u * PLACES;
 static const uint NAMES = 16u;
 static const uint SLOTS = 262144u;
 static const uint FAR = 0x501502F9u;
 
 groupshared uint missed;
+groupshared uint masked;
 groupshared uint unbuilt;
 groupshared uint unbounded;
 groupshared uint first_place;
@@ -127,6 +131,7 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
     if (lane.x == 0u)
     {
         missed = 0u;
+        masked = 0u;
         unbuilt = 0u;
         unbounded = 0u;
     }
@@ -173,6 +178,7 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
         }
         else
         {
+            bool hidden = (rest.x >> 24) == 0u;
             rest.x &= 0x00FFFFFFu;
             rest.zw = uint2(0u, 0u);
             uint others;
@@ -188,6 +194,10 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
             {
                 InterlockedAdd(missed, 1u, mine);
                 named = name;
+                if (hidden)
+                {
+                    InterlockedAdd(masked, 1u, others);
+                }
             }
         }
         uint into = 64u * id.x;
@@ -212,6 +222,11 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
         uint turn;
         tally.InterlockedAdd(4u, missed, turn);
         first_place = turn;
+    }
+    if (lane.x == 0u && masked != 0u)
+    {
+        uint before;
+        tally.InterlockedAdd(MASKED_AT, masked, before);
     }
     if (lane.x == 0u && unbuilt != 0u)
     {

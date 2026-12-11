@@ -8,7 +8,7 @@ use ravana_d3d::probe::device_capabilities;
 use ravana_d3d::{
     Buffer, BufferView, ComputeProgram, DescriptorHeap, Gpu, MemoryKind, RootParameter as Root,
     RootView, SamplerHeap, SamplerState, StaticSampler as HostSampler, TexelFormat, Texture,
-    TextureView,
+    TextureView, Timestamps, TopLevel,
 };
 
 use super::options::{HostFacts, LowerModes, LowerSwitches};
@@ -124,6 +124,9 @@ pub(super) struct Bound<'a> {
     pub(super) groups: u32,
     /// The groups dispatched along Y; 0 for one.
     pub(super) rows: u32,
+    /// The top level the program's ray queries trace, bound as a root SRV
+    /// at each of these registers of the root views' space.
+    pub(super) traced: Option<(&'a TopLevel, &'a [u32])>,
 }
 
 /// What the host binds for title memory a program reaches by address: the
@@ -520,6 +523,7 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgr
         reached,
         groups: _,
         rows: _,
+        traced,
     } = bound;
     let mut parameters = vec![
         Root::Constants {
@@ -559,6 +563,13 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgr
             register: crate::emit::binding::LISTS_SLOT,
             space: ROOT_SPACE,
         });
+    }
+    if let Some((_, registers)) = traced {
+        parameters.extend(registers.iter().map(|&register| Root::View {
+            kind: RootView::Srv,
+            register,
+            space: ROOT_SPACE,
+        }));
     }
     ComputeProgram::from_dxil_sampled(
         gpu,
@@ -668,6 +679,7 @@ fn run(
         reached,
         groups,
         rows,
+        traced,
     } = bound;
     let stride_table = strides.map(|dwords| filled(gpu, dwords, VIEW_BYTES));
     let list_buffer = lists.map(|dwords| filled(gpu, dwords, VIEW_BYTES));
@@ -724,6 +736,12 @@ fn run(
         }
         if let Some(listed) = &list_buffer {
             commands.root_srv(index, listed);
+            index += 1;
+        }
+        if let Some((top, registers)) = traced {
+            for place in (index..).take(registers.len()) {
+                commands.root_structure(place, top);
+            }
         }
         commands.dispatch(groups.max(1), rows.max(1), 1);
     })
@@ -792,6 +810,83 @@ pub(super) fn rows_ran(
     };
     let program = program_on(gpu, output, bound);
     run(gpu, &program, user_data, start, bound).0
+}
+
+/// The registers of the root views' space `output`'s program traces its
+/// structures at.
+fn traced_registers(output: &LowerOutput) -> Vec<u32> {
+    output.structures.iter().map(|view| view.register).collect()
+}
+
+/// The buffer's dwords after one group of `output`'s program runs on
+/// `gpu` with a buffer of `start`'s dwords as its root view and the top
+/// level `top` bound at every structure register it traces, its user
+/// data 0; and the dwords of each of `views`' buffers after it, the view
+/// heap holding them, read with `strides` as the stride table where it is
+/// given.
+pub(super) fn traced_ran(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    (start, top): (&[u32], &TopLevel),
+    (views, strides): (&[HeapView<'_>], Option<&[u32]>),
+) -> (Vec<u32>, Vec<Vec<u32>>) {
+    let registers = traced_registers(output);
+    let bound = Bound {
+        views,
+        strides,
+        traced: Some((top, &registers)),
+        ..Bound::default()
+    };
+    let program = program_on(gpu, output, bound);
+    let (after, _, held) = run(gpu, &program, &[0; 8], start, bound);
+    (after, held)
+}
+
+/// The card's times of `runs` runs of `groups` groups of `output`'s
+/// program on `gpu`, each group as [`traced_ran`]'s, after as many runs
+/// that warm the card, shortest first.
+pub(super) fn traced_timed(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    (start, top): (&[u32], &TopLevel),
+    (groups, runs): (u32, usize),
+) -> Vec<std::time::Duration> {
+    let registers = traced_registers(output);
+    let bound = Bound {
+        traced: Some((top, &registers)),
+        ..Bound::default()
+    };
+    let program = program_on(gpu, output, bound);
+    let buffer = filled(gpu, start, 0);
+    let constants = [0; USER_WORDS as usize];
+    let timestamps = Timestamps::new(gpu, 2).unwrap();
+    let mut times = Vec::with_capacity(runs);
+    for timing in [false, true] {
+        for _ in 0..runs {
+            gpu.run(|commands| {
+                commands.use_program(&program);
+                commands.root_constants(0, &constants);
+                commands.root_uav(1, &buffer);
+                for place in (2..).take(registers.len()) {
+                    commands.root_structure(place, top);
+                }
+                if timing {
+                    commands.timestamp(&timestamps, 0);
+                }
+                commands.dispatch(groups, 1, 1);
+                if timing {
+                    commands.timestamp(&timestamps, 1);
+                    commands.resolve(&timestamps);
+                }
+            })
+            .unwrap();
+            if timing {
+                times.push(timestamps.between(0, 1).unwrap());
+            }
+        }
+    }
+    times.sort();
+    times
 }
 
 /// As [`group_ran_reaching`], with `groups` groups dispatched along X.

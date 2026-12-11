@@ -85,6 +85,8 @@ pub(super) struct Planned {
     /// that runs the body for one instance at a time: the lanes entering
     /// it, those not yet served, and the instance a pass serves.
     pub(super) serve: Option<[u8; 3]>,
+    /// Whether it steps through its candidates ([`super::stepped`]).
+    pub(super) stepped: bool,
 }
 
 impl Planned {
@@ -96,6 +98,7 @@ impl Planned {
             spare: self.spare,
             fields: self.fields,
             target: 0,
+            stepped: self.stepped,
         }
     }
 }
@@ -181,6 +184,7 @@ pub(super) fn plan(listed: &Listed, prepared: &Prepared) -> Result<Plan, String>
             body: range.clone(),
             vcc,
             serve,
+            stepped: false,
         });
         walks.push(inside);
         ranges.push(range);

@@ -40,7 +40,10 @@
 //! ray only lowers a distance the walk keeps; where the code after X reads
 //! the committed instance, hit kind, weights or fields, the query reads them
 //! as a body's committed step does. One with a body becomes a
-//! per-lane loop of query steps around the body, which stays as it is.
+//! per-lane loop of query steps around the body, which stays as it is;
+//! where it steps through its candidates, each step is an opaque query
+//! from just past the candidate before, nearest first, whose hit the body
+//! is shown as the candidate.
 
 mod checks;
 mod edit;
@@ -57,6 +60,7 @@ use std::collections::BTreeSet;
 
 use crate::front::ir::{Program, Site};
 use crate::isa::effects::Register;
+use crate::lower::options::LowerSwitches;
 use crate::prepare::Prepared;
 
 /// The ray flag that takes every triangle as opaque.
@@ -105,6 +109,22 @@ pub(crate) const CANDIDATE_FIELDS: u8 = 1;
 
 /// Among a walk's spares, the first of the committed hit's fields.
 pub(crate) const COMMITTED_FIELDS: u8 = CANDIDATE_FIELDS + FIELD_REGISTERS;
+
+/// Among a walk's spares, past the committed hit's fields and the view of
+/// the walk that committed it, the step word of a walk that steps through
+/// its candidates: 0 at E, then how many candidates its body was shown, or
+/// [`STEP_DONE`].
+pub(crate) const STEP: u8 = COMMITTED_FIELDS + FIELD_REGISTERS + 1;
+
+const _: () = assert!(STEP < SPARES);
+
+/// The step word of a stepped walk that has ended: committed, missed or
+/// capped.
+pub(crate) const STEP_DONE: u32 = u32::MAX;
+
+/// The most candidates a stepped walk shows its body; at the cap it takes
+/// the nearest triangle whatever it is, as an opaque query does.
+pub(crate) const STEP_CAP: u32 = 16;
 
 /// Whether a translation lifts the listed programs' walks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -605,6 +625,36 @@ pub struct SeeThrough(u32);
 
 const _: () = assert!(table::OPAQUE.len() <= u32::BITS as usize);
 
+/// The bits, one by the program's place in the lift's list of those whose
+/// queries take every triangle as opaque, of the programs of `keys` on that
+/// list; other keys left out.
+fn opaque_bits(keys: impl IntoIterator<Item = u64>) -> u32 {
+    keys.into_iter().fold(0, |bits, key| {
+        table::OPAQUE
+            .iter()
+            .position(|&listed| listed == key)
+            .map_or(bits, |place| bits | (1 << place))
+    })
+}
+
+/// Whether `bits` hold the program of key `key`, as [`opaque_bits`] sets
+/// them.
+fn opaque_held(bits: u32, key: u64) -> bool {
+    table::OPAQUE
+        .iter()
+        .position(|&listed| listed == key)
+        .is_some_and(|place| bits & (1 << place) != 0)
+}
+
+/// The keys `text` lists: 16 hex digits each, commas between, spaces
+/// around each ignored, anything else left out.
+fn listed_keys(text: &str) -> impl Iterator<Item = u64> + '_ {
+    text.split(',')
+        .map(str::trim)
+        .filter(|key| key.len() == 16)
+        .filter_map(|key| u64::from_str_radix(key, 16).ok())
+}
+
 impl SeeThrough {
     /// None of them.
     pub const NONE: Self = Self(0);
@@ -612,12 +662,7 @@ impl SeeThrough {
     /// The programs of `keys` among those whose queries take every
     /// triangle as opaque; other keys left out.
     pub fn of(keys: impl IntoIterator<Item = u64>) -> Self {
-        Self(keys.into_iter().fold(0, |bits, key| {
-            table::OPAQUE
-                .iter()
-                .position(|&listed| listed == key)
-                .map_or(bits, |place| bits | (1 << place))
-        }))
+        Self(opaque_bits(keys))
     }
 
     /// The setting `text` makes: unset, the grid gather that lights
@@ -625,28 +670,57 @@ impl SeeThrough {
     /// the keys it lists, 16 hex digits each, commas between, spaces around
     /// each ignored, anything else left out, so none for `0`.
     pub fn parse(text: Option<&str>) -> Self {
-        text.map_or_else(Self::default, |text| {
-            Self::of(
-                text.split(',')
-                    .map(str::trim)
-                    .filter(|key| key.len() == 16)
-                    .filter_map(|key| u64::from_str_radix(key, 16).ok()),
-            )
-        })
+        text.map_or_else(Self::default, |text| Self::of(listed_keys(text)))
     }
 
     /// Whether it holds the program of key `key`.
     pub fn holds(self, key: u64) -> bool {
-        table::OPAQUE
-            .iter()
-            .position(|&listed| listed == key)
-            .is_some_and(|place| self.0 & (1 << place) != 0)
+        opaque_held(self.0, key)
     }
 }
 
 impl Default for SeeThrough {
     fn default() -> Self {
         Self::of(table::SEE_THROUGH.iter().copied())
+    }
+}
+
+/// The programs, among those whose queries take every triangle as opaque,
+/// whose walks with a body that take every triangle as not opaque step
+/// through their candidates instead, nearest first, each step an opaque
+/// query, so the body decides as on the console and no candidate reaches
+/// the card; one bit each by the program's place in the lift's list of
+/// those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Steps(u32);
+
+impl Steps {
+    /// None of them.
+    pub const NONE: Self = Self(0);
+
+    /// The programs of `keys` among those whose queries take every
+    /// triangle as opaque; other keys left out.
+    pub fn of(keys: impl IntoIterator<Item = u64>) -> Self {
+        Self(opaque_bits(keys))
+    }
+
+    /// The setting `text` makes: unset, the probes' and the irradiance
+    /// cache's gathers and the screen probes' rays in both builds; else the
+    /// keys it lists, 16 hex digits each, commas between, spaces around
+    /// each ignored, anything else left out, so none for `0`.
+    pub fn parse(text: Option<&str>) -> Self {
+        text.map_or_else(Self::default, |text| Self::of(listed_keys(text)))
+    }
+
+    /// Whether it holds the program of key `key`.
+    pub fn holds(self, key: u64) -> bool {
+        opaque_held(self.0, key)
+    }
+}
+
+impl Default for Steps {
+    fn default() -> Self {
+        Self::of(table::STEPS.iter().copied())
     }
 }
 
@@ -684,6 +758,32 @@ pub(crate) fn made_flags(ordinal: u32, flags: u32, opaque: bool, see_through: Se
     }
 }
 
+/// Whether the walk of ordinal `ordinal` steps through its candidates,
+/// with the opaque switch `opaque` and the programs `see_through` and
+/// `steps` hold: a walk with a body, of the 64-bit form, that takes every
+/// triangle as not opaque and whose lanes name no flags of their own, of a
+/// program `steps` holds, whose query [`query_flags`] makes take every
+/// triangle as opaque.
+pub(crate) fn stepped(ordinal: u32, opaque: bool, see_through: SeeThrough, steps: Steps) -> bool {
+    let (Some(listed), Some(held)) = (program_of(ordinal), walk(ordinal)) else {
+        return false;
+    };
+    steps.holds(listed.key)
+        && held.body.is_some()
+        && held.bottom.is_none()
+        && held.lane_flags.is_none()
+        && held.flags & FORCE_NON_OPAQUE != 0
+        && query_flags(ordinal, held.flags, opaque, see_through) & FORCE_OPAQUE != 0
+}
+
+/// The ray flags each query of a stepped walk whose walk's flags are
+/// `flags` traces with: every triangle opaque, the walk's culling kept and
+/// no end at a first hit, so it gives the nearest triangle past where it
+/// starts.
+pub(crate) const fn step_flags(flags: u32) -> u32 {
+    (flags & !(OPACITY | ACCEPT_FIRST_HIT_AND_END_SEARCH)) | FORCE_OPAQUE
+}
+
 /// The listed program holding the walk of ordinal `ordinal`.
 fn program_of(ordinal: u32) -> Option<&'static Listed> {
     let mut first = 0_usize;
@@ -695,7 +795,7 @@ fn program_of(ordinal: u32) -> Option<&'static Listed> {
 }
 
 /// The ordinal of the first walk of the program of key `key`.
-fn first_ordinal(key: u64) -> u32 {
+pub(crate) fn first_ordinal(key: u64) -> u32 {
     let walks: usize = table::TABLE
         .iter()
         .take_while(|listed| listed.key != key)
@@ -773,15 +873,24 @@ pub(crate) fn rooted(key: u64, prepared: &Prepared, root: u8) -> Option<Program>
 }
 
 /// The program of key `key`, readied as `prepared`, with its
-/// listed walks made queries when every check passes.
-pub(crate) fn lifted(key: u64, prepared: &Prepared) -> Outcome {
+/// listed walks made queries when every check passes, those [`stepped`]
+/// gives under `switches` stepping through their candidates.
+pub(crate) fn lifted(key: u64, prepared: &Prepared, switches: &LowerSwitches) -> Outcome {
     let Some(listed) = table::TABLE.iter().find(|listed| listed.key == key) else {
         return Outcome::Unlisted;
     };
-    let plan = match checks::plan(listed, prepared) {
+    let mut plan = match checks::plan(listed, prepared) {
         Ok(plan) => plan,
         Err(why) => return Outcome::Kept(why),
     };
+    for planned in &mut plan.walks {
+        planned.stepped = stepped(
+            planned.ordinal,
+            switches.opaque_rays,
+            switches.see_through,
+            switches.steps,
+        );
+    }
     let walks = plan.len();
     match edit::apply(&plan, &prepared.program) {
         Ok(program) => Outcome::Lifted(program, walks),
