@@ -5,23 +5,27 @@
 //! which pages of every such heap with a card side were written since the
 //! round before, reads them in pieces of 8 pages over up to six threads,
 //! and compares each slot's record on them with the one it held when last
-//! looked at; only a record that changed is looked at further. A record that went is made null where its slot shows one. A
+//! looked at, the thread that reads a piece comparing it as it reads with
+//! `RAVANA_SYNC_COMPARE_AS_READ`; only a record that changed is looked at
+//! further. A record that went is made null where its slot shows one. A
 //! new record is made again on the card, over up to six threads, except
 //! where draws make it: a slot a draw read through a table within 8 frames
 //! is left to the draws (spec 05 3.16), as the title builds each draw's
 //! tables by copying records, tens of thousands a frame, and a draw makes
-//! each slot it reads whose record is not the one it shows; and a constant
-//! or placed view waits 4 frames for a draw, after which a round makes it
-//! unless a draw reads it through a table by then. A run of pages that
-//! cannot be read is left for the round after its next write, and memory
-//! the write log cannot answer for is looked at whole every round, said
-//! once. Each second the meter is told, a frame, the pages and slots looked
-//! at, the slots made, left to the draws, put to wait and made after it,
-//! and the time spent asking, comparing and making.
+//! each slot it reads whose record is not the one it shows; a slot of a
+//! table the game's fills told (`super::fills`) is the draws' as well; and
+//! a constant or placed view waits 4 frames for a draw, after which a round
+//! makes it unless a draw reads it through a table by then. A run of pages
+//! that cannot be read is left for the round after its next write, and
+//! memory the write log cannot answer for is looked at whole every round,
+//! said once. Each second the meter is told, a frame, the pages and slots
+//! looked at, the slots made, left to the draws, put to wait and made after
+//! it, and the time spent asking, comparing and making.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use ravana_core::switches::{Flag, Rule};
@@ -93,6 +97,140 @@ const LEFT_FRAMES: u32 = 8;
 /// The frames a constant or placed view's new record waits for a draw
 /// before a round makes it.
 const WAIT_FRAMES: u64 = 4;
+
+/// Whether a round reads the slots of the tables the game's fills told
+/// with the rest of their pages and takes their records as seen,
+/// `RAVANA_TABLE_FILLS_SEEN`: on unless 0. Without it a round cuts them out
+/// of its runs, and the next round to read their pages finds them new.
+static FILLS_SEEN: Flag = Flag::new("RAVANA_TABLE_FILLS_SEEN", Rule::OnUnlessZero);
+
+/// Whether the thread that reads a piece of 32-byte records in place
+/// compares them with the ones last seen as it reads,
+/// `RAVANA_SYNC_COMPARE_AS_READ`: on unless 0. Without it the keys are read
+/// into a list first and compared on the round's thread after.
+static COMPARE_AS_READ: Flag = Flag::new("RAVANA_SYNC_COMPARE_AS_READ", Rule::OnUnlessZero);
+
+/// The tables the game's fills told that the next round leaves to the
+/// draws besides those told since: those told while a round read. By
+/// address and slot count.
+static CARRIED: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+
+/// The tables carried to the next round, locked.
+fn carried() -> MutexGuard<'static, Vec<(u64, u32)>> {
+    CARRIED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The tables the game's fills told, by address and slot count, as one
+/// round leaves them to the draws (`super::fills`). A record the title
+/// copies over a told slot before the round reads it is left to the draws
+/// with the fill's, as nothing tells the two apart: only a read of that
+/// slot outside the table would miss it.
+#[derive(Debug, Default)]
+struct FillTables {
+    /// Whether their slots are read with the rest and taken as seen,
+    /// `RAVANA_TABLE_FILLS_SEEN`; else they are cut out of the runs.
+    seen: bool,
+    /// Those told before the round began, carried ones among them.
+    before: Vec<(u64, u32)>,
+    /// Those told while the round ran, taken after each heap's reads.
+    during: Vec<(u64, u32)>,
+}
+
+impl FillTables {
+    /// The tables a round begins with: none when rounds leave no tables to
+    /// the draws; every one told since the round before, with those it
+    /// carried when they are taken as seen.
+    fn begin() -> Self {
+        if !super::fills::rounds_leave() {
+            return Self::default();
+        }
+        let seen = FILLS_SEEN.on();
+        let mut before = if seen {
+            std::mem::take(&mut *carried())
+        } else {
+            Vec::new()
+        };
+        before.extend(super::fills::take_described());
+        Self {
+            seen,
+            before,
+            ..Self::default()
+        }
+    }
+
+    /// Takes the tables told since the round began, after a heap's reads,
+    /// when they are taken as seen: a fill that wrote before a read took
+    /// its slots has told its table by now, and one that wrote after it is
+    /// read by the next round, which these tables are carried to.
+    fn after_reads(&mut self) {
+        if self.seen {
+            self.during.extend(super::fills::take_described());
+        }
+    }
+
+    /// The slots of `shape` the tables lay out, as sorted ranges
+    /// `[first, end)` none of which touch, when they are taken as seen;
+    /// none else, as they were cut out of the runs.
+    fn slots(&self, shape: Shape) -> Vec<(u32, u32)> {
+        if !self.seen {
+            return Vec::new();
+        }
+        slot_ranges(shape, self.before.iter().chain(&self.during))
+    }
+
+    /// Carries to the next round the tables told while this one ran, when
+    /// they are taken as seen, beside any a round run meanwhile on another
+    /// thread carried.
+    fn end(self) {
+        if self.seen {
+            carried().extend(self.during);
+        }
+    }
+}
+
+/// The slots of `shape` the tables `tables`, by address and slot count,
+/// lay out, as sorted ranges `[first, end)`, those that meet or touch
+/// joined.
+fn slot_ranges<'a>(shape: Shape, tables: impl Iterator<Item = &'a (u64, u32)>) -> Vec<(u32, u32)> {
+    let mut ranges: Vec<(u32, u32)> = tables
+        .map(|&(at, count)| {
+            shape.slots((
+                at,
+                at.saturating_add(u64::from(count).saturating_mul(shape.step)),
+            ))
+        })
+        .filter(|&(first, end)| first < end)
+        .collect();
+    ranges.sort_unstable();
+    let mut joined: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (first, end) in ranges {
+        match joined.last_mut() {
+            Some(last) if first <= last.1 => last.1 = last.1.max(end),
+            _ => joined.push((first, end)),
+        }
+    }
+    joined
+}
+
+/// `changed`, slots with their new keys, less those the sorted ranges
+/// `told` hold, which the round leaves to the draws: how many those were,
+/// and the rest in order.
+fn leave_told(changed: Vec<(u32, u64)>, told: &[(u32, u32)]) -> (u64, Vec<(u32, u64)>) {
+    if told.is_empty() {
+        return (0, changed);
+    }
+    let mut left = 0;
+    let rest = changed
+        .into_iter()
+        .filter(|&(slot, _)| {
+            let at = told.partition_point(|&(_, end)| end <= slot);
+            let inside = told.get(at).is_some_and(|&(first, _)| first <= slot);
+            left += u64::from(inside);
+            !inside
+        })
+        .collect();
+    (left, rest)
+}
 
 /// Adds `count` to what a round told of `told`.
 fn tell(told: Told, count: u64) {
@@ -455,6 +593,128 @@ fn read_all(shape: Shape, pieces: &[(u32, u32)]) -> Vec<Option<Vec<u64>>> {
     found.into_iter().map(OnceLock::into_inner).collect()
 }
 
+/// The slots of `pieces` of `shape` whose record's key is not the one
+/// `seen` last saw, with the new key, 0 for none, in order of the pieces;
+/// `seen` takes the new keys and the slots read count as looked at. With
+/// `RAVANA_SYNC_COMPARE_AS_READ`, pieces of 32-byte records read in place
+/// are compared by the threads that read them; else their keys are read
+/// first, and compared here after.
+fn compare(shape: Shape, pieces: &[(u32, u32)], seen: &mut Seen) -> Vec<(u32, u64)> {
+    seen.fit(shape.count);
+    if shape.step == RECORD_BYTES && SYNC_IN_PLACE.on() && COMPARE_AS_READ.on() {
+        let (changed, looked) = changed_as_read(shape, pieces, &mut seen.last);
+        tell(Told::Looked, looked);
+        LOOKED.fetch_add(looked, Ordering::Relaxed);
+        return changed;
+    }
+    let mut changed = Vec::new();
+    for (&(first, last), keys) in pieces.iter().zip(read_all(shape, pieces)) {
+        let Some(keys) = keys else {
+            continue;
+        };
+        tell(Told::Looked, u64::from(last - first));
+        LOOKED.fetch_add(u64::from(last - first), Ordering::Relaxed);
+        changed.extend(seen.changed_keys(shape.count, first, &keys));
+    }
+    changed
+}
+
+/// The last seen keys of one piece a round compares as it reads: its first
+/// slot and the keys of its slots from there.
+type PieceKeys<'a> = (u32, Mutex<&'a mut [u64]>);
+
+/// The slots of `pieces` of `shape`, of 32-byte records, whose key is not
+/// the one `last` holds, with the new key, in order of slot, and the
+/// records read: each piece read where it lies and compared by the thread
+/// that reads it, over the threads kept for rounds and this one, its part
+/// of `last` taking the new keys. A piece reaching into the one before it
+/// starts where that one ends; a page that cannot be read ends its piece.
+fn changed_as_read(
+    shape: Shape,
+    pieces: &[(u32, u32)],
+    last: &mut [u64],
+) -> (Vec<(u32, u64)>, u64) {
+    let mut pieces = pieces.to_vec();
+    pieces.sort_unstable();
+    let parts = split_keys(&pieces, last);
+    let found: Vec<OnceLock<(u64, Vec<u32>)>> = parts.iter().map(|_| OnceLock::new()).collect();
+    helpers::each(parts.len(), &|index| {
+        if let (Some((first, keys)), Some(place)) = (parts.get(index), found.get(index)) {
+            let mut keys = keys.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = shape.start + u64::from(*first) * shape.step;
+            let _ = place.set(compare_piece(at, &mut keys));
+        }
+    });
+    let mut changed = Vec::new();
+    let mut looked = 0;
+    for ((first, keys), found) in parts.iter().zip(found) {
+        let Some((read, places)) = found.into_inner() else {
+            continue;
+        };
+        looked += read;
+        let keys = keys.lock().unwrap_or_else(PoisonError::into_inner);
+        for place in places {
+            if let Some(&key) = usize::try_from(place).ok().and_then(|at| keys.get(at)) {
+                changed.push((first + place, key));
+            }
+        }
+    }
+    (changed, looked)
+}
+
+/// `last` cut into the parts `pieces` read, each with its first slot, in
+/// order: a piece reaching into the one before it starts where that one
+/// ends, and one past `last` is cut at its end.
+fn split_keys<'a>(pieces: &[(u32, u32)], last: &'a mut [u64]) -> Vec<PieceKeys<'a>> {
+    let mut parts = Vec::with_capacity(pieces.len());
+    let mut rest = last;
+    let mut at = 0_u32;
+    for &(first, end) in pieces {
+        let first = first.max(at);
+        let past = u32::try_from(rest.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(at);
+        let end = end.min(past);
+        if first >= end {
+            continue;
+        }
+        let skip = usize::try_from(first - at).unwrap_or(usize::MAX);
+        let take = usize::try_from(end - first).unwrap_or(usize::MAX);
+        let Some((_, tail)) = std::mem::take(&mut rest).split_at_mut_checked(skip) else {
+            break;
+        };
+        let Some((mine, tail)) = tail.split_at_mut_checked(take) else {
+            break;
+        };
+        parts.push((first, Mutex::new(mine)));
+        rest = tail;
+        at = end;
+    }
+    parts
+}
+
+thread_local! {
+    /// The places a compare found in the last piece this thread read.
+    static PLACES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Compares the 32-byte records at title address `at`, one for each of
+/// `keys`, with them: the records read and the places among them whose key
+/// changed, in order, `keys` taking the new ones.
+fn compare_piece(at: u64, keys: &mut [u64]) -> (u64, Vec<u32>) {
+    let Ok(at) = usize::try_from(at) else {
+        return (0, Vec::new());
+    };
+    PLACES.with_borrow_mut(|places| {
+        if places.len() < keys.len() {
+            places.resize(keys.len(), 0);
+        }
+        let (read, found) = ravana_sys::safe::changed_keys(at, VIEW_TAG, keys, places);
+        let found = places.get(..found).map_or_default(<[u32]>::to_vec);
+        (u64::try_from(read).unwrap_or(u64::MAX), found)
+    })
+}
+
 /// Whether a new record of `slot` is left to the draws in `frame`: a draw
 /// made or read it through a table within 8 frames, spec 05 3.16.
 pub fn left_to_draws(stamps: &Stamps, slot: u32, frame: u64) -> bool {
@@ -483,15 +743,15 @@ fn make_all(host: &Host, title: &DescriptorHeap, card: &PcHeap, slots: &[u32]) {
 /// Looks at the slots of `title` on the pages written since the round
 /// before, in `frame`, on `host`, spec 05 3.23: each record not the one
 /// last seen is made again on `card`, unless it is a draw's table's,
-/// which the draw makes, or a constant or placed view's, which waits 4
-/// frames for a draw; then made, with those that waited, unless a draw
-/// reads them through a table by then. Whether any was made.
+/// which the draw makes, one of `told_tables`, the game's fills told, or
+/// a constant or placed view's, which waits 4 frames for a draw; then
+/// made, with those that waited, unless a draw reads them through a table
+/// by then. Whether any was made.
 fn round_of(
     host: &Host,
-    title: &DescriptorHeap,
-    card: &PcHeap,
+    (title, card): (&DescriptorHeap, &PcHeap),
     frame: u64,
-    described: &[(u64, u32)],
+    told_tables: &mut FillTables,
 ) -> bool {
     let shape = Shape {
         start: title.start() as u64,
@@ -508,14 +768,14 @@ fn round_of(
             .is_some_and(|state| left_to_draws(&state.stamps, slot, frame))
     };
     let asking = Instant::now();
-    let (runs, waited) = {
-        let mut seen = title.seen();
-        (
-            seen.stale((shape.start, shape.end())),
-            seen.take_waited(frame),
-        )
+    let mut seen = title.seen();
+    let runs = seen.stale((shape.start, shape.end()));
+    let waited = seen.take_waited(frame);
+    let runs = if told_tables.seen {
+        runs
+    } else {
+        left_to_their_draws(shape, runs, &told_tables.before)
     };
-    let runs = left_to_their_draws(shape, runs, described);
     spend(Spent::Asking, asking);
     let mut make = Vec::new();
     for slot in waited.into_iter().filter(|&slot| slot < shape.count) {
@@ -530,19 +790,11 @@ fn round_of(
     let comparing = Instant::now();
     tell(Told::Pages, distinct_pages(&runs));
     let pieces = pieces(shape, &runs, read_pages());
-    let read = read_all(shape, &pieces);
-    let mut changed = Vec::new();
-    {
-        let mut seen = title.seen();
-        for (&(first, last), keys) in pieces.iter().zip(read) {
-            let Some(keys) = keys else {
-                continue;
-            };
-            tell(Told::Looked, u64::from(last - first));
-            LOOKED.fetch_add(u64::from(last - first), Ordering::Relaxed);
-            changed.extend(seen.changed_keys(shape.count, first, &keys));
-        }
-    }
+    let changed = compare(shape, &pieces, &mut seen);
+    drop(seen);
+    told_tables.after_reads();
+    let (left, changed) = leave_told(changed, &told_tables.slots(shape));
+    super::fills::left(left);
     for (slot, key) in changed {
         if state.is_some() && key != 0 {
             if tabled(slot) {
@@ -625,20 +877,17 @@ pub fn round(host: &Host) {
         crate::output::meter::add_speaker(speak);
     }
     let frame = crate::frames_begun();
-    let described = if super::fills::rounds_leave() {
-        super::fills::take_described()
-    } else {
-        Vec::new()
-    };
+    let mut tables = FillTables::begin();
     let mut asked = false;
     heap::each_visible(|title| {
         if !title.placed() {
             return;
         }
         if let Some(card) = title.made_card_side() {
-            asked |= round_of(host, title, &card, frame, &described);
+            asked |= round_of(host, (title, &card), frame, &mut tables);
         }
     });
+    tables.end();
     if asked && !FIRST_SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(
             target: "d3d12",
@@ -657,3 +906,6 @@ pub fn counts() -> (u64, u64) {
         ASKED.load(Ordering::Relaxed),
     )
 }
+
+#[cfg(test)]
+mod tests;

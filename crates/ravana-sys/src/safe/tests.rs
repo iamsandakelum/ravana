@@ -1,4 +1,6 @@
-use super::{Merged, copy, differ, install, merge_with, read, record_keys, routine_at, write};
+use super::{
+    Merged, changed_keys, copy, differ, install, merge_with, read, record_keys, routine_at, write,
+};
 use crate::vm::{self, Placement};
 
 /// Reserve and commit.
@@ -162,6 +164,170 @@ fn reads_record_keys_in_place() {
     assert_eq!(keys[1], 3 << 32 | 2);
     unsafe { vm::protect(pages.base + PAGE, PAGE, READ_WRITE) }.unwrap();
     assert_eq!(record_keys(pages.base, tag, &mut []), 0);
+}
+
+/// The 32 bytes of a slot holding `tag` and the key words `low` and
+/// `high`, the rest `fill`.
+fn slot_bytes(tag: u32, (low, high): (u32, u32), fill: u8) -> [u8; 32] {
+    let mut bytes = [fill; 32];
+    bytes[..4].copy_from_slice(&tag.to_le_bytes());
+    bytes[4..8].copy_from_slice(&low.to_le_bytes());
+    bytes[8..12].copy_from_slice(&high.to_le_bytes());
+    bytes
+}
+
+/// Records compared where they lie with the keys last seen: only those
+/// whose key differs are found, in order, a slot of other bytes keying 0,
+/// and the last seen take the new keys, so the same records again find
+/// nothing; bytes past a record's key words change nothing. A page that
+/// cannot be read ends the compare there, those before it found, and no
+/// more records are compared than the places have room for.
+#[test]
+fn compares_record_keys_in_place() {
+    assert!(install());
+    let pages = Pages::new(2);
+    let tag = 0x7676_3A52;
+    let key = |low: u32, high: u32| u64::from(high) << 32 | u64::from(low);
+    pages.fill(0, &slot_bytes(tag, (5, 7), 0));
+    pages.fill(32, &slot_bytes(1, (5, 7), 0));
+    pages.fill(64, &slot_bytes(2, (8, 8), 0));
+    pages.fill(96, &slot_bytes(tag, (9, 1), 0));
+    pages.fill(128, &slot_bytes(tag, (4, 4), 0));
+    let mut last = [key(5, 7), 0, key(3, 3), key(9, 2), 0];
+    let mut places = [77_u32; 5];
+    assert_eq!(
+        changed_keys(pages.base, tag, &mut last, &mut places),
+        (5, 3)
+    );
+    assert_eq!(places[..3], [2, 3, 4]);
+    assert_eq!(last, [key(5, 7), 0, 0, key(9, 1), key(4, 4)]);
+    pages.fill(0, &slot_bytes(tag, (5, 7), 0xEE));
+    assert_eq!(
+        changed_keys(pages.base, tag, &mut last, &mut places),
+        (5, 0)
+    );
+    let mut short = [0_u32; 2];
+    let mut fresh = [0_u64; 5];
+    assert_eq!(
+        changed_keys(pages.base, tag, &mut fresh, &mut short),
+        (2, 1)
+    );
+    assert_eq!(short[0], 0);
+    assert_eq!(fresh, [key(5, 7), 0, 0, 0, 0]);
+    pages.fill(PAGE - 32, &slot_bytes(tag, (2, 3), 0));
+    unsafe { vm::protect(pages.base + PAGE, PAGE, 0x01) }.unwrap();
+    let mut last = [9_u64; 4];
+    let mut places = [0_u32; 4];
+    assert_eq!(
+        changed_keys(pages.base + PAGE - 64, tag, &mut last, &mut places),
+        (2, 2)
+    );
+    assert_eq!(
+        (places[..2].to_vec(), last),
+        (vec![0, 1], [0, key(2, 3), 9, 9])
+    );
+    unsafe { vm::protect(pages.base + PAGE, PAGE, READ_WRITE) }.unwrap();
+    assert_eq!(changed_keys(pages.base, tag, &mut [], &mut places), (0, 0));
+}
+
+/// Over a page of slots mixing records and other bytes at random, the
+/// compare finds exactly the slots whose key the plain reading of keys
+/// shows changed, and leaves the last seen equal to those keys.
+#[test]
+fn compares_like_the_keys_read() {
+    assert!(install());
+    let pages = Pages::new(1);
+    let tag = 0x7676_3A52;
+    let mut noise = Noise(0x2545_F491_4F6C_DD1D);
+    let slots = PAGE / 32;
+    let mut last: Vec<u64> = vec![0; slots];
+    let mut places = vec![0_u32; slots];
+    for round in 0..4 {
+        for slot in 0..slots {
+            if round == 0 || noise.below(8) == 0 {
+                let tagged = if noise.below(2) == 0 { tag } else { 3 };
+                let low = u32::try_from(noise.below(4)).unwrap();
+                pages.fill(slot * 32, &slot_bytes(tagged, (low, 1), 0));
+            }
+        }
+        let mut keys = vec![0_u64; slots];
+        assert_eq!(record_keys(pages.base, tag, &mut keys), slots);
+        let expected: Vec<u32> = (0..slots)
+            .filter(|&slot| keys[slot] != last[slot])
+            .map(|slot| u32::try_from(slot).unwrap())
+            .collect();
+        let (compared, found) = changed_keys(pages.base, tag, &mut last, &mut places);
+        assert_eq!((compared, places[..found].to_vec()), (slots, expected));
+        assert_eq!(last, keys);
+    }
+}
+
+/// Bench, run alone: a round's compare of 32 blocks of 64 KiB, a record in
+/// every other slot at random and one key in a hundred changed since the
+/// last look, as rounds reread the blocks the game keeps writing: the keys
+/// read into a list a piece of two blocks at a time and compared after,
+/// against the compare as the records are read.
+#[test]
+#[ignore = "bench: cargo test --release -p ravana-sys a_rounds_compare_takes -- --ignored --nocapture"]
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn a_rounds_compare_takes() {
+    assert!(install());
+    let block = 64 << 10;
+    let blocks = 32;
+    let slots = blocks * block / 32;
+    let piece = 2 * block / 32;
+    let pages = Pages::new(blocks * block / PAGE);
+    let tag = 0x7676_3A52;
+    let mut noise = Noise(0x9E37_79B9_7F4A_7C15);
+    for slot in 0..slots {
+        let tagged = if noise.below(2) == 0 { tag } else { 5 };
+        let low = u32::try_from(noise.below(1 << 20)).unwrap();
+        pages.fill(slot * 32, &slot_bytes(tagged, (low, 9), 0));
+    }
+    let mut last = vec![0_u64; slots];
+    assert_eq!(record_keys(pages.base, tag, &mut last), slots);
+    let changes: Vec<usize> = (0..slots / 100).map(|_| noise.below(slots)).collect();
+    let mut places = vec![0_u32; piece];
+    let mut found = 0_usize;
+    let mut timed = |as_read: bool, last: &mut [u64]| {
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..50 {
+            for &slot in &changes {
+                last[slot] ^= 1;
+            }
+            let at = std::time::Instant::now();
+            for (index, part) in last.chunks_mut(piece).enumerate() {
+                let records = pages.base + index * piece * 32;
+                if as_read {
+                    found += changed_keys(records, tag, part, &mut places).1;
+                    continue;
+                }
+                let mut keys = vec![0_u64; part.len()];
+                let read = record_keys(records, tag, &mut keys);
+                for (seen, &key) in part.iter_mut().zip(&keys[..read]) {
+                    if *seen != key {
+                        *seen = key;
+                        found += 1;
+                    }
+                }
+            }
+            best = best.min(at.elapsed());
+        }
+        best
+    };
+    let listed = timed(false, &mut last);
+    let as_read = timed(true, &mut last);
+    std::hint::black_box(found);
+    let per = |time: std::time::Duration| {
+        time.as_secs_f64() * 1e9 / f64::from(u32::try_from(slots).unwrap())
+    };
+    println!(
+        "{slots} slots over {blocks} blocks, best of 50: keys listed then compared {:.1} us ({:.2} ns a slot), compared as read {:.1} us ({:.2} ns a slot)",
+        listed.as_secs_f64() * 1e6,
+        per(listed),
+        as_read.as_secs_f64() * 1e6,
+        per(as_read),
+    );
 }
 
 #[test]

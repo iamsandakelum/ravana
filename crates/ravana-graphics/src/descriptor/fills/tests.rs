@@ -49,8 +49,13 @@ fn rounds_cut_the_tables_out_of_their_runs() {
 }
 
 /// The tables each thread tells are taken by the round together, once.
+/// It holds the card's turn, as the rounds of the tests at the card take
+/// every thread's tables too.
 #[test]
 fn the_round_takes_every_threads_tables() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     MINE.with(|mine| mine.lock().unwrap().push((0x7_0000, 4)));
     std::thread::spawn(|| MINE.with(|mine| mine.lock().unwrap().push((0x8_0000, 2))))
         .join()
