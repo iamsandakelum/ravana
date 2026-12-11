@@ -95,17 +95,26 @@ impl ValueWait {
         if WAIT_ASK.on() && !ravana_watch::hooks::mapped(address, if self.wide { 8 } else { 4 }) {
             return true;
         }
-        let value = if self.wide {
-            ravana_sys::probe::read_u64(address)
-        } else {
-            ravana_sys::probe::read_u32(address).map(u64::from)
-        };
         let reference = if self.wide {
             self.reference
         } else {
             self.reference & u64::from(u32::MAX)
         };
-        value.is_none_or(|value| compares(value, self.compare, reference))
+        self.value_now()
+            .is_none_or(|value| compares(value, self.compare, reference))
+    }
+
+    /// The value at the wait's place now, as wide as the wait; none at
+    /// address 0 or where it cannot be read.
+    pub fn value_now(&self) -> Option<u64> {
+        let address = usize::try_from(self.address)
+            .ok()
+            .filter(|&address| address != 0)?;
+        if self.wide {
+            ravana_sys::probe::read_u64(address)
+        } else {
+            ravana_sys::probe::read_u32(address).map(u64::from)
+        }
     }
 }
 

@@ -816,11 +816,13 @@ fn touches_in(written: &[(u64, u64)], ranges: &[(u64, u64)]) -> bool {
     })
 }
 
-/// Whether the flights in the air meet `wait` once they have landed, spec
-/// 03 3.9, unless `RAVANA_MET_BY_FLIGHTS=0`: true when one writes the
-/// wait's place exactly, at least as wide, a value that meets it, the
-/// first such in order, counted; false when they cannot change its value;
-/// none when they may, unknown. A wait found met lets
+/// Whether the flights in the air, those being landed among them, meet
+/// `wait` once they have landed, spec 03 3.9, unless
+/// `RAVANA_MET_BY_FLIGHTS=0`: true when one writes the wait's place
+/// exactly, at least as wide, a value that meets it, the first such in
+/// order, counted; false when they cannot change its value; none when they
+/// may, unknown, as while a batch whose shaders may write the place is
+/// being landed. A wait found met lets
 /// the work behind it go to the card behind the flight that meets it,
 /// which is the order the wait asks for.
 pub fn meets(wait: &ValueWait) -> Option<bool> {
@@ -828,7 +830,7 @@ pub fn meets(wait: &ValueWait) -> Option<bool> {
         return Some(false);
     }
     let line = line();
-    if line.items.is_empty() && line.in_hand.is_empty() {
+    if line.items.is_empty() && !line.landing {
         return Some(false);
     }
     let queued = line.items.iter().flat_map(|item| match item {
@@ -856,6 +858,19 @@ pub fn waits_for_landing(wait: &ValueWait) -> bool {
         Item::Signal(..) | Item::Present(..) => &[],
     });
     met_in(&line.written, line.in_hand.iter().chain(queued), wait).is_none()
+}
+
+/// Whether a landing still to come may set the title fence at `fence` to
+/// `value` or past it: a signal of that fence to such a value waits in
+/// the line behind flights, or a batch is being landed, whose signals are
+/// out of the line until they are set.
+pub fn signals_reach(fence: *const c_void, value: u64) -> bool {
+    let line = line();
+    line.landing
+        || line
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Signal(at, to) if *at == fence.addr() && *to >= value))
 }
 
 /// The value of the host's fence behind the first flight in the line
@@ -1716,6 +1731,120 @@ mod tests {
             "a flight the card has run crowded the line while it landed"
         );
         assert!(idle);
+    }
+
+    /// On the card with flights on for this thread: while a batch whose
+    /// shaders may write a wait's place is being landed, out of the line
+    /// with its landing held, the flights may still meet the wait, so their
+    /// answer is unknown and the wait one only a landing can meet, and a
+    /// landing may still set any fence; once the batch has landed they
+    /// cannot change the wait's value and no landing is to come.
+    #[test]
+    fn a_batch_being_landed_may_still_meet_waits() {
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        super::force(true);
+        super::drain();
+        let place = Box::new(0_u64);
+        let address =
+            u64::try_from(std::ptr::from_ref(place.as_ref()).expose_provenance()).unwrap_or(0);
+        let wait = equal(address, 5, true);
+        let gate = std::sync::Arc::new((
+            std::sync::Mutex::new((false, false)),
+            std::sync::Condvar::new(),
+        ));
+        super::fly(
+            host.finished(),
+            &[(address, address + 8)],
+            1,
+            Box::new(Gated(std::sync::Arc::clone(&gate))),
+        );
+        let began = {
+            let (state, bell) = &*gate;
+            let start = std::time::Instant::now();
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !state.0 && start.elapsed() < std::time::Duration::from_secs(10) {
+                state = bell
+                    .wait_timeout(state, std::time::Duration::from_millis(100))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            state.0
+        };
+        let answers = || {
+            (
+                super::meets(&wait),
+                super::waits_for_landing(&wait),
+                super::signals_reach(std::ptr::null(), 1),
+            )
+        };
+        let landing = answers();
+        {
+            let (state, bell) = &*gate;
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .1 = true;
+            bell.notify_all();
+        }
+        super::drain();
+        let landed = answers();
+        super::force(false);
+        assert!(began, "the relay never took the flight");
+        assert_eq!(landing, (None, true, true));
+        assert_eq!(landed, (Some(false), false, false));
+        assert_eq!(*place, 0);
+    }
+
+    /// On the card with flights on for this thread: a title fence's signal
+    /// queued behind a flight the card has not run reaches its fence up to
+    /// its own value, and no other fence, until the flight has landed and
+    /// the fence holds the value.
+    #[test]
+    fn signals_queued_behind_flights_reach_their_fence() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+        use windows::core::Interface;
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        super::force(true);
+        super::drain();
+        let mut fence = std::ptr::null_mut();
+        let id = ID3D12Fence::IID;
+        let made = unsafe {
+            crate::fence::create(std::ptr::null_mut(), 1, 0, &raw const id, &raw mut fence)
+        };
+        assert_eq!(made, crate::object::S_OK);
+        let blocker: ID3D12Fence =
+            unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        crate::list::send::wait_sent();
+        unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+        let value = host.signal_next().unwrap();
+        super::fly(value, &[], 1, Box::new(Nothing));
+        let queued = super::behind(fence, 3);
+        let reach = [
+            super::signals_reach(fence, 3),
+            super::signals_reach(fence, 4),
+            super::signals_reach(std::ptr::null(), 1),
+        ];
+        unsafe { blocker.Signal(1) }.unwrap();
+        super::drain();
+        let set = unsafe { crate::fence::value(fence) };
+        let after = super::signals_reach(fence, 3);
+        unsafe { crate::fence::let_go(fence) };
+        super::force(false);
+        assert!(queued, "the signal did not go behind the flight");
+        assert_eq!(reach, [true, false, false]);
+        assert_eq!((set, after), (3, false));
     }
 
     /// A flight's landing that does nothing, for the line's order alone.

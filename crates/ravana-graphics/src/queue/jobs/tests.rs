@@ -1,7 +1,8 @@
 //! Spec 03's joined parts as the line's thread takes them, on the card:
 //! the jobs are made here and done on the test's thread, with flights on
 //! for it; why the line parks at a memory wait under a flight's writes;
-//! and the seconds that tell where its thread waited.
+//! what a patient line passes while flights in the air may meet its
+//! memory waits; and the seconds that tell where its thread waited.
 
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
@@ -509,4 +510,120 @@ fn a_wait_under_a_flights_writes_parks_for_its_landing() {
         (Park::Landing, Park::Writer, Park::Fence)
     );
     assert_eq!(*place, 0);
+}
+
+/// A flight's landing whose lists write `values` once they have run, as a
+/// submission's deferred writes are told; it lands none of them itself.
+struct Writes(Vec<crate::list::host::Deferred>);
+
+impl flights::Lands for Writes {
+    /// No plan.
+    fn plan(&mut self) -> Option<crate::memory::back::Plan> {
+        None
+    }
+
+    /// Nothing to land.
+    fn land(self: Box<Self>, _host: &Host) {}
+
+    /// The values its lists write.
+    fn values(&self) -> Vec<crate::list::host::Deferred> {
+        self.0.clone()
+    }
+}
+
+/// On the card with flights on for this thread, at the stage whose presents
+/// wait for no landing, the choice of a line patient with no time to spare,
+/// a present behind a queue's memory wait:
+/// while a flight in the air may write the wait's place, as its shaders
+/// declare, the wait is one a landing may meet and is not passed; another
+/// queue's wait whose value a flight in the air writes is met by it and
+/// goes; once the flights have landed and memory still does not meet the
+/// first wait, nothing to come may meet it, and the line passes it by
+/// force, the present after it.
+#[test]
+fn a_patient_line_leaves_waits_flights_may_meet_to_their_landing() {
+    use crate::list::host::Deferred;
+    use crate::list::wait::ValueWait;
+    use crate::queue::line::SubmitLine;
+    use crate::queue::present::{Placement, Present};
+    use crate::queue::values::Written;
+    use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let places = (Box::new(0_u64), Box::new(0_u64));
+    let address =
+        |place: &u64| u64::try_from(std::ptr::from_ref(place).expose_provenance()).unwrap();
+    let (first, second) = (address(&places.0), address(&places.1));
+    let equal = |address, reference| ValueWait {
+        address,
+        compare: 3,
+        reference,
+        wide: true,
+    };
+    let queues = [0x7E57_0A10_usize, 0x7E57_0A20, 0x7E57_0A30];
+    let memory = |queue: usize, wait: ValueWait| {
+        LineJob::new(
+            queue,
+            Work::Memory {
+                wait,
+                put: Instant::now(),
+            },
+        )
+    };
+    let present = Present {
+        frame: 0,
+        base: None,
+        overlay: None,
+        parameters: 0,
+        placements: [Placement::NONE; 2],
+    };
+    let line = SubmitLine::<LineJob>::new(true).patient(Some(std::time::Duration::ZERO));
+    let look = || line.look(line.limit());
+    flights::force_stage(3);
+    flights::drain();
+    let blocker: ID3D12Fence =
+        unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    crate::list::send::wait_sent();
+    unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+    let value = host.signal_next().unwrap();
+    flights::fly(value, &[(first, first + 8)], 1, Box::new(Nothing));
+    line.put(queues[0], vec![memory(queues[0], equal(first, 5))]);
+    line.put(
+        queues[1],
+        vec![LineJob::new(queues[1], Work::Present(present))],
+    );
+    UNDONE.fetch_add(1, Ordering::AcqRel);
+    look();
+    let first_stand = Stand::Memory(equal(first, 5), queues[0]);
+    let under_writes = (line.counts(), LineJob::lands(&first_stand));
+    let seven = Deferred {
+        address: usize::try_from(second).unwrap(),
+        bytes: 8,
+        written: Written::Plain(7),
+    };
+    let value = host.signal_next().unwrap();
+    flights::fly(value, &[], 1, Box::new(Writes(vec![seven])));
+    line.put(queues[2], vec![memory(queues[2], equal(second, 7))]);
+    look();
+    let met_in_the_air = line.counts();
+    unsafe { blocker.Signal(1) }.unwrap();
+    flights::drain();
+    let landed = (LineJob::lands(&first_stand), LineJob::is_met(&first_stand));
+    look();
+    let passed = line.counts();
+    flights::force(false);
+    for queue in queues {
+        super::forget(queue);
+        crate::list::beside::forget(queue);
+    }
+    assert_eq!(under_writes, ((1, 0, 2), true));
+    assert_eq!(met_in_the_air, (1, 0, 2));
+    assert_eq!(landed, (false, false));
+    assert_eq!(passed, (0, 0, 0));
+    assert_eq!((*places.0, *places.1), (0, 0));
 }
