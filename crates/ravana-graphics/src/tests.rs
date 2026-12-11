@@ -17,6 +17,7 @@ mod events;
 mod features;
 mod fence;
 mod fill_light;
+mod flight_copies;
 mod fresh_tables;
 mod heap_buffers;
 pub(crate) mod host;

@@ -3525,7 +3525,8 @@ fn a_batch_of_flights_fetches_once() {
 /// Sends a flight over `copy` from title address `start` with flights on
 /// for this thread: its list declares the 64 KiB piece at `offset`
 /// written and copies 16 bytes of `byte` to `place` inside it; landed,
-/// the fetches made for it.
+/// the landings that brought pieces back for it, by a fetch or from the
+/// copies made with its flight.
 fn fly_one(
     host: &crate::host::Host,
     copy: &std::sync::Arc<crate::memory::copy::Copy>,
@@ -3540,7 +3541,8 @@ fn fly_one(
     let Some(card) = copy.card() else {
         panic!("no card side");
     };
-    let before = crate::memory::back::fetches();
+    let brought = || crate::memory::back::fetches() + crate::memory::back::from_flights();
+    let before = brought();
     let mut list = HostList::fresh(host).unwrap();
     list.declare_written(copy, start + offset, 64 << 10);
     let Some(upload) = make(host, Kind::Upload, 16) else {
@@ -3563,7 +3565,7 @@ fn fly_one(
     .run(host);
     flights::drain();
     drop(upload);
-    crate::memory::back::fetches() - before
+    brought() - before
 }
 
 /// On the card, spec 03 3.10's cut of a flagged piece: a list declares 4
@@ -3630,12 +3632,13 @@ fn landings_take_only_the_declared_part_of_a_piece() {
 }
 
 /// On the card, spec 03 3.8's compare modes with flights on for this
-/// thread: a flight writing 16 bytes of a piece is landed with one fetch;
-/// a second writing the same bytes again finds the piece as the first's
-/// compare stored it and fetches nothing. Without storing, a flight
-/// writing other bytes is fetched, and the next one writing them again is
-/// fetched too, its compare finding the hash from before both; the title's
-/// memory holds the last bytes and the title's own beside them.
+/// thread: a flight writing 16 bytes of a piece brings the piece back
+/// once, from the copies made with it; a second writing the same bytes
+/// again finds the piece as the first's compare stored it and brings
+/// nothing back. Without storing, a flight writing other bytes is fetched,
+/// and the next one writing them again is fetched too, its compare finding
+/// the hash from before both; the title's memory holds the last bytes and
+/// the title's own beside them.
 #[test]
 fn flown_compares_store_their_hashes() {
     use crate::list::flights;
