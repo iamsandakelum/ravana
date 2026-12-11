@@ -4,20 +4,23 @@
 
 use std::arch::x86_64::__cpuid;
 
-use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::SystemInformation::{
     CpuSetInformation, GROUP_AFFINITY, GetLogicalProcessorInformationEx,
     GetSystemCpuSetInformation, RelationCache, SYSTEM_CPU_SET_INFORMATION,
     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetProcessTimes, GetSystemTimes,
-    GetThreadGroupAffinity, GetThreadPriority, SetThreadInformation, SetThreadPriority,
-    SetThreadSelectedCpuSets, THREAD_POWER_THROTTLING_CURRENT_VERSION,
-    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY,
-    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE,
-    THREAD_PRIORITY_NORMAL, ThreadPowerThrottling,
+    GetCurrentProcess, GetCurrentProcessorNumberEx, GetCurrentThread, GetCurrentThreadId,
+    GetProcessTimes, GetSystemTimes, GetThreadGroupAffinity, GetThreadId, GetThreadPriority,
+    GetThreadPriorityBoost, GetThreadSelectedCpuSets, OpenThread, SetThreadInformation,
+    SetThreadPriority, SetThreadPriorityBoost, SetThreadSelectedCpuSets,
+    THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
+    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
+    THREAD_SET_LIMITED_INFORMATION, ThreadPowerThrottling,
 };
+use windows::core::BOOL;
 
 use crate::{SysError, SysResult};
 
@@ -337,11 +340,199 @@ pub fn set_current_thread_level(level: i32) -> SysResult<()> {
 ///
 /// Returns an error when Windows refuses the sets.
 pub fn keep_current_thread_on(sets: &[u32]) -> SysResult<()> {
-    let thread = unsafe { GetCurrentThread() };
-    let sets = (!sets.is_empty()).then_some(sets);
-    unsafe { SetThreadSelectedCpuSets(thread, sets.unwrap_or_default()) }
+    keep_thread_on(unsafe { GetCurrentThread() }, sets)
+}
+
+/// Keeps `thread`, a handle with the right to set its limited information,
+/// on the CPU sets `sets`; on the process's default sets when `sets` is
+/// empty.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses the sets.
+pub fn keep_thread_on(thread: HANDLE, sets: &[u32]) -> SysResult<()> {
+    unsafe { SetThreadSelectedCpuSets(thread, sets) }
         .ok()
         .map_err(|source| SysError::new("SetThreadSelectedCpuSets", source))
+}
+
+/// The CPU sets the calling thread keeps to; empty when it keeps to the
+/// process's default sets.
+///
+/// # Errors
+///
+/// Returns an error when Windows does not say.
+pub fn current_thread_sets() -> SysResult<Vec<u32>> {
+    let thread = unsafe { GetCurrentThread() };
+    let mut needed = 0_u32;
+    let none = unsafe { GetThreadSelectedCpuSets(thread, None, &raw mut needed) };
+    if none.as_bool() || needed == 0 {
+        return Ok(Vec::new());
+    }
+    let mut sets = vec![0_u32; usize::try_from(needed).unwrap_or(0)];
+    unsafe { GetThreadSelectedCpuSets(thread, Some(&mut sets), &raw mut needed) }
+        .ok()
+        .map_err(|source| SysError::new("GetThreadSelectedCpuSets", source))?;
+    sets.truncate(usize::try_from(needed).unwrap_or(0));
+    Ok(sets)
+}
+
+/// The calling thread's group and logical processor in it, where it runs
+/// now.
+pub fn current_processor() -> (u16, u8) {
+    let number = unsafe { GetCurrentProcessorNumberEx() };
+    (number.Group, number.Number)
+}
+
+/// The id of the thread `thread` names; 0 when the handle lacks the right
+/// to ask.
+pub fn thread_id(thread: HANDLE) -> u32 {
+    unsafe { GetThreadId(thread) }
+}
+
+/// The calling thread's id.
+pub fn current_thread_id() -> u32 {
+    unsafe { GetCurrentThreadId() }
+}
+
+/// Lets Windows raise `thread`'s priority for a while as it wakes from a
+/// wait (`boosts`), or never.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses it.
+pub fn set_thread_boosts(thread: HANDLE, boosts: bool) -> SysResult<()> {
+    unsafe { SetThreadPriorityBoost(thread, !boosts) }
+        .map_err(|source| SysError::new("SetThreadPriorityBoost", source))
+}
+
+/// [`set_thread_boosts`] for the thread of id `id` in any process this one
+/// may set.
+///
+/// # Errors
+///
+/// Returns an error when Windows does not open the thread or refuses it.
+pub fn set_boosts_of(id: u32, boosts: bool) -> SysResult<()> {
+    let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, false, id) }
+        .map_err(|source| SysError::new("OpenThread", source))?;
+    let set = set_thread_boosts(thread, boosts);
+    let _ = unsafe { CloseHandle(thread) };
+    set
+}
+
+/// Whether Windows may raise `thread`'s priority as it wakes; none when it
+/// does not say.
+pub fn thread_boosts(thread: HANDLE) -> Option<bool> {
+    let mut disabled = BOOL::default();
+    unsafe { GetThreadPriorityBoost(thread, &raw mut disabled) }.ok()?;
+    Some(!disabled.as_bool())
+}
+
+/// A logical processor's CPU set, as placement reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CpuSet {
+    /// The set's id, as the CPU set calls take it.
+    pub id: u32,
+    /// Its processor group.
+    pub group: u16,
+    /// Its core in the group, the same for every logical processor of one
+    /// core.
+    pub core: u8,
+    /// Its logical processor in the group.
+    pub logical: u8,
+    /// Its last-level cache in the group.
+    pub cache: u8,
+    /// Its efficiency class: the higher, the faster.
+    pub class: u8,
+    /// Windows' flags for it, [`ALLOCATED`] and [`REALTIME`] among them.
+    pub flags: u8,
+}
+
+/// A flag of [`CpuSet`]: the set is allocated to some processes alone.
+pub const ALLOCATED: u8 = 2;
+
+/// A flag of [`CpuSet`]: the set is kept for real-time work.
+pub const REALTIME: u8 = 8;
+
+/// The fewest cores a core is kept out of for one thread.
+const KEPT_OUT_OF: usize = 6;
+
+/// The fewest cores in all a processor of one core kind needs before a
+/// core is kept for one thread.
+const KEPT_ON_UNIFORM: usize = 8;
+
+/// Every logical processor's CPU set, in Windows' order.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot report the CPU sets.
+pub fn cpu_set_list() -> SysResult<Vec<CpuSet>> {
+    Ok(cpu_set_records()?.iter().map(cpu_set_of).collect())
+}
+
+/// The [`CpuSet`] of a record of type `CpuSetInformation`.
+fn cpu_set_of(record: &SYSTEM_CPU_SET_INFORMATION) -> CpuSet {
+    let set = unsafe { record.Anonymous.CpuSet };
+    CpuSet {
+        id: set.Id,
+        group: set.Group,
+        core: set.CoreIndex,
+        logical: set.LogicalProcessorIndex,
+        cache: set.LastLevelCacheIndex,
+        class: set.EfficiencyClass,
+        flags: unsafe { set.Anonymous1.AllFlags },
+    }
+}
+
+/// The core one thread is to have to itself, as the ids of its CPU sets,
+/// from the processor's `sets` and its fast sets `fast` ([`fast_sets`]).
+/// It is taken among group 0's cores of the fast sets, or where there are
+/// none among those sharing core 0's last-level cache, when there are six
+/// or more of them and the processor mixes core kinds or has eight cores or
+/// more in all: the one of the highest index, never core 0, passing over
+/// cores whose sets are allocated to some processes alone or kept for
+/// real-time work. None otherwise.
+pub fn kept_core(sets: &[CpuSet], fast: &[u32]) -> Option<Vec<u32>> {
+    let group: Vec<&CpuSet> = sets.iter().filter(|set| set.group == 0).collect();
+    let first = *group.iter().find(|set| set.logical == 0)?;
+    let hybrid = group.iter().any(|set| set.class != first.class);
+    let cores = |chosen: &dyn Fn(&CpuSet) -> bool| {
+        let mut cores: Vec<u8> = group
+            .iter()
+            .filter(|set| chosen(set))
+            .map(|set| set.core)
+            .collect();
+        cores.sort_unstable();
+        cores.dedup();
+        cores
+    };
+    let all = cores(&|_| true);
+    let candidates = if fast.is_empty() {
+        cores(&|set| set.cache == first.cache)
+    } else {
+        cores(&|set| fast.contains(&set.id))
+    };
+    if candidates.len() < KEPT_OUT_OF || !(hybrid || all.len() >= KEPT_ON_UNIFORM) {
+        return None;
+    }
+    let free = |core: u8| {
+        group
+            .iter()
+            .filter(|set| set.core == core)
+            .all(|set| set.flags & (ALLOCATED | REALTIME) == 0)
+    };
+    let core = candidates
+        .iter()
+        .rev()
+        .copied()
+        .find(|&core| core != first.core && free(core))?;
+    Some(
+        group
+            .iter()
+            .filter(|set| set.core == core)
+            .map(|set| set.id)
+            .collect(),
+    )
 }
 
 /// Has Windows run the calling thread for efficiency when `eco` (its
@@ -641,10 +832,320 @@ pub fn fast_processors() -> SysResult<Vec<((u16, u8), bool)>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Extension, Priority, base_megahertz, brand, core_layout, cores, current_thread,
-        efficiency_sets, fast_processors, fast_sets, keep_current_thread_on,
-        set_current_thread_eco, set_current_thread_level, set_current_thread_priority, times,
+        ALLOCATED, CpuSet, Extension, Priority, REALTIME, base_megahertz, brand, core_layout,
+        cores, cpu_set_list, current_processor, current_thread, current_thread_id,
+        current_thread_sets, efficiency_sets, fast_processors, fast_sets, keep_current_thread_on,
+        kept_core, set_current_thread_eco, set_current_thread_level, set_current_thread_priority,
+        set_thread_boosts, thread_boosts, thread_id, times,
     };
+
+    /// The CPU sets of `cores` cores of class `class` in group `group`,
+    /// `threads` logical processors each, numbered from `first` under the
+    /// last-level cache `cache`; each core's index is its first logical
+    /// processor's and each set's id 256 more than its processor's, as
+    /// Windows numbers them.
+    fn sets_of(group: u16, first: u8, cores: u8, threads: u8, class: u8, cache: u8) -> Vec<CpuSet> {
+        (0..cores)
+            .flat_map(|core| {
+                (0..threads).map(move |thread| {
+                    let logical = first + core * threads + thread;
+                    CpuSet {
+                        id: 256 + u32::from(group) * 256 + u32::from(logical),
+                        group,
+                        core: first + core * threads,
+                        logical,
+                        cache,
+                        class,
+                        flags: 0,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// The ids of `sets` of class `class`.
+    fn ids_of_class(sets: &[CpuSet], class: u8) -> Vec<u32> {
+        sets.iter()
+            .filter(|set| set.class == class)
+            .map(|set| set.id)
+            .collect()
+    }
+
+    /// The ids of `sets` under the cache `cache`.
+    fn ids_under(sets: &[CpuSet], cache: u8) -> Vec<u32> {
+        sets.iter()
+            .filter(|set| set.cache == cache)
+            .map(|set| set.id)
+            .collect()
+    }
+
+    /// An i9-14900HX: eight performance cores of two logical processors
+    /// (0 to 15) and sixteen efficiency cores (16 to 31) under one cache.
+    fn raptor_lake_hx() -> Vec<CpuSet> {
+        let mut sets = sets_of(0, 0, 8, 2, 1, 0);
+        sets.extend(sets_of(0, 16, 16, 1, 0, 0));
+        sets
+    }
+
+    /// A hybrid processor keeps its last performance core, both its
+    /// logical processors, for one thread; one with no second thread per
+    /// core keeps its single processor; one with fewer than six fast cores
+    /// keeps none.
+    #[test]
+    fn hybrid_processors_keep_their_last_fast_core() {
+        let hx = raptor_lake_hx();
+        assert_eq!(kept_core(&hx, &ids_of_class(&hx, 1)), Some(vec![270, 271]));
+        let mut six = sets_of(0, 0, 6, 2, 1, 0);
+        six.extend(sets_of(0, 12, 4, 1, 0, 0));
+        assert_eq!(
+            kept_core(&six, &ids_of_class(&six, 1)),
+            Some(vec![266, 267])
+        );
+        let mut four = sets_of(0, 0, 4, 2, 1, 0);
+        four.extend(sets_of(0, 8, 4, 1, 0, 0));
+        assert_eq!(kept_core(&four, &ids_of_class(&four, 1)), None);
+        let mut single = sets_of(0, 0, 8, 1, 1, 0);
+        single.extend(sets_of(0, 8, 16, 1, 0, 0));
+        assert_eq!(
+            kept_core(&single, &ids_of_class(&single, 1)),
+            Some(vec![263])
+        );
+    }
+
+    /// A processor of one core kind keeps a core only with eight cores or
+    /// more: six alike keep none; eight under one cache keep the last; two
+    /// dies keep the last core of the larger cache's die, or of core 0's
+    /// where the caches are alike.
+    #[test]
+    fn uniform_processors_keep_a_core_from_eight() {
+        let six = sets_of(0, 0, 6, 2, 0, 0);
+        assert_eq!(kept_core(&six, &[]), None);
+        let eight = sets_of(0, 0, 8, 2, 0, 0);
+        assert_eq!(kept_core(&eight, &[]), Some(vec![270, 271]));
+        let mut stacked = sets_of(0, 0, 8, 2, 0, 0);
+        stacked.extend(sets_of(0, 16, 8, 2, 0, 16));
+        let larger = ids_under(&stacked, 0);
+        assert_eq!(kept_core(&stacked, &larger), Some(vec![270, 271]));
+        assert_eq!(kept_core(&stacked, &[]), Some(vec![270, 271]));
+    }
+
+    /// Cores allocated to some processes alone or kept for real-time work
+    /// are passed over, core 0 is never kept, and other groups' sets count
+    /// for nothing.
+    #[test]
+    fn kept_cores_pass_over_taken_ones() {
+        let fast_of = |sets: &[CpuSet]| ids_of_class(sets, 1);
+        let mut allocated = raptor_lake_hx();
+        allocated[14].flags = ALLOCATED;
+        assert_eq!(
+            kept_core(&allocated, &fast_of(&allocated)),
+            Some(vec![268, 269])
+        );
+        let mut realtime = raptor_lake_hx();
+        for set in realtime
+            .iter_mut()
+            .filter(|set| (12..16).contains(&set.logical))
+        {
+            set.flags = REALTIME;
+        }
+        assert_eq!(
+            kept_core(&realtime, &fast_of(&realtime)),
+            Some(vec![266, 267])
+        );
+        let mut only_core_zero = raptor_lake_hx();
+        for set in only_core_zero
+            .iter_mut()
+            .filter(|set| (2..16).contains(&set.logical))
+        {
+            set.flags = ALLOCATED;
+        }
+        assert_eq!(kept_core(&only_core_zero, &fast_of(&only_core_zero)), None);
+        let mut grouped = raptor_lake_hx();
+        grouped.extend(sets_of(1, 0, 8, 2, 1, 0));
+        let fast: Vec<u32> = grouped
+            .iter()
+            .filter(|set| set.group == 0 && set.class == 1)
+            .map(|set| set.id)
+            .collect();
+        assert_eq!(kept_core(&grouped, &fast), Some(vec![270, 271]));
+        assert_eq!(kept_core(&[], &[]), None);
+    }
+
+    /// This PC's sets are read whole, each id once, and whatever core it
+    /// keeps is two processors at most, all of group 0.
+    #[test]
+    fn reads_this_pcs_sets() {
+        let sets = cpu_set_list().unwrap();
+        assert_eq!(sets.len(), core_layout().unwrap().logical);
+        let mut ids: Vec<u32> = sets.iter().map(|set| set.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), sets.len());
+        if let Some(kept) = kept_core(&sets, &fast_sets().unwrap()) {
+            assert!(!kept.is_empty() && kept.len() <= 2, "{kept:?}");
+            assert!(
+                kept.iter()
+                    .all(|id| sets.iter().any(|set| set.id == *id && set.group == 0))
+            );
+        }
+    }
+
+    /// A thread kept to one processor's set reads that set back, reads
+    /// none once let go, and its wake boosts can be turned off and on; its
+    /// id is known by its handle, and where it runs is a processor of the
+    /// PC's.
+    #[test]
+    fn keeps_a_thread_and_its_boosts() {
+        std::thread::spawn(|| {
+            let sets = cpu_set_list().unwrap();
+            let last = *sets.iter().rfind(|set| set.group == 0).unwrap();
+            keep_current_thread_on(&[last.id]).unwrap();
+            assert_eq!(current_thread_sets().unwrap(), [last.id]);
+            let (group, logical) = current_processor();
+            assert!(
+                sets.iter()
+                    .any(|set| set.group == group && set.logical == logical)
+            );
+            keep_current_thread_on(&[]).unwrap();
+            assert_eq!(current_thread_sets().unwrap(), [] as [u32; 0]);
+            let thread = unsafe { windows::Win32::System::Threading::GetCurrentThread() };
+            assert_eq!(thread_id(thread), current_thread_id());
+            set_thread_boosts(thread, false).unwrap();
+            assert_eq!(thread_boosts(thread), Some(false));
+            set_thread_boosts(thread, true).unwrap();
+            assert_eq!(thread_boosts(thread), Some(true));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// `threads` new threads, each keeping to the sets `keep` unless it is
+    /// empty, that meet at `go` and then spin for 300 ms: each gives the
+    /// logical processors of group 0 it ran on.
+    fn ran_on(
+        threads: usize,
+        keep: &'static [u32],
+        go: &'static std::sync::Barrier,
+    ) -> Vec<std::thread::JoinHandle<Vec<u8>>> {
+        (0..threads)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    if !keep.is_empty() {
+                        keep_current_thread_on(keep).unwrap();
+                    }
+                    go.wait();
+                    let began = std::time::Instant::now();
+                    let mut seen = Vec::new();
+                    while began.elapsed() < std::time::Duration::from_millis(300) {
+                        let (group, logical) = current_processor();
+                        if group == 0 {
+                            seen.push(logical);
+                        }
+                        for _ in 0..256 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    seen
+                })
+            })
+            .collect()
+    }
+
+    /// The child of [`threads_keep_to_the_process_default`], run only with
+    /// `RAVANA_TEST_DEFAULT_SETS=1`, as the default is the whole process's:
+    /// with group 0's last core left out of the default, threads keeping to
+    /// no sets of their own, one started before the default was set among
+    /// them, never run there, and a thread keeping to that core's sets runs
+    /// there; the default is cleared at the end.
+    #[test]
+    fn default_sets_child() {
+        if std::env::var("RAVANA_TEST_DEFAULT_SETS").as_deref() != Ok("1") {
+            return;
+        }
+        let sets = cpu_set_list().unwrap();
+        let group: Vec<CpuSet> = sets.into_iter().filter(|set| set.group == 0).collect();
+        let first = group.iter().find(|set| set.logical == 0).unwrap().core;
+        let last = group.iter().map(|set| set.core).max().unwrap();
+        if last == first {
+            return;
+        }
+        let kept: &'static [u32] = Box::leak(
+            group
+                .iter()
+                .filter(|set| set.core == last)
+                .map(|set| set.id)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let kept_logical: Vec<u8> = group
+            .iter()
+            .filter(|set| set.core == last)
+            .map(|set| set.logical)
+            .collect();
+        let mut rest: Vec<u32> = group
+            .iter()
+            .map(|set| set.id)
+            .filter(|id| !kept.contains(id))
+            .collect();
+        rest.sort_unstable();
+        let go: &'static std::sync::Barrier = Box::leak(Box::new(std::sync::Barrier::new(6)));
+        let before = ran_on(1, &[], go);
+        crate::process::set_default_sets(&rest).unwrap();
+        let mut asked = crate::process::default_sets().unwrap();
+        asked.sort_unstable();
+        assert_eq!(asked, rest);
+        let after = ran_on(3, &[], go);
+        let holder = ran_on(1, kept, go);
+        go.wait();
+        for thread in before.into_iter().chain(after) {
+            let seen = thread.join().unwrap();
+            assert_ne!(seen, [] as [u8; 0]);
+            assert!(
+                seen.iter().all(|logical| !kept_logical.contains(logical)),
+                "{seen:?}"
+            );
+        }
+        let held = holder.into_iter().next().unwrap().join().unwrap();
+        let there = held
+            .iter()
+            .filter(|logical| kept_logical.contains(logical))
+            .count();
+        assert!(there * 10 >= held.len() * 9, "{there} of {}", held.len());
+        crate::process::set_default_sets(&[]).unwrap();
+        assert_eq!(crate::process::default_sets().unwrap(), [] as [u32; 0]);
+    }
+
+    /// The process's default CPU sets hold every thread of it that keeps to
+    /// none of its own, those started before among them, and leave a thread
+    /// keeping to its own alone; run in a child of its own, ended after
+    /// 30 s if it hangs.
+    #[test]
+    fn threads_keep_to_the_process_default() {
+        let program = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(program)
+            .args([
+                "cpu::tests::default_sets_child",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env("RAVANA_TEST_DEFAULT_SETS", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let began = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if began.elapsed() > std::time::Duration::from_secs(30) {
+                let _ = child.kill();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(status.is_some_and(|status| status.success()), "{status:?}");
+    }
 
     /// The cores sharing the largest last-level cache are told apart only
     /// where the caches differ in size: a die of extra cache beside a plain
