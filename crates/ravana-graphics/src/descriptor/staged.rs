@@ -14,7 +14,11 @@
 //! record's shard. With `RAVANA_STAGED_BY_REGION`, on unless 0, a
 //! view of title memory or constants stands while no move of the memory
 //! table's answers came over its own memory; without it, any move of the
-//! answers ends it. With `RAVANA_STAGED_MIRRORED`, on unless 0, a list also
+//! answers ends it. With `RAVANA_STAGED_STOOD`, on unless 0, such a view
+//! found standing by its regions keeps the answers it stood at, and a find
+//! at those answers takes it as standing with no look at its regions,
+//! which for a view of a large buffer are hundreds. With
+//! `RAVANA_STAGED_MIRRORED`, on unless 0, a list also
 //! names a record's staged view for a slot the card's heap mirrors when
 //! that slot's card view was made from another record, so the draw does
 //! not make the slot again. With `RAVANA_STAGED_READY=1`, off by default, a list
@@ -87,6 +91,18 @@ thread_local! {
 )]
 static BY_REGION: Flag = Flag::new("RAVANA_STAGED_BY_REGION", Rule::OnUnlessZero);
 
+/// Whether a staged view found standing by its regions keeps the answers it
+/// stood at, so a find at those answers looks at no region:
+/// `RAVANA_STAGED_STOOD`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests keep the answers views stood at only as each test says"
+    )
+)]
+static STOOD: Flag = Flag::new("RAVANA_STAGED_STOOD", Rule::OnUnlessZero);
+
 /// Whether a list names a record's staged view for a mirrored slot whose
 /// card view was made from another record: `RAVANA_STAGED_MIRRORED`, on
 /// unless 0.
@@ -127,6 +143,8 @@ thread_local! {
     pub(crate) static CHECK_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the tests take [`by_region`] to say on their thread.
     pub(crate) static BY_REGION_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the tests take [`stood_kept`] to say on their thread.
+    pub(crate) static STOOD_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// What the tests take [`mirrored`] to say on their thread.
     pub(crate) static MIRRORED_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the tests on this thread look views up through the front.
@@ -220,6 +238,20 @@ pub fn by_region() -> bool {
     }
 }
 
+/// Whether a staged view found standing by its regions keeps the answers it
+/// stood at: `RAVANA_STAGED_STOOD`, on unless 0. In tests, the test thread
+/// decides.
+pub fn stood_kept() -> bool {
+    #[cfg(test)]
+    {
+        STOOD_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        STOOD.on()
+    }
+}
+
 /// Whether a list names a record's staged view for a mirrored slot whose
 /// card view was made from another record: `RAVANA_STAGED_MIRRORED`, on
 /// unless 0. In tests, the test thread decides.
@@ -254,14 +286,15 @@ pub fn named_for_mirrored() {
     count(FOR_MIRRORED);
 }
 
-/// Whether a staged view showing `held`, made at the table's answers
-/// `made_at` (none for a view of anything but title memory or constants)
-/// over the title memory `span` (address and bytes, none for 0 bytes),
-/// stands with the answers at `answers`. What it shows must still be there,
-/// and its copy of title memory must still answer for its memory: the
-/// answers are the ones it was made at, or, with [`by_region`], no move
-/// came over its own memory since. A view that stands no more is counted
-/// by why.
+/// Whether a staged view showing `held`, known to stand at the table's
+/// answers `made_at`, those it was made at or with `RAVANA_STAGED_STOOD`
+/// the latest it was found standing at (none for a view of anything but
+/// title memory or constants), over the title memory `span` (address and
+/// bytes, none for 0 bytes), stands with the answers at `answers`. What it
+/// shows must still be there, and its copy of title memory must still
+/// answer for its memory: the answers are the ones it is known to stand
+/// at, or, with [`by_region`], no move came over its own memory since. A
+/// view that stands no more is counted by why.
 pub fn stands(held: Option<&Held>, made_at: Option<u64>, answers: u64, span: (u64, u64)) -> bool {
     let Some(why) = stale_reason(held, made_at, answers, span) else {
         return true;
@@ -270,9 +303,9 @@ pub fn stands(held: Option<&Held>, made_at: Option<u64>, answers: u64, span: (u6
     false
 }
 
-/// Why a staged view showing `held`, made at the table's answers `made_at`
-/// over the title memory `span`, stands no more with the answers at
-/// `answers`, as [`stands`] judges it, by the count of the reason; none
+/// Why a staged view showing `held`, known to stand at the table's answers
+/// `made_at`, over the title memory `span`, stands no more with the answers
+/// at `answers`, as [`stands`] judges it, by the count of the reason; none
 /// while it stands.
 fn stale_reason(
     held: Option<&Held>,
@@ -321,9 +354,10 @@ pub type Made = (Option<Held>, bool, (u64, u64), Option<TitleView>);
 
 /// A staged view: its record, its slot, what it shows, the card address a
 /// constant view reads, for a view of title memory or a constant view the
-/// table's answers it was made at and the title memory it reads, the view
-/// its record names, and the frame a list last asked for it. Read through a
-/// region's front with no lock, so nothing in it changes but its last use.
+/// table's answers it was made at, the latest it was found standing at and
+/// the title memory it reads, the view its record names, and the frame a
+/// list last asked for it. Read through a region's front with no lock, so
+/// nothing in it changes but its last use and the answers it stood at.
 #[derive(Debug)]
 struct Entry {
     /// Its record.
@@ -337,6 +371,10 @@ struct Entry {
     /// The table's answers it was made at, none for a view of anything but
     /// title memory or constants.
     answers: Option<u64>,
+    /// The latest table's answers it was found standing at, no move having
+    /// come over its memory since it was made: those it was made at at
+    /// first.
+    stood: AtomicU64,
     /// The title memory it reads, as address and bytes, 0 bytes for none.
     span: (u64, u64),
     /// The view its record names, as decoded to make it; none for a
@@ -344,6 +382,31 @@ struct Entry {
     view: Option<TitleView>,
     /// The frame a list last asked for it in.
     used: AtomicU64,
+}
+
+impl Entry {
+    /// The table's answers it is known to stand at, none for a view of
+    /// anything but title memory or constants: with `RAVANA_STAGED_STOOD`
+    /// the latest it was found standing at, else those it was made at. No
+    /// move came over its memory between the two, so a move over it after
+    /// either is a move after the one it was made at.
+    fn answers_at(&self) -> Option<u64> {
+        let made = self.answers?;
+        Some(if stood_kept() {
+            made.max(self.stood.load(Ordering::Acquire))
+        } else {
+            made
+        })
+    }
+
+    /// Notes that it was found standing with the table's answers at
+    /// `answers`, read before it was judged, with `RAVANA_STAGED_STOOD`:
+    /// every move up to them was seen against its regions then.
+    fn stood_at(&self, answers: u64) {
+        if self.answers.is_some() && stood_kept() && self.stood.load(Ordering::Relaxed) < answers {
+            self.stood.fetch_max(answers, Ordering::Release);
+        }
+    }
 }
 
 /// A staged view a list found in its region's front to ready its record
@@ -760,8 +823,9 @@ impl Region {
     /// table's answers at `answers`, a constant view reading card address
     /// `at` (0 for any other view): the one that stands, where one made at
     /// that address does and what it shows stands (`stands` says so of what
-    /// it holds, given the answers it was made at and the title memory it
-    /// reads); else made by `make` into a free slot and kept where it may
+    /// it holds, given the answers it is known to stand at and the title
+    /// memory it reads), noted as standing at `answers`, read before; else
+    /// made by `make` into a free slot and kept where it may
     /// be. Nothing is locked while `make` makes, as making a view may end
     /// others: two lists making the same record at once each name their own
     /// slot, the one not kept ending at once to wait for the list that named
@@ -792,7 +856,8 @@ impl Region {
         };
         let judged = match unsafe { seen.as_ref() } {
             Some(entry) if entry.key == key && entry.at == at => {
-                if stands(entry.held.as_ref(), entry.answers, entry.span) {
+                if stands(entry.held.as_ref(), entry.answers_at(), entry.span) {
+                    entry.stood_at(answers);
                     touch(&entry.used, frame);
                     count(FOUND);
                     return Some(entry.slot);
@@ -809,8 +874,9 @@ impl Region {
                     let judged_here = std::ptr::eq(Arc::as_ptr(entry), judged);
                     if !moved
                         && !judged_here
-                        && stands(entry.held.as_ref(), entry.answers, entry.span)
+                        && stands(entry.held.as_ref(), entry.answers_at(), entry.span)
                     {
+                        entry.stood_at(answers);
                         touch(&entry.used, frame);
                         count(FOUND);
                         place.store(Arc::as_ptr(entry).cast_mut(), Ordering::Release);
@@ -842,6 +908,7 @@ impl Region {
             at,
             held,
             answers,
+            stood: AtomicU64::new(answers.unwrap_or(0)),
             span,
             view,
             used: AtomicU64::new(frame),
@@ -910,9 +977,10 @@ impl Region {
             return None;
         }
         let view = entry.view.as_ref()?;
-        if stale_reason(entry.held.as_ref(), entry.answers, answers, entry.span).is_some() {
+        if stale_reason(entry.held.as_ref(), entry.answers_at(), answers, entry.span).is_some() {
             return None;
         }
+        entry.stood_at(answers);
         count(READIED);
         Some(Kept {
             view: std::ptr::NonNull::from(view),
@@ -1091,7 +1159,7 @@ fn speak(frames: u64, _long: bool) {
         ("holding", ENDED_HOLDING),
         ("raced", ENDED_RACED),
     ]);
-    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), by_region = by_region(), mirrored = mirrored(), ready = ready_kept(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, and the records readied from their staged views (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY)");
+    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, and the records readied from their staged views (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY)");
 }
 
 #[cfg(test)]

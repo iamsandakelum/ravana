@@ -20,9 +20,12 @@
 //! memory the change touches, by a hash of the region into 65,536 places;
 //! a buffer object made or forgotten moves it over its memory and up to
 //! the end of any object holding its start that lookups look back over
-//! with it, a change of the fed heap moves it everywhere. The moves over
-//! ranges are kept too, the newest 4,096, for a reader that looks again
-//! only where answers moved. An answer kept since a
+//! with it, a change of the fed heap moves it everywhere. A move is kept
+//! against its regions before the count takes its value, so a reader that
+//! sees the count at a value sees every move up to it, and an answer found
+//! standing by its regions at that value may be kept from it on. The moves
+//! over ranges are kept too, the newest 4,096, for a reader that looks
+//! again only where answers moved. An answer kept since a
 //! count stands while it stands, and with `RAVANA_ANSWERS_BY_REGION=1`
 //! while no move came over the regions of its own memory; a line a second
 //! tells the answers kept by their regions alone and, with
@@ -141,12 +144,15 @@ fn regions(start: u64, length: u64) -> (u64, u64) {
 static MOVES_EVERYWHERE: AtomicU64 = AtomicU64::new(0);
 
 /// Notes that what [`find`] answers may have changed anywhere, right after
-/// the change is seen, which it orders before itself; counted.
+/// the change is seen, which it orders before itself; counted. The move
+/// over all memory is kept before the count takes its value, so a reader
+/// that sees the count at a value sees every move up to it.
 pub fn answers_moved() {
     let _moves = moves();
-    let moved = ANSWERS.fetch_add(1, Ordering::AcqRel) + 1;
+    let moved = ANSWERS.load(Ordering::Acquire) + 1;
     EVERYWHERE.fetch_max(moved, Ordering::Release);
     MOVES_EVERYWHERE.fetch_add(1, Ordering::Relaxed);
+    ANSWERS.store(moved, Ordering::Release);
 }
 
 /// The moves of the answers over all memory since the last take, those
@@ -159,14 +165,17 @@ pub fn moves_everywhere() -> u64 {
 /// within `[start, start + length)` alone, right after the change is
 /// seen: a move of the answers, kept against each region the range
 /// touches and among the moves over ranges, or everywhere for a range over
-/// more than `MOST_REGIONS` (4096).
+/// more than `MOST_REGIONS` (4096). The move is kept before the count
+/// takes its value, so a reader that sees the count at a value sees every
+/// move up to it against its regions.
 pub fn answers_moved_over(start: u64, length: u64) {
     let mut kept = moves();
-    let moved = ANSWERS.fetch_add(1, Ordering::AcqRel) + 1;
+    let moved = ANSWERS.load(Ordering::Acquire) + 1;
     let (first, last) = regions(start, length);
     if last - first >= MOST_REGIONS {
         EVERYWHERE.fetch_max(moved, Ordering::Release);
         MOVES_EVERYWHERE.fetch_add(1, Ordering::Relaxed);
+        ANSWERS.store(moved, Ordering::Release);
         return;
     }
     for region in first..=last {
@@ -178,6 +187,7 @@ pub fn answers_moved_over(start: u64, length: u64) {
     {
         kept.lost = kept.lost.max(oldest);
     }
+    ANSWERS.store(moved, Ordering::Release);
 }
 
 /// The ranges of title memory the answers moved over since the move whose
