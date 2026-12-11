@@ -22,10 +22,10 @@ const ROUNDS: usize = 101;
 const PASSES: usize = 2_000;
 
 /// The table's slots, as many as a large table holds.
-const SLOTS: usize = 64;
+pub(crate) const SLOTS: usize = 64;
 
 /// The bytes between two slots of a title heap.
-const SLOT_BYTES: usize = 32;
+pub(crate) const SLOT_BYTES: usize = 32;
 
 /// How many binds of the table one readied round times. Each follows a
 /// texture state change.
@@ -83,7 +83,7 @@ pub(crate) fn run() {
 /// A table of [`SLOTS`] slots, each holding a view record. One slot in four
 /// holds a constant view and one in four a placed buffer view. The rest
 /// hold shader views of buffer objects, entered in the view table.
-fn filled_slots() -> Vec<u8> {
+pub(crate) fn filled_slots() -> Vec<u8> {
     let mut slots = vec![0_u8; SLOTS * SLOT_BYTES];
     for slot in 0..SLOTS {
         let number = u32::try_from(slot).unwrap_or(0);
@@ -146,7 +146,7 @@ fn twice_decoded(handles: &[usize]) -> Duration {
 /// Times [`PASSES`] passes over the entries at `handles` the new way. Each
 /// record is read once. Constant views are recognised from the words, and
 /// other views are decoded once.
-fn once_decoded(handles: &[usize]) -> Duration {
+pub(crate) fn once_decoded(handles: &[usize]) -> Duration {
     let began = Instant::now();
     for _ in 0..PASSES {
         for &handle in handles {

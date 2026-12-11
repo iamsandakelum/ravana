@@ -21,7 +21,9 @@
 //! baseline run's by the rules of plan 3.3; `ravana-bench frames`, the
 //! measure window of a scene's runs as rows of plan 3.4's table;
 //! `ravana-bench flicker`, how much a burst of frames kept in a row
-//! changes from frame to frame along its edges;
+//! changes from frame to frame along its edges; `ravana-bench cores`, how
+//! fast a thread works on each kind of core, alone and beside other work,
+//! and how soon a thread held to a core of its own runs once woken;
 //! `ravana-bench join`, the spec build's cached programs beside this
 //! translator's, for gate M1; `ravana-bench count`, both sides' DXIL
 //! instruction counts for gate M1; `ravana-bench compare <game folder>
@@ -40,6 +42,7 @@
 mod binds;
 mod card_memory;
 mod compare;
+mod cores;
 mod corpus;
 mod count;
 mod exact;
@@ -83,6 +86,7 @@ fn main() -> ExitCode {
         Some("memory") if args.get(1).map(String::as_str) == Some("frame") => tracking::run(),
         Some("memory") => memory::run(),
         Some("guards") => guards::run(),
+        Some("cores") => cores::run(),
         Some("binds") => {
             binds::run();
             Ok(())
@@ -113,7 +117,7 @@ fn main() -> ExitCode {
         Some("shot") => outside::shot(&args[1..]),
         _ => {
             eprintln!(
-                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench corpus <game folder> [reference cache | --exact <folder>] [--capped [--reports] [--events]] | ravana-bench lift <game folder> | ravana-bench fuzz <game folder> | ravana-bench probe <folder> | ravana-bench shots <kind> <baseline folder> <candidate folder> [options] | ravana-bench frames --window <from>-<to> <run folder>... | ravana-bench flicker <folder>... [--area x,y,width,height] | ravana-bench join <game folder> <spec cache folder> <out.csv> <spec log>... | ravana-bench count <game folder> <spec cache folder> <out folder> <spec log>... [--heavy <ranking>] | ravana-bench sample <out.csv> <seconds> <stop file> <ids file> | ravana-bench shot <out.png> <Windows process id>"
+                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench cores | ravana-bench corpus <game folder> [reference cache | --exact <folder>] [--capped [--reports] [--events]] | ravana-bench lift <game folder> | ravana-bench fuzz <game folder> | ravana-bench probe <folder> | ravana-bench shots <kind> <baseline folder> <candidate folder> [options] | ravana-bench frames --window <from>-<to> <run folder>... | ravana-bench flicker <folder>... [--area x,y,width,height] | ravana-bench join <game folder> <spec cache folder> <out.csv> <spec log>... | ravana-bench count <game folder> <spec cache folder> <out folder> <spec log>... [--heavy <ranking>] | ravana-bench sample <out.csv> <seconds> <stop file> <ids file> | ravana-bench shot <out.png> <Windows process id>"
             );
             return ExitCode::FAILURE;
         }
