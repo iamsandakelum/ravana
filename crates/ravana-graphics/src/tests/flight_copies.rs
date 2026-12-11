@@ -1,10 +1,10 @@
 //! Spec 03 3.10 with `RAVANA_FETCH_WITH_FLIGHT`, on the card: what a
 //! flight's program stores into ranges it declares of a copy with a card
 //! side reaches title memory byte for byte alike whether its landing
-//! merges it from the copies its compare's list made or fetches it; a
-//! batch with one plan to fetch fetches nothing, while one with two plans
-//! to fetch, or one whose plan declares more than such copies take,
-//! fetches as before.
+//! merges it from the copies its compare's list made or fetches it with
+//! the switch at 0; a batch with one plan to fetch fetches nothing, while
+//! one with two plans to fetch, or one whose plan declares more than such
+//! copies take, fetches as before.
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_FENCE_FLAG_NONE, D3D12_SHADER_BYTECODE, ID3D12Fence,
@@ -107,12 +107,19 @@ const BATCHES: [&[&[Write]]; 4] = [
     &[&[((0, 0x18_0000), (0x14_0000, 64, 0x5000))]],
 ];
 
-/// The fetches each batch makes and the landings merged from copies made
-/// with flights, with those copies and without.
-const MADE: [[(u64, u64); 4]; 2] = [
-    [(1, 0), (1, 0), (1, 0), (1, 0)],
-    [(0, 1), (1, 0), (0, 1), (1, 0)],
+/// What each batch makes, as [`Made`] says, with the switch at 0 and on:
+/// on, each flight with something to fetch copies in a queue call of its
+/// own, as no read-back objects' copies go behind it, save the one past
+/// the copies' most.
+const MADE: [[Made; 4]; 2] = [
+    [(1, 0, 0, 0), (1, 0, 0, 0), (1, 0, 0, 0), (1, 0, 0, 0)],
+    [(0, 1, 1, 1), (1, 0, 1, 2), (0, 1, 1, 1), (1, 0, 1, 0)],
 ];
+
+/// Of a batch: the fetches made, the landings merged from copies made
+/// with flights, the batches the relay counted for those copies and the
+/// queue calls those copies took of their own.
+type Made = (u64, u64, u64, u64);
 
 /// Sends one flight over `copy`, from title address `start`, each of
 /// `writes` declared and stored by `program`.
@@ -161,23 +168,24 @@ impl Held {
     }
 }
 
-/// What the batches left: the title memory, and for each batch the
-/// fetches it made and the landings merged from copies made with flights.
-type Landed = (Vec<u8>, Vec<(u64, u64)>);
+/// What the batches left: the title memory, and what each batch made.
+type Landed = (Vec<u8>, Vec<Made>);
 
-/// The fetches made so far and the landings merged from copies made with
-/// flights.
-fn counts() -> (u64, u64) {
+/// What the batches made so far, as [`Made`] says.
+fn counts() -> Made {
+    let (batches, own_calls) = crate::memory::back::with_flight_counted();
     (
         crate::memory::back::fetches(),
         crate::memory::back::from_flights(),
+        batches,
+        own_calls,
     )
 }
 
 /// Lands [`BATCHES`] over a title buffer of 2 MiB of its own, registered
-/// as the buffer object `object`, with copies with flights `on` or not:
-/// the title memory left and, for each batch, the fetches it made and the
-/// landings merged from copies; none where the copy has no card side.
+/// as the buffer object `object`, with `RAVANA_FETCH_WITH_FLIGHT` `on` or
+/// at 0 for every thread, the relay's among them: the title memory left
+/// and what each batch made; none where the copy has no card side.
 fn landed(host: &Host, program: &Writer, on: bool, object: usize) -> Option<Landed> {
     let length = 2_usize << 20;
     let title = vec![0x5A_u8; length];
@@ -207,7 +215,12 @@ fn landed(host: &Host, program: &Writer, on: bool, object: usize) -> Option<Land
             held.land(host);
         }
         let after = counts();
-        made.push((after.0 - before.0, after.1 - before.1));
+        made.push((
+            after.0 - before.0,
+            after.1 - before.1,
+            after.2 - before.2,
+            after.3 - before.3,
+        ));
     }
     crate::memory::back::force_with_flight(None);
     let left = title.clone();
@@ -225,12 +238,13 @@ fn stored((at, count, word): (u32, u32, u32)) -> (usize, Vec<u8>) {
 }
 
 /// On the card with flights on for this thread: the batches land with
-/// copies with flights and without, over title buffers of their own. Title
-/// memory is left byte for byte alike, each program's dwords in it and the
-/// title's bytes beside them; with the copies the batches with one plan to
-/// fetch fetch nothing and merge from the copies, while the batch with two
-/// plans to fetch and the plan past the copies' most fetch once, as every
-/// batch does without them.
+/// `RAVANA_FETCH_WITH_FLIGHT` at 0 and on, over title buffers of their own.
+/// Title memory is left byte for byte alike, each program's dwords in it
+/// and the title's bytes beside them; with the switch on the batches with
+/// one plan to fetch fetch nothing and merge from the copies, while the
+/// batch with two plans to fetch and the plan past the copies' most fetch
+/// once, as every batch does at 0, where the relay counts no batch and no
+/// copies take a queue call.
 #[test]
 fn landings_merge_from_copies_with_flights_alike() {
     let _turn = super::host::CARD
@@ -253,7 +267,7 @@ fn landings_merge_from_copies_with_flights_alike() {
     let (Some((left_without, made_without)), Some((left_with, made_with))) = (without, with) else {
         return;
     };
-    assert_eq!(made_without, MADE[0], "without copies every batch fetches");
+    assert_eq!(made_without, MADE[0], "at 0 every batch fetches, uncounted");
     assert_eq!(made_with, MADE[1], "with copies, one plan to fetch merges");
     let differing: Vec<(usize, u8, u8)> = left_with
         .iter()

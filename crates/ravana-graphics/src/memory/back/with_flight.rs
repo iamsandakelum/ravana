@@ -1,8 +1,11 @@
 //! What a submission's shaders wrote, copied with its flight,
-//! `RAVANA_FETCH_WITH_FLIGHT`: a list of its own, in a queue call of its
-//! own behind a submission's lists, copies every range they declare
-//! written of a copy with a card side into read-back memory of the plan's
-//! own, so the copies hold what the card held right behind those lists. A
+//! `RAVANA_FETCH_WITH_FLIGHT`: a list of its own, in a queue call behind a
+//! submission's lists, of its own unless the read-back objects' copies
+//! make one there, copies every range they declare written of a copy with
+//! a card side into read-back memory of the plan's own, so the copies hold
+//! what the card held right behind those lists, every byte declared,
+//! whatever the compare finds; the line a second counts the bytes and the
+//! calls the copies took of their own. A
 //! landing whose batch holds that plan alone among those with pieces to
 //! fetch takes the pieces its compare flagged from there, merged by spec
 //! 01 3.13's rules behind that plan's own last send, in place of a fetch
@@ -36,24 +39,23 @@ use crate::output::costs::{self, Cost};
 /// the landing: `RAVANA_FETCH_WITH_FLIGHT`, on unless 0.
 static WITH_FLIGHT: Flag = Flag::new("RAVANA_FETCH_WITH_FLIGHT", Rule::OnUnlessZero);
 
+/// A test's word on copies with flights, for every thread, as the relay
+/// that lands them reads it too: 0 as the switch says, 1 none, 2 copied.
 #[cfg(test)]
-thread_local! {
-    /// A test's word, for its own thread alone, on copies with flights: 0
-    /// as the switch says, 1 none, 2 copied.
-    static FORCED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-}
+static FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Has the compare lists of the calling test's thread copy with their
-/// flights or not, whatever the switch says; none goes back to it.
+/// Has compare lists copy with their flights, and the relay land from
+/// those copies, or neither, whatever the switch says; none goes back to
+/// it.
 #[cfg(test)]
 pub(super) fn force(on: Option<bool>) {
-    FORCED.set(on.map_or(0, |on| 1 + u8::from(on)));
+    FORCED.store(on.map_or(0, |on| 1 + u8::from(on)), Ordering::SeqCst);
 }
 
 /// Whether compare lists copy with their flights.
 fn on() -> bool {
     #[cfg(test)]
-    if let Some(forced) = FORCED.get().checked_sub(1) {
+    if let Some(forced) = FORCED.load(Ordering::SeqCst).checked_sub(1) {
         return forced == 1;
     }
     WITH_FLIGHT.on()
@@ -159,6 +161,23 @@ fn take(host: &Host, bytes: u64) -> Option<Area> {
         pool().alive -= wanted;
     }
     made.map(|buffer| Area { buffer, size })
+}
+
+/// Lets go of every buffer the pool keeps, for a test that takes from an
+/// empty pool; those given out stay theirs.
+#[cfg(test)]
+fn let_go_kept() {
+    let mut locked = pool();
+    let held = &mut *locked;
+    let mut freed = Vec::new();
+    for (size, kept) in held.kept.iter_mut().enumerate() {
+        while let Some(buffer) = kept.pop() {
+            held.alive -= LEAST << size;
+            freed.push(buffer);
+        }
+    }
+    drop(locked);
+    drop(freed);
 }
 
 /// A range a plan declared written of a copy with a card side, copied
@@ -329,8 +348,15 @@ const FETCHING: usize = 11;
 /// were recorded.
 const OVER_FETCHED: usize = 12;
 
+/// Queue calls copies with flights took of their own, as no read-back
+/// objects' copies went behind their submission.
+const OWN_CALLS: usize = 13;
+
+/// Queue calls they shared with read-back objects' copies.
+const SHARED_CALLS: usize = 14;
+
 /// How many counts there are.
-const KINDS: usize = 13;
+const KINDS: usize = 15;
 
 /// The counts since the last line.
 static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
@@ -348,6 +374,23 @@ fn tally(kind: usize, amount: u64) {
 /// Landings merged from their flights' copies so far.
 pub(super) fn merged() -> u64 {
     MERGED_ALL.load(Ordering::Relaxed)
+}
+
+/// Counts a queue call carrying a submission's copies with its flight:
+/// `alone`, a call of their own, else one read-back objects' copies share.
+pub(super) fn queued(alone: bool) {
+    tally(if alone { OWN_CALLS } else { SHARED_CALLS }, 1);
+}
+
+/// The batches the relay landed with plans while the switch was on, and
+/// the queue calls copies with flights took of their own, since the last
+/// line; the meter speaks in no test unless one asks.
+#[cfg(test)]
+pub(super) fn counted() -> (u64, u64) {
+    (
+        COUNTS[BATCHES].load(Ordering::Relaxed),
+        COUNTS[OWN_CALLS].load(Ordering::Relaxed),
+    )
 }
 
 /// Lands a batch's parts to bring back, `cut`, from the copies of its one
@@ -429,8 +472,11 @@ fn per(count: u64, of: u64) -> String {
 /// frame of `frames`: those merging from their flights' copies and those
 /// fetching, with why they fetched; the plans and the plans with pieces to
 /// fetch a batch; the kilobytes copied with flights and those merged; the
-/// plans that copied nothing for their size or for want of a buffer; and
-/// the merges over a card side a landing's fetch read meanwhile.
+/// plans that copied nothing for their size or for want of a buffer; the
+/// merges over a card side a landing's fetch read meanwhile; and what the
+/// copies cost the queue: the calls they took of their own, each one more
+/// point where the card finishes a submission's lists before it goes on,
+/// and those they shared with read-back objects' copies.
 pub(super) fn speak(frames: u64) {
     let counts = COUNTS
         .each_ref()
@@ -441,7 +487,7 @@ pub(super) fn speak(frames: u64) {
     let a_frame = |kind: usize| per(counts[kind], frames);
     let a_batch = |kind: usize| per(counts[kind], counts[BATCHES]);
     let kilobytes = |kind: usize| per(counts[kind], frames.max(1) << 10);
-    tracing::info!(target: "d3d12", merged = a_frame(MERGED), fetched = a_frame(FETCHED), several = a_frame(SEVERAL), uncopied = a_frame(UNCOPIED), missing = a_frame(MISSING), plans_a_batch = a_batch(PLANS), fetching_a_batch = a_batch(FETCHING), copied_kb = kilobytes(COPIED), merged_kb = kilobytes(MERGED_BYTES), too_large = a_frame(LARGE), no_room = a_frame(NO_ROOM), over_fetched = a_frame(OVER_FETCHED), "landings bringing shader writes back, a frame (RAVANA_FETCH_WITH_FLIGHT): merged from their flights' own copies and fetched, the fetched for several plans to fetch, for copies not made or a part outside them, the plans and the plans to fetch a batch, the kilobytes copied with flights and merged from them, the plans copying nothing for their size or for want of a buffer, and the merges over a card side a landing's fetch read since");
+    tracing::info!(target: "d3d12", merged = a_frame(MERGED), fetched = a_frame(FETCHED), several = a_frame(SEVERAL), uncopied = a_frame(UNCOPIED), missing = a_frame(MISSING), plans_a_batch = a_batch(PLANS), fetching_a_batch = a_batch(FETCHING), copied_kb = kilobytes(COPIED), merged_kb = kilobytes(MERGED_BYTES), too_large = a_frame(LARGE), no_room = a_frame(NO_ROOM), over_fetched = a_frame(OVER_FETCHED), own_calls = a_frame(OWN_CALLS), shared_calls = a_frame(SHARED_CALLS), "landings bringing shader writes back, a frame (RAVANA_FETCH_WITH_FLIGHT): merged from their flights' own copies and fetched, the fetched for several plans to fetch, for copies not made or a part outside them, the plans and the plans to fetch a batch, the kilobytes copied with flights and merged from them, the plans copying nothing for their size or for want of a buffer, the merges over a card side a landing's fetch read since, and the queue calls the copies took of their own and those they shared with read-back objects' copies");
 }
 
 #[cfg(test)]

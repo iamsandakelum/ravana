@@ -853,6 +853,15 @@ pub fn copies_list(host: &Host, plan: &mut Plan) -> Option<ID3D12CommandList> {
     command
 }
 
+/// Counts the queue call carrying a submission's copies with its flight,
+/// `RAVANA_FETCH_WITH_FLIGHT`: `alone`, a call of their own, one more on
+/// the queue and one more point where the card finishes the submission's
+/// lists before it goes on, as no read-back objects' copies go behind
+/// them; else the call those copies make anyway.
+pub fn copies_queued(alone: bool) {
+    with_flight::queued(alone);
+}
+
 /// Each piece of `run`, a first piece and a count, of `copy`.
 fn whole_run(
     copy: &Arc<Copy>,
@@ -1049,12 +1058,20 @@ pub fn from_flights() -> u64 {
     with_flight::merged()
 }
 
-/// Has the compare lists of the calling test's thread copy what their
-/// submissions declared written with the flight or not, whatever
-/// `RAVANA_FETCH_WITH_FLIGHT` says; none goes back to it.
+/// Has compare lists copy what their submissions declared written with the
+/// flight, and the relay land from those copies, or neither, on every
+/// thread, whatever `RAVANA_FETCH_WITH_FLIGHT` says; none goes back to it.
 #[cfg(test)]
 pub fn force_with_flight(on: Option<bool>) {
     with_flight::force(on);
+}
+
+/// Since the last meter second: the batches the relay landed with plans
+/// while copies with flights were on, and the queue calls those copies
+/// took of their own.
+#[cfg(test)]
+pub fn with_flight_counted() -> (u64, u64) {
+    with_flight::counted()
 }
 
 /// Merges into title memory what shaders changed in the range of `copy`

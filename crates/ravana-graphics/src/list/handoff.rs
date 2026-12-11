@@ -1754,6 +1754,7 @@ fn queue_stamped(
         behind_lists.push(list.command_list());
     }
     if copies.is_some() {
+        crate::memory::back::copies_queued(behind_lists.is_empty());
         behind_lists.push(copies);
     }
     if !behind_lists.is_empty() {
