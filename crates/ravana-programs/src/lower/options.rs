@@ -3,6 +3,7 @@
 //! the driver lowers a console wave of 64 lanes in.
 
 use crate::emit::switches::{GroupSync, LoopLimit, Optimisation};
+use crate::lift::SeeThrough;
 use crate::native::ColourExports;
 
 /// The float forms a host's own operations can stand for, one bit each.
@@ -296,6 +297,10 @@ pub struct LowerSwitches {
     /// candidates not opaque hang the card in play take every triangle
     /// as opaque.
     pub opaque_rays: bool,
+    /// The programs among those whose walks with a body skip the
+    /// triangles not opaque instead, so see-through surfaces stop none
+    /// of their rays.
+    pub see_through: SeeThrough,
     /// What the title's ray-tracing node tests find: missed while its
     /// structure builder does not run, as its structures are then never
     /// built, a program of shadow rays meeting a stand-in occluder.
@@ -339,6 +344,7 @@ impl Default for LowerSwitches {
             quad_mask: None,
             colour_exports: ColourExports::default(),
             opaque_rays: true,
+            see_through: SeeThrough::default(),
             node_tests: NodeTests::Missed,
             amd: AmdForms::ALL,
         }

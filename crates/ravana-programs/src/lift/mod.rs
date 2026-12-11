@@ -597,20 +597,77 @@ fn program_views(walks: &[Walk]) -> Vec<u32> {
     views
 }
 
+/// The programs, among those whose queries take every triangle as opaque,
+/// whose walks with a body skip the triangles not opaque instead, one bit
+/// each by the program's place in the lift's list of those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SeeThrough(u32);
+
+const _: () = assert!(table::OPAQUE.len() <= u32::BITS as usize);
+
+impl SeeThrough {
+    /// None of them.
+    pub const NONE: Self = Self(0);
+
+    /// The programs of `keys` among those whose queries take every
+    /// triangle as opaque; other keys left out.
+    pub fn of(keys: impl IntoIterator<Item = u64>) -> Self {
+        Self(keys.into_iter().fold(0, |bits, key| {
+            table::OPAQUE
+                .iter()
+                .position(|&listed| listed == key)
+                .map_or(bits, |place| bits | (1 << place))
+        }))
+    }
+
+    /// The setting `text` makes: unset, the grid gather that lights
+    /// see-through surfaces and the reflections' two traced V-buffers; else
+    /// the keys it lists, 16 hex digits each, commas between, spaces around
+    /// each ignored, anything else left out, so none for `0`.
+    pub fn parse(text: Option<&str>) -> Self {
+        text.map_or_else(Self::default, |text| {
+            Self::of(
+                text.split(',')
+                    .map(str::trim)
+                    .filter(|key| key.len() == 16)
+                    .filter_map(|key| u64::from_str_radix(key, 16).ok()),
+            )
+        })
+    }
+
+    /// Whether it holds the program of key `key`.
+    pub fn holds(self, key: u64) -> bool {
+        table::OPAQUE
+            .iter()
+            .position(|&listed| listed == key)
+            .is_some_and(|place| self.0 & (1 << place) != 0)
+    }
+}
+
+impl Default for SeeThrough {
+    fn default() -> Self {
+        Self::of(table::SEE_THROUGH.iter().copied())
+    }
+}
+
 /// The ray flags a query of the walk of ordinal `ordinal`, whose walk's
 /// flags are `flags`, traces with: the walk's, or where `opaque` holds
 /// and its program walks candidates not opaque that hang the card in play
-/// ([`table::OPAQUE`]), every triangle taken as opaque in their place; a
-/// query that culls triangles not opaque keeps its flags, as D3D12 takes
-/// one flag of a triangle's opacity a query.
-pub(crate) fn query_flags(ordinal: u32, flags: u32, opaque: bool) -> u32 {
-    let forced = opaque
-        && flags & CULL_NON_OPAQUE == 0
-        && program_of(ordinal).is_some_and(|listed| table::OPAQUE.contains(&listed.key));
-    if forced {
-        (flags & !FORCE_NON_OPAQUE) | FORCE_OPAQUE
+/// ([`table::OPAQUE`]), every triangle taken as opaque in their place, or
+/// for a walk with a body of a program `see_through` holds, the triangles
+/// not opaque skipped and its culling of faces kept, so its body runs for
+/// no candidate either way; a query that culls triangles not opaque keeps
+/// its flags, as D3D12 takes one flag of a triangle's opacity a query.
+pub(crate) fn query_flags(ordinal: u32, flags: u32, opaque: bool, see_through: SeeThrough) -> u32 {
+    let Some(listed) = program_of(ordinal).filter(|listed| {
+        opaque && flags & CULL_NON_OPAQUE == 0 && table::OPAQUE.contains(&listed.key)
+    }) else {
+        return flags;
+    };
+    if see_through.holds(listed.key) && walk(ordinal).is_some_and(|held| held.body.is_some()) {
+        (flags & !OPACITY) | CULL_NON_OPAQUE
     } else {
-        flags
+        (flags & !FORCE_NON_OPAQUE) | FORCE_OPAQUE
     }
 }
 
@@ -618,8 +675,8 @@ pub(crate) fn query_flags(ordinal: u32, flags: u32, opaque: bool) -> u32 {
 /// are `flags`, is made with: [`query_flags`]'s, without an opacity flag
 /// where the walk takes each lane's flags from a register, as a lane may
 /// name its own.
-pub(crate) fn made_flags(ordinal: u32, flags: u32, opaque: bool) -> u32 {
-    let traced = query_flags(ordinal, flags, opaque);
+pub(crate) fn made_flags(ordinal: u32, flags: u32, opaque: bool, see_through: SeeThrough) -> u32 {
+    let traced = query_flags(ordinal, flags, opaque, see_through);
     if walk(ordinal).is_some_and(|held| held.lane_flags.is_some()) {
         traced & !OPACITY
     } else {
