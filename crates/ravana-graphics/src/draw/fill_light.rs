@@ -55,7 +55,7 @@
 //! awning, the cut took the light the open side before them brings, black
 //! patches like puddles.
 //!
-//! It follows four programs of the title's, known by the length and FNV-1a
+//! It follows six programs of the title's, known by the length and FNV-1a
 //! 64 of names their containers hold: the diffuse resolve; the keeper of the
 //! light visible surfaces send out, after which the frame's light is
 //! sampled; the last pass over the light the air scatters, which without
@@ -91,13 +91,27 @@
 //! The reflections' passes read the picture's depth the miss program is
 //! given. Where the game gives it none of the picture's size, a texture of
 //! one texel in its place, as in the opening's rooms and at times in the
-//! open, they read the depth the opaque surfaces' reflection pre-pass read,
-//! kept by a pass right after that program while the game has the depth
-//! ready for that program's read (`RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`). At
-//! 0 they read, as before, a view of the depth in the frame's table that
-//! the miss program does not read and nothing readies for a read at its
-//! turn; with that, the opening's rooms showed the game's sky on their
-//! glossy floors, tables and counters.
+//! open, they read the depth the opaque surfaces' reflection pre-pass, the
+//! fifth program followed, read, kept by a pass right after that program
+//! while the game has the depth ready for that program's read
+//! (`RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`). At 0 they read, as before, a
+//! view of the depth in the frame's table that the miss program does not
+//! read and nothing readies for a read at its turn; with that, the
+//! opening's rooms showed the game's sky on their glossy floors, tables and
+//! counters.
+//!
+//! The sixth program followed is the last pass over the light the game
+//! draws transparent surfaces and particles with, a volume of the view its
+//! rays gather where structures are built: without them every ray finds
+//! nothing and takes the sky's light, a cell under a roof as one in the
+//! open, and the dust drifting in a room glints white against its ceiling.
+//! Each cell of it is held under `RAVANA_AMBIENT_PARTICLES` times the
+//! room's light at its level, which the sky never moves and windows and
+//! lamps move little, so a room's dust and smoke take about the light of
+//! its walls, as rays that found them would bring, while in the open, where
+//! sunlit ground sends out about as much as the sky, they keep the light
+//! the game gave them. The level moves slowly and alike over the whole
+//! volume, so nothing in it changes in blocks as the view turns.
 //!
 //! `RAVANA_AMBIENT` is unset, `0` or `off` for the title's own light, a
 //! share of the estimate, or `constant:` and a level for an even light,
@@ -150,6 +164,14 @@ static AMOUNT: Text = Text::new("RAVANA_AMBIENT");
 
 /// The most the air scatters, as a multiple of the light around.
 static HAZE: Text = Text::new("RAVANA_AMBIENT_AIR");
+
+/// The most the light transparent surfaces and particles are drawn with
+/// may be, as a multiple of the slow mean of the picture's light.
+static PARTICLES: Text = Text::new("RAVANA_AMBIENT_PARTICLES");
+
+/// The multiple of the picture's slow mean the particles' light is held
+/// under where `RAVANA_AMBIENT_PARTICLES` gives none.
+pub const PARTICLES_UNSET: f32 = 2.0;
 
 /// What reflection rays that found nothing get.
 static REFLECTED: Text = Text::new("RAVANA_AMBIENT_SPECULAR");
@@ -286,7 +308,7 @@ const TALLY_SECONDS: f32 = 10.0;
 /// Since the last line of what came after each program, a program each in
 /// [`Program::ALL`]'s order: the dispatches the fill light ran after and
 /// those it left as the title made them.
-static COUNTS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+static COUNTS: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
 
 /// The keeper's dispatches met so far, followed or left: one a frame the
 /// title draws the world in. The frames begun outnumber them while it
@@ -317,17 +339,21 @@ pub enum Program {
     /// The pre-pass of the reflection rays of opaque surfaces, which reads
     /// the picture's depth as the miss program after it may not.
     PrePass,
+    /// The last pass over the light transparent surfaces and particles are
+    /// drawn with, a volume of the view.
+    Particles,
 }
 
 impl Program {
     /// Every program, in the order the line of what came after each tells
     /// them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Emitted,
         Self::Diffuse,
         Self::PrePass,
         Self::Reflections,
         Self::Haze,
+        Self::Particles,
     ];
 
     /// Its place in [`Program::ALL`].
@@ -338,6 +364,7 @@ impl Program {
             Self::PrePass => 2,
             Self::Reflections => 3,
             Self::Haze => 4,
+            Self::Particles => 5,
         }
     }
 }
@@ -357,6 +384,8 @@ pub struct Known {
     /// The opaque surfaces' reflection pre-pass's, which begins the names
     /// of its variants.
     pub pre_pass: Named,
+    /// The particles' light's last pass's.
+    pub particles: Named,
 }
 
 /// The title's names.
@@ -381,6 +410,10 @@ const TITLE: Known = Known {
         length: 20,
         hash: 0x29d3_7b3d_c140_318a,
     },
+    particles: Named {
+        length: 21,
+        hash: 0x157e_2a5d_2331_a116,
+    },
 };
 
 /// The program a compute container is, among those the fill light
@@ -391,8 +424,8 @@ pub fn program(container: &[u8]) -> Option<Program> {
 
 /// The program of `known` a container is: the first whose name it holds,
 /// in the order the diffuse resolve, the keeper, the haze pass, the opaque
-/// surfaces' reflection pre-pass, then the reflections' miss program
-/// followed by a variant.
+/// surfaces' reflection pre-pass, the particles' light's last pass, then
+/// the reflections' miss program followed by a variant.
 pub fn program_among(container: &[u8], known: &Known) -> Option<Program> {
     if names(container, known.diffuse) {
         Some(Program::Diffuse)
@@ -402,6 +435,8 @@ pub fn program_among(container: &[u8], known: &Known) -> Option<Program> {
         Some(Program::Haze)
     } else if names(container, known.pre_pass) {
         Some(Program::PrePass)
+    } else if names(container, known.particles) {
+        Some(Program::Particles)
     } else if names_variant(container, known.reflections) {
         Some(Program::Reflections)
     } else {
@@ -489,6 +524,13 @@ pub fn read_haze(text: &str) -> f32 {
 /// launcher leaves it, is 0, the haze as the title made it.
 pub fn haze_ceiling(text: Option<&str>) -> f32 {
     text.map_or(0.0, read_haze)
+}
+
+/// The particles' ceiling `RAVANA_AMBIENT_PARTICLES` gives as `text`:
+/// [`PARTICLES_UNSET`] where it is unset, else a finite number above zero,
+/// and 0, the light as the title made it, for `0` and anything else.
+pub fn particles_ceiling(text: Option<&str>) -> f32 {
+    text.map_or(PARTICLES_UNSET, |text| above_zero(text).unwrap_or(0.0))
 }
 
 /// The floor `text` gives: a finite number above zero, no higher than
@@ -581,6 +623,10 @@ pub struct Settings {
     /// The most the air scatters as a multiple of the light around; 0 for
     /// what the title has.
     pub haze: f32,
+    /// The most the light transparent surfaces and particles are drawn
+    /// with may be, as a multiple of the slow mean of the picture's light;
+    /// 0 for what the title has.
+    pub particles: f32,
     /// The creases' strength and reach in metres.
     pub creases: [f32; 2],
     /// The floor of light every place the resolve leaves gets; 0 for
@@ -623,6 +669,7 @@ impl Settings {
             amount: AMOUNT.get().map_or(Amount::Off, read_amount),
             reflected: REFLECTED.get().and_then(read_reflected),
             haze: haze_ceiling(HAZE.get()),
+            particles: particles_ceiling(PARTICLES.get()),
             creases: CREASES.get().map_or(CREASES_UNSET, read_creases),
             floor: FLOOR.get().map_or(0.0, read_floor),
             own_only: OWN_ONLY.on(),
@@ -649,8 +696,8 @@ impl Settings {
 
     /// These settings where host structures are `built`, or the game's
     /// fallback light stands in: no light for dark areas, no floor of it,
-    /// none for reflections and no haze ceiling, as the game's own light
-    /// then finds what the fill light makes up for.
+    /// none for reflections, and no haze or particles' ceiling, as the
+    /// game's own light then finds what the fill light makes up for.
     #[must_use]
     pub fn under(self, built: bool) -> Self {
         if !built {
@@ -660,15 +707,20 @@ impl Settings {
             amount: Amount::Off,
             reflected: None,
             haze: 0.0,
+            particles: 0.0,
             floor: 0.0,
             ..self
         }
     }
 
     /// Whether anything is asked of the fill light: light for dark areas,
-    /// a floor of it, or light for reflections.
+    /// a floor of it, light for reflections, or a ceiling on the
+    /// particles' light.
     pub fn asked(&self) -> bool {
-        self.amount != Amount::Off || self.reflected.is_some() || self.floor > 0.0
+        self.amount != Amount::Off
+            || self.reflected.is_some()
+            || self.floor > 0.0
+            || self.particles > 0.0
     }
 
     /// Whether the fill light follows reflection rays of `layer`: the
@@ -704,11 +756,13 @@ pub enum Left {
 /// The share of the estimate and the even level the fill light gives
 /// after `program` with `settings`, a frame's light `sampled` or not yet:
 /// the reflections take theirs, their pre-pass has its depth kept whenever
-/// they are asked for, giving nothing, the keeper samples even when only
-/// the reflections ask, and the rest take the amount; an estimate waits for
-/// a frame's light, and the haze for a ceiling and no even light. With a
-/// floor the resolve is lifted to it with no estimate while none is asked
-/// or no frame's light is sampled yet.
+/// they are asked for, giving nothing, the particles' light is held under
+/// its ceiling as the share once a frame's light is sampled, the keeper
+/// samples even when only the reflections or the particles ask, and the
+/// rest take the amount; an estimate waits for a frame's light, and the
+/// haze for a ceiling and no even light. With a floor the resolve is lifted
+/// to it with no estimate while none is asked or no frame's light is
+/// sampled yet.
 ///
 /// # Errors
 ///
@@ -723,7 +777,21 @@ pub fn plan(program: Program, settings: &Settings, sampled: bool) -> Result<(f32
             reflected.ok_or(Left::Unasked)?;
             return Ok((0.0, 0.0));
         }
-        (Program::Emitted, Amount::Off, Some(_)) => (0.0, 0.0),
+        (Program::Particles, _, _) => {
+            if settings.particles <= 0.0 {
+                return Err(Left::Unasked);
+            }
+            return if sampled {
+                Ok((settings.particles, 0.0))
+            } else {
+                Err(Left::Early)
+            };
+        }
+        (Program::Emitted, Amount::Off, _)
+            if settings.reflected.is_some() || settings.particles > 0.0 =>
+        {
+            (0.0, 0.0)
+        }
         (Program::Diffuse, Amount::Off, _) if settings.floor > 0.0 => (0.0, 0.0),
         (_, Amount::Off, _) => return Err(Left::Unasked),
         (_, Amount::Estimate(share), _) => (share, 0.0),
@@ -1279,7 +1347,7 @@ fn count(program: Program, followed: bool) {
 /// Each program's counts `counts`, in [`Program::ALL`]'s order: the
 /// dispatches the fill light ran after and those it left, as the line of
 /// what came after each program tells them.
-pub fn counted(counts: &[[u64; 2]; 5]) -> String {
+pub fn counted(counts: &[[u64; 2]; 6]) -> String {
     Program::ALL
         .iter()
         .zip(counts)

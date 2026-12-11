@@ -10,7 +10,9 @@
 //! among the first 200 views of the frame's table, the one in root
 //! parameter 0, a depth with stencil before one without. The pre-pass's
 //! own depth is the largest 32-bit depth among its own views, which it
-//! reads itself. The keeper and the haze pass read no depth.
+//! reads itself. The keeper, the haze pass and the particles' light's last
+//! pass read no depth; for the last, the image is the R11G11B10 volume at
+//! its place, else the first among its own views.
 //! For the reflections' passes the glass's own depth, which the alpha
 //! layer's rays start from, and the camera's rows the miss program forms
 //! its view rays by are its own views too, each taken only as it suits.
@@ -111,6 +113,10 @@ pub const EMITTED_LIGHT: Place = Place { slot: 1, dword: 16 };
 /// Where the haze pass keeps the light the air scatters.
 pub const HAZE_LIGHT: Place = Place { slot: 1, dword: 32 };
 
+/// Where the particles' light's last pass writes the volume of the light
+/// transparent surfaces and particles are drawn with.
+pub const PARTICLES_LIGHT: Place = Place { slot: 1, dword: 24 };
+
 /// Where the miss program writes the reflected light, half the picture's
 /// size.
 pub const REFLECTED_LIGHT: Place = Place {
@@ -144,6 +150,7 @@ pub const fn light_place(program: Program) -> Option<Place> {
         Program::Emitted => Some(EMITTED_LIGHT),
         Program::Haze => Some(HAZE_LIGHT),
         Program::Reflections => Some(REFLECTED_LIGHT),
+        Program::Particles => Some(PARTICLES_LIGHT),
         Program::PrePass => None,
     }
 }
@@ -262,9 +269,9 @@ pub fn twice(depth: &Shape, image: &Shape) -> bool {
 
 /// Whether the image and depth found suit the passes after `program`: the
 /// diffuse light's format for the resolve and R11G11B10 for the rest; a
-/// volume for the haze pass alone; the depth the image's size, or for the
-/// reflections a 32-bit depth or float from the image's size to four times
-/// its width.
+/// volume for the haze pass and the particles' light alone; the depth the
+/// image's size, or for the reflections a 32-bit depth or float from the
+/// image's size to four times its width.
 pub fn suits(program: Program, image: &Shape, depth: &Shape) -> bool {
     let format = if program == Program::Diffuse {
         DIFFUSE_FORMAT
@@ -280,7 +287,9 @@ pub fn suits(program: Program, image: &Shape, depth: &Shape) -> bool {
         }
         _ => (depth.width, depth.height) == (image.width, image.height),
     };
-    image.format == format && sizes && image.volume() == (program == Program::Haze)
+    image.format == format
+        && sizes
+        && image.volume() == matches!(program, Program::Haze | Program::Particles)
 }
 
 /// Whether `view` reads only a depth's stencil plane: a described shader
@@ -563,17 +572,17 @@ impl<'a> Tables<'a> {
         Some((CAMERA_ROWS, address))
     }
 
-    /// The image the passes after `program` work on.
+    /// The image the passes after `program` work on: at its place, or for
+    /// the reflections the first R11G11B10 image of the program's own
+    /// views, and for the particles' light the first R11G11B10 volume.
     fn image(&self, program: Program) -> Option<Hit> {
         let found = light_place(program).and_then(|place| self.entry(ResourceKind::Uav, place));
-        if program != Program::Reflections {
-            return found;
-        }
-        found.or_else(|| {
-            self.scan(ResourceKind::Uav, |shape| {
-                shape.flat() && shape.format == PACKED_FORMAT
-            })
-        })
+        let fits: fn(&Shape) -> bool = match program {
+            Program::Reflections => |shape| shape.flat() && shape.format == PACKED_FORMAT,
+            Program::Particles => |shape| shape.volume() && shape.format == PACKED_FORMAT,
+            _ => return found,
+        };
+        found.or_else(|| self.scan(ResourceKind::Uav, fits))
     }
 
     /// The picture's depth the reflections' pre-pass reads: the largest of
@@ -606,7 +615,7 @@ impl<'a> Tables<'a> {
     fn depth(&self, program: Program, image: Option<Hit>, frame_table: bool) -> Option<Hit> {
         let image = image.map(|hit| hit.shape);
         match program {
-            Program::Emitted | Program::Haze => None,
+            Program::Emitted | Program::Haze | Program::Particles => None,
             Program::PrePass => self.picture_depth(),
             Program::Diffuse => self.usual_depth(program, DIFFUSE_DEPTH).or_else(|| {
                 let size = image.map(|shape| (shape.width, shape.height));
@@ -635,7 +644,7 @@ impl<'a> Tables<'a> {
     pub fn look(&self, program: Program, frame_table: bool) -> (Option<Hit>, Option<Hit>) {
         let image = self.image(program);
         let depth = match program {
-            Program::Emitted | Program::Haze => image,
+            Program::Emitted | Program::Haze | Program::Particles => image,
             Program::Diffuse | Program::Reflections | Program::PrePass => {
                 self.depth(program, image, frame_table)
             }

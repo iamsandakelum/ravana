@@ -999,6 +999,7 @@ fn asking(gloss: Gloss) -> Settings {
             sky: 0.0,
         }),
         haze: 0.0,
+        particles: 0.0,
         creases: CREASES_UNSET,
         floor: 0.0,
         own_only: false,

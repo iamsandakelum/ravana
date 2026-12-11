@@ -1547,6 +1547,37 @@ void cap_haze(uint3 cell : SV_DispatchThreadID)
 }
 #endif
 
+#ifdef PARTICLES_PASS
+RWTexture3D<float3> carried : register(u0);
+
+// One thread a cell of the volume of the light the game draws transparent
+// surfaces and particles with: held under `share` times the room's light at
+// its level, where the light of the surfaces on screen settles, which the
+// sky never moves and windows and lamps move little, alike in every cell,
+// or under the slow mean of the tiles that show surfaces before a level is
+// set, and left as it is before either is first kept. A cell of no number
+// or of no end is left too.
+[RootSignature(SIGNATURE)]
+[numthreads(8, 8, 2)]
+void hold_particles(uint3 cell : SV_DispatchThreadID)
+{
+    uint3 size;
+    carried.GetDimensions(size.x, size.y, size.z);
+    bool level_set = dot(tiles[ROOM_MEAN].rgb, LUMINANCE) >= 0.5;
+    if (any(cell >= size) || !(level_set || tiles[SURFACES_MEAN].a > 0.0))
+    {
+        return;
+    }
+    float cap = share * dot(max(room_light(), 0.0), LUMINANCE);
+    float3 light = carried[cell];
+    float bright = dot(light, LUMINANCE);
+    if (bright > cap && !isinf(bright))
+    {
+        carried[cell] = light * (cap / bright);
+    }
+}
+#endif
+
 #ifdef REFLECT_PASS
 RWTexture2D<float3> reflections : register(u0);
 

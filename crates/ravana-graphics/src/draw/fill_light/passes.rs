@@ -276,11 +276,14 @@ pub enum Step {
     Blur,
     /// Keeps the picture's depth the reflections' pre-pass reads.
     Keep,
+    /// Holds the light transparent surfaces and particles are drawn with
+    /// under its ceiling.
+    Particles,
 }
 
 impl Step {
     /// Every pass, in the order the pipelines are kept.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Sample,
         Self::Settle,
         Self::Locate,
@@ -292,6 +295,7 @@ impl Step {
         Self::Remember,
         Self::Blur,
         Self::Keep,
+        Self::Particles,
     ];
 
     /// The define its part of the source is compiled with, and its entry.
@@ -308,6 +312,7 @@ impl Step {
             Self::Remember => ("REMEMBER_PASS", "remember_room"),
             Self::Blur => ("BLUR_PASS", "blur_room"),
             Self::Keep => ("KEEP_PASS", "keep_depth"),
+            Self::Particles => ("PARTICLES_PASS", "hold_particles"),
         }
     }
 }
@@ -496,7 +501,8 @@ pub fn kept() -> Option<(u64, [u32; 2])> {
 /// room's level, its memory and its lobe before the opaque layer's, or the
 /// alpha layer's reflections alone, which take what the opaque layer's
 /// passes kept; after the reflections' pre-pass, its depth kept, over the
-/// depth's size.
+/// depth's size; after the particles' light's last pass, its ceiling over
+/// the volume.
 pub fn steps(
     program: Program,
     targets: &Targets,
@@ -541,6 +547,14 @@ pub fn steps(
             let [across, down] = targets.depth_size;
             vec![(Step::Keep, [across.div_ceil(8), down.div_ceil(8), 1])]
         }
+        Program::Particles => vec![(
+            Step::Particles,
+            [
+                width.div_ceil(8),
+                height.div_ceil(8),
+                targets.layers.div_ceil(2),
+            ],
+        )],
     }
 }
 
