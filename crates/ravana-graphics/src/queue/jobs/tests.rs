@@ -1,7 +1,7 @@
 //! Spec 03's joined parts as the line's thread takes them, on the card:
 //! the jobs are made here and done on the test's thread, with flights on
-//! for it; and why the line parks at a memory wait under a flight's
-//! writes.
+//! for it; why the line parks at a memory wait under a flight's writes;
+//! and the seconds that tell where its thread waited.
 
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
@@ -406,6 +406,30 @@ fn line_time_is_counted_by_kind() {
         matches!(kinds, [Some(Count::OnRuns), Some(Count::OnSignals), None]),
         "{kinds:?}"
     );
+}
+
+/// A second in which the line counted nothing else still tells its gaps:
+/// with no count of the line's own, a line of the test's whose gaps are
+/// counted, a gap of the card's opened and closed on it, has its gaps told
+/// and taken, the gap among them, and the fence waits counted in that
+/// second are taken with them; a line whose gaps are not counted, or none,
+/// tells none.
+#[test]
+fn a_second_counting_nothing_else_tells_the_gaps() {
+    use super::{COUNTS, FENCES_PUT, SubmitLine, WAITS, speak_second};
+    let line = SubmitLine::<LineJob>::new(true).measured(true);
+    line.card_idle();
+    line.card_fed();
+    let many = 1_u64 << 40;
+    WAITS[FENCES_PUT].fetch_add(many, Ordering::Relaxed);
+    let told = speak_second(&[0; COUNTS], Some(&line), 1);
+    let left = WAITS[FENCES_PUT].load(Ordering::Relaxed);
+    assert_eq!(told.map(|gaps| gaps.gaps), Some(1));
+    assert!(left < many, "the second's fence waits stayed: {left}");
+    assert_eq!(line.take_gaps().gaps, 0);
+    let unmeasured = SubmitLine::<LineJob>::new(true);
+    assert_eq!(speak_second(&[0; COUNTS], Some(&unmeasured), 1), None);
+    assert_eq!(speak_second(&[0; COUNTS], None, 1), None);
 }
 
 /// The line's processor time is told in milliseconds a frame over the

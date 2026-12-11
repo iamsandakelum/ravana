@@ -1093,35 +1093,60 @@ pub(crate) fn drain() {
     tally(Count::Drains, 1);
 }
 
-/// Tells, a frame over the second's `frames`, what went through the line:
-/// submissions and presents put in, the line's depth at each put on
-/// average and at its most, the time its thread worked, the processor time
-/// it had meanwhile (`on_processor_ms`: worked less this is time it was
-/// ready but not running), and of the worked time the time on
-/// submissions, presents, page mappings and fences, the time the
-/// title's threads waited for room, at presents and in drains, the
-/// drains, the waits passed at presents, and the submissions prepared
-/// alone, those others were joined to and those joined to them, of those
-/// the ones of another queue than their group's first, the depth and the
-/// times handed to Ravana's extended figures while they show; nothing when
-/// nothing went. It also logs the time spent inside `ExecuteCommandLists`,
-/// and with `RAVANA_LINE_GAPS` where the line's thread waited.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "a second's counts and microseconds are far below 2^52"
-)]
+/// Tells a meter second of the line, a frame over its `frames`: what went
+/// through the line, as [`speak_counts`] says, and with `RAVANA_LINE_GAPS`
+/// where its thread waited, as [`speak_second`] says.
 fn speak(frames: u64, _long: bool) {
     let counted = COUNTED
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
-    let gaps = running()
-        .filter(|line| line.gaps_on())
-        .map(SubmitLine::take_gaps);
-    if counted.iter().all(|&count| count == 0) {
-        return;
-    }
-    let of = |kind: Count| counted[kind as usize];
+    speak_second(&counted, running(), frames);
+}
+
+/// Tells a second of the line, a frame over `frames`: `counted`, its
+/// counts, when they counted anything, as [`speak_counts`] says, and while
+/// the gaps of `line`, the line when its thread runs, are counted, those,
+/// taken, whatever `counted` holds, so a second its thread spent parked
+/// with nothing else counted is told too, as [`speak_gaps`] says: the gaps
+/// told.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's frames are far below 2^52"
+)]
+fn speak_second(
+    counted: &[u64; COUNTS],
+    line: Option<&SubmitLine<LineJob>>,
+    frames: u64,
+) -> Option<GapCounts> {
     let frames = frames.max(1) as f64;
+    if counted.iter().any(|&count| count > 0) {
+        speak_counts(counted, frames);
+    }
+    let gaps = line
+        .filter(|line| line.gaps_on())
+        .map(SubmitLine::take_gaps)?;
+    speak_gaps(&gaps, frames);
+    Some(gaps)
+}
+
+/// Tells, a frame over `frames`, what went through the line, from
+/// `counted`: submissions and presents put in, the line's depth at each
+/// put on average and at its most, the time its thread worked, the
+/// processor time it had meanwhile (`on_processor_ms`: worked less this is
+/// time it was ready but not running), and of the worked time the time on
+/// submissions, presents, page mappings and fences, the time the title's
+/// threads waited for room, at presents and in drains, the drains, the
+/// waits passed at presents, and the submissions prepared alone, those
+/// others were joined to and those joined to them, of those the ones of
+/// another queue than their group's first, the depth and the times handed
+/// to Ravana's extended figures while they show. It also logs the time
+/// spent inside `ExecuteCommandLists`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts and microseconds are far below 2^52"
+)]
+fn speak_counts(counted: &[u64; COUNTS], frames: f64) {
+    let of = |kind: Count| counted[kind as usize];
     let per = |kind: Count| of(kind) as f64 / frames;
     let ms = |kind: Count| of(kind) as f64 / 1_000.0 / frames;
     let depth = of(Count::Depth) as f64 / of(Count::Submissions).max(1) as f64;
@@ -1173,9 +1198,6 @@ fn speak(frames: u64, _long: bool) {
         execute_ms = format_args!("{:.2}", ms(Count::Executing)),
         "the submission line, a frame"
     );
-    if let Some(gaps) = gaps {
-        speak_gaps(&gaps, frames);
-    }
 }
 
 /// Tells, a frame over `frames`, where the line's thread spent its time
