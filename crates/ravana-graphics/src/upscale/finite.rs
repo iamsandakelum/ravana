@@ -67,8 +67,9 @@ static FINITE: Flag = Flag::new("RAVANA_DLSS_FINITE", Rule::OnUnlessZero);
 /// Whether the pass also takes the inputs DLSS is told are in the common
 /// state and motion vectors of four float channels, checks the motion
 /// vectors in x and y alone and says why it leaves an input:
-/// `RAVANA_DLSS_MOTION_CHECKED`, on unless 0.
-static MOTION_CHECKED: Flag = Flag::new("RAVANA_DLSS_MOTION_CHECKED", Rule::OnUnlessZero);
+/// `RAVANA_DLSS_MOTION_CHECKED`, only with 1, as a copy taken while the
+/// game may still write its motion vectors makes DLSS drop its history.
+static MOTION_CHECKED: Flag = Flag::new("RAVANA_DLSS_MOTION_CHECKED", Rule::OnlyIfOne);
 
 /// The inputs' names, as the line saying why one is left gives them.
 const NAMES: [&str; INPUTS] = ["colour", "depth", "motion vectors"];

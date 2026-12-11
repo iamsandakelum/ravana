@@ -376,9 +376,10 @@ static LANDER_PENDING: AtomicU64 = AtomicU64::new(0);
 /// Whether the relay wakes the submission line itself once a landing has
 /// set what the line's waits may stand at, the helper poked only where the
 /// line's lock is held then or the title's queues hold work themselves,
-/// rather than leaving every wake to the helper: `RAVANA_RELAY_WAKES`, on
-/// unless 0.
-static RELAY_WAKES: Flag = Flag::new("RAVANA_RELAY_WAKES", Rule::OnUnlessZero);
+/// rather than leaving every wake to the helper: `RAVANA_RELAY_WAKES`, only
+/// with 1, as in play its wakes let presents pass waits on memory not yet
+/// landed.
+static RELAY_WAKES: Flag = Flag::new("RAVANA_RELAY_WAKES", Rule::OnlyIfOne);
 
 /// Since the last counts line: the landings after which the relay woke
 /// the line itself, and those whose wake it left to the helper as the
@@ -388,9 +389,9 @@ static WAKES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether the relay gives the scratch slots of a batch's flights back
 /// while it waits for the batch's fetch on the copy queue, flight by
 /// flight as long as the copy runs, rather than once the batch's memory
-/// has landed and its signals are set: `RAVANA_SLOTS_AT_TAKE`, on unless
-/// 0. The flights the copy left no time for give theirs back as before.
-static SLOTS_AT_TAKE: Flag = Flag::new("RAVANA_SLOTS_AT_TAKE", Rule::OnUnlessZero);
+/// has landed and its signals are set: `RAVANA_SLOTS_AT_TAKE`, only with
+/// 1. The flights the copy left no time for give theirs back as before.
+static SLOTS_AT_TAKE: Flag = Flag::new("RAVANA_SLOTS_AT_TAKE", Rule::OnlyIfOne);
 
 /// A test's word on giving slots back at the take, for the relay it cannot
 /// reach otherwise: 0 as `RAVANA_SLOTS_AT_TAKE` says, 1 off, 2 on.

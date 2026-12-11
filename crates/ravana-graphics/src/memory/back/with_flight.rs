@@ -36,8 +36,8 @@ use crate::memory::factory::{self, Buffer, Kind};
 use crate::output::costs::{self, Cost};
 
 /// Whether compare lists copy what their submissions declared written for
-/// the landing: `RAVANA_FETCH_WITH_FLIGHT`, on unless 0.
-static WITH_FLIGHT: Flag = Flag::new("RAVANA_FETCH_WITH_FLIGHT", Rule::OnUnlessZero);
+/// the landing: `RAVANA_FETCH_WITH_FLIGHT`, only with 1.
+static WITH_FLIGHT: Flag = Flag::new("RAVANA_FETCH_WITH_FLIGHT", Rule::OnlyIfOne);
 
 /// A test's word on copies with flights, for every thread, as the relay
 /// that lands them reads it too: 0 as the switch says, 1 none, 2 copied.
