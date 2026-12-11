@@ -23,6 +23,7 @@
 
 use super::whole::Whole;
 use crate::list::barrier::counts::COUNTED;
+use crate::list::barrier::scopes::MOVE_KINDS;
 
 /// The questions asked ahead, a frame: the spans that stood as covered,
 /// those asked there, and the milliseconds waited for answers.
@@ -54,6 +55,14 @@ static BARRIERS: Whole<COUNTED> = Whole::new();
 /// GPU milliseconds per frame at the title's barriers, between work and
 /// before a list's first work, from the card-time stamps.
 static BARRIER_GPU: Whole<2> = Whole::new();
+
+/// The textures the lists moved by legacy barriers per frame, in the order
+/// of [`MOVE_KINDS`].
+static MOVES: Whole<MOVE_KINDS> = Whole::new();
+
+/// Ravana's barriers for records run as made per frame: right behind one
+/// of the title's, and alone among work.
+static MADE: Whole<2> = Whole::new();
 
 /// The slots kept on what they showed now.
 static HOLDS: Whole<1> = Whole::new();
@@ -275,6 +284,22 @@ pub fn barriers_second(per: [f64; COUNTED]) {
 pub fn barrier_gpu_second(between: f64, first: f64) {
     if super::figures_shown() {
         BARRIER_GPU.write(&[between, first]);
+    }
+}
+
+/// Stores the textures the lists moved by legacy barriers per frame, `per`
+/// in the order of [`MOVE_KINDS`].
+pub fn moves_second(per: [f64; MOVE_KINDS]) {
+    if super::figures_shown() {
+        MOVES.write(&per);
+    }
+}
+
+/// Stores Ravana's barriers for records run as made per frame: `behind`
+/// one of the title's, and `alone` among work.
+pub fn made_second(behind: f64, alone: f64) {
+    if super::figures_shown() {
+        MADE.write(&[behind, alone]);
     }
 }
 
@@ -684,6 +709,33 @@ pub(super) struct Barriers {
     /// GPU milliseconds at barriers between work and before a list's first
     /// work, when the card-time stamps are on.
     pub gpu: Option<(f64, f64)>,
+    /// The textures moved by legacy barriers.
+    pub moves: Option<Moves>,
+    /// Ravana's barriers for records run as made.
+    pub made: Option<Made>,
+}
+
+/// The textures the lists moved by legacy barriers, a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Moves {
+    /// Every move.
+    pub all: f64,
+    /// Those at a use of Ravana's after work of the title's recorded since
+    /// its last barrier.
+    pub late: f64,
+    /// Those at the point of the move before them, nothing but state calls
+    /// and barriers recorded between.
+    pub joined: f64,
+}
+
+/// Ravana's barriers for records run as made, a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Made {
+    /// Those right behind a barrier of the title's, no work of the title's
+    /// recorded between.
+    pub behind: f64,
+    /// Those alone among work.
+    pub alone: f64,
 }
 
 /// Fed heap copies per frame, before and after merging.
@@ -1052,6 +1104,10 @@ pub(super) fn gather() -> Told {
             after_state: counts[8],
             past_state: counts[9],
             gpu: BARRIER_GPU.read().map(|[between, first]| (between, first)),
+            moves: MOVES
+                .read()
+                .map(|[all, _, late, joined]| Moves { all, late, joined }),
+            made: MADE.read().map(|[behind, alone]| Made { behind, alone }),
         }),
         holds: HOLDS.read().map(|[held]| Holds { held }),
         standing: STANDING

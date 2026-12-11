@@ -170,10 +170,15 @@ fn per_frame(totals: [u64; WAYS], last: &[AtomicU64; WAYS], frames: u64) -> [f64
 /// record, those clamped alone, those run as made with the barriers
 /// recorded for them, those barriers right behind one of the title's and
 /// alone among work, and those run as made under the title's own barrier;
-/// nothing for a second with none.
+/// nothing for a second with none. The barriers recorded for records run
+/// as made go to the extended panel every second.
 fn speak(frames: u64, _long: bool) {
     static LAST: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
     let rates = per_frame(totals(), &LAST, frames);
+    crate::output::overlay::made_second(
+        rates[How::Ordered { behind: true }.index()],
+        rates[How::Ordered { behind: false }.index()],
+    );
     if rates.iter().all(|&rate| rate == 0.0) {
         return;
     }

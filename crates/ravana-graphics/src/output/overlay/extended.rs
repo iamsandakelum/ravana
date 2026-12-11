@@ -266,7 +266,11 @@ fn traffic_value(mb: f64, ms: f64) -> Vec<Span> {
 /// calls recorded for them, UAV waits, transitions, full and aliasing
 /// barriers, calls merged, entries dropped and cache syncs passed over,
 /// held barriers that met a state call with the calls merged into them
-/// after it, and the GPU time at barriers when the card-time stamps are on.
+/// after it, and the GPU time at barriers when the card-time stamps are on;
+/// then the textures the lists moved by legacy barriers, with those late
+/// among the title's work and those at the point of the move before, and
+/// Ravana's barriers for records run as made, with those right behind one
+/// of the title's; a dash for each not told.
 fn barriers(panel: &mut Panel, title: &Barriers) {
     panel.heading("BARRIERS");
     let whole = |figure: f64| super::status::thousands(count(figure));
@@ -312,6 +316,26 @@ fn barriers(panel: &mut Panel, title: &Barriers) {
         )
     });
     panel.row("GPU AT BARRIERS", gpu);
+    let moves = title.moves.map_or_else(dash, |moves| {
+        value(
+            &whole(moves.all),
+            VALUE,
+            &format!(
+                " · {} LATE · {} JOINED",
+                whole(moves.late),
+                whole(moves.joined)
+            ),
+        )
+    });
+    panel.row("MOVES", moves);
+    let made = title.made.map_or_else(dash, |made| {
+        value(
+            &whole(made.behind + made.alone),
+            VALUE,
+            &format!(" · {} BEHIND", whole(made.behind)),
+        )
+    });
+    panel.row("MADE BARRIERS", made);
 }
 
 /// `milliwatts` in whole watts.
@@ -320,10 +344,10 @@ fn whole_watts(milliwatts: u32) -> String {
 }
 
 /// Adds the card's clocks, heat and power as its driver last told them,
-/// `reading`: the graphics clock with the memory clock after it, the
-/// temperature, the power drawn against the limit the driver holds it to,
-/// and what holds the clocks down, ember while anything does; a dash for
-/// each figure not told, every one on cards not NVIDIA's.
+/// `reading`: the graphics clock with the memory clock and the performance
+/// state after it, the temperature, the power drawn against the limit the
+/// driver holds it to, and what holds the clocks down, ember while anything
+/// does; a dash for each figure not told, every one on cards not NVIDIA's.
 fn card(panel: &mut Panel, reading: Option<Reading>) {
     panel.heading("GPU");
     let reading = reading.unwrap_or_default();
@@ -331,10 +355,13 @@ fn card(panel: &mut Panel, reading: Option<Reading>) {
     let clock = if reading.clock.is_none() && reading.memory_clock.is_none() {
         dash()
     } else {
+        let state = reading
+            .performance_state
+            .map_or_else(String::new, |state| format!(" · P{state}"));
         value(
             &shown(reading.clock),
             VALUE,
-            &format!(" MHZ · {} MHZ MEM", shown(reading.memory_clock)),
+            &format!(" MHZ · {} MHZ MEM{state}", shown(reading.memory_clock)),
         )
     };
     panel.row("CLOCK", clock);
@@ -1632,8 +1659,10 @@ mod tests {
 
     /// The barrier group shows the title's calls with the PC calls
     /// recorded, each kind, merged and dropped, the held barriers that met
-    /// a state call with the calls merged across one, and the GPU time at
-    /// barriers when stamped.
+    /// a state call with the calls merged across one, the GPU time at
+    /// barriers when stamped, the textures moved with those late and
+    /// joined, and Ravana's barriers for records run as made with those
+    /// right behind the title's; a dash for each not told.
     #[test]
     fn shows_the_title_s_barriers() {
         let shown = panel(&told_figures(), &[]);
@@ -1645,12 +1674,18 @@ mod tests {
         assert_eq!(read("MERGED"), "130 · 140 DROPPED");
         assert_eq!(read("STATE IN BETWEEN"), "37 · 21 MERGED ACROSS");
         assert_eq!(read("GPU AT BARRIERS"), "1.98 MS · 0.31 BEFORE WORK");
+        assert_eq!(read("MOVES"), "212 · 38 LATE · 120 JOINED");
+        assert_eq!(read("MADE BARRIERS"), "47 · 41 BEHIND");
         let mut unstamped = told_figures();
         if let Some(title) = unstamped.told.barriers.as_mut() {
             title.gpu = None;
+            title.moves = None;
+            title.made = None;
         }
         let unstamped = panel(&unstamped, &[]);
-        assert_eq!(joined(right_of(&unstamped, "GPU AT BARRIERS")), "-");
+        for title in ["GPU AT BARRIERS", "MOVES", "MADE BARRIERS"] {
+            assert_eq!(joined(right_of(&unstamped, title)), "-", "{title}");
+        }
         assert!(!titles(&panel(&figures(), &[])).contains(&String::from("BARRIERS")));
     }
 
@@ -1667,10 +1702,11 @@ mod tests {
     }
 
     /// The card's clocks, heat and power read as its driver told them: the
-    /// graphics clock with the memory clock dim after it, the degrees, the
-    /// watts drawn of the limit, and what holds the clocks down named in
-    /// ember, NONE where nothing does; each row a dash where the driver
-    /// told nothing, as on cards not NVIDIA's.
+    /// graphics clock with the memory clock and the performance state dim
+    /// after it, the state left out where the driver gives none, the
+    /// degrees, the watts drawn of the limit, and what holds the clocks
+    /// down named in ember, NONE where nothing does; each row a dash where
+    /// the driver told nothing, as on cards not NVIDIA's.
     #[test]
     fn shows_the_card_clocks_heat_and_power() {
         let held = Figures {
@@ -1686,7 +1722,7 @@ mod tests {
         };
         assert_eq!(
             read("CLOCK"),
-            (String::from("2130 MHZ · 12001 MHZ MEM"), VALUE)
+            (String::from("2130 MHZ · 12001 MHZ MEM · P0"), VALUE)
         );
         assert_eq!(right_of(&shown, "CLOCK")[1].colour, DIM);
         assert_eq!(read("TEMP"), (String::from("87 C"), VALUE));
@@ -1698,6 +1734,7 @@ mod tests {
         let mut cool = scenes::card_state();
         cool.reasons = Some(ravana_sys::nvml::Reasons(0x1));
         cool.limit_milliwatts = None;
+        cool.performance_state = None;
         let cool = panel(
             &Figures {
                 card_state: Some(cool),
@@ -1708,6 +1745,7 @@ mod tests {
         assert_eq!(joined(right_of(&cool, "THROTTLED BY")), "NONE");
         assert_eq!(right_of(&cool, "THROTTLED BY")[0].colour, VALUE);
         assert_eq!(joined(right_of(&cool, "POWER")), "115 W");
+        assert_eq!(joined(right_of(&cool, "CLOCK")), "2130 MHZ · 12001 MHZ MEM");
         let blank = panel(&figures(), &[]);
         for title in ["CLOCK", "TEMP", "POWER", "THROTTLED BY"] {
             assert_eq!(

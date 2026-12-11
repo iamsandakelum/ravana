@@ -677,18 +677,26 @@ pub fn synced(wait: bool) {
 
 /// Tells, a frame over the second's `frames`, what the title's barrier
 /// calls and syncs came to, and the textures the lists moved by legacy
-/// barriers, when there were any.
+/// barriers, when there were any; the moves go to the extended panel every
+/// second.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
     let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    let frames = frames.max(1) as f64;
+    let rate = |what: Counted| counts[what as usize] as f64 / frames;
+    crate::output::overlay::moves_second([
+        rate(Counted::Moves),
+        rate(Counted::TitleMoves),
+        rate(Counted::LateMoves),
+        rate(Counted::JoinedMoves),
+    ]);
     if counts.iter().all(|&amount| amount == 0) {
         return;
     }
-    let frames = frames.max(1) as f64;
-    let per = |what: Counted| format!("{:.1}", counts[what as usize] as f64 / frames);
+    let per = |what: Counted| format!("{:.1}", rate(what));
     tracing::info!(
         target: "host",
         calls = %per(Counted::Calls),

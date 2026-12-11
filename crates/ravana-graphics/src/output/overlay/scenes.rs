@@ -20,8 +20,8 @@ use super::sheets::Output;
 use super::status::{self, Applied, History, Sources};
 use super::told::{
     Ages, Allotments, Asked, AudioWork, Barriers, Closes, Console, Detail, Drops, Fed, Holds,
-    KeptHeaps, Landings, Lowered, Pacing, Pad, Passes, Queued, Queues, Ram, Rays, Relay, Scratch,
-    Sends, Staged, Staging, Standing, States, StreamPool, Sweep, Told, Watch,
+    KeptHeaps, Landings, Lowered, Made, Moves, Pacing, Pad, Passes, Queued, Queues, Ram, Rays,
+    Relay, Scratch, Sends, Staged, Staging, Standing, States, StreamPool, Sweep, Told, Watch,
 };
 use crate::draw::fill_light::Amount;
 use crate::output::costs::{PARTS, Part};
@@ -110,7 +110,9 @@ const QUEUED_TOLD: Queued = Queued {
     calls: 32.3,
 };
 
-/// The title's barriers the scenes show, with the GPU time at them.
+/// The title's barriers the scenes show, with the GPU time at them, the
+/// textures moved by legacy barriers and Ravana's barriers for records run
+/// as made.
 const BARRIERS_TOLD: Barriers = Barriers {
     calls: 655.0,
     uav: 410.0,
@@ -123,6 +125,15 @@ const BARRIERS_TOLD: Barriers = Barriers {
     after_state: 37.0,
     past_state: 21.0,
     gpu: Some((1.98, 0.31)),
+    moves: Some(Moves {
+        all: 212.0,
+        late: 38.0,
+        joined: 120.0,
+    }),
+    made: Some(Made {
+        behind: 41.0,
+        alone: 6.0,
+    }),
 };
 
 /// What the lines beside the meter's told: most spans covered by the
