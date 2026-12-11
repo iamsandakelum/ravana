@@ -373,6 +373,9 @@ struct Structure {
     flags: u32,
     /// What an update of it must find alike ([`Ready::shape`]).
     shape: u64,
+    /// What an update's call must name alike, as the call alone tells it
+    /// ([`called_shape`]).
+    called: u64,
     /// The bytes the title gave it.
     span: u64,
     /// Where it lies.
@@ -669,8 +672,9 @@ impl budget::Ways for Calling<'_> {
     fn weigh(&self, job: &Job) -> (u64, bool) {
         let refit = job.flags & UPDATE != 0
             && job.source != 0
-            && book::get(self.list, job.source)
-                .is_some_and(|standing| standing.flags & ALLOW_UPDATE != 0);
+            && book::get(self.list, job.source).is_some_and(|standing| {
+                refits(job, (standing.top, standing.flags, standing.called))
+            });
         budget::weighed(job, refit)
     }
 
@@ -1633,6 +1637,8 @@ struct Placed {
     alike: bool,
     /// What an update of it must find alike ([`Ready::shape`]).
     shape: u64,
+    /// What an update's call must name alike ([`called_shape`]).
+    called: u64,
     /// The bytes the title gave it.
     span: u64,
     /// Where it is built.
@@ -1715,6 +1721,7 @@ impl Placed {
             top: self.top,
             flags: self.flags,
             shape: self.shape,
+            called: self.called,
             span: self.span,
             range: Arc::clone(&self.range),
             held: self.held.clone(),
@@ -1802,6 +1809,7 @@ fn placed(
         count,
         alike,
         shape,
+        called: called_shape(job),
         span: job.span,
         source: if from.is_some() { job.source } else { 0 },
         range,
@@ -2329,6 +2337,53 @@ fn updatable(
                 && flags & ALLOW_UPDATE != 0
         })
         .map(|structure| (structure.range, structure.stamp))
+}
+
+/// What an update's call must name alike in the structure it starts from,
+/// as one number, read from `job`'s call as [`Ready::shape`] reads it made
+/// ready: a top level's instances; a bottom level's geometries, each with
+/// its host flags, its formats, its counts, whether it has a transform and
+/// the title address of its indices; none for a job refused. Calls alike
+/// are made ready alike, their indices left as they were.
+fn called_shape(job: &Job) -> u64 {
+    let mix = |key: u64, value: u64| (key ^ value).wrapping_mul(0x0100_0000_01b3);
+    match &job.inputs {
+        Ok(Inputs::Top(instances)) => u64::from(instances.count) | 1 << 63,
+        Ok(Inputs::Bottom(geometries)) => {
+            geometries
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325, |key, triangles| {
+                    [
+                        u64::from(triangles.flags & 3),
+                        u64::from(triangles.index_format),
+                        u64::from(triangles.vertex_format),
+                        u64::from(triangles.indices),
+                        u64::from(triangles.vertices),
+                        u64::from(triangles.transform.is_some()),
+                        triangles.index_buffer,
+                    ]
+                    .into_iter()
+                    .fold(key, mix)
+                })
+        }
+        Err(_) => 0,
+    }
+}
+
+/// Whether `job` runs as an update of the structure its list finds at its
+/// source, `standing` that structure's level, host flags and call shape:
+/// as [`placed`] finds it [`updatable`], as far as the call tells, an
+/// update of the job's level, built for updates with the job's host flags,
+/// whose call named the geometries the job's names ([`called_shape`]).
+/// [`placed`] builds any other whole, in a range of its own, so it weighs
+/// as a build.
+fn refits(job: &Job, (top, flags, called): (bool, u32, u64)) -> bool {
+    let wanted = crate::rays::host_flags(job.flags) & !UPDATE;
+    job.flags & UPDATE != 0
+        && matches!(&job.inputs, Ok(inputs) if matches!(inputs, Inputs::Top(_)) == top)
+        && flags == wanted
+        && wanted & ALLOW_UPDATE != 0
+        && called == called_shape(job)
 }
 
 /// Whether a top level of the host's `flags` and `shape`, built whole

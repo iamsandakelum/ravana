@@ -22,17 +22,17 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::book::submitted;
-use super::budget::Keeping;
+use super::budget::{Keeping, Ways};
 use super::decode::{Read, Unpack};
 use super::frozen::Snapshot;
 use super::nameless::Why;
 use super::slabs::{Need, beyond, fitting, give_range, let_go, scratch_size, take_range};
 use super::{
     ALLOW_COMPACTION, ALLOW_UPDATE, BLOCKS, BOOK, BUILDS, COMPACTED, COPIED_FLOATS, COPIED_INDICES,
-    COUNTS, GIVEN, Inputs, Instances, Job, PAST, Positions, Ready, Refusal, TOP_ALIKE, TOP_BUILDS,
-    TOP_INSTANCES, Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES,
-    at, block_made, bounded_transform, given_back, keeping, overlapping, record_copy, record_given,
-    record_jobs, shape_of,
+    COUNTS, Calling, GIVEN, Inputs, Instances, Job, PAST, Positions, Ready, Refusal, TOP_ALIKE,
+    TOP_BUILDS, TOP_INSTANCES, Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS,
+    UPDATE, UPDATES, at, block_made, bounded_transform, called_shape, given_back, keeping,
+    overlapping, record_copy, record_given, record_jobs, refits, shape_of,
 };
 use crate::host::HostQueue;
 use crate::list::host::HostList;
@@ -220,6 +220,98 @@ fn an_update_needs_its_indices_where_they_were() {
     };
     assert_eq!(ready(0x1000).shape(), ready(0x1000).shape());
     assert_ne!(ready(0x1000).shape(), ready(0x2000).shape());
+}
+
+/// An update weighs as one only where the structure standing at its source
+/// is one it is built as an update of: of its level, built for updates
+/// with its host flags, its call naming the same geometries, whatever
+/// their vertices' place. Any other, an update of another geometry's
+/// flags, formats, counts, transform or indices' place, of more
+/// geometries, with other host flags, of a structure not built for
+/// updates or of a top level, is built whole, so it weighs as a build, as
+/// a job that is no update or was refused does.
+#[test]
+fn an_update_weighs_as_one_only_where_it_is_built_as_one() {
+    let triangles = Triangles {
+        flags: 1,
+        index_format: 57,
+        vertex_format: 6,
+        indices: 3,
+        vertices: 3,
+        index_buffer: 0x1000,
+        vertex_buffer: 0x2000,
+        stride: 12,
+        ..Triangles::default()
+    };
+    let at = 0x7000;
+    let built = job(at, ALLOW_UPDATE, 0, Inputs::Bottom(vec![triangles]));
+    let standing = (false, ALLOW_UPDATE, called_shape(&built));
+    let update = |flags, geometries| job(at, flags | UPDATE, at, Inputs::Bottom(geometries));
+    assert!(refits(&update(ALLOW_UPDATE, vec![triangles]), standing));
+    let moved = Triangles {
+        vertex_buffer: 0x3000,
+        ..triangles
+    };
+    assert!(refits(&update(ALLOW_UPDATE, vec![moved]), standing));
+    let others = [
+        Triangles {
+            flags: 0,
+            ..triangles
+        },
+        Triangles {
+            index_format: 42,
+            ..triangles
+        },
+        Triangles {
+            vertex_format: 10,
+            ..triangles
+        },
+        Triangles {
+            indices: 6,
+            ..triangles
+        },
+        Triangles {
+            vertices: 4,
+            ..triangles
+        },
+        Triangles {
+            transform: Some([0; 48]),
+            ..triangles
+        },
+        Triangles {
+            index_buffer: 0x1800,
+            ..triangles
+        },
+    ];
+    for other in others {
+        assert!(
+            !refits(&update(ALLOW_UPDATE, vec![other]), standing),
+            "{other:?}"
+        );
+    }
+    assert!(!refits(&update(ALLOW_UPDATE, vec![triangles; 2]), standing));
+    assert!(!refits(
+        &update(ALLOW_UPDATE | 0x4, vec![triangles]),
+        standing
+    ));
+    assert!(!refits(&update(0, vec![triangles]), (false, 0, standing.2)));
+    assert!(!refits(
+        &update(ALLOW_UPDATE, vec![triangles]),
+        (true, ALLOW_UPDATE, standing.2)
+    ));
+    assert!(!refits(&built, standing));
+    let refused = Job {
+        inputs: Err(Refusal::PackedIndices),
+        ..update(ALLOW_UPDATE, Vec::new())
+    };
+    assert!(!refits(&refused, standing));
+    let instances = [instance(at), instance(at)];
+    let top = Ready {
+        top: true,
+        instances: 2,
+        ..Ready::default()
+    };
+    assert_eq!(called_shape(&job(at, 0, 0, laid(&instances))), top.shape());
 }
 
 /// A structure whose bytes meet another's ends it: the one before it that
@@ -424,8 +516,9 @@ fn sizes_on_the_card(host: &crate::host::Host, mut list: HostList, built: &[u64]
 /// order, are built bottom first, the top level holding the bottom level's
 /// range among those standing and an instance naming nothing counted by
 /// the card once the list ran; an update in place keeps the bottom level's
-/// range, one asked of a structure of another shape is built whole, a copy
-/// clones it into another, and the card gives each a size within its range.
+/// range and weighs as an update, one asked of a structure of another shape
+/// is built whole and weighs as a build, a copy clones it into another, and
+/// the card gives each a size within its range.
 /// A structure refused takes out what stood at its address. The top level
 /// is counted with its instances, and counted again as built over one
 /// alike when built there again.
@@ -472,6 +565,11 @@ fn structures_are_built_on_the_card() {
         bottom,
         Inputs::Bottom(vec![triangles]),
     );
+    let calling = Calling {
+        host,
+        list: &mut list,
+    };
+    assert!(calling.weigh(&update).1);
     recorded(host, &mut list, &[update], false);
     assert_eq!(at(bottom).unwrap().0, bottom_gpu);
     assert_eq!(COUNTS[UPDATES].load(Ordering::Relaxed), updates + 1);
@@ -485,6 +583,11 @@ fn structures_are_built_on_the_card() {
             ..triangles
         }]),
     );
+    let calling = Calling {
+        host,
+        list: &mut list,
+    };
+    assert!(!calling.weigh(&reshaped).1);
     recorded(host, &mut list, &[reshaped], false);
     assert_eq!(COUNTS[UPDATES].load(Ordering::Relaxed), updates + 1);
     assert_eq!(COUNTS[BUILDS].load(Ordering::Relaxed), builds + 1);

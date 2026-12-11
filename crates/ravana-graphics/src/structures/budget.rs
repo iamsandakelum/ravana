@@ -5,16 +5,18 @@
 //! to give way within its two seconds and, past them, takes the card back.
 //! So a frame gives the card at most 6 ms of the time its structure work
 //! is estimated to take (`cost`), top levels counted though never held,
-//! updates counted as updates only where a structure built for updates
-//! stands at their source; a bottom level past what is left waits, unless
-//! no bottom level went yet that frame, when one of up to 250 ms goes alone;
-//! one past 250 ms is never built, refused. Such an update goes at its call
-//! unless `RAVANA_RT_UPDATES_AT_CALL=0`, whatever is left of the share and
-//! whatever waits, counted, as top levels go: in place, where it takes no
-//! memory, or where the memory bound leaves room. Held, an update left
-//! every top level naming its structure as it stood, so a moving character
-//! or vehicle stayed where it was in every traced ray while builds waited,
-//! for up to 30 frames and more. With
+//! updates counted as updates only where the structure standing at their
+//! source is one they update, built for updates with their flags and the
+//! geometries their call names; a bottom level past what is left waits,
+//! unless no bottom level went yet that frame, when one of up to 250 ms
+//! goes alone; one past 250 ms is never built, refused. Such an update goes
+//! at its call unless `RAVANA_RT_UPDATES_AT_CALL=0`, whatever is left of
+//! the share and whatever waits, counted, as top levels go: in place, where
+//! it takes no memory, or where the memory bound leaves room. Held, an
+//! update waited behind every build waiting, asked again each frame in
+//! place of the one before, so while an area's builds drained every top
+//! level named its structure as it stood, a moving character or vehicle
+//! staying where it was in every traced ray. With
 //! `RAVANA_RT_COST_BUDGET=0` a frame gives instead at most
 //! `RAVANA_RT_BUILDS_PER_FRAME` builds and rehydrates of bottom levels,
 //! 256 unless set, with at most 64 MiB of the indices and positions they
