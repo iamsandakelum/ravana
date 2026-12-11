@@ -865,7 +865,7 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
 /// buffer is queued ahead of the next submission, its piece of upload
 /// memory cut under the feed's lock and the bytes as they are now taken
 /// into it with the lock let go, then marked taken, the sender rung after
-/// where enough copies wait, [`Feed::bell`]; what lies in the card's own
+/// where enough copies wait, `Feed::bell`; what lies in the card's own
 /// ranges is refused, counted. Before the card buffer is made
 /// they are dropped, counted, as its first fill carries them. Called from
 /// any title thread. Where a range needs upload memory not yet made, the
@@ -1110,7 +1110,7 @@ pub fn send_through(host: &Host, needed: u64) -> bool {
 /// `RAVANA_FEED_HOLD=0` or the sender keeps up with the cuts
 /// (`RAVANA_SENDER_KEEPS_UP`), when a pass sends nothing where a
 /// submission's send wants the turn or another send has it,
-/// [`free_turn`], and else every small write of the first 1,024 copies or
+/// `free_turn`, and else every small write of the first 1,024 copies or
 /// 4 MiB queued, ringing the sender again where 256 copies or a mebibyte
 /// are left. Where the fed heap's passes are promised to submissions, a
 /// pass of their lane, [`fed_pass`], holding nothing, which waits for the

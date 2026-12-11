@@ -5,8 +5,8 @@
 //! told them ([`super::card_state`]), what a frame cost, its preparing in
 //! parts, then the line each other part of the runtime gives for the
 //! second, with its longer line every five seconds; and the window's caption
-//! follows the frame rate. The lines are written as the old
-//! runtime's heartbeat is, a message and named figures. Every present the
+//! follows the frame rate. Each line is a message and named figures.
+//! Every present the
 //! title makes is counted, whether a picture shows or not, so the frame
 //! rate is the title's own. The meter speaks on a thread of its own unless
 //! `RAVANA_METER_ASIDE=0`, so the present that ends a second waits for
@@ -267,7 +267,7 @@ fn hand(second: Second, window: usize) {
 /// Counts a present the title made at `now` in the meter and the
 /// launcher's live panel's vitals; once a second has passed the meter
 /// speaks, the caption of `window` (an address; 0 for none) following it:
-/// on its own thread, [`aside`], else here, in tests only where one asks,
+/// on its own thread, `aside`, else here, in tests only where one asks,
 /// `SPEAKS_TESTED`.
 pub fn count(now: Instant, window: usize) {
     let spoken = {
