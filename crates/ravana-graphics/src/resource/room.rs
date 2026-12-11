@@ -175,6 +175,11 @@ static TARGETS_SETTLE: Number = Number::new("RAVANA_CARD_ROOM_FOR_TARGETS_SETTLE
 /// `RAVANA_ROOM_REAL`, on unless 0.
 static ROOM_REAL: Flag = Flag::new("RAVANA_ROOM_REAL", Rule::OnUnlessZero);
 
+/// Whether the sweep reads the copies' figures it keeps room by from the
+/// live copies alone, the card-level textures' left to the lines that
+/// tell them: `RAVANA_SWEEP_LIVE_FIGURES`, on unless 0.
+static LIVE_FIGURES: Flag = Flag::new("RAVANA_SWEEP_LIVE_FIGURES", Rule::OnUnlessZero);
+
 /// Whether a texture the title shows is never held back for room: with no
 /// room on the card or in the PC's
 /// memory its copy is made from the levels that fit 256 KiB and grows once
@@ -1024,7 +1029,8 @@ pub fn terms(used: u64, budget: u64, percent: Option<i64>, idle: Idle) -> (u64, 
 
 /// Takes in the card's figures `memory` and the PC's `status`: the
 /// accounts read anew, and the PC short of memory or not, said when that
-/// changes; whether it is short.
+/// changes, and the room kept by the copies' figures, from the live copies
+/// alone unless `RAVANA_SWEEP_LIVE_FIGURES=0`; whether it is short.
 fn read_figures(
     memory: Option<crate::video::VideoMemory>,
     status: Option<ravana_sys::memory::MemoryStatus>,
@@ -1056,7 +1062,11 @@ fn read_figures(
     });
     read(card, pc, now_short);
     if let Some(memory) = memory.filter(|memory| memory.budget != 0) {
-        let textures = copies::totals();
+        let textures = if LIVE_FIGURES.on() {
+            copies::live_totals()
+        } else {
+            copies::totals()
+        };
         let (_, registry) = super::events::hosted::alive();
         TEXTURE_BYTES.store(
             textures.filled + textures.written + registry,
