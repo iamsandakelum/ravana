@@ -95,6 +95,29 @@ static DEPTH: Number = Number::new("RAVANA_SUBMIT_DEPTH");
 /// [`DEPTH`] when unset: about two frames of the title's submissions.
 const DEPTH_DEFAULT: usize = 64;
 
+/// How long, in milliseconds, the oldest wait in the line stands with a
+/// present behind it, from the first look that found nothing else free,
+/// before it is passed by force, work of other queues going meanwhile, a
+/// wait a landing still to come may meet never so: `RAVANA_WAIT_FORCE_MS`,
+/// 0 the oldest wait passed at once whenever nothing is free while a
+/// present waits.
+static WAIT_FORCE_MS: Number = Number::new("RAVANA_WAIT_FORCE_MS");
+
+/// [`WAIT_FORCE_MS`] when unset: three of the title's frames at 30 a
+/// second, for the title's processor to store a value its frame's lists
+/// wait for where the line came to the wait first, and short enough that
+/// a wait nothing will ever meet stops the picture no longer than a hitch.
+const WAIT_FORCE_MS_DEFAULT: u64 = 100;
+
+/// How long a present stands behind a wait before it is passed by force,
+/// [`WAIT_FORCE_MS`]: none for at once.
+fn patience() -> Option<std::time::Duration> {
+    let millis = WAIT_FORCE_MS.get().map_or(WAIT_FORCE_MS_DEFAULT, |asked| {
+        u64::try_from(asked).unwrap_or(0)
+    });
+    (millis > 0).then(|| std::time::Duration::from_millis(millis))
+}
+
 /// The most presents in the line when a present returns:
 /// `RAVANA_SUBMIT_FRAMES`.
 static FRAMES: Number = Number::new("RAVANA_SUBMIT_FRAMES");
@@ -507,6 +530,14 @@ impl LineWork for LineJob {
         }
     }
 
+    fn lands(condition: &Stand) -> bool {
+        match condition {
+            Stand::Memory(wait, _) => crate::list::flights::waits_for_landing(wait),
+            Stand::Fence(fence, value) => crate::list::flights::signals_reach(fence.at(), *value),
+            Stand::Lists(_) => false,
+        }
+    }
+
     fn is_present(&self) -> bool {
         matches!(self.work, Work::Present(_))
     }
@@ -657,10 +688,13 @@ impl LineWork for LineJob {
             work,
             entered,
         } = self;
-        if forced {
-            passed_by_force(&work);
-        }
         let holding = work.holding_since(last_done(queue));
+        if forced {
+            passed_by_force(
+                &work,
+                holding.map(|since| began.saturating_duration_since(since)),
+            );
+        }
         let kind = work.kind_of_work();
         match work {
             Work::Fence { .. } => count_wait(FENCES_RUN),
@@ -766,21 +800,26 @@ pub(crate) fn forget(queue: usize) {
 
 /// Counts a wait passed by force at a present and says so, the first 16
 /// times and then at powers of two: for a fence, the value it wanted and
-/// the one it had reached; for memory, where it looked and the value it
-/// wanted.
-fn passed_by_force(work: &Work) {
+/// the one it had reached; for memory, where it looked, the value it
+/// wanted and the value there; for both, how long it had held its queue,
+/// `held`.
+fn passed_by_force(work: &Work, held: Option<std::time::Duration>) {
     tally(Count::Passed, 1);
     let forced = FORCED_TOLD.fetch_add(1, Ordering::Relaxed) + 1;
     if forced > FORCED_TOLD_ALWAYS && !forced.is_power_of_two() {
         return;
     }
+    let held_ms = held.map_or(0.0, |held| held.as_secs_f64() * 1_000.0);
     match work {
         Work::Fence { fence, value, .. } => {
             let reached = fence.value();
-            tracing::warn!(target: "d3d12", forced, wanted = value, reached, "the line passed a queue's wait at a present: nothing had brought its fence to the value");
+            tracing::warn!(target: "d3d12", forced, wanted = value, reached, queue_held_ms = format_args!("{held_ms:.1}"), "the line passed a queue's wait at a present: nothing had brought its fence to the value");
         }
         Work::Memory { wait, .. } => {
-            tracing::warn!(target: "d3d12", forced, address = format_args!("{:#x}", wait.address), wanted = wait.reference, "the line passed a queue's wait at a present: memory never held the value");
+            let there = wait
+                .value_now()
+                .map_or_else(|| String::from("unreadable"), |value| value.to_string());
+            tracing::warn!(target: "d3d12", forced, address = format_args!("{:#x}", wait.address), wanted = wait.reference, %there, queue_held_ms = format_args!("{held_ms:.1}"), "the line passed a queue's wait at a present: memory never held the value");
         }
         Work::Run(_)
         | Work::Joined { .. }
@@ -818,10 +857,14 @@ pub(crate) fn wanted() -> bool {
     !cfg!(test) && LINE_ON.on() && fallback::cuts_at_waits() && line().is_some()
 }
 
-/// The line, its thread started the first time; none when the thread
-/// cannot start.
+/// The line, its thread started the first time, patient as
+/// `RAVANA_WAIT_FORCE_MS` says; none when the thread cannot start.
 pub(crate) fn line() -> Option<&'static SubmitLine<LineJob>> {
-    let line = LINE.get_or_init(|| SubmitLine::new(super::forces()).measured(gaps_on()));
+    let line = LINE.get_or_init(|| {
+        SubmitLine::new(super::forces())
+            .patient(patience())
+            .measured(gaps_on())
+    });
     SERVED.get_or_init(|| start(line)).then_some(line)
 }
 

@@ -1,13 +1,15 @@
 //! Spec 08 cases 8.16 to 8.20: the line's rules on a kind of work of the
-//! tests' own (waits on a fence, runs, a slow run behind a gate, signals,
-//! presents, groups that join up to three, some across queues, and
-//! submissions still being gathered), with values of their own; the jobs
-//! steps take out, told so; when the line counts as busy, sending what
-//! scratch slots wait for; where its thread's time and the card's gaps go
-//! when its gaps are counted; the relay's wake, which never waits for the
-//! line's lock; and what may not wait under that lock.
+//! tests' own (waits on a fence, some a landing still to come may meet,
+//! runs, a slow run behind a gate, signals, presents, groups that join up
+//! to three, some across queues, and submissions still being gathered),
+//! with values of their own; the jobs steps take out, told so; when a
+//! patient line passes a wait a present stands behind; when the line
+//! counts as busy, sending what scratch slots wait for; where its thread's
+//! time and the card's gaps go when its gaps are counted; the relay's
+//! wake, which never waits for the line's lock; and what may not wait
+//! under that lock.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -91,6 +93,9 @@ struct Gate {
 enum Fake {
     /// A wait for `fence` to reach a value.
     Wait(Fence, u64, Arc<Record>),
+    /// A wait for `fence` to reach a value that a landing still to come
+    /// may meet while the flag holds.
+    Landing(Fence, u64, Arc<AtomicBool>, Arc<Record>),
     /// A run that takes nothing along, and the mark it was told.
     Run(String, Arc<Record>, Option<u64>),
     /// A run that waits behind a gate.
@@ -114,17 +119,23 @@ enum Fake {
     Gathering(Fence, Vec<Fake>),
 }
 
-/// What the tests' work stands at: a fence reaching a value.
+/// What the tests' work stands at: a fence reaching a value, and the flag
+/// that holds while a landing still to come may meet it.
 #[derive(Debug, Clone)]
-struct Reaches(Fence, u64);
+struct Reaches(Fence, u64, Option<Arc<AtomicBool>>);
 
 impl LineWork for Fake {
     type Condition = Reaches;
 
     fn condition(&self) -> Option<Reaches> {
         match self {
-            Self::Wait(fence, value, _) => Some(Reaches(Arc::clone(fence), *value)),
-            Self::Gathering(fence, _) => Some(Reaches(Arc::clone(fence), 1)),
+            Self::Wait(fence, value, _) => Some(Reaches(Arc::clone(fence), *value, None)),
+            Self::Landing(fence, value, landing, _) => Some(Reaches(
+                Arc::clone(fence),
+                *value,
+                Some(Arc::clone(landing)),
+            )),
+            Self::Gathering(fence, _) => Some(Reaches(Arc::clone(fence), 1, None)),
             _ => None,
         }
     }
@@ -135,6 +146,13 @@ impl LineWork for Fake {
 
     fn parks_at(_condition: &Reaches) -> Park {
         Park::Fence
+    }
+
+    fn lands(condition: &Reaches) -> bool {
+        condition
+            .2
+            .as_ref()
+            .is_some_and(|landing| landing.load(Ordering::Acquire))
     }
 
     fn is_present(&self) -> bool {
@@ -193,7 +211,7 @@ impl LineWork for Fake {
 
     fn run(self, forced: bool) {
         match self {
-            Self::Wait(_, _, record) => {
+            Self::Wait(_, _, record) | Self::Landing(_, _, _, record) => {
                 if forced {
                     record.forced.fetch_add(1, Ordering::AcqRel);
                 }
@@ -250,7 +268,9 @@ impl LineWork for Fake {
 
     fn taken_out(&mut self) {
         let (name, record) = match self {
-            Self::Wait(_, _, record) => (String::from("wait"), record),
+            Self::Wait(_, _, record) | Self::Landing(_, _, _, record) => {
+                (String::from("wait"), record)
+            }
             Self::Signal(_, value, record) => (format!("signal {value}"), record),
             Self::Run(name, record, _)
             | Self::Slow(name, record, _)
@@ -310,6 +330,17 @@ fn wait(fence: &Fence, value: u64, record: &Arc<Record>) -> Fake {
     Fake::Wait(Arc::clone(fence), value, Arc::clone(record))
 }
 
+/// A wait for `fence` to reach `value` that a landing still to come may
+/// meet while `flying` holds.
+fn landing(fence: &Fence, value: u64, flying: &Arc<AtomicBool>, record: &Arc<Record>) -> Fake {
+    Fake::Landing(
+        Arc::clone(fence),
+        value,
+        Arc::clone(flying),
+        Arc::clone(record),
+    )
+}
+
 /// A signal of `fence` to `value`.
 fn signal(fence: &Fence, value: u64, record: &Arc<Record>) -> Fake {
     Fake::Signal(Arc::clone(fence), value, Arc::clone(record))
@@ -324,6 +355,15 @@ fn present(name: &str, record: &Arc<Record>) -> Fake {
 fn parts() -> (SubmitLine<Fake>, Arc<Record>, Fence) {
     (
         SubmitLine::new(true),
+        Arc::new(Record::default()),
+        Fence::default(),
+    )
+}
+
+/// A line patient for `patience`, a record and a fence at 0.
+fn patient(patience: Duration) -> (SubmitLine<Fake>, Arc<Record>, Fence) {
+    (
+        SubmitLine::new(true).patient(Some(patience)),
         Arc::new(Record::default()),
         Fence::default(),
     )
@@ -493,14 +533,238 @@ fn a_wait_holds_its_own_queue() {
     assert_eq!(line.counts(), (0, 0, 0));
 }
 
+/// A patient line never passes a wait a landing still to come may meet,
+/// however long a present stands behind it, even with no time to spare:
+/// the wait goes once the landing meets it, the present behind it, with
+/// nothing forced; a wait the landing leaves unmet is passed by force at
+/// the next look, and its present goes. A line that is not patient passes
+/// such a wait at once.
+#[test]
+fn a_patient_line_leaves_a_wait_to_its_landing() {
+    let (line, record, fence) = patient(Duration::ZERO);
+    let flying = Arc::new(AtomicBool::new(true));
+    line.put(
+        2,
+        vec![landing(&fence, 5, &flying, &record), run("held", &record)],
+    );
+    line.put(1, vec![run("draw", &record), present("present", &record)]);
+    look(&line);
+    std::thread::sleep(Duration::from_millis(5));
+    look(&line);
+    let in_the_air = (record.ran(), record.forced.load(Ordering::Acquire));
+    fence.store(5, Ordering::Release);
+    flying.store(false, Ordering::Release);
+    look(&line);
+    let met = (record.ran(), record.forced.load(Ordering::Acquire));
+    flying.store(true, Ordering::Release);
+    line.put(
+        2,
+        vec![
+            landing(&fence, 9, &flying, &record),
+            run("held again", &record),
+        ],
+    );
+    line.put(1, vec![present("present 2", &record)]);
+    look(&line);
+    let again = record.ran().len();
+    flying.store(false, Ordering::Release);
+    look(&line);
+    assert_eq!(in_the_air, (vec![String::from("draw")], 0));
+    assert_eq!(
+        met,
+        (
+            vec![
+                String::from("draw"),
+                String::from("held"),
+                String::from("present")
+            ],
+            0
+        )
+    );
+    assert_eq!(again, 3);
+    assert_eq!(
+        record.ran(),
+        ["draw", "held", "present", "held again", "present 2"]
+    );
+    assert_eq!(record.forced.load(Ordering::Acquire), 1);
+    assert_eq!(line.counts(), (0, 0, 0));
+    let (hasty, record, fence) = parts();
+    let flying = Arc::new(AtomicBool::new(true));
+    hasty.put(
+        2,
+        vec![landing(&fence, 5, &flying, &record), run("held", &record)],
+    );
+    hasty.put(1, vec![present("present", &record)]);
+    look(&hasty);
+    assert_eq!(record.ran(), ["held", "present"]);
+    assert_eq!(record.forced.load(Ordering::Acquire), 1);
+}
+
+/// A patient line holds a present behind a wait nothing meets for as long
+/// as its patience lasts, here longer than any test: looks leave the wait,
+/// the frame's work before the present goes, and so does another queue's
+/// work put meanwhile; once the processor stores the value the wait goes
+/// with nothing forced, the present and the next frame behind it.
+#[test]
+fn a_patient_line_holds_a_present_behind_a_wait_while_other_work_goes() {
+    let (line, record, fence) = patient(Duration::from_secs(600));
+    line.put(2, vec![wait(&fence, 9, &record), run("held", &record)]);
+    let frame = vec![
+        run("draw", &record),
+        present("present", &record),
+        run("next frame", &record),
+    ];
+    line.put(1, frame);
+    look(&line);
+    line.put(3, vec![run("async", &record)]);
+    look(&line);
+    std::thread::sleep(Duration::from_millis(5));
+    look(&line);
+    let standing = (record.ran(), line.counts());
+    fence.store(9, Ordering::Release);
+    look(&line);
+    assert_eq!(
+        standing,
+        (vec![String::from("draw"), String::from("async")], (1, 2, 4))
+    );
+    assert_eq!(
+        record.ran(),
+        ["draw", "async", "held", "present", "next frame"]
+    );
+    assert_eq!(record.forced.load(Ordering::Acquire), 0);
+    assert_eq!(line.counts(), (0, 0, 0));
+}
+
+/// A patient line passes a wait nothing meets once it has stood for the
+/// patience with a present behind it, counted from the first look that
+/// found nothing else free: that look leaves it, and work another queue
+/// puts every half patience, going meanwhile, does not begin the stand
+/// anew, so the wait is passed by force at the first look once the
+/// patience has run, by the second such work at the latest, the present
+/// and the next frame going behind it.
+#[test]
+fn a_patient_line_passes_a_wait_once_it_has_stood_the_patience() {
+    let patience = Duration::from_millis(100);
+    let (line, record, fence) = patient(patience);
+    line.put(2, vec![wait(&fence, 9, &record), run("held", &record)]);
+    let frame = vec![
+        run("draw", &record),
+        present("present", &record),
+        run("next frame", &record),
+    ];
+    line.put(1, frame);
+    look(&line);
+    let begun = record.ran();
+    let mut steady = 0;
+    while steady < 8 && !record.ran().iter().any(|name| name == "held") {
+        std::thread::sleep(patience / 2);
+        line.put(3, vec![run(&format!("async {steady}"), &record)]);
+        look(&line);
+        steady += 1;
+    }
+    let expected: Vec<String> = std::iter::once(String::from("draw"))
+        .chain((0..steady).map(|work| format!("async {work}")))
+        .chain(["held", "present", "next frame"].map(String::from))
+        .collect();
+    assert_eq!(begun, ["draw"]);
+    assert!(
+        (1..=2).contains(&steady),
+        "passed after {steady} works of another queue"
+    );
+    assert_eq!(record.ran(), expected);
+    assert_eq!(record.forced.load(Ordering::Acquire), 1);
+    assert_eq!(line.counts(), (0, 0, 0));
+}
+
+/// A patient line gives each wait a stand of its own, the parts of a
+/// translation sharing their number among them: once the first of two
+/// waits a translation became has stood the patience and is passed, the
+/// second, standing next, is left at that look and the one after, and is
+/// passed only once it has stood the patience itself.
+#[test]
+fn each_wait_of_a_translation_stands_the_patience() {
+    let patience = Duration::from_millis(100);
+    let (line, record, fence) = patient(patience);
+    let gathered = Fence::default();
+    let parts = vec![
+        wait(&fence, 5, &record),
+        run("first", &record),
+        wait(&fence, 9, &record),
+        run("second", &record),
+    ];
+    line.put(2, vec![Fake::Gathering(Arc::clone(&gathered), parts)]);
+    line.put(1, vec![present("present", &record)]);
+    gathered.store(1, Ordering::Release);
+    look(&line);
+    let begun = record.ran();
+    std::thread::sleep(patience);
+    look(&line);
+    let first = (record.ran(), record.forced.load(Ordering::Acquire));
+    look(&line);
+    let second = record.ran();
+    std::thread::sleep(patience);
+    look(&line);
+    assert_eq!(begun, Vec::<String>::new());
+    assert_eq!(first, (vec![String::from("first")], 1));
+    assert_eq!(second, ["first"]);
+    assert_eq!(record.ran(), ["first", "second", "present"]);
+    assert_eq!(record.forced.load(Ordering::Acquire), 2);
+    assert_eq!(line.counts(), (0, 0, 0));
+}
+
+/// Served by its thread, a patient line holds a present behind a wait for
+/// a value the processor stores only after the present was put, as the
+/// game's processor stores a value its frame's lists wait for, at times
+/// once the line has come to the wait: the store frees the wait with
+/// nothing forced and the present goes after it; a value never stored is
+/// passed by force once the wait has stood for the patience.
+#[test]
+fn a_patient_line_waits_for_a_value_stored_after_the_present() {
+    let patience = Duration::from_secs(1);
+    let line = Arc::new(SubmitLine::new(true).patient(Some(patience)));
+    let (record, fence) = (Arc::new(Record::default()), Fence::default());
+    let server = Arc::clone(&line);
+    std::thread::spawn(move || server.serve());
+    let frame = vec![
+        wait(&fence, 1, &record),
+        run("frame 1", &record),
+        present("present 1", &record),
+    ];
+    line.put(1, frame);
+    std::thread::sleep(Duration::from_millis(30));
+    let before = record.ran();
+    fence.store(1, Ordering::Release);
+    within(Duration::from_secs(5), || record.ran().len() == 2);
+    let stored = record.forced.load(Ordering::Acquire);
+    let began = Instant::now();
+    let frame = vec![
+        wait(&fence, 2, &record),
+        run("frame 2", &record),
+        present("present 2", &record),
+    ];
+    line.put(1, frame);
+    within(Duration::from_secs(5), || record.ran().len() == 4);
+    let stood = began.elapsed();
+    assert_eq!(before, Vec::<String>::new());
+    assert_eq!(stored, 0);
+    assert!(stood >= patience, "passed after {stood:?}");
+    assert_eq!(
+        record.ran(),
+        ["frame 1", "present 1", "frame 2", "present 2"]
+    );
+    assert_eq!(record.forced.load(Ordering::Acquire), 1);
+}
+
 /// Waits until `done` holds, for a second at the most.
 fn within_a_second(done: impl Fn() -> bool) {
+    within(Duration::from_secs(1), done);
+}
+
+/// Waits until `done` holds, for `most` at the most.
+fn within(most: Duration, done: impl Fn() -> bool) {
     let started = Instant::now();
     while !done() {
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "not within a second"
-        );
+        assert!(started.elapsed() < most, "not within {most:?}");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
