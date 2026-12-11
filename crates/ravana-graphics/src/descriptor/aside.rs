@@ -13,9 +13,8 @@
 //! may write records, and while copies grown for more levels are shown.
 //! `RAVANA_HEAP_SYNC_ASIDE=0` runs every round on the submitting thread.
 //! The round thread runs above normal on the fast cores, as the line's
-//! thread does, and its helpers at the helper priority, on any processor
-//! (`RAVANA_POOLS_ANYWHERE`, on unless 0), else on the fast cores from
-//! `RAVANA_FAST_CORES=2`.
+//! thread does, and its helpers at the helper priority, on the fast cores
+//! from `RAVANA_FAST_CORES=2`.
 //!
 //! With `RAVANA_HEAP_SYNC_AT_SUBMIT` (on unless 0) the round is asked as
 //! the title submits, before the line takes the submission, spec 05's

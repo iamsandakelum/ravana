@@ -36,9 +36,8 @@ mod tests;
 pub const BLOCK: usize = quiet::BLOCK;
 
 /// Places the calling thread as a helper of Ravana's that a frame waits
-/// for one by one: at the helpers' priority and, when `RAVANA_FAST_CORES`
-/// reaches their stage, on the fast cores, as the write watch's own askers
-/// are placed.
+/// for one by one: at the helpers' priority and, from `RAVANA_FAST_CORES`
+/// 1, on the fast cores, as the write watch's own askers are placed.
 pub fn place_helper() {
     place::place(place::Role::Chain);
 }
@@ -55,15 +54,15 @@ pub fn place_round() {
 }
 
 /// Places the calling thread as one of a pool sharing the line's, a
-/// landing's or a round's work: as a helper, but on any processor with
-/// `RAVANA_POOLS_ANYWHERE`.
+/// landing's or a round's work: at the helpers' priority and, from
+/// `RAVANA_FAST_CORES` 2, on the fast cores.
 pub fn place_pool() {
     place::place(place::Role::Pool);
 }
 
-/// Places the calling thread as one applying the game's list calls: as a
-/// helper, but at normal priority with `RAVANA_THIN_YIELDS` and on any
-/// processor with `RAVANA_THIN_ANYWHERE`.
+/// Places the calling thread as one applying the game's list calls: as one
+/// of a pool, but one below the helpers' priority with `RAVANA_THIN_YIELDS`
+/// and on any processor with `RAVANA_THIN_ANYWHERE`.
 pub fn place_list_thread() {
     place::place(place::Role::List);
 }

@@ -1,26 +1,21 @@
 //! Where Ravana's threads run and how eagerly, by the work each does. Each
 //! asks once, at its start:
-//! - the submission line's thread and a record round's, which a frame
-//!   waits for: above normal and, from `RAVANA_FAST_CORES` 1 (2 by
-//!   default), on the fast cores;
+//! - the submission line's thread and a record round's: above normal and,
+//!   from `RAVANA_FAST_CORES` 1 (2 by default), on the fast cores;
 //! - the threads a frame waits for one by one (the relay, the lander, the
 //!   late wait's helper, the sender, the askers): at the helpers' priority,
-//!   `RAVANA_HELPER_PRIORITY` (above normal by default), and from stage 2
-//!   on the fast cores;
+//!   `RAVANA_HELPER_PRIORITY` (above normal by default), from stage 1 on the
+//!   fast cores;
 //! - the pools sharing the line's, a landing's or a round's work: at the
-//!   helpers' priority, on any processor with `RAVANA_POOLS_ANYWHERE` (on
-//!   unless 0), else as those;
-//! - the threads applying the game's list calls: at normal priority, below
-//!   the helpers they would otherwise hold back, with `RAVANA_THIN_YIELDS`,
-//!   and on any processor with `RAVANA_THIN_ANYWHERE` (both on unless 0);
-//!   else as the pools.
+//!   helpers' priority, from stage 2 on the fast cores;
+//! - the threads applying the game's list calls: one below the helpers'
+//!   priority and normal at most with `RAVANA_THIN_YIELDS`, so a helper
+//!   woken beside them runs first, and on any processor with
+//!   `RAVANA_THIN_ANYWHERE` (both on unless 0); else as the pools.
 //!
 //! The fast cores are group 0's fastest on a processor that mixes core
 //! kinds, those under the largest cache on one with a die of extra cache
-//! (`ravana_sys::cpu::fast_sets`); with the cores of one kind the threads
-//! that run anywhere leave them to the threads a frame waits for, and use
-//! the efficiency cores when the fast ones are busy rather than a fast
-//! core's second logical processor.
+//! (`ravana_sys::cpu::fast_sets`).
 
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
@@ -34,24 +29,24 @@ use crate::settings;
 static THIN_YIELDS: Flag = Flag::new("RAVANA_THIN_YIELDS", Rule::OnUnlessZero);
 
 /// `0` keeps the threads applying the game's list calls to the fast cores
-/// with the helpers.
+/// with the pools.
 static THIN_ANYWHERE: Flag = Flag::new("RAVANA_THIN_ANYWHERE", Rule::OnUnlessZero);
 
-/// `0` keeps the pools to the fast cores with the helpers.
-static POOLS_ANYWHERE: Flag = Flag::new("RAVANA_POOLS_ANYWHERE", Rule::OnUnlessZero);
-
-/// The stage of `RAVANA_FAST_CORES` from which the line's and the rounds'
-/// threads keep to the fast cores.
+/// The stage of `RAVANA_FAST_CORES` from which the threads a frame waits
+/// for keep to the fast cores.
 const FRAME_STAGE: i64 = 1;
 
-/// The stage from which the helpers keep to the fast cores.
-const HELPER_STAGE: i64 = 2;
+/// The stage from which the pools keep to the fast cores.
+const POOL_STAGE: i64 = 2;
 
 /// Above normal priority, as `SetThreadPriority` takes it.
 const ABOVE_NORMAL: i32 = 1;
 
 /// Normal priority.
 const NORMAL: i32 = 0;
+
+/// The lowest priority a thread of Ravana's takes.
+const LOWEST: i32 = -2;
 
 /// Group 0's fastest cores, asked once; empty on a processor of one kind.
 static FAST: OnceLock<Vec<u32>> = OnceLock::new();
@@ -83,8 +78,6 @@ struct Switches {
     thin_yields: bool,
     /// `RAVANA_THIN_ANYWHERE`.
     thin_anywhere: bool,
-    /// `RAVANA_POOLS_ANYWHERE`.
-    pools_anywhere: bool,
 }
 
 /// Where a thread runs and how eagerly.
@@ -107,26 +100,22 @@ fn chosen<'a>(role: Role, switches: Switches, fast: &'a [u32]) -> Placement<'a> 
         },
         Role::Chain => Placement {
             level: switches.helper,
-            sets: from(HELPER_STAGE),
+            sets: from(FRAME_STAGE),
         },
         Role::Pool => Placement {
             level: switches.helper,
-            sets: if switches.pools_anywhere {
-                &[]
-            } else {
-                from(HELPER_STAGE)
-            },
+            sets: from(POOL_STAGE),
         },
         Role::List => Placement {
             level: if switches.thin_yields {
-                NORMAL
+                (switches.helper - 1).clamp(LOWEST, NORMAL)
             } else {
                 switches.helper
             },
             sets: if switches.thin_anywhere {
                 &[]
             } else {
-                from(HELPER_STAGE)
+                from(POOL_STAGE)
             },
         },
     }
@@ -141,7 +130,6 @@ fn switches() -> Switches {
             .unwrap_or(ABOVE_NORMAL),
         thin_yields: THIN_YIELDS.on(),
         thin_anywhere: THIN_ANYWHERE.on(),
-        pools_anywhere: POOLS_ANYWHERE.on(),
     }
 }
 
@@ -172,19 +160,22 @@ mod tests {
     /// The fast sets the tests place threads on.
     const FAST: [u32; 4] = [256, 257, 258, 259];
 
-    /// The switches as before roles placed the pools and the list
-    /// threads: every one of them 0, the stage and priority their defaults.
-    const BEFORE: Switches = Switches {
+    /// Every role.
+    const ROLES: [Role; 5] = [Role::Line, Role::Round, Role::Chain, Role::Pool, Role::List];
+
+    /// The switches with both list switches 0, the stage and priority their
+    /// defaults.
+    const OFF: Switches = Switches {
         stage: 2,
         helper: 1,
         thin_yields: false,
         thin_anywhere: false,
-        pools_anywhere: false,
     };
 
-    /// The placement every role had before: the line and the rounds above
-    /// normal on the fast cores from stage 1, every other thread at the
-    /// helpers' priority on them from stage 2.
+    /// The placement each role had before roles placed threads, with the
+    /// stage given: the line and the rounds above normal on the fast cores
+    /// from stage 1, every other thread at the helpers' priority on them
+    /// from stage 2.
     fn before(role: Role, stage: i64, helper: i32) -> Placement<'static> {
         let (level, from) = match role {
             Role::Line | Role::Round => (1, 1),
@@ -196,21 +187,26 @@ mod tests {
         }
     }
 
-    /// With the three switches 0 every role is placed as before, at every
-    /// stage and helpers' priority.
+    /// With both list switches 0 every role is placed as before at every
+    /// helpers' priority and every stage but 1, where the threads a frame
+    /// waits for one by one now keep to the fast cores beside the line's.
     #[test]
     fn switches_off_place_as_before() {
-        for role in [Role::Line, Role::Round, Role::Chain, Role::Pool, Role::List] {
+        for role in ROLES {
             for stage in 0..=3 {
                 for helper in -2..=2 {
                     let switches = Switches {
                         stage,
                         helper,
-                        ..BEFORE
+                        ..OFF
                     };
+                    let mut expected = before(role, stage, helper);
+                    if role == Role::Chain && stage == 1 {
+                        expected.sets = &FAST;
+                    }
                     assert_eq!(
                         chosen(role, switches, &FAST),
-                        before(role, stage, helper),
+                        expected,
                         "{role:?} {stage} {helper}"
                     );
                 }
@@ -218,16 +214,15 @@ mod tests {
         }
     }
 
-    /// By default the list threads run anywhere at normal priority and the
-    /// pools anywhere at the helpers'; each switch alone moves only its
-    /// own threads; the others keep their places.
+    /// By default the list threads run anywhere one below the helpers and
+    /// normal at most; each list switch alone moves only its own part; the
+    /// other roles keep their places.
     #[test]
-    fn switches_move_their_own_threads() {
+    fn list_switches_move_the_list_threads_alone() {
         let on = Switches {
             thin_yields: true,
             thin_anywhere: true,
-            pools_anywhere: true,
-            ..BEFORE
+            ..OFF
         };
         assert_eq!(
             chosen(Role::List, on, &FAST),
@@ -236,19 +231,16 @@ mod tests {
                 sets: &[]
             }
         );
-        assert_eq!(
-            chosen(Role::Pool, on, &FAST),
-            Placement {
-                level: 1,
-                sets: &[]
-            }
-        );
-        for role in [Role::Line, Role::Round, Role::Chain] {
+        for (helper, level) in [(2, 0), (1, 0), (0, -1), (-1, -2), (-2, -2)] {
+            let switches = Switches { helper, ..on };
+            assert_eq!(chosen(Role::List, switches, &FAST).level, level);
+        }
+        for role in [Role::Line, Role::Round, Role::Chain, Role::Pool] {
             assert_eq!(chosen(role, on, &FAST), before(role, 2, 1), "{role:?}");
         }
         let yields = Switches {
             thin_yields: true,
-            ..BEFORE
+            ..OFF
         };
         assert_eq!(
             chosen(Role::List, yields, &FAST),
@@ -259,7 +251,7 @@ mod tests {
         );
         let anywhere = Switches {
             thin_anywhere: true,
-            ..BEFORE
+            ..OFF
         };
         assert_eq!(
             chosen(Role::List, anywhere, &FAST),
@@ -268,11 +260,6 @@ mod tests {
                 sets: &[]
             }
         );
-        assert_eq!(
-            chosen(Role::Pool, anywhere, &FAST),
-            before(Role::Pool, 2, 1)
-        );
-        assert_eq!(chosen(Role::List, on, &[]).sets, &[] as &[u32]);
     }
 
     /// A thread placed by its role takes the priority chosen and keeps to
