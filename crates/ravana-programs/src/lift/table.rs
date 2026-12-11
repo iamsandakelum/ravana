@@ -4554,7 +4554,15 @@ pub(super) const SEE_THROUGH: &[u64] = &[
 /// opaque query a step, while `RAVANA_RT_STEPS` is unset: the probes' and
 /// the irradiance cache's gathers and the screen probes' rays in both
 /// builds, whose bodies tell back faces, see-through classes and the
-/// inside of geometry apart.
+/// inside of geometry apart. Unless `RAVANA_RT_STEPS_BOUNDED` is `0`, the
+/// screen probes' walks that cull back faces and keep each triangle's own
+/// opacity step too, bounded by the nearest opaque triangle: their code
+/// sends a triangle to the body only where the instance's opacity bits or
+/// the triangle's own bit leave it not opaque (`f22a76fcb967ee59` 0xeb4
+/// and 0xedc, 0x1d34 and 0x1d5c, 0x28e4 and 0x290c; `9ac4b1d124bf5473`
+/// 0xf58 and 0xf84), and the body passes over the record classes of bits
+/// 9, 11, 12 and 14 to 17, which every triangle taken as opaque stopped
+/// the probes' rays at.
 pub(super) const STEPS: &[u64] = &[
     0x3592_426e_3e91_42d8,
     0xb58e_b3ca_6ee4_6427,

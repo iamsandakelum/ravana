@@ -3,14 +3,16 @@
 //! the card, levels built, updated, copied and refused, built from the
 //! console's packed indices and quantised positions, ended as the title
 //! gives their memory back, compacted, the reasons an instance names
-//! none, instances named before the card built their bottom level, and
-//! held builds built from their inputs as they were at their call; each
-//! card test ends with the debug layer, when it is on, having said
-//! nothing.
+//! none, instances named before the card built their bottom level, top
+//! levels built again in the range a dispatch bound before, what a
+//! dispatch's range holds as its top level moves on, a ray traced through
+//! the submission line, and held builds built from their inputs as they
+//! were at their call; each card test ends with the debug layer, when it
+//! is on, having said nothing.
 
 use std::collections::BTreeMap;
-use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -18,21 +20,22 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC, D3D12_RAYTRACING_GEOMETRY_DESC,
     D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+    ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::book::submitted;
-use super::budget::Keeping;
+use super::budget::{Keeping, Ways};
 use super::decode::{Read, Unpack};
 use super::frozen::Snapshot;
 use super::nameless::Why;
 use super::slabs::{Need, beyond, fitting, give_range, let_go, scratch_size, take_range};
 use super::{
     ALLOW_COMPACTION, ALLOW_UPDATE, BLOCKS, BOOK, BUILDS, COMPACTED, COPIED_FLOATS, COPIED_INDICES,
-    COUNTS, GIVEN, Inputs, Instances, Job, PAST, Positions, Ready, Refusal, TOP_ALIKE, TOP_BUILDS,
-    TOP_INSTANCES, Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES,
-    at, block_made, bounded_transform, given_back, keeping, overlapping, record_copy, record_given,
-    record_jobs, shape_of,
+    COUNTS, Calling, GIVEN, Inputs, Instances, Job, PAST, Positions, Ready, Refusal, TOP_ALIKE,
+    TOP_BUILDS, TOP_INSTANCES, TOP_UPDATES, Triangles, UNCOMPACTED, UNPACKED_INDICES,
+    UNPACKED_POSITIONS, UPDATE, UPDATES, at, block_made, bounded_transform, called_shape,
+    given_back, keeping, overlapping, record_copy, record_given, record_jobs, refits, shape_of,
 };
 use crate::host::HostQueue;
 use crate::list::host::HostList;
@@ -220,6 +223,98 @@ fn an_update_needs_its_indices_where_they_were() {
     };
     assert_eq!(ready(0x1000).shape(), ready(0x1000).shape());
     assert_ne!(ready(0x1000).shape(), ready(0x2000).shape());
+}
+
+/// An update weighs as one only where the structure standing at its source
+/// is one it is built as an update of: of its level, built for updates
+/// with its host flags, its call naming the same geometries, whatever
+/// their vertices' place. Any other, an update of another geometry's
+/// flags, formats, counts, transform or indices' place, of more
+/// geometries, with other host flags, of a structure not built for
+/// updates or of a top level, is built whole, so it weighs as a build, as
+/// a job that is no update or was refused does.
+#[test]
+fn an_update_weighs_as_one_only_where_it_is_built_as_one() {
+    let triangles = Triangles {
+        flags: 1,
+        index_format: 57,
+        vertex_format: 6,
+        indices: 3,
+        vertices: 3,
+        index_buffer: 0x1000,
+        vertex_buffer: 0x2000,
+        stride: 12,
+        ..Triangles::default()
+    };
+    let at = 0x7000;
+    let built = job(at, ALLOW_UPDATE, 0, Inputs::Bottom(vec![triangles]));
+    let standing = (false, ALLOW_UPDATE, called_shape(&built));
+    let update = |flags, geometries| job(at, flags | UPDATE, at, Inputs::Bottom(geometries));
+    assert!(refits(&update(ALLOW_UPDATE, vec![triangles]), standing));
+    let moved = Triangles {
+        vertex_buffer: 0x3000,
+        ..triangles
+    };
+    assert!(refits(&update(ALLOW_UPDATE, vec![moved]), standing));
+    let others = [
+        Triangles {
+            flags: 0,
+            ..triangles
+        },
+        Triangles {
+            index_format: 42,
+            ..triangles
+        },
+        Triangles {
+            vertex_format: 10,
+            ..triangles
+        },
+        Triangles {
+            indices: 6,
+            ..triangles
+        },
+        Triangles {
+            vertices: 4,
+            ..triangles
+        },
+        Triangles {
+            transform: Some([0; 48]),
+            ..triangles
+        },
+        Triangles {
+            index_buffer: 0x1800,
+            ..triangles
+        },
+    ];
+    for other in others {
+        assert!(
+            !refits(&update(ALLOW_UPDATE, vec![other]), standing),
+            "{other:?}"
+        );
+    }
+    assert!(!refits(&update(ALLOW_UPDATE, vec![triangles; 2]), standing));
+    assert!(!refits(
+        &update(ALLOW_UPDATE | 0x4, vec![triangles]),
+        standing
+    ));
+    assert!(!refits(&update(0, vec![triangles]), (false, 0, standing.2)));
+    assert!(!refits(
+        &update(ALLOW_UPDATE, vec![triangles]),
+        (true, ALLOW_UPDATE, standing.2)
+    ));
+    assert!(!refits(&built, standing));
+    let refused = Job {
+        inputs: Err(Refusal::PackedIndices),
+        ..update(ALLOW_UPDATE, Vec::new())
+    };
+    assert!(!refits(&refused, standing));
+    let instances = [instance(at), instance(at)];
+    let top = Ready {
+        top: true,
+        instances: 2,
+        ..Ready::default()
+    };
+    assert_eq!(called_shape(&job(at, 0, 0, laid(&instances))), top.shape());
 }
 
 /// A structure whose bytes meet another's ends it: the one before it that
@@ -424,8 +519,9 @@ fn sizes_on_the_card(host: &crate::host::Host, mut list: HostList, built: &[u64]
 /// order, are built bottom first, the top level holding the bottom level's
 /// range among those standing and an instance naming nothing counted by
 /// the card once the list ran; an update in place keeps the bottom level's
-/// range, one asked of a structure of another shape is built whole, a copy
-/// clones it into another, and the card gives each a size within its range.
+/// range and weighs as an update, one asked of a structure of another shape
+/// is built whole and weighs as a build, a copy clones it into another, and
+/// the card gives each a size within its range.
 /// A structure refused takes out what stood at its address. The top level
 /// is counted with its instances, and counted again as built over one
 /// alike when built there again.
@@ -472,6 +568,11 @@ fn structures_are_built_on_the_card() {
         bottom,
         Inputs::Bottom(vec![triangles]),
     );
+    let calling = Calling {
+        host,
+        list: &mut list,
+    };
+    assert!(calling.weigh(&update).1);
     recorded(host, &mut list, &[update], false);
     assert_eq!(at(bottom).unwrap().0, bottom_gpu);
     assert_eq!(COUNTS[UPDATES].load(Ordering::Relaxed), updates + 1);
@@ -485,6 +586,11 @@ fn structures_are_built_on_the_card() {
             ..triangles
         }]),
     );
+    let calling = Calling {
+        host,
+        list: &mut list,
+    };
+    assert!(!calling.weigh(&reshaped).1);
     recorded(host, &mut list, &[reshaped], false);
     assert_eq!(COUNTS[UPDATES].load(Ordering::Relaxed), updates + 1);
     assert_eq!(COUNTS[BUILDS].load(Ordering::Relaxed), builds + 1);
@@ -719,7 +825,7 @@ fn top_levels_bind_on_the_card() {
     recorded(host, &mut list, &jobs, false);
     let (top_gpu, is_top) = at(top).unwrap();
     assert!(is_top);
-    let [built_before, empty_before] = super::binds();
+    let [built_before, empty_before, ..] = super::binds();
     let mut binding = HostList::fresh(host).unwrap();
     assert_eq!(
         super::top::bound_on(host, &mut binding, Some(top)),
@@ -728,7 +834,7 @@ fn top_levels_bind_on_the_card() {
     let empty = super::top::bound_on(host, &mut binding, Some(0x7D00_0000)).unwrap();
     assert!(empty != 0 && empty != top_gpu);
     assert_eq!(super::top::bound_on(host, &mut binding, None), Some(empty));
-    let [built_after, empty_after] = super::binds();
+    let [built_after, empty_after, ..] = super::binds();
     assert_eq!(built_after, built_before + 1);
     assert_eq!(empty_after, empty_before + 2);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
@@ -1300,6 +1406,538 @@ fn what_a_list_builds_is_seen_at_once_with_the_switch_off() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// The card address of the top level the lists sent so far leave at title
+/// address `top`, of its instance array, and its table of bottom levels.
+fn top_at(top: u64) -> (u64, Option<u64>, Arc<super::instances::Fill>) {
+    let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let structure = book.get(&top).unwrap();
+    let array = structure.copy.as_deref().and_then(super::positions::gpu);
+    (
+        structure.range.gpu(),
+        array,
+        structure.held.clone().unwrap(),
+    )
+}
+
+/// Whether the range and the instance array of the top level the lists
+/// sent so far leave at title address `top` both hold `table`.
+fn both_hold(top: u64, table: &Arc<super::instances::Fill>) -> bool {
+    let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let structure = book.get(&top).unwrap();
+    let array = structure.copy.as_ref().unwrap().named().get();
+    [structure.range.named().get(), array].iter().all(|named| {
+        named
+            .as_ref()
+            .is_some_and(|named| Arc::ptr_eq(named, table))
+    })
+}
+
+/// The instances of a top level at the test's title address 0, `count`
+/// of them, each of the bottom level at title address `bottom`, read at
+/// the call.
+fn tops_of(top: u64, bottom: u64, count: u32) -> Job {
+    job(
+        top,
+        0,
+        0,
+        Inputs::Top(Instances {
+            at: 0,
+            count,
+            read: vec![instance(bottom); usize::try_from(count).unwrap()],
+        }),
+    )
+}
+
+/// The card address of the range of the structure the work recorded next
+/// on `list` finds at title address `at`.
+fn range_of(list: &HostList, at: u64) -> u64 {
+    super::book::get(list, at).unwrap().range.gpu()
+}
+
+/// On the card: a top level built whole again at its address with more
+/// instances, up to the room its first build took, lies in the range and
+/// the instance array the one standing there lies in, so a dispatch bound
+/// to it before the list building it again is sent binds where that build
+/// writes, as on the console, where the card runs the dispatch after the
+/// build; the card gives the top level built there a size within its
+/// range. The range and the array hold the table of the top level sent
+/// there last, and the list sending another there keeps the table they
+/// held before until its reset, while a dispatch bound to the one before
+/// holds only the range. One with more instances than that room takes a
+/// range and an array of their own. With `RAVANA_RT_TOPS_IN_PLACE=0`
+/// every top level built whole takes a range of its own, and a dispatch
+/// bound before its list is sent keeps the one standing before.
+#[test]
+fn top_levels_are_built_again_in_place_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, top) = (0x7EA0_0000_0000_u64, 0x7EA0_0010_0000_u64);
+    let tops = |count: u32| tops_of(top, bottom, count);
+    let bottom_job = job(
+        bottom,
+        0,
+        0,
+        Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+    );
+    let mut first = HostList::fresh(host).unwrap();
+    recorded(host, &mut first, &[tops(1), bottom_job], false);
+    ran(host, first);
+    let (standing, array, table) = top_at(top);
+    assert!(array.is_some() && both_hold(top, &table));
+    let mut binding = HostList::fresh(host).unwrap();
+    assert_eq!(
+        super::top::bound_on(host, &mut binding, Some(top)),
+        Some(standing)
+    );
+    let mut again = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut again, &[tops(super::TOP_ROOM_LEAST)], false);
+    submitted(&mut again);
+    let (rebuilt, rebuilt_array, rebuilt_table) = top_at(top);
+    assert_eq!((rebuilt, rebuilt_array), (standing, array));
+    assert!(!Arc::ptr_eq(&rebuilt_table, &table) && both_hold(top, &rebuilt_table));
+    let before = Arc::downgrade(&table);
+    drop(table);
+    binding.recycle();
+    assert!(before.upgrade().is_some());
+    ran(host, again);
+    assert!(before.upgrade().is_none());
+    let length = {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        book.get(&top).unwrap().range.len()
+    };
+    let sizes = sizes_on_the_card(host, HostList::fresh(host).unwrap(), &[top]);
+    assert!(sizes[0] > 0 && sizes[0] <= length, "{sizes:?} {length}");
+    let mut grown = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut grown, &[tops(super::TOP_ROOM_LEAST + 1)], false);
+    submitted(&mut grown);
+    let (moved, moved_array, _) = top_at(top);
+    assert!(moved != standing && moved_array != array);
+    ran(host, grown);
+    super::TOPS_MOVED_TESTED.set(true);
+    let mut binding = HostList::fresh(host).unwrap();
+    let before = super::top::bound_on(host, &mut binding, Some(top));
+    assert_eq!(before, Some(moved));
+    let mut apart = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut apart, &[tops(1)], false);
+    submitted(&mut apart);
+    let (own, _, _) = top_at(top);
+    super::TOPS_MOVED_TESTED.set(false);
+    assert!(own != moved && before == Some(moved));
+    binding.recycle();
+    ran(host, apart);
+    assert_eq!(host.removed(), None);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card, the chain of the review: a top level built again in its
+/// range by a list recorded before the list building it there before is
+/// sent, then built where its room no longer takes it, in a range of its
+/// own, with the bottom level it named built again. A dispatch bound to
+/// the first range before any of them was sent, and sent after them all,
+/// holds through that range, once the lists building there are reset,
+/// the table of the top level the card finds there, the one sent there
+/// last, and so the bottom level that table alone still holds; it holds
+/// no table of the top levels it found before, and once its list is reset
+/// the range and that table go. Its instance array holds the same table.
+/// Binds made while a top level put at the address waits unsent are
+/// counted, and as stale where that one lies in another range.
+#[test]
+fn a_dispatch_holds_what_its_range_names_after_the_top_level_moves_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (first, top, second) = (
+        0x7EB0_0000_0000_u64,
+        0x7EB0_0010_0000_u64,
+        0x7EB0_0020_0000_u64,
+    );
+    let bottom = |at: u64| {
+        job(
+            at,
+            0,
+            0,
+            Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+        )
+    };
+    let mut made = HostList::fresh(host).unwrap();
+    recorded(
+        host,
+        &mut made,
+        &[tops_of(top, first, 1), bottom(first)],
+        false,
+    );
+    ran(host, made);
+    let (range, array, made_table) = top_at(top);
+    let mut reader = HostList::fresh(host).unwrap();
+    assert_eq!(
+        super::top::bound_on(host, &mut reader, Some(top)),
+        Some(range)
+    );
+    assert_eq!(super::top::array(&mut reader, Some(top)), array);
+    let [_, _, behind, stale] = super::binds();
+    let mut built = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut built, &[tops_of(top, first, 2)], false);
+    let mut early = HostList::fresh(host).unwrap();
+    super::top::bound_on(host, &mut early, Some(top));
+    let mut over = HostList::fresh(host).unwrap();
+    let jobs = [tops_of(top, second, 1), bottom(second)];
+    record_jobs(host, &mut over, &jobs, false);
+    assert_eq!(range_of(&over, top), range);
+    assert_eq!(super::binds()[2..], [behind + 1, stale]);
+    submitted(&mut built);
+    let built_table = top_at(top).2;
+    submitted(&mut over);
+    let (last, last_array, over_table) = top_at(top);
+    assert_eq!((last, last_array), (range, array));
+    assert!(both_hold(top, &over_table));
+    let alone = at(second).unwrap().0;
+    assert!(over_table.ranges().contains(&alone));
+    let mut grown = HostList::fresh(host).unwrap();
+    let jobs = [
+        tops_of(top, second, super::TOP_ROOM_LEAST + 1),
+        bottom(second),
+    ];
+    record_jobs(host, &mut grown, &jobs, false);
+    let mut late = HostList::fresh(host).unwrap();
+    assert_eq!(
+        super::top::bound_on(host, &mut late, Some(top)),
+        Some(range)
+    );
+    assert_eq!(super::binds()[2..], [behind + 2, stale + 1]);
+    submitted(&mut grown);
+    assert!(top_at(top).0 != range && at(second).unwrap().0 != alone);
+    let weak = [made_table, built_table, over_table].map(|table| Arc::downgrade(&table));
+    for list in [built, over, grown] {
+        ran(host, list);
+    }
+    for list in [early, late] {
+        list.recycle();
+    }
+    let live: Vec<bool> = weak.iter().map(|table| table.upgrade().is_some()).collect();
+    assert_eq!(live, [false, false, true]);
+    let kept = weak[2].upgrade().unwrap();
+    assert!(kept.ranges().contains(&alone));
+    drop(kept);
+    ran(host, reader);
+    assert!(weak[2].upgrade().is_none());
+    assert_eq!(host.removed(), None);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: top levels built whole at an address on lists recorded
+/// before the first of them is sent lie in the range the first was placed
+/// in, and so do those recorded after one that grew past its room before
+/// that one is sent, so the book takes one range there from the first
+/// build; a dispatch bound once the first was sent, while the next waits
+/// unsent, binds where that one is built, and is counted as bound behind
+/// it but not as stale. With `RAVANA_RT_TOPS_IN_PLACE=0` each takes a
+/// range of its own, and such a bind counts as stale too.
+#[test]
+fn top_levels_recorded_before_the_one_before_is_sent_share_its_range() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, top, apart) = (
+        0x7EC0_0000_0000_u64,
+        0x7EC0_0010_0000_u64,
+        0x7EC0_0020_0000_u64,
+    );
+    let built = job(
+        bottom,
+        0,
+        0,
+        Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+    );
+    let mut first = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut first, &[tops_of(top, bottom, 1), built], false);
+    let mut next = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut next, &[tops_of(top, bottom, 2)], false);
+    let home = range_of(&first, top);
+    assert_eq!(range_of(&next, top), home);
+    submitted(&mut first);
+    let [_, _, behind, stale] = super::binds();
+    let mut binding = HostList::fresh(host).unwrap();
+    assert_eq!(
+        super::top::bound_on(host, &mut binding, Some(top)),
+        Some(home)
+    );
+    assert_eq!(super::binds()[2..], [behind + 1, stale]);
+    submitted(&mut next);
+    assert_eq!(top_at(top).0, home);
+    let room = super::TOP_ROOM_LEAST;
+    let mut grown = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut grown, &[tops_of(top, bottom, room + 1)], false);
+    let mut after = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut after, &[tops_of(top, bottom, room + 2)], false);
+    let moved = range_of(&grown, top);
+    assert!(moved != home && range_of(&after, top) == moved);
+    submitted(&mut grown);
+    submitted(&mut after);
+    assert_eq!(top_at(top).0, moved);
+    for list in [first, next, grown, after, binding] {
+        ran(host, list);
+    }
+    super::TOPS_MOVED_TESTED.set(true);
+    let mut first = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut first, &[tops_of(apart, bottom, 1)], false);
+    let mut next = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut next, &[tops_of(apart, bottom, 1)], false);
+    super::TOPS_MOVED_TESTED.set(false);
+    let own = range_of(&first, apart);
+    assert_ne!(range_of(&next, apart), own);
+    submitted(&mut first);
+    let [_, _, behind, stale] = super::binds();
+    let mut binding = HostList::fresh(host).unwrap();
+    assert_eq!(
+        super::top::bound_on(host, &mut binding, Some(apart)),
+        Some(own)
+    );
+    assert_eq!(super::binds()[2..], [behind + 1, stale + 1]);
+    submitted(&mut next);
+    for list in [first, next, binding] {
+        ran(host, list);
+    }
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: a copy of a top level recorded before the list building
+/// that top level again in its range is sent, and sent after it, takes as
+/// its own table, and for its range and its instance array to hold, the
+/// table the source's range holds as the copy is sent, that of the top
+/// level the card copies; asked to compact, a top level is cloned into a
+/// range of its source's size, counted neither as compacted nor as made a
+/// clone for want of a compacted size. A top level updated in place keeps
+/// its range and its instance array, which has room for more instances
+/// than it holds.
+#[test]
+fn copies_and_updates_of_top_levels_built_in_place_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, top, copy) = (
+        0x7ED0_0000_0000_u64,
+        0x7ED0_0010_0000_u64,
+        0x7ED0_0020_0000_u64,
+    );
+    let flags = ALLOW_COMPACTION | ALLOW_UPDATE;
+    let tops = |count: u32, update: u32| Job {
+        flags: flags | update,
+        source: if update == 0 { 0 } else { top },
+        ..tops_of(top, bottom, count)
+    };
+    let built = job(
+        bottom,
+        0,
+        0,
+        Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+    );
+    let mut made = HostList::fresh(host).unwrap();
+    recorded(host, &mut made, &[tops(1, 0), built], false);
+    ran(host, made);
+    let (range, array, _) = top_at(top);
+    let compacted = COUNTS[COMPACTED].load(Ordering::Relaxed);
+    let uncompacted = COUNTS[UNCOMPACTED].load(Ordering::Relaxed);
+    let mut copying = HostList::fresh(host).unwrap();
+    record_copy(host, &mut copying, (copy, top), true);
+    let mut again = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut again, &[tops(2, 0)], false);
+    submitted(&mut again);
+    submitted(&mut copying);
+    let (rebuilt, rebuilt_array, table) = top_at(top);
+    assert_eq!((rebuilt, rebuilt_array), (range, array));
+    let (copy_range, copy_array, copy_table) = top_at(copy);
+    assert!(Arc::ptr_eq(&copy_table, &table) && both_hold(copy, &table));
+    assert!(copy_range != range && copy_array.is_some() && copy_array != array);
+    let lengths = {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        [top, copy].map(|address| book.get(&address).unwrap().range.len())
+    };
+    assert_eq!(lengths[0], lengths[1]);
+    assert_eq!(COUNTS[COMPACTED].load(Ordering::Relaxed), compacted);
+    assert_eq!(COUNTS[UNCOMPACTED].load(Ordering::Relaxed), uncompacted);
+    let updates = COUNTS[TOP_UPDATES].load(Ordering::Relaxed);
+    let mut updating = HostList::fresh(host).unwrap();
+    recorded(host, &mut updating, &[tops(2, UPDATE)], false);
+    assert_eq!(COUNTS[TOP_UPDATES].load(Ordering::Relaxed), updates + 1);
+    let (refitted, refitted_array, _) = top_at(top);
+    assert_eq!((refitted, refitted_array), (range, array));
+    for list in [again, copying, updating] {
+        ran(host, list);
+    }
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// A program tracing one ray from (0.25, 0.25, -1) along z through the
+/// top level bound at t0, writing the distance to the triangle it meets,
+/// or -1 where it meets none, at u0.
+const TRACE: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWByteAddressBuffer hit : register(u0);
+
+[RootSignature("SRV(t0), UAV(u0)")]
+[numthreads(1, 1, 1)]
+void main()
+{
+    RayDesc ray;
+    ray.Origin = float3(0.25, 0.25, -1.0);
+    ray.Direction = float3(0.0, 0.0, 1.0);
+    ray.TMin = 0.0;
+    ray.TMax = 100.0;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    while (query.Proceed())
+    {
+    }
+    float met = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : -1.0;
+    hit.Store(0, asuint(met));
+}
+"#;
+
+/// An instance of the bottom level at title address `bottom` moved
+/// `along` on z, with every mask bit.
+fn moved_instance(bottom: u64, along: f32) -> [u8; 64] {
+    let mut moved = instance(bottom);
+    moved[44..48].copy_from_slice(&along.to_le_bytes());
+    moved
+}
+
+/// Runs `lists` on `host` as one submission through the submission line,
+/// in their order, each closed first: the line sends what each did to the
+/// book, then the card runs them, waited for, and they are let go.
+fn run_in_line(host: &crate::host::Host, lists: Vec<HostList>) {
+    let mut run = crate::list::handoff::Run::default();
+    for mut list in lists {
+        assert!(list.close().is_ok());
+        run.order.push(run.sides.len());
+        run.sides.push(crate::list::handoff::Side {
+            host: list,
+            uploads: Vec::new(),
+        });
+    }
+    run.run(host);
+    crate::list::send::wait_sent();
+    assert!(host.run_now(&[]).is_ok());
+    assert_eq!(host.removed(), None);
+}
+
+/// On the card, through the submission line: a dispatch tracing a ray
+/// through a top level, bound before the list building that top level
+/// again with its instance moved further on is sent, and sent and run
+/// behind that list, meets the triangle where that build put it, as on the
+/// console; its bind counts as made behind the build. With
+/// `RAVANA_RT_TOPS_IN_PLACE=0` the same dispatch meets the triangle where
+/// the build before put it, and its bind counts as stale too. Without the
+/// PC's shader compiler it checks nothing.
+#[test]
+fn a_dispatch_traces_the_top_level_built_before_it_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let Some(code) = crate::pipeline::host_build::card_tests::compiled(TRACE, "cs_6_5") else {
+        return;
+    };
+    let root: ID3D12RootSignature = unsafe { host.device().CreateRootSignature(0, &code) }.unwrap();
+    let pipeline = super::positions::pipeline(host.device(), &root, &code).unwrap();
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let bottom = 0x7EE0_0000_0000_u64;
+    let cases = [
+        (0x7EE0_0010_0000_u64, false, 4.0_f32, 0),
+        (0x7EE0_0020_0000_u64, true, 2.0, 1),
+    ];
+    for (top, apart, met, stale) in cases {
+        let placed = |along: f32| {
+            job(
+                top,
+                0,
+                0,
+                Inputs::Top(Instances {
+                    at: 0,
+                    count: 1,
+                    read: vec![moved_instance(bottom, along)],
+                }),
+            )
+        };
+        let built = job(
+            bottom,
+            0,
+            0,
+            Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+        );
+        let mut made = HostList::fresh(host).unwrap();
+        record_jobs(host, &mut made, &[placed(1.0), built], false);
+        brought_up(
+            host,
+            vertices.as_ptr().expose_provenance(),
+            size_of_val(&vertices),
+        );
+        brought_up(
+            host,
+            indices.as_ptr().expose_provenance(),
+            size_of_val(&indices),
+        );
+        run_in_line(host, vec![made]);
+        super::TOPS_MOVED_TESTED.set(apart);
+        let mut again = HostList::fresh(host).unwrap();
+        record_jobs(host, &mut again, &[placed(3.0)], false);
+        super::TOPS_MOVED_TESTED.set(false);
+        let [_, _, behind, stale_before] = super::binds();
+        let mut tracing = HostList::fresh(host).unwrap();
+        let bound = super::top::bound_on(host, &mut tracing, Some(top)).unwrap();
+        assert_eq!(super::binds()[2..], [behind + 1, stale_before + stale]);
+        let hit = make(host, Kind::Shared, 256).unwrap();
+        let newest = tracing.newest().cloned().unwrap();
+        unsafe { newest.SetComputeRootSignature(&root) };
+        unsafe { newest.SetPipelineState(&pipeline) };
+        unsafe { newest.SetComputeRootShaderResourceView(0, bound) };
+        unsafe { newest.SetComputeRootUnorderedAccessView(1, hit.gpu) };
+        unsafe { newest.Dispatch(1, 1, 1) };
+        run_in_line(host, vec![again, tracing]);
+        let distance = unsafe { std::ptr::with_exposed_provenance::<f32>(hit.cpu).read_volatile() };
+        assert!((distance - met).abs() < 1e-3, "{distance} {met}");
+    }
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// A level is cut where one job meets another's work in place: an update
 /// reading a structure a job before it in the run updates in place, and
 /// an update in place of one a job before it in the run reads, begin runs
@@ -1324,6 +1962,48 @@ fn work_in_place_is_cut_apart() {
         .collect();
     assert_eq!(runs, [vec![x], vec![y, z], vec![x, z]]);
     assert_eq!(super::apart(&[], |job: &Job| job).len(), 0);
+}
+
+/// While top levels are built in place, a top level built whole writes
+/// the range at its address: a second one at that address begins a run of
+/// its own, one at another address shares the run, and so does an update
+/// reading another address. With `RAVANA_RT_TOPS_IN_PLACE=0`, or with
+/// `RAVANA_ORDERED_NAMES=0`, top levels are not built in place: each takes
+/// a range of its own and they share one run.
+#[test]
+fn top_levels_built_in_place_are_cut_apart() {
+    let (x, y, z) = (0x7E90_0000_0000_u64, 0x7E90_0010_0000, 0x7E90_0020_0000);
+    let instances = || {
+        Inputs::Top(Instances {
+            at: 0,
+            count: 0,
+            read: Vec::new(),
+        })
+    };
+    let built = |destination| job(destination, 0, 0, instances());
+    let jobs = [
+        built(x),
+        built(y),
+        job(z, ALLOW_UPDATE | UPDATE, z, instances()),
+        built(x),
+        built(y),
+    ];
+    let level: Vec<&Job> = jobs.iter().collect();
+    let runs = || -> Vec<Vec<u64>> {
+        super::apart(&level, |job| job)
+            .iter()
+            .map(|run| run.iter().map(|job| job.destination).collect())
+            .collect()
+    };
+    assert!(super::tops_in_place());
+    assert_eq!(runs(), [vec![x, y, z], vec![x, y]]);
+    super::TOPS_MOVED_TESTED.set(true);
+    assert_eq!(runs(), [vec![x, y, z, x, y]]);
+    super::TOPS_MOVED_TESTED.set(false);
+    super::book::UNORDERED_TESTED.set(true);
+    assert!(!super::tops_in_place());
+    assert_eq!(runs(), [vec![x, y, z, x, y]]);
+    super::book::UNORDERED_TESTED.set(false);
 }
 
 /// A level's builds are cut into chunks of at most 64; with the cost

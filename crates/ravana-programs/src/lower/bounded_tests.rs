@@ -710,3 +710,292 @@ fn see_through_walks_timed() {
         }
     }
 }
+
+/// The screen probes' rays, whose walks of their near and far structures
+/// culling back faces and keeping each triangle's own opacity the
+/// screen-probe tests take the registers of.
+const SCREEN_PROBES: u64 = 0xf22a_76fc_b967_ee59;
+
+/// The screen probes' rays where no far structure is traced, whose first
+/// walk culls back faces and keeps each triangle's own opacity.
+const SCREEN_PROBES_NEAR: u64 = 0x9ac4_b1d1_24bf_5473;
+
+/// The place among the screen probes' walks of their first.
+const SCREEN_PROBES_FIRST: usize = 0;
+
+/// The VGPR a screen-probe walk's body keeps the nearest distance it passes
+/// over in where the walk takes [`PASSED_KEPT`] for a candidate's distance.
+const PASSED_KEPT_ELSEWHERE: u32 = 53;
+
+/// The screen probes' walks that step bounded, by program and place, each
+/// with the VGPR its body keeps the nearest distance it passes over in,
+/// one the walk does not take: the near structure's, the far one's and
+/// the near one's again where the far one missed, of the program with a
+/// far structure, and the first of the one without.
+const BOUNDED_PROBE_WALKS: [(u64, usize, u32); 4] = [
+    (SCREEN_PROBES, SCREEN_PROBES_FIRST, PASSED_KEPT),
+    (SCREEN_PROBES, 1, PASSED_KEPT_ELSEWHERE),
+    (SCREEN_PROBES, 2, PASSED_KEPT),
+    (SCREEN_PROBES_NEAR, 0, PASSED_KEPT),
+];
+
+/// The screen probes' walk at `place` of `program` around the bounded
+/// tests' body, its decision and candidate distance in the walk's own
+/// registers and the distance it passes over kept in `kept`: each lane
+/// stores whether it hit, the distance, the committed geometry and
+/// primitive, the kept distance, and the walk's instance, hit kind and
+/// first weight.
+fn probe_walk(program: u64, place: usize, kept: u32) -> Shape {
+    let shape = Shape {
+        program,
+        place,
+        entries: vec![(kept, FAR.to_bits())],
+        body: None,
+        results: [23; 8],
+    };
+    let walked = walk(shape.ordinal()).unwrap();
+    let body = walked.body.as_ref().unwrap();
+    assert_eq!(walked.flags, CULL_BACK);
+    assert_eq!(body.commit, Commit::When(u32::MAX));
+    let output = |meaning| {
+        let (register, _) = walked
+            .outputs
+            .iter()
+            .find(|&&(_, named)| named == meaning)
+            .unwrap();
+        u32::from(*register)
+    };
+    let (distance, named) = body.candidates[0];
+    assert_eq!(named, Meaning::CandidateDistance);
+    let (decision, distance) = (u32::from(body.decision), u32::from(distance));
+    let taken: Vec<u32> = (walked.ray.iter().copied())
+        .chain(walked.outputs.iter().map(|&(register, _)| register))
+        .chain(body.candidates.iter().map(|&(register, _)| register))
+        .map(u32::from)
+        .chain([decision])
+        .collect();
+    assert!(
+        [kept, 54, 55, 56, 57]
+            .iter()
+            .all(|register| !taken.contains(register)),
+        "{program:016x} {place}"
+    );
+    assert!(taken.iter().all(|&register| register < u32::from(SPARE)));
+    let words = [
+        vec![
+            vop2("v_lshrrev_b32", 54, int(3), candidate_geometry()),
+            vop2("v_add_nc_u32", 54, vgpr(candidate_primitive()), 54),
+            vop2("v_lshlrev_b32", 54, int(2), 54),
+            vop2("v_add_nc_u32", 54, LITERAL, 54),
+            CLASSES,
+        ],
+        mubuf("buffer_load_dword", 55, 54, DESCRIPTOR, int(0), 0).to_vec(),
+        vec![
+            sopp("s_waitcnt", 0),
+            vop2("v_and_b32", 56, LITERAL, 55),
+            PASSED_CLASS,
+        ],
+        vop3("v_cmp_eq_u32", 40, int(0), vgpr(56)).to_vec(),
+        vop3_three("v_cndmask_b32", decision, int(0), MINUS_ONE, 40).to_vec(),
+        vec![
+            sop1("s_not_b32", 41, 40),
+            vop2("v_min_f32", 57, vgpr(kept), distance),
+        ],
+        vop3_three("v_cndmask_b32", kept, vgpr(kept), vgpr(57), 41).to_vec(),
+    ]
+    .concat();
+    Shape {
+        body: Some(words),
+        results: [
+            output(Meaning::Hit),
+            output(Meaning::Distance),
+            committed_geometry(),
+            committed_primitive(),
+            kept,
+            output(Meaning::Instance),
+            output(Meaning::HitKind),
+            output(Meaning::WeightI),
+        ],
+        ..shape
+    }
+}
+
+/// The screen probes' first walk around the bounded tests' body, its
+/// registers as the lift lists them.
+fn screen_probe_rays() -> Shape {
+    let shape = probe_walk(SCREEN_PROBES, SCREEN_PROBES_FIRST, PASSED_KEPT);
+    let walked = walk(shape.ordinal()).unwrap();
+    let body = walked.body.as_ref().unwrap();
+    assert_eq!(body.decision, 59);
+    assert_eq!(body.candidates[0], (44, Meaning::CandidateDistance));
+    assert_eq!(
+        walked.outputs[..4],
+        [
+            (30, Meaning::Hit),
+            (31, Meaning::Instance),
+            (28, Meaning::Distance),
+            (29, Meaning::HitKind),
+        ]
+    );
+    assert_eq!(walked.outputs[4], (17, Meaning::WeightI));
+    assert_eq!(
+        shape.results,
+        [
+            30,
+            28,
+            committed_geometry(),
+            committed_primitive(),
+            PASSED_KEPT,
+            31,
+            29,
+            17
+        ]
+    );
+    shape
+}
+
+/// Each of the screen probes' walks that step bounded, the three culling
+/// back faces of their program with a far structure, the second deciding
+/// in v68, and the first of their program without, deciding in v65,
+/// stepped bounded and as the card walks candidates, gives the same hit,
+/// distance, geometry, primitive, kept distance, instance, hit kind and
+/// weight in every lane: before an opaque wall a square not opaque of the
+/// class the body passes over leaves the wall as the hit and its own
+/// distance kept, an opaque square of that class commits without the
+/// body, and a square not opaque the body commits stops the ray. Taking
+/// every triangle as opaque, as before, the square the body passes over
+/// stops the ray instead.
+#[test]
+fn the_screen_probes_step_as_their_walk_of_candidates() {
+    let scenes = [
+        (
+            layered(&[(1.0, true, PASSED_CLASS, false), (2.0, true, 0, true)]),
+            (OPAQUE_GEOMETRY, 2.0, Some(1.0)),
+        ),
+        (
+            layered(&[(1.0, true, PASSED_CLASS, true), (2.0, true, 0, false)]),
+            (OPAQUE_GEOMETRY, 1.0, None),
+        ),
+        (
+            layered(&[(1.0, true, 0, false), (2.0, true, 0, true)]),
+            (SEE_THROUGH_GEOMETRY, 1.0, None),
+        ),
+    ];
+    let ways = [Way::Stepped, Way::Candidates];
+    let mut shapes = vec![screen_probe_rays()];
+    shapes.extend(
+        BOUNDED_PROBE_WALKS[1..]
+            .iter()
+            .map(|&(program, place, kept)| probe_walk(program, place, kept)),
+    );
+    for shape in &shapes {
+        let named = format!("{:016x} walk {}", shape.program, shape.place);
+        for (scene, (geometry, depth, kept)) in &scenes {
+            for run in walked(shape, &ways, scene) {
+                for (lane, ray) in scene.rays.iter().enumerate() {
+                    let (stepped, candidates) = (run[0][lane], run[1][lane]);
+                    assert_eq!(stepped, candidates, "{named} lane {lane}");
+                    assert_eq!(
+                        [stepped[0], stepped[2]],
+                        [1, *geometry],
+                        "{named} lane {lane}"
+                    );
+                    assert!(
+                        near(stepped[1], depth_of(ray, *depth)),
+                        "{named} lane {lane}"
+                    );
+                    match kept {
+                        Some(at) => {
+                            assert!(near(stepped[4], depth_of(ray, *at)), "{named} lane {lane}");
+                        }
+                        None => assert_eq!(stepped[4], FAR.to_bits(), "{named} lane {lane}"),
+                    }
+                }
+            }
+        }
+        for run in walked(shape, &[Way::Opaque], &scenes[0].0) {
+            for (lane, ray) in scenes[0].0.rays.iter().enumerate() {
+                let forced = run[0][lane];
+                assert_eq!(
+                    [forced[0], forced[2]],
+                    [1, SEE_THROUGH_GEOMETRY],
+                    "{named} lane {lane}"
+                );
+                assert!(near(forced[1], depth_of(ray, 1.0)), "{named} lane {lane}");
+            }
+        }
+    }
+}
+
+/// On WARP, whose query from the float past a triangle finds that triangle
+/// again for some rays, each of the screen probes' walks that step bounded
+/// meets a sloping square not opaque of the class the body passes over
+/// 0.008 in front of a parallel opaque wall, as a probe's ray meets a
+/// decal or a pane just before a wall: at each of [`SLOPES`] the walk
+/// stepped ends at the wall in every lane, the square's distance kept, as
+/// its walk of candidates does, so no probe's ray passes through the wall.
+#[test]
+fn the_screen_probes_further_traces_end_at_the_wall() {
+    let layers = layered(&[(4.0, true, PASSED_CLASS, false), (4.008, true, 0, true)]);
+    for (program, place, kept) in BOUNDED_PROBE_WALKS {
+        let shape = probe_walk(program, place, kept);
+        for slope in SLOPES {
+            let scene = sloped(layers.clone(), slope);
+            let warp = Gpu::warp().into_iter().filter(walks_rays);
+            for run in walked_on(warp, &shape, &[Way::Stepped, Way::Candidates], &scene) {
+                for (lane, (ours, theirs)) in run[0].iter().zip(&run[1]).enumerate() {
+                    let named = format!("{program:016x} walk {place} {slope:?} lane {lane}");
+                    assert_eq!([ours[0], ours[2]], [1, OPAQUE_GEOMETRY], "{named}");
+                    assert_eq!(ours[..5], theirs[..5], "{named}");
+                }
+            }
+        }
+    }
+}
+
+/// The card's time for the screen probes' first walk stepped bounded
+/// beside taking every triangle as opaque, as before, 4,096 groups of 32
+/// rays, median of nine: in a room of opaque walls alone, where the look
+/// for the nearest opaque triangle ends where the walk's own query found
+/// its triangle; before a wall behind [`CLUTTER`] small opaque triangles,
+/// where the card walks many boxes to find the nearest; and before eight
+/// squares of the class the body passes over. Run by hand with
+/// `--ignored`.
+#[test]
+#[ignore = "a measurement, printed: run with --ignored --nocapture"]
+#[expect(
+    clippy::print_stdout,
+    reason = "the card time of each way is the test's record"
+)]
+fn screen_probes_timed() {
+    let room = layered(&[(4.0, true, 0, true), (6.0, true, 0, true)]);
+    let mut layers: Vec<(f32, bool, u32, bool)> = (1..=8_u8)
+        .map(|layer| (f32::from(layer), true, PASSED_CLASS, false))
+        .collect();
+    layers.push((9.0, true, 0, true));
+    let squares_before = layered(&layers);
+    let cluttered = clutter();
+    let Some(mut gpu) = cards().into_iter().next() else {
+        return;
+    };
+    let scenes = [
+        ("room", &room),
+        ("clutter", &cluttered),
+        ("eight squares", &squares_before),
+    ];
+    for (name, scene) in scenes {
+        let Some(top) = top_level(&mut gpu, scene) else {
+            return;
+        };
+        let start = start_of(scene);
+        for way in [Way::Stepped, Way::Opaque] {
+            let output = lowered(&screen_probe_rays(), way, HostFacts::default());
+            let times = traced_timed(&mut gpu, &output, (&start, &top), (4096, 9));
+            println!(
+                "screen probes, {name}, {way:?}: median {:.3} ms, least {:.3} ms",
+                times[times.len() / 2].as_secs_f64() * 1000.0,
+                times[0].as_secs_f64() * 1000.0
+            );
+        }
+    }
+}

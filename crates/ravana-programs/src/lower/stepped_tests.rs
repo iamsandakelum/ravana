@@ -63,11 +63,11 @@ const FACING: usize = 6;
 pub(super) const KEY: u64 = 0x5EED_0000_0000_5735;
 
 /// The first spare VGPR the tests give a walk, past every register the
-/// programs name.
-pub(super) const SPARE: u8 = 64;
+/// programs name: the screen probes' walks decide in v65 and v68.
+pub(super) const SPARE: u8 = 72;
 
 /// The VGPRs the programs declare.
-const VGPRS: u16 = 64;
+const VGPRS: u16 = 72;
 
 /// The VGPR holding a lane's byte in the buffer.
 const BYTE: u32 = 1;

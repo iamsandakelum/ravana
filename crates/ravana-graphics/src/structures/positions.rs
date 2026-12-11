@@ -10,7 +10,9 @@
 //! twelve floats, is written by the pass making its host instances
 //! (`instances`). A piece of the pool is free again once nothing holds it: not
 //! the book of structures, no top level whose array names it and no list
-//! that wrote or bound it, until that list is reset. The pool's first
+//! that wrote or bound it, until that list is reset; an instance array
+//! holds the table of the bottom levels whose copies the array the card
+//! finds written in it last names. The pool's first
 //! piece, never given out, is an array of no instances, as its memory is
 //! made zeroed. The pool is a buffer reserved whole and given memory 4
 //! MiB at a time as its pieces need it (`reserved`): always to a
@@ -63,6 +65,9 @@ pub(super) struct Piece {
     start: u64,
     /// Its bytes.
     len: u64,
+    /// For a top level's instance array, the table of the bottom levels
+    /// whose copies the array the card finds written in it last names.
+    named: super::instances::Named,
 }
 
 impl Piece {
@@ -74,6 +79,13 @@ impl Piece {
     /// Its bytes.
     pub(super) const fn len(&self) -> u64 {
         self.len
+    }
+
+    /// For a top level's instance array, the table of the bottom levels
+    /// whose copies the array the card finds written in it last names,
+    /// which it holds.
+    pub(super) const fn named(&self) -> &super::instances::Named {
+        &self.named
     }
 }
 
@@ -196,7 +208,11 @@ pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Piece>> {
         );
         if let Some(start) = taken {
             pool.used.fetch_add(len, Ordering::Relaxed);
-            return Some(Arc::new(Piece { start, len }));
+            return Some(Arc::new(Piece {
+                start,
+                len,
+                named: super::instances::Named::default(),
+            }));
         }
         let (from, bytes) = pool.memory.grow(host, len, seen)?;
         if bytes > 0 {

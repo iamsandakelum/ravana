@@ -1,11 +1,18 @@
 //! The host top levels a lifted program's queries trace, bound at each
-//! dispatch: the one built at the title address the program's structure
-//! view names, kept alive with the bottom levels it names by the list that
-//! binds it, or, where none was built there, an empty top level of
-//! Ravana's own, built once on a list of its own and waited for before any
-//! bind can name it, so every ray misses there. A program reading its hits'
-//! corners also binds each top level's instance array, kept alive with the
-//! copies it names, or the pool's array of no instances, and the pool.
+//! dispatch: the range of the one built at the title address the
+//! program's structure view names, kept alive by the list that binds it,
+//! or, where none was built there, an empty top level of Ravana's own,
+//! built once on a list of its own and waited for before any bind can name
+//! it, so every ray misses there. The card traces what it finds built in
+//! that range last as it runs the dispatch, which may be a top level built
+//! again there after the bind, and the range holds the bottom levels that
+//! one names, or the list building over it does until the card has run
+//! the lists before it. A program reading its hits' corners also binds
+//! each top level's instance array, which holds the copies the array the
+//! card finds written there names, or the pool's array of no instances,
+//! and the pool. Binds made from the book while a top level put at their
+//! address waits on a list not sent yet are counted, and of those the
+//! binds of another range than that one lies in.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -28,8 +35,24 @@ use crate::list::host::HostList;
 /// The empty top level, once built: its range; none where it could not be.
 static EMPTY: OnceLock<Option<Arc<Range>>> = OnceLock::new();
 
-/// Binds of a host top level, then of the empty one, since the start.
-static BINDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Binds of a host top level, of the empty one, of either made from the
+/// book while a top level put at their address waits on a list not sent
+/// yet, and of those the binds of another range than one such lies in,
+/// since the start.
+static BINDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Where [`BINDS`] counts binds of a host top level.
+const BUILT: usize = 0;
+
+/// Where it counts binds of the empty top level.
+const EMPTY_BINDS: usize = 1;
+
+/// Where it counts binds made from the book while a top level put at their
+/// address waits on a list not sent yet.
+const BEHIND: usize = 2;
+
+/// Where it counts those of another range than one such lies in.
+const STALE: usize = 3;
 
 /// The card address of the top level a lifted program's structure view
 /// names, for a dispatch recorded on `list` of `host`: the host top level
@@ -43,44 +66,64 @@ pub fn bound(host: &Host, list: &mut HostList, address: Option<u64>) -> Option<u
     bound_on(host, list, address)
 }
 
-/// [`bound`] once host structures are known to be on.
+/// [`bound`] once host structures are known to be on: the range `list`
+/// keeps, which holds the bottom levels the top level the card finds built
+/// there last names, the bind counted as [`behind`] says.
 pub(super) fn bound_on(host: &Host, list: &mut HostList, address: Option<u64>) -> Option<u64> {
     let built = address
         .and_then(|address| book::get(list, address))
         .filter(|structure| structure.top);
-    if let Some(structure) = built {
+    let gpu = if let Some(structure) = built {
         let gpu = structure.range.gpu();
         list.keep_alive(structure.range as Kept);
-        if let Some(held) = structure.held {
-            list.keep_alive(held as Kept);
-        }
-        BINDS[0].fetch_add(1, Ordering::Relaxed);
-        return Some(gpu);
+        BINDS[BUILT].fetch_add(1, Ordering::Relaxed);
+        gpu
+    } else {
+        let empty = EMPTY.get_or_init(|| made_empty(host)).as_ref()?;
+        BINDS[EMPTY_BINDS].fetch_add(1, Ordering::Relaxed);
+        empty.gpu()
+    };
+    if let Some(address) = address {
+        behind(list, address, gpu);
     }
-    let empty = EMPTY.get_or_init(|| made_empty(host)).as_ref()?;
-    BINDS[1].fetch_add(1, Ordering::Relaxed);
-    Some(empty.gpu())
+    Some(gpu)
+}
+
+/// Counts a bind of the top level at card address `gpu` for title address
+/// `at` on `list`, made from the book rather than from the list's own
+/// changes, while a top level put at `at` waits on a list not sent yet,
+/// and again where one such lies elsewhere: the card may run that list
+/// first, and then the dispatch traces the top level before it there.
+fn behind(list: &HostList, at: u64, gpu: u64) {
+    if book::own(list, at) {
+        return;
+    }
+    let (waiting, elsewhere) = book::unsent(at, gpu);
+    if waiting {
+        BINDS[BEHIND].fetch_add(1, Ordering::Relaxed);
+    }
+    if elsewhere {
+        BINDS[STALE].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The card address of the instance array of the top level a lifted
 /// program's structure view names, for a dispatch recorded on `list`: the
 /// array of the host top level `list` finds built at title address
-/// `address`, which it keeps alive with the copies it names, else the
-/// pool's array of no instances; none without the pool.
+/// `address`, which it keeps alive, holding the copies the array the card
+/// finds written there last names, else the pool's array of no instances;
+/// none without the pool.
 pub fn array(list: &mut HostList, address: Option<u64>) -> Option<u64> {
     let pool = super::positions::address()?;
-    let held = address
+    let copy = address
         .and_then(|address| book::get(list, address))
         .filter(|structure| structure.top)
-        .and_then(|structure| Some((structure.copy?, structure.held)));
-    let Some((copy, table)) = held else {
+        .and_then(|structure| structure.copy);
+    let Some(copy) = copy else {
         return Some(pool);
     };
     let gpu = super::positions::gpu(&copy)?;
     list.keep_alive(copy as Kept);
-    if let Some(table) = table {
-        list.keep_alive(table as Kept);
-    }
     Some(gpu)
 }
 
@@ -91,8 +134,11 @@ pub fn pool() -> Option<u64> {
     super::positions::address()
 }
 
-/// Binds of a host top level and of the empty one since the start.
-pub fn binds() -> [u64; 2] {
+/// Binds since the start of a host top level, of the empty one, of either
+/// made from the book while a top level put at their address waited on a
+/// list not sent yet, and of those the binds of another range than one
+/// such lay in.
+pub fn binds() -> [u64; 4] {
     BINDS.each_ref().map(|count| count.load(Ordering::Relaxed))
 }
 

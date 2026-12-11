@@ -985,7 +985,7 @@ fn geometry_stage(vertex: &[u8], pixel: Option<&[u8]>) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod card_tests;
+pub(crate) mod card_tests;
 
 #[cfg(test)]
 mod tests {

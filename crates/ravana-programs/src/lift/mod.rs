@@ -59,6 +59,8 @@ pub(crate) mod query;
 mod table;
 
 #[cfg(test)]
+mod field_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::BTreeSet;
@@ -765,22 +767,25 @@ pub(crate) fn made_flags(ordinal: u32, flags: u32, opaque: bool, see_through: Se
 
 /// Whether the walk of ordinal `ordinal` steps through its candidates,
 /// with the opaque switch `opaque`, the programs `see_through` and `steps`
-/// hold and `seen`, whether the programs `see_through` holds step in
-/// place of skipping (`RAVANA_RT_SEE_THROUGH_STEPS`): a walk of the
-/// 64-bit form whose lanes name no flags of their own and that culls no
-/// opacity, of a program whose queries take every triangle as opaque
-/// while `opaque` holds ([`table::OPAQUE`]); of a program `see_through`
-/// holds only with `seen`. Of a program `steps` or `see_through` holds, a
-/// walk with a body that takes every triangle as not opaque; of one
-/// `see_through` holds, also a walk with a body that keeps each
-/// triangle's own opacity ([`bounded`]) and a walk without one that takes
-/// every triangle as not opaque and splits them by facing.
+/// hold, `seen`, whether the programs `see_through` holds step in place
+/// of skipping (`RAVANA_RT_SEE_THROUGH_STEPS`), and `own`, whether the
+/// programs `steps` holds step their walks that keep each triangle's own
+/// opacity too (`RAVANA_RT_STEPS_BOUNDED`): a walk of the 64-bit form
+/// whose lanes name no flags of their own and that culls no opacity, of a
+/// program whose queries take every triangle as opaque while `opaque`
+/// holds ([`table::OPAQUE`]); of a program `see_through` holds only with
+/// `seen`. Of a program `steps` or `see_through` holds, a walk with a body
+/// that takes every triangle as not opaque; of one `see_through` holds,
+/// or with `own` one `steps` holds, also a walk with a body that keeps
+/// each triangle's own opacity ([`bounded`]); of one `see_through` holds,
+/// a walk without one that takes every triangle as not opaque and splits
+/// them by facing.
 pub(crate) fn stepped(
     ordinal: u32,
     opaque: bool,
     see_through: SeeThrough,
     steps: Steps,
-    seen: bool,
+    (seen, own): (bool, bool),
 ) -> bool {
     let (Some(listed), Some(held)) = (program_of(ordinal), walk(ordinal)) else {
         return false;
@@ -798,9 +803,10 @@ pub(crate) fn stepped(
         return false;
     }
     let every = held.flags & FORCE_NON_OPAQUE != 0;
+    let gathers = steps.holds(listed.key);
     match held.body {
-        Some(_) if every => through || steps.holds(listed.key),
-        Some(_) => through && bounded(held.flags),
+        Some(_) if every => through || gathers,
+        Some(_) => (through || (own && gathers)) && bounded(held.flags),
         None => through && every && held.front_distance().is_some(),
     }
 }
@@ -956,7 +962,7 @@ pub(crate) fn lifted(key: u64, prepared: &Prepared, switches: &LowerSwitches) ->
             switches.opaque_rays,
             switches.see_through,
             switches.steps,
-            switches.see_through_steps,
+            (switches.see_through_steps, switches.steps_bounded),
         );
     }
     let walks = plan.len();

@@ -312,6 +312,12 @@ pub struct LowerSwitches {
     /// each triangle's own opacity, and every walk that splits its
     /// triangles by facing.
     pub see_through_steps: bool,
+    /// Whether the programs [`Self::steps`] holds step through the
+    /// triangles of their walks with a body that keep each triangle's own
+    /// opacity too, the screen probes' rays culling back faces, an opaque
+    /// triangle committing without the body, in place of taking every
+    /// triangle as opaque.
+    pub steps_bounded: bool,
     /// Whether the bodies of the walks that step through their triangles
     /// take each lane's own value where the console reads a wave's first
     /// lane outside the loops that serve one descriptor at a time, the
@@ -366,6 +372,7 @@ impl Default for LowerSwitches {
             see_through: SeeThrough::default(),
             steps: Steps::default(),
             see_through_steps: true,
+            steps_bounded: true,
             steps_own_lanes: true,
             node_tests: NodeTests::Missed,
             amd: AmdForms::ALL,
