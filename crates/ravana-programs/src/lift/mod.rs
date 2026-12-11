@@ -784,6 +784,26 @@ pub(crate) const fn step_flags(flags: u32) -> u32 {
     (flags & !(OPACITY | ACCEPT_FIRST_HIT_AND_END_SEARCH)) | FORCE_OPAQUE
 }
 
+/// Whether a stepped walk whose walk's flags are `flags` meets triangles
+/// of both facings, culling neither, so that two it meets at one distance
+/// may face apart.
+pub(crate) const fn both_facings(flags: u32) -> bool {
+    flags & (CULL_BACK_FACING_TRIANGLES | CULL_FRONT_FACING_TRIANGLES) == 0
+}
+
+/// The ray flags a stepped walk's query whose walk's flags are `flags`
+/// traces with to find only a triangle facing the ray: [`step_flags`]'
+/// with back faces culled.
+pub(crate) const fn front_flags(flags: u32) -> u32 {
+    step_flags(flags) | CULL_BACK_FACING_TRIANGLES
+}
+
+/// As [`front_flags`], to find only a triangle facing away: front faces
+/// culled.
+pub(crate) const fn back_flags(flags: u32) -> u32 {
+    step_flags(flags) | CULL_FRONT_FACING_TRIANGLES
+}
+
 /// The listed program holding the walk of ordinal `ordinal`.
 fn program_of(ordinal: u32) -> Option<&'static Listed> {
     let mut first = 0_usize;

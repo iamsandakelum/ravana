@@ -1,9 +1,13 @@
 //! DLSS's inputs made finite: the jitter, motion scale and exposure each
 //! replaced where they are not finite, the formats the pass reads and
-//! writes each input in, the states it reads them in, its program and root
+//! writes each input in, the states it reads them in and the components it
+//! checks, with `RAVANA_DLSS_MOTION_CHECKED` and at 0, its program and root
 //! signature compiling, the counts each reading adds, and on WARP and the
-//! card the pass over a colour and over motion vectors in the common state
-//! with a NaN and an infinity in each, in a process of its own.
+//! card, in a process of its own, the pass over colours and motion vectors
+//! with NaNs and infinities in the components it checks and in those it
+//! does not, and a motion texture of four channels left as before at 0.
+
+use std::sync::atomic::Ordering;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
@@ -20,8 +24,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use super::{
-    COLOUR, DEPTH, INPUTS, Kept, MOTION, SIGNATURE, SOURCE, added, finite_exposure, finite_jitter,
-    finite_motion, formats, readable, record_on, replaced, scalars,
+    COLOUR, COUNTS, DEPTH, INPUTS, Kept, LEFT, LEFT_SAID, MOTION, SIGNATURE, SOURCE, added,
+    components, finite_exposure, finite_jitter, finite_motion, formats, readable, record_on,
+    replaced, scalars,
 };
 use crate::draw::clamp::moved;
 use crate::host::Host;
@@ -76,26 +81,49 @@ fn makes_a_view_finite_in_place() {
 /// The colour is read and written in its typed format, sRGB ones and
 /// others left out; the depth read as 32-bit floats or the float plane of
 /// its typeless format and written as 32-bit floats; the motion vectors in
-/// their two-channel float format; anything else left out.
+/// their float format of two channels, and of four only with the switch;
+/// anything else left out.
 #[test]
 fn reads_and_writes_each_input_in_its_format() {
-    assert_eq!(formats(COLOUR, 10), Some((10, 10)));
-    assert_eq!(formats(COLOUR, 9), Some((10, 10)));
-    assert_eq!(formats(COLOUR, 26), Some((26, 26)));
-    assert_eq!(formats(COLOUR, 29), None);
-    assert_eq!(formats(COLOUR, 41), None);
-    assert_eq!(formats(DEPTH, 39), Some((41, 41)));
-    assert_eq!(formats(DEPTH, 19), Some((21, 41)));
-    assert_eq!(formats(DEPTH, 44), Some((46, 41)));
-    assert_eq!(formats(DEPTH, 40), None);
-    assert_eq!(formats(DEPTH, 20), None);
-    assert_eq!(formats(MOTION, 34), Some((34, 34)));
-    assert_eq!(formats(MOTION, 33), Some((34, 34)));
-    assert_eq!(formats(MOTION, 16), Some((16, 16)));
-    assert_eq!(formats(MOTION, 10), Some((10, 10)));
-    assert_eq!(formats(MOTION, 2), Some((2, 2)));
-    assert_eq!(formats(MOTION, 37), None);
-    assert_eq!(formats(INPUTS, 10), None);
+    for checked in [false, true] {
+        assert_eq!(formats(COLOUR, 10, checked), Some((10, 10)));
+        assert_eq!(formats(COLOUR, 9, checked), Some((10, 10)));
+        assert_eq!(formats(COLOUR, 2, checked), Some((2, 2)));
+        assert_eq!(formats(COLOUR, 26, checked), Some((26, 26)));
+        assert_eq!(formats(COLOUR, 29, checked), None);
+        assert_eq!(formats(COLOUR, 41, checked), None);
+        assert_eq!(formats(DEPTH, 39, checked), Some((41, 41)));
+        assert_eq!(formats(DEPTH, 19, checked), Some((21, 41)));
+        assert_eq!(formats(DEPTH, 44, checked), Some((46, 41)));
+        assert_eq!(formats(DEPTH, 40, checked), None);
+        assert_eq!(formats(DEPTH, 20, checked), None);
+        assert_eq!(formats(DEPTH, 10, checked), None);
+        assert_eq!(formats(MOTION, 34, checked), Some((34, 34)));
+        assert_eq!(formats(MOTION, 33, checked), Some((34, 34)));
+        assert_eq!(formats(MOTION, 16, checked), Some((16, 16)));
+        assert_eq!(formats(MOTION, 37, checked), None);
+        assert_eq!(formats(INPUTS, 10, checked), None);
+    }
+    assert_eq!(formats(MOTION, 10, true), Some((10, 10)));
+    assert_eq!(formats(MOTION, 9, true), Some((10, 10)));
+    assert_eq!(formats(MOTION, 2, true), Some((2, 2)));
+    assert_eq!(formats(MOTION, 1, true), Some((2, 2)));
+    for four in [1, 2, 9, 10] {
+        assert_eq!(formats(MOTION, four, false), None, "{four}");
+    }
+}
+
+/// With the switch the motion vectors are checked in x and y alone, the
+/// two DLSS reads, and every other input in all four components; at 0
+/// every input in all four, as before.
+#[test]
+fn checks_the_components_dlss_reads() {
+    assert_eq!(components(MOTION, true), 0x3);
+    assert_eq!(components(MOTION, false), 0xF);
+    for place in [COLOUR, DEPTH] {
+        assert_eq!(components(place, true), 0xF);
+        assert_eq!(components(place, false), 0xF);
+    }
 }
 
 /// An input is read in a state holding the one compute shaders read, and
@@ -133,10 +161,10 @@ fn readings_add_what_grew() {
 /// The name of [`finite_child`], which runs in a process of its own.
 const FINITE_CHILD: &str = "upscale::finite::tests::finite_child";
 
-/// The side of the test's square colour, in texels.
+/// The side of the test's square textures, in texels.
 const SIDE: u32 = 16;
 
-/// The bytes of a row of the test's colour as a copy lays it out.
+/// The bytes of a row of a test texture as a copy lays it out.
 const PITCH: u32 = 256;
 
 /// Four half floats a texel.
@@ -151,20 +179,31 @@ const NOT_A_NUMBER: u16 = 0x7E00;
 /// A half float's infinity.
 const INFINITY: u16 = 0x7C00;
 
+/// The bits of a half float's exponent, every one set in a value that is
+/// not finite.
+const HALF_EXPONENT: u16 = 0x7C00;
+
 /// Two half floats a texel, as the motion vectors are.
 const PAIRS: i32 = 34;
 
-/// The texels of the test's colour and motion vectors that hold a
-/// component that is not finite: the red of one and the green of the
-/// other.
-const BROKEN: [(u32, u32, usize, u16); 2] = [(3, 2, 0, NOT_A_NUMBER), (10, 7, 1, INFINITY)];
+/// A component of a test texture holding a value that is not finite: its
+/// texel's column and row, the component, from x's 0, and the half float
+/// it holds in place of 1.
+type Broken = (u32, u32, usize, u16);
 
-/// The test textures' formats with their channels: the colour's four half
-/// floats and the motion vectors' two.
-const COLOURS: (i32, usize) = (HALVES, 4);
+/// A NaN in x of one texel and an infinity in y of another.
+const IN_X_AND_Y: [Broken; 2] = [(3, 2, 0, NOT_A_NUMBER), (10, 7, 1, INFINITY)];
 
-/// As [`COLOURS`], the motion vectors'.
-const VECTORS: (i32, usize) = (PAIRS, 2);
+/// A NaN in z of one texel and an infinity in w of another, the two
+/// components of the motion vectors DLSS does not read.
+const IN_Z_AND_W: [Broken; 2] = [(5, 4, 2, NOT_A_NUMBER), (12, 9, 3, INFINITY)];
+
+/// The format and channels of a test texture of four half floats.
+const FOUR_HALVES: (i32, usize) = (HALVES, 4);
+
+/// The format and channels of one of two half floats, as the motion
+/// vectors are.
+const TWO_HALVES: (i32, usize) = (PAIRS, 2);
 
 /// Hosts on WARP and on the card when there is one.
 fn hosts() -> Vec<Host> {
@@ -221,17 +260,18 @@ fn place(x: u32, y: u32, channel: usize, channels: usize) -> usize {
 }
 
 /// A test texture on `host` of `format` and `channels`, every component 1
-/// but those [`BROKEN`] names, in `state`.
+/// but those `broken` names, in `state`.
 fn broken_texture(
     (host, upload, list): (&Host, &Buffer, &ID3D12GraphicsCommandList),
     (format, channels): (i32, usize),
     state: D3D12_RESOURCE_STATES,
+    broken: &[Broken],
 ) -> ID3D12Resource {
     let start = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
     for y in 0..SIDE {
         for x in 0..SIDE {
             for channel in 0..channels {
-                let half = BROKEN
+                let half = broken
                     .iter()
                     .find(|&&(bx, by, bc, _)| (bx, by, bc) == (x, y, channel))
                     .map_or(ONE, |&(.., value)| value);
@@ -327,56 +367,130 @@ fn read_back(
     halves
 }
 
+/// A run of the pass in [`finite_child`].
+struct Case {
+    /// The input given.
+    place: usize,
+    /// Its texture's format and channels.
+    shape: (i32, usize),
+    /// The state DLSS is told it is in.
+    state: D3D12_RESOURCE_STATES,
+    /// Its components that are not finite.
+    broken: &'static [Broken],
+    /// Whether the pass runs as with `RAVANA_DLSS_MOTION_CHECKED`.
+    checked: bool,
+    /// The texels the pass replaces, none where it leaves the input.
+    replaced: Option<u32>,
+}
+
+/// The runs of [`finite_child`]. With the switch: colours of four half
+/// floats in the state compute shaders read, all four components checked;
+/// motion vectors of two half floats and of four in the common state,
+/// checked in x and y alone. At 0: motion vectors of two half floats in
+/// that state taken as before, and of four left.
+fn cases() -> [Case; 7] {
+    let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let case = |place, shape, state, broken, checked, replaced| Case {
+        place,
+        shape,
+        state,
+        broken,
+        checked,
+        replaced,
+    };
+    [
+        case(COLOUR, FOUR_HALVES, read, &IN_X_AND_Y, true, Some(2)),
+        case(COLOUR, FOUR_HALVES, read, &IN_Z_AND_W, true, Some(2)),
+        case(MOTION, TWO_HALVES, common, &IN_X_AND_Y, true, Some(2)),
+        case(MOTION, FOUR_HALVES, common, &IN_X_AND_Y, true, Some(2)),
+        case(MOTION, FOUR_HALVES, common, &IN_Z_AND_W, true, Some(0)),
+        case(MOTION, TWO_HALVES, read, &IN_X_AND_Y, false, Some(2)),
+        case(MOTION, FOUR_HALVES, read, &IN_Z_AND_W, false, None),
+    ]
+}
+
+/// Whether the half float `half` is what component `channel` of a texel
+/// holds after a pass checking the first `checks` components: 0 for one of
+/// them `broken` names, not finite still for another it names, else 1.
+fn as_wanted(half: u16, (channel, checks): (usize, usize), broken: Option<&Broken>) -> bool {
+    match broken {
+        Some(_) if channel < checks => half == 0,
+        Some(_) => half & HALF_EXPONENT == HALF_EXPONENT,
+        None => half == ONE,
+    }
+}
+
 /// Run by [`makes_textures_finite_on_the_card`] alone: on WARP and the
-/// card, the pass copies a colour of four half floats in the state compute
-/// shaders read, and motion vectors of two half floats in the common
-/// state, each with a NaN red in one texel and an infinite green in
-/// another, into copies of its own with those two components 0 and every
-/// other as it was, and its counts say two texels of each were replaced.
-/// In any other run nothing runs.
+/// card, each of [`cases`]. A case the pass takes comes out in a copy of
+/// its own, told in the state compute shaders read: the components it
+/// checks that were not finite are 0, those it does not check are copied
+/// as they are, every other is 1, and its counts give the texels replaced,
+/// none for a motion texture of four half floats whose z and w alone are
+/// not finite. The case it leaves at 0 makes no copy, is counted as left
+/// and has no line said. In any other run nothing runs.
 #[test]
 fn finite_child() {
     if !crate::tests::own_process(FINITE_CHILD) {
         return;
     }
     let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    let inputs = [
-        (COLOUR, COLOURS, read),
-        (MOTION, VECTORS, D3D12_RESOURCE_STATE_COMMON),
-    ];
     for host in hosts() {
-        for (input, shape, state) in inputs {
+        for case in cases() {
             let bytes = u64::from(SIDE * PITCH);
             let upload = factory::make(&host, Kind::Upload, bytes).unwrap();
-            let list = HostList::make(&host).unwrap();
+            let mut list = HostList::make(&host).unwrap();
             let pc: ID3D12GraphicsCommandList = list.list().clone();
-            let source = broken_texture((&host, &upload, &pc), shape, state);
+            let source = broken_texture((&host, &upload, &pc), case.shape, case.state, case.broken);
             let mut kept = Kept::new();
             let mut given = [None, None, None];
-            given[input] = Some((&source, state.0.cast_unsigned()));
-            let (swapped, _alive) = record_on(host.device(), &pc, &mut kept, (given, 0.0)).unwrap();
-            let (copy, told) = swapped[input].clone().unwrap();
+            given[case.place] = Some((&source, case.state.0.cast_unsigned()));
+            let left = COUNTS[LEFT + case.place].load(Ordering::Relaxed);
+            let (swapped, _alive) =
+                record_on(host.device(), &pc, &mut kept, (given, 0.0), case.checked).unwrap();
+            let left = COUNTS[LEFT + case.place].load(Ordering::Relaxed) - left;
+            let place = case.place;
+            assert!((0..INPUTS).all(|other| other == place || swapped[other].is_none()));
+            let Some(replaced) = case.replaced else {
+                assert!(swapped[place].is_none(), "{place}: left");
+                assert!(kept.counts.is_none(), "{place}: no pass recorded");
+                assert_eq!(left, 1, "{place}: counted as left");
+                assert!(!LEFT_SAID[place].load(Ordering::Relaxed));
+                list.close().unwrap();
+                host.run_now(&[list.command_list()]).unwrap();
+                continue;
+            };
+            assert_eq!(left, 0, "{place}: taken");
+            let (copy, told) = swapped[place].clone().unwrap();
             assert_eq!(told, read.0.cast_unsigned());
-            assert!((0..INPUTS).all(|other| other == input || swapped[other].is_none()));
-            let halves = read_back((&host, list), &copy, shape);
-            let channels = shape.1;
+            let halves = read_back((&host, list), &copy, case.shape);
+            let channels = case.shape.1;
+            let checks = if place == MOTION && case.checked {
+                2
+            } else {
+                4
+            };
             for y in 0..SIDE {
                 for x in 0..SIDE {
                     for channel in 0..channels {
                         let at = usize::try_from(y * SIDE + x).unwrap() * channels + channel;
-                        let broken = BROKEN
+                        let broken = case
+                            .broken
                             .iter()
-                            .any(|&(bx, by, bc, _)| (bx, by, bc) == (x, y, channel));
-                        let wanted = if broken { 0 } else { ONE };
-                        assert_eq!(halves[at], wanted, "{input}: {x} {y} {channel}");
+                            .find(|&&(bx, by, bc, _)| (bx, by, bc) == (x, y, channel));
+                        assert!(
+                            as_wanted(halves[at], (channel, checks), broken),
+                            "{place}: {x} {y} {channel}: {:#x}",
+                            halves[at]
+                        );
                     }
                 }
             }
             let counts = kept.counts.as_ref().unwrap();
-            let replaced = unsafe {
-                std::ptr::with_exposed_provenance::<u32>(counts.mapped + 4 * input).read_volatile()
+            let counted = unsafe {
+                std::ptr::with_exposed_provenance::<u32>(counts.mapped + 4 * place).read_volatile()
             };
-            assert_eq!(replaced, 2, "{input}");
+            assert_eq!(counted, replaced, "{place}");
         }
     }
 }
