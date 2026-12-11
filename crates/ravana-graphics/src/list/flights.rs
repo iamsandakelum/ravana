@@ -78,10 +78,11 @@ pub trait Lands: Send {
 
     /// Hands to `returns`, the card having run its lists, what they hold
     /// only while they may run, their scratch descriptor slots, spec 05
-    /// 3.25.3, which the relay gives back with those of its whole batch in
-    /// one step a heap: on the relay, before the rest of its landing, and
-    /// where the lander takes that rest, once the signals of its batch are
-    /// set; nothing unless it says.
+    /// 3.25.3, which the relay gives back one step a heap: while its
+    /// batch's fetch runs on the copy queue, as soon as they are handed
+    /// (`RAVANA_SLOTS_AT_TAKE`); else before the rest of its landing, or,
+    /// where the lander takes that rest, with those of its whole batch once
+    /// the signals of the batch are set; nothing unless it says.
     fn ran(&mut self, _returns: &mut SlotReturns) {}
 
     /// Lands what title memory, and the binds of the submissions after it,
@@ -1379,12 +1380,32 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
 
 /// Hands the scratch slots of the flights among `items` back, in order,
 /// while `copying` says their batch's fetch is still on the copy queue,
-/// given back together, one step a heap, timed with the relay's letting go
-/// and counted; the flights the copy left no time for hand theirs back
-/// where they did before, and those handed here then find none.
+/// as [`hand_back_each`] does, timed with the relay's letting go and
+/// counted; the flights the copy left no time for hand theirs back where
+/// they did before, and those handed here then find none.
 fn hand_back_while(items: &mut [Item], copying: &dyn Fn() -> bool) {
     let letting_go = Instant::now();
-    let mut returns = SlotReturns::default();
+    let handed = hand_back_each(items, copying, SlotReturns::give_back);
+    if handed == 0 {
+        return;
+    }
+    COUNTS[11].fetch_add(
+        u64::try_from(letting_go.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    AT_TAKE.fetch_add(handed, Ordering::Relaxed);
+}
+
+/// Hands the scratch slots of the flights among `items` back, in order,
+/// `copying` asked before each: each flight's go to `give_back`, one step
+/// a heap, as soon as its lists have handed them, so once the copy has
+/// ended no more than one flight's handing back and giving back is left
+/// to finish; how many flights handed theirs.
+fn hand_back_each(
+    items: &mut [Item],
+    copying: &dyn Fn() -> bool,
+    mut give_back: impl FnMut(SlotReturns),
+) -> u64 {
     let mut handed = 0_u64;
     for item in items.iter_mut() {
         let Item::Flight(flown) = item else {
@@ -1393,18 +1414,12 @@ fn hand_back_while(items: &mut [Item], copying: &dyn Fn() -> bool) {
         if !copying() {
             break;
         }
+        let mut returns = SlotReturns::default();
         flown.land.ran(&mut returns);
+        give_back(returns);
         handed += 1;
     }
-    if handed == 0 {
-        return;
-    }
-    returns.give_back();
-    COUNTS[11].fetch_add(
-        u64::try_from(letting_go.elapsed().as_micros()).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
-    );
-    AT_TAKE.fetch_add(handed, Ordering::Relaxed);
+    handed
 }
 
 /// Wakes the line after a landing: with `RAVANA_RELAY_WAKES`, on the relay
@@ -1600,8 +1615,8 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::{
-        Item, Lands, RUN_STAGE, Reached, UNSET, Writers, helper_needed, join, landable, met_in,
-        stage_of, touching_in,
+        Item, Lands, RUN_STAGE, Reached, UNSET, Writers, hand_back_each, helper_needed, join,
+        landable, met_in, stage_of, touching_in,
     };
     use crate::host::Host;
     use crate::list::handoff::{Turn, settle_due, settle_every, sweep_turn};
@@ -1710,6 +1725,88 @@ mod tests {
 
         /// Nothing to land.
         fn land(self: Box<Self>, _host: &Host) {}
+    }
+
+    /// What a test notes, in order.
+    type Notes = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// Adds `what` to `notes`.
+    fn note(notes: &Notes, what: String) {
+        notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(what);
+    }
+
+    /// A flight's landing that notes, by its number, when its lists hand
+    /// back their slots.
+    struct Handing(usize, Notes);
+
+    impl Lands for Handing {
+        /// No plan.
+        fn plan(&mut self) -> Option<crate::memory::back::Plan> {
+            None
+        }
+
+        /// Notes that its lists handed back their slots.
+        fn ran(&mut self, _returns: &mut crate::list::host::SlotReturns) {
+            note(&self.1, format!("ran {}", self.0));
+        }
+
+        /// Nothing left to land.
+        fn land(self: Box<Self>, _host: &Host) {}
+    }
+
+    /// A flight numbered `number` whose landing notes into `notes`.
+    fn handing(number: usize, notes: &Notes) -> Item {
+        Item::Flight(super::Flown {
+            value: 1,
+            land: Box::new(Handing(number, std::sync::Arc::clone(notes))),
+            written: Vec::new(),
+            lists: 1,
+            values: Vec::new(),
+            through: Vec::new(),
+            copies: Vec::new(),
+            copied: Vec::new(),
+            structure: 0,
+        })
+    }
+
+    /// While a batch's fetch runs, each flight's slots go back as soon as
+    /// its lists have handed them, before the copy is asked about the
+    /// next: with the copy ending after two asks, of [flight 0, signal,
+    /// flight 1, flight 2] the first two hand theirs and give them back one
+    /// after the other, the third is left for later, and nothing is given
+    /// back once the copy has said it ended.
+    #[test]
+    fn slots_go_back_flight_by_flight_while_the_copy_runs() {
+        let notes = Notes::default();
+        let mut items = [
+            handing(0, &notes),
+            Item::Signal(0, 1),
+            handing(1, &notes),
+            handing(2, &notes),
+        ];
+        let asks = std::cell::Cell::new(0);
+        let copying = || {
+            note(&notes, String::from("asked"));
+            asks.set(asks.get() + 1);
+            asks.get() <= 2
+        };
+        let handed = hand_back_each(&mut items, &copying, |_| {
+            note(&notes, String::from("given"));
+        });
+        assert_eq!(handed, 2);
+        let order = notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            order,
+            [
+                "asked", "ran 0", "given", "asked", "ran 1", "given", "asked"
+            ]
+        );
     }
 
     /// A line of our own: `F` and a fence value for a flight, `W` for a
