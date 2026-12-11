@@ -561,23 +561,17 @@ fn unread_blocks_of_reserved_memory() {
 }
 
 /// Spec 01 3.18's idle time for windows by the PC's free memory, with
-/// figures of our own, as `RAVANA_QUICK_IDLE=1` keeps it: five minutes
-/// with 16 GiB free, ten seconds with 8, five with 3, two with 1; and by
-/// default three times those under five minutes, thirty, fifteen and six
-/// seconds.
+/// figures of our own: five minutes with 16 GiB free, and under 12 GiB
+/// three times spec 03's term, thirty seconds with 8, fifteen with 3 and
+/// six with 1.
 #[test]
 fn window_idle_terms() {
     use crate::memory::table::idle_ms;
-    for quick in [true, false] {
-        assert_eq!(idle_ms(16 << 30, quick), 300_000);
-        assert_eq!(idle_ms(12 << 30, quick), 300_000);
-    }
-    assert_eq!(idle_ms(8 << 30, true), 10_000);
-    assert_eq!(idle_ms(3 << 30, true), 5_000);
-    assert_eq!(idle_ms(1 << 30, true), 2_000);
-    assert_eq!(idle_ms(8 << 30, false), 30_000);
-    assert_eq!(idle_ms(3 << 30, false), 15_000);
-    assert_eq!(idle_ms(1 << 30, false), 6_000);
+    assert_eq!(idle_ms(16 << 30), 300_000);
+    assert_eq!(idle_ms(12 << 30), 300_000);
+    assert_eq!(idle_ms(8 << 30), 30_000);
+    assert_eq!(idle_ms(3 << 30), 15_000);
+    assert_eq!(idle_ms(1 << 30), 6_000);
 }
 
 /// On the card, spec 01 3.18: a window stays while something besides the

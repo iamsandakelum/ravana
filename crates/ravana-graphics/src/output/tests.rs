@@ -9,7 +9,7 @@ use super::costs::{self, Cost, Part, Taken};
 use super::fit::{Place, fit, whole, within};
 use super::formats::{self, Plane, swap_family, swap_format, view_format};
 use super::hold::{Hold, LONGEST};
-use super::meter::{Figures, Meter};
+use super::meter::{Figures, Handed, Meter, Second, Times, WAITING_MOST, start};
 use super::places::{Checked, Drawn};
 use super::plan::{CANNOT_PRESENT, Composer, Given, Overlay, Path, plan};
 use crate::queue::present::Placement;
@@ -204,6 +204,106 @@ fn sets_the_caption_from_its_thread() {
     let newest = "Americas | Ravana (25 fps, 40.0 ms/frame 20 draws/frame)";
     assert_eq!(set.last().map(String::as_str), Some(newest));
     assert!(set.iter().all(|text| text == newest));
+}
+
+/// A meter second numbered `number`, of 30 presents in a second.
+fn second(number: u64) -> Second {
+    Second {
+        times: Times::default(),
+        presents: 30,
+        length: Duration::from_secs(1),
+        number,
+    }
+}
+
+/// Seconds handed with none spoken keep their order, the four newest
+/// waiting: each handed past four leaves the oldest unspoken, counted.
+#[test]
+fn hands_the_newest_seconds_in_order() {
+    let handed = Handed::new();
+    for number in 1..=6 {
+        handed.hand(second(number), 0x60);
+    }
+    assert_eq!(handed.dropped(), 2);
+    let taken: Vec<(u64, usize)> = (0..WAITING_MOST)
+        .map(|_| {
+            let (second, window) = handed.next();
+            (second.number, window)
+        })
+        .collect();
+    assert_eq!(taken, [(3, 0x60), (4, 0x60), (5, 0x60), (6, 0x60)]);
+}
+
+/// The seconds the test hands its meter's thread.
+static TEST_HANDED: Handed = Handed::new();
+
+/// What the test's speaker was given: the speaking thread's name, the
+/// second's number and its window.
+static SPOKEN: Mutex<Vec<(String, u64, usize)>> = Mutex::new(Vec::new());
+
+/// Woken as the test's speaker speaks.
+static SPOKEN_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Whether the test's speaker may speak, set by the test once it has
+/// handed every second.
+static SPEAK_GATE: Mutex<bool> = Mutex::new(false);
+
+/// Woken as the test opens its speaker's gate.
+static SPEAK_GATE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// The test's speaker: waits for its gate, then notes what it was given.
+fn speak_noted(second: &Second, window: usize) {
+    let mut open = SPEAK_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !*open {
+        open = SPEAK_GATE_MOVED
+            .wait(open)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    drop(open);
+    let name = std::thread::current().name().unwrap_or("").to_owned();
+    SPOKEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((name, second.number, window));
+    SPOKEN_MOVED.notify_all();
+}
+
+/// Serves the test's seconds with the test's speaker.
+fn serve_noted() {
+    TEST_HANDED.serve(speak_noted);
+}
+
+/// The meter's thread speaks each second handed to it, in order, on a
+/// thread of its name, and handing waits for no speaking: the seconds are
+/// all handed while the speaker is held back, and spoken once it is let
+/// go.
+#[test]
+fn speaks_seconds_on_its_own_thread() {
+    assert!(start("ravana-meter", serve_noted));
+    for number in 1..=3 {
+        TEST_HANDED.hand(second(number), 0x70);
+    }
+    *SPEAK_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    SPEAK_GATE_MOVED.notify_all();
+    let waited = Instant::now();
+    let mut spoken = SPOKEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while spoken.len() < 3 && waited.elapsed() < Duration::from_secs(10) {
+        spoken = SPOKEN_MOVED
+            .wait_timeout(spoken, Duration::from_millis(100))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    }
+    let expected: Vec<(String, u64, usize)> = (1..=3)
+        .map(|number| (String::from("ravana-meter"), number, 0x70))
+        .collect();
+    assert_eq!(*spoken, expected);
+    assert_eq!(TEST_HANDED.dropped(), 0);
 }
 
 /// A plane of `format`: two-dimensional, one slice, one sample, readable.

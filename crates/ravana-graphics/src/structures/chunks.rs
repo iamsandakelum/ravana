@@ -210,8 +210,9 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// Takes the next number for a chunk of `items` of `kind`, at `place`
 /// among its level's, recorded on the PC list numbered `list`, keeps its
-/// manifest and, with the removal records kept, begins its event on
-/// `recording`, which [`end`] ends; the number.
+/// manifest and, with the removal records following each list's
+/// operations, begins its event on `recording`, which [`end`] ends; the
+/// number.
 pub(super) fn begin(
     recording: &ID3D12GraphicsCommandList,
     list: u64,
@@ -219,7 +220,7 @@ pub(super) fn begin(
     items: Vec<Item>,
 ) -> u64 {
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
-    if crate::removal::kept() {
+    if crate::removal::marked() {
         let said = wide(&text(number, kind, place, &items));
         let bytes = u32::try_from(said.len() * 2).unwrap_or(0);
         unsafe { recording.BeginEvent(0, Some(said.as_ptr().cast()), bytes) };
@@ -236,9 +237,9 @@ pub(super) fn begin(
 }
 
 /// Ends on `recording` the event [`begin`] began, with the removal records
-/// kept.
+/// following each list's operations.
 pub(super) fn end(recording: &ID3D12GraphicsCommandList) {
-    if crate::removal::kept() {
+    if crate::removal::marked() {
         unsafe { recording.EndEvent() };
     }
 }

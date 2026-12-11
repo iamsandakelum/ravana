@@ -175,6 +175,11 @@ static TARGETS_SETTLE: Number = Number::new("RAVANA_CARD_ROOM_FOR_TARGETS_SETTLE
 /// `RAVANA_ROOM_REAL`, on unless 0.
 static ROOM_REAL: Flag = Flag::new("RAVANA_ROOM_REAL", Rule::OnUnlessZero);
 
+/// Whether the sweep reads the copies' figures it keeps room by from the
+/// live copies alone, the card-level textures' left to the lines that
+/// tell them: `RAVANA_SWEEP_LIVE_FIGURES`, on unless 0.
+static LIVE_FIGURES: Flag = Flag::new("RAVANA_SWEEP_LIVE_FIGURES", Rule::OnUnlessZero);
+
 /// Whether a texture the title shows is never held back for room: with no
 /// room on the card or in the PC's
 /// memory its copy is made from the levels that fit 256 KiB and grows once
@@ -669,19 +674,8 @@ pub struct Idle {
     pub short: u64,
 }
 
-/// Spec 07 3.14 step 5.2's idle times: ten minutes, five seconds, a second
-/// and a half, five seconds, and five seconds at most while the PC is
-/// short of memory.
-pub const QUICK_IDLE: Idle = Idle {
-    under: 600_000,
-    near: 5_000,
-    over: 1_500,
-    unknown: 5_000,
-    short: 5_000,
-};
-
-/// The idle times copies go after unless `RAVANA_QUICK_IDLE=1`: about
-/// three times the spec's under ten minutes, fifteen seconds near the
+/// The idle times copies go after: about three times spec 07 3.14 step
+/// 5.2's under ten minutes, fifteen seconds near the
 /// line, five above it, fifteen with no budget and fifteen at most while
 /// the PC is short, as a copy let go after a second and a half was as
 /// often as not made and uploaded again at the next look back, about a
@@ -693,20 +687,6 @@ pub const IDLE: Idle = Idle {
     unknown: 15_000,
     short: 15_000,
 };
-
-/// Whether copies and windows go after the spec's shorter idle times:
-/// `RAVANA_QUICK_IDLE`, only when 1.
-static QUICK: Flag = Flag::new("RAVANA_QUICK_IDLE", Rule::OnlyIfOne);
-
-/// Whether copies and windows go after the spec's shorter idle times.
-pub fn quick_idle() -> bool {
-    QUICK.on()
-}
-
-/// The idle times copies of the title's textures go after now.
-pub fn idle_times() -> Idle {
-    if quick_idle() { QUICK_IDLE } else { IDLE }
-}
 
 /// When the last sweep ran, in milliseconds since the first.
 static LAST: AtomicU64 = AtomicU64::new(0);
@@ -791,7 +771,8 @@ pub enum SweepPart {
     Pools = 5,
     /// The kept heaps buffers are cut from.
     Heaps = 6,
-    /// The lines told: the card's memory itemized and where memory goes.
+    /// The lines told, where the meter's thread does not tell them: the
+    /// card's memory itemized and where memory goes.
     Lines = 7,
 }
 
@@ -1024,7 +1005,8 @@ pub fn terms(used: u64, budget: u64, percent: Option<i64>, idle: Idle) -> (u64, 
 
 /// Takes in the card's figures `memory` and the PC's `status`: the
 /// accounts read anew, and the PC short of memory or not, said when that
-/// changes; whether it is short.
+/// changes, and the room kept by the copies' figures, from the live copies
+/// alone unless `RAVANA_SWEEP_LIVE_FIGURES=0`; whether it is short.
 fn read_figures(
     memory: Option<crate::video::VideoMemory>,
     status: Option<ravana_sys::memory::MemoryStatus>,
@@ -1056,7 +1038,11 @@ fn read_figures(
     });
     read(card, pc, now_short);
     if let Some(memory) = memory.filter(|memory| memory.budget != 0) {
-        let textures = copies::totals();
+        let textures = if LIVE_FIGURES.on() {
+            copies::live_totals()
+        } else {
+            copies::totals()
+        };
         let (_, registry) = super::events::hosted::alive();
         TEXTURE_BYTES.store(
             textures.filled + textures.written + registry,
@@ -1145,18 +1131,17 @@ fn tell_spill(host: &Host) {
 /// half a second after the last once Windows tells that the card's budget
 /// changed, each part's time counted for the preparing line: the
 /// figures read into the accounts; the card's giving the idle time and
-/// the cap by [`idle_times`], copies are let go as [`sweep_with`] says,
-/// idle fifteen seconds at most while the PC is short of memory, five
-/// with `RAVANA_QUICK_IDLE=1`; with room on the card, copies
+/// the cap by [`IDLE`], copies are let go as [`sweep_with`] says,
+/// idle fifteen seconds at most while the PC is short of memory; with
+/// room on the card, copies
 /// made coarse without room grow, 256 a sweep at most; copies made coarse
 /// while their finer levels' memory was not there grow once it is, 64
 /// looked at a sweep at most; with room under the
 /// line, idle copies in the PC's memory go too, to be made on the card at
 /// their next use, spec 07 3.14 step 7; and windows on title memory idle as long as
 /// the PC's free memory allows go, spec 01 3.18, and the exact copies'
-/// pool is trimmed, step 1, drained while the PC is short, and with
-/// `RAVANA_UPLOAD_TRIM=1` the pool of upload buffers trimmed to 16 MiB
-/// then; while the card is over its line, windows in its mapped memory
+/// pool is trimmed, step 1, drained while the PC is short; while the
+/// card is over its line, windows in its mapped memory
 /// idle two seconds go back; while it stands past the kept textures'
 /// target, the emptiest blocks textures are cut from leave the card, the
 /// textures in them moved to the blocks that stay, and those blocks keep
@@ -1165,7 +1150,8 @@ fn tell_spill(host: &Host) {
 /// the pieces the card is done with and let go of empty heaps past one. A
 /// line told when any went, what
 /// fills the card's memory and whether it spills at most once a second,
-/// and where memory goes every five seconds. Windows telling that the card's budget
+/// and where memory goes every five seconds, told on the meter's thread
+/// unless `RAVANA_METER_ASIDE=0`. Windows telling that the card's budget
 /// changed brings the sweep forward to the next submission. It passes
 /// while the room's turn is held, which a test setting the figures itself
 /// holds.
@@ -1182,7 +1168,7 @@ pub fn sweep(host: &Host) {
         super::detail::look(host, (memory.used, memory.budget, line), now);
     }
     let frame = crate::queue::presents();
-    let times = idle_times();
+    let times = IDLE;
     let (idle, cap) = memory.map_or((times.unknown, None), |memory| {
         terms(
             memory.used.saturating_add(kept()),
@@ -1244,27 +1230,38 @@ pub fn sweep(host: &Host) {
     let_windows_go(now, frame, status);
     laps.lap(SweepPart::Windows);
     trim_pools(host, short, now);
-    if short && crate::memory::factory::trims_when_short() {
-        let floor = crate::memory::factory::POOL_SHORT;
-        let freed = crate::memory::factory::trim_uploads(floor);
-        if freed > 0 {
-            crate::failure::note(format!(
-                "the sweep trimmed the pool of upload buffers by {} MiB, the PC short of memory",
-                freed >> 20
-            ));
-            tracing::info!(target: "d3d12", mib = freed >> 20, kept_mib = floor >> 20, "the pool of upload buffers trimmed while the PC is short of memory");
-        }
-    }
     laps.lap(SweepPart::Pools);
     let over = memory.is_some_and(|memory| super::pool::over(memory.used, memory.budget));
     crate::memory::heaps::sweep(host, (over, short));
     laps.lap(SweepPart::Heaps);
+    if crate::output::meter::aside() {
+        static SPEAKING: std::sync::Once = std::sync::Once::new();
+        SPEAKING.call_once(|| crate::output::meter::add_speaker(speak_memory));
+    } else {
+        tell_lines(host, now, short);
+    }
+    laps.lap(SweepPart::Lines);
+}
+
+/// Tells what fills the card's memory of `host` and whether it spills at
+/// most once a second, and where memory goes every five seconds, at `now`,
+/// the PC short of memory when `short`.
+fn tell_lines(host: &Host, now: u64, short: bool) {
     if itemized_due(now, ITEMIZED.load(Ordering::Relaxed)) {
         ITEMIZED.store(now.max(1), Ordering::Relaxed);
         tell_spill(host);
     }
     tell(now, short);
-    laps.lap(SweepPart::Lines);
+}
+
+/// The sweep's lines each meter second, told on the meter's own thread
+/// as [`tell_lines`] tells them, so the submitting thread waits for none:
+/// what fills the card's memory and where memory goes, once the host is
+/// made.
+fn speak_memory(_frames: u64, _long: bool) {
+    if let Some(host) = crate::host::made() {
+        tell_lines(host, now_ms(), short());
+    }
 }
 
 /// Lets go of the windows on title memory idle as long as the PC's free
@@ -1273,7 +1270,7 @@ pub fn sweep(host: &Host) {
 /// memory while the card is over its line.
 fn let_windows_go(now: u64, frame: u64, status: Option<ravana_sys::memory::MemoryStatus>) {
     let available = status.map_or(0, |status| status.available_physical);
-    let idle = crate::memory::table::idle_ms(available, quick_idle());
+    let idle = crate::memory::table::idle_ms(available);
     let (count, bytes) = crate::memory::table::sweep_windows(now, frame, idle);
     if count > 0 {
         let windows = WINDOWS_GONE.fetch_add(count, Ordering::Relaxed) + count;

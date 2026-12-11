@@ -1467,12 +1467,13 @@ fn short_memory_refuses_no_copy() {
     assert_eq!(crate::memory::factory::trim_uploads(0), 0);
 }
 
-/// On the card, the sweep's trim while the PC is short of memory: the pool
-/// of upload buffers is trimmed to its 16 MiB floor, the largest buffers
-/// first, and keeps the rest for the sends to come.
+/// On the card, a trim of the pool of upload buffers to a floor of 16 MiB
+/// lets go of the largest buffers first and keeps the rest for the sends
+/// to come.
 #[test]
 fn the_upload_pool_keeps_its_floor() {
-    use crate::memory::factory::{POOL_SHORT, give_back, trim_uploads, upload};
+    use crate::memory::factory::{give_back, trim_uploads, upload};
+    const FLOOR: u64 = 16 << 20;
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1491,24 +1492,11 @@ fn the_upload_pool_keeps_its_floor() {
     for buffer in made {
         give_back(buffer);
     }
-    assert_eq!(trim_uploads(POOL_SHORT), 8 << 20);
-    assert_eq!(trim_uploads(POOL_SHORT), 0);
+    assert_eq!(trim_uploads(FLOOR), 8 << 20);
+    assert_eq!(trim_uploads(FLOOR), 0);
     let kept = upload(host, 8 << 20).map(|buffer| buffer.size);
     assert_eq!(kept, Some(8 << 20));
     assert_eq!(trim_uploads(0), (4 << 20) + (64 << 10));
-}
-
-/// The pool of upload buffers keeps its 256 MiB while the PC is short of
-/// memory, as it does otherwise, since each buffer made again costs an
-/// allocation and a residency call; it keeps 16 MiB while short only with
-/// `RAVANA_UPLOAD_TRIM=1`.
-#[test]
-fn the_upload_pool_stays_while_short() {
-    use crate::memory::factory::pool_limit;
-    assert_eq!(pool_limit(false, false), 256 << 20);
-    assert_eq!(pool_limit(true, false), 256 << 20);
-    assert_eq!(pool_limit(false, true), 256 << 20);
-    assert_eq!(pool_limit(true, true), 16 << 20);
 }
 
 /// Spec 07 3.13's staging budget with values of our own: by the card's

@@ -501,8 +501,9 @@ enum End {
 impl End {
     /// Whether views end for this reason on the list threads, which count
     /// often enough to fill their batches: found stale and raced. The idle
-    /// sweep runs on the present thread and events on the game's threads,
-    /// so those ends are counted at once.
+    /// sweep runs where the meter speaks, on its own thread or the present
+    /// thread, and events on the game's threads, so those ends are counted
+    /// at once.
     const fn batched(self) -> bool {
         matches!(self, Self::Stale | Self::Raced)
     }

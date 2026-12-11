@@ -22,6 +22,7 @@ zlib-rs.workspace = true
 workspace = true
 features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Gdi",
     "Win32_Storage_Xps",
     "Win32_System_Performance",

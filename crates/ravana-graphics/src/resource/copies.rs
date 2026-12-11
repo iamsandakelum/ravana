@@ -187,21 +187,40 @@ pub struct PcTexture {
     /// Where it lies in the card's blocks; none for one made apart or in
     /// the PC's memory.
     spot: Option<super::pool::Spot>,
-    /// Whether it lies in a heap of the alias pool's (`super::shared`).
+    /// Where its memory lies: its own, a piece of a block of one of the
+    /// pool's, or a heap of the alias pool's (`super::shared`).
     memory: Memory,
     /// The format outside its family its views may read it in, its copy
     /// made castable to it (`super::casts`); 0 for none.
     cast_to: u32,
 }
 
-/// Whether a copy's memory is its own or the alias pool's.
+/// Where a copy's memory lies: its own, a piece of a block of one of the
+/// pool's, or the alias pool's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Memory {
-    /// Its own, or a piece of a block of the pool of textures.
+    /// Its own, made apart from the pool's blocks.
     Own,
+    /// A piece of a block of one of the pool's.
+    Pooled,
     /// A heap of the alias pool's, over memory the copies of other members
     /// share where the title shares theirs (`super::shared`).
     Shared,
+}
+
+impl Memory {
+    /// Where the memory of a copy made as `texture` lies, made in the alias
+    /// pool's heaps when `shared`: asked of the pool once, as the copy is
+    /// made, so the totals ask no Direct3D call.
+    fn of(texture: &ID3D12Resource, shared: bool) -> Self {
+        if shared {
+            Self::Shared
+        } else if super::pool::pooled(texture) {
+            Self::Pooled
+        } else {
+            Self::Own
+        }
+    }
 }
 
 /// How a copy's state or layout is kept as lists use it.
@@ -632,8 +651,60 @@ fn place(description: &ResourceDescription, clear: [u32; 5]) -> bool {
 }
 
 /// The card-level textures made for tokens, cut from the pool's blocks or
-/// made apart, for the totals.
-static CARD_LEVELS: Mutex<Vec<Weak<PcTexture>>> = Mutex::new(Vec::new());
+/// made apart, for the totals and the ledger.
+static CARD_LEVELS: Mutex<Levels<PcTexture>> = Mutex::new(Levels::new());
+
+/// Held by a walk of [`CARD_LEVELS`] that takes the list out of its lock,
+/// and by a look at the list whole, so each finds it whole.
+static LEVELS_WALK: Mutex<()> = Mutex::new(());
+
+/// How many listed textures each one listed looks at, those gone
+/// forgotten, so the list stays near the textures alive whether or not
+/// anything walks it.
+const LOOKED_A_NOTE: usize = 8;
+
+/// Textures listed by weak references, those gone among them until a look
+/// finds them, and where the next look starts.
+#[derive(Debug)]
+struct Levels<T> {
+    /// The textures listed.
+    listed: Vec<Weak<T>>,
+    /// The place the next look starts at.
+    next: usize,
+}
+
+impl<T> Levels<T> {
+    /// None listed.
+    const fn new() -> Self {
+        Self {
+            listed: Vec::new(),
+            next: 0,
+        }
+    }
+
+    /// Lists `made`, then looks at the next [`LOOKED_A_NOTE`] listed from
+    /// where the last look ended, round the list, forgetting those gone.
+    fn note(&mut self, made: &Arc<T>) {
+        self.listed.push(Arc::downgrade(made));
+        for _ in 0..LOOKED_A_NOTE {
+            if self.next >= self.listed.len() {
+                self.next = 0;
+            }
+            match self.listed.get(self.next) {
+                Some(listed) if listed.strong_count() == 0 => {
+                    self.listed.swap_remove(self.next);
+                }
+                Some(_) => self.next += 1,
+                None => return,
+            }
+        }
+    }
+
+    /// The textures listed, those gone among them.
+    fn listed(&self) -> &[Weak<T>] {
+        &self.listed
+    }
+}
 
 /// Notes `copy` of the title texture at `resource` as made in the PC's
 /// memory, for the way back to the card; told at the first and every
@@ -811,8 +882,23 @@ pub struct Totals {
     pub card_levels_apart: (u64, u64),
 }
 
-/// The live copies' totals, the copies that went forgotten on the way.
+/// The live copies' totals with the card-level textures', the copies and
+/// textures that went forgotten on the way: the copies as [`live_totals`]
+/// reads them, the card-level textures walked out of their list's lock, so
+/// a texture made meanwhile waits for no walk.
 pub fn totals() -> Totals {
+    let (card_levels, card_levels_apart) = level_totals();
+    Totals {
+        card_levels,
+        card_levels_apart,
+        ..live_totals()
+    }
+}
+
+/// The live copies' totals, the card-level textures left out, as the
+/// room's sweep reads them: every figure but those textures', asking no
+/// Direct3D call, the copies that went forgotten on the way.
+pub fn live_totals() -> Totals {
     let mut live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
     live.retain(|(_, copy)| copy.strong_count() > 0);
     let mut totals = Totals {
@@ -830,7 +916,7 @@ pub fn totals() -> Totals {
         if copy.in_pc {
             continue;
         }
-        if !super::pool::pooled(&copy.texture) {
+        if copy.memory != Memory::Pooled {
             totals.apart.0 += 1;
             totals.apart.1 += copy.bytes;
         }
@@ -846,22 +932,42 @@ pub fn totals() -> Totals {
             .map(|twin| twin.bytes)
             .sum::<u64>();
     }
-    drop(live);
-    let mut levels = CARD_LEVELS.lock().unwrap_or_else(PoisonError::into_inner);
-    levels.retain(|copy| copy.strong_count() > 0);
-    for copy in levels
-        .iter()
-        .filter_map(Weak::upgrade)
-        .filter(|copy| !copy.in_pc)
-    {
-        totals.card_levels.0 += 1;
-        totals.card_levels.1 += copy.bytes;
-        if !super::pool::pooled(&copy.texture) {
-            totals.card_levels_apart.0 += 1;
-            totals.card_levels_apart.1 += copy.bytes;
-        }
-    }
     totals
+}
+
+/// The card-level textures on the card and their bytes, then those of
+/// them made apart from the pool's blocks and their bytes: the list taken
+/// out of its lock for the walk and put back after it, those gone
+/// forgotten, ahead of those made meanwhile.
+fn level_totals() -> ((u64, u64), (u64, u64)) {
+    let _walk = LEVELS_WALK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut walked = std::mem::take(
+        &mut CARD_LEVELS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .listed,
+    );
+    let mut levels = (0, 0);
+    let mut apart = (0, 0);
+    walked.retain(|listed| {
+        let Some(copy) = listed.upgrade() else {
+            return false;
+        };
+        if !copy.in_pc {
+            levels.0 += 1;
+            levels.1 += copy.bytes;
+            if copy.memory != Memory::Pooled {
+                apart.0 += 1;
+                apart.1 += copy.bytes;
+            }
+        }
+        true
+    });
+    let mut list = CARD_LEVELS.lock().unwrap_or_else(PoisonError::into_inner);
+    walked.append(&mut list.listed);
+    list.listed = walked;
+    list.next = 0;
+    (levels, apart)
 }
 
 /// What holds a texture's memory, for the ledger of allocations.
@@ -893,9 +999,11 @@ pub fn holders(before: u64, frame: u64) -> Vec<(Arc<PcTexture>, Holder)> {
             .map(|copy| (copy, Holder::BusyCopy)),
     );
     drop(live);
+    let _walk = LEVELS_WALK.lock().unwrap_or_else(PoisonError::into_inner);
     let levels = CARD_LEVELS.lock().unwrap_or_else(PoisonError::into_inner);
     found.extend(
         levels
+            .listed()
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|copy| !copy.in_pc)
@@ -1149,6 +1257,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         super::levels::count(base, bytes, whole);
         let (twin, plane, through) = twins_of(host, state.description(), &texture);
         let copy = PcTexture {
+            memory: Memory::of(&texture, shared),
             texture,
             state: AtomicU32::new(initial),
             base,
@@ -1186,7 +1295,6 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             moves: moves_of(start, state.description(), format, shared),
             taken_out: AtomicBool::new(false),
             spot,
-            memory: if shared { Memory::Shared } else { Memory::Own },
             cast_to,
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2058,6 +2166,7 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         tracing::info!(target: "d3d12", made, "colour twins of depth textures made");
     }
     Some(Arc::new(PcTexture {
+        memory: Memory::of(&texture, false),
         texture,
         state: AtomicU32::new(UNORDERED_ACCESS),
         base: 0,
@@ -2095,7 +2204,6 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         moves: Moves::ByUses,
         taken_out: AtomicBool::new(false),
         spot: None,
-        memory: Memory::Own,
         cast_to: 0,
     }))
 }
@@ -2134,6 +2242,7 @@ pub fn card_levels(
         )
     });
     let copy = Arc::new(PcTexture {
+        memory: Memory::of(&texture, false),
         texture,
         state: AtomicU32::new(initial),
         base,
@@ -2171,13 +2280,12 @@ pub fn card_levels(
         moves: Moves::ByUses,
         taken_out: AtomicBool::new(false),
         spot,
-        memory: Memory::Own,
         cast_to: 0,
     });
     CARD_LEVELS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push(Arc::downgrade(&copy));
+        .note(&copy);
     Some(copy)
 }
 
@@ -4646,3 +4754,6 @@ pub fn transitions(list: &ID3D12GraphicsCommandList, moves: &[(&ID3D12Resource, 
     unsafe { list.ResourceBarrier(&barriers) };
     barriers.into_iter().for_each(barrier_done);
 }
+
+#[cfg(test)]
+mod tests;

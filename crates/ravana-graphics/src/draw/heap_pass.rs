@@ -259,13 +259,6 @@ static PASSES_MS: Number = Number::new("RAVANA_TEXTURE_PASSES_MS");
 /// The frame passes' milliseconds when the switch is unset.
 const PASSES_MS_DEFAULT: i64 = 8;
 
-/// Whether passes catch up on a long backlog: `RAVANA_TEXTURE_CATCHUP=1`;
-/// off, as the reference's launcher runs its pass.
-static CATCH_UP: Flag = Flag::new("RAVANA_TEXTURE_CATCHUP", Rule::OnlyIfOne);
-
-/// The slots due from which a pass catches up.
-const CATCH_UP_DUE: usize = 1_024;
-
 /// The most milliseconds a frame's passes are given together.
 const MOST_PASSES_MS: u64 = 1_000;
 
@@ -408,37 +401,15 @@ fn pass_span(
     span_left(milliseconds, cap, spent)
 }
 
-/// A pass of `budget` as it catches up on a long backlog, as the
-/// reference's pass does with its catch-up on: with
-/// `RAVANA_TEXTURE_CATCHUP=1`, as [`caught_up`] says with the PC's
-/// memory short or not; and a cut's burst whatever the room, as
-/// [`bursts`] says, while textures shown are never held back.
-fn catch_up(budget: Budget, due: usize, baking: bool, room: bool) -> (Budget, bool) {
+/// A pass of `budget` as it catches up on a long backlog: a cut's burst
+/// whatever the room, as [`bursts`] says, while textures shown are never
+/// held back; and whether it catches up.
+fn catch_up(budget: Budget, due: usize, baking: bool) -> (Budget, bool) {
     if bursts(due, baking, crate::resource::room::shown_always()) {
-        return (tripled(budget), true);
+        (tripled(budget), true)
+    } else {
+        (budget, false)
     }
-    caught_up(
-        budget,
-        (CATCH_UP.on(), crate::resource::room::short()),
-        due,
-        (baking, room),
-    )
-}
-
-/// A pass of `budget` with catch-up `on`, not for a bake (`baking`), with
-/// 1,024 or more of its slots `due`, `room` for copies and the PC not
-/// `short` of memory: its milliseconds and bytes three times over; and
-/// whether it catches up.
-fn caught_up(
-    budget: Budget,
-    (on, short): (bool, bool),
-    due: usize,
-    (baking, room): (bool, bool),
-) -> (Budget, bool) {
-    if !on || baking || due < CATCH_UP_DUE || !room || short {
-        return (budget, false);
-    }
-    (tripled(budget), true)
 }
 
 /// Whether a pass not for a bake (`baking`), with `due` slots, takes a
@@ -2314,7 +2285,7 @@ pub unsafe fn texture_pass(
     let hold = hold_back(since_last_pass());
     let mut rooms = room_at_start();
     let due = due_slots(state, frame, baking, rooms.0);
-    let (budget, catching_up) = catch_up(budget, due.len(), baking, rooms.0 || rooms.1);
+    let (budget, catching_up) = catch_up(budget, due.len(), baking);
     let most_bytes = pass_bytes(budget, spent);
     let began = Instant::now();
     let span = pass_span(

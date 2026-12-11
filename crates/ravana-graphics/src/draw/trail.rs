@@ -3,7 +3,8 @@
 //! takes the next number and a note of what it runs: its kind and
 //! numbers, the shaders of its host pipeline by stage and short hash, the
 //! host pipeline's own hash and the key of the title's pipeline record.
-//! With the removal records kept, its list gets a marker before it, and
+//! With the removal records following each list's operations
+//! (`RAVANA_DRED_LEAN=0`), its list gets a marker before it, and
 //! the numbers marked in each PC list's recording are kept in order, so
 //! the markers the records count before a stopped operation name its
 //! number, as the records keep no marker's text on every card. The
@@ -128,12 +129,13 @@ pub fn keep(note: Note) -> u64 {
     number
 }
 
-/// Keeps `note` under the next number and, with the removal records kept,
-/// marks it on the PC list `list` before what is recorded next, noted as
-/// its recording's next marker; the number.
+/// Keeps `note` under the next number and, with the removal records
+/// following each list's operations, marks it on the PC list `list` before
+/// what is recorded next, noted as its recording's next marker; the
+/// number.
 pub fn note(list: &HostList, note: Note) -> u64 {
     let number = keep(note);
-    if crate::removal::kept() {
+    if crate::removal::marked() {
         mark_in(list.number(), number);
         mark(list.marker_list(), number);
     }

@@ -657,10 +657,12 @@ fn shown_textures_leave_the_buffers_room() {
 /// On the card, the card's account counts the texture pool's blocks, not
 /// the copies cut from them: a pooled copy takes from it nothing but the
 /// bytes of any block made for it, a copy made apart its own bytes; the
-/// totals tell the copies made apart and the card-level textures.
+/// totals tell the copies made apart and the card-level textures, and the
+/// sweep's live totals every figure of theirs but the card-level
+/// textures'.
 #[test]
 fn card_account_counts_blocks() {
-    use crate::resource::copies::{card_levels, totals};
+    use crate::resource::copies::{Totals, card_levels, live_totals, totals};
     use crate::resource::room::{accounts, read};
     let _turn = super::host::CARD
         .lock()
@@ -683,7 +685,16 @@ fn card_account_counts_blocks() {
     assert_eq!(accounts()[0].0 - in_use, written.bytes());
     assert_eq!(totals().apart.0, before.apart.0 + 1);
     let level = card_levels(host, &texture(256, 256, 9, 28, 9, 0), 2).unwrap();
-    assert_eq!(totals().card_levels.0, before.card_levels.0 + 1);
+    let all = totals();
+    assert_eq!(all.card_levels.0, before.card_levels.0 + 1);
+    assert_eq!(
+        live_totals(),
+        Totals {
+            card_levels: (0, 0),
+            card_levels_apart: (0, 0),
+            ..all
+        }
+    );
     read((0, 0), (0, 0), false);
     drop((copy, written, level));
     release(pooled);

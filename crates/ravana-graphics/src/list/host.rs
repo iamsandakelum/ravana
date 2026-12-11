@@ -223,18 +223,6 @@ static LIST_POOL: Flag = Flag::new("RAVANA_LIST_POOL", Rule::OnUnlessZero);
 /// next reset: `RAVANA_FRESH_OPEN`, on unless 0.
 static FRESH_OPEN: Flag = Flag::new("RAVANA_FRESH_OPEN", Rule::OnUnlessZero);
 
-/// Whether a title copy that goes on where the one recorded just before it
-/// ended, at both ends, joins that one: `RAVANA_JOIN_COPIES`, only with 1;
-/// joined copies lost the characters and the light in combined-42.
-static JOIN_COPIES: Flag = Flag::new("RAVANA_JOIN_COPIES", Rule::OnlyIfOne);
-
-/// Title copies recorded since the last line, and those that went on
-/// where the one before ended.
-static COPIES_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// Whether the line of title copies is said.
-static COPIES_SPOKEN: AtomicBool = AtomicBool::new(false);
-
 /// A write done once the list has run: its address, bytes and value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deferred {
@@ -734,39 +722,6 @@ pub struct Noted {
     /// Whether the list writes it: it took it in a state shaders, targets,
     /// copies or resolves write.
     pub written: bool,
-}
-
-/// Whether the title copy `next`, its destination, source and bytes, goes
-/// on where `last` ended at both ends, and the two as one read no byte
-/// they write: one copy then moves what the two would in turn, with one
-/// call into the kernel in place of two.
-const fn goes_on(last: (u64, u64, u64), next: (u64, u64, u64)) -> bool {
-    let ((to, from, length), (next_to, next_from, next_length)) = (last, next);
-    let Some(both) = length.checked_add(next_length) else {
-        return false;
-    };
-    let (Some(to_end), Some(from_end)) = (to.checked_add(both), from.checked_add(both)) else {
-        return false;
-    };
-    to + length == next_to && from + length == next_from && (to_end <= from || from_end <= to)
-}
-
-/// Tells, over `frames` frames, the title copies recorded a frame and those
-/// that went on where the one before ended, joined to it unless
-/// `RAVANA_JOIN_COPIES` is 0; nothing when none were recorded.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "a second's counts are far below 2^52"
-)]
-fn speak_copies(frames: u64, _long: bool) {
-    let [copies, going_on] = COPIES_SEEN
-        .each_ref()
-        .map(|count| count.swap(0, Ordering::Relaxed));
-    if copies == 0 {
-        return;
-    }
-    let per = |count: u64| format!("{:.0}", count as f64 / frames.max(1) as f64);
-    tracing::info!(target: "host", copies = per(copies), going_on = per(going_on), joined = JOIN_COPIES.on(), "title copies recorded per frame (RAVANA_JOIN_COPIES)");
 }
 
 /// Since the meter last spoke: resets that waited for the card to run the
@@ -2424,26 +2379,9 @@ impl HostList {
         if length == 0 {
             return;
         }
-        if !COPIES_SPOKEN.swap(true, Ordering::Relaxed) {
-            crate::output::meter::add_speaker(speak_copies);
-        }
-        COPIES_SEEN[0].fetch_add(1, Ordering::Relaxed);
         self.refreshing.clear();
         self.declaring.clear();
         self.scratch.forget_fills();
-        if let Some(Step::Copy {
-            to: last_to,
-            from: last_from,
-            length: last_length,
-        }) = self.steps.last_mut()
-            && goes_on((*last_to, *last_from, *last_length), (to, from, length))
-        {
-            COPIES_SEEN[1].fetch_add(1, Ordering::Relaxed);
-            if JOIN_COPIES.on() {
-                *last_length += length;
-                return;
-            }
-        }
         self.steps.push(Step::Copy { to, from, length });
     }
 
@@ -2772,7 +2710,9 @@ impl HostList {
             && self.alive.is_empty()
             && self.pooled.is_empty();
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
-        crate::draw::trail::forget(self.number);
+        if crate::removal::marked() {
+            crate::draw::trail::forget(self.number);
+        }
         self.deferred.clear();
         self.raced.clear();
         self.held.clear();

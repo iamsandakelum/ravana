@@ -397,29 +397,3 @@ fn mappings_wait_for_the_flights_writing_there() {
     assert_eq!(made, copy);
     assert!(given(&copy), "made once it landed");
 }
-
-/// The pool pages a mapping's copies take at its call and when it is made
-/// are told apart: pages that differ and pages only one side holds count,
-/// and the first copy taking pool pages whose pages moved is named, an
-/// unmapping taking none.
-#[test]
-fn moved_pool_pages_are_counted() {
-    use crate::queue::pages::{changed, moved_copy};
-    assert_eq!(changed(&[1, 2, 3], &[1, 2, 3]), 0);
-    assert_eq!(changed(&[1, 2, 3], &[1, 9, 3]), 1);
-    assert_eq!(changed(&[1, 2], &[1, 2, 3]), 1);
-    let copies = [
-        (0x0010_0000, 0, PAGE),
-        (0x0020_0000, 0x0050_0000, 2 * PAGE),
-        (0x0030_0000, 0x0060_0000, PAGE),
-    ];
-    assert_eq!(moved_copy(&copies, &[5, 6, 7], &[5, 6, 7]), None);
-    assert_eq!(
-        moved_copy(&copies, &[5, 6, 7], &[5, 6, 8]),
-        Some((0x0030_0000, 0x0060_0000))
-    );
-    assert_eq!(
-        moved_copy(&copies, &[5, 6, 7], &[5, 9, 7]),
-        Some((0x0020_0000, 0x0050_0000))
-    );
-}

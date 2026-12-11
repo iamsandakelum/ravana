@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-use super::{EARLY_EVER, HostList, Step, UNFINISHED, UNSENT, WAITED, goes_on};
+use super::{EARLY_EVER, HostList, Step, UNFINISHED, UNSENT, WAITED};
 
 /// On the card, with the title's barriers merged: a call of global
 /// barriers is held back, recording nothing; a second merges into it; the
@@ -171,26 +171,10 @@ fn copies_across_state(past_state: bool) {
     assert_eq!(landed, written);
 }
 
-/// A copy goes on from the one before only when both its ends do and the
-/// two as one read none of the bytes they write.
+/// On the card: a title copy going on from the one recorded just before
+/// it stands on its own, as every copy does.
 #[test]
-fn copies_go_on_only_end_to_end_and_apart() {
-    assert!(goes_on((1000, 5000, 16), (1016, 5016, 32)));
-    assert!(goes_on((5000, 1000, 16), (5016, 1016, 32)));
-    assert!(!goes_on((1000, 5000, 16), (1020, 5016, 32)));
-    assert!(!goes_on((1000, 5000, 16), (1016, 5020, 32)));
-    assert!(!goes_on((1000, 5000, 16), (1000, 5000, 16)));
-    assert!(!goes_on((1000, 1016, 16), (1016, 1032, 16)));
-    assert!(!goes_on((1016, 1000, 16), (1032, 1016, 16)));
-    assert!(goes_on((1000, 1032, 16), (1016, 1048, 16)));
-    assert!(!goes_on((u64::MAX - 8, 0, 8), (0, 8, 8)));
-}
-
-/// On the card: with `RAVANA_JOIN_COPIES` off, as it is by default, a
-/// title copy going on from the one recorded just before it stands on its
-/// own, as every copy does.
-#[test]
-fn copies_stand_alone_by_default() {
+fn copies_stand_alone() {
     let _turn = crate::tests::host::CARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner);

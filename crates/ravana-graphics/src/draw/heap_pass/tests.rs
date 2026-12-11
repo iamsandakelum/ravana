@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
-    Admitted, Budget, HeapState, admission, bursts, caught_up, every_state, forget_heap,
-    frame_bytes, frame_cap, hold_back, nulled, placed_at, placed_span, slot_made, span_left,
-    state_of, table_slot, texture_object,
+    Admitted, Budget, HeapState, admission, bursts, every_state, forget_heap, frame_bytes,
+    frame_cap, hold_back, nulled, placed_at, placed_span, slot_made, span_left, state_of,
+    table_slot, texture_object, tripled,
 };
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::view::TitleView;
@@ -314,11 +314,9 @@ fn frame_passes_share_their_time_and_bytes() {
     assert_eq!(frame_bytes(whole, 100 * mib), 192 * mib);
 }
 
-/// A pass catches up with its switch on, 1,024 or more slots due, room
-/// for copies and the PC not short of memory: three times its time and
-/// bytes; not with fewer due, for a bake, without room, while short, or
-/// with the switch off. With textures shown never held back a pass takes
-/// a burst of 256 or more due slots so, but not for a bake.
+/// With textures shown never held back a pass with 256 or more slots due
+/// takes a burst, three times its time and bytes, but not for a bake, nor
+/// with fewer due or with shown textures held back.
 #[test]
 fn passes_catch_up_on_long_backlogs() {
     assert!(bursts(256, false, true));
@@ -331,21 +329,9 @@ fn passes_catch_up_on_long_backlogs() {
         bake: false,
         frame: true,
     };
-    let caught = caught_up(budget, (true, false), 1_024, (false, true));
-    assert_eq!(caught.0.milliseconds, 48);
-    assert_eq!(caught.0.bytes, 576 << 20);
-    assert!(caught.1);
-    for (on, short, due, baking, room) in [
-        (true, false, 1_023, false, true),
-        (true, false, 4_096, true, true),
-        (true, false, 4_096, false, false),
-        (true, true, 4_096, false, true),
-        (false, false, 4_096, false, true),
-    ] {
-        let (kept, catching_up) = caught_up(budget, (on, short), due, (baking, room));
-        assert_eq!(kept, budget);
-        assert!(!catching_up);
-    }
+    let burst = tripled(budget);
+    assert_eq!(burst.milliseconds, 48);
+    assert_eq!(burst.bytes, 576 << 20);
 }
 
 /// A view of a token's texture is no address: no texture object and no
