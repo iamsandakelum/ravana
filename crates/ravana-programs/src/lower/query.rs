@@ -62,7 +62,8 @@
 //! and at one distance, are rounds of a loop around one trace whose
 //! bounds, flags and mask each round's phase chooses, so a stepped walk
 //! holds three traces: E's, the loop's and that of the query looking for a
-//! triangle facing the ray, and lanes in different phases trace together.
+//! triangle facing the ray, or for a bounded walk, which looks for none,
+//! E's two and the loop's; and lanes in different phases trace together.
 
 use super::attempt::{Attempt, Form};
 use crate::dxil::op::Operation;
