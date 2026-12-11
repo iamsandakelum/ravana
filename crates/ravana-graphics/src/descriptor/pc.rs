@@ -13,7 +13,7 @@
 //! and the slot shows the null of its kind until a draw that reads it
 //! makes it, as spec 05 3.12 leaves such views. A sampler record in a
 //! slot of a view heap shows the null view on every card, unless
-//! `RAVANA_NULL_SAMPLER_VIEWS=0` or the older `RAVANA_AMD_NULL_SAMPLERS=0`:
+//! `RAVANA_NULL_SAMPLER_VIEWS=0`:
 //! D3D12 makes no sampler in a view heap's slot, and AMD's driver faulted
 //! later on one made there. A null unordered view takes the channel class
 //! of the title's view, and a null buffer's is raw unless the title's view
@@ -97,10 +97,6 @@ static BUFFER_VIEWS_FOR_DRAWS: Flag = Flag::new("RAVANA_BUFFER_VIEWS_FOR_DRAWS",
 /// Whether a sampler record in a view heap's slot shows the null view:
 /// `RAVANA_NULL_SAMPLER_VIEWS`, on unless `0`.
 static NULL_SAMPLER_VIEWS: Flag = Flag::new("RAVANA_NULL_SAMPLER_VIEWS", Rule::OnUnlessZero);
-
-/// The older name of [`NULL_SAMPLER_VIEWS`], kept for one release: its `0`
-/// turns the null sampler views off too.
-static AMD_NULL_SAMPLERS: Flag = Flag::new("RAVANA_AMD_NULL_SAMPLERS", Rule::OnUnlessZero);
 
 /// Whether a null unordered view takes the channel class of the title's
 /// view and a null buffer's is raw unless the title's view is typed:
@@ -2501,12 +2497,11 @@ fn reads_buffer_memory(view: &TitleView) -> bool {
 
 /// Whether `view`, the record of a slot of a heap of `kind`, is a sampler
 /// in a heap of views that shows the null view instead, on every card,
-/// unless `RAVANA_NULL_SAMPLER_VIEWS=0` or `RAVANA_AMD_NULL_SAMPLERS=0`.
+/// unless `RAVANA_NULL_SAMPLER_VIEWS=0`.
 fn sampler_in_views(kind: D3D12_DESCRIPTOR_HEAP_TYPE, view: &TitleView) -> bool {
     kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         && matches!(view, TitleView::PcSampler(_) | TitleView::ConsoleSampler(_))
         && NULL_SAMPLER_VIEWS.on()
-        && AMD_NULL_SAMPLERS.on()
 }
 
 /// Makes the PC descriptor of `view` at `at`: what it shows when it was
@@ -3346,9 +3341,7 @@ mod tests {
         let samplers = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
         let pc = TitleView::PcSampler([0; 13]);
         let console = TitleView::ConsoleSampler([0; 27]);
-        if std::env::var_os("RAVANA_NULL_SAMPLER_VIEWS").is_none()
-            && std::env::var_os("RAVANA_AMD_NULL_SAMPLERS").is_none()
-        {
+        if std::env::var_os("RAVANA_NULL_SAMPLER_VIEWS").is_none() {
             assert!(sampler_in_views(views, &pc));
             assert!(sampler_in_views(views, &console));
         }
