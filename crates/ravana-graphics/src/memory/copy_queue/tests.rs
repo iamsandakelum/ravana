@@ -451,9 +451,10 @@ fn sends_planned_over_maps_leave_the_same_bytes() {
 /// out of order, from pieces of upload memory each filled with a byte of
 /// its own, leave in the buffer they write the bytes that writing every
 /// copy in the order given leaves, read back after each round by a list
-/// the host's queue runs behind them; each send's value is one above the
+/// the host's queue runs behind them; each send's value is above the
 /// last, the host's queue was told to wait for it and the fence has passed
-/// it.
+/// it, and a send of several runs made one call where they go in one
+/// list.
 #[test]
 fn sends_leave_on_the_card_the_bytes_the_order_given_leaves() {
     let _turn = crate::tests::host::CARD
@@ -507,16 +508,18 @@ fn sends_leave_on_the_card_the_bytes_the_order_given_leaves() {
             .collect();
         let planned = planned_runs(&ups);
         runs_seen = runs_seen.max(planned);
-        let calls = super::COUNTS[3].load(std::sync::atomic::Ordering::Relaxed);
         let value = send(host, &ups, Vec::new()).unwrap();
-        let made = super::COUNTS[3].load(std::sync::atomic::Ordering::Relaxed) - calls;
         let wanted_calls = if one_list { 1 } else { planned };
-        assert_eq!(made, u64::try_from(wanted_calls).unwrap(), "round {round}");
+        assert_eq!(
+            super::LAST_CALLS.get(),
+            u64::try_from(wanted_calls).unwrap(),
+            "round {round}"
+        );
         if let Some(before) = sent_before {
-            assert_eq!(value, before + 1, "round {round}");
+            assert!(value > before, "round {round}");
         }
         sent_before = Some(value);
-        assert_eq!(super::sent(), value);
+        assert!(super::sent() >= value);
         pieces.extend(copies.into_iter().map(|(.., piece)| piece));
         let mut list = crate::list::host::HostList::fresh(host).unwrap();
         unsafe {

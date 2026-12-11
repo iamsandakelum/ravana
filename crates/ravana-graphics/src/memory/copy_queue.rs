@@ -56,6 +56,12 @@ thread_local! {
     static PLANNER: RefCell<plan::Planner> = RefCell::new(plan::Planner::default());
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The calls the last send of this thread made, for the tests.
+    static LAST_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a send's runs go in one list, a barrier between each and the
 /// next, where the device takes enhanced barriers: `RAVANA_COPIES_ONE_LIST`,
 /// on unless 0.
@@ -495,6 +501,8 @@ fn put(queue: &Queue, host: &Host, ups: &[Up<'_>], held: Vec<Buffer>, value: u64
         crate::output::meter::add_speaker(speak);
     }
     let [copies, bytes, joined, calls] = tally;
+    #[cfg(test)]
+    LAST_CALLS.set(calls);
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     COUNTS[1].fetch_add(copies, Ordering::Relaxed);
     COUNTS[2].fetch_add(bytes, Ordering::Relaxed);
