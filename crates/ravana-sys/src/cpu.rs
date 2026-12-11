@@ -206,6 +206,26 @@ pub fn fast_sets() -> SysResult<Vec<u32>> {
         .collect())
 }
 
+/// The CPU set ids of processor group 0 outside [`fast_sets`]: the
+/// efficiency cores of a processor that mixes core kinds, or the cores
+/// away from the largest last-level cache where only the caches differ;
+/// empty where `fast_sets` is, as a preference would change nothing.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot report the CPU sets.
+pub fn other_sets() -> SysResult<Vec<u32>> {
+    let fast = fast_sets()?;
+    if fast.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(cpu_sets_of_groups()?
+        .into_iter()
+        .filter(|&(id, _, group)| group == 0 && !fast.contains(&id))
+        .map(|(id, _, _)| id)
+        .collect())
+}
+
 /// The CPU set ids of the group whose last-level cache is the largest,
 /// among `groups`, each a cache's bytes and the CPU set ids sharing it;
 /// empty where every cache has the same bytes, or there is one or none.
@@ -642,9 +662,28 @@ pub fn fast_processors() -> SysResult<Vec<((u16, u8), bool)>> {
 mod tests {
     use super::{
         Extension, Priority, base_megahertz, brand, core_layout, cores, current_thread,
-        efficiency_sets, fast_processors, fast_sets, keep_current_thread_on,
+        efficiency_sets, fast_processors, fast_sets, keep_current_thread_on, other_sets,
         set_current_thread_eco, set_current_thread_level, set_current_thread_priority, times,
     };
+
+    /// The sets outside the fastest are group 0's others where the fastest
+    /// are told apart, none of them fast, and none where they are not; on
+    /// a processor that mixes core kinds they are its efficiency cores.
+    #[test]
+    fn the_other_sets_are_the_rest() {
+        let fast = fast_sets().unwrap();
+        let other = other_sets().unwrap();
+        assert!(other.iter().all(|set| !fast.contains(set)));
+        let none: [u32; 0] = [];
+        if fast.is_empty() {
+            assert_eq!(other, none);
+        }
+        if core_layout().unwrap().is_hybrid() {
+            let efficiency = efficiency_sets().unwrap();
+            assert_ne!(other, none);
+            assert!(other.iter().all(|set| efficiency.contains(set)));
+        }
+    }
 
     /// The cores sharing the largest last-level cache are told apart only
     /// where the caches differ in size: a die of extra cache beside a plain

@@ -233,13 +233,13 @@ pub(crate) fn start(name: &str, serve: fn()) -> bool {
 /// Places the calling thread, the meter's: above normal, as Ravana's
 /// helpers and the frame's threads run, so it is never left waiting
 /// behind lesser work while it holds a lock they take, and off the
-/// fastest cores, where those threads run, on a processor that mixes core
-/// kinds.
+/// fastest cores, where those threads run, where a processor tells them
+/// apart (`ravana_sys::cpu::other_sets`).
 fn place() {
     if let Err(error) = ravana_sys::cpu::set_current_thread_priority(Priority::AboveNormal) {
         tracing::debug!(target: "host", %error, "the meter's thread keeps its priority");
     }
-    let others = ravana_sys::cpu::efficiency_sets().unwrap_or_default();
+    let others = ravana_sys::cpu::other_sets().unwrap_or_default();
     if others.is_empty() {
         return;
     }
