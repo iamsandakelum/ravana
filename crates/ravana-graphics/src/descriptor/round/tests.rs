@@ -1,7 +1,12 @@
 //! The parts of a round that need no card: the slots of told tables, those
-//! a round leaves to the draws, and the last seen keys cut by piece.
+//! a round leaves to the draws, the tables told while it reads, and the
+//! last seen keys cut by piece.
 
-use super::{Shape, leave_told, slot_ranges, split_keys};
+use std::sync::PoisonError;
+
+use super::{FillTables, Shape, carried, leave_told, slot_ranges, split_keys};
+use crate::descriptor::aside::hold_off;
+use crate::descriptor::fills::{describe, take_described};
 
 /// A view heap of 32-byte slots at 1 MiB, over 8 pages of 64 KiB.
 const SHAPE: Shape = Shape {
@@ -46,6 +51,44 @@ fn leaves_the_told_slots_to_the_draws() {
         (4, vec![(1, 11), (17, 7)])
     );
     assert_eq!(leave_told(changed.clone(), &[]), (0, changed));
+}
+
+/// Tells the rounds of the table of `count` slots at `table`, as a bind
+/// does once it took its fill's note: the layout it reads the count from
+/// is made here.
+fn tell(table: u64, count: u16) {
+    let mut layout = [0_u8; 16];
+    layout[8..10].copy_from_slice(&count.to_le_bytes());
+    describe(table, layout.as_ptr().expose_provenance() as u64);
+}
+
+/// A table told after a round took the told tables, as by a fill done
+/// while the round reads, is taken after the reads and left to the draws
+/// with those taken before, then carried to the next round, which leaves
+/// it too and carries it no further. It holds the card's turn and keeps
+/// unasked rounds off, as other rounds take every told table.
+#[test]
+fn tables_told_while_a_round_reads_are_carried() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let _calm = hold_off();
+    drop(take_described());
+    carried().clear();
+    tell(at(4), 2);
+    let mut first = FillTables::begin();
+    tell(at(40), 3);
+    assert_eq!(first.slots(SHAPE), vec![(4, 6)]);
+    first.after_reads();
+    assert_eq!(first.slots(SHAPE), vec![(4, 6), (40, 43)]);
+    first.end();
+    let mut second = FillTables::begin();
+    second.after_reads();
+    assert_eq!(second.slots(SHAPE), vec![(40, 43)]);
+    second.end();
+    let third = FillTables::begin();
+    assert_eq!(third.slots(SHAPE), Vec::new());
+    third.end();
 }
 
 /// The last seen keys are cut into the pieces' parts in order: a piece

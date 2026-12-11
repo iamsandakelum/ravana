@@ -121,7 +121,10 @@ fn carried() -> MutexGuard<'static, Vec<(u64, u32)>> {
 }
 
 /// The tables the game's fills told, by address and slot count, as one
-/// round leaves them to the draws (`super::fills`).
+/// round leaves them to the draws (`super::fills`). A record the title
+/// copies over a told slot before the round reads it is left to the draws
+/// with the fill's, as nothing tells the two apart: only a read of that
+/// slot outside the table would miss it.
 #[derive(Debug, Default)]
 struct FillTables {
     /// Whether their slots are read with the rest and taken as seen,
