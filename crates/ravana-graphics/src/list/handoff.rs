@@ -397,7 +397,8 @@ fn timed_ahead<T>(piece: Ahead, work: impl FnOnce() -> T) -> T {
 /// Tells once a meter second, a frame of `frames`, the milliseconds each
 /// piece of what goes ahead of a submission's lists took, when any did,
 /// with the parts of the objects' and the fed heap's sends spent waiting
-/// for bytes other threads were still taking, the uses under open locks
+/// for bytes other threads were still taking and of the fed heap's for a
+/// sender pass that had the turn of sends, the uses under open locks
 /// that repeated an object another list of the same preparation used, and
 /// the sender's passes that sent anything in the second; the objects' and
 /// the fed heap's handed to Ravana's panels too while one shows.
@@ -421,13 +422,14 @@ fn speak_ahead(frames: u64, _long: bool) {
     let waited = |micros: u64| format!("{:.1}", micros as f64 / frames.max(1) as f64 / 1000.0);
     let objects_waited = waited(crate::memory::uploaded::waited_micros());
     let feed_waited = waited(crate::memory::feed::waited_micros());
+    let feed_turn = waited(crate::memory::feed::turn_waited_micros());
     let open_repeats = format!(
         "{:.1}",
         OPEN_REPEATS.swap(0, Ordering::Relaxed) as f64 / frames.max(1) as f64
     );
     let early_passes = crate::memory::sender::passes_taken();
     let aside = crate::memory::sender::aside();
-    tracing::info!(target: "host", aside, clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), structures_ms = ms(Ahead::Structures), closes_ms = ms(Ahead::Closes), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains, and what the lists did to the book of ray-tracing structures sent with their top levels' tables filled, and the buffer objects' closes made so far that helpers had not taken, taken or waited for (RAVANA_CLOSES_ASIDE); and the sender's passes between submissions that sent anything, in the second; with the sender doing all of the sending (RAVANA_SENDS_ASIDE), the objects' sweep alone, its pass promised in the fed heap's place, the waits its own and no allotments");
+    tracing::info!(target: "host", aside, clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, feed_turn_ms = %feed_turn, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), structures_ms = ms(Ahead::Structures), closes_ms = ms(Ahead::Closes), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait and the wait for the turn of sends a sender pass held, and the allotments' bytes sent, the texture registry's and the streamed levels' drains, and what the lists did to the book of ray-tracing structures sent with their top levels' tables filled, and the buffer objects' closes made so far that helpers had not taken, taken or waited for (RAVANA_CLOSES_ASIDE); and the sender's passes between submissions that sent anything, in the second; with the sender doing all of the sending (RAVANA_SENDS_ASIDE), the objects' sweep alone, its pass promised in the fed heap's place, the waits its own and no allotments");
 }
 
 /// Sends what goes up ahead of a submission's lead-ins on `host`, the

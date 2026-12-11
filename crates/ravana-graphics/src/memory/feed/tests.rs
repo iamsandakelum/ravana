@@ -6,8 +6,8 @@
 use std::sync::{Arc, PoisonError};
 
 use super::{
-    Cut, Event, Feed, HEAP_FLAGS, Scratch, cards_own, holds, hooked, made, send, send_early,
-    written,
+    Cut, Event, Feed, HEAP_FLAGS, Scratch, cards_own, holds, hooked, made, queued, send,
+    send_early, written,
 };
 use crate::list::host::HostList;
 use crate::memory::arena::{Arenas, Want};
@@ -135,6 +135,8 @@ fn copies_go_up_in_the_order_cut() {
         scratch: Scratch::new(),
         held: Vec::new(),
         smalls: 0,
+        backlog: (0, 0),
+        rung: false,
     };
     let start = 0x1000_usize;
     let cuts: Vec<Cut> = (0..3)
@@ -166,23 +168,139 @@ fn copies_go_up_in_the_order_cut() {
     assert_eq!((feed.front, feed.next), (3, 3));
 }
 
+/// The sender is rung once when 256 copies or a mebibyte of them wait, and
+/// again only after a send took the queue.
+#[test]
+fn the_sender_is_rung_once_enough_copies_wait() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut memory = Want {
+        length: 1 << 20,
+        own: false,
+    }
+    .make(host);
+    if memory.is_none() {
+        return;
+    }
+    let mut feed = Feed {
+        heap: None,
+        queued: Vec::new(),
+        arenas: Arenas::new(),
+        cards_own: Vec::new(),
+        next: 0,
+        front: 0,
+        waiting: 0,
+        scratch: Scratch::new(),
+        held: Vec::new(),
+        smalls: 0,
+        backlog: (0, 0),
+        rung: false,
+    };
+    let start = 0x1000_usize;
+    let mut cut = |feed: &mut Feed, piece: usize, length: usize| {
+        let from = start + piece * 4096;
+        feed.cut(start, (from, from + length), &mut memory).unwrap();
+    };
+    for piece in 0..255 {
+        cut(&mut feed, piece, 16);
+        assert!(!feed.bell(), "rung at {piece}");
+    }
+    cut(&mut feed, 255, 16);
+    assert!(feed.bell());
+    cut(&mut feed, 256, 16);
+    assert!(!feed.bell());
+    let until = feed.next;
+    assert_eq!(feed.take_before(until).len(), 257);
+    assert!(!feed.bell());
+    cut(&mut feed, 300, 1 << 20);
+    assert!(feed.bell());
+    assert!(!feed.bell());
+}
+
+/// A sender pass that keeps up with the cuts never waits for the turn of
+/// sends: while another send has it, the pass sends nothing at once, and
+/// while a submission's send wants it, the pass leaves the copies queued.
+#[test]
+fn a_keeping_pass_never_waits_for_the_turn() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !super::super::sender::keeps_up() {
+        return;
+    }
+    let held = super::turn();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tell.send(send_early(host));
+    });
+    let went = told.recv_timeout(std::time::Duration::from_secs(20));
+    drop(held);
+    assert_eq!(went, Ok(false));
+    let was = super::QUEUED.swap(true, std::sync::atomic::Ordering::AcqRel);
+    super::WANTING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let went = send_early(host);
+    super::WANTING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    let left = queued();
+    super::QUEUED.store(was, std::sync::atomic::Ordering::Release);
+    assert!(!went && left);
+}
+
+/// A submission's send waits for a sender pass that has the turn of sends,
+/// and the wait is counted for the line of what goes ahead of a
+/// submission's lists.
+#[test]
+fn a_submission_s_wait_for_the_turn_is_counted() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let held = super::turn();
+    let _ = super::turn_waited_micros();
+    let waiting = std::thread::spawn(move || send(host));
+    while super::WANTING.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    drop(held);
+    assert!(waiting.join().is_ok());
+    assert!(super::turn_waited_micros() >= 15_000);
+}
+
 /// The child test for merged small writes. It runs in its own process
 /// because the fed heap's GPU buffer can be made only once per process.
 const MERGED_CHILD: &str = "memory::feed::tests::merged_child";
 
 /// On the GPU: small writes and large copies that overlap, touch and nest
-/// arrive byte for byte as applied in cut order, including writes held by
-/// a sender pass.
+/// arrive byte for byte as applied in cut order, a sender pass sending
+/// them all as it keeps up with the cuts.
 #[test]
 fn small_writes_go_up_merged_byte_for_byte() {
     crate::tests::in_own_process(MERGED_CHILD);
 }
 
+/// [`small_writes_go_up_merged_byte_for_byte`] with the sender pass holding
+/// the trailing small writes for the next send,
+/// `RAVANA_SENDER_KEEPS_UP=0`.
+#[test]
+fn small_writes_held_by_a_pass_go_up_merged_byte_for_byte() {
+    crate::tests::in_own_process_with(MERGED_CHILD, &[("RAVANA_SENDER_KEEPS_UP", "0")]);
+}
+
 /// The body of [`small_writes_go_up_merged_byte_for_byte`]. It makes the
 /// fed heap over a 256 KiB reservation filled with 0x11 and announces
 /// writes of one byte value each. It runs a sender pass, which holds the
-/// trailing small writes, then a submission send. The GPU buffer must
-/// match every write applied in cut order.
+/// trailing small writes unless the sender keeps up with the cuts, then a
+/// submission send. The GPU buffer must match every write applied in cut
+/// order.
 #[test]
 fn merged_child() {
     if !crate::tests::own_process(MERGED_CHILD) {
@@ -266,6 +384,13 @@ fn random_writes_go_up_byte_for_byte() {
     crate::tests::in_own_process(RANDOM_CHILD);
 }
 
+/// [`random_writes_go_up_byte_for_byte`] with sender passes holding the
+/// trailing small writes, `RAVANA_SENDER_KEEPS_UP=0`.
+#[test]
+fn random_writes_held_by_passes_go_up_byte_for_byte() {
+    crate::tests::in_own_process_with(RANDOM_CHILD, &[("RAVANA_SENDER_KEEPS_UP", "0")]);
+}
+
 /// [`random_writes_go_up_byte_for_byte`] with the copies planned over
 /// ranges and maps, `RAVANA_COPY_PLANS_SORTED=0`.
 #[test]
@@ -285,7 +410,9 @@ fn small_writes_planned_over_ranges_go_up_merged_byte_for_byte() {
 /// byte value each, mostly small, some large, at random places, sends of
 /// either kind between them, and after each round a submission's send and
 /// a read back of the card buffer, which must match every write applied in
-/// cut order.
+/// cut order, the host's queue told to wait for the copy queue's fence at
+/// the last send's value and the fence past it. A sender pass that keeps up
+/// with the cuts leaves nothing queued.
 #[test]
 fn random_child() {
     if !crate::tests::own_process(RANDOM_CHILD) {
@@ -350,6 +477,7 @@ fn random_child() {
             match next(40) {
                 0 => {
                     send_early(host);
+                    assert!(!super::super::sender::keeps_up() || !queued());
                 }
                 1 => {
                     send(host);
@@ -363,6 +491,13 @@ fn random_child() {
             &copy.shader_buffer().resource,
             0,
             u64::try_from(size).unwrap(),
+        );
+        let sent = crate::memory::copy_queue::sent();
+        assert!(sent > 0, "round {round}");
+        assert!(
+            crate::memory::copy_queue::waited() >= sent
+                && crate::memory::copy_queue::finished() >= sent,
+            "round {round}"
         );
         let first = read
             .iter()

@@ -35,13 +35,16 @@
 //! sorts them by address and uploads each run of overlapping or touching
 //! writes as one copy. Gaps are never filled from title memory. The sender
 //! thread can hold small writes until the next submission's send, up to
-//! 4 MiB, so more of them merge. Past 65,536 waiting writes or 16 MiB of
+//! 4 MiB, so more of them merge, where it does not keep up with the cuts
+//! (`RAVANA_SENDER_KEEPS_UP`). Past 65,536 waiting writes or 16 MiB of
 //! cached memory, a small write uses upload memory as before.
 //! `RAVANA_FEED_MERGE=0` turns merging off and `RAVANA_FEED_HOLD=0` turns
-//! holding off.
+//! holding off. A cut that brings the copies waiting to 256 or a mebibyte
+//! rings the sender for a pass, where it keeps up with the cuts; such a
+//! pass leaves the turn of sends to a submission's send that wants it.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -79,6 +82,14 @@ const MOST_SMALL: usize = 65_536;
 /// Maximum bytes of small writes the sender thread holds. Beyond it, the
 /// sender's pass uploads them.
 const MOST_HELD: u64 = 4 << 20;
+
+/// The copies waiting at which the sender is rung for a pass before its
+/// time, where it keeps up with the cuts.
+const RING_COPIES: u32 = 256;
+
+/// The bytes of copies waiting at which the sender is rung, as
+/// [`RING_COPIES`].
+const RING_BYTES: u64 = 1 << 20;
 
 /// Whether the tests feed the heap whatever the switch says.
 #[cfg(test)]
@@ -331,6 +342,10 @@ struct Feed {
     held: Vec<Held>,
     /// Number of small writes queued or held.
     smalls: usize,
+    /// The copies queued and their bytes, for the sender's bell.
+    backlog: (u32, u64),
+    /// Whether the sender was rung for the copies queued.
+    rung: bool,
 }
 
 /// The feed.
@@ -345,6 +360,8 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     scratch: Scratch::new(),
     held: Vec::new(),
     smalls: 0,
+    backlog: (0, 0),
+    rung: false,
 });
 
 /// Told, while a send waits, when an announcement has taken its copies'
@@ -352,7 +369,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
 static TAKEN: Condvar = Condvar::new();
 
 /// The feed, its lock taken.
-fn feed() -> std::sync::MutexGuard<'static, Feed> {
+fn feed() -> MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -616,8 +633,18 @@ impl Feed {
             number,
             taken: false,
         });
+        self.backlog.0 = self.backlog.0.saturating_add(1);
+        self.backlog.1 = self.backlog.1.saturating_add(length);
         QUEUED.store(true, Ordering::Release);
         Ok(cut)
+    }
+
+    /// Whether the copies queued just reached [`RING_COPIES`] or
+    /// [`RING_BYTES`]: true once until a send takes the queue.
+    fn bell(&mut self) -> bool {
+        let due = !self.rung && (self.backlog.0 >= RING_COPIES || self.backlog.1 >= RING_BYTES);
+        self.rung |= due;
+        due
     }
 
     /// Reserves cached memory for a small write of `length` bytes. Returns
@@ -698,6 +725,11 @@ impl Feed {
         if !self.queued.is_empty() {
             QUEUED.store(true, Ordering::Release);
         }
+        self.backlog = (
+            u32::try_from(self.queued.len()).unwrap_or(u32::MAX),
+            self.queued.iter().map(|left| left.length).sum(),
+        );
+        self.rung = false;
         queued
     }
 }
@@ -736,8 +768,9 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
 /// as `event` announced: cut to the heap's range, their copy into the card
 /// buffer is queued ahead of the next submission, its piece of upload
 /// memory cut under the feed's lock and the bytes as they are now taken
-/// into it with the lock let go, then marked taken; what lies in the
-/// card's own ranges is refused, counted. Before the card buffer is made
+/// into it with the lock let go, then marked taken, the sender rung after
+/// where enough copies wait, [`Feed::bell`]; what lies in the card's own
+/// ranges is refused, counted. Before the card buffer is made
 /// they are dropped, counted, as its first fill carries them. Called from
 /// any title thread. Where a range needs upload memory not yet made, the
 /// lock is let go while it is made on `host` and the announcement goes on
@@ -772,6 +805,7 @@ pub fn written(address: usize, length: usize, event: Event) {
         let (from, to) = (at.max(heap.start), end.min(heap.end));
         let mut wanted: Option<(Want, usize)> = None;
         let mut cuts = Vec::new();
+        let mut ring = false;
         if from < to {
             let pieces = outside(from, to, &held.cards_own);
             let mut kept = 0;
@@ -800,12 +834,16 @@ pub fn written(address: usize, length: usize, event: Event) {
                 }
                 count(REFUSED + 1, u64::try_from(passed - kept).unwrap_or(0));
             }
+            ring = held.bell();
         }
         drop(held);
         drop(made.take());
         if !cuts.is_empty() {
             cuts.iter().copied().for_each(take);
             feed().mark(&cuts);
+        }
+        if ring {
+            super::sender::ring();
         }
         let Some((want, low)) = wanted else {
             return;
@@ -863,44 +901,93 @@ pub fn queued() -> bool {
 /// the sends' plans mark.
 static SEND_TURN: Mutex<merge::Grains> = Mutex::new(merge::Grains::new());
 
+/// The submissions' sends waiting for the turn of sends, which a sender
+/// pass that keeps up with the cuts leaves it to.
+static WANTING: AtomicU32 = AtomicU32::new(0);
+
+/// The microseconds the submissions' sends waited for the turn of sends,
+/// held by a sender pass, since the last ask.
+static TURN_WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// The turn of sends, waited for.
+fn turn() -> MutexGuard<'static, merge::Grains> {
+    SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The turn of sends for a sender pass that keeps up with the cuts, never
+/// waited for: none while a submission's send wants it or another send has
+/// it, as that send takes the copies.
+fn free_turn() -> Option<MutexGuard<'static, merge::Grains>> {
+    if WANTING.load(Ordering::Acquire) > 0 {
+        return None;
+    }
+    let turn = match SEND_TURN.try_lock() {
+        Ok(turn) => turn,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    (WANTING.load(Ordering::Acquire) == 0).then_some(turn)
+}
+
 /// Sends every copy cut so far to the copy queue on `host`, ahead of a
 /// submission's lists.
 ///
-/// The send waits until announcements still copying their bytes finish.
-/// Small writes, including those the sender thread held, are merged. The
-/// host queue waits behind the copies. Arena pieces are marked as taken by
-/// this send, and dedicated buffers are kept until it completes. Copies
-/// cut during the wait go in the next send. Returns whether anything was
-/// sent.
+/// The send waits for a sender pass that has the turn of sends, counted,
+/// then until announcements still copying their bytes finish. Small
+/// writes, including those the sender thread held, are merged. The host
+/// queue waits behind the copies. Arena pieces are marked as taken by this
+/// send, and dedicated buffers are kept until it completes. Copies cut
+/// during the wait go in the next send. Returns whether anything was sent.
 pub fn send(host: &Host) -> bool {
-    send_cut(false, |ups, own| copy_queue::send(host, ups, own))
+    WANTING.fetch_add(1, Ordering::AcqRel);
+    let began = std::time::Instant::now();
+    let turn = turn();
+    TURN_WAITED.fetch_add(
+        u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    WANTING.fetch_sub(1, Ordering::AcqRel);
+    send_cut(turn, false, |ups, own| copy_queue::send(host, ups, own))
 }
 
 /// [`send`] for the sender thread's passes. The trailing small writes are
 /// held for the next send while they total at most 4 MiB, unless
-/// `RAVANA_FEED_HOLD=0`.
+/// `RAVANA_FEED_HOLD=0` or the sender keeps up with the cuts
+/// (`RAVANA_SENDER_KEEPS_UP`), when a pass sends them all and sends
+/// nothing where a submission's send wants the turn or another send has
+/// it, [`free_turn`].
 pub fn send_early(host: &Host) -> bool {
-    send_cut(HOLD.on(), |ups, own| copy_queue::send(host, ups, own))
+    let keeps_up = super::sender::keeps_up();
+    let turn = if keeps_up {
+        let Some(turn) = free_turn() else {
+            return false;
+        };
+        turn
+    } else {
+        turn()
+    };
+    let holding = HOLD.on() && !keeps_up;
+    send_cut(turn, holding, |ups, own| copy_queue::send(host, ups, own))
 }
 
 /// [`send`] for a sender pass promised to submissions: the copies go in
 /// `pass`, and the pieces are marked with its value.
 pub fn send_in(pass: &mut copy_queue::Pass, host: &Host) -> bool {
-    send_cut(false, |ups, own| {
+    send_cut(turn(), false, |ups, own| {
         copy_queue::send_in(pass, host, ups, own).then(|| pass.value())
     })
 }
 
 /// Takes the held small writes and every copy cut so far, plans them with
-/// [`lay_out`] and passes them to `send` with their dedicated buffers.
-/// Runs in the turn of sends. Arena pieces are marked with the value
+/// [`lay_out`] and passes them to `send` with their dedicated buffers, in
+/// the turn of sends `turn` holds. Arena pieces are marked with the value
 /// `send` returns. With `holding`, the small writes [`lay_out`] keeps are held
 /// again. Returns whether anything was sent.
 fn send_cut(
+    mut turn: MutexGuard<'static, merge::Grains>,
     holding: bool,
     send: impl FnOnce(&[Up<'_>], Vec<factory::Buffer>) -> Option<u64>,
 ) -> bool {
-    let mut turn = SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     if !QUEUED.swap(false, Ordering::AcqRel) {
         return false;
     }
@@ -1164,6 +1251,12 @@ static WAITED: AtomicU64 = AtomicU64::new(0);
 /// still taking since the last ask, taken.
 pub fn waited_micros() -> u64 {
     WAITED.swap(0, Ordering::Relaxed)
+}
+
+/// The microseconds the submissions' sends waited for the turn of sends a
+/// sender pass held since the last ask, taken.
+pub fn turn_waited_micros() -> u64 {
+    TURN_WAITED.swap(0, Ordering::Relaxed)
 }
 
 /// Tells what the feed queued in the last second, when the heap is fed:

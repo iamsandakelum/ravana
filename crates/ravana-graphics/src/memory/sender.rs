@@ -14,10 +14,19 @@
 //! signalled behind once: a submission sends nothing, is promised the
 //! value of the next pass and wakes the sender for it, and its lists wait
 //! for that pass on the card.
+//!
+//! With `RAVANA_SENDER_KEEPS_UP`, on unless 0, the sender keeps up with
+//! the fed heap's cuts so a submission's send finds little left: it runs
+//! as Ravana's other helpers do, above normal on the fast cores, the cuts
+//! wake it for a pass of the fed heap's once 256 copies or a mebibyte wait,
+//! the buffer objects' uploads still going every two milliseconds, and its
+//! passes send every copy, holding no small write for the next submission.
+//! Such a pass never waits for the fed heap's turn of sends: it leaves the
+//! copies to a submission's send that wants the turn or has it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -34,6 +43,11 @@ static EARLY: Flag = Flag::new("RAVANA_EARLY_SENDS", Rule::OnUnlessZero);
 /// Whether the sender does all of the sending: `RAVANA_SENDS_ASIDE`, only
 /// at 1.
 static ASIDE: Flag = Flag::new("RAVANA_SENDS_ASIDE", Rule::OnlyIfOne);
+
+/// Whether the sender keeps up with the fed heap's cuts: placed as a
+/// helper, rung by the cuts and holding nothing for the next submission,
+/// `RAVANA_SENDER_KEEPS_UP`, on unless 0.
+static KEEPS_UP: Flag = Flag::new("RAVANA_SENDER_KEEPS_UP", Rule::OnUnlessZero);
 
 /// The time between the sender's passes.
 const EVERY: Duration = Duration::from_millis(2);
@@ -78,7 +92,7 @@ pub fn start() {
             .name(String::from("ravana sender"))
             .spawn(run)
             .is_ok();
-        tracing::info!(target: "d3d12", started, every_ms = EVERY.as_millis(), aside = ASIDE.on(), "the fed heap's copies and the buffer objects' uploads go up as they come");
+        tracing::info!(target: "d3d12", started, every_ms = EVERY.as_millis(), aside = ASIDE.on(), keeps_up = KEEPS_UP.on(), "the fed heap's copies and the buffer objects' uploads go up as they come");
         started
     });
 }
@@ -91,6 +105,30 @@ pub fn aside() -> bool {
         return true;
     }
     STARTED.get().copied().unwrap_or(false) && ASIDE.on()
+}
+
+/// Whether the sender keeps up with the cuts: started, with
+/// `RAVANA_SENDER_KEEPS_UP` on; in tests, which make the passes
+/// themselves, the switch alone.
+pub fn keeps_up() -> bool {
+    #[cfg(test)]
+    {
+        KEEPS_UP.on()
+    }
+    #[cfg(not(test))]
+    {
+        STARTED.get().copied().unwrap_or(false) && KEEPS_UP.on()
+    }
+}
+
+/// Wakes the sender for a pass before its time, where it keeps up with the
+/// cuts: enough copies wait.
+pub fn ring() {
+    if !keeps_up() {
+        return;
+    }
+    *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    BELL.notify_one();
 }
 
 /// Promises a submission on `host` the sender's next pass, which takes
@@ -106,26 +144,38 @@ pub fn promise(host: &Host) -> Option<u64> {
 /// The sender's loop: a pass every two milliseconds, or sooner when asked
 /// for one, while the host is there, ending once its device is lost. With
 /// `RAVANA_SENDS_ASIDE` on its passes do all of the sending from the
-/// first, before the submission that started it is told it runs.
+/// first, before the submission that started it is told it runs. Where it
+/// keeps up with the cuts it is placed as a helper first, and the cuts ask
+/// for passes too, the buffer objects' uploads sent in those two
+/// milliseconds or more after the last that sent them.
 fn run() {
     let aside = ASIDE.on();
+    let keeps_up = KEEPS_UP.on();
+    if keeps_up {
+        ravana_watch::place_helper();
+    }
+    let mut objects_sent = Instant::now();
     loop {
-        rest(aside);
+        rest(aside || keeps_up);
         let Some(host) = crate::host::made() else {
             continue;
         };
         if host.removed().is_some() {
             return;
         }
-        pass_as(host, aside);
+        let objects = !keeps_up || objects_sent.elapsed() >= EVERY;
+        if objects {
+            objects_sent = Instant::now();
+        }
+        pass_as(host, aside, objects);
     }
 }
 
-/// Waits for the sender's next pass: two milliseconds, or, when it does
-/// all of the sending, `aside`, until a submission asks for one if that is
-/// sooner.
-fn rest(aside: bool) {
-    if !aside {
+/// Waits for the sender's next pass: two milliseconds, or, where passes
+/// are `asked_for`, as when it does all of the sending or keeps up with the
+/// cuts, until one is asked for if that is sooner.
+fn rest(asked_for: bool) {
+    if !asked_for {
         std::thread::sleep(EVERY);
         return;
     }
@@ -142,15 +192,15 @@ fn rest(aside: bool) {
 /// One pass on `host` as the sender makes it, doing all of the sending
 /// where it does.
 pub fn pass(host: &Host) {
-    pass_as(host, aside());
+    pass_as(host, aside(), true);
 }
 
-/// One pass on `host`: the buffer objects' uploads and the fed heap's
-/// copies waiting now sent up on the copy queue, each memory's in its
-/// turn, and when it does all of the sending, `aside`, the allotments'
-/// bytes too, in one pass of the copy queue's; counted when any sent
-/// anything.
-fn pass_as(host: &Host, aside: bool) {
+/// One pass on `host`: the buffer objects' uploads, where `objects`, and
+/// the fed heap's copies waiting now sent up on the copy queue, each
+/// memory's in its turn, and when it does all of the sending, `aside`, the
+/// uploads and the allotments' bytes too, in one pass of the copy queue's;
+/// counted when any sent anything.
+fn pass_as(host: &Host, aside: bool, objects: bool) {
     let went = if aside {
         let mut went = false;
         copy_queue::pass(host, |pass| {
@@ -161,7 +211,7 @@ fn pass_as(host: &Host, aside: bool) {
         });
         went
     } else {
-        let objects = super::uploaded::send_queued(host);
+        let objects = objects && super::uploaded::send_queued(host);
         let fed = super::feed::send_early(host);
         objects || fed
     };
