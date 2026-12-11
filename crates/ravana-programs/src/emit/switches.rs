@@ -169,10 +169,12 @@ impl LoopLimit {
 /// `0`; the queries of the listed programs whose walks of candidates not
 /// opaque hang the card taking every triangle as opaque unless
 /// `RAVANA_RT_OPAQUE` is `0`, the walks with a body of those of them
-/// `RAVANA_RT_SEE_THROUGH` lists skipping the triangles not opaque
-/// instead and those of them `RAVANA_RT_STEPS` lists stepping through
-/// their candidates. The loop limit keeps its default, as only a
-/// diagnostics build reads it.
+/// `RAVANA_RT_STEPS` lists stepping through their candidates and those
+/// of them `RAVANA_RT_SEE_THROUGH` lists stepping through every triangle,
+/// their walks without a body splitting them by facing, unless
+/// `RAVANA_RT_SEE_THROUGH_STEPS` is `0`, where their walks with a body
+/// skip the triangles not opaque instead. The loop limit keeps its
+/// default, as only a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
@@ -225,6 +227,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         opaque_rays: read("RAVANA_RT_OPAQUE").as_deref() != Some("0"),
         see_through: SeeThrough::parse(read("RAVANA_RT_SEE_THROUGH").as_deref()),
         steps: Steps::parse(read("RAVANA_RT_STEPS").as_deref()),
+        see_through_steps: read("RAVANA_RT_SEE_THROUGH_STEPS").as_deref() != Some("0"),
         node_tests: if one("RAVANA_BVH_BUILDER")
             || read("RAVANA_NODES_MISS").as_deref() == Some("0")
         {
@@ -645,7 +648,8 @@ mod tests {
     /// first thread's LDS set-up on but at 0; node tests missed unless the
     /// structure builder runs or their switch is 0; the see-through and the
     /// stepped walks of the default programs unset, of the programs listed
-    /// when set and of none at 0; nothing set gives the defaults.
+    /// when set and of none at 0; the see-through programs stepping but at
+    /// 0; nothing set gives the defaults.
     #[test]
     fn reads_the_lowering_switches() {
         let none = lower_switches(|_| None);
@@ -704,6 +708,11 @@ mod tests {
             lower_switches(|name| (name == "RAVANA_RT_STEPS").then(|| format!("{probes:016x}")));
         assert_eq!(stepped.steps, Steps::of([probes]));
         assert_eq!(stepped.see_through, SeeThrough::default());
+        assert!(none.see_through_steps && set.see_through_steps && !off.see_through_steps);
+        let skipped =
+            lower_switches(|name| (name == "RAVANA_RT_SEE_THROUGH_STEPS").then(|| "0".into()));
+        assert!(!skipped.see_through_steps);
+        assert_eq!(skipped.see_through, SeeThrough::default());
     }
 
     /// The ladder's switches read by name: nothing set gives the defaults;

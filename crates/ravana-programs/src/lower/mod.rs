@@ -16,6 +16,8 @@ mod atomic;
 mod atomic_tests;
 mod attempt;
 mod ballot;
+#[cfg(test)]
+mod bounded_tests;
 mod buffer;
 #[cfg(test)]
 mod buffer_tests;

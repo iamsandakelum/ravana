@@ -13,11 +13,11 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL, D3D12_RAYTRACING_GEOMETRY_DESC,
-    D3D12_RAYTRACING_GEOMETRY_DESC_0, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
-    D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RAYTRACING_GEOMETRY_DESC_0, D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+    D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+    D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     D3D12_RESOURCE_STATES, D3D12_RESOURCE_UAV_BARRIER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
     ID3D12Device5, ID3D12GraphicsCommandList4, ID3D12Resource,
@@ -55,10 +55,24 @@ impl TopLevel {
     /// Returns an error when the card answers no DXR or refuses a buffer or
     /// a build.
     pub fn of_triangles(gpu: &mut Gpu, triangles: &[[f32; 9]]) -> D3dResult<Self> {
+        Self::of_geometries(gpu, &[(triangles, true)])
+    }
+
+    /// A top level of one instance, at the identity with every mask bit
+    /// set, of a bottom level of a geometry for each of `geometries`, in
+    /// order: its triangles, each three positions of three floats, and
+    /// whether they are opaque, built on `gpu`. A query sees a triangle's
+    /// geometry by its place here and the triangle by its place in it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the card answers no DXR or refuses a buffer or
+    /// a build.
+    pub fn of_geometries(gpu: &mut Gpu, geometries: &[(&[[f32; 9]], bool)]) -> D3dResult<Self> {
         let device: ID3D12Device5 = check("cast", gpu.device().cast())?;
-        let floats: Vec<u8> = triangles
+        let floats: Vec<u8> = geometries
             .iter()
-            .flatten()
+            .flat_map(|(triangles, _)| triangles.iter().flatten())
             .flat_map(|value| value.to_le_bytes())
             .collect();
         let bytes =
@@ -67,31 +81,41 @@ impl TopLevel {
         if !positions.write(0, &floats) {
             return Err(D3dError::Range("triangle positions"));
         }
-        let vertices =
-            u32::try_from(triangles.len() * 3).map_err(|_| D3dError::Range("vertices"))?;
-        let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
-            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
-            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                    Transform3x4: 0,
-                    IndexFormat: DXGI_FORMAT_UNKNOWN,
-                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
-                    IndexCount: 0,
-                    VertexCount: vertices,
-                    IndexBuffer: 0,
-                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                        StartAddress: positions.gpu_address(),
-                        StrideInBytes: 12,
+        let mut start = positions.gpu_address();
+        let mut descriptions = Vec::with_capacity(geometries.len());
+        for &(triangles, opaque) in geometries {
+            let vertices =
+                u32::try_from(triangles.len() * 3).map_err(|_| D3dError::Range("vertices"))?;
+            descriptions.push(D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: if opaque {
+                    D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+                } else {
+                    D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+                },
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0,
+                        IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: 0,
+                        VertexCount: vertices,
+                        IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: start,
+                            StrideInBytes: 12,
+                        },
                     },
                 },
-            },
-        };
+            });
+            start += 12 * u64::from(vertices);
+        }
+        let count = u32::try_from(descriptions.len()).map_err(|_| D3dError::Range("geometries"))?;
         let bottom_inputs = inputs(
             false,
-            1,
+            count,
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                pGeometryDescs: &raw const geometry,
+                pGeometryDescs: descriptions.as_ptr(),
             },
         );
         let bottom_sizes = sizes(&device, &bottom_inputs);
