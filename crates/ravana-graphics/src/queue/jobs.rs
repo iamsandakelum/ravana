@@ -135,6 +135,13 @@ static LINE: OnceLock<SubmitLine<LineJob>> = OnceLock::new();
 /// Whether the line's thread runs, once its start was tried.
 static SERVED: OnceLock<bool> = OnceLock::new();
 
+/// The line's thread's processor time, once it runs.
+static LINE_CLOCK: OnceLock<ravana_sys::cpu::ThreadClock> = OnceLock::new();
+
+/// The line's thread's processor time at the last meter second, in units
+/// of 100 nanoseconds.
+static LINE_SPENT: AtomicU64 = AtomicU64::new(0);
+
 /// Submissions and presents put into the line and not yet done.
 static UNDONE: AtomicU64 = AtomicU64::new(0);
 
@@ -813,6 +820,10 @@ fn start(line: &'static SubmitLine<LineJob>) -> bool {
 /// ends the run, as nothing would do the title's work after it.
 fn serve(line: &'static SubmitLine<LineJob>) {
     ravana_watch::place_line();
+    if let Ok(clock) = ravana_sys::cpu::ThreadClock::current() {
+        LINE_SPENT.store(clock.spent().unwrap_or(0), Ordering::Relaxed);
+        let _ = LINE_CLOCK.set(clock);
+    }
     if catch_unwind(AssertUnwindSafe(|| serve_for_ever(line))).is_err() {
         crate::failure::fail("the thread serving the submission line panicked");
     }
@@ -1010,8 +1021,10 @@ pub(crate) fn drain() {
 
 /// Tells, a frame over the second's `frames`, what went through the line:
 /// submissions and presents put in, the line's depth at each put on
-/// average and at its most, the time its thread worked and of it the time
-/// on submissions, presents, page mappings and fences, the time the
+/// average and at its most, the time its thread worked, the processor time
+/// it had meanwhile (`on_processor_ms`: worked less this is time it was
+/// ready but not running), and of the worked time the time on
+/// submissions, presents, page mappings and fences, the time the
 /// title's threads waited for room, at presents and in drains, the
 /// drains, the waits passed at presents, and the submissions prepared
 /// alone, those others were joined to and those joined to them, of those
@@ -1034,10 +1047,15 @@ fn speak(frames: u64, _long: bool) {
     let per = |kind: Count| of(kind) as f64 / frames;
     let ms = |kind: Count| of(kind) as f64 / 1_000.0 / frames;
     let depth = of(Count::Depth) as f64 / of(Count::Submissions).max(1) as f64;
+    let on_processor = LINE_CLOCK
+        .get()
+        .and_then(ravana_sys::cpu::ThreadClock::spent)
+        .map_or(0.0, |spent| {
+            processor_ms(spent, LINE_SPENT.swap(spent, Ordering::Relaxed), frames)
+        });
     crate::output::overlay::line_second(
-        depth,
-        of(Count::Deepest),
-        ms(Count::Working),
+        (depth, of(Count::Deepest)),
+        (ms(Count::Working), on_processor),
         ms(Count::Room),
         [
             ms(Count::OnRuns),
@@ -1053,6 +1071,7 @@ fn speak(frames: u64, _long: bool) {
         depth = format_args!("{depth:.1}"),
         deepest = of(Count::Deepest),
         working_ms = format_args!("{:.1}", ms(Count::Working)),
+        on_processor_ms = format_args!("{on_processor:.1}"),
         on_runs_ms = format_args!("{:.1}", ms(Count::OnRuns)),
         on_presents_ms = format_args!("{:.1}", ms(Count::OnPresents)),
         on_maps_ms = format_args!("{:.1}", ms(Count::OnMaps)),
@@ -1076,6 +1095,17 @@ fn speak(frames: u64, _long: bool) {
         execute_ms = format_args!("{:.2}", ms(Count::Executing)),
         "the submission line, a frame"
     );
+}
+
+/// Milliseconds of processor time a frame, from a thread's time `spent`
+/// now and `last` a meter second before, both in units of 100 nanoseconds,
+/// over `frames` frames.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's processor time in 100 ns units is far below 2^52"
+)]
+fn processor_ms(spent: u64, last: u64, frames: f64) -> f64 {
+    spent.saturating_sub(last) as f64 / 10_000.0 / frames.max(1.0)
 }
 
 #[cfg(test)]

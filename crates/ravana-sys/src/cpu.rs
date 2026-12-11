@@ -13,12 +13,13 @@ use windows::Win32::System::SystemInformation::{
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessorNumberEx, GetCurrentThread, GetCurrentThreadId,
     GetProcessTimes, GetSystemTimes, GetThreadGroupAffinity, GetThreadId, GetThreadPriority,
-    GetThreadPriorityBoost, GetThreadSelectedCpuSets, OpenThread, SetThreadGroupAffinity,
-    SetThreadInformation, SetThreadPriority, SetThreadPriorityBoost, SetThreadSelectedCpuSets,
-    THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-    THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
-    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
-    THREAD_SET_LIMITED_INFORMATION, ThreadPowerThrottling,
+    GetThreadPriorityBoost, GetThreadSelectedCpuSets, GetThreadTimes, OpenThread,
+    SetThreadGroupAffinity, SetThreadInformation, SetThreadPriority, SetThreadPriorityBoost,
+    SetThreadSelectedCpuSets, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY,
+    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE,
+    THREAD_PRIORITY_NORMAL, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    ThreadPowerThrottling,
 };
 use windows::core::BOOL;
 
@@ -631,6 +632,44 @@ pub fn times() -> Option<Times> {
     })
 }
 
+/// A thread's processor time, read from any thread.
+#[derive(Debug)]
+pub struct ThreadClock(HANDLE);
+
+unsafe impl Send for ThreadClock {}
+
+unsafe impl Sync for ThreadClock {}
+
+impl ThreadClock {
+    /// The calling thread's clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Windows does not open the thread.
+    pub fn current() -> SysResult<Self> {
+        let id = current_thread_id();
+        unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id) }
+            .map(Self)
+            .map_err(|source| SysError::new("OpenThread", source))
+    }
+
+    /// The processor time the thread has had so far, kernel and user, in
+    /// units of 100 nanoseconds; none when Windows does not say.
+    pub fn spent(&self) -> Option<u64> {
+        let mut spent = [FILETIME::default(); 4];
+        let [creation, exit, kernel, user] = &mut spent;
+        unsafe { GetThreadTimes(self.0, creation, exit, kernel, user) }.ok()?;
+        Some(count(spent[2]).saturating_add(count(spent[3])))
+    }
+}
+
+impl Drop for ThreadClock {
+    /// Closes the thread's handle.
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
 /// How eagerly the scheduler runs a thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
@@ -1225,6 +1264,27 @@ mod tests {
         let after = times().unwrap();
         assert!(after.process > before.process);
         assert!(after.total >= before.total && after.busy >= before.busy);
+    }
+
+    /// A thread's clock, read from another thread, grows by about the time
+    /// it spun and not by the time it slept.
+    #[test]
+    fn a_thread_clock_counts_its_running_time() {
+        let (clock, spun) = std::thread::spawn(|| {
+            let clock = super::ThreadClock::current().unwrap();
+            let began = clock.spent().unwrap();
+            let started = std::time::Instant::now();
+            let mut spin = 0_u64;
+            while started.elapsed() < std::time::Duration::from_millis(100) {
+                spin = std::hint::black_box(spin.wrapping_add(1));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            (clock, began)
+        })
+        .join()
+        .unwrap();
+        let ran = clock.spent().unwrap().saturating_sub(spun);
+        assert!((500_000..=1_600_000).contains(&ran), "{ran}");
     }
 
     /// Every machine that builds Ravana has a brand string and the required

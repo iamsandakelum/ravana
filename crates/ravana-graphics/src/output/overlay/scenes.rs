@@ -444,6 +444,7 @@ pub(super) fn more_beside(beside: &[String]) -> Panel {
             depth: 1.4,
             deepest: 3,
             working: 24.0,
+            running: 19.8,
             room: 0.0,
             kinds: [17.5, 3.6, 1.1, 0.4],
         }),
