@@ -33,7 +33,7 @@ use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::{LowerInput, LowerOutput, lower_program};
 use crate::dxil::op::Operation;
 use crate::dxil::tests::signed;
-use crate::dxil::{Op, Value};
+use crate::dxil::{Module, Op, Value};
 use crate::emit::binding::{EVENT_BYTES, EVENTS, STEPS_CAPPED, events_slot};
 use crate::emit::console_signature::ConsoleSignatures;
 use crate::encode::{LITERAL, Random, int, mubuf, smem, sop1, sop2, sopp, vgpr, vop1, vop2, vop3};
@@ -451,10 +451,30 @@ fn lowered(shape: &Shape, way: Way, host: HostFacts) -> LowerOutput {
     output
 }
 
+/// The integer constants `value` of `module` may hold: itself where it is
+/// one, else those either side of a select may hold; none where a value it
+/// may hold is no constant.
+fn leaves(module: &Module, value: Value) -> Vec<i64> {
+    if let Some(constant) = module.int_value(value) {
+        return vec![constant];
+    }
+    let Value::Instruction(at) = value else {
+        return Vec::new();
+    };
+    let Op::Select(_, chosen, other) = &module.instructions[at as usize].op else {
+        return Vec::new();
+    };
+    let sides = [*chosen, *other].map(|side| leaves(module, side));
+    if sides.iter().any(Vec::is_empty) {
+        return Vec::new();
+    }
+    sides.concat()
+}
+
 /// The DXIL operations `shape`'s program lowered `way`, untidied, calls:
-/// each by its code, with its arguments past the code that are constant
-/// integers.
-fn operations(shape: &Shape, way: Way) -> Vec<(u32, Vec<Option<i64>>)> {
+/// each by its code, with the integer constants each argument past the code
+/// may hold, [`leaves`].
+fn operations(shape: &Shape, way: Way) -> Vec<(u32, Vec<Vec<i64>>)> {
     let (native, marks) = walk_program(shape);
     let prepared = walked_form(&native, marks, shape.place, way == Way::Stepped);
     let input = LowerInput {
@@ -488,7 +508,7 @@ fn operations(shape: &Shape, way: Way) -> Vec<(u32, Vec<Option<i64>>)> {
             let code = u32::try_from(module.int_value(code)?).ok()?;
             Some((
                 code,
-                rest.iter().map(|&value| module.int_value(value)).collect(),
+                rest.iter().map(|&value| leaves(module, value)).collect(),
             ))
         })
         .collect()
@@ -509,11 +529,13 @@ const CANDIDATE_OPERATIONS: [Operation; 9] = [
 ];
 
 /// Stepped, both walks call no candidate's getter and commit no candidate,
-/// and every query they make and every trace takes every triangle as
-/// opaque, the flags constant, so no triangle reaches the card as a
-/// candidate; the two traces looking for a face facing the ray at one
-/// distance cull back faces and the one looking for a face facing away
-/// culls front faces. Lowered as the card walks candidates, they call
+/// and both queries they make, the walk's with the walk's flags and the one
+/// looking for a face facing the ray with those culling back faces, and
+/// every trace take every triangle as opaque, so no triangle reaches the
+/// card as a candidate. They hold three traces: E's with the walk's flags,
+/// the head's loop's, whose flags are those, those culling front faces or
+/// those culling back faces as its round says, and the looking query's,
+/// culling back faces. Lowered as the card walks candidates, they call
 /// those getters and the commit.
 #[test]
 fn stepped_walks_show_the_card_no_candidate() {
@@ -523,36 +545,31 @@ fn stepped_walks_show_the_card_no_candidate() {
         let flags = walk(ordinal(shape.place)).unwrap().flags;
         let stepped = operations(&shape, Way::Stepped);
         assert!(stepped.iter().all(|(code, _)| !shown.contains(code)));
-        let made: Vec<_> = stepped
-            .iter()
-            .filter(|(code, _)| *code == Operation::AllocateRayQuery as u32)
-            .map(|(_, arguments)| arguments[0].unwrap())
-            .collect();
-        let traced: Vec<_> = stepped
-            .iter()
-            .filter(|(code, _)| *code == Operation::RayQueryTraceRayInline as u32)
-            .map(|(_, arguments)| arguments[2].unwrap())
-            .collect();
+        let argument = |operation: Operation, place: usize| -> Vec<Vec<i64>> {
+            stepped
+                .iter()
+                .filter(|(code, _)| *code == operation as u32)
+                .map(|(_, arguments)| arguments[place].clone())
+                .collect()
+        };
+        let made = argument(Operation::AllocateRayQuery, 0);
+        let traced = argument(Operation::RayQueryTraceRayInline, 2);
+        let [walked, backs, fronts] =
+            [step_flags(flags), back_flags(flags), front_flags(flags)].map(i64::from);
         assert_eq!(
-            made.len(),
-            2,
+            made,
+            [vec![walked], vec![fronts]],
             "the walk's query and the one looking for a face"
         );
-        for flags in made.into_iter().chain(traced.iter().copied()) {
-            let flags = u32::try_from(flags).unwrap();
-            assert_eq!(flags & OPACITY, opaque, "{flags:#x}");
-        }
-        let taking = |wanted: u32| {
-            traced
-                .iter()
-                .filter(|&&taken| taken == i64::from(wanted))
-                .count()
-        };
         assert_eq!(
-            (taking(front_flags(flags)), taking(back_flags(flags))),
-            (2, 1),
+            traced,
+            [vec![walked], vec![fronts, backs, walked], vec![fronts]],
             "{traced:x?}"
         );
+        for taken in made.iter().chain(&traced).flatten() {
+            let taken = u32::try_from(*taken).unwrap();
+            assert_eq!(taken & OPACITY, opaque, "{taken:#x}");
+        }
         let walked = operations(&shape, Way::Candidates);
         for operation in [
             Operation::RayQueryCandidateTriangleRayT,
