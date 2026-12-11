@@ -318,6 +318,14 @@ pub struct LowerSwitches {
     /// triangle committing without the body, in place of taking every
     /// triangle as opaque.
     pub steps_bounded: bool,
+    /// Whether the bodies of the walks that step through their triangles
+    /// take each lane's own value where the console reads a wave's first
+    /// lane outside the loops that serve one descriptor at a time, the
+    /// descriptors they load there made with each lane's own index:
+    /// stepping shows the body every lane's next triangle at once, where
+    /// the console's lanes meet their candidates at different node visits,
+    /// so the first lane is another's than the console's.
+    pub steps_own_lanes: bool,
     /// What the title's ray-tracing node tests find: missed while its
     /// structure builder does not run, as its structures are then never
     /// built, a program of shadow rays meeting a stand-in occluder.
@@ -365,6 +373,7 @@ impl Default for LowerSwitches {
             steps: Steps::default(),
             see_through_steps: true,
             steps_bounded: true,
+            steps_own_lanes: true,
             node_tests: NodeTests::Missed,
             amd: AmdForms::ALL,
         }

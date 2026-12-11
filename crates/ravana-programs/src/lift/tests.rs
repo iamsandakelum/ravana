@@ -355,11 +355,19 @@ fn see_through_reads_program_keys() {
     assert!(!named.holds(0x6d7f_e774_5ab9_c6d8) && !named.holds(probe_shadows));
 }
 
+/// The grid gather lighting see-through surfaces, whose stepped bodies read
+/// no lane but their own.
+const GRID_GATHER: u64 = 0x36f0_4a4e_d0ad_1d9b;
+
 /// The programs the see-through switch holds by default, read from the
 /// game's archive and translated for a card of 32-lane waves, lift every
 /// walk and lower to programs the validator takes, with the switch's
 /// default stepping and skipping and with it at `0`, the three differing;
-/// skipped without `RAVANA_GAME_DIR`.
+/// stepping with the bodies' first-lane reads giving the first lane's
+/// value, the reflections' two V-buffers, whose bodies read the buffer of
+/// their triangles' texture coordinates so, lower otherwise, and the grid
+/// gather, whose bodies read no lane but their own, the same. Skipped
+/// without `RAVANA_GAME_DIR`.
 #[test]
 fn see_through_programs_lift_and_validate() {
     let Some(archive) = crate::pack::tests::game_archive() else {
@@ -381,12 +389,13 @@ fn see_through_programs_lift_and_validate() {
             .iter()
             .find(|entry| entry.key == short)
             .map(|entry| u32::try_from(entry.walks.len()).unwrap());
-        let made = |see_through, see_through_steps| {
+        let made = |see_through, see_through_steps, steps_own_lanes| {
             let options = Options {
                 host,
                 switches: LowerSwitches {
                     see_through,
                     see_through_steps,
+                    steps_own_lanes,
                     ..LowerSwitches::default()
                 },
                 ladder: LadderSwitches::default(),
@@ -395,13 +404,24 @@ fn see_through_programs_lift_and_validate() {
             assert_eq!(program.lift, walks.map(Lifted::Walks), "{short:016x}");
             crate::dxil::tests::signed(&program.finished.container)
         };
-        let stepping = made(SeeThrough::default(), true);
-        let skipping = made(SeeThrough::default(), false);
-        let forced = made(SeeThrough::NONE, true);
+        let stepping = made(SeeThrough::default(), true, true);
+        let skipping = made(SeeThrough::default(), false, true);
+        let forced = made(SeeThrough::NONE, true, true);
         assert_ne!(stepping, skipping, "{short:016x}");
         assert_ne!(stepping, forced, "{short:016x}");
         assert_ne!(skipping, forced, "{short:016x}");
-        assert_eq!(forced, made(SeeThrough::NONE, false), "{short:016x}");
+        assert_eq!(forced, made(SeeThrough::NONE, false, true), "{short:016x}");
+        let first_lanes = made(SeeThrough::default(), true, false);
+        assert_eq!(
+            first_lanes == stepping,
+            short == GRID_GATHER,
+            "{short:016x}"
+        );
+        assert_eq!(
+            skipping,
+            made(SeeThrough::default(), false, false),
+            "{short:016x}"
+        );
     }
 }
 
@@ -826,8 +846,10 @@ fn steps_read_program_keys() {
 /// hold, lowers to the same bytes either way. With the bounded switch at
 /// `0` the screen probes' two programs lower otherwise than with it on,
 /// their walks culling back faces taking every triangle as opaque, and
-/// the two gathers to the same bytes, as they have no such walk. Skipped
-/// without `RAVANA_GAME_DIR`.
+/// the two gathers to the same bytes, as they have no such walk. Their
+/// stepped bodies read no lane but their own, so they lower the same with
+/// those bodies' first-lane reads giving the first lane's value, where
+/// the V-buffer's do not. Skipped without `RAVANA_GAME_DIR`.
 #[test]
 fn stepped_programs_lift_and_validate() {
     let Some(archive) = crate::pack::tests::game_archive() else {
@@ -850,12 +872,13 @@ fn stepped_programs_lift_and_validate() {
             .iter()
             .find(|entry| entry.key == short)
             .map(|entry| u32::try_from(entry.walks.len()).unwrap());
-        let made = |steps, steps_bounded| {
+        let made = |steps, (steps_bounded, steps_own_lanes)| {
             let options = Options {
                 host,
                 switches: LowerSwitches {
                     steps,
                     steps_bounded,
+                    steps_own_lanes,
                     ..LowerSwitches::default()
                 },
                 ladder: LadderSwitches::default(),
@@ -864,8 +887,11 @@ fn stepped_programs_lift_and_validate() {
             assert_eq!(program.lift, walks.map(Lifted::Walks), "{short:016x}");
             crate::dxil::tests::signed(&program.finished.container)
         };
-        let (on, off) = (made(Steps::default(), true), made(Steps::NONE, true));
-        let forced = made(Steps::default(), false);
+        let (on, off) = (
+            made(Steps::default(), (true, true)),
+            made(Steps::NONE, (true, true)),
+        );
+        let forced = made(Steps::default(), (false, true));
         if short == unheld {
             assert_eq!(on, off, "{short:016x}");
             assert_eq!(on, forced, "{short:016x}");
@@ -874,5 +900,7 @@ fn stepped_programs_lift_and_validate() {
             let screen_probes = [0xf22a_76fc_b967_ee59, 0x9ac4_b1d1_24bf_5473];
             assert_eq!(on != forced, screen_probes.contains(&short), "{short:016x}");
         }
+        let first_lanes = made(Steps::default(), (true, false));
+        assert_eq!(first_lanes == on, short != unheld, "{short:016x}");
     }
 }

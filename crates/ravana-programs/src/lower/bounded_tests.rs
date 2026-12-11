@@ -13,26 +13,28 @@
 //! getter or commits a candidate, and every query either takes every
 //! triangle as opaque or culls those not opaque. An opaque triangle
 //! commits without the body, the body sees the triangles not opaque in
-//! front of it, a triangle not opaque the body commits stops the ray, and
-//! past the cap the walk takes the nearest opaque triangle; the far walk
-//! commits the back face behind the nearest front face, keeps the front
-//! face's distance and misses where every face faces the ray; and over
-//! random scenes the stepped walks and the walks of candidates agree lane
-//! for lane wherever the order the card shows candidates in cannot change
-//! what the walk leaves.
+//! front of it, a triangle not opaque the body commits stops the ray,
+//! past the cap the walk takes the nearest opaque triangle, and on WARP,
+//! whose query from the float past a triangle finds it again, a trace
+//! taken further on still ends at the opaque triangle just behind it; the
+//! far walk commits the back face behind the nearest front face, keeps the
+//! front face's distance and misses where every face faces the ray; and
+//! over random scenes the stepped walks and the walks of candidates agree
+//! lane for lane wherever the order the card shows candidates in cannot
+//! change what the walk leaves, on every card walking ray queries.
 
-use ravana_d3d::BufferView;
+use ravana_d3d::{BufferView, Gpu};
 
 use super::card::{DESCRIPTOR, HeapView, Held, LANES, MINUS_ONE, traced_ran, traced_timed};
 use super::options::HostFacts;
 use super::stepped_tests::{
-    CANDIDATE_OPERATIONS, CLASSES, FAR, KEY, NULL, PASSED_CLASS, Ray, SHEETS, SPARE, Scene, Shape,
-    Way, cards, depth_of, events_view, kept_alike, lowered, near, operations, results_of, sheet,
-    squares, start_of, top_level, walked,
+    CANDIDATE_OPERATIONS, CLASSES, FAR, GEOMETRY_CLASSES, KEY, NULL, PASSED_CLASS, Ray, SHEETS,
+    SPARE, Scene, Shape, Way, cards, depth_of, events_view, kept_alike, lowered, near, operations,
+    results_of, sheet, squares, start_of, top_level, walked, walked_on, walking_cards, walks_rays,
 };
 use crate::dxil::op::Operation;
 use crate::emit::binding::{EVENT_BYTES, EVENTS, STEPS_CAPPED, events_slot};
-use crate::encode::{LITERAL, Random, int, mubuf, sop1, sopp, vgpr, vop2, vop3, vop3_three};
+use crate::encode::{LITERAL, Random, int, mubuf, sop1, sopp, vgpr, vop1, vop2, vop3, vop3_three};
 use crate::lift::{
     COMMITTED_FIELDS, Commit, Meaning, OPACITY, STEP_CAP, back_flags, bound_flags, front_flags,
     step_flags, walk,
@@ -202,11 +204,12 @@ const SEE_THROUGH_GEOMETRY: u32 = 1 << 8;
 /// and commit no candidate. The bounded walk makes its walk's query,
 /// taking every triangle as opaque and culling back faces, and the one
 /// finding the nearest opaque triangle, culling those not opaque; it
-/// traces that query at E, its walk's query at E and in its head's loop,
-/// all with one flag each. The far walk makes its query taking every
-/// triangle as opaque and the one looking for a face facing the ray, and
-/// traces as a stepped walk culling neither facing does. Every flag
-/// either takes every triangle as opaque or culls those not opaque.
+/// traces its walk's query at E, then that query, and its walk's query in
+/// its head's loop, all with one flag each. The far walk makes its query
+/// taking every triangle as opaque and the one looking for a face facing
+/// the ray, and traces as a stepped walk culling neither facing does.
+/// Every flag either takes every triangle as opaque or culls those not
+/// opaque.
 #[test]
 fn see_through_walks_show_the_card_no_candidate() {
     let shown = CANDIDATE_OPERATIONS.map(|operation| operation as u32);
@@ -230,7 +233,7 @@ fn see_through_walks_show_the_card_no_candidate() {
     let (made, traced) = made_flags(&bounded_walk);
     let [walked, bound] = [step_flags(flags), bound_flags(flags)].map(i64::from);
     assert_eq!(made, [vec![walked], vec![bound]]);
-    assert_eq!(traced, [vec![bound], vec![walked], vec![walked]]);
+    assert_eq!(traced, [vec![walked], vec![bound], vec![walked]]);
     let far_flags = step_flags(walk(split().ordinal()).unwrap().flags);
     let (made, traced) = made_flags(&split());
     let [far, backs, fronts] =
@@ -321,19 +324,36 @@ fn an_opaque_square_commits_without_the_body() {
     }
 }
 
-/// Twenty squares not opaque of the class the body passes over before an
-/// opaque wall: stepped, the walk shows its body the cap's candidates and
-/// then takes the wall, the first square's distance kept, every lane
-/// counted where the program reports its events; the walk of candidates
-/// takes the wall too.
+/// `scene`, a scene of [`layered`]'s, with only the triangle of each layer
+/// not opaque that every ray of [`squares`] crosses up to a depth of 11,
+/// where `x + y` is above 0, so that more such layers than a geometry has
+/// classes for fit in one.
+fn crossed_halves(scene: Scene) -> Scene {
+    let kept: Vec<usize> = (0..scene.triangles.len())
+        .filter(|&at| !scene.see_through[at] || at % 2 == 1)
+        .collect();
+    Scene {
+        triangles: kept.iter().map(|&at| scene.triangles[at]).collect(),
+        classes: kept.iter().map(|&at| scene.classes[at]).collect(),
+        see_through: kept.iter().map(|&at| scene.see_through[at]).collect(),
+        rays: scene.rays,
+    }
+}
+
+/// Twenty layers not opaque of the class the body passes over before an
+/// opaque wall, more than the cap: stepped, the walk shows its body the
+/// cap's candidates and then takes the wall, passing over the four layers
+/// left, the first layer's distance kept, every lane counted where the
+/// program reports its events; the walk of candidates passes over all
+/// twenty and takes the wall too.
 #[test]
 fn the_cap_takes_the_nearest_opaque_triangle() {
     let mut layers: Vec<(f32, bool, u32, bool)> = (1..=20_u8)
         .map(|layer| (f32::from(layer) * 0.5, true, PASSED_CLASS, false))
         .collect();
-    layers.truncate(16);
-    layers.push((9.0, true, 0, true));
-    let scene = layered(&layers);
+    layers.push((11.0, true, 0, true));
+    let scene = crossed_halves(layered(&layers));
+    assert!(scene.see_through.iter().filter(|&&through| through).count() <= GEOMETRY_CLASSES);
     let host = HostFacts {
         null_slot: NULL,
         events: true,
@@ -361,7 +381,7 @@ fn the_cap_takes_the_nearest_opaque_triangle() {
             let ray = &scene.rays[lane];
             for result in [got, all] {
                 assert_eq!([result[0], result[2]], [1, OPAQUE_GEOMETRY], "lane {lane}");
-                assert!(near(result[1], depth_of(ray, 9.0)), "lane {lane}");
+                assert!(near(result[1], depth_of(ray, 11.0)), "lane {lane}");
                 assert!(near(result[4], depth_of(ray, 0.5)), "lane {lane}");
             }
         }
@@ -371,7 +391,7 @@ fn the_cap_takes_the_nearest_opaque_triangle() {
     }
 }
 
-const _: () = assert!(STEP_CAP == 16);
+const _: () = assert!(STEP_CAP < 20);
 
 /// The far walk: with a front face at 1 and a back face at 2 it commits
 /// the back face, the front face's distance kept, stepped as the card
@@ -417,6 +437,129 @@ fn the_far_walk_commits_the_back_face_behind() {
                     assert!(near(got[1], depth_of(ray, placed.0)), "lane {lane}");
                     assert_eq!(got[2], got[1], "lane {lane}: the front's distance kept");
                 }
+            }
+        }
+    }
+}
+
+/// `scene` with every corner raised by `slope`'s parts of its x and y, so
+/// that its squares slope across the rays.
+fn sloped(mut scene: Scene, (across, up): (f32, f32)) -> Scene {
+    for triangle in &mut scene.triangles {
+        for corner in triangle.as_chunks_mut::<3>().0 {
+            corner[2] += across * corner[0] + up * corner[1];
+        }
+    }
+    scene
+}
+
+/// The slopes of the squares a further trace is tried over: at each, WARP
+/// finds the square again from the float past it for one to three rays of
+/// the 32.
+const SLOPES: [(f32, f32); 4] = [(0.9, 0.7), (1.5, 1.1), (2.0, 1.5), (3.0, 2.2)];
+
+/// On WARP, whose query from the float past a triangle finds that triangle
+/// again for some rays, a sloping square not opaque of the class the body
+/// passes over 0.008 in front of a parallel opaque wall, nearer than the
+/// wider start a stepped walk takes where that happens, about a 256th of
+/// the distance: at each of [`SLOPES`] the bounded walk stepped ends at the
+/// wall in every lane, the square's distance kept, as the walk of
+/// candidates does, where that start alone passed the wall and those rays
+/// missed.
+#[test]
+fn a_further_trace_ends_at_the_nearest_opaque_triangle() {
+    let layers = layered(&[(4.0, true, PASSED_CLASS, false), (4.008, true, 0, true)]);
+    for slope in SLOPES {
+        let scene = sloped(layers.clone(), slope);
+        let warp = Gpu::warp().into_iter().filter(walks_rays);
+        for run in walked_on(warp, &bounded(), &[Way::Stepped, Way::Candidates], &scene) {
+            for (lane, (ours, theirs)) in run[0].iter().zip(&run[1]).enumerate() {
+                assert_eq!(
+                    [ours[0], ours[2]],
+                    [1, OPAQUE_GEOMETRY],
+                    "lane {lane}: {ours:x?}"
+                );
+                assert_eq!(ours[..5], theirs[..5], "{slope:?}, lane {lane}");
+            }
+        }
+    }
+}
+
+/// The SGPR the body reading its class's address from the wave's first
+/// lane reads it into.
+const FIRST_LANE: u32 = 30;
+
+/// [`bounded`]'s walk with its body taking each candidate's class's
+/// address from the wave's first lane, as the reflections' bodies take the
+/// descriptor and offsets of the buffer of each triangle's texture
+/// coordinates.
+fn bounded_first_lane() -> Shape {
+    let shape = bounded();
+    let mut words = shape.body.clone().unwrap();
+    words.splice(
+        5..5,
+        [
+            vop1("v_readfirstlane_b32", FIRST_LANE, vgpr(54)),
+            vop1("v_mov_b32", 54, FIRST_LANE),
+        ],
+    );
+    Shape {
+        body: Some(words),
+        ..shape
+    }
+}
+
+/// A rectangle from `left` to `right` across x and from -2 to 2 across y
+/// at depth `z`, facing a ray along +z, as two triangles.
+fn rectangle(z: f32, (left, right): (f32, f32)) -> [[f32; 9]; 2] {
+    let triangle = |corners: [[f32; 2]; 3]| {
+        let mut out = [0.0; 9];
+        for (place, [x, y]) in out.as_chunks_mut::<3>().0.iter_mut().zip(corners) {
+            *place = [x, y, z];
+        }
+        out
+    };
+    [
+        triangle([[left, -2.0], [left, 2.0], [right, -2.0]]),
+        triangle([[right, 2.0], [right, -2.0], [left, 2.0]]),
+    ]
+}
+
+/// The lanes of [`squares`]' rays that cross depth 2 left of x = 0.5.
+const LEFT_LANES: usize = 15;
+
+/// Before an opaque wall at 4, two rectangles not opaque side by side at
+/// 2, the left one of the class the body passes over and the right one of
+/// a class it commits, the first [`LEFT_LANES`] rays crossing the left
+/// one: every lane holds its first candidate in the same step, the lanes
+/// of both rectangles together, as the reflections' rays meeting two
+/// objects do. A body taking its class's address from the wave's first
+/// lane decides for each lane by its own class while stepped walks' first
+/// lanes are their own: the left lanes pass over theirs to the wall, the
+/// rectangle's distance kept, and the right lanes commit theirs; with the
+/// first lane's value every lane takes the left one's class, so the right
+/// lanes pass over theirs too.
+#[test]
+fn a_stepped_body_reads_its_own_lane() {
+    let mut scene = squares(&[(4.0, true, 0)]);
+    for (side, class) in [((-2.0, 0.5), PASSED_CLASS), ((0.5, 2.0), 0)] {
+        scene.triangles.extend(rectangle(2.0, side));
+        scene.classes.extend([class; 2]);
+    }
+    scene.see_through = vec![false, false, true, true, true, true];
+    let ways = [Way::Stepped, Way::SteppedFirstLane];
+    for run in walked(&bounded_first_lane(), &ways, &scene) {
+        for (lane, ray) in scene.rays.iter().enumerate() {
+            let [own, first] = [run[0][lane], run[1][lane]];
+            assert_eq!([first[0], first[2]], [1, OPAQUE_GEOMETRY], "lane {lane}");
+            assert!(near(first[1], depth_of(ray, 4.0)), "lane {lane}");
+            if lane < LEFT_LANES {
+                assert_eq!(own, first, "lane {lane}");
+                assert!(near(own[4], depth_of(ray, 2.0)), "lane {lane}");
+            } else {
+                assert_eq!([own[0], own[2]], [1, SEE_THROUGH_GEOMETRY], "lane {lane}");
+                assert!(near(own[1], depth_of(ray, 2.0)), "lane {lane}");
+                assert_eq!(own[4], FAR.to_bits(), "lane {lane}");
             }
         }
     }
@@ -483,16 +626,40 @@ fn see_through_walks_match_the_walk_of_candidates() {
             }
         }
     }
-    assert!(compared == 0 || compared >= SCENES * LANES);
+    assert_eq!(compared, walking_cards() * SCENES * LANES);
+}
+
+/// The small triangles of [`clutter`].
+const CLUTTER: usize = 4096;
+
+/// An opaque wall at 9 behind [`CLUTTER`] small opaque triangles, each
+/// about a twentieth across, strewn from 0.5 to 8.5 deep across the wall,
+/// of no class, so a ray passes among many before it meets one or the
+/// wall.
+fn clutter() -> Scene {
+    let mut random = Random(0xC1_0773_2026_1211);
+    let mut scene = squares(&[(9.0, true, 0)]);
+    scene.triangles.extend((0..CLUTTER).map(|_| {
+        let middle = [
+            random.between(-2.0, 2.0),
+            random.between(-2.0, 2.0),
+            random.between(0.5, 8.5),
+        ];
+        std::array::from_fn(|at| middle[at % 3] + random.between(-0.03, 0.03))
+    }));
+    scene.classes.clear();
+    scene
 }
 
 /// The card's time of the bounded walk stepping beside the walk skipping
 /// the triangles not opaque, a ray each, over 4,096 groups of a wave: in a
 /// room of opaque walls, where the nearest opaque triangle ends the walk
-/// at its first step, and behind eight squares not opaque of the class the
-/// body passes over before an opaque wall, where the walk steps nine
-/// times; and of the far walk stepping beside its one opaque query, at a
-/// box's front and back. Run by hand with `--ignored`.
+/// at its first step; before a wall behind [`CLUTTER`] small opaque
+/// triangles the rays pass among, where finding the nearest takes the
+/// card a walk of many boxes; and behind eight squares not opaque of the
+/// class the body passes over before an opaque wall, where the walk steps
+/// nine times; and of the far walk stepping beside its one opaque query,
+/// at a box's front and back. Run by hand with `--ignored`.
 #[test]
 #[ignore = "a measurement, printed: run with --ignored --nocapture"]
 #[expect(
@@ -507,11 +674,18 @@ fn see_through_walks_timed() {
     layers.push((9.0, true, 0, true));
     let leaves = layered(&layers);
     let closed = squares(&[(4.0, true, 0), (6.0, false, 0)]);
+    let cluttered = clutter();
     let Some(mut gpu) = cards().into_iter().next() else {
         return;
     };
     let runs = [
         ("room", &room, bounded(), [Way::Stepped, Way::Skipping]),
+        (
+            "clutter",
+            &cluttered,
+            bounded(),
+            [Way::Stepped, Way::Skipping],
+        ),
         (
             "eight squares",
             &leaves,

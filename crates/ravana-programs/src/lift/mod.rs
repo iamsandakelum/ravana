@@ -44,8 +44,8 @@
 //! where it steps through its candidates, each step is an opaque query
 //! from just past the candidate before, nearest first, whose hit the body
 //! is shown as the candidate. Where such a walk keeps each triangle's own
-//! opacity, a query culling the triangles not opaque first finds the
-//! nearest opaque one, which bounds the steps and commits without the
+//! opacity, a query culling the triangles not opaque finds the nearest
+//! opaque one at its trace, which bounds the steps and commits without the
 //! body; a walk without a body that splits its candidates by facing steps
 //! the same way, each triangle facing the ray lowering its distance and
 //! the first facing away committing.
@@ -815,8 +815,8 @@ pub(crate) fn stepped(
 /// keeps each triangle's own opacity, naming no opacity flag: an opaque
 /// triangle commits without its body, as on the console, so its steps
 /// show the body only the triangles nearer than the nearest opaque one,
-/// which a query of its own culling the triangles not opaque finds first
-/// ([`bound_flags`]).
+/// which a query of its own culling the triangles not opaque finds at the
+/// walk's trace ([`bound_flags`]).
 pub(crate) const fn bounded(flags: u32) -> bool {
     flags & OPACITY == 0
 }

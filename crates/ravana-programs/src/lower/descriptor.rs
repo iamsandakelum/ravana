@@ -388,7 +388,7 @@ impl<'a> Attempt<'a> {
         let slot = self.heap_slot(load, first, Pick::Sampler)?;
         let access = HeapAccess {
             sampler: true,
-            non_uniform: self.trace.waterfall.loads.contains(&load),
+            non_uniform: self.per_lane_load(load),
             properties: described,
             bounded: false,
         };
@@ -527,6 +527,13 @@ impl<'a> Attempt<'a> {
         })
     }
 
+    /// Whether each lane loads its own descriptor at the descriptor load
+    /// `load`: one a waterfall loop serves, or one in the body of a walk
+    /// stepping through its triangles ([`Attempt::site_in_stepped_body`]).
+    fn per_lane_load(&self, load: Site) -> bool {
+        self.trace.waterfall.loads.contains(&load) || self.site_in_stepped_body(load)
+    }
+
     /// The handle of the view a descriptor loaded by `load` from its dword
     /// `first` names, for an access needing `need`: made once a block, or
     /// once for the program where [`Attempt::heap_slot`] makes its slot so,
@@ -555,7 +562,7 @@ impl<'a> Attempt<'a> {
             return Ok(made);
         }
         let slot = self.heap_slot(load, first, Pick::Reported)?;
-        let non_uniform = self.trace.waterfall.loads.contains(&load);
+        let non_uniform = self.per_lane_load(load);
         if let Need::Texture { ordered: true, .. } = need {
             reads::unseen(ORDERED_READ);
             let handle = self

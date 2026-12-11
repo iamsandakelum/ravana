@@ -173,9 +173,11 @@ impl LoopLimit {
 /// of them `RAVANA_RT_SEE_THROUGH` lists stepping through every triangle,
 /// their walks without a body splitting them by facing, unless
 /// `RAVANA_RT_SEE_THROUGH_STEPS` is `0`, where their walks with a body
-/// skip the triangles not opaque instead, and the walks with a body
-/// keeping each triangle's own opacity of those `RAVANA_RT_STEPS` lists
-/// stepping too unless `RAVANA_RT_STEPS_BOUNDED` is `0`. The loop limit
+/// skip the triangles not opaque instead; the walks with a body keeping
+/// each triangle's own opacity of those `RAVANA_RT_STEPS` lists stepping
+/// too unless `RAVANA_RT_STEPS_BOUNDED` is `0`; and the bodies of stepped
+/// walks taking each lane's own value where the console reads a wave's
+/// first lane unless `RAVANA_RT_STEPS_OWN_LANES` is `0`. The loop limit
 /// keeps its default, as only a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
@@ -231,6 +233,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         steps: Steps::parse(read("RAVANA_RT_STEPS").as_deref()),
         see_through_steps: read("RAVANA_RT_SEE_THROUGH_STEPS").as_deref() != Some("0"),
         steps_bounded: read("RAVANA_RT_STEPS_BOUNDED").as_deref() != Some("0"),
+        steps_own_lanes: read("RAVANA_RT_STEPS_OWN_LANES").as_deref() != Some("0"),
         node_tests: if one("RAVANA_BVH_BUILDER")
             || read("RAVANA_NODES_MISS").as_deref() == Some("0")
         {
@@ -720,6 +723,10 @@ mod tests {
         let forced = lower_switches(|name| (name == "RAVANA_RT_STEPS_BOUNDED").then(|| "0".into()));
         assert!(!forced.steps_bounded && forced.see_through_steps);
         assert_eq!(forced.steps, Steps::default());
+        assert!(none.steps_own_lanes && set.steps_own_lanes && !off.steps_own_lanes);
+        let first =
+            lower_switches(|name| (name == "RAVANA_RT_STEPS_OWN_LANES").then(|| "0".into()));
+        assert!(!first.steps_own_lanes && first.see_through_steps);
     }
 
     /// The ladder's switches read by name: nothing set gives the defaults;

@@ -132,7 +132,10 @@ impl Attempt<'_> {
             return Some(Ok(()));
         }
         if name == "v_readfirstlane_b32"
-            && (self.waterfall_read(op) || self.alike_source(op) || self.own_alike_read(op))
+            && (self.waterfall_read(op)
+                || self.alike_source(op)
+                || self.own_alike_read(op)
+                || self.in_stepped_body(op.machine.offset))
         {
             return Some(self.own_lane(op));
         }
@@ -572,8 +575,10 @@ impl Attempt<'_> {
         .source(op, self.site.block)
     }
 
-    /// Lowers a first-lane read `op` of a value alike in every lane: the
-    /// lane's own value, into the SGPRs without a guard.
+    /// Lowers a first-lane read `op` of a value alike in every lane, or one
+    /// in the body of a walk stepping through its triangles
+    /// ([`Attempt::in_stepped_body`]): the lane's own value, into the SGPRs
+    /// without a guard.
     ///
     /// # Errors
     ///
