@@ -250,23 +250,6 @@ fn plans_what_each_program_gets() {
     assert!(!nothing.asked() && estimate.asked() && only_mirrors.asked());
     assert_eq!(plan(Program::Emitted, &nothing, true), Err(Left::Unasked));
     assert_eq!(plan(Program::PrePass, &only_mirrors, false), Ok((0.0, 0.0)));
-    let only_particles = Settings {
-        particles: 2.0,
-        ..nothing
-    };
-    assert!(only_particles.asked());
-    assert_eq!(
-        plan(Program::Emitted, &only_particles, false),
-        Ok((0.0, 0.0))
-    );
-    assert_eq!(
-        plan(Program::Particles, &only_particles, true),
-        Ok((2.0, 0.0))
-    );
-    assert_eq!(
-        plan(Program::Particles, &only_particles, false),
-        Err(Left::Early)
-    );
     assert_eq!(
         plan(Program::Particles, &estimate, true),
         Err(Left::Unasked)
@@ -276,6 +259,59 @@ fn plans_what_each_program_gets() {
         plan(Program::PrePass, &asking(Amount::Estimate(0.6), None), true),
         Err(Left::Unasked)
     );
+}
+
+/// The particles' ceiling runs beside light for dark areas or reflections
+/// and asks for nothing on its own: with dark areas off and no reflections
+/// asked the fill light does nothing, the keeper samples nothing and the
+/// particles' light is left, a floor asked for or not; beside reflections
+/// alone or the estimate it is held once a frame's light is sampled.
+#[test]
+fn the_particles_ceiling_asks_for_nothing_alone() {
+    let mirrors = Some(Reflected {
+        share: 1.0,
+        sky: 0.0,
+    });
+    let only_particles = Settings {
+        particles: 2.0,
+        ..asking(Amount::Off, None)
+    };
+    assert!(!only_particles.asked());
+    for program in Program::ALL {
+        assert_eq!(
+            plan(program, &only_particles, true),
+            Err(Left::Unasked),
+            "{program:?}"
+        );
+    }
+    let with_floor = Settings {
+        floor: 0.2,
+        ..only_particles
+    };
+    assert!(with_floor.asked());
+    assert_eq!(
+        plan(Program::Particles, &with_floor, true),
+        Err(Left::Unasked)
+    );
+    assert_eq!(
+        plan(Program::Emitted, &with_floor, true),
+        Err(Left::Unasked)
+    );
+    for beside in [
+        Settings {
+            particles: 2.0,
+            ..asking(Amount::Off, mirrors)
+        },
+        Settings {
+            particles: 2.0,
+            ..asking(Amount::Estimate(0.8), None)
+        },
+    ] {
+        assert!(beside.asked());
+        assert!(plan(Program::Emitted, &beside, false).is_ok());
+        assert_eq!(plan(Program::Particles, &beside, true), Ok((2.0, 0.0)));
+        assert_eq!(plan(Program::Particles, &beside, false), Err(Left::Early));
+    }
 }
 
 /// The floor reads a finite level above zero, no higher than the most,
@@ -463,9 +499,9 @@ fn hit((slot, dword): (u8, u32), shape: Shape) -> Hit {
 /// half the size: the depth their pre-pass read, kept at the picture's
 /// size, before the frame table's view of the main depth, which is looked
 /// for only where nothing kept suits; with none kept, or one kept at
-/// another size, the frame table's view as before; and a depth of the
-/// picture's size the miss program reads itself, as at times in the open,
-/// before anything kept.
+/// another size, the frame table's view as before; the same whether the
+/// kept depth is asked for before the views the program is given or after
+/// them.
 #[test]
 fn reflections_take_the_kept_depth_before_the_frame_table() {
     let image = flat(26, 480, 270);
@@ -476,42 +512,114 @@ fn reflections_take_the_kept_depth_before_the_frame_table() {
         address: 0x5000,
         shape: kept_shape([960, 540]),
     };
-    let looked = std::cell::Cell::new(0);
-    let frame_table = || {
-        looked.set(looked.get() + 1);
-        Some(main)
-    };
-    assert_eq!(
-        reflections_depth(&image, (Some(texel), own), Some(kept), frame_table),
-        Some(kept)
-    );
-    assert_eq!(looked.get(), 0);
-    assert_eq!(
-        reflections_depth(&image, (Some(texel), own), None, frame_table),
-        Some(Depth::View(main))
-    );
     let elsewhere = Depth::Kept {
         address: 0x5000,
         shape: kept_shape([1280, 720]),
     };
-    assert_eq!(
-        reflections_depth(&image, (Some(texel), own), Some(elsewhere), frame_table),
-        Some(Depth::View(main))
-    );
-    assert_eq!(looked.get(), 2);
+    for first in [true, false] {
+        let looked = std::cell::Cell::new(0);
+        let frame_table = || {
+            looked.set(looked.get() + 1);
+            Some(main)
+        };
+        assert_eq!(
+            reflections_depth(&image, (Some(texel), own), (Some(kept), first), frame_table),
+            Some(kept)
+        );
+        assert_eq!(looked.get(), 0);
+        assert_eq!(
+            reflections_depth(&image, (Some(texel), own), (None, first), frame_table),
+            Some(Depth::View(main))
+        );
+        assert_eq!(
+            reflections_depth(
+                &image,
+                (Some(texel), own),
+                (Some(elsewhere), first),
+                frame_table
+            ),
+            Some(Depth::View(main))
+        );
+        assert_eq!(looked.get(), 2);
+        assert_eq!(
+            reflections_depth(&image, (None, []), (None, first), || None),
+            None
+        );
+    }
+}
+
+/// The house the story starts in: its miss program is given, at the
+/// frame table's dword 1000, a 32-bit depth of the picture's size that
+/// shows no surface on its floors, glass or tables. The depth their
+/// pre-pass read, kept at the picture's size, comes before it and before
+/// a 32-bit depth of that size among the program's own views; a depth
+/// kept at another size, or none, leaves them that view and then their
+/// own as before. With the kept depth asked for after their own views,
+/// both come before it, as they did.
+#[test]
+fn reflections_take_the_kept_depth_before_the_view_they_are_given() {
+    let image = flat(26, 480, 270);
     let given = hit((0, 1000), flat(39, 960, 540));
+    let declared = hit((1, 88), flat(40, 960, 540));
+    let texel = hit((0, 1000), flat(28, 1, 1));
+    let own = [given, hit((1, 96), flat(41, 480, 270))];
+    let kept = Depth::Kept {
+        address: 0x5000,
+        shape: kept_shape([960, 540]),
+    };
+    let elsewhere = Depth::Kept {
+        address: 0x5000,
+        shape: kept_shape([1280, 720]),
+    };
+    let unlooked = || -> Option<Hit> { panic!("the frame table is looked in") };
     assert_eq!(
-        reflections_depth(&image, (Some(given), own), Some(kept), frame_table),
+        reflections_depth(&image, (Some(given), own), (Some(kept), true), unlooked),
+        Some(kept)
+    );
+    assert_eq!(
+        reflections_depth(
+            &image,
+            (Some(texel), [texel, declared]),
+            (Some(kept), true),
+            unlooked
+        ),
+        Some(kept)
+    );
+    assert_eq!(
+        reflections_depth(
+            &image,
+            (Some(given), own),
+            (Some(elsewhere), true),
+            unlooked
+        ),
         Some(Depth::View(given))
     );
-    let declared = hit((1, 88), flat(40, 960, 540));
     assert_eq!(
-        reflections_depth(&image, (Some(texel), [texel, declared]), Some(kept), || {
-            None
-        }),
+        reflections_depth(&image, (Some(given), own), (None, true), unlooked),
+        Some(Depth::View(given))
+    );
+    assert_eq!(
+        reflections_depth(
+            &image,
+            (Some(texel), [texel, declared]),
+            (None, true),
+            unlooked
+        ),
         Some(Depth::View(declared))
     );
-    assert_eq!(reflections_depth(&image, (None, []), None, || None), None);
+    assert_eq!(
+        reflections_depth(&image, (Some(given), own), (Some(kept), false), unlooked),
+        Some(Depth::View(given))
+    );
+    assert_eq!(
+        reflections_depth(
+            &image,
+            (Some(texel), [texel, declared]),
+            (Some(kept), false),
+            unlooked
+        ),
+        Some(Depth::View(declared))
+    );
 }
 
 /// The pre-pass's depth is the largest 32-bit depth among its views: the
