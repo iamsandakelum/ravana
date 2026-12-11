@@ -11,15 +11,14 @@ use windows::Win32::System::SystemInformation::{
     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessorNumberEx, GetCurrentThread, GetCurrentThreadId,
-    GetProcessTimes, GetSystemTimes, GetThreadGroupAffinity, GetThreadId, GetThreadPriority,
-    GetThreadPriorityBoost, GetThreadSelectedCpuSets, GetThreadTimes, OpenThread,
-    SetThreadGroupAffinity, SetThreadInformation, SetThreadPriority, SetThreadPriorityBoost,
-    SetThreadSelectedCpuSets, THREAD_POWER_THROTTLING_CURRENT_VERSION,
-    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY,
-    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE,
-    THREAD_PRIORITY_NORMAL, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
-    ThreadPowerThrottling,
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetProcessTimes, GetSystemTimes,
+    GetThreadGroupAffinity, GetThreadId, GetThreadPriority, GetThreadPriorityBoost,
+    GetThreadSelectedCpuSets, GetThreadTimes, OpenThread, SetThreadGroupAffinity,
+    SetThreadInformation, SetThreadPriority, SetThreadPriorityBoost, SetThreadSelectedCpuSets,
+    THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
+    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
+    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION, ThreadPowerThrottling,
 };
 use windows::core::BOOL;
 
@@ -420,9 +419,10 @@ pub fn current_thread_sets() -> SysResult<Vec<u32>> {
 }
 
 /// The calling thread's group and logical processor in it, where it runs
-/// now.
+/// now; the placement tests ask it where a thread landed.
+#[cfg(test)]
 pub(crate) fn current_processor() -> (u16, u8) {
-    let number = unsafe { GetCurrentProcessorNumberEx() };
+    let number = unsafe { windows::Win32::System::Threading::GetCurrentProcessorNumberEx() };
     (number.Group, number.Number)
 }
 
