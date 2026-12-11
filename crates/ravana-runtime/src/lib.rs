@@ -449,6 +449,8 @@ fn bootstrap() -> Result<u32, String> {
         ravana_graphics::set_console(console());
         return Ok(ravana_graphics::pipeline::warm::run(spec));
     }
+    ravana_watch::plan_placement();
+    ravana_platform::kernel::placing::ready();
     ravana_platform::xmem::low::keep();
     ravana_graphics::list::upload::keep_room();
     if !std::arch::is_x86_feature_detected!("avx2") {
@@ -524,6 +526,7 @@ fn bootstrap() -> Result<u32, String> {
     libraries::hook_late_loads(places);
     stacks::schedule();
     exit::register();
+    ravana_platform::kernel::placing::started();
     for library in libraries {
         if !notices::process_attach(&library) {
             return Err(format!("{} refused to start", library.name));

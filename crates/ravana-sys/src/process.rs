@@ -21,7 +21,8 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
 use windows::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
+    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentProcessId, GetProcessAffinityMask,
+    GetProcessDefaultCpuSets, GetProcessId, GetProcessIoCounters, IO_COUNTERS,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
     ProcessPowerThrottling, SetPriorityClass, SetProcessDefaultCpuSets, SetProcessInformation,
@@ -155,9 +156,59 @@ pub fn run_quietly() -> SysResult<()> {
     if sets.is_empty() {
         return Ok(());
     }
-    unsafe { SetProcessDefaultCpuSets(process, Some(&sets)) }
+    set_default_sets(&sets)
+}
+
+/// Keeps every thread of the process that keeps to no CPU sets of its own
+/// on the CPU sets `sets`, those it has already among them; on any
+/// processor when `sets` is empty.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses the sets.
+pub fn set_default_sets(sets: &[u32]) -> SysResult<()> {
+    let process = unsafe { GetCurrentProcess() };
+    let sets = (!sets.is_empty()).then_some(sets);
+    unsafe { SetProcessDefaultCpuSets(process, sets) }
         .ok()
         .map_err(|source| SysError::new("SetProcessDefaultCpuSets", source))
+}
+
+/// The CPU sets the process's threads keep to unless they keep to their
+/// own; empty when they may run on any processor.
+///
+/// # Errors
+///
+/// Returns an error when Windows does not say.
+pub fn default_sets() -> SysResult<Vec<u32>> {
+    let process = unsafe { GetCurrentProcess() };
+    let mut needed = 0_u32;
+    let none = unsafe { GetProcessDefaultCpuSets(process, None, &raw mut needed) };
+    if none.as_bool() || needed == 0 {
+        return Ok(Vec::new());
+    }
+    let mut sets = vec![0_u32; usize::try_from(needed).unwrap_or(0)];
+    unsafe { GetProcessDefaultCpuSets(process, Some(&mut sets), &raw mut needed) }
+        .ok()
+        .map_err(|source| SysError::new("GetProcessDefaultCpuSets", source))?;
+    sets.truncate(usize::try_from(needed).unwrap_or(0));
+    Ok(sets)
+}
+
+/// Whether the process may run on every processor of its group, as no
+/// tool started it held to some; false when Windows does not say.
+pub fn affinity_is_whole() -> bool {
+    let process = unsafe { GetCurrentProcess() };
+    let (mut own, mut system) = (0_usize, 0_usize);
+    unsafe { GetProcessAffinityMask(process, &raw mut own, &raw mut system) }.is_ok()
+        && system != 0
+        && own == system
+}
+
+/// Whether `process` names this process.
+pub fn is_current_process(process: HANDLE) -> bool {
+    let id = unsafe { GetProcessId(process) };
+    id != 0 && id == unsafe { GetCurrentProcessId() }
 }
 
 /// The return addresses of the calling thread's stack, `skip` frames above

@@ -35,11 +35,52 @@ mod tests;
 /// Bytes of a block: the unit of guards and of the write log's pages.
 pub const BLOCK: usize = quiet::BLOCK;
 
-/// Places the calling thread as a helper of Ravana's: at the helpers'
-/// priority and, when `RAVANA_FAST_CORES` reaches their stage, on the
-/// fast cores, as the write watch's own helpers are placed.
+/// Plans where the run's threads go, once, before the title starts: with
+/// `RAVANA_LINE_CORE` (on unless 0) a core of the fast ones is kept for the
+/// submission line's thread, every other thread of the process off it.
+pub fn plan_placement() {
+    place::plan();
+}
+
+/// The CPU sets the game's threads at normal priority or above keep to,
+/// as the plan read them: the fast cores the line's core leaves, on a
+/// processor that mixes core kinds with ten fast logical processors or
+/// more there; none before the plan or where they are not placed.
+pub fn title_sets() -> &'static [u32] {
+    place::title_sets()
+}
+
+/// Places the calling thread as a helper of Ravana's that a frame waits
+/// for one by one: at the helpers' priority and, from `RAVANA_FAST_CORES`
+/// 1, on the fast cores, as the write watch's own askers are placed.
 pub fn place_helper() {
-    place::helper();
+    place::place(place::Role::Chain);
+}
+
+/// Places the calling thread as the submission line's: at highest priority
+/// on the core kept for it, or with none kept above normal and, from
+/// `RAVANA_FAST_CORES` 1, on the fast cores.
+pub fn place_line() {
+    place::place(place::Role::Line);
+}
+
+/// Places the calling thread as a record round's, as the line's.
+pub fn place_round() {
+    place::place(place::Role::Round);
+}
+
+/// Places the calling thread as one of a pool sharing the line's, a
+/// landing's or a round's work: at the helpers' priority and, from
+/// `RAVANA_FAST_CORES` 2, on the fast cores.
+pub fn place_pool() {
+    place::place(place::Role::Pool);
+}
+
+/// Places the calling thread as one applying the game's list calls: as one
+/// of a pool, but one below the helpers' priority with `RAVANA_THIN_YIELDS`
+/// and on any processor with `RAVANA_THIN_ANYWHERE`.
+pub fn place_list_thread() {
+    place::place(place::Role::List);
 }
 
 /// Whether the submission query stands.

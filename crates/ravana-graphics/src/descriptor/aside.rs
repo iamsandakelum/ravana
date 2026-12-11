@@ -356,7 +356,7 @@ fn round(host: &Host) {
 /// unasked one while idle unless they are kept off; a round that panics
 /// still counts as run.
 fn serve(host: &'static Host) {
-    crate::queue::jobs::place();
+    ravana_watch::place_round();
     loop {
         let Some(asked) = next() else {
             let calm = match IDLE.try_lock() {

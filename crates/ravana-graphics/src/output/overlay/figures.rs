@@ -71,10 +71,10 @@ const WHOLE_FIGURES: usize = 2 + PARTS + 1 + 2 + 2 + 1 + 2 + 4 + 3;
 static WHOLE_SECOND: Whole<WHOLE_FIGURES> = Whole::new();
 
 /// The submission line's last second: its depth on average and at its
-/// most, its thread's working milliseconds and the milliseconds waited for
-/// room, then its thread's milliseconds on submissions, presents, page
-/// mappings and fences, a frame each.
-static LINE: Whole<8> = Whole::new();
+/// most, its thread's working milliseconds, those it ran on a processor
+/// and the milliseconds waited for room, then its thread's milliseconds on
+/// submissions, presents, page mappings and fences, a frame each.
+static LINE: Whole<9> = Whole::new();
 
 /// The list threads' last second: the game's list calls they applied and
 /// their milliseconds applying them, a frame each, and how many threads
@@ -136,20 +136,27 @@ pub fn second(figures: &meter::Figures, milliseconds: f64) {
 
 /// Takes the submission line's last second while the extended figures
 /// show: its `depth` on average and at its `deepest`, its thread's
-/// `working` milliseconds, the milliseconds waited for `room`, and of its
+/// `working` milliseconds and the milliseconds it was `running` on a
+/// processor meanwhile, the milliseconds waited for `room`, and of its
 /// thread's those on submissions, presents, page mappings and fences,
 /// `kinds`, a frame each.
 #[expect(
     clippy::cast_precision_loss,
     reason = "the line's depth is far below 2^52"
 )]
-pub fn line_second(depth: f64, deepest: u64, working: f64, room: f64, kinds: [f64; 4]) {
+pub fn line_second(
+    (depth, deepest): (f64, u64),
+    (working, running): (f64, f64),
+    room: f64,
+    kinds: [f64; 4],
+) {
     if super::extended() {
         let [runs, presents, maps, fences] = kinds;
         LINE.write(&[
             depth,
             deepest as f64,
             working,
+            running,
             room,
             runs,
             presents,
@@ -309,11 +316,22 @@ pub(super) fn extended_second() -> Option<Second> {
     reason = "the deepest the line went, written from a whole number"
 )]
 pub(super) fn extended_line() -> Option<Line> {
-    let [depth, deepest, working, room, runs, presents, maps, fences] = LINE.read()?;
+    let [
+        depth,
+        deepest,
+        working,
+        running,
+        room,
+        runs,
+        presents,
+        maps,
+        fences,
+    ] = LINE.read()?;
     Some(Line {
         depth,
         deepest: deepest.max(0.0) as u64,
         working,
+        running,
         room,
         kinds: [runs, presents, maps, fences],
     })

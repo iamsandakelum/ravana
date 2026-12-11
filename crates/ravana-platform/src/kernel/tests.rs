@@ -1,13 +1,21 @@
 use std::path::Path;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{GetLastError, HANDLE};
-use windows::Win32::System::Threading::GetCurrentThread;
+use windows::Win32::System::SystemInformation::GROUP_AFFINITY;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, GetProcessPriorityBoost,
+};
+use windows::core::BOOL;
 
 use super::modules::{
     free_library, get_module_file_name_a, get_module_file_name_w, get_module_handle_a,
     get_module_handle_w, get_proc_address, load_library_a, load_library_ex_w, load_library_w,
 };
-use super::threads::{argc_address, argv_address, lifted, set_thread_priority};
+use super::threads::{
+    argc_address, argv_address, lifted, set_process_priority_boost, set_thread_affinity_mask,
+    set_thread_group_affinity, set_thread_priority,
+};
 use crate::imports;
 use crate::process::record::{self, LateLoad};
 
@@ -56,6 +64,219 @@ fn low_priorities_are_lifted() {
     })
     .join()
     .unwrap();
+}
+
+/// Whether the test `test` of this program passes when run alone in a
+/// child process with the variables `variables` set; the child is ended
+/// after 30 s.
+fn passes_alone(test: &str, variables: &[(&str, &str)]) -> bool {
+    let program = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(program)
+        .args([test, "--exact", "--test-threads=1"])
+        .envs(variables.iter().copied())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let began = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.success();
+        }
+        if began.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A group mask of the processors `mask` of group 0.
+fn group_mask(mask: usize) -> GROUP_AFFINITY {
+    GROUP_AFFINITY {
+        Mask: mask,
+        Group: 0,
+        Reserved: [0; 3],
+    }
+}
+
+/// The game's masks for its threads are not passed on: each call answers
+/// with the mask the thread has, which stays as it was.
+#[test]
+fn thread_masks_are_not_passed_on() {
+    std::thread::spawn(|| {
+        let thread = unsafe { GetCurrentThread() };
+        let whole = ravana_sys::cpu::current_thread().processors;
+        let asked = group_mask(1);
+        let mut previous = GROUP_AFFINITY::default();
+        let answer =
+            unsafe { set_thread_group_affinity(thread, &raw const asked, &raw mut previous) };
+        assert_eq!(answer, 1);
+        assert_eq!(previous.Mask as u64, whole);
+        let answer =
+            unsafe { set_thread_group_affinity(thread, &raw const asked, std::ptr::null_mut()) };
+        assert_eq!(answer, 1);
+        assert_eq!(unsafe { set_thread_affinity_mask(thread, 2) } as u64, whole);
+        assert_eq!(ravana_sys::cpu::current_thread().processors, whole);
+    })
+    .join()
+    .unwrap();
+}
+
+/// The child of [`masks_pass_with_the_switch_off`], run only with
+/// `RAVANA_TITLE_AFFINITIES=0`: the game's masks reach Windows as it asks.
+#[test]
+fn masks_passed_child() {
+    if std::env::var("RAVANA_TITLE_AFFINITIES").as_deref() != Ok("0") {
+        return;
+    }
+    let thread = unsafe { GetCurrentThread() };
+    let asked = group_mask(1);
+    let mut previous = GROUP_AFFINITY::default();
+    let answer = unsafe { set_thread_group_affinity(thread, &raw const asked, &raw mut previous) };
+    assert_eq!(answer, 1);
+    assert_ne!(previous.Mask, 0);
+    assert_eq!(ravana_sys::cpu::current_thread().processors, 1);
+    assert_eq!(unsafe { set_thread_affinity_mask(thread, 3) }, 1);
+    assert_eq!(ravana_sys::cpu::current_thread().processors, 3);
+}
+
+/// With `RAVANA_TITLE_AFFINITIES=0` the game's masks reach Windows as
+/// before.
+#[test]
+fn masks_pass_with_the_switch_off() {
+    assert!(passes_alone(
+        "kernel::tests::masks_passed_child",
+        &[("RAVANA_TITLE_AFFINITIES", "0")]
+    ));
+}
+
+/// Whether the process has wake boosts.
+fn process_boosts() -> bool {
+    let mut disabled = BOOL::default();
+    let process = unsafe { GetCurrentProcess() };
+    unsafe { GetProcessPriorityBoost(process, &raw mut disabled) }.unwrap();
+    !disabled.as_bool()
+}
+
+/// The calling thread's wake boosts.
+fn own_boosts() -> Option<bool> {
+    ravana_sys::cpu::thread_boosts(unsafe { GetCurrentThread() })
+}
+
+/// The game's turning off of wake boosts reaches its own live threads and
+/// those it starts after, and turning them on gives them back; the process
+/// and a thread of Ravana's keep theirs.
+#[test]
+fn the_games_boosts_stay_its_own() {
+    let (to_game, game_waits) = std::sync::mpsc::channel::<()>();
+    let (told, heard) = std::sync::mpsc::channel::<Option<bool>>();
+    let game = std::thread::spawn(move || {
+        super::placing::started();
+        told.send(None).unwrap();
+        game_waits.recv().unwrap();
+        told.send(own_boosts()).unwrap();
+        game_waits.recv().unwrap();
+        told.send(own_boosts()).unwrap();
+        super::placing::ended();
+    });
+    assert_eq!(heard.recv().unwrap(), None);
+    let process = unsafe { GetCurrentProcess() };
+    assert_eq!(unsafe { set_process_priority_boost(process, 1) }, 1);
+    to_game.send(()).unwrap();
+    assert_eq!(heard.recv().unwrap(), Some(false));
+    assert!(process_boosts());
+    assert_eq!(std::thread::spawn(own_boosts).join().unwrap(), Some(true));
+    let later = std::thread::spawn(|| {
+        super::placing::started();
+        let boosts = own_boosts();
+        super::placing::ended();
+        boosts
+    });
+    assert_eq!(later.join().unwrap(), Some(false));
+    assert_eq!(unsafe { set_process_priority_boost(process, 0) }, 1);
+    to_game.send(()).unwrap();
+    assert_eq!(heard.recv().unwrap(), Some(true));
+    game.join().unwrap();
+}
+
+/// The child of [`boosts_pass_with_the_switch_off`], run only with
+/// `RAVANA_KEEP_BOOSTS=0`: the game's call turns the process's boosts off.
+#[test]
+fn boosts_passed_child() {
+    if std::env::var("RAVANA_KEEP_BOOSTS").as_deref() != Ok("0") {
+        return;
+    }
+    let process = unsafe { GetCurrentProcess() };
+    assert_eq!(unsafe { set_process_priority_boost(process, 1) }, 1);
+    assert!(!process_boosts());
+}
+
+/// With `RAVANA_KEEP_BOOSTS=0` the game turns the whole process's wake
+/// boosts off, as before.
+#[test]
+fn boosts_pass_with_the_switch_off() {
+    assert!(passes_alone(
+        "kernel::tests::boosts_passed_child",
+        &[("RAVANA_KEEP_BOOSTS", "0")]
+    ));
+}
+
+/// The child of [`title_threads_are_placed_by_the_plan`], run only with
+/// `RAVANA_TEST_TITLE_CORES` set: after the plan, a thread of the game's
+/// keeps to the plan's sets for the game's threads, ten or more on a
+/// hybrid processor with twelve fast logical processors, or none with it
+/// `0`, and a priority below normal lets it go.
+#[test]
+fn title_cores_child() {
+    let Ok(placed) = std::env::var("RAVANA_TEST_TITLE_CORES") else {
+        return;
+    };
+    ravana_watch::plan_placement();
+    super::placing::ready();
+    let mut sets = if placed == "1" {
+        ravana_watch::title_sets().to_vec()
+    } else {
+        Vec::new()
+    };
+    sets.sort_unstable();
+    let hybrid = ravana_sys::cpu::core_layout().unwrap().is_hybrid();
+    if placed == "1" && hybrid && ravana_sys::cpu::fast_sets().unwrap().len() >= 12 {
+        assert!(sets.len() >= 10, "{sets:?}");
+    }
+    std::thread::spawn(move || {
+        let thread = unsafe { GetCurrentThread() };
+        super::placing::started();
+        let mut kept = ravana_sys::cpu::current_thread_sets().unwrap();
+        kept.sort_unstable();
+        assert_eq!(kept, sets);
+        assert_eq!(unsafe { set_thread_priority(thread, -15) }, 1);
+        assert_eq!(
+            ravana_sys::cpu::current_thread_sets().unwrap(),
+            [] as [u32; 0]
+        );
+        super::placing::ended();
+    })
+    .join()
+    .unwrap();
+}
+
+/// After the plan the game's threads are placed by their priority, and
+/// with `RAVANA_TITLE_CORES=0` left where Windows puts them, as before;
+/// each in a process of its own, as the plan is the whole process's.
+#[test]
+fn title_threads_are_placed_by_the_plan() {
+    assert!(passes_alone(
+        "kernel::tests::title_cores_child",
+        &[("RAVANA_TEST_TITLE_CORES", "1")]
+    ));
+    assert!(passes_alone(
+        "kernel::tests::title_cores_child",
+        &[
+            ("RAVANA_TEST_TITLE_CORES", "0"),
+            ("RAVANA_TITLE_CORES", "0")
+        ]
+    ));
 }
 
 /// Cases 8.3.2 and 8.3.6: a title image's path is its original file,

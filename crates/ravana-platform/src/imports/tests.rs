@@ -69,6 +69,50 @@ fn overrides_win() {
     );
 }
 
+/// The game's calls placing its threads on processors and turning its
+/// wake boosts off are Ravana's, its reads of where they run and its hints
+/// Windows' own.
+#[test]
+fn placement_calls_are_answered() {
+    for (dll, symbol) in [
+        (
+            "api-ms-win-core-processtopology-l1-1-0.dll",
+            "SetThreadGroupAffinity",
+        ),
+        (
+            "api-ms-win-core-processtopology-obsolete-l1-1-0.dll",
+            "SetThreadAffinityMask",
+        ),
+        ("kernel32.dll", "SetThreadAffinityMask"),
+        (
+            "api-ms-win-core-processthreads-l1-1-2.dll",
+            "SetProcessPriorityBoost",
+        ),
+    ] {
+        assert_eq!(
+            classify(dll, symbol, PassThrough::Default),
+            Provenance::Ravana,
+            "{dll}!{symbol}"
+        );
+    }
+    for (dll, symbol) in [
+        (
+            "api-ms-win-core-processtopology-l1-1-0.dll",
+            "GetThreadGroupAffinity",
+        ),
+        (
+            "api-ms-win-core-processthreads-l1-1-1.dll",
+            "SetThreadIdealProcessorEx",
+        ),
+    ] {
+        assert_eq!(
+            classify(dll, symbol, PassThrough::Default),
+            Provenance::Host,
+            "{dll}!{symbol}"
+        );
+    }
+}
+
 /// Case 8.1.6: no module lists one export twice; DLL patterns match in any
 /// case, by prefix where they end in `*`, and no further.
 #[test]

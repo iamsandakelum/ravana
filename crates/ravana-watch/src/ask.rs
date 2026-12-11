@@ -904,7 +904,7 @@ fn start_asker() -> Option<Mutex<Sender<Job>>> {
     let started = std::thread::Builder::new()
         .name(String::from("ravana-ask"))
         .spawn(move || {
-            crate::place::helper();
+            crate::place::place(crate::place::Role::Chain);
             while let Ok(job) = jobs.recv() {
                 let ranges = job.ranges;
                 let _ = std::panic::catch_unwind(move || submission(&ranges));

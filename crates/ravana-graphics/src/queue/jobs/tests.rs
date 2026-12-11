@@ -406,3 +406,13 @@ fn line_time_is_counted_by_kind() {
         "{kinds:?}"
     );
 }
+
+/// The line's processor time is told in milliseconds a frame over the
+/// second's frames, none when the clock went back, and over one frame at
+/// least.
+#[test]
+fn processor_time_is_told_a_frame() {
+    assert!((super::processor_ms(3_000_000, 1_000_000, 10.0) - 20.0).abs() < 1e-9);
+    assert!(super::processor_ms(5, 9, 10.0).abs() < 1e-9);
+    assert!((super::processor_ms(20_000, 0, 0.0) - 2.0).abs() < 1e-9);
+}

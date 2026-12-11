@@ -197,6 +197,8 @@ pub(super) struct Line {
     pub deepest: u64,
     /// Working milliseconds a frame.
     pub working: f64,
+    /// Milliseconds a frame its thread ran on a processor.
+    pub running: f64,
     /// Waiting milliseconds a frame.
     pub room: f64,
     /// Its thread's milliseconds a frame on submissions, presents, page
@@ -671,7 +673,8 @@ fn detail_value(detail: Detail) -> Vec<Span> {
 
 /// Adds the submission line: a bar of its thread's time by the kind of
 /// job against the `frame`, its depth on average and at its most, its
-/// thread's working time, the time the game's threads waited for room,
+/// thread's working time and the processor time it had meanwhile, the
+/// time the game's threads waited for room,
 /// ember when long, and the share of the spans the questions asked ahead
 /// covered with the time waited for their answers, `asked`, where told.
 /// Then the lists queued per frame with the lead-ins among them and the
@@ -714,7 +717,14 @@ fn line(
             &format!(" / {}", line.deepest),
         ),
     );
-    panel.row("LINE THREAD", milliseconds(line.working, VALUE));
+    panel.row(
+        "LINE THREAD",
+        value(
+            &format!("{:.1}", line.working),
+            VALUE,
+            &format!(" MS · {:.1} MS RUNNING", line.running),
+        ),
+    );
     let colour = if line.room > ROOM_LONG_MS {
         EMBER
     } else {
@@ -1305,6 +1315,7 @@ mod tests {
                 depth: 1.4,
                 deepest: 3,
                 working: 6.5,
+                running: 5.9,
                 room: 0.0,
                 kinds: [4.1, 1.2, 0.3, 0.1],
             }),
