@@ -529,7 +529,10 @@ fn check_body(
 /// lane's value as the console's does: in a loop serving one descriptor a
 /// pass each lane's own; elsewhere, for a descriptor's index or a stride
 /// the console takes as one for the wave, a lane's the console might have
-/// read, as the lanes running the body together are others on the host.
+/// read, as the lanes running the body together are others on the host,
+/// or in a walk stepping through its triangles each lane's own while the
+/// lowering's switch for it holds, as stepping shows every lane its next
+/// triangle at once.
 fn body_ops(walk: &Walk, program: &Program, range: &Range) -> Result<(), String> {
     for op in range_ops(program, range) {
         let offset = op.machine.offset;

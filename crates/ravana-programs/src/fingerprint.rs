@@ -223,6 +223,8 @@ mod tests {
         steps.switches.steps = Steps::NONE;
         let mut skipped = options;
         skipped.switches.see_through_steps = false;
+        let mut first_lanes = options;
+        first_lanes.switches.steps_own_lanes = false;
         for (label, changed) in [
             ("widest wave", host),
             ("float forms", floats),
@@ -239,6 +241,7 @@ mod tests {
             ("see-through walks", see_through),
             ("stepped walks", steps),
             ("see-through walks skipping", skipped),
+            ("stepped walks' first lanes", first_lanes),
         ] {
             assert_ne!(fingerprint_with(&changed, unset), plain, "{label}");
         }

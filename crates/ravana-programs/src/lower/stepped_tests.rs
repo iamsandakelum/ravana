@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use ravana_d3d::probe::device_capabilities;
 use ravana_d3d::{BufferView, Gpu, TopLevel};
 
 use super::attempt::Attempt;
@@ -457,6 +458,9 @@ fn walked_form(native: &native::Program, marks: Marks, shape: &Shape, stepped: b
 pub(super) enum Way {
     /// Stepping through its candidates.
     Stepped,
+    /// Stepping through its candidates, its body's first-lane reads giving
+    /// the first lane's value as elsewhere.
+    SteppedFirstLane,
     /// Walking candidates not opaque as the card shows them.
     Candidates,
     /// One query taking every triangle as opaque, no program held to skip
@@ -466,6 +470,13 @@ pub(super) enum Way {
     /// triangles not opaque where the walk of a program the see-through
     /// switch holds has a body.
     Skipping,
+}
+
+impl Way {
+    /// Whether the walk steps through its candidates.
+    fn stepped(self) -> bool {
+        matches!(self, Self::Stepped | Self::SteppedFirstLane)
+    }
 }
 
 /// The lowering's switches for a walk lowered `way`.
@@ -478,6 +489,7 @@ fn switches_of(way: Way) -> LowerSwitches {
             SeeThrough::default()
         },
         see_through_steps: way != Way::Skipping,
+        steps_own_lanes: way != Way::SteppedFirstLane,
         ..LowerSwitches::default()
     }
 }
@@ -486,7 +498,7 @@ fn switches_of(way: Way) -> LowerSwitches {
 /// validator takes it.
 pub(super) fn lowered(shape: &Shape, way: Way, host: HostFacts) -> LowerOutput {
     let (native, marks) = walk_program(shape);
-    let prepared = walked_form(&native, marks, shape, way == Way::Stepped);
+    let prepared = walked_form(&native, marks, shape, way.stepped());
     let output = lower_program(&LowerInput {
         native: &native,
         prepared: &prepared,
@@ -529,7 +541,7 @@ fn leaves(module: &Module, value: Value) -> Vec<i64> {
 /// may hold, [`leaves`].
 pub(super) fn operations(shape: &Shape, way: Way) -> Vec<(u32, Vec<Vec<i64>>)> {
     let (native, marks) = walk_program(shape);
-    let prepared = walked_form(&native, marks, shape, way == Way::Stepped);
+    let prepared = walked_form(&native, marks, shape, way.stepped());
     let input = LowerInput {
         native: &native,
         prepared: &prepared,
@@ -646,6 +658,7 @@ pub(super) struct Ray {
 
 /// Triangles, each with its class, and a ray a lane; and which triangles
 /// are not opaque, none where it is empty.
+#[derive(Clone)]
 pub(super) struct Scene {
     /// The triangles, three corners each.
     pub(super) triangles: Vec<[f32; 9]>,
@@ -724,16 +737,31 @@ pub(super) fn cards() -> Vec<Gpu> {
     Gpu::new().into_iter().collect()
 }
 
+/// The ray tracing tier of inline ray queries, D3D12's 1.1.
+const RAY_QUERIES: i32 = 11;
+
+/// Whether `gpu` walks inline ray queries, so builds structures.
+pub(super) fn walks_rays(gpu: &Gpu) -> bool {
+    device_capabilities(gpu.device()).raytracing_tier >= RAY_QUERIES
+}
+
 /// The structures of `scene` on `gpu`, a geometry for its opaque
 /// triangles and one for the others where there are any; none where the
-/// card builds none.
+/// card walks no ray queries. A card that walks them and refuses the
+/// structures fails the test.
 pub(super) fn top_level(gpu: &mut Gpu, scene: &Scene) -> Option<TopLevel> {
     let geometries = scene.geometries();
     let sets: Vec<(&[[f32; 9]], bool)> = geometries
         .iter()
         .map(|(triangles, _, opaque)| (triangles.as_slice(), *opaque))
         .collect();
-    TopLevel::of_geometries(gpu, &sets).ok()
+    let built = TopLevel::of_geometries(gpu, &sets);
+    assert!(
+        built.is_ok() || !walks_rays(gpu),
+        "a card walking ray queries refused the structures: {:?}",
+        built.as_ref().err()
+    );
+    built.ok()
 }
 
 /// What each lane of `shape`'s walk lowered each of `ways` stores over
@@ -744,13 +772,23 @@ pub(super) fn walked(
     ways: &[Way],
     scene: &Scene,
 ) -> Vec<Vec<Vec<[u32; RESULT_DWORDS]>>> {
+    walked_on(cards(), shape, ways, scene)
+}
+
+/// As [`walked`], on each of `gpus` that builds structures.
+pub(super) fn walked_on(
+    gpus: impl IntoIterator<Item = Gpu>,
+    shape: &Shape,
+    ways: &[Way],
+    scene: &Scene,
+) -> Vec<Vec<Vec<[u32; RESULT_DWORDS]>>> {
     let outputs: Vec<LowerOutput> = ways
         .iter()
         .map(|&way| lowered(shape, way, HostFacts::default()))
         .collect();
     let start = start_of(scene);
     let mut runs = Vec::new();
-    for mut gpu in cards() {
+    for mut gpu in gpus {
         let Some(top) = top_level(&mut gpu, scene) else {
             continue;
         };
@@ -1272,7 +1310,14 @@ fn stepped_walks_match_the_walk_of_candidates() {
             }
         }
     }
-    assert!(compared == 0 || compared >= SCENES * LANES);
+    assert_eq!(compared, walking_cards() * SCENES * LANES);
+}
+
+/// How many cards walk ray queries, each of which a comparison over random
+/// scenes runs on.
+pub(super) fn walking_cards() -> u32 {
+    let walking = cards().iter().filter(|gpu| walks_rays(gpu)).count();
+    u32::try_from(walking).unwrap()
 }
 
 /// The card's time of the stepped walk beside one opaque query a ray, over

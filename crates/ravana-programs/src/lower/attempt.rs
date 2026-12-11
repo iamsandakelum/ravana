@@ -275,6 +275,12 @@ pub(super) struct Attempt<'a> {
     /// The VGPR values every lane of a proven own-bit loop holds alike,
     /// whose first-lane reads give the lane's own value.
     pub(super) own_alike: FastSet<Value>,
+    /// The console offsets of the bodies of the walks that step through
+    /// their triangles, each from its first instruction to where its walk
+    /// takes over again, whose first-lane reads give the lane's own value
+    /// and whose descriptor loads each lane's own descriptor; none where
+    /// [`LowerSwitches::steps_own_lanes`] is off.
+    pub(super) stepped_bodies: Vec<(u32, u32)>,
     /// The blocks where code needed every lane of a console wave and did
     /// not have them.
     pub(super) needs: BTreeSet<usize>,
@@ -393,10 +399,9 @@ impl<'a> Attempt<'a> {
             _ => mesh.map(|outputs| outputs.threads),
         };
         let laid = Laid::out(&mut out, input, (held, group), &defs)?;
-        let signatures = input.signatures;
-        let (inputs, input_halves) = declared(&signatures.inputs);
-        let (outputs, output_halves) = declared(&signatures.outputs);
-        let (primitives, primitive_halves) = declared(&signatures.primitives);
+        let (inputs, input_halves) = declared(&input.signatures.inputs);
+        let (outputs, output_halves) = declared(&input.signatures.outputs);
+        let (primitives, primitive_halves) = declared(&input.signatures.primitives);
         (out.inputs, out.outputs, out.primitives) = (inputs, outputs, primitives);
         Ok(Self {
             native,
@@ -429,7 +434,7 @@ impl<'a> Attempt<'a> {
             input_halves,
             output_halves,
             primitive_halves,
-            half_rows: half_rows(&native.io, signatures),
+            half_rows: half_rows(&native.io, input.signatures),
             per_vertex: per_vertex_rows(&prepared.io),
             coherent: Vec::new(),
             choices: Vec::new(),
@@ -443,6 +448,7 @@ impl<'a> Attempt<'a> {
             halves: laid.halves,
             bases: laid.bases,
             own_alike: FastSet::default(),
+            stepped_bodies: super::query::stepped_bodies(input),
             needs: laid.needs,
             order: laid.order,
             regions: OnceCell::new(),
