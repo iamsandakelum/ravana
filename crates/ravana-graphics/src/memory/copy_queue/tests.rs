@@ -481,6 +481,8 @@ fn sends_leave_on_the_card_the_bytes_the_order_given_leaves() {
     let mut wanted = vec![0_u8; size];
     let mut pieces: Vec<Piece> = Vec::new();
     let mut sent_before = None;
+    let one_list = super::ONE_LIST.on() && crate::list::barrier::enhanced(host.device());
+    let mut runs_seen = 0;
     for round in 0..32_u64 {
         let count = 1 + next(160);
         let mut copies: Vec<(u64, u64, Piece)> = Vec::new();
@@ -503,7 +505,13 @@ fn sends_leave_on_the_card_the_bytes_the_order_given_leaves() {
             .iter()
             .map(|(at, length, piece)| copy_of(&target.resource, *at, piece, 0, *length))
             .collect();
+        let planned = planned_runs(&ups);
+        runs_seen = runs_seen.max(planned);
+        let calls = super::COUNTS[3].load(std::sync::atomic::Ordering::Relaxed);
         let value = send(host, &ups, Vec::new()).unwrap();
+        let made = super::COUNTS[3].load(std::sync::atomic::Ordering::Relaxed) - calls;
+        let wanted_calls = if one_list { 1 } else { planned };
+        assert_eq!(made, u64::try_from(wanted_calls).unwrap(), "round {round}");
         if let Some(before) = sent_before {
             assert_eq!(value, before + 1, "round {round}");
         }
@@ -534,4 +542,25 @@ fn sends_leave_on_the_card_the_bytes_the_order_given_leaves() {
             first.map(|at| (at, read[at], wanted[at]))
         );
     }
+    assert!(runs_seen > 1, "no send needed a second run");
+}
+
+/// How many runs the copy queue plans for `ups`, as the switches say.
+fn planned_runs(ups: &[Up<'_>]) -> usize {
+    let places: Vec<(usize, u64, u64)> = ups
+        .iter()
+        .map(|up| (up.to.as_raw().addr(), up.at, up.length))
+        .collect();
+    if super::sorted_plans() {
+        super::plan::Planner::default().runs(&places).each().count()
+    } else {
+        runs(&places).len()
+    }
+}
+
+/// [`sends_leave_on_the_card_the_bytes_the_order_given_leaves`] with each
+/// run a list and a call of its own, `RAVANA_COPIES_ONE_LIST=0`.
+#[test]
+fn sends_of_a_list_a_run_leave_the_same_bytes() {
+    crate::tests::in_own_process_with(ORDER_GIVEN, &[("RAVANA_COPIES_ONE_LIST", "0")]);
 }

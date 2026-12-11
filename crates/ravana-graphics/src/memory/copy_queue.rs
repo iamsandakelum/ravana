@@ -3,8 +3,10 @@
 //! bytes were taken: a copy all of whose bytes later copies of the send
 //! write is left out, as those hold later bytes, and the rest go as runs
 //! whose copies write no byte another of the run writes, each run a list
-//! and a call of its own, so a byte two runs write is written by the later
-//! run last. Within a run, a copy that goes on where the one before it
+//! and a call of its own, or all in one list and call with a barrier
+//! between each run and the next where the device takes enhanced barriers
+//! (`RAVANA_COPIES_ONE_LIST`), so a byte two runs write is written by the
+//! later run last. Within a run, a copy that goes on where the one before it
 //! ended, in the buffer it writes and in the upload buffer it reads, joins
 //! it as one copy, as the fed heap takes its write-backs' bytes in order
 //! and the game writes many back side by side. The queue's fence is
@@ -53,6 +55,11 @@ thread_local! {
     /// The planner of the runs of this thread's sends.
     static PLANNER: RefCell<plan::Planner> = RefCell::new(plan::Planner::default());
 }
+
+/// Whether a send's runs go in one list, a barrier between each and the
+/// next, where the device takes enhanced barriers: `RAVANA_COPIES_ONE_LIST`,
+/// on unless 0.
+static ONE_LIST: Flag = Flag::new("RAVANA_COPIES_ONE_LIST", Rule::OnUnlessZero);
 
 /// Whether copies are planned sorted, [`SORTED`].
 pub(super) fn sorted_plans() -> bool {
@@ -441,9 +448,12 @@ pub(crate) fn sent() -> u64 {
     SENT.load(Ordering::Acquire)
 }
 
-/// Puts `ups` on `queue` as runs of lists, each list kept under `value`,
-/// and `held` and the buffers the copies write kept under it until the
-/// fence passes it; counted once for the send. Under the turn of sends.
+/// Puts `ups` on `queue` as runs, each list kept under `value`, and `held`
+/// and the buffers the copies write kept under it until the fence passes
+/// it; counted once for the send. With `RAVANA_COPIES_ONE_LIST`, where the
+/// device takes enhanced barriers, the runs go in one list, a barrier
+/// between each run's copies and the next run's, and one call; otherwise
+/// each run is a list and a call of its own. Under the turn of sends.
 fn put(queue: &Queue, host: &Host, ups: &[Up<'_>], held: Vec<Buffer>, value: u64) {
     let places: Vec<(usize, u64, u64)> = ups
         .iter()
@@ -455,36 +465,30 @@ fn put(queue: &Queue, host: &Host, ups: &[Up<'_>], held: Vec<Buffer>, value: u64
     } else {
         plan::Runs::from(runs(&places))
     };
+    let one_list = ONE_LIST.on();
+    let mut open: Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> = None;
     for run in runs.each() {
-        let Some((allocator, list)) = fresh_list(host) else {
-            crate::failure::fail("no list for the copy queue of bytes sent up");
+        let (allocator, list) = match open.take() {
+            Some((allocator, list))
+                if crate::list::barrier::copies_after_copies(host.device(), &list) =>
+            {
+                (allocator, list)
+            }
+            Some((allocator, list)) => {
+                execute(queue, (allocator, list), value, &mut tally);
+                fresh_or_fail(host)
+            }
+            None => fresh_or_fail(host),
         };
-        let taken: Vec<&Up<'_>> = run.iter().filter_map(|&index| ups.get(index)).collect();
-        let shapes: Vec<Shape> = taken.iter().map(|up| shape(up)).collect();
-        let joins = joins(&shapes);
-        for &(first, length) in &joins {
-            let Some(up) = taken.get(first) else {
-                continue;
-            };
-            unsafe { list.CopyBufferRegion(up.to, up.at, up.from, up.offset, length) };
-            tally[0] += 1;
-            tally[1] += length;
+        record(&list, run, ups, &mut tally);
+        if one_list {
+            open = Some((allocator, list));
+        } else {
+            execute(queue, (allocator, list), value, &mut tally);
         }
-        tally[2] += u64::try_from(taken.len() - joins.len()).unwrap_or(0);
-        let closed = unsafe { list.Close() };
-        let sent = closed.and_then(|()| list.cast::<ID3D12CommandList>());
-        match sent {
-            Ok(sent) => unsafe { queue.queue.ExecuteCommandLists(&[Some(sent)]) },
-            Err(error) => crate::failure::fail(&format!(
-                "copies could not be sent on the copy queue of bytes sent up: {error}"
-            )),
-        }
-        crate::failure::if_lost(|| String::from("a list of the copy queue of bytes sent up"));
-        tally[3] += 1;
-        LISTS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((value, allocator, list));
+    }
+    if let Some(last) = open {
+        execute(queue, last, value, &mut tally);
     }
     keep(value, held, ups);
     if !SPEAKING.swap(true, Ordering::Relaxed) {
@@ -496,6 +500,58 @@ fn put(queue: &Queue, host: &Host, ups: &[Up<'_>], held: Vec<Buffer>, value: u64
     COUNTS[2].fetch_add(bytes, Ordering::Relaxed);
     COUNTS[3].fetch_add(calls, Ordering::Relaxed);
     COUNTS[5].fetch_add(joined, Ordering::Relaxed);
+}
+
+/// A list of the copy queue's open on its allocator, [`fresh_list`]; the
+/// run ends where none can be had.
+fn fresh_or_fail(host: &Host) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+    let Some(fresh) = fresh_list(host) else {
+        crate::failure::fail("no list for the copy queue of bytes sent up");
+    };
+    fresh
+}
+
+/// Records on `list` the copies of `ups` at the places `run` gives, those
+/// that go on where the one before ended joined; the copies, their bytes
+/// and the copies joined added to `tally`'s first three counts.
+fn record(list: &ID3D12GraphicsCommandList, run: &[usize], ups: &[Up<'_>], tally: &mut [u64; 4]) {
+    let taken: Vec<&Up<'_>> = run.iter().filter_map(|&index| ups.get(index)).collect();
+    let shapes: Vec<Shape> = taken.iter().map(|up| shape(up)).collect();
+    let joins = joins(&shapes);
+    for &(first, length) in &joins {
+        let Some(up) = taken.get(first) else {
+            continue;
+        };
+        unsafe { list.CopyBufferRegion(up.to, up.at, up.from, up.offset, length) };
+        tally[0] += 1;
+        tally[1] += length;
+    }
+    tally[2] += u64::try_from(taken.len() - joins.len()).unwrap_or(0);
+}
+
+/// Closes the list of `kept` and puts it on `queue` in a call of its own,
+/// kept with its allocator under `value`; the call added to `tally`'s
+/// fourth count. The run ends where it cannot be put there.
+fn execute(
+    queue: &Queue,
+    (allocator, list): (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+    value: u64,
+    tally: &mut [u64; 4],
+) {
+    let closed = unsafe { list.Close() };
+    let sent = closed.and_then(|()| list.cast::<ID3D12CommandList>());
+    match sent {
+        Ok(sent) => unsafe { queue.queue.ExecuteCommandLists(&[Some(sent)]) },
+        Err(error) => crate::failure::fail(&format!(
+            "copies could not be sent on the copy queue of bytes sent up: {error}"
+        )),
+    }
+    crate::failure::if_lost(|| String::from("a list of the copy queue of bytes sent up"));
+    tally[3] += 1;
+    LISTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((value, allocator, list));
 }
 
 /// Keeps `held`, the upload buffers of their own a send's copies read, and
