@@ -135,7 +135,7 @@ fn started_on(sets: &[u32]) {
     }
 }
 
-/// [`started_on`] the sets [`ready`] took. Runs under Windows' loader lock
+/// `started_on` the sets [`ready`] took. Runs under Windows' loader lock
 /// as a thread starts, so it says nothing and makes nothing the first
 /// time.
 pub fn started() {

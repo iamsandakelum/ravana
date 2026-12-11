@@ -1113,7 +1113,7 @@ pub fn send_through(host: &Host, needed: u64) -> bool {
 /// `free_turn`, and else every small write of the first 1,024 copies or
 /// 4 MiB queued, ringing the sender again where 256 copies or a mebibyte
 /// are left. Where the fed heap's passes are promised to submissions, a
-/// pass of their lane, [`fed_pass`], holding nothing, which waits for the
+/// pass of their lane, `fed_pass`, holding nothing, which waits for the
 /// turn while a promised pass is owed. Its waits for bytes count as another
 /// thread's than the submitting thread's.
 pub fn send_early(host: &Host) -> bool {
@@ -1228,7 +1228,7 @@ pub fn promised_for(host: &Host) -> u64 {
 /// waits on a pass no thread makes: on this thread where no other thread
 /// has the turn of sends, unless another thread made it meanwhile, counted
 /// apart for the threads that land flights, its wait for bytes in
-/// [`OTHERS_WAITED`], as no submission's preparing. Where another thread
+/// `OTHERS_WAITED`, as no submission's preparing. Where another thread
 /// has the turn, the pass is left to it, counted: its pass takes the one
 /// owed where it began after the promise, and else the sender makes it, as
 /// every promise wakes the sender and its passes wait for the turn while
@@ -1568,7 +1568,7 @@ pub fn waited_micros() -> u64 {
 
 /// The microseconds every other send and pass of the fed heap waited for
 /// copies' bytes an announcement was still taking since the last ask,
-/// [`OTHERS_WAITED`], taken.
+/// `OTHERS_WAITED`, taken.
 pub fn others_waited_micros() -> u64 {
     OTHERS_WAITED.swap(0, Ordering::Relaxed)
 }

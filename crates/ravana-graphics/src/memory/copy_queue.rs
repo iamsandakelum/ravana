@@ -939,7 +939,7 @@ pub fn behind(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> bool {
 /// pass a submission's lists were promised or its own pass signalled,
 /// where one is given: those lists then wait for that pass and not for one
 /// promised to a later submission. Each lane's wait is put unless the
-/// queue was told to wait for as much of it already, [`tell`], or its
+/// queue was told to wait for as much of it already, `tell`, or its
 /// fence has passed it; the waits for the fed heap's lane are counted.
 /// Whether a wait was put.
 pub fn behind_for(device: &ID3D12Device, queue: &ID3D12CommandQueue, need: Option<u64>) -> bool {
