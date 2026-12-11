@@ -4,15 +4,19 @@
 //! its files are here, and its size when they are not; a download writes
 //! nothing to the file and offers no values. The game's own settings, read
 //! from the table of the builds Ravana knows, are handed to the same module
-//! for the game settings page.
+//! for the game settings page. Where hardware-accelerated GPU scheduling
+//! keeps DLSS's frames from being made, the screen says so as it opens,
+//! and frame generation's row says so while it asks for them.
 
 use ravana_core::Config;
 use ravana_core::choices::{self, Choice, Context, Handed, Setting, Shown};
+use ravana_core::graphics::FrameKind;
+use ravana_core::panel::Tone;
 use ravana_core::settings::Change;
 use ravana_title::hooks::{Group, Takes, offered};
 
 use crate::get::Extra;
-use crate::pc::Pc;
+use crate::pc::{Pc, SchedulingOff};
 
 /// A row the screen lists, top to bottom: one of Ravana's own settings, or
 /// a download.
@@ -120,6 +124,14 @@ impl<'a> Here<'a> {
         crate::get::windows_against_agility(self.windows_d3d12)
     }
 
+    /// What keeps the DLSS frames `config` asks for from being made for
+    /// want of hardware-accelerated GPU scheduling, as [`Pc::scheduling_off`]
+    /// says; none where it asks none of DLSS's.
+    pub(crate) fn dlss_frames_off(&self, config: &Config) -> Option<SchedulingOff> {
+        let asked = config.graphics.frame_generation.kind() == Some(FrameKind::Dlss);
+        asked.then(|| self.pc.scheduling_off()).flatten()
+    }
+
     /// What the settings' values are read against here.
     pub(crate) fn context(&self) -> Context<'a> {
         Context {
@@ -140,12 +152,14 @@ impl<'a> Here<'a> {
 }
 
 /// How `row` reads in the list with `config` where `here` says: a setting
-/// as [`choices::shown`] reads it, a download ready with its release or not
-/// here with its size, Direct3D 12 not needed where this Windows' own is as
-/// new as the Agility runtime or newer, and the BCPack tables ready,
-/// checked, or not here with what draws black without them.
+/// as [`choices::shown`] reads it, frame generation as [`frames_shown`]
+/// does, a download ready with its release or not here with its size,
+/// Direct3D 12 not needed where this Windows' own is as new as the Agility
+/// runtime or newer, and the BCPack tables ready, checked, or not here with
+/// what draws black without them.
 pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
     let (value, note) = match row {
+        Row::Setting(Setting::FrameGeneration) => return frames_shown(config, here),
         Row::Setting(setting) => return choices::shown(setting, config, here.context()),
         Row::Get(extra) if here.kept.contains(&extra) => ("ready", extra.release()),
         Row::Get(Extra::D3d12) if here.d3d12_needless().is_some() => {
@@ -175,6 +189,71 @@ pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
 /// What Direct3D 12's row says after not needed where its note does not fit
 /// the list.
 pub(crate) const NEEDLESS_BRIEF: &str = "Windows has it";
+
+/// How frame generation reads in the list with `config` where `here` says:
+/// as [`choices::shown`] reads it, but warning that hardware-accelerated
+/// GPU scheduling is off, and what to do, where it keeps the DLSS frames
+/// asked for from being made.
+fn frames_shown(config: &Config, here: Here<'_>) -> Shown {
+    let shown = choices::shown(Setting::FrameGeneration, config, here.context());
+    let Some(off) = here.dlss_frames_off(config) else {
+        return shown;
+    };
+    let (todo, brief) = match off {
+        SchedulingOff::Off => ("turn it on in Windows", "scheduling off"),
+        SchedulingOff::UntilRestart => ("restart the PC", "restart the PC"),
+    };
+    Shown {
+        note: vec![String::from("GPU scheduling off"), String::from(todo)],
+        brief: String::from(brief),
+        warning: true,
+        ..shown
+    }
+}
+
+/// What the screen says as it opens on `pc`: a warning where
+/// hardware-accelerated GPU scheduling keeps DLSS's frames from being made,
+/// saying what to do; none elsewhere.
+pub(crate) fn opening_news(pc: &Pc) -> Option<(Tone, String)> {
+    let said = match pc.scheduling_off()? {
+        SchedulingOff::Off => format!(
+            "Hardware-accelerated GPU scheduling is off, so DLSS Frame Generation cannot run. {}",
+            sentence(crate::words::SCHEDULING_ON)
+        ),
+        SchedulingOff::UntilRestart => String::from(
+            "Hardware-accelerated GPU scheduling is turned on but not in effect yet, so DLSS Frame Generation cannot run. Restart the PC to turn it on.",
+        ),
+    };
+    Some((Tone::Warning, said))
+}
+
+/// What frame generation's right pane says where `off` keeps DLSS's frames
+/// from being made: why, and what to do.
+pub(crate) fn scheduling_said(off: SchedulingOff) -> String {
+    match off {
+        SchedulingOff::Off => format!(
+            "DLSS's frames need hardware-accelerated GPU scheduling, which is off: {}",
+            crate::words::SCHEDULING_ON
+        ),
+        SchedulingOff::UntilRestart => String::from(
+            "DLSS's frames need hardware-accelerated GPU scheduling, which takes effect once the PC restarts",
+        ),
+    }
+}
+
+/// `words` as a sentence: its first letter a capital, a full stop at its
+/// end; nothing for no words.
+pub(crate) fn sentence(words: &str) -> String {
+    let mut characters = words.chars();
+    let Some(first) = characters.next() else {
+        return String::new();
+    };
+    let mut text: String = first.to_uppercase().chain(characters).collect();
+    if !text.ends_with('.') {
+        text.push('.');
+    }
+    text
+}
 
 /// Whether a start honours `row` with `config` where `here` says: a
 /// setting as [`choices::honoured`] says, with the settings it depends on;
@@ -258,15 +337,17 @@ pub(crate) fn game_settings() -> Vec<Handed> {
 pub(crate) mod tests {
     use std::path::PathBuf;
 
-    use ravana_core::choices::{Choice, Setting};
+    use ravana_core::choices::{self as shared, Choice, Setting, Shown};
     use ravana_core::display::{DisplayMode, FrameRate, Vrr};
-    use ravana_core::graphics::Graphics;
+    use ravana_core::graphics::{FrameGeneration, Graphics};
     use ravana_core::monitor::{Mode, Monitor, MonitorId};
     use ravana_core::output::Hud;
+    use ravana_core::panel::Tone;
     use ravana_core::settings::Change;
     use ravana_core::{Config, Console, Output};
+    use ravana_sys::scheduling::{Scheduling, Switch};
 
-    use super::{Here, Row, choices, default_words, reset, shown, step};
+    use super::{Here, Row, choices, default_words, opening_news, reset, shown, step};
     use crate::get::Extra;
     use crate::pc::Pc;
 
@@ -383,8 +464,25 @@ pub(crate) mod tests {
         )
     }
 
-    /// The laptop this was tested on: an 8 GB RTX 5070 and a 2560x1600
-    /// panel at 240 Hz, its only monitor.
+    /// Hardware-accelerated GPU scheduling as the laptop's RTX card reports
+    /// it: supported and on, with its switch never set.
+    pub(crate) const SCHEDULED: Scheduling = Scheduling::Supported {
+        on: true,
+        by_default: false,
+        restart: false,
+    };
+
+    /// Hardware-accelerated GPU scheduling supported and off, as a card
+    /// whose switch was turned off reports it once the PC restarted.
+    pub(crate) const UNSCHEDULED: Scheduling = Scheduling::Supported {
+        on: false,
+        by_default: false,
+        restart: false,
+    };
+
+    /// The laptop this was tested on: an 8 GB RTX 5070 with
+    /// hardware-accelerated GPU scheduling on, and a 2560x1600 panel at
+    /// 240 Hz, its only monitor.
     pub(crate) fn laptop() -> Pc {
         Pc {
             card: Some(String::from("NVIDIA GeForce RTX 5070 Laptop GPU")),
@@ -392,6 +490,7 @@ pub(crate) mod tests {
             card_luid: Some(RTX),
             driver: Some(String::from("621.47")),
             driver_old: false,
+            scheduling: Some(SCHEDULED),
             display: Some((2560, 1600)),
             refresh: Some(240.0),
             monitors: vec![panel()],
@@ -526,6 +625,132 @@ pub(crate) mod tests {
         let before = config.clone();
         assert_eq!(step(Row::Tables, &mut config, missing, false), NONE);
         assert_eq!(config, before);
+    }
+
+    /// With hardware-accelerated GPU scheduling off on the laptop's RTX 50,
+    /// frame generation asking for DLSS's frames keeps its value and warns
+    /// that scheduling is off and what to do: turn it on, or restart where
+    /// it was turned on since the PC started, a warning that wins over the
+    /// files DLSS lacks. Off, AMD FSR's frames, scheduling on and an RTX 30,
+    /// which makes none of DLSS's frames, read as the shared list reads
+    /// them.
+    #[test]
+    fn frame_generation_warns_without_scheduling() {
+        let mut pc = laptop();
+        pc.scheduling = Some(UNSCHEDULED);
+        let mut config = config(PathBuf::from("home"));
+        config.graphics.frame_generation = FrameGeneration::Dlss2x;
+        let read = frames_read(&pc, &config, &[Extra::Dlss]);
+        assert_eq!(read.value, "DLSS 2x");
+        assert_eq!(
+            read.note_text(),
+            "GPU scheduling off · turn it on in Windows"
+        );
+        assert_eq!(
+            (read.brief.as_str(), read.warning),
+            ("scheduling off", true)
+        );
+        assert_eq!(frames_read(&pc, &config, &[]), read);
+        pc.scheduling = Some(Scheduling::Supported {
+            on: false,
+            by_default: true,
+            restart: true,
+        });
+        let restart = frames_read(&pc, &config, &[Extra::Dlss]);
+        assert_eq!(restart.note_text(), "GPU scheduling off · restart the PC");
+        assert_eq!(
+            (restart.brief.as_str(), restart.warning),
+            ("restart the PC", true)
+        );
+        pc.scheduling = Some(UNSCHEDULED);
+        for frames in [FrameGeneration::Off, FrameGeneration::Fsr2x] {
+            let mut other = config.clone();
+            other.graphics.frame_generation = frames;
+            let read = frames_read(&pc, &other, &[Extra::Dlss]);
+            assert_eq!(read, frames_shared(&pc, &other), "{frames:?}");
+            assert!(!read.warning, "{frames:?}");
+        }
+        let on = laptop();
+        assert_eq!(
+            frames_read(&on, &config, &[Extra::Dlss]),
+            frames_shared(&on, &config)
+        );
+        let older = Pc {
+            card: Some(String::from("NVIDIA GeForce RTX 3080")),
+            ..pc.clone()
+        };
+        let held = frames_read(&older, &config, &[Extra::Dlss]);
+        assert_eq!(held, frames_shared(&older, &config));
+        assert_eq!(held.note_text(), "off on this card");
+    }
+
+    /// How frame generation's row reads on `pc` with `config` and the
+    /// downloads `kept` here.
+    fn frames_read(pc: &Pc, config: &Config, kept: &[Extra]) -> Shown {
+        let at = Here { kept, ..here(pc) };
+        shown(Row::Setting(Setting::FrameGeneration), config, at)
+    }
+
+    /// How the shared list reads frame generation on `pc` with `config`,
+    /// DLSS's files here.
+    fn frames_shared(pc: &Pc, config: &Config) -> Shown {
+        let at = Here {
+            kept: &[Extra::Dlss],
+            ..here(pc)
+        };
+        shared::shown(Setting::FrameGeneration, config, at.context())
+    }
+
+    /// The screen opens with a warning where scheduling keeps DLSS's frames
+    /// from being made: off, it says what it costs and where Windows keeps
+    /// the switch; turned on since the PC started, that the PC must restart.
+    /// With scheduling on, not supported or not known, on an AMD card or an
+    /// RTX 30, it opens with no news.
+    #[test]
+    fn opens_with_a_warning_without_scheduling() {
+        let mut pc = laptop();
+        assert_eq!(opening_news(&pc), None);
+        pc.scheduling = Some(UNSCHEDULED);
+        assert_eq!(
+            opening_news(&pc),
+            Some((
+                Tone::Warning,
+                String::from(
+                    "Hardware-accelerated GPU scheduling is off, so DLSS Frame Generation cannot \
+                     run. Turn it on in Windows Settings > System > Display > Graphics > Advanced \
+                     graphics settings, then restart the PC."
+                )
+            ))
+        );
+        pc.scheduling = Some(Scheduling::Switch(Switch::Off));
+        assert!(opening_news(&pc).is_some());
+        pc.scheduling = Some(Scheduling::Supported {
+            on: false,
+            by_default: false,
+            restart: true,
+        });
+        let (tone, said) = opening_news(&pc).unwrap();
+        assert_eq!(tone, Tone::Warning);
+        assert!(
+            said.ends_with("cannot run. Restart the PC to turn it on."),
+            "{said}"
+        );
+        for scheduling in [
+            Some(Scheduling::Unsupported),
+            Some(Scheduling::Switch(Switch::Unset)),
+            None,
+        ] {
+            pc.scheduling = scheduling;
+            assert_eq!(opening_news(&pc), None, "{scheduling:?}");
+        }
+        for card in ["AMD Radeon RX 7900 XTX", "NVIDIA GeForce RTX 3080"] {
+            let other = Pc {
+                card: Some(String::from(card)),
+                scheduling: Some(UNSCHEDULED),
+                ..laptop()
+            };
+            assert_eq!(opening_news(&other), None, "{card}");
+        }
     }
 
     /// Direct3D 12's row reads not needed where this Windows' own runtime is

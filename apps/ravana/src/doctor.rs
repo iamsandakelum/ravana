@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use ravana_core::Config;
+use ravana_core::graphics::RtxSeries;
 use ravana_core::monitor::Monitor;
 use ravana_core::panel::{self, Mark, Piece, Tone};
 use ravana_core::sheet::{Row, Sheet};
@@ -16,7 +17,7 @@ use ravana_sys::cpu::{self, CoreLayout, Extension};
 use ravana_sys::memory::{self, MemoryStatus};
 use ravana_sys::os::{self, OsVersion};
 use ravana_sys::power::{self, PowerSource};
-use ravana_sys::registry;
+use ravana_sys::scheduling::{Scheduling, Switch};
 use ravana_title::{dump, identity};
 use sha2::{Digest, Sha256};
 
@@ -29,9 +30,6 @@ const MIN_SHADER_MODEL: (u32, u32) = ravana_programs::dxil::container::MODEL;
 
 /// The first Windows 11 build.
 const WINDOWS_11_FIRST_BUILD: u32 = 22_000;
-
-/// The registry key holding the hardware-accelerated GPU scheduling switch.
-const GRAPHICS_DRIVERS_KEY: &str = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
 
 /// The PC memory Ravana plans for the game and itself together; less
 /// commit left than this and the card's charge is a warning.
@@ -83,8 +81,9 @@ struct Facts {
     cards: Result<Vec<Adapter>, String>,
     /// The displays on the desktop, the main one first.
     monitors: Vec<Monitor>,
-    /// The hardware-accelerated scheduling switch, when it is set.
-    scheduling: Option<u32>,
+    /// Hardware-accelerated GPU scheduling on the card the game runs on,
+    /// or Windows' switch alone without one.
+    scheduling: Scheduling,
     /// The game.
     game: Game,
     /// Ravana's home, as views show it.
@@ -158,6 +157,10 @@ pub(crate) fn run(config: &Config) -> Sheet {
 /// Reads what the checks need of the PC, the cards and the dump.
 fn probe(config: &Config) -> Facts {
     let cards = probe::adapters().map_err(|error| error.to_string());
+    let scheduling = cards.as_deref().ok().and_then(preferred).map_or_else(
+        || Scheduling::Switch(Switch::read()),
+        |(card, _)| Scheduling::read(card.luid),
+    );
     Facts {
         console: config.console.name().to_owned(),
         windows: os::version(),
@@ -176,7 +179,7 @@ fn probe(config: &Config) -> Facts {
         sound: ravana_sys::audio::default_playback().map_err(|error| error.to_string()),
         cards,
         monitors: probe::monitors(),
-        scheduling: registry::read_dword(GRAPHICS_DRIVERS_KEY, "HwSchMode"),
+        scheduling,
         game: game(config),
         home: words::shown_path(&config.home),
         home_refused: ravana_core::guard::ensure_writable(&config.home, config.game_dir.as_deref())
@@ -548,9 +551,9 @@ fn card_text(card: &Adapter) -> Vec<Piece> {
 /// The graphics rows: the card the game runs on, warned of when its
 /// driver is older than the oldest Ravana is known to work with, an AMD
 /// card as one in testing, the other cards, what the card's device
-/// supports against what Ravana needs, and the scheduling switch.
-/// Software cards are left out.
-fn graphics_rows(cards: &Result<Vec<Adapter>, String>, scheduling: Option<u32>) -> Vec<Row> {
+/// supports against what Ravana needs, and hardware-accelerated GPU
+/// scheduling on it. Software cards are left out.
+fn graphics_rows(cards: &Result<Vec<Adapter>, String>, scheduling: Scheduling) -> Vec<Row> {
     let cards = match cards {
         Ok(cards) => cards,
         Err(why) => {
@@ -560,7 +563,7 @@ fn graphics_rows(cards: &Result<Vec<Adapter>, String>, scheduling: Option<u32>) 
                     "cards",
                     vec![plain(format!("not listed: {why}"))],
                 ),
-                scheduling_row(scheduling),
+                scheduling_row(scheduling, false),
             ];
         }
     };
@@ -606,7 +609,8 @@ fn graphics_rows(cards: &Result<Vec<Adapter>, String>, scheduling: Option<u32>) 
         rows.extend(shader_rows(capabilities));
         rows.extend(budget_row(card));
     }
-    rows.push(scheduling_row(scheduling));
+    let frames = chosen.is_some_and(|(card, _)| RtxSeries::of_name(&card.name).makes_frames());
+    rows.push(scheduling_row(scheduling, frames));
     rows
 }
 
@@ -710,28 +714,75 @@ fn budget_row(card: &Adapter) -> Option<Row> {
     ))
 }
 
-/// The scheduling row: hardware-accelerated scheduling on or off, which
-/// DLSS frame generation needs, or Windows' default.
-fn scheduling_row(switch: Option<u32>) -> Row {
-    match switch {
-        Some(2) => Row::status(
+/// The scheduling row: hardware-accelerated GPU scheduling on the card the
+/// game runs on as its driver reports it, or as Windows' switch alone says
+/// where the driver does not. Off, it is a warning where the card makes
+/// DLSS's frames (`frames`), which need it, with how to turn it on, and
+/// elsewhere AMD's advice for its frame generation; a switch turned since
+/// the PC started is a restart to come, a warning there too; a card or
+/// driver without it, or the switch not set, is told as it is.
+fn scheduling_row(scheduling: Scheduling, frames: bool) -> Row {
+    let needed = if frames { Mark::Warning } else { Mark::Info };
+    let dlss = if frames {
+        ", and DLSS Frame Generation needs it"
+    } else {
+        ""
+    };
+    let (mark, text) = match scheduling {
+        Scheduling::Supported {
+            on: true,
+            restart: false,
+            ..
+        }
+        | Scheduling::Switch(Switch::On) => (
             Mark::Done,
-            "scheduling",
-            vec![plain("hardware-accelerated scheduling on")],
+            String::from("hardware-accelerated GPU scheduling on"),
         ),
-        Some(1) => Row::status(
-            Mark::Warning,
-            "scheduling",
-            vec![plain(
-                "hardware-accelerated scheduling off: DLSS frame generation needs it",
-            )],
+        Scheduling::Supported {
+            on: true,
+            restart: true,
+            ..
+        } => (
+            needed,
+            format!("on until the PC restarts: it was turned off{dlss}"),
         ),
-        _ => Row::status(
+        Scheduling::Supported {
+            on: false,
+            restart: true,
+            ..
+        } => (
+            needed,
+            format!("off until the PC restarts, which turns it on{dlss}"),
+        ),
+        Scheduling::Supported {
+            on: false,
+            restart: false,
+            ..
+        }
+        | Scheduling::Switch(Switch::Off) => (
+            needed,
+            if frames {
+                format!(
+                    "hardware-accelerated GPU scheduling off: DLSS Frame Generation needs it · {}",
+                    words::SCHEDULING_ON
+                )
+            } else {
+                String::from(
+                    "hardware-accelerated GPU scheduling off: AMD advises it on for FSR Frame \
+                     Generation",
+                )
+            },
+        ),
+        Scheduling::Unsupported => (
             Mark::Info,
-            "scheduling",
-            vec![plain("not set: Windows' default for this driver applies")],
+            String::from("not supported by this card or its driver"),
         ),
-    }
+        Scheduling::Switch(Switch::Unset) => (
+            Mark::Info,
+            String::from("not set: Windows' default for this driver applies"),
+        ),
+    };
+    Row::status(mark, "scheduling", vec![plain(text)])
 }
 
 /// The display rows: each display on the desktop with who it is, its
@@ -968,6 +1019,7 @@ pub(crate) mod tests {
     use ravana_sys::memory::MemoryStatus;
     use ravana_sys::os::OsVersion;
     use ravana_sys::power::PowerSource;
+    use ravana_sys::scheduling::{Scheduling, Switch};
 
     use super::{Build, Facts, Game, Tables, context, memory_rows, report};
 
@@ -1153,7 +1205,18 @@ pub(crate) mod tests {
         )
     }
 
-    /// The README's PC: its cards and display, the game found beside
+    /// Hardware-accelerated GPU scheduling supported, on or not, and with a
+    /// restart to come or not, its switch never set.
+    const fn supported(on: bool, restart: bool) -> Scheduling {
+        Scheduling::Supported {
+            on,
+            by_default: false,
+            restart,
+        }
+    }
+
+    /// The README's PC: its cards and display, hardware-accelerated GPU
+    /// scheduling on as its RTX card reports it, the game found beside
     /// ravana.exe and the BCPack tables imported.
     fn fixture() -> Facts {
         Facts {
@@ -1182,7 +1245,7 @@ pub(crate) mod tests {
             sound: Ok(Some(String::from("Speakers (Realtek(R) Audio)"))),
             cards: Ok(cards()),
             monitors: vec![panel()],
-            scheduling: None,
+            scheduling: supported(true, false),
             game: Game::Found {
                 folder: String::from(r"D:\Games\MyDump"),
                 origin: String::from("the folder ravana.exe is in"),
@@ -1423,6 +1486,104 @@ pub(crate) mod tests {
         );
     }
 
+    /// Hardware-accelerated GPU scheduling reads on, as the README's PC's
+    /// RTX card reports it. Off on that card, which makes DLSS's frames, it
+    /// is a warning saying how to turn it on, as when the driver does not
+    /// say and the switch alone is off; turned either way since the PC
+    /// started, a restart to come and a warning too; a card or driver
+    /// without it, or the switch alone not set, is information. On an AMD
+    /// card off is information with AMD's advice, and so is a restart to
+    /// come; without cards listed it reads as on a card that makes none.
+    #[test]
+    fn words_scheduling() {
+        let mut facts = fixture();
+        let mut read = |scheduling| {
+            facts.scheduling = scheduling;
+            row(&facts, "scheduling").unwrap()
+        };
+        let on = (
+            Mark::Done,
+            String::from("hardware-accelerated GPU scheduling on"),
+        );
+        assert_eq!(read(supported(true, false)), on);
+        assert_eq!(read(Scheduling::Switch(Switch::On)), on);
+        let off = (
+            Mark::Warning,
+            String::from(
+                "hardware-accelerated GPU scheduling off: DLSS Frame Generation needs it · turn \
+                 it on in Windows Settings > System > Display > Graphics > Advanced graphics \
+                 settings, then restart the PC",
+            ),
+        );
+        assert_eq!(read(supported(false, false)), off);
+        assert_eq!(read(Scheduling::Switch(Switch::Off)), off);
+        assert_eq!(
+            read(supported(false, true)),
+            (
+                Mark::Warning,
+                String::from(
+                    "off until the PC restarts, which turns it on, and DLSS Frame Generation \
+                     needs it"
+                )
+            )
+        );
+        assert_eq!(
+            read(supported(true, true)),
+            (
+                Mark::Warning,
+                String::from(
+                    "on until the PC restarts: it was turned off, and DLSS Frame Generation \
+                     needs it"
+                )
+            )
+        );
+        assert_eq!(
+            read(Scheduling::Unsupported),
+            (
+                Mark::Info,
+                String::from("not supported by this card or its driver")
+            )
+        );
+        assert_eq!(
+            read(Scheduling::Switch(Switch::Unset)),
+            (
+                Mark::Info,
+                String::from("not set: Windows' default for this driver applies")
+            )
+        );
+        let mut amd = fixture();
+        if let Ok(cards) = amd.cards.as_mut() {
+            cards[0].name = String::from("AMD Radeon RX 7900 XTX");
+            cards[0].vendor = Vendor::Amd;
+        }
+        amd.scheduling = supported(false, false);
+        assert_eq!(
+            row(&amd, "scheduling"),
+            Some((
+                Mark::Info,
+                String::from(
+                    "hardware-accelerated GPU scheduling off: AMD advises it on for FSR Frame \
+                     Generation"
+                )
+            ))
+        );
+        amd.scheduling = supported(false, true);
+        assert_eq!(
+            row(&amd, "scheduling"),
+            Some((
+                Mark::Info,
+                String::from("off until the PC restarts, which turns it on")
+            ))
+        );
+        let mut unlisted = fixture();
+        unlisted.cards = Err(String::from("no factory"));
+        unlisted.scheduling = Scheduling::Switch(Switch::Off);
+        assert_eq!(
+            row(&unlisted, "scheduling").map(|(mark, _)| mark),
+            Some(Mark::Info)
+        );
+    }
+
     /// Each display gets a row with who it is, its modes and the card that
     /// drives it, then its path: straight from the card the game runs on,
     /// the panel another card drives handed over in full screen, which
@@ -1524,16 +1685,20 @@ pub(crate) mod tests {
         }
     }
 
-    /// The doctor's sheets of the reference PC and of one without the game
-    /// or the tables, for the guard over every view.
+    /// The doctor's sheets of the reference PC, of one without the game or
+    /// the tables, and of one with hardware-accelerated GPU scheduling off,
+    /// for the guard over every view.
     pub(crate) fn samples() -> Vec<Sheet> {
         let facts = fixture();
         let mut lost = fixture();
         lost.game = Game::Missing;
         lost.tables = Tables::Missing;
+        let mut unscheduled = fixture();
+        unscheduled.scheduling = supported(false, false);
         vec![
             report(&facts).sheet(&context(&facts)),
             report(&lost).sheet(&context(&lost)),
+            report(&unscheduled).sheet(&context(&unscheduled)),
         ]
     }
 }

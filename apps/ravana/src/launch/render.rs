@@ -1106,28 +1106,16 @@ fn settings_note(screen: &Screen, row: Item) -> String {
         }
         Item::Setting(_) => settings_detail(screen, row),
     };
-    sentence(&words)
-}
-
-/// `words` as a sentence: its first letter a capital, a full stop at its
-/// end; nothing for no words.
-fn sentence(words: &str) -> String {
-    let mut characters = words.chars();
-    let Some(first) = characters.next() else {
-        return String::new();
-    };
-    let mut text: String = first.to_uppercase().chain(characters).collect();
-    if !text.ends_with('.') {
-        text.push('.');
-    }
-    text
+    model::sentence(&words)
 }
 
 /// The right pane of the setting `row`, `width` columns wide: its name and
 /// what it is by default, why a start does not honour it, or for a
 /// download the release; every choice with what it comes to; and what
 /// Enter does. A download that is here says where it is kept and what
-/// uses it.
+/// uses it; frame generation, in the warning tone, why
+/// hardware-accelerated GPU scheduling keeps DLSS's frames from being made
+/// and what to do, where it does.
 fn settings_pane(screen: &Screen, row: Item, width: usize) -> Pane {
     let here = screen.here();
     let detail = settings_detail(screen, row);
@@ -1168,6 +1156,15 @@ fn settings_pane(screen: &Screen, row: Item, width: usize) -> Pane {
     for text in said {
         choices.extend(text_rows(text, Tone::Plain, width));
     }
+    if row == Item::Setting(choices::Setting::FrameGeneration)
+        && let Some(off) = screen.pc.scheduling_off()
+    {
+        choices.extend(text_rows(
+            &model::scheduling_said(off),
+            Tone::Warning,
+            width,
+        ));
+    }
     Pane {
         heading,
         current: listed.iter().position(|choice| choice.current),
@@ -1190,8 +1187,10 @@ const fn uses(extra: Extra) -> &'static str {
 /// The settings page's facts, two to a line: the card and the display the
 /// game goes on, named where there are several, at the mode chosen, the
 /// card's memory and driver, warned of when the driver is older than the
-/// oldest Ravana is known to work with, and the saves, the game and the
-/// backups, the settings file and the logs of the last start.
+/// oldest Ravana is known to work with, and hardware-accelerated GPU
+/// scheduling warned of where it keeps DLSS's frames from being made; and
+/// the saves, the game and the backups, the settings file and the logs of
+/// the last start.
 fn settings_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
     let pc = &screen.pc;
     let card = match &pc.card {
@@ -1227,6 +1226,9 @@ fn settings_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
         } else {
             memory.push(piece(Tone::Plain, format!("driver {driver}")));
         }
+    }
+    if pc.scheduling_off().is_some() {
+        memory.push(piece(Tone::Warning, "scheduling off"));
     }
     let game = match &screen.game {
         Some(game) => vec![piece(Tone::Plain, panel::glued(&game.folder))],
@@ -2083,7 +2085,7 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use ravana_core::choices;
-    use ravana_core::graphics::RayTracing;
+    use ravana_core::graphics::{FrameGeneration, RayTracing};
     use ravana_core::panel::{
         COLOURED, Glyphs, NARROWEST, PLAIN, Tone, square_glyph, stray_glyphs, visible_width,
     };
@@ -2093,7 +2095,8 @@ mod tests {
     use crate::get::Extra;
     use crate::guard::widths;
     use crate::launch::logs::{Count, Log, Logs};
-    use crate::launch::model::Row as Item;
+    use crate::launch::model::tests::UNSCHEDULED;
+    use crate::launch::model::{self, Row as Item};
     use crate::launch::saves::{AUTOMATIC, Backup, Places, Save, Shelf};
     use crate::launch::tests::screen;
     use crate::launch::{Build, Page, Screen};
@@ -2352,6 +2355,130 @@ mod tests {
         assert!(coloured.contains("\x1b[33mdriver"), "{coloured}");
     }
 
+    /// Whether the line of `lines`, drawn in colour, that shows `text` is
+    /// drawn in the warning tone.
+    fn warned(lines: &[String], text: &str) -> bool {
+        lines
+            .iter()
+            .find(|line| visible(line).contains(text))
+            .is_some_and(|line| line.contains("\x1b[33m"))
+    }
+
+    /// The screen the design draws with hardware-accelerated GPU
+    /// scheduling off on the RTX card, as it opens, the news warning of it.
+    fn unscheduled() -> Screen {
+        let mut screen = designed();
+        screen.pc.scheduling = Some(UNSCHEDULED);
+        screen.news = model::opening_news(&screen.pc);
+        screen
+    }
+
+    /// With hardware-accelerated GPU scheduling off on the RTX card, the
+    /// screen opens with the warning in the band, in the warning tone in
+    /// place of what the row does, and scheduling off beside the driver in
+    /// the warning tone too, the frame as the design's; once a key takes
+    /// the news away, the fact stays and the band says what the row does.
+    #[test]
+    fn opens_warning_that_scheduling_is_off() {
+        let screen = unscheduled();
+        let (_, news) = screen.news.clone().unwrap();
+        let drawn = render(&screen, 118, 32, &PLAIN);
+        assert_eq!(shape(&drawn), shape(&render(&designed(), 118, 32, &PLAIN)));
+        assert_eq!(
+            band_of(&drawn).join(" "),
+            format!("{news} Auto by default.")
+        );
+        let text = drawn.join("\n");
+        assert!(
+            text.contains("│           8 GB · driver 621.47 · scheduling off   "),
+            "{text}"
+        );
+        let coloured = render(&screen, 118, 32, &COLOURED);
+        assert!(warned(
+            &coloured,
+            "Hardware-accelerated GPU scheduling is off"
+        ));
+        assert!(warned(&coloured, "Turn it on in Windows"));
+        assert!(
+            coloured.join("\n").contains("\x1b[33mscheduling"),
+            "{coloured:#?}"
+        );
+        let mut later = screen;
+        later.news = None;
+        let drawn = render(&later, 118, 32, &PLAIN);
+        assert!(drawn.join("\n").contains("· scheduling off"));
+        assert_eq!(
+            band_of(&drawn),
+            band_of(&render(&designed(), 118, 32, &PLAIN))
+        );
+    }
+
+    /// With scheduling off, frame generation chosen says in its pane, in
+    /// the warning tone, why DLSS's frames are not made and what to do;
+    /// asking for DLSS's frames, its row warns that GPU scheduling is off,
+    /// short where chosen, and what Enter does says no frames are generated
+    /// and why, every word drawn; chosen or not, the lines align at every
+    /// width.
+    #[test]
+    fn frame_generation_says_why_without_scheduling() {
+        let mut screen = unscheduled();
+        screen.news = None;
+        screen.row = row_of(choices::Setting::FrameGeneration);
+        let said = model::scheduling_said(crate::pc::SchedulingOff::Off);
+        let right = right_pane(&render(&screen, 118, 40, &PLAIN), 118);
+        for word in said.split(' ') {
+            assert!(right.contains(word), "{word} in {right}");
+        }
+        assert!(warned(
+            &render(&screen, 118, 40, &COLOURED),
+            "DLSS's frames need"
+        ));
+        screen.config.graphics.frame_generation = FrameGeneration::Dlss2x;
+        let drawn = render(&screen, 118, 40, &PLAIN);
+        let text = drawn.join("\n");
+        assert!(
+            text.contains("│ » frame generation  < DLSS 2x > · scheduling off "),
+            "{text}"
+        );
+        let right = right_pane(&drawn, 118);
+        let step = "· no frames generated: hardware-accelerated GPU scheduling is off";
+        for word in step.split(' ') {
+            assert!(right.contains(word), "{word} in {right}");
+        }
+        aligned(&screen);
+        screen.row = 0;
+        let text = render(&screen, 118, 40, &PLAIN).join("\n");
+        assert!(
+            text.contains("│   frame generation    DLSS 2x · GPU scheduling off "),
+            "{text}"
+        );
+        aligned(&screen);
+    }
+
+    /// Every word of the warning the screen opens with is drawn at every
+    /// width from 40 columns to 300, framed, folded or compact, on a console
+    /// tall enough, with each row chosen, as the news is never cut; and its
+    /// lines align at every width.
+    #[test]
+    fn the_scheduling_warning_never_cuts() {
+        let mut screen = unscheduled();
+        let (_, news) = screen.news.clone().unwrap();
+        for row in [0, row_of(choices::Setting::RayTracing), Item::ALL.len() - 1] {
+            screen.row = row;
+            for columns in (40..=NARROWEST).chain(widths().map(|width| width + 1)) {
+                let drawn: String = render(&screen, columns, 80, &PLAIN)
+                    .iter()
+                    .map(|line| visible(line))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                for word in news.split(' ') {
+                    assert!(drawn.contains(word), "{columns} {row}: {word}");
+                }
+            }
+        }
+        aligned(&unscheduled());
+    }
+
     /// Days read as people say them, across the turn of a month and a
     /// year.
     #[test]
@@ -2553,7 +2680,8 @@ mod tests {
     /// At every height from 2 rows to 60 and every width [`widths`] gives,
     /// no row between the frame's edges is empty but the lines a section
     /// keeps its height with whichever row is chosen, which come after all
-    /// it shows, on every page, with a download chosen, with long news and
+    /// it shows, on every page, with a download chosen, with long news, with
+    /// the warning the screen opens with where GPU scheduling is off, and
     /// without the game's facts; no frame takes the console's last row, and
     /// every line is the frame's width.
     #[test]
@@ -2577,6 +2705,7 @@ mod tests {
                 ..game_page(screen())
             },
             told,
+            unscheduled(),
         ];
         for screen in &screens {
             for width in widths() {
@@ -2851,9 +2980,10 @@ mod tests {
     const SIZES: [(usize, usize); 5] = [(96, 26), (118, 32), (118, 33), (162, 40), (119, 30)];
 
     /// At each size the frame is laid out by the console alone: with every
-    /// row chosen in turn, on every page, the frame is as tall and the rules
-    /// between its sections stand on the same lines, so the facts, the
-    /// panes, the band and the keys keep their heights whichever row is
+    /// row chosen in turn, on every page, with the warning the screen opens
+    /// with where GPU scheduling is off too, the frame is as tall and the
+    /// rules between its sections stand on the same lines, so the facts,
+    /// the panes, the band and the keys keep their heights whichever row is
     /// chosen; at the user's console the settings page shows all four lines
     /// of facts and the band.
     #[test]
@@ -2864,6 +2994,12 @@ mod tests {
         let pages: Vec<Vec<Screen>> = vec![
             (0..Item::ALL.len())
                 .map(|row| Screen { row, ..designed() })
+                .collect(),
+            (0..Item::ALL.len())
+                .map(|row| Screen {
+                    row,
+                    ..unscheduled()
+                })
                 .collect(),
             (0..game.offered.len())
                 .map(|game_row| Screen {
@@ -2936,7 +3072,7 @@ mod tests {
         for row in 0..Item::ALL.len() {
             screen.row = row;
             let setting = Item::ALL[row];
-            let shown = crate::launch::model::shown(setting, &screen.config, screen.here());
+            let shown = model::shown(setting, &screen.config, screen.here());
             let words: Vec<&str> = setting
                 .about()
                 .split(' ')

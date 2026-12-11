@@ -1,7 +1,8 @@
 //! Wording more than one view shares, so that each says it one way:
 //! paths as views show them, a graphics card and its driver, whether that
 //! driver is older than the oldest Ravana is known to work with, the
-//! game's build, and how to show Ravana the game.
+//! game's build, how to show Ravana the game, and how to turn
+//! hardware-accelerated GPU scheduling on.
 
 use std::path::Path;
 
@@ -15,6 +16,12 @@ const DOT: &str = " · ";
 pub(crate) const FIX: &str = "put ravana.exe in the game's folder, the one with \
                               MicrosoftGame.Config, or name the folder with --game-dir or in \
                               ravana.toml";
+
+/// How to turn hardware-accelerated GPU scheduling on, in one phrase: where
+/// Windows 11 keeps its switch, and the restart it takes effect at.
+pub(crate) const SCHEDULING_ON: &str = "turn it on in Windows Settings > System > Display > \
+                                        Graphics > Advanced graphics settings, then restart \
+                                        the PC";
 
 /// `path` as views show it, cleaned to one column a character: Ravana's
 /// home under the local application data folder as `%LOCALAPPDATA%`.

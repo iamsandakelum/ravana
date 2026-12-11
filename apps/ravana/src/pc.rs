@@ -1,5 +1,6 @@
 //! What Ravana knows of this PC when it shows the settings: the graphics
-//! card the game runs on, its memory and driver, the main display with its
+//! card the game runs on, its memory and driver, whether it has
+//! hardware-accelerated GPU scheduling on, the main display with its
 //! refresh rate, and every monitor on the desktop as a start chooses among
 //! them. What a setting at `auto` comes to on this PC is read from them, as
 //! the game's process reads it.
@@ -10,8 +11,19 @@ use ravana_core::graphics::{CardFacts, RtxSeries, amd_card};
 use ravana_core::monitor::Monitor;
 use ravana_core::routes::{self, Routes};
 use ravana_d3d::probe;
+use ravana_sys::scheduling::{Scheduling, Switch};
 
 use crate::get::Extra;
+
+/// What keeps DLSS's frames from being made on a card that makes them for
+/// want of hardware-accelerated GPU scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchedulingOff {
+    /// It is off.
+    Off,
+    /// It is turned on, and takes effect once the PC restarts.
+    UntilRestart,
+}
 
 /// This PC, as the settings see it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -28,6 +40,9 @@ pub(crate) struct Pc {
     /// Whether that driver is older than the oldest Ravana is known to
     /// work with.
     pub(crate) driver_old: bool,
+    /// Hardware-accelerated GPU scheduling on the card, as its driver and
+    /// Windows' switch say; none where no card is known.
+    pub(crate) scheduling: Option<Scheduling>,
     /// The main display's size in pixels.
     pub(crate) display: Option<(u32, u32)>,
     /// The main display's refresh rate in hertz.
@@ -62,6 +77,7 @@ impl Pc {
                 card.driver
                     .is_some_and(|driver| crate::words::driver_too_old(&card.name, driver))
             }),
+            scheduling: card.as_ref().map(|card| Scheduling::read(card.luid)),
             display: output.map(|output| (output.width, output.height)),
             refresh,
             monitors: probe::monitors(),
@@ -104,6 +120,34 @@ impl Pc {
         self.card.as_deref().is_some_and(amd_card)
     }
 
+    /// What keeps DLSS's frames from being made on a card that makes them,
+    /// an RTX 40 or 50, for want of hardware-accelerated GPU scheduling:
+    /// off where the card supports it, or where its driver does not say and
+    /// the switch is turned off; or turned on, waiting for the PC to
+    /// restart. None on any other card, which DLSS makes no frames on, and
+    /// where scheduling is on, not supported or not known.
+    pub(crate) fn scheduling_off(&self) -> Option<SchedulingOff> {
+        if !self.series().makes_frames() {
+            return None;
+        }
+        match self.scheduling? {
+            Scheduling::Supported {
+                on: false,
+                restart: false,
+                ..
+            }
+            | Scheduling::Switch(Switch::Off) => Some(SchedulingOff::Off),
+            Scheduling::Supported {
+                on: false,
+                restart: true,
+                ..
+            } => Some(SchedulingOff::UntilRestart),
+            Scheduling::Supported { on: true, .. }
+            | Scheduling::Unsupported
+            | Scheduling::Switch(Switch::On | Switch::Unset) => None,
+        }
+    }
+
     /// What the upscaling left to Ravana is chosen by on this PC with the
     /// downloads `kept` here.
     pub(crate) fn facts(&self, kept: &[Extra]) -> CardFacts {
@@ -121,8 +165,9 @@ impl Pc {
 mod tests {
     use ravana_core::graphics::RtxSeries;
     use ravana_core::routes::{FILE, Route, Routes};
+    use ravana_sys::scheduling::{Scheduling, Switch};
 
-    use super::Pc;
+    use super::{Pc, SchedulingOff};
     use crate::get::Extra;
 
     /// A PC with a card of `gigabytes`.
@@ -212,9 +257,80 @@ mod tests {
         assert_eq!(laptop.series, RtxSeries::Fifty);
     }
 
+    /// Scheduling keeps DLSS's frames from being made on an RTX 40 or 50
+    /// alone: off where the card supports it, or where the switch alone
+    /// says off; until a restart where the switch was turned on since the
+    /// PC started; and nothing where it is on, not supported, not known, or
+    /// the switch alone says on or nothing. On an RTX 30, an AMD or an
+    /// Intel card, or with no card known, nothing keeps them, as none are
+    /// made there.
+    #[test]
+    fn scheduling_keeps_dlss_frames_off() {
+        let supported = |on, restart| {
+            Some(Scheduling::Supported {
+                on,
+                by_default: false,
+                restart,
+            })
+        };
+        let with = |name: &str, scheduling| Pc {
+            card: Some(String::from(name)),
+            scheduling,
+            ..Pc::default()
+        };
+        for card in [
+            "NVIDIA GeForce RTX 5070 Laptop GPU",
+            "NVIDIA GeForce RTX 4090",
+        ] {
+            assert_eq!(
+                with(card, supported(false, false)).scheduling_off(),
+                Some(SchedulingOff::Off)
+            );
+            assert_eq!(
+                with(card, Some(Scheduling::Switch(Switch::Off))).scheduling_off(),
+                Some(SchedulingOff::Off)
+            );
+            assert_eq!(
+                with(card, supported(false, true)).scheduling_off(),
+                Some(SchedulingOff::UntilRestart)
+            );
+            for scheduling in [
+                supported(true, false),
+                supported(true, true),
+                Some(Scheduling::Unsupported),
+                Some(Scheduling::Switch(Switch::On)),
+                Some(Scheduling::Switch(Switch::Unset)),
+                None,
+            ] {
+                assert_eq!(
+                    with(card, scheduling).scheduling_off(),
+                    None,
+                    "{card} {scheduling:?}"
+                );
+            }
+        }
+        for card in [
+            "NVIDIA GeForce RTX 3080",
+            "AMD Radeon RX 7900 XTX",
+            "Intel(R) Arc(TM) A770 Graphics",
+        ] {
+            assert_eq!(
+                with(card, supported(false, false)).scheduling_off(),
+                None,
+                "{card}"
+            );
+        }
+        let unnamed = Pc {
+            scheduling: supported(false, false),
+            ..Pc::default()
+        };
+        assert_eq!(unnamed.scheduling_off(), None);
+    }
+
     /// This PC is looked up without a device, and what it finds has a
-    /// size and a name where it is found at all, and its monitors with it,
-    /// the card that draws driving one of them or none.
+    /// size and a name where it is found at all, its scheduling read for
+    /// the card found, and its monitors with it, the card that draws
+    /// driving one of them or none.
     #[test]
     fn looks_at_this_pc() {
         let here = Pc::look();
@@ -222,6 +338,7 @@ mod tests {
             assert!(width > 0 && height > 0);
         }
         assert!(here.card.as_ref().is_none_or(|name| !name.is_empty()));
+        assert_eq!(here.scheduling.is_some(), here.card.is_some());
         assert!(here.card_luid.is_none_or(|luid| luid != 0));
         assert!(
             here.monitors

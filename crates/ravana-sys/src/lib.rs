@@ -30,6 +30,7 @@ pub mod process;
 pub mod raw;
 pub mod registry;
 pub mod safe;
+pub mod scheduling;
 pub mod section;
 pub mod trust;
 pub mod vm;

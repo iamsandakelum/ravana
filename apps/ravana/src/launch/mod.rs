@@ -9,9 +9,12 @@
 //! settings, a row for each download `ravana get` fetches says whether its
 //! files are here; Enter on one that is not fetches it on `ravana get`'s
 //! panel, which gives the console back to the screen once it ends, the
-//! news saying what was kept or why nothing was. The saves page backs the
-//! game's saves up and brings backups back; the log page lists the logs of
-//! the game's last starts with their warnings and errors, and opens them.
+//! news saying what was kept or why nothing was. On a card that makes
+//! DLSS's frames, the screen opens with news warning where
+//! hardware-accelerated GPU scheduling is off, which they need, and saying
+//! how to turn it on. The saves page backs the game's saves up and brings
+//! backups back; the log page lists the logs of the game's last starts
+//! with their warnings and errors, and opens them.
 //!
 //! In a shell or a script that shares its console, on a console that cannot
 //! show it, or with input from elsewhere, the game starts at once, as
@@ -173,8 +176,9 @@ pub(crate) struct Screen {
     pub(crate) opening: usize,
     /// The backup waiting for a second Enter to be brought back.
     pub(crate) armed: Option<usize>,
-    /// The outcome of the last thing done, shown in place of the text
-    /// about the row chosen until the next key.
+    /// The outcome of the last thing done, or as the screen opens a warning
+    /// of what keeps DLSS's frames from being made, shown in place of the
+    /// text about the row chosen until the next key.
     pub(crate) news: Option<(Tone, String)>,
     /// Today on the PC's clock, for saying when.
     pub(crate) today: Option<Local>,
@@ -477,8 +481,9 @@ fn start(config: &Config) -> Result<ExitCode> {
 /// The screen for `config`, the game found, its saves and the downloads
 /// here read, the BCPack tables put in place as a start would put them,
 /// from a copy of the user's own found where a download lands, its first
-/// setting this build honours chosen; and where the game's build comes
-/// once read.
+/// setting this build honours chosen, and the news warning where
+/// hardware-accelerated GPU scheduling keeps DLSS's frames from being
+/// made; and where the game's build comes once read.
 fn open(config: &Config) -> (Screen, Receiver<Build>) {
     let found = find_game(config);
     let switch = std::env::var_os("RAVANA_SAVES");
@@ -494,9 +499,11 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         None => (Build::Unread, mpsc::channel().1),
     };
     let tables = crate::tables::ensure(config) != Found::Missing;
+    let pc = Pc::look().with_routes(&config.cache_dir());
+    let news = model::opening_news(&pc);
     let screen = Screen {
         config: config.clone(),
-        pc: Pc::look().with_routes(&config.cache_dir()),
+        pc,
         game: found.map(|(game, _)| game),
         build,
         shelf,
@@ -513,7 +520,7 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         action: 0,
         opening: 0,
         armed: None,
-        news: None,
+        news,
         today: ravana_sys::clock::local(SystemTime::now()),
         file: settings::file_for(config),
     };

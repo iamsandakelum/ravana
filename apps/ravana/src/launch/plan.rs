@@ -20,6 +20,7 @@ use ravana_core::{Console, Output};
 use super::model::Row;
 use super::{Action, Opening, Screen};
 use crate::get::Extra;
+use crate::pc::SchedulingOff;
 
 /// What a step of a start tells of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,7 +203,7 @@ pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
                 ),
             ),
             Step::of(Topic::Window, "this window becomes the game's panel"),
-            Step::of(Topic::Frames, frames(screen)),
+            frames(screen),
             Step::of(Topic::CardMemory, card_memory(screen)),
             Step::of(Topic::Rays, rays(screen)),
             Step::of(Topic::DarkAreas, dark_areas(screen)),
@@ -499,11 +500,31 @@ fn pace(screen: &Screen) -> String {
     }
 }
 
-/// Frame generation's step: none, DLSS's frames for each drawn, held to
-/// what the card makes, two where DLSS's own choice of them is not in this
-/// build yet; AMD FSR's two, [`fsr_frames`]; or none where the card makes
-/// none of DLSS's or DLSS's files are not here.
-fn frames(screen: &Screen) -> String {
+/// Frame generation's step: as [`frames_made`] words it, or in the warning
+/// tone none, where hardware-accelerated GPU scheduling keeps the DLSS
+/// frames asked for from being made, and why.
+fn frames(screen: &Screen) -> Step {
+    let Some(off) = screen.here().dlss_frames_off(&screen.config) else {
+        return Step::of(Topic::Frames, frames_made(screen));
+    };
+    let text = match off {
+        SchedulingOff::Off => "no frames generated: hardware-accelerated GPU scheduling is off",
+        SchedulingOff::UntilRestart => {
+            "no frames generated until the PC restarts, which turns GPU scheduling on"
+        }
+    };
+    Step {
+        text: String::from(text),
+        tone: Tone::Warning,
+        topic: Some(Topic::Frames),
+    }
+}
+
+/// The frames a start generates: none, DLSS's frames for each drawn, held
+/// to what the card makes, two where DLSS's own choice of them is not in
+/// this build yet; AMD FSR's two, [`fsr_frames`]; or none where the card
+/// makes none of DLSS's or DLSS's files are not here.
+fn frames_made(screen: &Screen) -> String {
     let asked = screen.config.graphics.frame_generation;
     let runs = screen.config.graphics.frames_runs(screen.pc.series());
     match (asked.kind(), runs.kind()) {
@@ -1004,6 +1025,64 @@ mod tests {
         assert_eq!(
             step(&chosen),
             "no frames generated: FSR's need DLSS or FSR upscaling"
+        );
+    }
+
+    /// With hardware-accelerated GPU scheduling off on the RTX card, DLSS's
+    /// frames asked for are not generated, said in the warning tone with
+    /// why, before DLSS's files are fetched too; turned on since the PC
+    /// started, they wait for a restart. AMD FSR's frames and none at all
+    /// read as before, in the plain tone.
+    #[test]
+    fn dlss_frames_wait_for_scheduling() {
+        use crate::launch::model::tests::UNSCHEDULED;
+        use ravana_sys::scheduling::Scheduling;
+        let mut chosen = screen();
+        chosen.pc.scheduling = Some(UNSCHEDULED);
+        chosen.config.graphics.frame_generation = FrameGeneration::Dlss2x;
+        let step = |screen: &Screen| {
+            let step = start(screen, false).steps.swap_remove(8);
+            assert_eq!(step.topic, Some(Topic::Frames));
+            (step.text, step.tone)
+        };
+        let warned = (
+            String::from("no frames generated: hardware-accelerated GPU scheduling is off"),
+            Tone::Warning,
+        );
+        assert_eq!(step(&chosen), warned);
+        chosen.kept = vec![Extra::Dlss];
+        assert_eq!(step(&chosen), warned);
+        chosen.pc.scheduling = Some(Scheduling::Supported {
+            on: false,
+            by_default: false,
+            restart: true,
+        });
+        assert_eq!(
+            step(&chosen),
+            (
+                String::from(
+                    "no frames generated until the PC restarts, which turns GPU scheduling on"
+                ),
+                Tone::Warning
+            )
+        );
+        chosen.config.graphics.frame_generation = FrameGeneration::Off;
+        assert_eq!(
+            step(&chosen),
+            (
+                String::from("no frames generated between the game's"),
+                Tone::Plain
+            )
+        );
+        chosen.config.graphics.frame_generation = FrameGeneration::Fsr2x;
+        chosen.config.graphics.upscaling = Some(Upscaling::Fsr(FsrMode::Quality));
+        chosen.kept = vec![Extra::Fsr];
+        assert_eq!(
+            step(&chosen),
+            (
+                String::from("AMD FSR shows 2 frames for each drawn"),
+                Tone::Plain
+            )
         );
     }
 
