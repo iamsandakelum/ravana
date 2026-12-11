@@ -927,6 +927,32 @@ fn the_screen_probes_step_as_their_walk_of_candidates() {
     }
 }
 
+/// On WARP, whose query from the float past a triangle finds that triangle
+/// again for some rays, each of the screen probes' walks that step bounded
+/// meets a sloping square not opaque of the class the body passes over
+/// 0.008 in front of a parallel opaque wall, as a probe's ray meets a
+/// decal or a pane just before a wall: at each of [`SLOPES`] the walk
+/// stepped ends at the wall in every lane, the square's distance kept, as
+/// its walk of candidates does, so no probe's ray passes through the wall.
+#[test]
+fn the_screen_probes_further_traces_end_at_the_wall() {
+    let layers = layered(&[(4.0, true, PASSED_CLASS, false), (4.008, true, 0, true)]);
+    for (program, place, kept) in BOUNDED_PROBE_WALKS {
+        let shape = probe_walk(program, place, kept);
+        for slope in SLOPES {
+            let scene = sloped(layers.clone(), slope);
+            let warp = Gpu::warp().into_iter().filter(walks_rays);
+            for run in walked_on(warp, &shape, &[Way::Stepped, Way::Candidates], &scene) {
+                for (lane, (ours, theirs)) in run[0].iter().zip(&run[1]).enumerate() {
+                    let named = format!("{program:016x} walk {place} {slope:?} lane {lane}");
+                    assert_eq!([ours[0], ours[2]], [1, OPAQUE_GEOMETRY], "{named}");
+                    assert_eq!(ours[..5], theirs[..5], "{named}");
+                }
+            }
+        }
+    }
+}
+
 /// The card's time for the screen probes' first walk stepped bounded
 /// beside taking every triangle as opaque, as before, 4,096 groups of 32
 /// rays, median of nine: in a room of opaque walls alone, where the bound
