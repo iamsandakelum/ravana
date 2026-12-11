@@ -1766,12 +1766,16 @@ fn held_copies_leave_blocks_leaving_the_card() {
 }
 
 /// On the card: the moves a list records by legacy barriers are counted
-/// by where they fall. A copy's first use moves nothing. A move right
-/// after another, nothing recorded between, joins it. A move after work
-/// of the title's is late until a barrier of the title's is recorded,
-/// held or not. A move for a call of the title's barriers is the title's,
-/// never late. The counts go to the line as the list closes, and a reset
-/// list starts with none and no work.
+/// by where they fall. A copy's first use moves nothing. A move after
+/// another with nothing but state calls and barriers recorded between
+/// joins it: state set through the list or through a handle to it taken
+/// before, as a bind sets each stage's arguments between readying its
+/// stages' tables, a barrier of the title's held until the move, and
+/// barriers recorded through `barrier_list`. A move after work does not.
+/// A move after work of the title's is late until a barrier of the
+/// title's is recorded, held or not. A move for a call of the title's
+/// barriers is the title's, never late. The counts go to the line as the
+/// list closes, and a reset list starts with none and no work.
 #[test]
 fn moves_are_counted_by_where_they_fall() {
     use crate::list::barrier::scopes::Scope;
@@ -1801,29 +1805,42 @@ fn moves_are_counted_by_where_they_fall() {
         list.recorded_work();
     };
     let mut list = HostList::fresh(host).unwrap();
+    let kept = list.state_list().clone();
     list.want(&copies[0], 0xC0);
     list.want(&copies[1], 0xC0);
     assert_eq!(list.moved(), [0, 0, 0, 0]);
     list.want(&copies[0], 0x4);
+    unsafe { list.state_list().OMSetStencilRef(1) };
+    unsafe { kept.OMSetStencilRef(2) };
     list.want(&copies[1], 0x4);
     assert_eq!(list.moved(), [2, 0, 0, 1]);
-    work(&list);
-    assert!(list.worked_since_barrier());
-    list.want(&copies[0], 0xC0);
-    assert_eq!(list.moved(), [3, 0, 1, 1]);
     let fetch = Scope {
         sync: [0x80, 0x800],
         access: [0x10, 0x200],
     };
     list.title_barrier(&[fetch]);
+    list.want(&copies[0], 0xC0);
+    assert_eq!(list.moved(), [3, 0, 0, 2]);
+    unsafe {
+        list.barrier_list()
+            .ResourceBarrier(&[crate::list::barrier::every_access()]);
+    }
     list.want(&copies[1], 0xC0);
+    assert_eq!(list.moved(), [4, 0, 0, 3]);
+    work(&list);
+    assert!(list.worked_since_barrier());
+    list.want(&copies[0], 0x4);
+    assert_eq!(list.moved(), [5, 0, 1, 3]);
+    list.title_barrier(&[fetch]);
+    list.want(&copies[1], 0x4);
     assert!(!list.worked_since_barrier());
-    assert_eq!(list.moved(), [4, 0, 1, 1]);
+    assert_eq!(list.moved(), [6, 0, 1, 4]);
     work(&list);
     list.title_moves(true);
-    list.want(&copies[0], 0x4);
+    list.want(&copies[0], 0xC0);
     list.title_moves(false);
-    assert_eq!(list.moved(), [5, 1, 1, 1]);
+    assert_eq!(list.moved(), [7, 1, 1, 4]);
+    drop(kept);
     assert!(list.close().is_ok());
     assert_eq!(list.moved(), [0, 0, 0, 0]);
     assert!(list.reset().is_ok());

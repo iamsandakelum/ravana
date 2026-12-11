@@ -363,7 +363,7 @@ fn record(host: &mut HostList, plan: Plan) {
         (false, true) => vec![every_access()],
         (false, false) => return,
     };
-    unsafe { host.list().ResourceBarrier(&barriers) };
+    unsafe { host.barrier_list().ResourceBarrier(&barriers) };
     host.recorded_title_barrier();
     counts::count(Counted::Recorded, 1);
 }

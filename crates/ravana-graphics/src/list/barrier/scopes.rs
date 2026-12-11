@@ -583,8 +583,8 @@ enum Counted {
     /// Those moved at a use of Ravana's after work of the title's recorded
     /// since its last barrier.
     LateMoves = 11,
-    /// Those moved right after the move before them, nothing recorded
-    /// between.
+    /// Those moved at the point of the move before them, nothing but state
+    /// calls and barriers recorded between.
     JoinedMoves = 12,
 }
 
@@ -596,8 +596,11 @@ const COUNTED: usize = 13;
 /// barriers, its own transitions; those at a use of Ravana's after work of
 /// the title's, a draw, dispatch or indirect execution, recorded since the
 /// title's last barrier was, which wait for that work; and those right
-/// after the move before them, nothing recorded between, which could have
-/// shared its call.
+/// after the move before them, nothing but state calls and barriers
+/// recorded between, which the card takes at that move's point: the card's
+/// cost goes by the points, about 0.8 us each among small draws and 2 to 3
+/// among busy ones, `ravana-bench draws`, so the points are the moves less
+/// these.
 pub const MOVE_KINDS: usize = 4;
 
 /// What was counted since the meter last spoke.
@@ -701,7 +704,7 @@ fn speak(frames: u64, _long: bool) {
         title_moves = %per(Counted::TitleMoves),
         late_moves = %per(Counted::LateMoves),
         joined_moves = %per(Counted::JoinedMoves),
-        "the title's barriers per frame, passed with their own scopes (RAVANA_TITLE_BARRIERS), the calls merged into those held before them (RAVANA_MERGE_BARRIERS), and the textures moved by legacy barriers: for the title's transitions, late at Ravana's uses after the title's work, and right after another move"
+        "the title's barriers per frame, passed with their own scopes (RAVANA_TITLE_BARRIERS), the calls merged into those held before them (RAVANA_MERGE_BARRIERS), and the textures moved by legacy barriers: for the title's transitions, late at Ravana's uses after the title's work, and at the point of the move before them, nothing but state calls and barriers between"
     );
 }
 

@@ -2832,6 +2832,15 @@ impl HostList {
         counted(&self.list, &self.uses)
     }
 
+    /// The list, to record barriers into and nothing else: the use counted
+    /// as [`HostList::list`] counts one, but a texture moved after them
+    /// still joins the move before them, as the card takes moves with only
+    /// barriers between them at one point, `ravana-bench draws` cases H3
+    /// and H3g.
+    pub fn barrier_list(&self) -> &ID3D12GraphicsCommandList {
+        barriers_on(&self.list, &self.uses)
+    }
+
     /// The list, to set state on and nothing else: descriptor heaps, root
     /// signature, pipeline, root arguments, buffer views, topology,
     /// viewports, scissors, blend factor, stencil reference and targets.
@@ -2862,6 +2871,7 @@ impl HostList {
     /// that forget the bind state it was given.
     pub fn call_list(&self) -> &ID3D12GraphicsCommandList {
         self.uses.work.store(true, Ordering::Relaxed);
+        self.uses.worked();
         set_on(&self.list, &self.uses)
     }
 
@@ -2892,7 +2902,7 @@ impl HostList {
         }
         self.uses.work.store(true, Ordering::Relaxed);
         if !MERGE_BARRIERS.on() {
-            let list = counted(&self.list, &self.uses);
+            let list = barriers_on(&self.list, &self.uses);
             if let Ok(newer) = list.cast::<ID3D12GraphicsCommandList7>() {
                 crate::list::barrier::scopes::record(&newer, kept);
             }
@@ -3243,9 +3253,16 @@ struct Uses {
     /// Whether a call of the title's doing work was recorded into it since
     /// a barrier of the title's last was.
     worked_since_barrier: AtomicBool,
-    /// One more than [`Uses::recorded`] right after the list's last move
+    /// How many times the list was taken to record work into: Ravana's own
+    /// recordings and the title's calls, not state calls, the bind's among
+    /// them, nor barriers taken through [`HostList::barrier_list`] or the
+    /// title's held barriers put on the list.
+    work_taken: AtomicU64,
+    /// One more than [`Uses::work_taken`] right after the list's last move
     /// of a texture by a legacy barrier, 0 before any: a move finding it so
-    /// follows that one with nothing recorded between.
+    /// follows that one with nothing but state calls and barriers recorded
+    /// between, so the card takes both moves at one point, as
+    /// `ravana-bench draws` cases H3s and H3g find it does.
     moved_at: AtomicU64,
 }
 
@@ -3270,17 +3287,26 @@ impl Uses {
     }
 
     /// Whether a move recorded now would follow the last one with nothing
-    /// recorded between, no title barrier held to go first among them.
+    /// but state calls and barriers recorded between, at the same point on
+    /// the card.
     fn joins_last_move(&self) -> bool {
-        !self.holding.load(Ordering::Relaxed)
-            && self.moved_at.load(Ordering::Relaxed)
-                == self.recorded.load(Ordering::Relaxed).wrapping_add(1)
+        self.moved_at.load(Ordering::Relaxed)
+            == self.work_taken.load(Ordering::Relaxed).wrapping_add(1)
     }
 
     /// Notes that a move was just recorded.
     fn moved(&self) {
         self.moved_at.store(
-            self.recorded.load(Ordering::Relaxed).wrapping_add(1),
+            self.work_taken.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Counts a use of the list to record work into: anything but state
+    /// and barriers.
+    fn worked(&self) {
+        self.work_taken.store(
+            self.work_taken.load(Ordering::Relaxed).wrapping_add(1),
             Ordering::Relaxed,
         );
     }
@@ -3300,15 +3326,16 @@ struct Moved {
     /// Those at a use of Ravana's after work of the title's recorded since
     /// the title's last barrier was.
     late: u64,
-    /// Those following the move before them with nothing recorded between,
-    /// which could have shared its call.
+    /// Those following the move before them with nothing but state calls
+    /// and barriers recorded between, which the card takes at that move's
+    /// point.
     joins: u64,
 }
 
 impl Moved {
     /// Counts a move: for the title's own transitions as [`Moved::for_title`]
     /// says; else at a use of Ravana's, late among work when `late`; and
-    /// following the move before it with nothing between when `joins`.
+    /// at the point of the move before it when `joins`.
     fn count(&mut self, late: bool, joins: bool) {
         self.all += 1;
         self.title += u64::from(self.for_title);
@@ -3326,6 +3353,16 @@ impl Moved {
 /// `list`, its use counted in `uses` and noted there as work, among the
 /// recordings that may set state of their own.
 fn counted<'a>(list: &'a ID3D12GraphicsCommandList, uses: &Uses) -> &'a ID3D12GraphicsCommandList {
+    uses.worked();
+    barriers_on(list, uses)
+}
+
+/// `list`, its use counted in `uses` as [`counted`] counts one, for
+/// barriers alone: not as work between two moves of textures.
+fn barriers_on<'a>(
+    list: &'a ID3D12GraphicsCommandList,
+    uses: &Uses,
+) -> &'a ID3D12GraphicsCommandList {
     uses.work.store(true, Ordering::Relaxed);
     uses.touched
         .store(uses.touched.load(Ordering::Relaxed) + 1, Ordering::Relaxed);

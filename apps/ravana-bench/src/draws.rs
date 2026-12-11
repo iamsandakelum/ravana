@@ -17,21 +17,32 @@
 //! changing; E B with two pipelines in turn, Es B with its one pipeline set
 //! again before each draw, Er B with the root signature, constants and
 //! tables set again before each draw, as a bind after a forgetting
-//! recording sends them; F0 B and F E, both with
-//! programs of about 10,000 instructions; G B with the program setting its
-//! maxima and culling every primitive slot first, as translated mesh
-//! programs do; H1 B with a texture no draw reads moved to another state
-//! every 16 draws, H3 three moved so with a call each, H3x1 the three in
-//! one call; I and Ib B with a global barrier from every stage's unordered
-//! writes to the argument fetch every 32 and every 16 draws, as Ravana
-//! orders records run as made; Hb Ib with a texture moved right behind
-//! each barrier, and Hl Ib with a texture made in a barrier layout moved
-//! by a texture barrier in each barrier's own call. The order of the cases
-//! turns by one each round, so the card's clocks drifting over a round
-//! fall on every case alike. Then J: 5,500 copies of 6 KB in 25 calls on a copy queue
-//! with a direct queue waiting for them on a fence, beside J0, a wait for
-//! a fence already reached. The programs come from the PC's shader
-//! compiler.
+//! recording sends them; F0 B and F E, both with programs of about 10,000
+//! instructions; G B with the program setting its maxima and culling every
+//! primitive slot first, as translated mesh programs do; H1 B with a
+//! texture no draw reads moved to another state every 16 draws, H3 three
+//! moved so with a call each, H3x1 the three in one call, and H3s the three
+//! with a call each and the root constants and a table set between the
+//! calls to other values, as a bind sets each stage's arguments before it
+//! readies the next stage's tables, the last set as before, and H3g the
+//! three with a call each and a global barrier between the calls, as a
+//! barrier of the game's held back until the next recording comes between
+//! two moves; moves with nothing between them but state or barriers are
+//! told by the group, past H1's one move. I and Ib B with a global barrier
+//! from every stage's unordered writes to the argument fetch every 32 and
+//! every 16 draws, as Ravana orders records run as made; Hb Ib with a
+//! texture moved right behind each barrier, and Hl Ib with a texture made
+//! in a barrier layout moved by a texture barrier in each barrier's own
+//! call. The textures those move are 256 texels on a side and never
+//! written, so their moves are the least a move costs: W0 is B with the
+//! next draw every 16 drawn into a target of 1920 by 1080 kept to be drawn
+//! into, and Hw W0 with that target moved to be drawn into before the draw
+//! and back to be sampled after it, the moves of a written texture of a
+//! game's target's size. The order of the cases turns by one each round,
+//! so the card's clocks drifting over a round fall on every case alike.
+//! Then J: 5,500 copies of 6 KB in 25 calls on a copy queue with a direct
+//! queue waiting for them on a fence, beside J0, a wait for a fence
+//! already reached. The programs come from the PC's shader compiler.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -134,6 +145,10 @@ const READ_SIDE: u32 = 64;
 
 /// The side of the textures the moves move, in texels.
 const MOVED_SIDE: u32 = 256;
+
+/// The size of the targets cases W0 and Hw draw into, as large as a game's
+/// own targets.
+const DRAWN: (u32, u32) = (1_920, 1_080);
 
 /// The copies case J sends to the copy queue.
 const COPIES: u32 = 5_500;
@@ -332,6 +347,13 @@ enum Case {
     MovesApart,
     /// H3x1: B, three moved every 16 draws in one call.
     MovesTogether,
+    /// H3s: B, three moved every 16 draws, a call each, the root constants
+    /// and a table set between the calls, their values changing and the
+    /// last ones as before.
+    MovesSplit,
+    /// H3g: B, three moved every 16 draws, a call each, a global barrier
+    /// between the calls.
+    MovesBarriered,
     /// I: B, a global barrier to the argument fetch every 32 draws.
     Barrier32,
     /// Ib: B, a global barrier to the argument fetch every 16 draws.
@@ -341,11 +363,17 @@ enum Case {
     /// Hl: Ib, a texture made in a barrier layout moved by a texture
     /// barrier in each barrier's own call.
     MoveLaid,
+    /// W0: B, the next draw every 16 drawn into a large target kept to be
+    /// drawn into.
+    OtherTarget,
+    /// Hw: W0, that target moved to be drawn into before the draw and back
+    /// to be sampled after it.
+    MovedTarget,
 }
 
 impl Case {
     /// Every case, in the order they are told.
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 21] = [
         Self::Direct,
         Self::Indirect,
         Self::Tables,
@@ -359,10 +387,14 @@ impl Case {
         Self::Move,
         Self::MovesApart,
         Self::MovesTogether,
+        Self::MovesSplit,
+        Self::MovesBarriered,
         Self::Barrier32,
         Self::Barrier16,
         Self::MoveBehind,
         Self::MoveLaid,
+        Self::OtherTarget,
+        Self::MovedTarget,
     ];
 
     /// The cases a device runs: those with enhanced barriers only where it
@@ -378,7 +410,11 @@ impl Case {
     const fn barriers(self) -> bool {
         matches!(
             self,
-            Self::Barrier32 | Self::Barrier16 | Self::MoveBehind | Self::MoveLaid
+            Self::MovesBarriered
+                | Self::Barrier32
+                | Self::Barrier16
+                | Self::MoveBehind
+                | Self::MoveLaid
         )
     }
 
@@ -811,6 +847,15 @@ struct Scene {
     /// The texture case Hl moves, made in a barrier layout; none where the
     /// device takes no enhanced barriers.
     laid: Option<ID3D12Resource>,
+    /// The large target case Hw moves, resting to be sampled.
+    drawn: ID3D12Resource,
+    /// The views of the large targets: the one case W0 keeps to be drawn
+    /// into, then the one case Hw moves.
+    drawn_views: ID3D12DescriptorHeap,
+    /// The bytes from one of those views to the next.
+    drawn_step: usize,
+    /// The view of the depth the large targets are drawn with.
+    drawn_depth: ID3D12DescriptorHeap,
     /// The draws' records.
     records: ID3D12Resource,
     /// The signature of a record of one mesh dispatch.
@@ -890,10 +935,11 @@ impl Scene {
         } else {
             None
         };
+        let large = Large::new(card)?;
         let records = records(card)?;
         let signature = signature(device)?;
         let stamps = Stamps::new(device, 2, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, card.frequency)?;
-        kept.extend([target, depth]);
+        kept.extend([target, depth, large.kept, large.depth]);
         Ok(Self {
             _kept: kept,
             target_view,
@@ -902,10 +948,48 @@ impl Scene {
             view_step,
             moved,
             laid,
+            drawn: large.moved,
+            drawn_views: large.views,
+            drawn_step: large.step,
+            drawn_depth: large.depth_view,
             records,
             signature,
             stamps,
         })
+    }
+
+    /// Sets on `list` the target draws go into: the large target `large`
+    /// names, 0 the one kept to be drawn into and 1 the one moved, with the
+    /// depth it is drawn with; the scene's own target and depth for none.
+    fn draw_into(&self, list: &ID3D12GraphicsCommandList, large: Option<usize>) {
+        let (colour, depth) = match large {
+            Some(index) => {
+                let start = unsafe { self.drawn_views.GetCPUDescriptorHandleForHeapStart() };
+                let colour = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: start.ptr + index * self.drawn_step,
+                };
+                let depth = unsafe { self.drawn_depth.GetCPUDescriptorHandleForHeapStart() };
+                (colour, depth)
+            }
+            None => (
+                unsafe { self.target_view.GetCPUDescriptorHandleForHeapStart() },
+                unsafe { self.depth_view.GetCPUDescriptorHandleForHeapStart() },
+            ),
+        };
+        unsafe {
+            list.OMSetRenderTargets(1, Some(&raw const colour), false, Some(&raw const depth));
+        };
+    }
+
+    /// Sets on `list` the root constants and the first table as they are in
+    /// turn `turn`, 0 or 1, as a bind sets a stage's arguments: the first
+    /// constant +0 or -0 and the table the same texture's view from the
+    /// heap's first or second half, so the values change and the draws
+    /// read the same.
+    fn stage_arguments(&self, list: &ID3D12GraphicsCommandList, turn: u32) {
+        let constants = [if turn == 1 { 0x8000_0000_u32 } else { 0 }, 0, 0, 0];
+        unsafe { list.SetGraphicsRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0) };
+        unsafe { list.SetGraphicsRootDescriptorTable(1, self.table(0, turn)) };
     }
 
     /// The view of the table `table` takes in turn `turn`, 0 or 1: the
@@ -963,6 +1047,90 @@ impl Scene {
         unsafe { list.RSSetScissorRects(&[whole]) };
         unsafe { list.ClearRenderTargetView(colour, &[0.0; 4], None) };
         unsafe { list.ClearDepthStencilView(depth, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None) };
+    }
+}
+
+/// The large targets of cases W0 and Hw and what draws into them.
+struct Large {
+    /// The target W0 keeps to be drawn into.
+    kept: ID3D12Resource,
+    /// The target Hw moves, resting to be sampled.
+    moved: ID3D12Resource,
+    /// Their views, the kept one's first.
+    views: ID3D12DescriptorHeap,
+    /// The bytes from one view to the next there.
+    step: usize,
+    /// The depth they are drawn with, cleared to the farthest.
+    depth: ID3D12Resource,
+    /// Its view.
+    depth_view: ID3D12DescriptorHeap,
+}
+
+impl Large {
+    /// The large targets on `card`, [`DRAWN`] in size, of the scene's
+    /// target's format, and their depth, cleared once on the card, as the
+    /// draws into them write only the depth they test equal.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the card refused an object or the list that clears the
+    /// depth.
+    fn new(card: &Card) -> Result<Self> {
+        let device = &card.device;
+        let shape = texture(
+            DRAWN,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        );
+        let made = |state| resource(device, D3D12_HEAP_TYPE_DEFAULT, &shape, state, None);
+        let kept = made(D3D12_RESOURCE_STATE_RENDER_TARGET)?;
+        let moved = made(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)?;
+        let far = D3D12_CLEAR_VALUE {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            Anonymous: D3D12_CLEAR_VALUE_0 {
+                DepthStencil: D3D12_DEPTH_STENCIL_VALUE {
+                    Depth: 1.0,
+                    Stencil: 0,
+                },
+            },
+        };
+        let depth = resource(
+            device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            &texture(
+                DRAWN,
+                DXGI_FORMAT_D32_FLOAT,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ),
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            Some(&far),
+        )?;
+        let views = view_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, false)?;
+        let step = usize::try_from(unsafe {
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
+        })
+        .context("the views' step")?;
+        let start = unsafe { views.GetCPUDescriptorHandleForHeapStart() };
+        for (index, target) in [&kept, &moved].into_iter().enumerate() {
+            let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: start.ptr + index * step,
+            };
+            unsafe { device.CreateRenderTargetView(target, None, at) };
+        }
+        let depth_view = view_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false)?;
+        let depth_at = unsafe { depth_view.GetCPUDescriptorHandleForHeapStart() };
+        unsafe { device.CreateDepthStencilView(&depth, None, depth_at) };
+        let list = card.open()?;
+        unsafe { list.ClearDepthStencilView(depth_at, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None) };
+        card.run()?;
+        Ok(Self {
+            kept,
+            moved,
+            views,
+            step,
+            depth,
+            depth_view,
+        })
     }
 }
 
@@ -1450,6 +1618,9 @@ fn time(card: &Card, scene: &Scene, programs: &Programs, case: Case) -> Result<f
     if moving.laid {
         laid_move(newer.as_ref(), scene.laid.as_ref(), &mut moving.laid, false);
     }
+    if moving.drawn {
+        unsafe { list.ResourceBarrier(&[back(&scene.drawn, &mut moving.drawn)]) };
+    }
     scene.stamps.resolve(list);
     card.run()?;
     let ticks = scene.stamps.ticks()?;
@@ -1463,6 +1634,8 @@ struct Moving {
     targets: [bool; MOVED],
     /// The texture moved by texture barriers.
     laid: bool,
+    /// The large target case Hw moves.
+    drawn: bool,
 }
 
 /// What `case` records on `list`, through `newer` for enhanced barriers,
@@ -1477,6 +1650,7 @@ fn before(
 ) {
     let targets = &mut moving.targets;
     let every = |count: u32| draw > 0 && draw.is_multiple_of(count);
+    let after = |count: u32| draw > 1 && draw % count == 1;
     match case {
         Case::Tables => {
             for table in 0..READ {
@@ -1513,6 +1687,38 @@ fn before(
                 .map(|(moved, target)| flip(moved, target))
                 .collect();
             unsafe { list.ResourceBarrier(&barriers) };
+        }
+        Case::MovesSplit if every(MOVE_EVERY) => {
+            for (turn, (moved, target)) in (0_u32..).zip(scene.moved.iter().zip(targets.iter_mut()))
+            {
+                if turn > 0 {
+                    scene.stage_arguments(list, turn % 2);
+                }
+                let barrier = flip(moved, target);
+                unsafe { list.ResourceBarrier(&[barrier]) };
+            }
+        }
+        Case::MovesBarriered if every(MOVE_EVERY) => {
+            for (turn, (moved, target)) in (0_u32..).zip(scene.moved.iter().zip(targets.iter_mut()))
+            {
+                if turn > 0 {
+                    fetch_after_writes(newer);
+                }
+                let barrier = flip(moved, target);
+                unsafe { list.ResourceBarrier(&[barrier]) };
+            }
+        }
+        Case::OtherTarget if every(MOVE_EVERY) => scene.draw_into(list, Some(0)),
+        Case::OtherTarget if after(MOVE_EVERY) => scene.draw_into(list, None),
+        Case::MovedTarget if every(MOVE_EVERY) => {
+            let barrier = flip(&scene.drawn, &mut moving.drawn);
+            unsafe { list.ResourceBarrier(&[barrier]) };
+            scene.draw_into(list, Some(1));
+        }
+        Case::MovedTarget if after(MOVE_EVERY) => {
+            scene.draw_into(list, None);
+            let barrier = flip(&scene.drawn, &mut moving.drawn);
+            unsafe { list.ResourceBarrier(&[barrier]) };
         }
         Case::Barrier32 if every(BARRIER_EVERY) => fetch_after_writes(newer),
         Case::Barrier16 if every(MOVE_EVERY) => fetch_after_writes(newer),
@@ -1736,26 +1942,49 @@ fn report(kind: Kind, measured: &[Measured]) -> Vec<String> {
 }
 
 /// The lines telling `measured` of the moves and barriers, past case B's
-/// `b` microseconds.
+/// `b` microseconds: moves of several textures with nothing but state or
+/// barriers between them told by the group and by the texture, and past
+/// H1's one move, as the card may take a group for what one move costs;
+/// the large target's moves past W0 two a time, and past H1's.
 fn report_moves(measured: &[Measured], b: f64) -> Vec<String> {
     let mut lines = Vec::new();
-    let moves = f64::from(DRAWS / MOVE_EVERY - 1);
+    let times = f64::from(DRAWS / MOVE_EVERY - 1);
     let barriers = f64::from(DRAWS / BARRIER_EVERY - 1);
-    if let Some((total, each)) = past(measured, Case::Move, b, moves) {
+    let textures = f64::from(u8::try_from(MOVED).unwrap_or(u8::MAX));
+    let one = past(measured, Case::Move, b, times);
+    if let Some((total, each)) = one {
         lines.push(format!(
             "H1   B, a texture no draw reads moved every {MOVE_EVERY} draws: {total:.1} us, {each:+.2} us a move past B"
         ));
     }
-    let apart = past(measured, Case::MovesApart, b, moves);
+    let single = one.map_or(f64::NAN, |(_, each)| each);
+    let apart = past(measured, Case::MovesApart, b, times);
     if let Some((total, each)) = apart {
         lines.push(format!(
-            "H3   B, {MOVED} moved every {MOVE_EVERY} draws, a call each: {total:.1} us, {each:+.2} us a time past B"
+            "H3   B, {MOVED} moved every {MOVE_EVERY} draws, a call each: {total:.1} us, {each:+.2} us a group of {MOVED} past B, {:+.2} a texture, {:+.2} past H1's one move",
+            each / textures,
+            each - single
         ));
     }
-    if let Some((total, each)) = past(measured, Case::MovesTogether, b, moves) {
+    if let Some((total, each)) = past(measured, Case::MovesTogether, b, times) {
         let more = apart.map_or(f64::NAN, |(_, apart)| apart - each);
         lines.push(format!(
-            "H3x1 B, the {MOVED} in one call: {total:.1} us, {each:+.2} us a time past B; a call each costs {more:+.2} us a time more"
+            "H3x1 B, the {MOVED} in one call: {total:.1} us, {each:+.2} us a group past B, {:+.2} past H1's one move; a call each costs {more:+.2} us a group more",
+            each - single
+        ));
+    }
+    if let Some((total, each)) = past(measured, Case::MovesSplit, b, times) {
+        let split = apart.map_or(f64::NAN, |(_, apart)| each - apart);
+        lines.push(format!(
+            "H3s  B, the {MOVED} a call each, the root constants and a table set between the calls: {total:.1} us, {each:+.2} us a group past B, {split:+.2} past H3, {:+.2} past H1's one move",
+            each - single
+        ));
+    }
+    if let Some((total, each)) = past(measured, Case::MovesBarriered, b, times) {
+        let split = apart.map_or(f64::NAN, |(_, apart)| each - apart);
+        lines.push(format!(
+            "H3g  B, the {MOVED} a call each, a global barrier between the calls: {total:.1} us, {each:+.2} us a group past B, {split:+.2} past H3, {:+.2} past H1's one move",
+            each - single
         ));
     }
     if let Some((total, each)) = past(measured, Case::Barrier32, b, barriers) {
@@ -1766,16 +1995,30 @@ fn report_moves(measured: &[Measured], b: f64) -> Vec<String> {
     if let Some(behind) = of(measured, Case::Barrier16) {
         lines.push(format!(
             "Ib   B, one every {MOVE_EVERY} draws: {behind:.1} us, {:+.2} us a barrier past B",
-            (behind - b) / moves
+            (behind - b) / times
         ));
-        if let Some((total, each)) = past(measured, Case::MoveBehind, behind, moves) {
+        if let Some((total, each)) = past(measured, Case::MoveBehind, behind, times) {
             lines.push(format!(
                 "Hb   Ib, a texture moved right behind each barrier: {total:.1} us, {each:+.2} us a move past Ib"
             ));
         }
-        if let Some((total, each)) = past(measured, Case::MoveLaid, behind, moves) {
+        if let Some((total, each)) = past(measured, Case::MoveLaid, behind, times) {
             lines.push(format!(
                 "Hl   Ib, a laid texture's layout moved in each barrier's own call: {total:.1} us, {each:+.2} us a move past Ib"
+            ));
+        }
+    }
+    if let Some(kept) = of(measured, Case::OtherTarget) {
+        lines.push(format!(
+            "W0   B, the next draw every {MOVE_EVERY} into a target of {} by {} kept to be drawn into: {kept:.1} us, {:+.2} us a time past B",
+            DRAWN.0,
+            DRAWN.1,
+            (kept - b) / times
+        ));
+        if let Some((total, each)) = past(measured, Case::MovedTarget, kept, 2.0 * times) {
+            lines.push(format!(
+                "Hw   W0, that target moved to be drawn into before the draw and back to be sampled after it: {total:.1} us, {each:+.2} us a move past W0, {:+.2} past H1's move of a texture never written",
+                each - single
             ));
         }
     }
@@ -2066,7 +2309,7 @@ fn released(direct: Stamped<'_>, copied: Stamped<'_>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Case, DRAWS, Kind, Measured, median, report, spread};
+    use super::{Case, DRAWS, Kind, MOVE_EVERY, Measured, median, report, spread};
 
     /// The median is the middle of the values, and the spread the most
     /// less the least.
@@ -2084,7 +2327,7 @@ mod tests {
         assert_eq!(Case::taken(true), Case::ALL);
         let taken = Case::taken(false);
         assert!(taken.iter().all(|case| !case.barriers()));
-        assert_eq!(taken.len() + 4, Case::ALL.len());
+        assert_eq!(taken.len() + 5, Case::ALL.len());
     }
 
     /// Each case is told past the case it adds to, a draw, a move or a
@@ -2115,5 +2358,54 @@ mod tests {
         assert!(told("B ").contains("+1.000 us a draw past A"));
         assert!(told("C ").contains("+1.000 us a draw past B"));
         assert!(told("Hl ").contains("+0.00 us a move past Ib"));
+        assert!(told("Hw ").contains("+0.00 us a move past W0"));
+    }
+
+    /// Moves in one place are told by the group: three costing what H1's
+    /// one move costs are told at that a group, a third of it a texture and
+    /// nothing past H1, called apart or in one call; three with state set
+    /// between them costing three moves are told two moves past H3, and
+    /// three with barriers between them costing one move nothing past it;
+    /// the large target's two moves a time past W0 and past H1.
+    #[test]
+    fn grouped_moves_are_told_by_the_group() {
+        let times = f64::from(DRAWS / MOVE_EVERY - 1);
+        let b = 2.0 * f64::from(DRAWS);
+        let measured: Vec<Measured> = [
+            (Case::Direct, b),
+            (Case::Indirect, b),
+            (Case::Move, b + 0.9 * times),
+            (Case::MovesApart, b + 0.9 * times),
+            (Case::MovesTogether, b + 0.9 * times),
+            (Case::MovesSplit, b + 2.7 * times),
+            (Case::MovesBarriered, b + 0.9 * times),
+            (Case::OtherTarget, b + times),
+            (Case::MovedTarget, b + times + 2.0 * 1.5 * times),
+        ]
+        .into_iter()
+        .map(|(case, median)| Measured {
+            case,
+            median,
+            spread: 0.0,
+        })
+        .collect();
+        let lines = report(Kind::Small, &measured);
+        let told = |start: &str| {
+            lines
+                .iter()
+                .find(|line| line.starts_with(start))
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert!(
+            told("H3 ").contains(
+                "+0.90 us a group of 3 past B, +0.30 a texture, +0.00 past H1's one move"
+            )
+        );
+        assert!(told("H3x1 ").contains("+0.90 us a group past B, +0.00 past H1's one move"));
+        assert!(told("H3s ").contains("+2.70 us a group past B, +1.80 past H3, +1.80 past H1"));
+        assert!(told("H3g ").contains("+0.90 us a group past B, +0.00 past H3, +0.00 past H1"));
+        assert!(told("W0 ").contains("+1.00 us a time past B"));
+        assert!(told("Hw ").contains("+1.50 us a move past W0, +0.60 past H1"));
     }
 }

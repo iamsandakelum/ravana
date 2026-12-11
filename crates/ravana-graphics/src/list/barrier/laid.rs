@@ -227,7 +227,7 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
         tally(Counted::TwinsOut, 1);
         host.twins_at_entry(depth, false);
     }
-    if let Ok(newer) = host.list().cast::<ID3D12GraphicsCommandList7>() {
+    if let Ok(newer) = host.barrier_list().cast::<ID3D12GraphicsCommandList7>() {
         record_on(&newer, &read.kept, &barriers);
         if !read.kept.is_empty() || !barriers.is_empty() {
             host.recorded_title_barrier();
