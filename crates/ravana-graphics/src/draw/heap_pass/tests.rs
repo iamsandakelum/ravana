@@ -1,7 +1,9 @@
 //! Spec 05 3.13 step 2, 3.16 and 3.17.1 through a title view heap: slots
 //! made showing textures queued, others taken out, tables' reads taking
 //! them out and the title's writes soon after waiting 8 frames; sampler
-//! heaps keep nothing; and spec 06 3.20's slots held back without room.
+//! heaps keep nothing; spec 06 3.20's slots held back without room; and
+//! the buffer pass asking lists alike whether it keeps slots by what
+//! asking does or asks every range.
 
 use std::ffi::c_void;
 
@@ -500,7 +502,7 @@ fn handed_changes_are_named_in_order() {
 #[test]
 fn findings_are_kept_by_slot() {
     let mut found = super::Found::default();
-    assert!(found.range(5).is_none() && found.looked(5).is_none());
+    assert!(found.shown(5).is_none() && found.looked(5).is_none());
     let looked = super::keep::Looked {
         record: 7,
         rests: 1,
@@ -517,8 +519,221 @@ fn findings_are_kept_by_slot() {
     assert!(found.looked(9).is_none() && found.looked(40).is_none());
     found.clear_looked();
     assert!(found.looked(5).is_none());
+    assert!(found.shown(5).is_some_and(super::Shown::is_nothing));
     assert_eq!(
-        (found.looked, found.ranges, found.ranges().count()),
+        (found.looked, found.ranges, found.asked().count()),
         (0, 0, 0)
     );
+}
+
+/// A copy of the `length` bytes of title memory at `start` on `host`, as
+/// `make` makes one over a buffer of its own and the reference it will be
+/// shared by.
+fn copy_on(
+    host: &crate::host::Host,
+    (start, length): (u64, u64),
+    make: impl FnOnce(
+        u64,
+        u64,
+        crate::memory::factory::Buffer,
+        std::sync::Weak<crate::memory::copy::Copy>,
+    ) -> crate::memory::copy::Copy,
+) -> Arc<crate::memory::copy::Copy> {
+    let kind = crate::memory::factory::Kind::Shared;
+    let buffer = crate::memory::factory::make(host, kind, length.next_multiple_of(4096)).unwrap();
+    Arc::new_cyclic(|myself| make(start, length, buffer, myself.clone()))
+}
+
+/// The next of a run of numbers from `state`, the same run every time.
+fn next(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+/// What asking a list as a pass asks, `asked`, leaves on a fresh list on
+/// `host`: each refresh's copy and range, sorted, and the objects noted
+/// under open write locks, by address, sorted.
+fn asked_of(host: &crate::host::Host, asked: &super::Asked) -> (Vec<(u64, u64, u64)>, Vec<usize>) {
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    super::ask_of(&mut list, asked);
+    let mut steps: Vec<(u64, u64, u64)> = list
+        .steps()
+        .iter()
+        .filter_map(|step| match step {
+            crate::list::host::Step::Refresh { copy, from, to } => {
+                Some((copy.serial(), *from, *to))
+            }
+            _ => None,
+        })
+        .collect();
+    steps.sort_unstable();
+    let mut noted: Vec<usize> = list
+        .open_uses()
+        .iter()
+        .map(|object| Arc::as_ptr(object).addr())
+        .collect();
+    noted.sort_unstable();
+    (steps, noted)
+}
+
+/// The objects of the class behind every span of `spans`, once each, by
+/// address, sorted, as the pass made them before it kept slots by what
+/// asking does.
+fn objects_behind(spans: &[super::Range]) -> Vec<usize> {
+    let mut objects: Vec<usize> = spans
+        .iter()
+        .filter_map(|(copy, _, _)| copy.object())
+        .filter(|object| object.in_class())
+        .map(|object| Arc::as_ptr(&object).addr())
+        .collect();
+    objects.sort_unstable();
+    objects.dedup();
+    objects
+}
+
+/// The addresses of `objects`, sorted.
+fn addresses(objects: &[Arc<crate::memory::uploaded::Object>]) -> Vec<usize> {
+    let mut addresses: Vec<usize> = objects
+        .iter()
+        .map(|object| Arc::as_ptr(object).addr())
+        .collect();
+    addresses.sort_unstable();
+    addresses
+}
+
+/// The copies the recorded run makes slots over, on `host`: two not fed,
+/// one fed with no object, the copies of three buffer objects, the first
+/// and last with a write lock open, and one of an object gone; with the
+/// objects.
+fn recorded_copies(
+    host: &crate::host::Host,
+) -> (
+    [Arc<crate::memory::uploaded::Object>; 3],
+    Vec<Arc<crate::memory::copy::Copy>>,
+) {
+    use crate::memory::copy::Copy as TitleCopy;
+    use crate::memory::uploaded::Object as BufferObject;
+    let at = |offset: u64| 0x7E_5100_0000_u64 + offset;
+    let object_at = |n: u64| at(0x4_0000 + 0x1_0000 * n);
+    let objects = [
+        BufferObject::tested(usize::try_from(object_at(0)).unwrap(), 0x1_0000, 1),
+        BufferObject::tested(usize::try_from(object_at(1)).unwrap(), 0x1_0000, 0),
+        BufferObject::tested(usize::try_from(object_at(2)).unwrap(), 0x1_0000, 1),
+    ];
+    let mut copies = vec![
+        copy_on(host, (at(0), 0x1_0000), |start, length, buffer, me| {
+            TitleCopy::new(start, length, (buffer, None), false, me)
+        }),
+        copy_on(host, (at(0x1_0000), 0x8000), |start, length, buffer, me| {
+            TitleCopy::new(start, length, (buffer, None), true, me)
+        }),
+        copy_on(host, (at(0x2_0000), 0x2_0000), TitleCopy::fed),
+    ];
+    for (n, object) in (0..).zip(&objects) {
+        let weak = Arc::downgrade(object);
+        copies.push(copy_on(
+            host,
+            (object_at(n), 0x1_0000),
+            |start, length, buffer, me| TitleCopy::uploaded(start, length, buffer, weak, me),
+        ));
+    }
+    copies.push(copy_on(
+        host,
+        (at(0x7_0000), 0x1_0000),
+        |start, length, buffer, me| {
+            TitleCopy::uploaded(start, length, buffer, std::sync::Weak::new(), me)
+        },
+    ));
+    (objects, copies)
+}
+
+/// The next slot of the recorded run, of 256, and the range its view
+/// reads, drawn from `state`: over one of `copies` or none, inside its
+/// copy on 16 bytes, or past its end, of up to 8 KiB or of none.
+fn recorded_slot(
+    copies: &[Arc<crate::memory::copy::Copy>],
+    state: &mut u64,
+) -> (u32, Option<super::Range>) {
+    let slot = u32::try_from(next(state) % 256).unwrap();
+    let pick = next(state) % u64::try_from(copies.len() + 1).unwrap();
+    let range = copies.get(usize::try_from(pick).unwrap()).map(|copy| {
+        let (start, length) = copy.range();
+        let roll = next(state);
+        let address = match roll % 8 {
+            0 => start + length + roll % 64,
+            _ => start + (roll >> 8) % length / 16 * 16,
+        };
+        let bytes = match roll % 5 {
+            0 => 0,
+            _ => 16 + (roll >> 16) % 0x2000,
+        };
+        (Arc::clone(copy), address, bytes)
+    });
+    (slot, range)
+}
+
+/// On the card, over a recorded run of slots made over copies not fed, a
+/// fed copy with no object, buffer objects' copies with their write locks
+/// open and closed, one whose object left the class and one whose object
+/// is gone, with ranges inside their copies, empty, and past their ends:
+/// a pass keeping slots by what asking does asks every list exactly what
+/// the pass asking every range asks, the same refreshes and the same
+/// objects noted under open locks, and keeps the same objects behind them
+/// as joining every span made them, with ranges kept in step or joined
+/// afresh; it joins no fed copy with no object, and its check finds
+/// nothing apart.
+#[test]
+fn quiet_passes_ask_what_every_range_asked() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (objects, copies) = recorded_copies(host);
+    let before = super::quiet_differed();
+    for keeps in [true, false] {
+        let mut every = super::BufferSlots::default();
+        let mut quiet = super::BufferSlots {
+            check: Some(Box::new(super::quiet::Check::begun(false))),
+            ..super::BufferSlots::default()
+        };
+        let (mut open_every, mut open_quiet) = (Vec::new(), Vec::new());
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for round in 0..16 {
+            if round == 6 && keeps {
+                objects[2].leave(crate::memory::uploaded::Leave::ShaderWrites);
+            }
+            for _ in 0..48 {
+                let (slot, range) = recorded_slot(&copies, &mut state);
+                let shown = super::Shown::of(range.clone(), false);
+                every.put((slot, None), (shown, None), false);
+                if let Some(check) = quiet.check.as_deref_mut() {
+                    check.put(slot, range.clone());
+                }
+                quiet.put((slot, None), (super::Shown::of(range, true), None), false);
+            }
+            let asked_every = every.asking(keeps, &mut open_every);
+            let asked_quiet = quiet.asking(keeps, &mut open_quiet);
+            assert!(asked_every.fed.is_empty());
+            assert!(
+                !asked_quiet
+                    .spans
+                    .iter()
+                    .any(|(copy, _, _)| copy.is_fed() && !copy.has_object()),
+                "a fed copy with no object was joined"
+            );
+            assert_eq!(
+                asked_of(host, &asked_every),
+                asked_of(host, &asked_quiet),
+                "round {round}, ranges kept {keeps}"
+            );
+            let behind = objects_behind(&asked_every.spans);
+            assert_eq!(addresses(&open_every), behind, "round {round}");
+            assert_eq!(addresses(&open_quiet), behind, "round {round}");
+        }
+    }
+    assert_eq!(super::quiet_differed(), before);
 }

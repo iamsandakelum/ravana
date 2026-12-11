@@ -414,6 +414,27 @@ impl Object {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
+    /// An object of the class over the `length` bytes at `start` of the
+    /// write-combined heap, registered nowhere and with no copy, `open`
+    /// write locks open on it, for the tests.
+    #[cfg(test)]
+    pub(crate) fn tested(start: usize, length: usize, open: u32) -> Arc<Self> {
+        Arc::new(Self {
+            start,
+            length,
+            heap: Heap::WriteCombined,
+            borrowed: false,
+            left: AtomicU8::new(0),
+            open: AtomicU32::new(open),
+            events: AtomicU64::new(0),
+            hash: AtomicU64::new(0),
+            copy: Mutex::new(None),
+            parts: Mutex::new(Parts::default()),
+            stamp: AtomicU64::new(0),
+            closing: Mutex::new(false),
+        })
+    }
 }
 
 /// The objects by start; they never overlap.

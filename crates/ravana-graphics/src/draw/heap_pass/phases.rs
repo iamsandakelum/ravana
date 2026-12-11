@@ -4,18 +4,22 @@
 //! looks, of noting what they found, of joining it by copy, and of the
 //! passes whole; and, a pass looking by events, the slots the memory
 //! table's moves named and, with their check, the changes found that no
-//! event named, the first 32 said.
+//! event named, the first 32 said; then the milliseconds asking lists for
+//! what the passes in the call found, the slots looked at by what their
+//! views read, and the passes whose check of quiet passes found what they
+//! ask differ.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 /// The counts a pass's phases go to: the passes that looked, the slots
 /// they looked at and the nanoseconds of each phase and of the passes
-/// whole, by the places below.
-type Counts = [AtomicU64; 7];
+/// whole, the nanoseconds asking lists for what they found, and the slots
+/// looked at by what their views read, by the places below.
+type Counts = [AtomicU64; 12];
 
 /// What the passes took since the line last spoke.
-static COUNTS: Counts = [const { AtomicU64::new(0) }; 7];
+static COUNTS: Counts = [const { AtomicU64::new(0) }; 12];
 
 /// The place in [`Counts`] of the passes that looked.
 const PASSES: usize = 0;
@@ -38,6 +42,16 @@ const JOINING: usize = 5;
 
 /// The place in [`Counts`] of the nanoseconds of the passes whole.
 const WHOLE: usize = 6;
+
+/// The place in [`Counts`] of the nanoseconds asking lists for what the
+/// passes in the call found.
+const ASKING: usize = 7;
+
+/// The first of the four places in [`Counts`] of the slots looked at by
+/// what their views read: fed copies with no object, buffer objects'
+/// copies, ranges asked, and nothing, in the order of
+/// [`super::quiet::Shown::class`].
+const CLASSES: usize = 8;
 
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -123,8 +137,14 @@ impl Phases {
         self.end(LOOKING);
     }
 
-    /// Ends noting what they found.
-    pub(super) fn noted(&mut self) {
+    /// Ends noting what they found, the slots of each class `classes`
+    /// counted.
+    pub(super) fn noted(&mut self, classes: [u64; 4]) {
+        for (place, count) in (CLASSES..).zip(classes) {
+            if count != 0 {
+                self.counts[place].fetch_add(count, Ordering::Relaxed);
+            }
+        }
         self.end(NOTING);
     }
 
@@ -136,10 +156,16 @@ impl Phases {
     }
 }
 
+/// Counts the time since `began` asking a list for what a pass in the
+/// call found.
+pub(super) fn asked(began: Instant) {
+    COUNTS[ASKING].fetch_add(nanos(began.elapsed()), Ordering::Relaxed);
+}
+
 /// What the passes took since the line last spoke or a bench last asked,
 /// by the places of [`Counts`], taken.
 #[cfg(test)]
-pub(crate) fn taken() -> [u64; 7] {
+pub(crate) fn taken() -> [u64; 12] {
     COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed))
@@ -155,20 +181,37 @@ fn nanos(span: std::time::Duration) -> u64 {
 /// milliseconds a frame choosing them, looking, noting what they found,
 /// joining it by copy, and of the passes whole; the slots the moves named
 /// a frame, the changes no event named and the moves of the memory table's
-/// answers over all memory in the second; the whole, the slots and the
-/// moves over all memory handed to Ravana's panels too while one shows.
+/// answers over all memory in the second; the milliseconds a frame asking
+/// lists for what the passes in the call found, the slots looked at a
+/// frame by what their views read, and the passes in the second whose
+/// check found what they ask differ; the whole, the slots and the moves
+/// over all memory handed to Ravana's panels too while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and nanoseconds are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
     let frames = frames.max(1) as f64;
-    let [passes, slots, choosing, looking, noting, joining, whole] = COUNTS
+    let [
+        passes,
+        slots,
+        choosing,
+        looking,
+        noting,
+        joining,
+        whole,
+        asking,
+        quiet,
+        objects,
+        asked,
+        empty,
+    ] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let [named, unheard] = EVENTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
+    let differed = super::quiet::taken();
     let everywhere = crate::memory::table::moves_everywhere();
     crate::output::overlay::passes_second(
         whole as f64 / 1e6 / frames,
@@ -179,7 +222,8 @@ fn speak(frames: u64, _long: bool) {
         return;
     }
     let ms = |nanos: u64| format!("{:.2}", nanos as f64 / 1e6 / frames);
-    tracing::info!(target: "d3d12", passes, slots = format_args!("{:.0}", slots as f64 / frames), choose_ms = %ms(choosing), look_ms = %ms(looking), note_ms = %ms(noting), join_ms = %ms(joining), pass_ms = %ms(whole), named = format_args!("{:.0}", named as f64 / frames), unheard, moves_everywhere = everywhere, "the heap buffer passes a frame, on whichever thread ran them: the passes that looked, the slots they looked at, the milliseconds choosing them, looking, noting what they found and joining it by copy, and the passes whole; the slots the memory table's moves named a frame, the changes in the last second the check of the events found that no event named (RAVANA_PASS_EVENTS), and the moves of the memory table's answers over all memory in the last second, after each of which a pass by events looks at a sixteenth in turn");
+    let per = |count: u64| format!("{:.0}", count as f64 / frames);
+    tracing::info!(target: "d3d12", passes, slots = %per(slots), choose_ms = %ms(choosing), look_ms = %ms(looking), note_ms = %ms(noting), join_ms = %ms(joining), pass_ms = %ms(whole), named = %per(named), unheard, moves_everywhere = everywhere, ask_ms = %ms(asking), quiet = %per(quiet), objects = %per(objects), asked = %per(asked), nothing = %per(empty), quiet_differed = differed, "the heap buffer passes a frame, on whichever thread ran them: the passes that looked, the slots they looked at, the milliseconds choosing them, looking, noting what they found and joining it by copy, and the passes whole; the slots the memory table's moves named a frame, the changes in the last second the check of the events found that no event named (RAVANA_PASS_EVENTS), and the moves of the memory table's answers over all memory in the last second, after each of which a pass by events looks at a sixteenth in turn; the milliseconds asking lists for what the passes in the call found, the slots looked at by what their views read, fed copies with no object, buffer objects' copies, ranges asked and nothing (RAVANA_PASS_QUIET), and the passes in the last second whose check found what they ask differ (RAVANA_PASS_QUIET_CHECK)");
 }
 
 #[cfg(test)]
@@ -189,19 +233,31 @@ mod tests {
     use super::{Counts, Phases};
 
     /// A pass timed through its phases counts once, with the slots it
-    /// chose, its phases' times together within the pass's whole.
+    /// chose and those of each class it noted, its phases' times together
+    /// within the pass's whole.
     #[test]
     fn passes_are_timed_by_their_phases() {
-        static COUNTED: Counts = [const { AtomicU64::new(0) }; 7];
+        static COUNTED: Counts = [const { AtomicU64::new(0) }; 12];
         let mut phases = Phases::counted_in(&COUNTED);
         phases.chosen(42);
         phases.looked();
-        phases.noted();
+        phases.noted([5, 0, 7, 1]);
         phases.joined();
-        let [passes, slots, choosing, looking, noting, joining, whole] = COUNTED
+        let [
+            passes,
+            slots,
+            choosing,
+            looking,
+            noting,
+            joining,
+            whole,
+            asking,
+            classes @ ..,
+        ] = COUNTED
             .each_ref()
             .map(|count| count.load(Ordering::Relaxed));
-        assert_eq!((passes, slots), (1, 42));
+        assert_eq!((passes, slots, asking), (1, 42, 0));
+        assert_eq!(classes, [5, 0, 7, 1]);
         assert!(choosing + looking + noting + joining <= whole);
     }
 }

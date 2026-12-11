@@ -175,7 +175,10 @@ pub(super) fn begin(heap: &DescriptorHeap, turn: Turn, switches: PassSwitches) -
                 return super::known_spans(state, switches.keeps());
             }
             *newest = Some(turn.number);
-            super::find_spans(host, (state, heap), turn, switches, Some((host, held.0)))
+            let mut asked =
+                super::find_spans(host, (state, heap), turn, switches, Some((host, held.0)));
+            asked.objects = super::open_objects(state);
+            asked
         });
         drop(held);
         count(WORKED, nanos_since(began));

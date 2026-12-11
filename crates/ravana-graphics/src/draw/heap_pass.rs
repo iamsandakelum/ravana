@@ -20,7 +20,9 @@
 //! the list for every range it knows, joined by copy, to be brought up to
 //! date; `RAVANA_HEAP_SPREAD=0` looks at all of them every time, and
 //! `RAVANA_BUFFER_KEEP=1` keeps a slot's range while what it rests on
-//! stands. With `RAVANA_PASS_EVENTS`, on unless 0, it looks only at the
+//! stands; with `RAVANA_PASS_QUIET`, on unless 0, a slot reading a fed
+//! copy keeps only what asking a list for it does, `quiet`. With
+//! `RAVANA_PASS_EVENTS`, on unless 0, it looks only at the
 //! slots something named since its last pass: the title wrote them, or
 //! the memory table's answers moved over the memory their views read, a
 //! buffer object made or released among them; at all of them at the
@@ -42,7 +44,7 @@
 //! that fit 256 KiB, 512 a pass, and grow once there is room, and a cut's
 //! burst of due slots takes three times the pass's time and bytes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -50,6 +52,7 @@ use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Number, Rule};
 
+use self::quiet::Shown;
 use super::backlog::{Backlog, Batch, Census, Due, Print, Shadow, Verdict, serve};
 use super::footprints::{Footprints, Levels, Rule as Staleness};
 use super::stamps::{Stamps, Switches};
@@ -648,7 +651,7 @@ struct Again {
 struct Seen {
     /// Its number.
     slot: u32,
-    /// Its record words.
+    /// Its record words, those its view was read from.
     record: u64,
     /// What its range was found from, when it may be kept.
     looked: Option<keep::Looked>,
@@ -656,38 +659,55 @@ struct Seen {
     again: Again,
     /// The title memory its view looks up.
     memory: Option<(u64, u64)>,
-    /// The range found.
-    range: Option<Range>,
+    /// What its view reads, as the pass keeps it.
+    shown: Shown,
+    /// The range found, kept for the check of quiet passes alone.
+    full: Option<Range>,
 }
 
-/// What the buffer pass found of one slot: the range its view reads, and,
-/// while ranges are kept, what that range was found from.
+/// What a pass's looks read as it began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Looks {
+    /// Whether ranges are kept, the views then read from the records read
+    /// before.
+    keeps: bool,
+    /// The memory table's answers.
+    answers: u64,
+    /// Whether slots are kept by what asking a list for them does.
+    quiet: bool,
+    /// Whether every range found is kept beside for the check.
+    checks: bool,
+}
+
+/// What the buffer pass found of one slot: what its view reads, and,
+/// while ranges are kept, what that was found from.
 #[derive(Debug, Default)]
 struct SlotFound {
-    /// The copy and range of title memory its view reads.
-    range: Option<Range>,
+    /// What its view reads, as the pass keeps it.
+    shown: Shown,
     /// What its range was found from, while ranges are kept.
     looked: Option<keep::Looked>,
 }
 
-/// What the buffer pass found of each slot, by slot number: a slot's range
-/// and what it was found from lie side by side, so noting a slot touches
-/// one place in memory. Grows to the highest slot noted. Counts the slots
-/// with a range and those with what their range was found from.
+/// What the buffer pass found of each slot, by slot number: what a slot's
+/// view reads and what it was found from lie side by side, so noting a
+/// slot touches one place in memory. Grows to the highest slot noted.
+/// Counts the slots with a range found and those with what their range
+/// was found from.
 #[derive(Debug, Default)]
 struct Found {
     /// Each slot's findings, by slot number.
     slots: Vec<SlotFound>,
-    /// How many slots have a range.
+    /// How many slots have a range found.
     ranges: usize,
     /// How many slots have what their range was found from.
     looked: usize,
 }
 
 impl Found {
-    /// The range slot `slot` reads, when found.
-    fn range(&self, slot: u32) -> Option<&Range> {
-        self.slots.get(usize::try_from(slot).ok()?)?.range.as_ref()
+    /// What slot `slot`'s view reads, as kept; none past the slots noted.
+    fn shown(&self, slot: u32) -> Option<&Shown> {
+        Some(&self.slots.get(usize::try_from(slot).ok()?)?.shown)
     }
 
     /// What slot `slot`'s range was found from, when kept.
@@ -716,9 +736,9 @@ impl Found {
         self.looked = 0;
     }
 
-    /// The ranges found.
-    fn ranges(&self) -> impl Iterator<Item = &Range> {
-        self.slots.iter().filter_map(|found| found.range.as_ref())
+    /// The ranges asked.
+    fn asked(&self) -> impl Iterator<Item = &Range> {
+        self.slots.iter().filter_map(|found| found.shown.asked())
     }
 }
 
@@ -727,11 +747,15 @@ impl Found {
 /// them.
 #[derive(Debug, Default)]
 struct BufferSlots {
-    /// The copy and range of title memory each slot looked at reads, and,
-    /// while ranges are kept, what each range was found from.
+    /// What each slot looked at reads, and, while ranges are kept, what
+    /// each range was found from.
     found: Found,
-    /// While ranges are kept, the ranges joined by copy.
+    /// While ranges are kept, the ranges asked joined by copy.
     joined: Option<keep::Joined>,
+    /// The buffer objects' copies the slots read, counted.
+    objects: quiet::Objects,
+    /// With the check of quiet passes, every range found joined beside.
+    check: Option<Box<quiet::Check>>,
     /// The slots whose views read other memory than when last found, with
     /// that memory, in the order found, for the heap's slots by memory;
     /// kept only while the pass looks by events.
@@ -739,54 +763,85 @@ struct BufferSlots {
 }
 
 impl BufferSlots {
-    /// Notes that slot `slot` reads `range`, its view reading the title
+    /// Notes that slot `slot` shows `shown`, its view reading the title
     /// memory `memory`, `(start, bytes)`, from the record and rest `looked`
-    /// when it may be kept: the joined ranges kept in step, and, while the
-    /// pass looks by events, `indexed`, the slot listed to be kept by the
-    /// memory its view reads, unless what it was last found from read that
-    /// memory, by which it was kept then.
+    /// when it may be kept: the joined ranges and the objects' copies kept
+    /// in step, and, while the pass looks by events, `indexed`, the slot
+    /// listed to be kept by the memory its view reads, unless what it was
+    /// last found from read that memory, by which it was kept then.
     fn put(
         &mut self,
         (slot, memory): (u32, Option<(u64, u64)>),
-        (range, looked): (Option<Range>, Option<keep::Looked>),
+        (shown, looked): (Shown, Option<keep::Looked>),
         indexed: bool,
     ) {
-        let Some(place) = self.found.place(slot) else {
+        let Self {
+            found,
+            joined,
+            objects,
+            unplaced,
+            ..
+        } = self;
+        let Some(place) = found.place(slot) else {
             return;
         };
-        let old = std::mem::replace(&mut place.range, range);
+        let old = std::mem::replace(&mut place.shown, shown);
         let before = std::mem::replace(&mut place.looked, looked);
-        let now = (place.range.is_some(), place.looked.is_some());
-        if let Some(joined) = self.joined.as_mut() {
-            let new = place.range.as_ref();
-            if !keep::same_range(old.as_ref(), new) {
-                if let Some(old) = &old {
-                    joined.take(old);
+        let new = &place.shown;
+        let now = (!new.is_nothing(), place.looked.is_some());
+        if !quiet::same_shown(&old, new) {
+            if let Some(joined) = joined.as_mut() {
+                if let Some(range) = old.asked() {
+                    joined.take(range);
                 }
-                if let Some(new) = new {
-                    joined.add(new);
+                if let Some(range) = new.asked() {
+                    joined.add(range);
                 }
             }
+            objects.swap(&old, new);
         }
-        let found = &mut self.found;
-        found.ranges = found.ranges + usize::from(now.0) - usize::from(old.is_some());
+        found.ranges = found.ranges + usize::from(now.0) - usize::from(!old.is_nothing());
         found.looked = found.looked + usize::from(now.1) - usize::from(before.is_some());
         if indexed && before.is_none_or(|before| Some(before.memory) != memory) {
-            self.unplaced.push((slot, memory));
+            unplaced.push((slot, memory));
         }
     }
 
-    /// The ranges joined by copy, kept in step while `keeps`, else joined
-    /// afresh.
+    /// The ranges asked joined by copy, kept in step while `keeps`, else
+    /// joined afresh.
     fn spans(&mut self, keeps: bool) -> Vec<Range> {
         if !keeps {
             self.joined = None;
             self.found.clear_looked();
-            return spans_of(self.found.ranges());
+            return spans_of(self.found.asked());
         }
         self.joined
-            .get_or_insert_with(|| keep::Joined::of(self.found.ranges()))
+            .get_or_insert_with(|| keep::Joined::of(self.found.asked()))
             .spans()
+    }
+
+    /// What a pass asks once its slots are noted: the ranges asked joined
+    /// by copy, as [`BufferSlots::spans`] joins them while `keeps` or not,
+    /// and the buffer objects' copies counted; `open`, the objects of the
+    /// class behind them, brought up to date, as [`quiet::behind`] says,
+    /// and, with the check, what the two ask compared with what joining
+    /// every range asks. The objects are left to a job to fill.
+    fn asking(
+        &mut self,
+        keeps: bool,
+        open: &mut Vec<Arc<crate::memory::uploaded::Object>>,
+    ) -> Asked {
+        let spans = self.spans(keeps);
+        let fed = self.objects.copies();
+        quiet::behind(open, (&spans, &fed), self.objects.take_moved());
+        if let Some(check) = self.check.as_deref() {
+            quiet::checked(check.compare((&spans, &fed), open));
+        }
+        Asked {
+            spans,
+            fed,
+            objects: Vec::new(),
+        }
     }
 }
 
@@ -1327,8 +1382,10 @@ pub fn slot_made_with(
 /// buffer or an exact copy of its own bytes where it starts on no element
 /// of that copy, unless it keeps its range with `RAVANA_BUFFER_KEEP=1`;
 /// then every range known, joined by copy and cut to the copy's end, asked
-/// of the list to be brought up to date at submission; the buffer objects
-/// behind the joined copies noted once each, by a set of their addresses.
+/// of the list to be brought up to date at submission, and the open write
+/// locks of the buffer objects' copies kept apart noted as asking theirs
+/// would note them, timed; the buffer objects behind the joined copies
+/// noted once each, by a set of their addresses.
 /// Unless `RAVANA_BUFFER_PASS_JOB=0`, the slots are looked at by a job on
 /// a helper, the list going on, and the ranges are asked of it as its
 /// submission is prepared, at the place among its steps where the pass
@@ -1356,12 +1413,25 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         .and_then(|held| crate::host::made().map(|made| (made, held.0)));
     let asked = find_spans(host, (state, heap), turn, switches, spread);
     drop(held);
+    ask_of(list, &asked);
+    true
+}
+
+/// Asks `list` for what a buffer pass found, `asked`, timed for the passes'
+/// line: each span brought up to date at submission, and the buffer object
+/// behind each fed copy kept apart noted while a write lock on it is open,
+/// as asking a range of it would note it.
+fn ask_of(list: &mut HostList, asked: &Asked) {
+    let began = Instant::now();
     for (copy, from, to) in &asked.spans {
         if to > from {
             list.refresh(copy, *from, to - from);
         }
     }
-    true
+    for copy in &asked.fed {
+        list.note_fed(copy);
+    }
+    phases::asked(began);
 }
 
 /// Which buffer slots a pass looks at: all of them, or the part of a
@@ -1393,20 +1463,29 @@ fn pass_turn(state: &HeapState, frame: u64) -> Option<Turn> {
 }
 
 /// What the buffer passes of the heap keeping `state` know now, as a pass
-/// would ask it, without a look: the ranges joined by copy, kept in step
-/// when `keeps`, and the objects behind them the last pass found.
+/// would ask it, without a look: the ranges asked joined by copy, kept in
+/// step when `keeps`, the buffer objects' copies kept apart, and the
+/// objects behind them the last pass found.
 fn known_spans(state: &HeapState, keeps: bool) -> Asked {
-    let spans = state
-        .buffers
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .spans(keeps);
-    let objects = state
+    let (spans, fed) = {
+        let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        (buffers.spans(keeps), buffers.objects.copies())
+    };
+    Asked {
+        spans,
+        fed,
+        objects: open_objects(state),
+    }
+}
+
+/// The buffer objects of the class the last buffer pass over the heap
+/// keeping `state` found behind the copies it asks of.
+fn open_objects(state: &HeapState) -> Vec<Arc<crate::memory::uploaded::Object>> {
+    state
         .open_objects
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    Asked { spans, objects }
+        .clone()
 }
 
 /// A switch a buffer pass reads and the check beside it, as read.
@@ -1433,6 +1512,10 @@ pub struct PassSwitches {
     /// then kept by the memory their views read, and checks the events with
     /// a sixteenth in turn, `RAVANA_PASS_EVENTS_CHECK`.
     events: Checked,
+    /// Whether the pass keeps slots by what asking a list for them does,
+    /// `RAVANA_PASS_QUIET`, and every range beside for its check,
+    /// `RAVANA_PASS_QUIET_CHECK`.
+    quiet: Checked,
 }
 
 impl PassSwitches {
@@ -1451,6 +1534,10 @@ impl PassSwitches {
                 on: by_events(),
                 checks: events_checked(),
             },
+            quiet: Checked {
+                on: quiet::on(),
+                checks: quiet::checks(),
+            },
         }
     }
 
@@ -1460,15 +1547,19 @@ impl PassSwitches {
     }
 }
 
-/// What a buffer pass found: each copy's span the slots' ranges join into,
-/// to be asked of a list, and the buffer objects of the class behind those
-/// copies.
+/// What a buffer pass found: each copy's span the slots' ranges asked
+/// join into, to be asked of a list, the buffer objects' copies kept
+/// apart, whose objects a list notes under an open write lock as asking a
+/// range of them would, and the buffer objects of the class behind them.
 #[derive(Debug, Default)]
 pub struct Asked {
     /// The spans, each a copy with the lowest title address asked and the
     /// highest end.
     pub spans: Vec<(Arc<TitleCopy>, u64, u64)>,
-    /// The buffer objects of the class behind them, once each.
+    /// The buffer objects' copies kept apart, fed on the card.
+    pub fed: Vec<Arc<TitleCopy>>,
+    /// The buffer objects of the class behind them, once each; filled only
+    /// for a pass run as a job.
     pub objects: Vec<Arc<crate::memory::uploaded::Object>>,
 }
 
@@ -1479,44 +1570,67 @@ const SPREAD_LOOKS: usize = 1024;
 /// The slots a range of looks spread over the helpers holds.
 const LOOKS_A_RANGE: usize = 256;
 
+/// The record words of slot `slot` of `heap`, `g` above `i`; 0 for none.
+fn record_of(heap: &DescriptorHeap, slot: u32) -> u64 {
+    heap.handle(slot)
+        .and_then(|handle| unsafe { record::read(handle, VIEW_TAG) })
+        .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i))
+}
+
 /// What the buffer pass finds of slot `slot` of `heap` on `host`, its
-/// record words `record` read before, kept ranges found again for `again`:
-/// its view, decoded from the record words when ranges are kept (`keeps`)
-/// or read from the slot otherwise, the title memory it reads, the copy
-/// and bytes its slot shows, and what finding it rested on, the memory
-/// table's `answers` read before, when its range may be kept.
+/// record words `record` read before, kept ranges found again for `again`,
+/// with what its `looks` read as the pass began: its view, decoded from
+/// the record words when ranges are kept or read from the slot otherwise,
+/// with the words it was read from, the title memory it reads, what its
+/// slot shows, kept by what asking a list for it does while slots are
+/// kept so, with the whole range beside for the check, and what finding it
+/// rested on, the memory table's answers read before, when its range may
+/// be kept.
 fn seen_of(
     host: &Host,
     heap: &DescriptorHeap,
     (slot, record, again): (u32, u64, Again),
-    (keeps, answers): (bool, u64),
+    looks: Looks,
 ) -> Seen {
-    let view = match (keeps, record) {
-        (false, _) => heap
+    let (view, record) = if looks.keeps {
+        let view = if record == 0 {
+            None
+        } else {
+            keep::view_of(record)
+        };
+        (view, record)
+    } else {
+        let read = heap
             .handle(slot)
-            .and_then(|handle| unsafe { view_at(handle) }),
-        (true, 0) => None,
-        (true, _) => keep::view_of(record),
+            .and_then(|handle| unsafe { record::read(handle, VIEW_TAG) });
+        let view = read.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
+        (
+            view,
+            read.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i)),
+        )
     };
     let memory = view.as_ref().and_then(buffer_memory);
-    let rests = memory.and_then(|memory| keep::rests_of(memory, answers));
+    let rests = memory.and_then(|memory| keep::rests_of(memory, looks.answers));
     let shown = view.as_ref().and_then(|view| shown_range(host, view));
     let settled = shown.as_ref().is_some_and(|(_, settled)| *settled);
     let looked = rests
         .zip(memory)
-        .filter(|_| keeps && record != 0 && settled)
+        .filter(|_| looks.keeps && record != 0 && settled)
         .map(|(rests, memory)| keep::Looked {
             record,
             rests,
             memory,
         });
+    let range = shown.map(|(range, _)| range);
+    let full = range.as_ref().filter(|_| looks.checks).cloned();
     Seen {
         slot,
         record,
         looked,
         again,
         memory,
-        range: shown.map(|(range, _)| range),
+        shown: Shown::of(range, looks.quiet),
+        full,
     }
 }
 
@@ -1527,7 +1641,7 @@ fn seen_spread(
     host: &'static Host,
     object: usize,
     todo: Vec<(u32, u64, Again)>,
-    looks: (bool, u64),
+    looks: Looks,
 ) -> Vec<Seen> {
     let count = todo.len();
     let todo = Arc::new(todo);
@@ -1608,12 +1722,17 @@ fn chosen_slots(state: &HeapState, turn: Turn, events: Checked) -> (Vec<u32>, Ve
 
 /// The looks of a buffer pass over `heap` on `host`, which keeps `state`,
 /// in its `turn` with the `switches` read as it began: the slots chosen
-/// for it, [`chosen_slots`], found, or kept, their ranges joined by copy;
-/// the objects behind the joined copies kept for the lists noting open
-/// ones. The looks of 1,024 slots or more are spread over the
-/// helpers free to help when the pass runs as a job, `spread` then giving
-/// the host and the heap object the job holds. Its phases are timed for
-/// their line. What it found, to be asked of a list.
+/// for it, [`chosen_slots`], found, or kept, each kept by what asking a
+/// list for it does while the switch says so, the ranges asked joined by
+/// copy and the buffer objects' copies counted; the objects behind those
+/// copies kept for the lists noting open ones, made again only when the
+/// copies moved. With the check, every range is kept and joined beside,
+/// and what the two ask compared. The looks of 1,024 slots or more are
+/// spread over the helpers free to help when the pass runs as a job,
+/// `spread` then giving the host and the heap object the job holds. Its
+/// phases, and the slots it looked at by what their views read, are
+/// counted for their line. What it found, to be asked of a list; the
+/// objects are left to a job to fill.
 fn find_spans(
     host: &Host,
     (state, heap): (&HeapState, &DescriptorHeap),
@@ -1623,27 +1742,38 @@ fn find_spans(
 ) -> Asked {
     let mut phases = phases::Phases::begin();
     let (look, swept) = chosen_slots(state, turn, switches.events);
-    let keeps = switches.keeps();
-    let answers = crate::memory::table::answers();
+    let looks = Looks {
+        keeps: switches.keeps(),
+        answers: crate::memory::table::answers(),
+        quiet: switches.quiet.on,
+        checks: switches.quiet.checks,
+    };
     let todo = to_find(state, heap, (look, &swept), switches);
     phases.chosen(todo.len());
     let found: Vec<Seen> = match spread {
         Some((host, object)) if todo.len() >= SPREAD_LOOKS => {
-            seen_spread(host, object, todo, (keeps, answers))
+            seen_spread(host, object, todo, looks)
         }
         _ => todo
             .into_iter()
-            .map(|item| seen_of(host, heap, item, (keeps, answers)))
+            .map(|item| seen_of(host, heap, item, looks))
             .collect(),
     };
     phases.looked();
     let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+    if looks.checks && buffers.check.is_none() {
+        let after = buffers.found.ranges != 0;
+        buffers.check = Some(Box::new(quiet::Check::begun(after)));
+    }
+    let mut classes = [0_u64; 4];
     for seen in found {
-        let range = seen
-            .range
-            .filter(|_| state.buffer_slots.is_marked(seen.slot));
+        let (shown, full) = if state.buffer_slots.is_marked(seen.slot) {
+            (seen.shown, seen.full)
+        } else {
+            (Shown::Nothing, None)
+        };
         let checked = seen.again != Again::default();
-        let differs = checked && !keep::same_range(buffers.found.range(seen.slot), range.as_ref());
+        let differs = checked && !quiet::same_kept(buffers.found.shown(seen.slot), &shown);
         if seen.again.keep && differs {
             keep::differed(
                 seen.slot,
@@ -1657,34 +1787,32 @@ fn find_spans(
         if seen.again.swept && differs {
             phases::unheard(seen.slot);
         }
-        let looked = seen.looked.filter(|_| range.is_some());
+        let looked = seen.looked.filter(|_| !shown.is_nothing());
+        if let Some(count) = classes.get_mut(shown.class()) {
+            *count += 1;
+        }
+        if let Some(check) = buffers.check.as_deref_mut() {
+            check.put(seen.slot, full);
+        }
         buffers.put(
             (seen.slot, seen.memory),
-            (range, looked),
+            (shown, looked),
             switches.events.on,
         );
     }
-    phases.noted();
-    let spans = buffers.spans(keeps);
+    phases.noted(classes);
+    let asked = buffers.asking(
+        looks.keeps,
+        &mut state
+            .open_objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
     let unplaced = std::mem::take(&mut buffers.unplaced);
     drop(buffers);
     state.placing.hand(unplaced);
-    let mut objects: Vec<Arc<crate::memory::uploaded::Object>> = Vec::new();
-    let mut seen: HashSet<usize> = HashSet::new();
-    for (copy, _, _) in &spans {
-        if let Some(object) = copy.object().filter(|object| object.in_class())
-            && seen.insert(Arc::as_ptr(&object).addr())
-        {
-            objects.push(object);
-        }
-    }
-    state
-        .open_objects
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone_from(&objects);
     phases.joined();
-    Asked { spans, objects }
+    asked
 }
 
 /// The slots of `look` the buffer pass over `heap` finds the ranges of
@@ -1722,10 +1850,7 @@ fn to_find(
     let mut todo = Vec::with_capacity(look.len());
     let (mut kept, mut found) = (0, 0);
     for slot in look {
-        let record = heap
-            .handle(slot)
-            .and_then(|handle| unsafe { record::read(handle, VIEW_TAG) })
-            .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+        let record = record_of(heap, slot);
         let standing = buffers
             .found
             .looked(slot)
@@ -2220,6 +2345,7 @@ mod by_memory;
 mod job;
 mod keep;
 mod phases;
+mod quiet;
 
 pub use job::Coming;
 
@@ -2231,6 +2357,8 @@ pub(crate) use keep::{TESTED as KEEP_TESTED, counted as kept_counted};
 pub(crate) use phases::events_counted;
 #[cfg(test)]
 pub(crate) use phases::taken as phases_taken;
+#[cfg(test)]
+pub(crate) use quiet::{TESTED as QUIET_TESTED, differed_here as quiet_differed};
 
 #[cfg(test)]
 mod tests;

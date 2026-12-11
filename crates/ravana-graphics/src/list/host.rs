@@ -1740,6 +1740,14 @@ impl HostList {
         &self.open_uses
     }
 
+    /// Notes the buffer object behind the fed copy `copy` among the objects
+    /// its commands read under an open write lock, when such a lock is open
+    /// now, once: as [`HostList::refresh`] of any range of it notes it,
+    /// asking nothing to be brought up.
+    pub fn note_fed(&mut self, copy: &memory::copy::Copy) {
+        fed_use(&mut self.open_uses, copy);
+    }
+
     /// Notes that its commands read the buffer object `object` while a
     /// write lock on it is open, once: its bytes as they are at the
     /// submission go up ahead of it.
@@ -1771,7 +1779,8 @@ impl HostList {
     /// prepared and before anything reads its steps: the ranges asked at
     /// the place among its steps where the pass began, as
     /// [`HostList::refresh`] asks them, those of the fed heap noting their
-    /// open objects instead, and the open buffer objects behind them noted.
+    /// open objects instead, as do the fed copies of buffer objects found
+    /// beside them, and the open buffer objects behind them noted.
     /// Refreshes asked after this join no step asked before. Nothing when no
     /// pass was begun.
     pub fn take_pass_finds(&mut self) {
@@ -1786,6 +1795,9 @@ impl HostList {
                 if to > from && !fed_use(&mut self.open_uses, copy) {
                     found.push(refresh_step(copy, (*from, to - from)));
                 }
+            }
+            for copy in &asked.fed {
+                fed_use(&mut self.open_uses, copy);
             }
             for object in asked.objects {
                 if object.in_class() && object.lock_open() {

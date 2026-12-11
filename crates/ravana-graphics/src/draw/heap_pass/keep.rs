@@ -272,7 +272,7 @@ pub(super) struct Joined {
 }
 
 /// Where `range` ends, cut to its copy's end.
-fn end_of((copy, address, bytes): &Range) -> u64 {
+pub(super) fn end_of((copy, address, bytes): &Range) -> u64 {
     let (start, length) = copy.range();
     address.saturating_add(*bytes).min(start + length)
 }

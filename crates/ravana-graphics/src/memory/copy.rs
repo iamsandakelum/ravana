@@ -1065,6 +1065,12 @@ impl Copy {
         self.object.as_ref().and_then(Weak::upgrade)
     }
 
+    /// Whether it was made the copy of a buffer object, registered still
+    /// or not: fixed when it is made, as whether it is fed is.
+    pub const fn has_object(&self) -> bool {
+        self.object.is_some()
+    }
+
     /// The title's graphics heap of `length` bytes from `start` fed on the
     /// card in `buffer`, a buffer of the card's own memory shaders bind,
     /// `super::feed`; `myself` is the reference it will be shared by. Its
