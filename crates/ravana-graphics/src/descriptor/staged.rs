@@ -630,7 +630,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// How many kinds of count the line takes.
-const KINDS: usize = 21;
+const KINDS: usize = 22;
 
 /// Views made, found, ended, found standing no more, checked and found by a
 /// check to differ, since the line, by [`MADE`], [`FOUND`], [`ENDED`],
@@ -715,6 +715,10 @@ const FROM_SLOTS: usize = 19;
 /// Where [`COUNTS`] counts staged slots a list found readied whose
 /// readying again asked something new, `RAVANA_STAGED_SEEN_CHECK`.
 const SLOTS_DIFFERED: usize = 20;
+
+/// Where [`COUNTS`] counts views a list asked for that found no free slot
+/// to be made into, every slot of the region standing or waiting.
+const REFUSED: usize = 21;
 
 /// Counts a staged slot a list readied from the view made into it.
 pub fn readied_from_slot() {
@@ -1034,7 +1038,10 @@ impl Region {
             }
         };
         self.end(stale, End::Stale);
-        let slot = self.take_free()?;
+        let Some(slot) = self.take_free() else {
+            count(REFUSED);
+            return None;
+        };
         let Some((held, true, span, view)) = make(slot) else {
             locked(&self.slots.free).given.push(slot);
             return None;
@@ -1299,7 +1306,7 @@ fn speak(frames: u64, _long: bool) {
         ("holding", ENDED_HOLDING),
         ("raced", ENDED_RACED),
     ]);
-    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), from_slots = per(counts[FROM_SLOTS]), slots_differed = counts[SLOTS_DIFFERED], by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), seen = crate::draw::seen::on(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, the records readied from their staged views, the staged slots lists readied from the views made into them, and those a check found readied with work left in the second (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY, RAVANA_STAGED_SEEN, RAVANA_STAGED_SEEN_CHECK)");
+    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), from_slots = per(counts[FROM_SLOTS]), slots_differed = counts[SLOTS_DIFFERED], refused = per(counts[REFUSED]), by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), seen = crate::draw::seen::on(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, the records readied from their staged views, the staged slots lists readied from the views made into them, those a check found readied with work left in the second, and the views asked for that found no free slot, every slot of their region standing or waiting (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY, RAVANA_STAGED_SEEN, RAVANA_STAGED_SEEN_CHECK)");
 }
 
 #[cfg(test)]
