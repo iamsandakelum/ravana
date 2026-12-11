@@ -8,7 +8,10 @@
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
-use super::{Handing, Up, joins, pass, promise, runs, send, send_in, waited};
+use super::{
+    Handing, Lane, Up, begin_fed, bucket, bucket_top, finished_on, joins, pass, percentile,
+    promise, put_fed, runs, send, send_in, sent_on, tell, waited, waited_on,
+};
 use crate::memory::arena::{Arenas, Piece, Want};
 use crate::memory::factory::{Buffer, Kind, make};
 
@@ -151,7 +154,8 @@ fn sends_keep_what_they_write_until_they_have_run() {
         return;
     };
     let held = |raw: usize| {
-        super::HELD
+        super::track(Lane::Shared)
+            .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
@@ -213,7 +217,8 @@ fn a_send_keeps_each_buffer_it_writes_once() {
         return;
     };
     let held = |raw: usize| {
-        super::HELD
+        super::track(Lane::Shared)
+            .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
@@ -338,7 +343,7 @@ fn only_the_copy_queue_s_device_waits_for_it() {
 fn promises_go_to_the_next_pass() {
     let mut handing = Handing {
         last: 7,
-        promised: None,
+        ..Handing::new()
     };
     assert_eq!(handing.begin(), (8, false));
     assert_eq!(handing.promise(), 9);
@@ -434,6 +439,53 @@ fn lists_wait_on_the_card_for_a_promised_pass() {
     assert!(super::finished() >= owed);
 }
 
+/// A run's lists wait for the pass of the fed heap's lane promised to their
+/// own submission: promised the next pass, which begins with that value,
+/// then the next submission promised the pass after, the host's queue
+/// queueing the first's lists is told to wait for the first value, not the
+/// later one every pass so far would give; the later is told after, and a
+/// need below what a queue was told puts no wait. The lanes are told
+/// apart.
+#[test]
+fn each_submission_waits_for_its_own_fed_pass() {
+    let mut handing = Handing::new();
+    let first = handing.promise();
+    assert_eq!(handing.begin(), (first, true));
+    let second = handing.promise();
+    assert!(second > first);
+    let mut told = [0, 0];
+    assert!(tell(&mut told, Lane::Fed, first));
+    assert_eq!(told, [0, first]);
+    assert!(tell(&mut told, Lane::Shared, 3));
+    assert!(tell(&mut told, Lane::Fed, second));
+    assert!(!tell(&mut told, Lane::Fed, first));
+    assert!(!tell(&mut told, Lane::Fed, second));
+    assert_eq!(told, [3, second]);
+}
+
+/// The times from a promise to its pass's signal fall in buckets of a
+/// microsecond each to 4, then four a doubling, each bucket's top above
+/// every time in it and at or below the next's first; the share of times
+/// below a bound is read from the buckets' tops.
+#[test]
+fn promise_times_fall_in_quarter_doublings() {
+    for micros in (0..5_000).chain([65_535, 1 << 20, u64::MAX]) {
+        let at = bucket(micros);
+        assert!(
+            micros < bucket_top(at) || at == super::BUCKETS - 1,
+            "{micros}"
+        );
+        assert!(at == 0 || micros >= bucket_top(at - 1), "{micros}");
+    }
+    let mut times = [0_u64; super::BUCKETS];
+    times[bucket(900)] += 98;
+    times[bucket(30_000)] += 2;
+    assert_eq!(percentile(&times, 50), bucket_top(bucket(900)));
+    assert_eq!(percentile(&times, 98), bucket_top(bucket(900)));
+    assert_eq!(percentile(&times, 99), bucket_top(bucket(30_000)));
+    assert_eq!(percentile(&[0; super::BUCKETS], 50), 0);
+}
+
 /// The test of sends that overlap, touch and come out of order, run in a
 /// process of its own with the copy queue's runs planned over maps.
 const ORDER_GIVEN: &str =
@@ -457,6 +509,28 @@ fn sends_planned_over_maps_leave_the_same_bytes() {
 /// list.
 #[test]
 fn sends_leave_on_the_card_the_bytes_the_order_given_leaves() {
+    order_given(Lane::Shared);
+}
+
+/// [`sends_leave_on_the_card_the_bytes_the_order_given_leaves`] with the
+/// sends made as passes of the fed heap's lane, each begun and put in turn.
+#[test]
+fn fed_passes_leave_on_the_card_the_bytes_the_order_given_leaves() {
+    order_given(Lane::Fed);
+}
+
+/// A send of `ups` on `host` in `lane`: a send of the shared lane, or a
+/// pass of the fed heap's begun and put at once; its value.
+fn send_on(host: &crate::host::Host, lane: Lane, ups: &[Up<'_>]) -> Option<u64> {
+    match lane {
+        Lane::Shared => send(host, ups, Vec::new()),
+        Lane::Fed => put_fed(host, begin_fed(host)?, ups, Vec::new()),
+    }
+}
+
+/// The body of [`sends_leave_on_the_card_the_bytes_the_order_given_leaves`],
+/// its sends made in `lane`.
+fn order_given(lane: Lane) {
     let _turn = crate::tests::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -508,7 +582,7 @@ fn sends_leave_on_the_card_the_bytes_the_order_given_leaves() {
             .collect();
         let planned = planned_runs(&ups);
         runs_seen = runs_seen.max(planned);
-        let value = send(host, &ups, Vec::new()).unwrap();
+        let value = send_on(host, lane, &ups).unwrap();
         let wanted_calls = if one_list { 1 } else { planned };
         assert_eq!(
             super::LAST_CALLS.get(),
@@ -519,7 +593,7 @@ fn sends_leave_on_the_card_the_bytes_the_order_given_leaves() {
             assert!(value > before, "round {round}");
         }
         sent_before = Some(value);
-        assert!(super::sent() >= value);
+        assert!(sent_on(lane) >= value);
         pieces.extend(copies.into_iter().map(|(.., piece)| piece));
         let mut list = crate::list::host::HostList::fresh(host).unwrap();
         unsafe {
@@ -529,8 +603,8 @@ fn sends_leave_on_the_card_the_bytes_the_order_given_leaves() {
         assert!(list.close().is_ok());
         assert!(host.run_now(&[list.command_list()]).is_ok());
         list.recycle();
-        assert!(waited() >= value, "round {round}");
-        assert!(super::finished() >= value, "round {round}");
+        assert!(waited_on(lane) >= value, "round {round}");
+        assert!(finished_on(lane) >= value, "round {round}");
         let read = unsafe {
             std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(back.cpu), size)
         };
