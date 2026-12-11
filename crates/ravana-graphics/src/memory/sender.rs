@@ -22,7 +22,10 @@
 //! the buffer objects' uploads still going every two milliseconds, and its
 //! passes send every copy, holding no small write for the next submission.
 //! Such a pass never waits for the fed heap's turn of sends: it leaves the
-//! copies to a submission's send that wants the turn or has it.
+//! copies to a submission's send that wants the turn or has it. It takes
+//! at most 1,024 copies or 4 MiB, so a submission's send never waits out a
+//! long one, and goes again at once where 256 copies or a mebibyte are
+//! left.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -57,6 +60,9 @@ static STARTED: OnceLock<bool> = OnceLock::new();
 
 /// The sender's passes that sent anything since the last ask.
 static PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// The microseconds the sender's passes took since the last ask.
+static PASS_MICROS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a submission asked the sender for a pass since its last.
 static ASKED: Mutex<bool> = Mutex::new(false);
@@ -199,8 +205,9 @@ pub fn pass(host: &Host) {
 /// the fed heap's copies waiting now sent up on the copy queue, each
 /// memory's in its turn, and when it does all of the sending, `aside`, the
 /// uploads and the allotments' bytes too, in one pass of the copy queue's;
-/// counted when any sent anything.
+/// timed, and counted when any sent anything.
 fn pass_as(host: &Host, aside: bool, objects: bool) {
+    let began = Instant::now();
     let went = if aside {
         let mut went = false;
         copy_queue::pass(host, |pass| {
@@ -215,6 +222,10 @@ fn pass_as(host: &Host, aside: bool, objects: bool) {
         let fed = super::feed::send_early(host);
         objects || fed
     };
+    PASS_MICROS.fetch_add(
+        u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     if went {
         PASSES.fetch_add(1, Ordering::Relaxed);
     }
@@ -223,4 +234,9 @@ fn pass_as(host: &Host, aside: bool, objects: bool) {
 /// The sender's passes that sent anything since the last ask, taken.
 pub fn passes_taken() -> u64 {
     PASSES.swap(0, Ordering::Relaxed)
+}
+
+/// The microseconds the sender's passes took since the last ask, taken.
+pub fn pass_micros_taken() -> u64 {
+    PASS_MICROS.swap(0, Ordering::Relaxed)
 }

@@ -222,6 +222,64 @@ fn the_sender_is_rung_once_enough_copies_wait() {
     assert!(!feed.bell());
 }
 
+/// A sender pass that keeps up with the cuts takes at most 1,024 copies or
+/// 4 MiB of them, its first copy whatever its size.
+#[test]
+fn a_keeping_pass_takes_at_most_its_share() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut memory = Want {
+        length: 16 << 20,
+        own: false,
+    }
+    .make(host);
+    if memory.is_none() {
+        return;
+    }
+    let mut feed = Feed {
+        heap: None,
+        queued: Vec::new(),
+        arenas: Arenas::new(),
+        cards_own: Vec::new(),
+        next: 0,
+        front: 0,
+        waiting: 0,
+        scratch: Scratch::new(),
+        held: Vec::new(),
+        smalls: 0,
+        backlog: (0, 0),
+        rung: false,
+    };
+    let start = 0x1000_usize;
+    let mut cut = |feed: &mut Feed, at: usize, length: usize| {
+        let range = (start + at, start + at + length);
+        if let Err(want) = feed.cut(start, range, &mut memory) {
+            assert!(feed.cut(start, range, &mut want.make(host)).is_ok());
+        }
+    };
+    for piece in 0..1_100 {
+        cut(&mut feed, piece * 4096, 16);
+    }
+    assert_eq!(feed.capped_until(), 1_024);
+    assert_eq!(feed.take_before(1_024).len(), 1_024);
+    assert_eq!(feed.capped_until(), feed.next);
+    let until = feed.next;
+    assert_eq!(feed.take_before(until).len(), 76);
+    for piece in 0..3 {
+        cut(&mut feed, piece << 21, 2 << 20);
+    }
+    assert_eq!(feed.capped_until(), until + 2);
+    let until = feed.next;
+    assert_eq!(feed.take_before(until).len(), 3);
+    cut(&mut feed, 0, 8 << 20);
+    cut(&mut feed, 8 << 20, 16);
+    assert_eq!(feed.capped_until(), until + 1);
+}
+
 /// A sender pass that keeps up with the cuts never waits for the turn of
 /// sends: while another send has it, the pass sends nothing at once, and
 /// while a submission's send wants it, the pass leaves the copies queued.
