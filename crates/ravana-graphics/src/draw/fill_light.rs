@@ -92,29 +92,41 @@
 //! given. Where the game gives it none of the picture's size, a texture of
 //! one texel in its place, as in the opening's rooms and at times in the
 //! open, they read the depth the opaque surfaces' reflection pre-pass, the
-//! fifth program followed, read, kept by a pass right after that program
-//! while the game has the depth ready for that program's read
-//! (`RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`). At 0 they read, as before, a
-//! view of the depth in the frame's table that the miss program does not
-//! read and nothing readies for a read at its turn; with that, the
-//! opening's rooms showed the game's sky on their glossy floors, tables and
-//! counters.
+//! fifth program followed, read, kept by a pass right after that program,
+//! at the game's own read of it (`RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`). The
+//! kept depth counts only once its pass is recorded, a buffer for each size
+//! it is kept at, and only within two frames begun of the one it was kept
+//! in, so a frame whose pre-pass was not kept soon reads the frame's table
+//! again. At 0 they read, as before, a view of the depth in the frame's
+//! table, one the miss program does not read itself; while they read it,
+//! the opening's rooms showed the game's sky on their glossy floors, tables
+//! and counters, as the passes leave the misses' sky wherever the depth
+//! they read shows nothing. That this view shows nothing at the miss
+//! program's turn is inferred, not measured.
 //!
 //! The sixth program followed is the last pass over the light the game
 //! draws transparent surfaces and particles with, a volume of the view its
 //! rays gather where structures are built: without them every ray finds
 //! nothing and takes the sky's light, a cell under a roof as one in the
 //! open, and the dust drifting in a room glints white against its ceiling.
-//! Each cell of it is held under `RAVANA_AMBIENT_PARTICLES` times the
-//! room's light at its level, which the sky never moves and windows and
-//! lamps move little, so a room's dust and smoke take about the light of
-//! its walls, as rays that found them would bring, while in the open, where
-//! sunlit ground sends out about as much as the sky, they keep the light
-//! the game gave them. The level moves slowly and alike over the whole
-//! volume, so nothing in it changes in blocks as the view turns.
+//! The game also gathers the haze's light, the light the air scatters,
+//! from that volume, and shades some meshes it draws forward with it, so
+//! the hold reaches them too. Each cell of it is held under
+//! `RAVANA_AMBIENT_PARTICLES` times the room's light at its level, which
+//! the sky never moves and windows and lamps move little, so a room's dust,
+//! smoke and haze take about the light of its walls, as rays that found
+//! them would bring. In the open, sunlit ground sends out about as much as
+//! the sky and they keep the light the game gave them; in the shade they
+//! take about twice the light of what is on screen, somewhat under what
+//! the game's rays bring there, where without rays they took the sky's
+//! whole light. The level moves slowly and alike over the whole volume, so
+//! nothing in it changes in blocks as the view turns. The hold has a switch
+//! of its own, asked for whatever `RAVANA_AMBIENT` and
+//! `RAVANA_AMBIENT_SPECULAR` say.
 //!
-//! `RAVANA_AMBIENT` is unset, `0` or `off` for the title's own light, a
-//! share of the estimate, or `constant:` and a level for an even light,
+//! `RAVANA_AMBIENT` is unset, `0` or `off` for the title's own light in
+//! dark areas, a share of the estimate, or `constant:` and a level for an
+//! even light,
 //! shaded in creases only with `RAVANA_AMBIENT_GAME_CONES` at 0; the
 //! launcher gives it from `[graphics] dark_areas`.
 //! `RAVANA_AMBIENT_FLOOR=<level>` gives every place the resolve leaves a
@@ -129,7 +141,7 @@
 //! `RAVANA_AMBIENT_SPECULAR_ALPHA=0` leaves the alpha layer's reflections
 //! as the title made them. Every ten seconds a line tells the frames begun
 //! and the frames of the world, as the keeper's dispatches count them, and
-//! for each of the four programs the dispatches the fill light ran after
+//! for each of the six programs the dispatches the fill light ran after
 //! and those it left as the title made them. It runs with ray
 //! tracing off as well: the game still lights rooms and reflections
 //! through its traced passes then, which find nothing with no structures
@@ -165,12 +177,13 @@ static AMOUNT: Text = Text::new("RAVANA_AMBIENT");
 /// The most the air scatters, as a multiple of the light around.
 static HAZE: Text = Text::new("RAVANA_AMBIENT_AIR");
 
-/// The most the light transparent surfaces and particles are drawn with
-/// may be, as a multiple of the slow mean of the picture's light.
+/// The most the light transparent surfaces, particles and the air's haze
+/// are drawn with may be, as a multiple of the room's light at its level,
+/// or of the surfaces' slow mean where no level is kept.
 static PARTICLES: Text = Text::new("RAVANA_AMBIENT_PARTICLES");
 
-/// The multiple of the picture's slow mean the particles' light is held
-/// under where `RAVANA_AMBIENT_PARTICLES` gives none.
+/// The multiple of the room's light at its level the particles' light is
+/// held under where `RAVANA_AMBIENT_PARTICLES` gives none.
 pub const PARTICLES_UNSET: f32 = 2.0;
 
 /// What reflection rays that found nothing get.
@@ -623,9 +636,10 @@ pub struct Settings {
     /// The most the air scatters as a multiple of the light around; 0 for
     /// what the title has.
     pub haze: f32,
-    /// The most the light transparent surfaces and particles are drawn
-    /// with may be, as a multiple of the slow mean of the picture's light;
-    /// 0 for what the title has.
+    /// The most the light transparent surfaces, particles and the air's
+    /// haze are drawn with may be, as a multiple of the room's light at its
+    /// level, or of the surfaces' slow mean where no level is kept; 0 for
+    /// what the title has.
     pub particles: f32,
     /// The creases' strength and reach in metres.
     pub creases: [f32; 2],
@@ -715,7 +729,8 @@ impl Settings {
 
     /// Whether anything is asked of the fill light: light for dark areas,
     /// a floor of it, light for reflections, or a ceiling on the
-    /// particles' light.
+    /// particles' light, which has a switch of its own and is asked for
+    /// with dark areas and reflections both left to the game.
     pub fn asked(&self) -> bool {
         self.amount != Amount::Off
             || self.reflected.is_some()
@@ -975,32 +990,26 @@ pub(crate) fn after_dispatch(
 
 /// The image and the depth the passes after `program` take from `tables`:
 /// for the reflections, where their program reads no depth of twice the
-/// image's size, the depth their pre-pass read, kept last at twice its
-/// size a texel either way, where `RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`
-/// leaves it on, said once, else a depth of the frame's table as before.
+/// image's size, the depth their pre-pass read, kept within
+/// [`passes::KEPT_FRAMES`] frames of this one at twice its size a texel
+/// either way, where `RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH` leaves it on,
+/// said once, else a depth of the frame's table as before.
 fn picture(
     tables: &find::Tables<'_>,
     program: Program,
 ) -> (Option<find::Hit>, Option<find::Depth>) {
-    let kept_on = program == Program::Reflections && KEPT_DEPTH.on();
-    let (image, depth) = tables.look(program, !kept_on);
-    if depth.is_some() || !kept_on {
-        return (image, depth.map(find::Depth::View));
-    }
-    let kept = image
-        .zip(passes::kept())
-        .and_then(|(image, (address, size))| {
-            let shape = find::kept_shape(size);
-            find::twice(&shape, &image.shape).then_some(find::Depth::Kept { address, shape })
+    let kept = (program == Program::Reflections && KEPT_DEPTH.on())
+        .then(|| passes::kept(crate::frames_begun()))
+        .flatten()
+        .map(|(address, size)| find::Depth::Kept {
+            address,
+            shape: find::kept_shape(size),
         });
-    if kept.is_some() {
-        if !KEPT_SAID.swap(true, Ordering::Relaxed) {
-            tracing::info!(target: "d3d12", "the fill light takes the reflections' depth from the one their pre-pass read, kept, as their own program reads none of the picture's size");
-        }
-        return (image, kept);
+    let (image, depth) = tables.look(program, kept);
+    if matches!(depth, Some(find::Depth::Kept { .. })) && !KEPT_SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(target: "d3d12", "the fill light takes the reflections' depth from the one their pre-pass read, kept, as their own program reads none of the picture's size");
     }
-    let (image, depth) = tables.look(program, true);
-    (image, depth.map(find::Depth::View))
+    (image, depth)
 }
 
 /// After a dispatch of the reflections' pre-pass, recorded on `pc` of
@@ -1008,8 +1017,10 @@ fn picture(
 /// reading `resources` and named `name`: the depth it reads kept in the
 /// fill light's buffer of its size by a pass right after it, while the
 /// reflections are asked for and `RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`
-/// leaves it on; said the first time. Its dispatch is counted followed, or
-/// left where its depth or the buffer cannot be had.
+/// leaves it on; said the first time. Only once that pass is recorded is
+/// the buffer the reflections' depth, noted with the frame begun. Its
+/// dispatch is counted followed, or left where its depth or the buffer
+/// cannot be had, which leaves the depth kept before as it was.
 fn keep_depth(
     host: &Host,
     pc: &mut HostList,
@@ -1040,7 +1051,7 @@ fn keep_depth(
         count(program, false);
         return;
     };
-    let Some(kept) = passes::keep_at(host, size) else {
+    let Some(kept) = passes::keep_buffer(host, size) else {
         count(program, false);
         return;
     };
@@ -1062,6 +1073,7 @@ fn keep_depth(
         (0.0, 0.0),
         settings,
     );
+    passes::kept_now(size, crate::frames_begun());
 }
 
 /// The camera's rows read from the title's memory at `address`, the first

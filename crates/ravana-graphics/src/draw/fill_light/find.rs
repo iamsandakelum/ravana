@@ -5,10 +5,11 @@
 //! reads at its place unless that view shows a stencil plane; else, for the
 //! diffuse resolve, the first depth among its own views of the image's
 //! size, and for the reflections the first 32-bit depth among them of twice
-//! the image's size, then the depth their pre-pass read, kept at twice the
-//! image's size, or with that switched off the first of twice its size
-//! among the first 200 views of the frame's table, the one in root
-//! parameter 0, a depth with stencil before one without. The pre-pass's
+//! the image's size, then the depth their pre-pass read, kept lately at
+//! twice the image's size, then, where none such is kept or with that
+//! switched off, the first of twice its size among the first 200 views of
+//! the frame's table, the one in root parameter 0, a depth with stencil
+//! before one without. The pre-pass's
 //! own depth is the largest 32-bit depth among its own views, which it
 //! reads itself. The keeper, the haze pass and the particles' light's last
 //! pass read no depth; for the last, the image is the R11G11B10 volume at
@@ -247,6 +248,42 @@ pub fn kept_shape(size: [u32; 2]) -> Shape {
     }
 }
 
+/// The depth the reflections' passes read beside their `image`: the view
+/// their program reads at the depth's place, `usual`, where twice the
+/// image's size; else the first of its `own` views of a 32-bit depth that
+/// is; else the depth their pre-pass read, `kept`, where twice its size;
+/// else the view `frame_table` finds, looked for only then.
+pub fn reflections_depth(
+    image: &Shape,
+    (usual, own): (Option<Hit>, impl IntoIterator<Item = Hit>),
+    kept: Option<Depth>,
+    frame_table: impl FnOnce() -> Option<Hit>,
+) -> Option<Depth> {
+    usual
+        .filter(|hit| twice(&hit.shape, image))
+        .or_else(|| {
+            own.into_iter().find(|hit| {
+                depth_like(&hit.shape) && depth_32(hit.shape.format) && twice(&hit.shape, image)
+            })
+        })
+        .map(Depth::View)
+        .or_else(|| kept.filter(|depth| twice(&depth.shape(), image)))
+        .or_else(|| frame_table().map(Depth::View))
+}
+
+/// The largest of the 2D 32-bit depths among `views`, the first of them
+/// where two are as large.
+pub fn largest_depth(views: impl IntoIterator<Item = Hit>) -> Option<Hit> {
+    let texels = |hit: &Hit| hit.shape.width * u64::from(hit.shape.height);
+    views
+        .into_iter()
+        .filter(|hit| depth_like(&hit.shape) && depth_32(hit.shape.format))
+        .fold(None, |largest: Option<Hit>, hit| match largest {
+            Some(kept) if texels(&kept) >= texels(&hit) => Some(kept),
+            _ => Some(hit),
+        })
+}
+
 /// Whether `shape` is a 2D depth of 32 bits with or without stencil, or
 /// of 24 with it.
 pub fn depth_like(shape: &Shape) -> bool {
@@ -479,20 +516,26 @@ impl<'a> Tables<'a> {
         self.view(place).is_some_and(|view| stencil_plane(&view))
     }
 
-    /// The first of the program's own table descriptors of `kind`, as it
-    /// declares them, whose copy `fits`; shader views of a stencil plane
-    /// passed over.
-    fn scan(&self, kind: ResourceKind, fits: impl Fn(&Shape) -> bool) -> Option<Hit> {
+    /// The program's own table descriptors of `kind` that show a texture,
+    /// as it declares them, each looked at as it is taken; shader views of
+    /// a stencil plane passed over.
+    fn own_views(&self, kind: ResourceKind) -> impl Iterator<Item = Hit> + '_ {
         self.resources
             .iter()
-            .filter(|binding| binding.kind == kind && binding.root == RootKind::Table)
+            .filter(move |binding| binding.kind == kind && binding.root == RootKind::Table)
             .map(|binding| Place {
                 slot: binding.slot,
                 dword: binding.table_offset,
             })
-            .filter(|&place| kind != ResourceKind::Srv || !self.stencil_at(place))
-            .filter_map(|place| self.entry(kind, place))
-            .find(|hit| fits(&hit.shape))
+            .filter(move |&place| kind != ResourceKind::Srv || !self.stencil_at(place))
+            .filter_map(move |place| self.entry(kind, place))
+    }
+
+    /// The first of the program's own table descriptors of `kind`, as it
+    /// declares them, whose copy `fits`; shader views of a stencil plane
+    /// passed over.
+    fn scan(&self, kind: ResourceKind, fits: impl Fn(&Shape) -> bool) -> Option<Hit> {
+        self.own_views(kind).find(|hit| fits(&hit.shape))
     }
 
     /// The depth the program reads at `place`, unless that view shows a
@@ -589,64 +632,53 @@ impl<'a> Tables<'a> {
     /// the 2D 32-bit depths among its own shader views, stencil planes
     /// passed over, the first of them where two are as large.
     pub fn picture_depth(&self) -> Option<Hit> {
-        self.resources
-            .iter()
-            .filter(|binding| binding.kind == ResourceKind::Srv && binding.root == RootKind::Table)
-            .map(|binding| Place {
-                slot: binding.slot,
-                dword: binding.table_offset,
-            })
-            .filter(|&place| !self.stencil_at(place))
-            .filter_map(|place| self.entry(ResourceKind::Srv, place))
-            .filter(|hit| depth_like(&hit.shape) && depth_32(hit.shape.format))
-            .fold(None, |largest: Option<Hit>, hit| match largest {
-                Some(kept)
-                    if kept.shape.width * u64::from(kept.shape.height)
-                        >= hit.shape.width * u64::from(hit.shape.height) =>
-                {
-                    Some(kept)
-                }
-                _ => Some(hit),
-            })
+        largest_depth(self.own_views(ResourceKind::Srv))
     }
 
-    /// The depth the passes after `program` read, with its `image`, the
-    /// frame's table looked in for the reflections where `frame_table`.
-    fn depth(&self, program: Program, image: Option<Hit>, frame_table: bool) -> Option<Hit> {
+    /// The depth the passes after `program` read, with its `image`; for
+    /// the reflections, as [`reflections_depth`] chooses among their
+    /// program's views, the depth their pre-pass read, `kept`, and the
+    /// frame's table.
+    fn depth(&self, program: Program, image: Option<Hit>, kept: Option<Depth>) -> Option<Depth> {
         let image = image.map(|hit| hit.shape);
         match program {
             Program::Emitted | Program::Haze | Program::Particles => None,
-            Program::PrePass => self.picture_depth(),
-            Program::Diffuse => self.usual_depth(program, DIFFUSE_DEPTH).or_else(|| {
-                let size = image.map(|shape| (shape.width, shape.height));
-                self.scan(ResourceKind::Srv, |shape| {
-                    depth_like(shape) && size == Some((shape.width, shape.height))
+            Program::PrePass => self.picture_depth().map(Depth::View),
+            Program::Diffuse => self
+                .usual_depth(program, DIFFUSE_DEPTH)
+                .or_else(|| {
+                    let size = image.map(|shape| (shape.width, shape.height));
+                    self.scan(ResourceKind::Srv, |shape| {
+                        depth_like(shape) && size == Some((shape.width, shape.height))
+                    })
                 })
-            }),
+                .map(Depth::View),
             Program::Reflections => {
                 let image = image?;
-                self.usual_depth(program, REFLECTED_DEPTH)
-                    .filter(|hit| twice(&hit.shape, &image))
-                    .or_else(|| {
-                        self.scan(ResourceKind::Srv, |shape| {
-                            depth_like(shape) && depth_32(shape.format) && twice(shape, &image)
-                        })
-                    })
-                    .or_else(|| frame_table.then(|| self.frame_depth(&image)).flatten())
+                reflections_depth(
+                    &image,
+                    (
+                        self.usual_depth(program, REFLECTED_DEPTH),
+                        self.own_views(ResourceKind::Srv),
+                    ),
+                    kept,
+                    || self.frame_depth(&image),
+                )
             }
         }
     }
 
     /// The image and the depth the passes after `program` take, the image
-    /// standing for the depth where they read none, the reflections' depth
-    /// looked for in the frame's table too where `frame_table`; no image
-    /// after the reflections' pre-pass, which the passes write nothing of.
-    pub fn look(&self, program: Program, frame_table: bool) -> (Option<Hit>, Option<Hit>) {
+    /// standing for the depth where they read none, and the reflections
+    /// taking the depth their pre-pass read, `kept`, before the frame's
+    /// table; no image after the reflections' pre-pass, which the passes
+    /// write nothing of.
+    pub fn look(&self, program: Program, kept: Option<Depth>) -> (Option<Hit>, Option<Depth>) {
         let image = self.image(program);
         let depth = match program {
-            Program::Emitted | Program::Haze | Program::Particles => image,
+            Program::Emitted | Program::Haze | Program::Particles => image.map(Depth::View),
             Program::Diffuse | Program::Reflections | Program::PrePass => {
-                self.depth(program, image, frame_table)
+                self.depth(program, image, kept)
             }
         };
         (image, depth)

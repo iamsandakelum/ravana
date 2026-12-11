@@ -11,13 +11,14 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::find::{
-    Shape, depth_32, depth_like, kept_shape, light_place, raw_bytes, stencil_plane, suits, twice,
+    Depth, Hit, Place, Shape, depth_32, depth_like, kept_shape, largest_depth, light_place,
+    raw_bytes, reflections_depth, stencil_plane, suits, twice,
 };
 use super::passes::{
-    GAME_LENS, GRID_BYTES, Lens, MODE_ABOVE, MODE_ALPHA, MODE_CAMERA, MODE_CONES, MODE_COVER,
-    MODE_FAR, MODE_HELD, MODE_HOLD_SETTLE, MODE_KEPT, MODE_ORIGIN, MODE_ROOM, MODE_SEEN,
-    MODE_SHADE, MODE_SKY, MODE_STEADY, Passes, Rays, Step, TILE_BYTES, constants, kept_bytes,
-    lens_from, rows_half_height, steps,
+    GAME_LENS, GRID_BYTES, KEPT_FRAMES, KeptDepths, Lens, MODE_ABOVE, MODE_ALPHA, MODE_CAMERA,
+    MODE_CONES, MODE_COVER, MODE_FAR, MODE_HELD, MODE_HOLD_SETTLE, MODE_KEPT, MODE_ORIGIN,
+    MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, MODE_STEADY, Passes, Rays, Step, TILE_BYTES,
+    constants, kept_bytes, lens_from, rows_half_height, steps,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
@@ -140,9 +141,9 @@ fn reads_haze_and_creases() {
     assert_eq!(read_creases("strong,0.9"), [1.0, 0.9]);
 }
 
-/// The particles' light is held under twice the picture's slow mean where
-/// the switch is unset, under the multiple it gives, and left as the game
-/// lit it for `0`, anything at or below zero and what is no number.
+/// The particles' light is held under twice the room's level where the
+/// switch is unset, under the multiple it gives, and left as the game lit
+/// it for `0`, anything at or below zero and what is no number.
 #[test]
 fn reads_the_particles_ceiling() {
     assert!((particles_ceiling(None) - PARTICLES_UNSET).abs() < f32::EPSILON);
@@ -446,6 +447,131 @@ fn judges_images_and_depths() {
         ..flat(0, 4096, 1)
     };
     assert!(!suits(Program::Emitted, &buffer, &buffer));
+}
+
+/// A view at `place` of `shape`, as the tables give it.
+fn hit((slot, dword): (u8, u32), shape: Shape) -> Hit {
+    Hit {
+        place: Place { slot, dword },
+        shape,
+    }
+}
+
+/// The reflections' depth where the opening's rooms give the miss program
+/// a texture of one texel at its place, as the capture of the plaza shows
+/// at the frame table's dword 1000 beside the rays' own linear depth at
+/// half the size: the depth their pre-pass read, kept at the picture's
+/// size, before the frame table's view of the main depth, which is looked
+/// for only where nothing kept suits; with none kept, or one kept at
+/// another size, the frame table's view as before; and a depth of the
+/// picture's size the miss program reads itself, as at times in the open,
+/// before anything kept.
+#[test]
+fn reflections_take_the_kept_depth_before_the_frame_table() {
+    let image = flat(26, 480, 270);
+    let texel = hit((0, 1000), flat(28, 1, 1));
+    let own = [texel, hit((1, 96), flat(41, 480, 270))];
+    let main = hit((0, 752), flat(19, 960, 540));
+    let kept = Depth::Kept {
+        address: 0x5000,
+        shape: kept_shape([960, 540]),
+    };
+    let looked = std::cell::Cell::new(0);
+    let frame_table = || {
+        looked.set(looked.get() + 1);
+        Some(main)
+    };
+    assert_eq!(
+        reflections_depth(&image, (Some(texel), own), Some(kept), frame_table),
+        Some(kept)
+    );
+    assert_eq!(looked.get(), 0);
+    assert_eq!(
+        reflections_depth(&image, (Some(texel), own), None, frame_table),
+        Some(Depth::View(main))
+    );
+    let elsewhere = Depth::Kept {
+        address: 0x5000,
+        shape: kept_shape([1280, 720]),
+    };
+    assert_eq!(
+        reflections_depth(&image, (Some(texel), own), Some(elsewhere), frame_table),
+        Some(Depth::View(main))
+    );
+    assert_eq!(looked.get(), 2);
+    let given = hit((0, 1000), flat(39, 960, 540));
+    assert_eq!(
+        reflections_depth(&image, (Some(given), own), Some(kept), frame_table),
+        Some(Depth::View(given))
+    );
+    let declared = hit((1, 88), flat(40, 960, 540));
+    assert_eq!(
+        reflections_depth(&image, (Some(texel), [texel, declared]), Some(kept), || {
+            None
+        }),
+        Some(Depth::View(declared))
+    );
+    assert_eq!(reflections_depth(&image, (None, []), None, || None), None);
+}
+
+/// The pre-pass's depth is the largest 32-bit depth among its views: the
+/// main depth at the frame table's dword 752 over the depth with stencil
+/// at half its size, the texture of one texel and a 32-bit float of the
+/// picture's size; the first where two are as large; none where it reads
+/// no depth.
+#[test]
+fn the_pre_pass_depth_is_the_largest() {
+    let half = hit((1, 56), flat(20, 480, 270));
+    let main = hit((0, 752), flat(19, 960, 540));
+    let views = [
+        half,
+        hit((0, 1000), flat(28, 1, 1)),
+        main,
+        hit((0, 808), flat(41, 960, 540)),
+    ];
+    assert_eq!(largest_depth(views), Some(main));
+    let twin = hit((0, 760), flat(39, 960, 540));
+    assert_eq!(largest_depth([main, twin]), Some(main));
+    assert_eq!(largest_depth([twin, main]), Some(twin));
+    assert_eq!(largest_depth([hit((0, 808), flat(41, 960, 540))]), None);
+}
+
+/// A depth kept is the reflections' only once its pass is recorded: a
+/// buffer made for a size counts as nothing kept, and a new size's buffer
+/// leaves the one kept before as it was until its own pass; each size has
+/// its own buffer, never another's rows; a depth kept stays the
+/// reflections' for two frames begun after its own and no longer; an empty
+/// size or a buffer the card cannot make gives none.
+#[test]
+fn a_kept_depth_counts_once_its_pass_is_recorded() {
+    let buffers = std::cell::Cell::new(0_u64);
+    let make = |bytes: u64| {
+        buffers.set(buffers.get() + 1);
+        Some((0x1_0000 * buffers.get(), bytes))
+    };
+    let mut book = KeptDepths::<u64>::new();
+    let small = [960, 540];
+    let first = book.buffer(small, make);
+    assert_eq!(first, Some(0x1_0000));
+    assert_eq!(book.fresh(10), None);
+    book.keep(small, 10);
+    assert_eq!(book.fresh(10), Some((0x1_0000, small)));
+    assert_eq!(book.fresh(9), Some((0x1_0000, small)));
+    assert_eq!(book.fresh(10 + KEPT_FRAMES), Some((0x1_0000, small)));
+    assert_eq!(book.fresh(11 + KEPT_FRAMES), None);
+    let large = [1280, 720];
+    assert_eq!(book.buffer(large, make), Some(0x2_0000));
+    assert_eq!(book.fresh(11), Some((0x1_0000, small)));
+    assert_eq!(book.buffer(small, make), Some(0x1_0000));
+    assert_eq!(buffers.get(), 2);
+    book.keep([640, 360], 11);
+    assert_eq!(book.fresh(11), Some((0x1_0000, small)));
+    book.keep(large, 11);
+    assert_eq!(book.fresh(11), Some((0x2_0000, large)));
+    assert_eq!(book.buffer([0, 540], make), None);
+    assert_eq!(book.buffer([640, 360], |_| None), None);
+    assert_eq!(buffers.get(), 2);
+    assert_eq!(kept_bytes(small), 960 * 540 * 4);
 }
 
 /// A shader view reads only a stencil plane in a stencil format or as a

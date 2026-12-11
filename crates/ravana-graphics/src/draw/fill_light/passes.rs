@@ -424,21 +424,99 @@ pub fn shared(host: &Host) -> Option<&'static Passes> {
         .as_ref()
 }
 
-/// The depth the reflections' pre-pass reads, kept: the buffer it is kept
-/// in, the picture's size it was last kept at, and the buffers too small
-/// for a later size, held as lists recorded with them may still name them.
-#[derive(Debug)]
-struct Kept {
-    /// The buffer, a float a texel row by row.
-    buffer: Buffer,
-    /// The size last kept in it.
-    size: [u32; 2],
-    /// Buffers given up for a larger size.
-    retired: Vec<Buffer>,
+/// The frames begun a depth kept stays the reflections' after the frame it
+/// was kept in: a frame's dispatches can be recorded on either side of the
+/// next frame's beginning, so the reflections may come a frame after their
+/// pre-pass, and one more is spared; a depth kept earlier is the picture of
+/// frames gone, as where the pre-pass stopped running.
+pub const KEPT_FRAMES: u64 = 2;
+
+/// The depth kept last: the card address of its buffer, its size, and the
+/// frame begun the pass keeping it was recorded in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptLast {
+    /// The buffer's card address.
+    pub address: u64,
+    /// The picture's size it holds.
+    pub size: [u32; 2],
+    /// The frame begun its pass was recorded in.
+    pub frame: u64,
 }
 
-/// The depth kept, none before the first pre-pass followed.
-static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+/// The depths the reflections' pre-pass reads, kept: a buffer `B` for each
+/// size kept at, never one size's rows in another's buffer, all held, as
+/// lists recorded with them may still name them, and the depth kept last.
+/// A buffer counts as kept only once the pass keeping it is recorded.
+#[derive(Debug)]
+pub struct KeptDepths<B> {
+    /// Each size kept at, with its buffer's card address and the buffer.
+    buffers: Vec<([u32; 2], u64, B)>,
+    /// The depth kept last; none before the first.
+    last: Option<KeptLast>,
+}
+
+impl<B> KeptDepths<B> {
+    /// None kept, no buffer made.
+    pub const fn new() -> Self {
+        Self {
+            buffers: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// The card address of the buffer a depth of `size` is kept in: the one
+    /// held for that size, else the one `make` makes for its bytes, held
+    /// from then; none for an empty size or where `make` makes none. The
+    /// depth kept last is unchanged until [`KeptDepths::keep`].
+    pub fn buffer(
+        &mut self,
+        size: [u32; 2],
+        make: impl FnOnce(u64) -> Option<(u64, B)>,
+    ) -> Option<u64> {
+        if let Some(&(_, address, _)) = self.buffers.iter().find(|(held, ..)| *held == size) {
+            return Some(address);
+        }
+        let bytes = kept_bytes(size);
+        if bytes == 0 {
+            return None;
+        }
+        let (address, buffer) = make(bytes)?;
+        self.buffers.push((size, address, buffer));
+        Some(address)
+    }
+
+    /// Notes the depth of `size` kept in its buffer by a pass recorded in
+    /// the frame begun `frame`; nothing where no buffer is held for that
+    /// size.
+    pub fn keep(&mut self, size: [u32; 2], frame: u64) {
+        if let Some(&(_, address, _)) = self.buffers.iter().find(|(held, ..)| *held == size) {
+            self.last = Some(KeptLast {
+                address,
+                size,
+                frame,
+            });
+        }
+    }
+
+    /// The card address and size of the depth kept last, where its pass
+    /// was recorded no more than [`KEPT_FRAMES`] frames before the frame
+    /// begun `frame`; none before the first or where older.
+    pub fn fresh(&self, frame: u64) -> Option<(u64, [u32; 2])> {
+        self.last
+            .filter(|last| frame.saturating_sub(last.frame) <= KEPT_FRAMES)
+            .map(|last| (last.address, last.size))
+    }
+}
+
+impl<B> Default for KeptDepths<B> {
+    /// None kept, no buffer made.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The depths kept on the card.
+static KEPT: Mutex<KeptDepths<Buffer>> = Mutex::new(KeptDepths::new());
 
 /// The bytes a kept depth of `size` takes, a float a texel.
 pub fn kept_bytes(size: [u32; 2]) -> u64 {
@@ -446,49 +524,31 @@ pub fn kept_bytes(size: [u32; 2]) -> u64 {
 }
 
 /// The card address of the buffer the depth of the reflections' pre-pass,
-/// of `size`, is kept in on `host`, noted as kept at that size: the buffer
-/// kept so far where it holds that many texels, else one made for them,
-/// the one before held; none when the card makes none.
-pub fn keep_at(host: &Host, size: [u32; 2]) -> Option<u64> {
-    let bytes = kept_bytes(size);
-    if bytes == 0 {
-        return None;
-    }
-    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(now) = kept.as_mut()
-        && now.buffer.size >= bytes
-    {
-        now.size = size;
-        return Some(now.buffer.gpu);
-    }
-    let buffer = factory::make(host, Kind::Unordered, bytes)?;
-    let gpu = buffer.gpu;
-    let retired = match kept.take() {
-        Some(Kept {
-            buffer: before,
-            mut retired,
-            ..
-        }) => {
-            retired.push(before);
-            retired
-        }
-        None => Vec::new(),
-    };
-    *kept = Some(Kept {
-        buffer,
-        size,
-        retired,
-    });
-    Some(gpu)
-}
-
-/// The card address of the depth kept last and the size it was kept at;
-/// none before the first pre-pass followed.
-pub fn kept() -> Option<(u64, [u32; 2])> {
+/// of `size`, is kept in on `host`: the one held for that size, else one
+/// made for it; none when the card makes none. Nothing counts as kept
+/// until [`kept_now`].
+pub fn keep_buffer(host: &Host, size: [u32; 2]) -> Option<u64> {
     KEPT.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .map(|kept| (kept.buffer.gpu, kept.size))
+        .buffer(size, |bytes| {
+            factory::make(host, Kind::Unordered, bytes).map(|made| (made.gpu, made))
+        })
+}
+
+/// Notes the depth of `size` kept, its pass recorded in the frame begun
+/// `frame`.
+pub fn kept_now(size: [u32; 2], frame: u64) {
+    KEPT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keep(size, frame);
+}
+
+/// The card address of the depth kept last and its size, where kept within
+/// [`KEPT_FRAMES`] frames of the frame begun `frame`.
+pub fn kept(frame: u64) -> Option<(u64, [u32; 2])> {
+    KEPT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .fresh(frame)
 }
 
 /// The passes after `program` over `targets`, each with its groups: after
