@@ -12,18 +12,19 @@ use super::method;
 use crate::descriptor::SAMPLERS;
 use crate::descriptor::aside::hold_off;
 use crate::descriptor::copy::{TESTED, simple};
+use crate::descriptor::fills::describe;
 use crate::descriptor::heap::{DescriptorHeap, Marked, create};
 use crate::descriptor::pc::rebuild_slot;
 use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::round::{
-    Seen, Shape, changed_records, left_to_draws, pieces, round, with_records,
+    Seen, Shape, changed_records, counts, left_to_draws, pieces, round, with_records,
 };
 use crate::descriptor::write::{sampler, shader_resource};
 use crate::draw::backlog::{Backlog, Shadow};
 use crate::draw::heap_pass;
 use crate::draw::stamps::{Stamps, Switches};
 use crate::object::{Object, S_OK};
-use crate::resource::copies::{Ask, copy_of};
+use crate::resource::copies::{Ask, Copies, copy_of};
 
 /// A heap of `kind` with `count` slots and `flags`, at the placement
 /// address and size when they are given: the result and the heap.
@@ -460,4 +461,169 @@ fn reads_runs_in_pieces_of_eight_pages() {
     assert_eq!(fine[0], (0, 2 * 2048));
     assert_eq!(fine[1], (4 * 2048, 6 * 2048));
     assert_eq!(fine[8], (18 * 2048, 20 * 2048));
+}
+
+/// Two texture view records the title could copy into its heaps, made in a
+/// heap of Ravana's own, their textures' copies made as a draw's first use
+/// makes them, so a round makes a slot showing one: what holds them, let go
+/// after the test.
+struct Records {
+    /// The heap of Ravana's own holding the records.
+    scratch: *mut c_void,
+    /// The two records' handles.
+    sources: [usize; 2],
+    /// Their keys.
+    keys: [u64; 2],
+    /// The textures' memory and the textures.
+    textures: [(Vec<u8>, *mut c_void); 2],
+    /// The textures' copies.
+    copies: Vec<Copies>,
+}
+
+impl Records {
+    /// Records of textures of the patterns of `seeds`.
+    fn new(seeds: [u8; 2]) -> Self {
+        let textures = seeds.map(|seed| title_texture(&pattern(seed)));
+        let (made, scratch) = heap(0, 4, 0, (0, 0));
+        assert_eq!(made, S_OK);
+        let held = unsafe { Object::<DescriptorHeap>::state(scratch) };
+        let sources = [held.handle(0).unwrap(), held.handle(1).unwrap()];
+        for (source, (_, texture)) in sources.into_iter().zip(&textures) {
+            unsafe { shader_resource(std::ptr::null_mut(), *texture, std::ptr::null(), source) };
+        }
+        let keys = sources.map(|source| {
+            let (i, g) = unsafe { record::read(source, VIEW_TAG) }.unwrap();
+            key(i, g)
+        });
+        assert_ne!(keys[0], keys[1]);
+        let copies: Vec<Copies> = textures
+            .iter()
+            .filter_map(|&(_, texture)| unsafe { copy_of(texture.expose_provenance(), Ask::Make) })
+            .collect();
+        assert_eq!(copies.len(), 2);
+        Self {
+            scratch,
+            sources,
+            keys,
+            textures,
+            copies,
+        }
+    }
+
+    /// Copies record `record` over the slot at `to`, as the title's own
+    /// copies do.
+    fn copy(&self, record: usize, to: usize) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                std::ptr::with_exposed_provenance::<u8>(self.sources[record]),
+                std::ptr::with_exposed_provenance_mut::<u8>(to),
+                32,
+            );
+        }
+    }
+
+    /// Lets the records, their heap, the textures and their copies go.
+    fn let_go(self) {
+        drop(self.copies);
+        assert_eq!(release(self.scratch), 0);
+        for (memory, texture) in self.textures {
+            assert_eq!(release(texture), 0);
+            drop(memory);
+        }
+    }
+}
+
+/// Tells the next round of the table of `count` slots at `table` that a
+/// fill of the game's filled, as a bind does once it took the fill's note:
+/// the layout it reads the count from is made here.
+fn tell(table: usize, count: u16) {
+    let mut layout = [0_u8; 16];
+    layout[8..10].copy_from_slice(&count.to_le_bytes());
+    describe(table as u64, layout.as_ptr().expose_provenance() as u64);
+}
+
+/// On the card, the textures' copies made: the slots of a table the game's
+/// fills told are left to the draws by the round that takes the table and
+/// by each round after that reads them again, as rounds over memory the
+/// write log cannot answer for read the whole heap every time; a record the
+/// title copies over one of them afterwards, which no fill tells, is made
+/// by the next round. Unasked rounds are kept off meanwhile.
+#[test]
+fn told_tables_stay_the_draws() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let _calm = hold_off();
+    let records = Records::new([25, 26]);
+    let mut memory = vec![0_u64; 16 * 4];
+    let at = memory.as_mut_ptr().expose_provenance();
+    let (made, placed) = heap(0, 16, 1, (at as u64, 16 * 32));
+    assert_eq!(made, S_OK);
+    let title = unsafe { Object::<DescriptorHeap>::state(placed) };
+    let Some(card) = title.card_side() else {
+        panic!("no card side of a placed view heap");
+    };
+    round(host);
+    records.copy(0, at + 5 * 32);
+    records.copy(1, at + 6 * 32);
+    tell(at + 5 * 32, 2);
+    round(host);
+    assert_eq!((card.built_key(5), card.built_key(6)), (0, 0));
+    round(host);
+    assert_eq!((card.built_key(5), card.built_key(6)), (0, 0));
+    records.copy(1, at + 5 * 32);
+    round(host);
+    assert_eq!((card.built_key(5), card.built_key(6)), (records.keys[1], 0));
+    drop(card);
+    assert_eq!(release(placed), 0);
+    records.let_go();
+    drop(memory);
+}
+
+/// On the card: a round over a heap the game keeps writing, which reads
+/// every slot again, makes only the slot whose record changed since the
+/// round before, and counts every slot it read as looked at. Unasked
+/// rounds are kept off meanwhile.
+#[test]
+fn a_changed_slot_alone_is_made_again() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let _calm = hold_off();
+    let records = Records::new([27, 28]);
+    let mut memory = vec![0_u64; 16 * 4];
+    let at = memory.as_mut_ptr().expose_provenance();
+    let (made, placed) = heap(0, 16, 1, (at as u64, 16 * 32));
+    assert_eq!(made, S_OK);
+    let title = unsafe { Object::<DescriptorHeap>::state(placed) };
+    let Some(card) = title.card_side() else {
+        panic!("no card side of a placed view heap");
+    };
+    records.copy(0, at + 3 * 32);
+    records.copy(1, at + 9 * 32);
+    round(host);
+    assert_eq!(
+        (card.built_key(3), card.built_key(9)),
+        (records.keys[0], records.keys[1])
+    );
+    let (looked, made) = counts();
+    records.copy(0, at + 9 * 32);
+    round(host);
+    let (looked_now, made_now) = counts();
+    assert_eq!(made_now - made, 1);
+    assert!(looked_now - looked >= 16);
+    assert_eq!(
+        (card.built_key(3), card.built_key(9)),
+        (records.keys[0], records.keys[0])
+    );
+    drop(card);
+    assert_eq!(release(placed), 0);
+    records.let_go();
+    drop(memory);
 }

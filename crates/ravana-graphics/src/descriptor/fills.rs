@@ -8,9 +8,11 @@
 //! With `RAVANA_TABLE_FILLS_ROUNDS=1` as well, each table a bind found its
 //! note for is told to the next round of the placed descriptor heaps, which
 //! leaves its slots to the draws that read it: they make each slot they
-//! read, and nothing writes the table again. A line a frame counts the
-//! fills, the binds that took a note and those that found none, and the
-//! tables and slots left to the draws.
+//! read, and nothing writes the table again. With `RAVANA_TABLE_FILLS_SEEN`
+//! the round reads the table's records with the rest of their pages and
+//! takes them as seen, so no later round finds them new. A line a frame
+//! counts the fills, the binds that took a note and those that found none,
+//! and the tables and slots left to the draws.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
