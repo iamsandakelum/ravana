@@ -351,7 +351,8 @@ pub(crate) fn enhanced(device: &ID3D12Device) -> bool {
 
 /// Records what `plan` comes to on `host` in one call, if anything; a
 /// wait for every unordered access told to the list's indirect state, as
-/// what wrote records before it is there for the passes of clamps after.
+/// what wrote records before it is there for the passes of clamps after,
+/// and the list told a barrier of the title's was recorded.
 fn record(host: &mut HostList, plan: Plan) {
     if plan.every_access {
         host.indirect.all_waited();
@@ -363,6 +364,7 @@ fn record(host: &mut HostList, plan: Plan) {
         (false, false) => return,
     };
     unsafe { host.list().ResourceBarrier(&barriers) };
+    host.recorded_title_barrier();
     counts::count(Counted::Recorded, 1);
 }
 
@@ -471,6 +473,7 @@ unsafe fn barriers_now(this: *mut c_void, given: &[TitleBarrier], laid: bool) {
     host.indirect.waited();
     host.targets.waited();
     time_barrier(host);
+    let before = host.recorded();
     let mut plan = plan(given, |resource| unsafe { named(resource) });
     if plan.texture && laid {
         unsafe { laid::transitions(host, given) };
@@ -479,9 +482,13 @@ unsafe fn barriers_now(this: *mut c_void, given: &[TitleBarrier], laid: bool) {
         });
     } else if plan.texture {
         unsafe { shared_transitions(host, given) };
-        if unsafe { move_copies(host, given) } {
-            plan.every_access = true;
-        }
+        host.title_moves(true);
+        let access = unsafe { move_copies(host, given) };
+        host.title_moves(false);
+        plan.every_access |= access;
+    }
+    if host.recorded() != before {
+        host.recorded_title_barrier();
     }
     record(host, plan);
 }

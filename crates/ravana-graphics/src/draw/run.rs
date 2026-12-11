@@ -2063,6 +2063,7 @@ unsafe fn run(
     snap(host, pc, &watched, "after");
     if recorded_call {
         pc.note_work();
+        pc.recorded_work();
         count_ran(false);
         crate::phase::ran(call == Call::Dispatch);
         if call == Call::Dispatch {
@@ -2312,10 +2313,11 @@ fn clamped_reading(
 /// Where the execution of the one record of `kind` at title `arguments`,
 /// at card address `source` in its copy, reads it as the title made it,
 /// as `RAVANA_CLAMP_MADE` lets it: in the copy itself, the list ordered after
-/// what may have written the record (`ListIndirect::made`); none, the
-/// record then clamped as before, where the copy's buffer cannot be had,
-/// the record lies off four bytes, which an execution cannot read, or
-/// the host takes no enhanced barriers.
+/// what may have written the record (`ListIndirect::made`), a barrier
+/// recorded for it counted as right behind one of the title's or alone
+/// among work; none, the record then clamped as before, where the copy's
+/// buffer cannot be had, the record lies off four bytes, which an
+/// execution cannot read, or the host takes no enhanced barriers.
 fn as_made(
     host: &Host,
     pc: &mut HostList,
@@ -2328,7 +2330,10 @@ fn as_made(
         .filter(|offset| offset.is_multiple_of(4))?
         + buffer.at;
     let writes = super::clamp::epoch(pc);
-    pc.indirect.made(host, recording, (kind, writes))?;
+    let behind = !pc.worked_since_barrier();
+    if pc.indirect.made(host, recording, (kind, writes))? {
+        super::clamped::made_barrier(behind);
+    }
     Some(Reading {
         arguments: buffer.resource,
         offset,
@@ -2351,7 +2356,8 @@ fn recording_list(pc: &HostList, keeps: bool) -> ID3D12GraphicsCommandList {
 /// Records on `pc` the indirect execution by `signature` of what
 /// `reading` says: as a call of the title's where `keeps`, the signature
 /// setting no root arguments, so the bind state the list was given stands;
-/// else among the recordings that forget it.
+/// else among the recordings that forget it. The list is told work of the
+/// title's was recorded.
 fn execute(pc: &HostList, signature: &ID3D12CommandSignature, reading: &Reading, keeps: bool) {
     let (count_in, count_at) = reading
         .count
@@ -2368,6 +2374,7 @@ fn execute(pc: &HostList, signature: &ID3D12CommandSignature, reading: &Reading,
             count_at,
         );
     }
+    pc.recorded_work();
 }
 
 /// Where the execution of the one record of `kind` at title `arguments`,

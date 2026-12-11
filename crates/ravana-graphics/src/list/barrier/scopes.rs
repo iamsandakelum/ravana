@@ -576,10 +576,29 @@ enum Counted {
     Cache = 7,
     /// Calls merged into the scopes held before them.
     Merged = 8,
+    /// Textures the lists moved by legacy barriers.
+    Moves = 9,
+    /// Those moved for a call of the title's barriers.
+    TitleMoves = 10,
+    /// Those moved at a use of Ravana's after work of the title's recorded
+    /// since its last barrier.
+    LateMoves = 11,
+    /// Those moved right after the move before them, nothing recorded
+    /// between.
+    JoinedMoves = 12,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 9;
+const COUNTED: usize = 13;
+
+/// How many kinds of a list's moves of textures by legacy barriers
+/// [`moved`] takes, in order: every move; those for a call of the title's
+/// barriers, its own transitions; those at a use of Ravana's after work of
+/// the title's, a draw, dispatch or indirect execution, recorded since the
+/// title's last barrier was, which wait for that work; and those right
+/// after the move before them, nothing recorded between, which could have
+/// shared its call.
+pub const MOVE_KINDS: usize = 4;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -633,6 +652,20 @@ pub fn merged_call() {
     super::counts::count(super::counts::Counted::Merged, 1);
 }
 
+/// Counts the moves of textures by legacy barriers a list made, `moves`
+/// in the order of [`MOVE_KINDS`], as it closes.
+pub fn moved(moves: [u64; MOVE_KINDS]) {
+    let kinds = [
+        Counted::Moves,
+        Counted::TitleMoves,
+        Counted::LateMoves,
+        Counted::JoinedMoves,
+    ];
+    for (kind, amount) in kinds.into_iter().zip(moves) {
+        tally(kind, amount);
+    }
+}
+
 /// Counts a wait for earlier work recorded, or a cache action passed over
 /// when not `wait`.
 pub fn synced(wait: bool) {
@@ -640,7 +673,8 @@ pub fn synced(wait: bool) {
 }
 
 /// Tells, a frame over the second's `frames`, what the title's barrier
-/// calls and syncs came to, when there were any.
+/// calls and syncs came to, and the textures the lists moved by legacy
+/// barriers, when there were any.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
@@ -663,7 +697,11 @@ fn speak(frames: u64, _long: bool) {
         waits = %per(Counted::Waits),
         cache = %per(Counted::Cache),
         merged = %per(Counted::Merged),
-        "the title's barriers per frame, passed with their own scopes (RAVANA_TITLE_BARRIERS), and the calls merged into those held before them (RAVANA_MERGE_BARRIERS)"
+        moves = %per(Counted::Moves),
+        title_moves = %per(Counted::TitleMoves),
+        late_moves = %per(Counted::LateMoves),
+        joined_moves = %per(Counted::JoinedMoves),
+        "the title's barriers per frame, passed with their own scopes (RAVANA_TITLE_BARRIERS), the calls merged into those held before them (RAVANA_MERGE_BARRIERS), and the textures moved by legacy barriers: for the title's transitions, late at Ravana's uses after the title's work, and right after another move"
     );
 }
 

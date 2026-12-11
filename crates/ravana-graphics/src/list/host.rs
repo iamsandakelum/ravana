@@ -559,6 +559,9 @@ pub struct HostList {
     pub fixed: crate::list::record::Fixed,
     /// What it was given last of the bind state.
     pub binds: crate::draw::sent::Sent,
+    /// The textures it moved by legacy barriers since it was opened, handed
+    /// to the title barriers' line as it closes.
+    moved: Moved,
     /// The laid copies Ravana's own work in the list took to layouts of its
     /// own, each with the barrier taking it back.
     handed: Vec<(Arc<PcTexture>, crate::list::barrier::scopes::TitleTexture)>,
@@ -916,6 +919,7 @@ impl HostList {
             pass_left: false,
             fixed: crate::list::record::Fixed::default(),
             binds: crate::draw::sent::Sent::default(),
+            moved: Moved::default(),
             handed: Vec::new(),
             structures: crate::structures::book::Pending::default(),
             structure_work: (0, false),
@@ -1717,12 +1721,12 @@ impl HostList {
             .and_then(|&place| self.states.get_mut(place))
         {
             if noted.end != wanted {
-                transition(
-                    counted(&self.list, &self.uses),
-                    copy.texture(),
-                    noted.end,
-                    wanted,
-                );
+                let joins = self.uses.joins_last_move();
+                let list = counted(&self.list, &self.uses);
+                let late = self.uses.worked_since_barrier();
+                transition(list, copy.texture(), noted.end, wanted);
+                self.uses.moved();
+                self.moved.count(late, joins);
                 noted.end = wanted;
                 self.moves = self.moves.wrapping_add(1);
             }
@@ -2509,6 +2513,43 @@ impl HostList {
         self.worked = true;
     }
 
+    /// Notes that a call of the title's doing work, a draw, dispatch or
+    /// indirect execution, was just recorded into it: a texture moved at a
+    /// use of Ravana's before the title's next barrier is recorded moves
+    /// late, among work.
+    pub fn recorded_work(&self) {
+        self.uses
+            .worked_since_barrier
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that a barrier of the title's was just recorded into it: a
+    /// texture moved before the title's next work moves right behind it.
+    pub fn recorded_title_barrier(&self) {
+        self.uses
+            .worked_since_barrier
+            .store(false, Ordering::Relaxed);
+    }
+
+    /// Whether a call of the title's doing work was recorded into it since
+    /// a barrier of the title's last was.
+    pub fn worked_since_barrier(&self) -> bool {
+        self.uses.worked_since_barrier()
+    }
+
+    /// Notes whether the textures it moves from now on are moved for a
+    /// call of the title's barriers, `moving`, or at Ravana's uses.
+    pub fn title_moves(&mut self, moving: bool) {
+        self.moved.for_title = moving;
+    }
+
+    /// The textures it moved by legacy barriers since it was opened, in
+    /// the order of [`crate::list::barrier::scopes::MOVE_KINDS`].
+    #[cfg(test)]
+    pub(crate) const fn moved(&self) -> [u64; crate::list::barrier::scopes::MOVE_KINDS] {
+        self.moved.counts()
+    }
+
     /// Notes that frame generation took upscaling `number`'s inputs from
     /// this list, for the present after its submission; the newest kept.
     pub fn mark_upscale(&mut self, number: u64) {
@@ -2662,6 +2703,7 @@ impl HostList {
         }
         self.fixed.tally();
         self.binds.tally();
+        crate::list::barrier::scopes::moved(std::mem::take(&mut self.moved).counts());
         self.open = false;
         check("Close", unsafe { self.list.Close() })
     }
@@ -2854,6 +2896,7 @@ impl HostList {
             if let Ok(newer) = list.cast::<ID3D12GraphicsCommandList7>() {
                 crate::list::barrier::scopes::record(&newer, kept);
             }
+            self.recorded_title_barrier();
             return false;
         }
         let holding = self.uses.holding.load(Ordering::Relaxed);
@@ -3197,6 +3240,13 @@ struct Uses {
     holding: AtomicBool,
     /// Whether a state call came while the scopes held now were held.
     passed_state: AtomicBool,
+    /// Whether a call of the title's doing work was recorded into it since
+    /// a barrier of the title's last was.
+    worked_since_barrier: AtomicBool,
+    /// One more than [`Uses::recorded`] right after the list's last move
+    /// of a texture by a legacy barrier, 0 before any: a move finding it so
+    /// follows that one with nothing recorded between.
+    moved_at: AtomicU64,
 }
 
 impl Uses {
@@ -3209,6 +3259,67 @@ impl Uses {
             .clear();
         self.holding.store(false, Ordering::Relaxed);
         self.passed_state.store(false, Ordering::Relaxed);
+        self.worked_since_barrier.store(false, Ordering::Relaxed);
+        self.moved_at.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether a call of the title's doing work was recorded since a
+    /// barrier of the title's last was.
+    fn worked_since_barrier(&self) -> bool {
+        self.worked_since_barrier.load(Ordering::Relaxed)
+    }
+
+    /// Whether a move recorded now would follow the last one with nothing
+    /// recorded between, no title barrier held to go first among them.
+    fn joins_last_move(&self) -> bool {
+        !self.holding.load(Ordering::Relaxed)
+            && self.moved_at.load(Ordering::Relaxed)
+                == self.recorded.load(Ordering::Relaxed).wrapping_add(1)
+    }
+
+    /// Notes that a move was just recorded.
+    fn moved(&self) {
+        self.moved_at.store(
+            self.recorded.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// The textures a list moved by legacy barriers since it was opened.
+#[derive(Debug, Default)]
+struct Moved {
+    /// Whether the textures moved now are moved for a call of the title's
+    /// barriers, the title's own transitions, rather than at a use of
+    /// Ravana's.
+    for_title: bool,
+    /// Every move.
+    all: u64,
+    /// Those for a call of the title's barriers, its own transitions.
+    title: u64,
+    /// Those at a use of Ravana's after work of the title's recorded since
+    /// the title's last barrier was.
+    late: u64,
+    /// Those following the move before them with nothing recorded between,
+    /// which could have shared its call.
+    joins: u64,
+}
+
+impl Moved {
+    /// Counts a move: for the title's own transitions as [`Moved::for_title`]
+    /// says; else at a use of Ravana's, late among work when `late`; and
+    /// following the move before it with nothing between when `joins`.
+    fn count(&mut self, late: bool, joins: bool) {
+        self.all += 1;
+        self.title += u64::from(self.for_title);
+        self.late += u64::from(late && !self.for_title);
+        self.joins += u64::from(joins);
+    }
+
+    /// The counts in the order of
+    /// [`crate::list::barrier::scopes::MOVE_KINDS`].
+    const fn counts(&self) -> [u64; crate::list::barrier::scopes::MOVE_KINDS] {
+        [self.all, self.title, self.late, self.joins]
     }
 }
 
@@ -3228,6 +3339,7 @@ fn set_on<'a>(list: &'a ID3D12GraphicsCommandList, uses: &Uses) -> &'a ID3D12Gra
         let held = std::mem::take(&mut *uses.held.lock().unwrap_or_else(PoisonError::into_inner));
         uses.holding.store(false, Ordering::Relaxed);
         uses.passed_state.store(false, Ordering::Relaxed);
+        uses.worked_since_barrier.store(false, Ordering::Relaxed);
         if let Ok(newer) = list.cast::<ID3D12GraphicsCommandList7>() {
             crate::list::barrier::scopes::record(&newer, &held);
         }
