@@ -773,11 +773,12 @@ impl Workers {
         self.came.notify_one();
     }
 
-    /// A thread's life: placed as Ravana's helpers are, never waiting for
+    /// A thread's life: placed as a thread applying list calls
+    /// (`ravana_watch::place_list_thread`), never waiting for
     /// the submission line, then serving for ever; a panic in it ends the
     /// run, as the streams it held would never be applied.
     fn serve(&self) {
-        ravana_watch::place_helper();
+        ravana_watch::place_list_thread();
         crate::queue::line::never_drain_here();
         if catch_unwind(AssertUnwindSafe(|| self.serve_for_ever())).is_err() {
             crate::failure::fail("a thread applying list calls panicked");

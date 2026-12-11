@@ -196,7 +196,7 @@ impl Helpers {
 
     /// A helper's life: each job run, its start and end noted.
     fn serve(&self) {
-        ravana_watch::place_helper();
+        ravana_watch::place_pool();
         loop {
             let job = self.next();
             self.busy.store(self.now(), Ordering::Relaxed);

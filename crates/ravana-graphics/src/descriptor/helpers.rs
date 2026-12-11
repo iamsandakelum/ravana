@@ -2,8 +2,8 @@
 //! its slots made are spread over them and the round's own thread. The
 //! threads are made once and wait between batches, as threads made and
 //! let go for each round brought the process down in parallel runs of the
-//! card tests. Each takes the helper priority as it starts, and the fast
-//! cores from `RAVANA_FAST_CORES=2`, as the other helpers do.
+//! card tests. Each takes the helper priority as it starts and runs on any
+//! processor, as the other pools do (`ravana_watch::place_pool`).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,7 +101,7 @@ impl Helpers {
 
     /// A helper's life: each number of each batch it can take, called.
     fn help(&self) {
-        ravana_watch::place_helper();
+        ravana_watch::place_pool();
         let mut batch = self.batch();
         loop {
             let Some((work, number)) = take(&mut batch) else {

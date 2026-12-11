@@ -40,7 +40,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use ravana_core::switches::{Flag, Number, Rule};
-use ravana_sys::cpu::Priority;
 
 use super::fallback::{self, FenceHold};
 use super::line::{LineWork, SubmitLine, drains_here};
@@ -116,17 +115,6 @@ fn across_on() -> bool {
         JOIN_QUEUES.on()
     }
 }
-
-/// Which of Ravana's threads keep to the fast cores of a processor that
-/// mixes core kinds: `RAVANA_FAST_CORES`.
-static FAST_CORES: Number = Number::new("RAVANA_FAST_CORES");
-
-/// [`FAST_CORES`] when unset.
-const FAST_CORES_DEFAULT: i64 = 2;
-
-/// The least [`FAST_CORES`] at which the line's thread keeps to them, as
-/// a frame waits for it.
-const FAST_STAGE: i64 = 1;
 
 /// Submissions put in parts that were logged so far.
 static PARTS_LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -824,7 +812,7 @@ fn start(line: &'static SubmitLine<LineJob>) -> bool {
 /// The line's thread: placed, then serving `line` for ever; a panic in it
 /// ends the run, as nothing would do the title's work after it.
 fn serve(line: &'static SubmitLine<LineJob>) {
-    place();
+    ravana_watch::place_line();
     if catch_unwind(AssertUnwindSafe(|| serve_for_ever(line))).is_err() {
         crate::failure::fail("the thread serving the submission line panicked");
     }
@@ -833,25 +821,6 @@ fn serve(line: &'static SubmitLine<LineJob>) {
 /// Serves `line` on the calling thread for ever.
 fn serve_for_ever(line: &SubmitLine<LineJob>) {
     line.serve();
-}
-
-/// Raises the calling thread above normal and, from `RAVANA_FAST_CORES`
-/// 1 (2 by default), keeps it to the fastest cores of a processor that
-/// mixes core kinds, as frames wait for it.
-pub(crate) fn place() {
-    if let Err(error) = ravana_sys::cpu::set_current_thread_priority(Priority::AboveNormal) {
-        tracing::debug!(target: "d3d12", %error, "a thread frames wait for keeps its priority");
-    }
-    if FAST_CORES.or(FAST_CORES_DEFAULT) < FAST_STAGE {
-        return;
-    }
-    let fast = ravana_sys::cpu::fast_sets().unwrap_or_default();
-    if fast.is_empty() {
-        return;
-    }
-    if let Err(error) = ravana_sys::cpu::keep_current_thread_on(&fast) {
-        tracing::warn!(target: "d3d12", %error, "a thread frames wait for could not keep to the fast cores");
-    }
 }
 
 /// Puts the submission of `titles` to the queue at `queue` into the line,

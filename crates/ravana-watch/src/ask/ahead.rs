@@ -206,7 +206,7 @@ fn start_asker() -> Option<Mutex<Sender<Job>>> {
     let started = std::thread::Builder::new()
         .name(String::from("ravana-ask-ahead"))
         .spawn(move || {
-            crate::place::helper();
+            crate::place::place(crate::place::Role::Chain);
             ASKING_HERE.set(true);
             while let Ok(Job { put, ranges }) = jobs.recv() {
                 if !begin(put) {
