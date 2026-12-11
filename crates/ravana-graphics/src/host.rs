@@ -412,11 +412,11 @@ impl Host {
         self.queue_lists_needing((which, after), lists, None);
     }
 
-    /// As [`Host::queue_lists_on`] on the queue and behind the wait `on`
-    /// gives, the lists waiting on the card for the pass of the fed heap's
-    /// lane of the copy queue of `need`, the one promised to their
-    /// submission, where one is given, rather than for every pass of that
-    /// lane so far (`RAVANA_FEED_PROMISED`).
+    /// As [`Host::queue_lists_on`] on the queue `which` names, behind the
+    /// wait `after` gives, the lists waiting on the card for the pass of
+    /// the fed heap's lane of the copy queue of `need`, the one promised to
+    /// their submission, where one is given, rather than for every pass of
+    /// that lane so far (`RAVANA_FEED_PROMISED`).
     pub fn queue_lists_needing(
         &self,
         (which, after): (HostQueue, Option<u64>),

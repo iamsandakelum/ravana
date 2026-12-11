@@ -1060,3 +1060,110 @@ fn makers_child() {
     assert!(signals.len() > 1_000, "{made}");
     assert!(sender[1] > 100 && asker[1] > 0 && asker[2] > 0, "{made}");
 }
+
+/// The child bench of what a submission's fed copies cost the threads that
+/// send it, in a process of its own as the fed heap's card buffer is made
+/// once a process.
+const COSTS_CHILD: &str = "memory::feed::tests::costs_child";
+
+/// A bench of what a busy frame's submission's fed copies cost the threads
+/// that send it, with the heap's passes promised to submissions and at
+/// `RAVANA_FEED_PROMISED=0`, each in a process of its own,
+/// [`costs_child`]: prints what each measured.
+#[test]
+#[ignore = "bench: cargo test --release -p ravana-graphics fed_copies_cost -- --ignored --nocapture"]
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn fed_copies_cost() {
+    for variables in [&[][..], &[("RAVANA_FEED_PROMISED", "0")][..]] {
+        let told = crate::tests::in_own_process_told(COSTS_CHILD, variables);
+        for line in told
+            .lines()
+            .filter_map(|line| line.find("fed copies").map(|at| &line[at..]))
+        {
+            println!("{line}");
+        }
+    }
+}
+
+/// The median and the 90th percentile of `times`, in microseconds to the
+/// hundredth; 0 for none.
+fn spread(times: &mut [std::time::Duration]) -> (String, String) {
+    times.sort_unstable();
+    let at = |share: usize| {
+        let nanos = times
+            .get((times.len() * share / 100).min(times.len().saturating_sub(1)))
+            .map_or(0, std::time::Duration::as_nanos);
+        format!("{}.{:02}", nanos / 1_000, nanos % 1_000 / 10)
+    };
+    (at(50), at(90))
+}
+
+/// The body of [`fed_copies_cost`]: the fed heap over a 4 MiB reservation,
+/// then 200 rounds of about 500 writes announced, mostly of up to 4 KiB, a
+/// few larger, the card caught up every 10 rounds. Timed after each round:
+/// with the passes promised to submissions, the submitting thread's ask
+/// for the value its lists wait for, then the pass the sender would make,
+/// made here; at `RAVANA_FEED_PROMISED=0`, the send of every copy cut so
+/// far a submission sent apart makes. Prints the copies taken and uploaded
+/// a round and the medians and 90th percentiles in microseconds.
+#[test]
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn costs_child() {
+    if !crate::tests::own_process(COSTS_CHILD) {
+        return;
+    }
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let promised = decide_lane_tested();
+    let size = 4 << 20;
+    let Some((memory, _copy)) = fed_heap(host, size) else {
+        return;
+    };
+    send(host);
+    let mut seed = 0xC057_5EED_u64;
+    let (mut asks, mut passes) = (Vec::new(), Vec::new());
+    for round in 0..200 {
+        for _ in 0..500 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let draw = usize::try_from(seed >> 33).unwrap();
+            let length = if draw % 50 == 0 {
+                4_097 + draw % 60_000
+            } else {
+                64 + draw % 4_032
+            };
+            let at = (draw / 13) % (size - length);
+            assert!(ravana_sys::safe::write(memory + at, &vec![0x5A; length]));
+            written(memory + at, length, Event::WriteBack);
+        }
+        let began = std::time::Instant::now();
+        if promised {
+            let _ = promised_for(host);
+            asks.push(began.elapsed());
+            let began = std::time::Instant::now();
+            settle(host);
+            passes.push(began.elapsed());
+        } else {
+            send_through(host, cut_until());
+            asks.push(began.elapsed());
+        }
+        if round % 10 == 9 {
+            assert!(host.run_now(&[]).is_ok());
+        }
+    }
+    assert_eq!(copy_queue::owed_fed(), 0);
+    let [taken, uploaded] =
+        [0, 1].map(|at| super::MERGES[at].load(std::sync::atomic::Ordering::Relaxed) / 200);
+    let (ask_median, ask_tail) = spread(&mut asks);
+    let (pass_median, pass_tail) = spread(&mut passes);
+    println!(
+        "fed copies of a 500-write submission, promised {promised}, {taken} copies taken and {uploaded} uploaded a round: the sending threads' share median {ask_median} us, p90 {ask_tail} us; the pass made apart median {pass_median} us, p90 {pass_tail} us"
+    );
+}
