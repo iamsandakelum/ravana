@@ -40,15 +40,16 @@ use super::factory::Buffer;
 use crate::host::Host;
 
 /// A copy the copy queue makes: `length` bytes from `offset` of upload
-/// buffer `from` to `at` of buffer `to` on the card.
-#[derive(Debug, Clone)]
-pub struct Up {
+/// buffer `from` to `at` of buffer `to` on the card, both borrowed from the
+/// sender for the send, so a copy costs no reference counting.
+#[derive(Debug, Clone, Copy)]
+pub struct Up<'a> {
     /// The buffer written.
-    pub to: ID3D12Resource,
+    pub to: &'a ID3D12Resource,
     /// Where in it.
     pub at: u64,
     /// The upload buffer read.
-    pub from: ID3D12Resource,
+    pub from: &'a ID3D12Resource,
     /// Where in it.
     pub offset: u64,
     /// The bytes.
@@ -219,7 +220,7 @@ pub fn finished() -> u64 {
 /// behind them, a new one, which every list put on the host's queue
 /// afterwards waits for; none when there is nothing to send or no queue,
 /// `held` let go at once then.
-pub fn send(host: &Host, ups: &[Up], held: Vec<Buffer>) -> Option<u64> {
+pub fn send(host: &Host, ups: &[Up<'_>], held: Vec<Buffer>) -> Option<u64> {
     send_mapped(host, &[], ups, held)
 }
 
@@ -227,7 +228,7 @@ pub fn send(host: &Host, ups: &[Up], held: Vec<Buffer>) -> Option<u64> {
 /// copies and every list put on the host's queue after them find the
 /// tiles mapped; the reserved buffers are kept until the fence passes the
 /// send. A send of mappings alone signals the fence too.
-pub fn send_mapped(host: &Host, tiles: &[Tile], ups: &[Up], held: Vec<Buffer>) -> Option<u64> {
+pub fn send_mapped(host: &Host, tiles: &[Tile], ups: &[Up<'_>], held: Vec<Buffer>) -> Option<u64> {
     if ups.is_empty() && tiles.is_empty() {
         return None;
     }
@@ -310,7 +311,7 @@ pub fn pass(host: &Host, sends: impl FnOnce(&mut Pass)) -> Option<u64> {
 /// Puts `ups` on `host`'s copy queue in `pass`, as [`send`] does but with
 /// no signal of their own, keeping `held` and the buffers they write under
 /// the pass's value; whether anything went.
-pub fn send_in(pass: &mut Pass, host: &Host, ups: &[Up], held: Vec<Buffer>) -> bool {
+pub fn send_in(pass: &mut Pass, host: &Host, ups: &[Up<'_>], held: Vec<Buffer>) -> bool {
     send_in_mapped(pass, host, &[], ups, held)
 }
 
@@ -321,7 +322,7 @@ pub fn send_in_mapped(
     pass: &mut Pass,
     host: &Host,
     tiles: &[Tile],
-    ups: &[Up],
+    ups: &[Up<'_>],
     held: Vec<Buffer>,
 ) -> bool {
     if ups.is_empty() && tiles.is_empty() {
@@ -422,31 +423,29 @@ pub(crate) fn sent() -> u64 {
 
 /// Puts `ups` on `queue` as runs of lists, each list kept under `value`,
 /// and `held` and the buffers the copies write kept under it until the
-/// fence passes it; counted. Under the turn of sends.
-fn put(queue: &Queue, host: &Host, ups: &[Up], held: Vec<Buffer>, value: u64) {
+/// fence passes it; counted once for the send. Under the turn of sends.
+fn put(queue: &Queue, host: &Host, ups: &[Up<'_>], held: Vec<Buffer>, value: u64) {
     let places: Vec<(usize, u64, u64)> = ups
         .iter()
         .map(|up| (up.to.as_raw().addr(), up.at, up.length))
         .collect();
+    let mut tally = [0_u64; 4];
     for run in runs(&places) {
         let Some((allocator, list)) = fresh_list(host) else {
             crate::failure::fail("no list for the copy queue of bytes sent up");
         };
-        let taken: Vec<&Up> = run.iter().filter_map(|&index| ups.get(index)).collect();
+        let taken: Vec<&Up<'_>> = run.iter().filter_map(|&index| ups.get(index)).collect();
         let shapes: Vec<Shape> = taken.iter().map(|up| shape(up)).collect();
         let joins = joins(&shapes);
         for &(first, length) in &joins {
             let Some(up) = taken.get(first) else {
                 continue;
             };
-            unsafe { list.CopyBufferRegion(&up.to, up.at, &up.from, up.offset, length) };
-            COUNTS[1].fetch_add(1, Ordering::Relaxed);
-            COUNTS[2].fetch_add(length, Ordering::Relaxed);
+            unsafe { list.CopyBufferRegion(up.to, up.at, up.from, up.offset, length) };
+            tally[0] += 1;
+            tally[1] += length;
         }
-        COUNTS[5].fetch_add(
-            u64::try_from(taken.len() - joins.len()).unwrap_or(0),
-            Ordering::Relaxed,
-        );
+        tally[2] += u64::try_from(taken.len() - joins.len()).unwrap_or(0);
         let closed = unsafe { list.Close() };
         let sent = closed.and_then(|()| list.cast::<ID3D12CommandList>());
         match sent {
@@ -456,25 +455,54 @@ fn put(queue: &Queue, host: &Host, ups: &[Up], held: Vec<Buffer>, value: u64) {
             )),
         }
         crate::failure::if_lost(|| String::from("a list of the copy queue of bytes sent up"));
-        COUNTS[3].fetch_add(1, Ordering::Relaxed);
+        tally[3] += 1;
         LISTS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((value, allocator, list));
     }
-    let mut written = HashSet::new();
-    let kept = held.into_iter().map(|buffer| buffer.resource).chain(
-        ups.iter()
-            .filter(|up| written.insert(up.to.as_raw().addr()))
-            .map(|up| up.to.clone()),
-    );
-    HELD.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .extend(kept.map(|resource| (value, resource)));
+    keep(value, held, ups);
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
+    let [copies, bytes, joined, calls] = tally;
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    COUNTS[1].fetch_add(copies, Ordering::Relaxed);
+    COUNTS[2].fetch_add(bytes, Ordering::Relaxed);
+    COUNTS[3].fetch_add(calls, Ordering::Relaxed);
+    COUNTS[5].fetch_add(joined, Ordering::Relaxed);
+}
+
+/// Keeps `held`, the upload buffers of their own a send's copies read, and
+/// each buffer `ups` write once, under the send's `value` until the fence
+/// passes it.
+fn keep(value: u64, held: Vec<Buffer>, ups: &[Up<'_>]) {
+    let kept = held
+        .into_iter()
+        .map(|buffer| buffer.resource)
+        .chain(written(ups).into_iter().cloned());
+    HELD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(kept.map(|resource| (value, resource)));
+}
+
+/// The buffers `ups` write, each once: a copy writing the buffer the one
+/// before it wrote is passed over at once, as a send's copies mostly write
+/// one buffer, and the rest are sorted and their repeats dropped.
+fn written<'a>(ups: &[Up<'a>]) -> Vec<&'a ID3D12Resource> {
+    let mut written: Vec<&'a ID3D12Resource> = Vec::new();
+    for up in ups {
+        if written
+            .last()
+            .is_some_and(|last| last.as_raw() == up.to.as_raw())
+        {
+            continue;
+        }
+        written.push(up.to);
+    }
+    written.sort_unstable_by_key(|resource| resource.as_raw().addr());
+    written.dedup_by_key(|resource| resource.as_raw().addr());
+    written
 }
 
 /// Signals `queue`'s fence to `value` behind what it was given, the last
@@ -654,7 +682,7 @@ pub fn runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
 pub type Shape = (usize, u64, usize, u64, u64);
 
 /// The shape of `up`.
-fn shape(up: &Up) -> Shape {
+fn shape(up: &Up<'_>) -> Shape {
     (
         up.to.as_raw().addr(),
         up.at,

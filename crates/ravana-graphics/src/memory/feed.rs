@@ -895,7 +895,10 @@ pub fn send_in(pass: &mut copy_queue::Pass, host: &Host) -> bool {
 /// Runs in the turn of sends. Arena pieces are marked with the value
 /// `send` returns. With `holding`, the small writes [`lay_out`] keeps are held
 /// again. Returns whether anything was sent.
-fn send_cut(holding: bool, send: impl FnOnce(&[Up], Vec<factory::Buffer>) -> Option<u64>) -> bool {
+fn send_cut(
+    holding: bool,
+    send: impl FnOnce(&[Up<'_>], Vec<factory::Buffer>) -> Option<u64>,
+) -> bool {
     let _turn = SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     if !QUEUED.swap(false, Ordering::AcqRel) {
         return false;
@@ -915,14 +918,14 @@ fn send_cut(holding: bool, send: impl FnOnce(&[Up], Vec<factory::Buffer>) -> Opt
         feed().held.extend(kept);
         QUEUED.store(true, Ordering::Release);
     }
-    let to = copy.shader_buffer().resource.clone();
+    let to = &copy.shader_buffer().resource;
     let base = copy.shader_buffer().at;
-    let ups: Vec<Up> = outs
+    let ups: Vec<Up<'_>> = outs
         .iter()
         .map(|(at, length, piece)| Up {
-            to: to.clone(),
+            to,
             at: base + *at,
-            from: piece.buffer.resource.clone(),
+            from: &piece.buffer.resource,
             offset: piece.offset,
             length: *length,
         })

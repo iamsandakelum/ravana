@@ -1757,18 +1757,18 @@ pub fn send_in(pass: &mut copy_queue::Pass, host: &Host) -> bool {
 /// order cut with the buffers of their own, in the turn of sends, the
 /// pieces of arenas noted taken by the value `send` gives. Whether
 /// anything went.
-fn send_waiting(send: impl FnOnce(&[Up], Vec<factory::Buffer>) -> Option<u64>) -> bool {
+fn send_waiting(send: impl FnOnce(&[Up<'_>], Vec<factory::Buffer>) -> Option<u64>) -> bool {
     let _turn = SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     if !QUEUED.swap(false, Ordering::AcqRel) {
         return false;
     }
     let waiting = take_until_now();
-    let ups: Vec<Up> = waiting
+    let ups: Vec<Up<'_>> = waiting
         .iter()
         .map(|upload| Up {
-            to: upload.to.clone(),
+            to: &upload.to,
             at: upload.at,
-            from: upload.piece.buffer.resource.clone(),
+            from: &upload.piece.buffer.resource,
             offset: upload.piece.offset,
             length: upload.length,
         })

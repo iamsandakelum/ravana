@@ -5,11 +5,30 @@
 //! into them have run, and passes of sends promised to submissions whose
 //! lists wait for them on the card.
 
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
 use super::{Handing, Up, joins, pass, promise, runs, send, send_in, waited};
-use crate::memory::arena::{Arenas, Want};
+use crate::memory::arena::{Arenas, Piece, Want};
 use crate::memory::factory::{Buffer, Kind, make};
+
+/// The copy of `length` bytes from `past` bytes into `piece` to `at` of
+/// `to`.
+fn copy_of<'a>(
+    to: &'a ID3D12Resource,
+    at: u64,
+    piece: &'a Piece,
+    past: u64,
+    length: u64,
+) -> Up<'a> {
+    Up {
+        to,
+        at,
+        from: &piece.buffer.resource,
+        offset: piece.offset + past,
+        length,
+    }
+}
 
 /// A copy all of whose bytes later copies of the send write is left out;
 /// one that shares a byte with an earlier copy of its run begins the next
@@ -86,17 +105,20 @@ fn lists_go_behind_what_was_sent_up() {
     );
     let first = arenas.cut_from(256, &mut made, 0).unwrap();
     first.fill(&[0x21; 256]);
-    let up = |piece: &crate::memory::arena::Piece, at: u64, length: u64| Up {
-        to: target.resource.clone(),
-        at,
-        from: piece.buffer.resource.clone(),
-        offset: piece.offset,
-        length,
-    };
-    let sent = send(host, &[up(&first, 0, 256)], Vec::new()).unwrap();
+    let sent = send(
+        host,
+        &[copy_of(&target.resource, 0, &first, 0, 256)],
+        Vec::new(),
+    )
+    .unwrap();
     let second = arenas.cut(64, 0).unwrap();
     second.fill(&[0x43; 64]);
-    let later = send(host, &[up(&second, 128, 64)], Vec::new()).unwrap();
+    let later = send(
+        host,
+        &[copy_of(&target.resource, 128, &second, 0, 64)],
+        Vec::new(),
+    )
+    .unwrap();
     assert_eq!(later, sent + 1);
     let back = make(host, Kind::ReadBack, 256).unwrap();
     let mut list = crate::list::host::HostList::fresh(host).unwrap();
@@ -159,23 +181,82 @@ fn sends_keep_what_they_write_until_they_have_run() {
     );
     let piece = arenas.cut_from(256, &mut made, 0).unwrap();
     piece.fill(&[0x5a; 256]);
-    let up = |to: &Buffer, at: u64| Up {
-        to: to.resource.clone(),
-        at,
-        from: piece.buffer.resource.clone(),
-        offset: piece.offset + at,
-        length: 128,
+    let up = |to: &Buffer, at: u64| (to.resource.clone(), at);
+    let send_to = |copies: &[(ID3D12Resource, u64)]| {
+        let ups: Vec<Up<'_>> = copies
+            .iter()
+            .map(|(to, at)| copy_of(to, *at, &piece, *at, 128))
+            .collect();
+        send(host, &ups, Vec::new())
     };
-    let sent = send(host, &[up(&target, 0), up(&target, 128)], Vec::new()).unwrap();
+    let sent = send_to(&[up(&target, 0), up(&target, 128)]).unwrap();
     drop(target);
     assert_eq!(held(raw), 1);
     run_behind();
     assert!(super::finished() >= sent);
-    let later = send(host, &[up(&other, 0)], Vec::new()).unwrap();
+    let later = send_to(&[up(&other, 0)]).unwrap();
     assert_eq!(held(raw), 0);
     assert_eq!(held(other_raw), 1);
     run_behind();
     assert!(super::finished() >= later);
+}
+
+/// On the card: a send whose copies write two buffers by turns keeps each
+/// of them once until the copy queue's fence has passed it, and its bytes
+/// are there after.
+#[test]
+fn a_send_keeps_each_buffer_it_writes_once() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let held = |raw: usize| {
+        super::HELD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, resource)| resource.as_raw().addr() == raw)
+            .count()
+    };
+    let one = make(host, Kind::Unordered, 4096).unwrap();
+    let two = make(host, Kind::Unordered, 4096).unwrap();
+    let mut arenas = Arenas::new();
+    let mut made = Some(
+        Want {
+            length: 512,
+            own: false,
+        }
+        .make(host)
+        .unwrap(),
+    );
+    let piece = arenas.cut_from(512, &mut made, 0).unwrap();
+    piece.fill(&[0x3c; 512]);
+    let ups = [
+        copy_of(&one.resource, 0, &piece, 0, 128),
+        copy_of(&two.resource, 0, &piece, 0, 128),
+        copy_of(&one.resource, 128, &piece, 128, 128),
+        copy_of(&two.resource, 128, &piece, 128, 128),
+        copy_of(&one.resource, 256, &piece, 256, 128),
+    ];
+    let sent = send(host, &ups, Vec::new()).unwrap();
+    assert_eq!(held(one.resource.as_raw().addr()), 1);
+    assert_eq!(held(two.resource.as_raw().addr()), 1);
+    let back = make(host, Kind::ReadBack, 384).unwrap();
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&back.resource, 0, &one.resource, 0, 384);
+    }
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
+    let read = unsafe {
+        std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(back.cpu), 384)
+    };
+    assert!(read.iter().all(|&byte| byte == 0x3c), "{read:?}");
+    assert!(super::finished() >= sent);
 }
 
 /// On WARP beside the card: while bytes sent up on the card's copy queue
@@ -232,9 +313,9 @@ fn only_the_copy_queue_s_device_waits_for_it() {
     let gate: ID3D12Fence = unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
     unsafe { copies.queue.Wait(&gate, 1) }.unwrap();
     let up = Up {
-        to: target.resource.clone(),
+        to: &target.resource,
         at: 0,
-        from: piece.buffer.resource.clone(),
+        from: &piece.buffer.resource,
         offset: piece.offset,
         length: 256,
     };
@@ -316,9 +397,9 @@ fn lists_wait_on_the_card_for_a_promised_pass() {
             }
             let told = waited() >= promised;
             let up = Up {
-                to,
+                to: &to,
                 at: 0,
-                from,
+                from: &from,
                 offset,
                 length: 256,
             };

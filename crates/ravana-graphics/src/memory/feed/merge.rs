@@ -90,18 +90,28 @@ pub(super) fn lay(span: &Span, writes: &[Small], into: &mut [u8]) {
     let Some(held) = writes.get(span.writes.clone()) else {
         return;
     };
-    let mut order: Vec<&Small> = held.iter().collect();
-    if span.overlapping {
-        order.sort_unstable_by_key(|write| write.number);
-    }
-    for write in order {
-        let place = usize::try_from(write.at - span.at).unwrap_or(usize::MAX);
-        let length = usize::try_from(write.length).unwrap_or(0);
-        let bytes = std::ptr::with_exposed_provenance::<u8>(write.bytes);
-        let bytes = unsafe { std::slice::from_raw_parts(bytes, length) };
-        if let Some(target) = into.get_mut(place..place.saturating_add(length)) {
-            target.copy_from_slice(bytes);
+    if !span.overlapping {
+        for write in held {
+            put(span.at, write, into);
         }
+        return;
+    }
+    let mut order: Vec<&Small> = held.iter().collect();
+    order.sort_unstable_by_key(|write| write.number);
+    for write in order {
+        put(span.at, write, into);
+    }
+}
+
+/// Copies the bytes of `write` into `into`, which starts at destination
+/// offset `start`.
+fn put(start: u64, write: &Small, into: &mut [u8]) {
+    let place = usize::try_from(write.at - start).unwrap_or(usize::MAX);
+    let length = usize::try_from(write.length).unwrap_or(0);
+    let bytes = std::ptr::with_exposed_provenance::<u8>(write.bytes);
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, length) };
+    if let Some(target) = into.get_mut(place..place.saturating_add(length)) {
+        target.copy_from_slice(bytes);
     }
 }
 
