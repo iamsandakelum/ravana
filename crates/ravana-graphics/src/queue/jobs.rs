@@ -1070,6 +1070,13 @@ pub(crate) fn wake() {
     }
 }
 
+/// Has the line looked at again, when its thread runs, as [`wake`] does,
+/// unless its lock is held, which this never waits for: whether it was
+/// asked, or there is no line to ask.
+pub(crate) fn try_wake() -> bool {
+    running().is_none_or(SubmitLine::try_wake)
+}
+
 /// Waits, when the line's thread runs, until everything free in the line
 /// has been done, the wait counted; at once on the line's own thread and
 /// those it waits for.

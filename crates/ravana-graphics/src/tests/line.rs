@@ -3,8 +3,9 @@
 //! presents, groups that join up to three, some across queues, and
 //! submissions still being gathered), with values of their own; the jobs
 //! steps take out, told so; when the line counts as busy, sending what
-//! scratch slots wait for; and where its thread's time and the card's
-//! gaps go when its gaps are counted.
+//! scratch slots wait for; where its thread's time and the card's gaps go
+//! when its gaps are counted; the relay's wake, which never waits for the
+//! line's lock; and what may not wait under that lock.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -808,7 +809,7 @@ fn gaps_split_the_serving_threads_time() {
         assert!(parked >= least, "{park:?} {parked} {gaps:?}");
     }
     assert!(gaps.relooks >= 2 && gaps.relooks_found >= 2, "{gaps:?}");
-    assert!(gaps.wakes >= 2 && gaps.woken > 0, "{gaps:?}");
+    assert!(gaps.wakes >= 1 && gaps.woken > 0, "{gaps:?}");
     assert_eq!(gaps.gaps, 1, "{gaps:?}");
     let card: u64 = gaps.card.iter().sum();
     assert!(gaps.longest >= 20_000, "{gaps:?}");
@@ -840,4 +841,67 @@ fn gaps_count_nothing_unless_asked() {
     line.card_fed();
     assert!(!line.gaps_on());
     assert_eq!(line.take_gaps(), crate::queue::line::GapCounts::default());
+}
+
+/// The relay's wake never waits for the line's lock: held, here by a put's
+/// action run under it, the wake is refused and says so, for the relay to
+/// leave it to its helper, as it is while the serving thread looks; free,
+/// it is taken, and a parked thread with work in the line is woken by it,
+/// the work done once its fence is set.
+#[test]
+fn a_wake_that_finds_the_lock_held_is_refused() {
+    let line = Arc::new(SubmitLine::new(true).measured(true));
+    let (record, fence) = (Arc::new(Record::default()), Fence::default());
+    let mut refused = None;
+    line.put_behind(1, signal(&fence, 1, &record), false, || {
+        let other = Arc::clone(&line);
+        refused = std::thread::spawn(move || other.try_wake()).join().ok();
+    });
+    assert_eq!(refused, Some(false));
+    assert!(line.try_wake());
+    let server = Arc::clone(&line);
+    std::thread::spawn(move || server.serve());
+    line.put(1, vec![wait(&fence, 5, &record), run("held", &record)]);
+    std::thread::sleep(Duration::from_millis(10));
+    line.take_gaps();
+    let woken = (0..100).any(|_| {
+        let free = line.try_wake();
+        std::thread::sleep(Duration::from_millis(2));
+        free && line.take_gaps().wakes > 0
+    });
+    assert!(woken, "a parked thread was woken");
+    let standing = record.ran();
+    fence.store(5, Ordering::Release);
+    within_a_second(|| record.ran().len() == 1);
+    assert_eq!(standing, Vec::<String>::new());
+}
+
+/// Nothing done under the line's lock may wait for landings or take
+/// scratch slots that may wait: in a build with debug assertions a wait
+/// for the flights' line and such a take asked there, here from a put's
+/// action run under the lock, panic, and the thread no longer counts as
+/// holding the lock once they have.
+#[cfg(debug_assertions)]
+#[test]
+fn waits_for_landings_are_refused_under_the_lock() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use crate::descriptor::scratch::{Patience, Scratch};
+    let (line, record, fence) = parts();
+    let settled = catch_unwind(AssertUnwindSafe(|| {
+        line.put_behind(1, signal(&fence, 1, &record), false, || {
+            crate::list::flights::drain();
+        });
+    }));
+    let scratch = Scratch::new(64, 0);
+    let taken = catch_unwind(AssertUnwindSafe(|| {
+        line.put_behind(2, signal(&fence, 1, &record), false, || {
+            let _ = scratch.take_waiting(8, Patience::of_the_card(Duration::ZERO));
+        });
+    }));
+    assert!(settled.is_err(), "a wait for landings under the lock");
+    assert!(taken.is_err(), "a take of scratch slots under the lock");
+    assert!(!crate::queue::line::holds_line());
+    let outside = scratch.take_waiting(8, Patience::of_the_card(Duration::ZERO));
+    assert!(outside.is_some(), "a take outside the lock");
 }

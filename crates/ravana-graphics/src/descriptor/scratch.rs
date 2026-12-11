@@ -429,6 +429,10 @@ impl Scratch {
     /// none by then takes a run of the reserve, if one is free, counted.
     /// None, counted as refused, when no run is free at all.
     pub(crate) fn take_waiting(&self, count: u32, patience: Patience<'_>) -> Option<u32> {
+        debug_assert!(
+            !crate::queue::line::holds_line(),
+            "a take of scratch slots under the submission line's lock"
+        );
         let mut ring = self.ring();
         if let Some(first) = ring.take_leaving(count, patience.leave) {
             let off = ring.in_use() - ring.flying();

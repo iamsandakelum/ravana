@@ -372,6 +372,18 @@ static TO_LAND_MOVED: Condvar = Condvar::new();
 /// The landings handed to the lander whose rest it has not done yet.
 static LANDER_PENDING: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the relay wakes the submission line itself once a landing has
+/// set what the line's waits may stand at, the helper poked only where the
+/// line's lock is held then or the title's queues hold work themselves,
+/// rather than leaving every wake to the helper: `RAVANA_RELAY_WAKES`, on
+/// unless 0.
+static RELAY_WAKES: Flag = Flag::new("RAVANA_RELAY_WAKES", Rule::OnUnlessZero);
+
+/// Since the last counts line: the landings after which the relay woke
+/// the line itself, and those whose wake it left to the helper as the
+/// line's lock was held.
+static WAKES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Whether the rest of a landing, its lists recycled and what it holds let
 /// go, is left to the lander once the signals behind it are set, rather
 /// than done before the next item of the line: `RAVANA_LANDER`, on unless
@@ -679,6 +691,10 @@ pub fn drain_for(why: Why) -> bool {
 /// air. Nothing on the relay or with flights off. Whether it waited,
 /// counted for `why` with the time.
 pub fn settle(why: Why, still: impl Fn() -> bool) -> bool {
+    debug_assert!(
+        !crate::queue::line::holds_line(),
+        "a wait for landings under the submission line's lock"
+    );
     if !on() || RELAY.get() {
         return false;
     }
@@ -1218,9 +1234,10 @@ fn signal_landed(fence: usize, value: u64, taken: Instant) {
 /// counted; then what the lists of the flights left to the lander held
 /// only while they could run let go, their scratch slots given back in one
 /// step a heap for the whole batch, timed; then the line's written
-/// memory made again of what is left, the waiters told and the helper
-/// poked; and last, with `RAVANA_LANDER=1`, the rest of each flight's
-/// landing handed to the lander.
+/// memory made again of what is left, the waiters told, and the line
+/// woken, by the relay itself with `RAVANA_RELAY_WAKES` where its lock is
+/// free, else by the helper poked; and last, with `RAVANA_LANDER=1`, the
+/// rest of each flight's landing handed to the lander.
 fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
     if host.removed().is_some() {
         crate::failure::fail("flights on the card");
@@ -1303,8 +1320,7 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
         IN_FLIGHT.store(structure, Ordering::Relaxed);
     }
     LANDED.notify_all();
-    *POKED.lock().unwrap_or_else(PoisonError::into_inner) = true;
-    POKE.notify_one();
+    wake_after_landing();
     if !rest.is_empty() {
         TO_LAND
             .lock()
@@ -1312,6 +1328,34 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
             .append(&mut rest);
         TO_LAND_MOVED.notify_one();
     }
+}
+
+/// Wakes the line after a landing: with `RAVANA_RELAY_WAKES`, on the relay
+/// where the line's lock is free, counted, the helper poked only where it
+/// is held, counted, or where the title's queues hold work themselves;
+/// otherwise every wake goes to the helper.
+fn wake_after_landing() {
+    let woken = || {
+        let free = crate::queue::jobs::try_wake();
+        WAKES[usize::from(!free)].fetch_add(1, Ordering::Relaxed);
+        free
+    };
+    if helper_needed(RELAY_WAKES.on(), woken, crate::queue::fallback::holding) {
+        *POKED.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        POKE.notify_one();
+    }
+}
+
+/// Whether the helper is poked after a landing: always unless the relay
+/// `wakes` the line itself; where it does, when `woken`, its own try, found
+/// the line's lock held, or the title's queues hold work themselves,
+/// `holding`, which only a release lets go.
+fn helper_needed(
+    wakes: bool,
+    woken: impl FnOnce() -> bool,
+    holding: impl FnOnce() -> bool,
+) -> bool {
+    !(wakes && woken()) || holding()
 }
 
 /// The lander's life: the rest of each landing the relay hands it, in the
@@ -1377,10 +1421,12 @@ fn helper() {
 /// yet to do, the relay's milliseconds landing what title memory shows of
 /// its flights and letting go of what their lists held only while they
 /// could run, the milliseconds from the relay taking a batch to a signal
-/// of it set, on average and at the longest, and the merges under
-/// flights' writes; the relay's landing, the lag to a signal, the waits
-/// with the most lists in the air, the sweep's waits and the objects let
-/// go and not dropped yet handed to Ravana's panels too while one shows.
+/// of it set, on average and at the longest, the wakes of the line the
+/// relay did itself and those it left to the helper as the line's lock
+/// was held, and the merges under flights' writes; the relay's landing,
+/// the lag to a signal, the waits with the most lists in the air, the
+/// sweep's waits and the objects let go and not dropped yet handed to
+/// Ravana's panels too while one shows.
 fn speak(frames: u64, _long: bool) {
     let [
         sent,
@@ -1396,6 +1442,9 @@ fn speak(frames: u64, _long: bool) {
         shown,
         letting_go,
     ] = COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    let [relay_wakes, helper_wakes] = WAKES
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let waits = WAITS.each_ref().map(|[count, micros]| {
@@ -1455,7 +1504,7 @@ fn speak(frames: u64, _long: bool) {
         per_frame(swept, frames) / 1000.0,
         per_frame(crate::resource::release::counts().0, 1),
     );
-    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), met_by_flights = per(met), reasons, read_by, relay_landing_ms = millis(landing), relay_waiting_ms = millis(idle), lander_ms = millis(recycling), relay_memory_ms = millis(shown), relay_slots_ms = millis(letting_go), lander_behind = LANDER_PENDING.load(Ordering::Relaxed), signal_lag_ms = signal_lag, signal_lag_longest_ms = signal_lag_longest, under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
+    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), met_by_flights = per(met), reasons, read_by, relay_landing_ms = millis(landing), relay_waiting_ms = millis(idle), lander_ms = millis(recycling), relay_memory_ms = millis(shown), relay_slots_ms = millis(letting_go), lander_behind = LANDER_PENDING.load(Ordering::Relaxed), signal_lag_ms = signal_lag, signal_lag_longest_ms = signal_lag_longest, relay_wakes = per(relay_wakes), helper_wakes = per(helper_wakes), under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
 }
 
 /// `count` a frame of `frames` frames.
@@ -1472,8 +1521,8 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::{
-        Item, Lands, RUN_STAGE, Reached, UNSET, Writers, join, landable, met_in, stage_of,
-        touching_in,
+        Item, Lands, RUN_STAGE, Reached, UNSET, Writers, helper_needed, join, landable, met_in,
+        stage_of, touching_in,
     };
     use crate::host::Host;
     use crate::list::handoff::{Turn, settle_due, settle_every, sweep_turn};
@@ -1793,6 +1842,28 @@ mod tests {
             Err("a value behind a flight is written there")
         );
         assert_eq!(writers.holder(0x6008, 0x7000), Ok(None));
+    }
+
+    /// After a landing the helper is poked every time while the relay does
+    /// not wake the line itself, the relay's own try not even made; where
+    /// it does, only when its try found the line's lock held, or the
+    /// title's queues hold work themselves.
+    #[test]
+    fn the_helper_wakes_the_line_only_where_the_relay_cannot() {
+        let made = std::cell::Cell::new(0);
+        let relay = |free: bool| {
+            let made = &made;
+            move || {
+                made.set(made.get() + 1);
+                free
+            }
+        };
+        assert!(helper_needed(false, relay(true), || false));
+        assert_eq!(made.get(), 0);
+        assert!(!helper_needed(true, relay(true), || false));
+        assert!(helper_needed(true, relay(false), || false));
+        assert!(helper_needed(true, relay(true), || true));
+        assert_eq!(made.get(), 3);
     }
 
     /// The line's written memory with values of our own: ranges join where

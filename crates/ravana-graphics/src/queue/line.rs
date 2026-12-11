@@ -14,8 +14,9 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 /// How long the serving thread waits for work before it looks again
@@ -29,6 +30,43 @@ thread_local! {
 
     /// Whether this thread serves a line.
     static SERVING: Cell<bool> = const { Cell::new(false) };
+
+    /// How many lines' locks this thread holds, counted in builds with
+    /// debug assertions.
+    static HOLDING: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Whether the calling thread holds a line's lock, as builds with debug
+/// assertions count it. Nothing done under that lock may wait for the
+/// relay, the lander, a landing or a scratch take: the relay wakes the
+/// line through it, and a wait there would stand the line still for the
+/// landing besides.
+pub fn holds_line() -> bool {
+    HOLDING.get() > 0
+}
+
+/// The calling thread marked as holding a line's lock while this lives,
+/// in builds with debug assertions.
+#[derive(Debug)]
+struct Holding;
+
+impl Holding {
+    /// The mark, counted on the calling thread.
+    fn mark() -> Self {
+        if cfg!(debug_assertions) {
+            HOLDING.set(HOLDING.get().saturating_add(1));
+        }
+        Self
+    }
+}
+
+impl Drop for Holding {
+    /// The mark taken back.
+    fn drop(&mut self) {
+        if cfg!(debug_assertions) {
+            HOLDING.set(HOLDING.get().saturating_sub(1));
+        }
+    }
 }
 
 /// Whether the calling thread serves a line, whose work it alone does.
@@ -510,7 +548,54 @@ impl<W: LineWork> State<W> {
     }
 }
 
-/// The line, its lock and the two conditions threads wait on.
+/// The line's state locked, the calling thread marked as holding the lock
+/// while it is, and while it waits on a condition, when nothing runs on it.
+#[derive(Debug)]
+struct Locked<'a, W> {
+    /// The state, under its lock.
+    guard: MutexGuard<'a, State<W>>,
+    /// The mark, let go once the lock is.
+    _held: Holding,
+}
+
+impl<W> Deref for Locked<'_, W> {
+    type Target = State<W>;
+
+    /// The state.
+    fn deref(&self) -> &State<W> {
+        &self.guard
+    }
+}
+
+impl<W> DerefMut for Locked<'_, W> {
+    /// The state, to change.
+    fn deref_mut(&mut self) -> &mut State<W> {
+        &mut self.guard
+    }
+}
+
+impl<W> Locked<'_, W> {
+    /// Waits on `condition`, the lock let go meanwhile and taken again.
+    fn wait(self, condition: &Condvar) -> Self {
+        let guard = condition
+            .wait(self.guard)
+            .unwrap_or_else(PoisonError::into_inner);
+        Self { guard, ..self }
+    }
+
+    /// Waits on `condition` for `most` at the longest, the lock let go
+    /// meanwhile and taken again: whether the time ran out.
+    fn wait_for(self, condition: &Condvar, most: Duration) -> (Self, bool) {
+        let (guard, waited) = condition
+            .wait_timeout(self.guard, most)
+            .unwrap_or_else(PoisonError::into_inner);
+        (Self { guard, ..self }, waited.timed_out())
+    }
+}
+
+/// The line, its lock and the two conditions threads wait on. Nothing done
+/// under its lock may wait for the relay, the lander, a landing or a
+/// scratch take ([`holds_line`]).
 #[derive(Debug)]
 pub struct SubmitLine<W> {
     /// The state.
@@ -655,9 +740,12 @@ impl<W: LineWork> SubmitLine<W> {
         self.busy.load(Ordering::Acquire)
     }
 
-    /// The state, locked.
-    fn lock(&self) -> MutexGuard<'_, State<W>> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The state, locked, the calling thread marked as holding it.
+    fn lock(&self) -> Locked<'_, W> {
+        Locked {
+            guard: self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            _held: Holding::mark(),
+        }
     }
 
     /// Counts one more ask in `state`; the first while the serving thread
@@ -672,7 +760,7 @@ impl<W: LineWork> SubmitLine<W> {
     }
 
     /// Counts one more ask and wakes the serving thread.
-    fn ask(&self, mut state: MutexGuard<'_, State<W>>) {
+    fn ask(&self, mut state: Locked<'_, W>) {
         self.count_ask(&mut state);
         drop(state);
         self.work.notify_one();
@@ -736,6 +824,24 @@ impl<W: LineWork> SubmitLine<W> {
         }
     }
 
+    /// Wakes the serving thread as [`SubmitLine::wake`] does, unless the
+    /// line's lock is held, which it never waits for: whether it was free.
+    pub fn try_wake(&self) -> bool {
+        let guard = match self.state.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        let state = Locked {
+            guard,
+            _held: Holding::mark(),
+        };
+        if !state.entries.is_empty() {
+            self.ask(state);
+        }
+        true
+    }
+
     /// Takes along into `work`, the submission of `queue` being done, the
     /// entries of that queue below `limit` that follow it, one by one, until
     /// one is given back: each taken out under the lock `state` and offered
@@ -747,11 +853,11 @@ impl<W: LineWork> SubmitLine<W> {
     /// taken along.
     fn join<'a>(
         &'a self,
-        mut state: MutexGuard<'a, State<W>>,
+        mut state: Locked<'a, W>,
         (queue, limit): (usize, u64),
         work: &mut W,
         mut mark: u64,
-    ) -> (MutexGuard<'a, State<W>>, u64, usize) {
+    ) -> (Locked<'a, W>, u64, usize) {
         let mut submissions = 0;
         while let Some(next) = state
             .entries
@@ -819,11 +925,11 @@ impl<W: LineWork> SubmitLine<W> {
     /// submissions taken along.
     fn join_across<'a>(
         &'a self,
-        mut state: MutexGuard<'a, State<W>>,
+        mut state: Locked<'a, W>,
         (queue, limit): (usize, u64),
         work: &mut W,
         mut mark: u64,
-    ) -> (MutexGuard<'a, State<W>>, u64, usize) {
+    ) -> (Locked<'a, W>, u64, usize) {
         let mut submissions = 0;
         let mut passed = vec![queue];
         while let Some(next) = state.head_to_offer(limit, &mut passed) {
@@ -892,10 +998,7 @@ impl<W: LineWork> SubmitLine<W> {
         let ticket = state.asked;
         self.work.notify_one();
         while state.served < ticket {
-            state = self
-                .moved
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = state.wait(&self.moved);
         }
     }
 
@@ -904,10 +1007,7 @@ impl<W: LineWork> SubmitLine<W> {
     pub fn wait_for_presents(&self, most: usize) {
         let mut state = self.lock();
         while state.presents > most {
-            state = self
-                .moved
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = state.wait(&self.moved);
         }
     }
 
@@ -918,10 +1018,7 @@ impl<W: LineWork> SubmitLine<W> {
     pub fn wait_for_room(&self, most: usize) {
         let mut state = self.lock();
         while state.submissions > most && state.served < state.asked {
-            state = self
-                .moved
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = state.wait(&self.moved);
         }
     }
 
@@ -1129,17 +1226,11 @@ impl<W: LineWork> SubmitLine<W> {
         let mut state = self.lock();
         while state.asked == state.served {
             if state.entries.is_empty() {
-                state = self
-                    .work
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
+                state = state.wait(&self.work);
             } else {
-                let (guard, waited) = self
-                    .work
-                    .wait_timeout(state, RELOOK)
-                    .unwrap_or_else(PoisonError::into_inner);
-                state = guard;
-                if waited.timed_out() {
+                let (locked, timed_out) = state.wait_for(&self.work, RELOOK);
+                state = locked;
+                if timed_out {
                     break;
                 }
             }
@@ -1171,17 +1262,11 @@ impl<W: LineWork> SubmitLine<W> {
         let mut relooked = false;
         while state.asked == state.served {
             if state.entries.is_empty() {
-                state = self
-                    .work
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
+                state = state.wait(&self.work);
             } else {
-                let (guard, waited) = self
-                    .work
-                    .wait_timeout(state, RELOOK)
-                    .unwrap_or_else(PoisonError::into_inner);
-                state = guard;
-                if waited.timed_out() {
+                let (locked, timed_out) = state.wait_for(&self.work, RELOOK);
+                state = locked;
+                if timed_out {
                     relooked = true;
                     break;
                 }
