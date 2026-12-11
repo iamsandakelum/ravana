@@ -13,16 +13,26 @@
 //! Ravana records and runs at once are sent so by [`submitted`] before
 //! they run. Where the title gives its memory back the book changes at
 //! once, as the title does so only once the card has run every list that
-//! used it. With `RAVANA_ORDERED_NAMES=0` the book changes as the work is
-//! recorded and a table is filled as its top level is, as before.
+//! used it. A top level put at an address makes its table what its range
+//! and its instance array hold, a copy of one the tables its source's
+//! hold then, so each holds what the card finds named in it once it has
+//! run the lists sent; the list making the change keeps the tables they
+//! held before until its reset, as the lists sent before it, which the
+//! card runs first, may read what those name. A top level put on a list
+//! not sent yet is noted until the list is sent or let go, so a dispatch
+//! binding its address from the book meanwhile is counted. With
+//! `RAVANA_ORDERED_NAMES=0` the book changes as the work is recorded and a
+//! table is filled as its top level is, as before.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 
+use super::instances::Fill;
+use super::positions::Piece;
 use super::slabs::Range;
-use super::{Structure, frozen, instances, overlapping};
+use super::{Kept, Structure, frozen, instances, overlapping};
 use crate::list::host::HostList;
 
 /// The book as the card will find it once it has run the lists sent so far.
@@ -42,7 +52,7 @@ thread_local! {
 
 /// Whether what a list does to the book waits for the list to be sent:
 /// the switch, and in a test unless its thread turned it off.
-fn ordered() -> bool {
+pub(super) fn ordered() -> bool {
     #[cfg(test)]
     if UNORDERED_TESTED.get() {
         return false;
@@ -60,6 +70,10 @@ fn locked() -> std::sync::MutexGuard<'static, BTreeMap<u64, Structure>> {
 enum Change {
     /// A structure put at a title address.
     Put(u64, Structure),
+    /// A copy of a structure put at a title address, with its source's
+    /// range and instance array, whose tables it takes as the card finds
+    /// them as it runs the copy.
+    Copied(u64, Structure, Arc<Range>, Option<Arc<Piece>>),
     /// What stood at a title address taken out.
     Remove(u64),
     /// The bottom level at a title address, while it still lies in the
@@ -80,13 +94,15 @@ pub(crate) struct Pending {
     spans: BTreeMap<u64, u64>,
     /// The tables its top levels read, each with the count of changes
     /// recorded before it, filled as the list is sent.
-    tables: Vec<(usize, Arc<instances::Fill>)>,
+    tables: Vec<(usize, Arc<Fill>)>,
     /// The witnesses of the held builds' inputs it copies, marked as the
     /// list is sent (`frozen`).
     witnesses: Vec<frozen::Witness>,
     /// The chunk of the ring its snapshots are carved from while it is
     /// recorded, let go as it is sent or reset (`frozen`).
     chunk: Option<Arc<frozen::Chunk>>,
+    /// The top levels it put, noted until it is sent or let go.
+    unsent: Vec<Unsent>,
 }
 
 impl Pending {
@@ -94,6 +110,62 @@ impl Pending {
     pub(crate) fn is_empty(&self) -> bool {
         self.changes.is_empty() && self.tables.is_empty() && self.witnesses.is_empty()
     }
+}
+
+/// The card addresses of the ranges of the top levels put at each title
+/// address on lists not sent yet, one for each.
+static UNSENT: Mutex<BTreeMap<u64, Vec<u64>>> = Mutex::new(BTreeMap::new());
+
+/// A top level put at a title address on a list not sent yet, noted in
+/// [`UNSENT`] until the list is sent or let go.
+#[derive(Debug)]
+struct Unsent {
+    /// The title address.
+    at: u64,
+    /// The card address of its range.
+    gpu: u64,
+}
+
+impl Unsent {
+    /// Notes a top level put at title address `at` in the range at card
+    /// address `gpu`.
+    fn noted(at: u64, gpu: u64) -> Self {
+        UNSENT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(at)
+            .or_default()
+            .push(gpu);
+        Self { at, gpu }
+    }
+}
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        let mut unsent = UNSENT.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(ranges) = unsent.get_mut(&self.at) else {
+            return;
+        };
+        if let Some(place) = ranges.iter().position(|&gpu| gpu == self.gpu) {
+            ranges.swap_remove(place);
+        }
+        if ranges.is_empty() {
+            unsent.remove(&self.at);
+        }
+    }
+}
+
+/// Whether a top level put at title address `at` waits on a list not sent
+/// yet, and whether one of those lies elsewhere than the range at card
+/// address `bound`.
+pub(super) fn unsent(at: u64, bound: u64) -> (bool, bool) {
+    UNSENT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&at)
+        .map_or((false, false), |ranges| {
+            (true, ranges.iter().any(|&gpu| gpu != bound))
+        })
 }
 
 /// The structure the work recorded next on `list` finds at title address
@@ -105,16 +177,73 @@ pub(super) fn get(list: &HostList, at: u64) -> Option<Structure> {
     }
 }
 
+/// Whether the work recorded next on `list` finds title address `at` among
+/// the list's own changes, not in the book.
+pub(super) fn own(list: &HostList, at: u64) -> bool {
+    list.structures().view.contains_key(&at)
+}
+
 /// Puts `structure` at title address `at` for the work recorded next on
 /// `list`, the structures whose bytes meet its own taken out there too,
 /// those at addresses the list's own work reached judged as that work
 /// left them; the book's once the list is sent, or at once with the
-/// switch at 0.
+/// switch at 0. A top level's range and instance array then hold its
+/// table ([`name`]).
 pub(super) fn put(list: &mut HostList, at: u64, structure: Structure) {
     if !ordered() {
+        let mut displaced = Vec::new();
+        let held = structure.held.clone();
+        name(&structure, (held.clone(), held), &mut displaced);
         put_in(&mut locked(), at, structure);
+        keep(list, displaced);
         return;
     }
+    viewed(list, at, &structure);
+    let pending = list.structures_mut();
+    if structure.top {
+        pending
+            .unsent
+            .push(Unsent::noted(at, structure.range.gpu()));
+    }
+    pending.changes.push(Change::Put(at, structure));
+}
+
+/// Puts `structure` at title address `at` for the work recorded next on
+/// `list` as [`put`] does, a copy of the structure lying in the range
+/// `range` with the instance array `array`: its range and its array then
+/// hold what the card finds named in those as it runs the copy, its own
+/// table that of the range ([`copy_named`]).
+pub(super) fn copied(
+    list: &mut HostList,
+    at: u64,
+    mut structure: Structure,
+    (range, array): (Arc<Range>, Option<Arc<Piece>>),
+) {
+    if !ordered() {
+        let mut displaced = Vec::new();
+        let named = copy_named(&mut structure, (&range, array.as_deref()));
+        name(&structure, named, &mut displaced);
+        put_in(&mut locked(), at, structure);
+        keep(list, displaced);
+        return;
+    }
+    viewed(list, at, &structure);
+    let pending = list.structures_mut();
+    if structure.top {
+        pending
+            .unsent
+            .push(Unsent::noted(at, structure.range.gpu()));
+    }
+    pending
+        .changes
+        .push(Change::Copied(at, structure, range, array));
+}
+
+/// Puts `structure` at title address `at` in the view of `list`'s own
+/// changes, the structures whose bytes meet its own taken out there too,
+/// those at addresses the list's own work reached judged as that work
+/// left them.
+fn viewed(list: &mut HostList, at: u64, structure: &Structure) {
     let span = (at, structure.span);
     let pending = list.structures_mut();
     let mut gone = overlapping(&*locked(), |other| other.span, span);
@@ -126,7 +255,13 @@ pub(super) fn put(list: &mut HostList, at: u64, structure: Structure) {
     }
     pending.spans.insert(at, structure.span);
     pending.view.insert(at, Some(structure.clone()));
-    pending.changes.push(Change::Put(at, structure));
+}
+
+/// Keeps the tables `displaced` on `list` until its reset.
+fn keep(list: &mut HostList, displaced: Vec<Arc<Fill>>) {
+    for table in displaced {
+        list.keep_alive(table as Kept);
+    }
 }
 
 /// Takes out what stands at title address `at` for the work recorded next
@@ -134,7 +269,7 @@ pub(super) fn put(list: &mut HostList, at: u64, structure: Structure) {
 /// switch at 0.
 pub(super) fn remove(list: &mut HostList, at: u64) {
     if !ordered() {
-        apply(&mut locked(), Change::Remove(at));
+        apply(&mut locked(), Change::Remove(at), &mut Vec::new());
         return;
     }
     let pending = list.structures_mut();
@@ -176,7 +311,7 @@ pub(super) fn swap(
 /// Notes `fill`, a table a top level recorded next on `list` reads, to be
 /// filled as the list is sent from the book with the list's changes so
 /// far; filled from the book now with the switch at 0.
-pub(super) fn table(list: &mut HostList, fill: Arc<instances::Fill>) {
+pub(super) fn table(list: &mut HostList, fill: Arc<Fill>) {
     if !ordered() {
         fill.fill(&locked());
         return;
@@ -211,7 +346,10 @@ pub(super) fn reach(list: &HostList) -> usize {
 /// book's, in the order recorded; nothing after. The card runs the list
 /// after every list sent before it and before every list sent after. The
 /// witnesses of the held builds' inputs it copies are marked first, those
-/// inputs good for the lists sent after it.
+/// inputs good for the lists sent after it. The tables the ranges and
+/// instance arrays its changes reach held before are kept by the list
+/// until its reset ([`name`]), and its top levels are no longer noted as
+/// unsent.
 pub(crate) fn submitted(list: &mut HostList) {
     let pending = std::mem::take(list.structures_mut());
     if pending.is_empty() {
@@ -223,23 +361,37 @@ pub(crate) fn submitted(list: &mut HostList) {
     for witness in &pending.witnesses {
         witness.sent();
     }
+    let mut displaced = Vec::new();
     let mut book = locked();
     let mut tables = pending.tables.into_iter().peekable();
     for (place, change) in pending.changes.into_iter().enumerate() {
         while let Some((_, fill)) = tables.next_if(|(before, _)| *before <= place) {
             fill.fill(&book);
         }
-        apply(&mut book, change);
+        apply(&mut book, change, &mut displaced);
     }
     for (_, fill) in tables {
         fill.fill(&book);
     }
+    drop(book);
+    keep(list, displaced);
+    drop(pending.unsent);
 }
 
-/// Makes `change` the book's.
-fn apply(book: &mut BTreeMap<u64, Structure>, change: Change) {
+/// Makes `change` the book's, the tables the ranges and instance arrays
+/// it reaches held before put in `displaced` ([`name`]).
+fn apply(book: &mut BTreeMap<u64, Structure>, change: Change, displaced: &mut Vec<Arc<Fill>>) {
     match change {
-        Change::Put(at, structure) => put_in(book, at, structure),
+        Change::Put(at, structure) => {
+            let held = structure.held.clone();
+            name(&structure, (held.clone(), held), displaced);
+            put_in(book, at, structure);
+        }
+        Change::Copied(at, mut structure, range, array) => {
+            let named = copy_named(&mut structure, (&range, array.as_deref()));
+            name(&structure, named, displaced);
+            put_in(book, at, structure);
+        }
         Change::Remove(at) => {
             if book.remove(&at).is_some_and(|structure| !structure.top) {
                 instances::changed();
@@ -249,6 +401,40 @@ fn apply(book: &mut BTreeMap<u64, Structure>, change: Change) {
             swap_in(book, at, &built, (compacted, stamp));
         }
     }
+}
+
+/// Makes the tables `named` what the range and the instance array of
+/// `structure`, a top level, hold: what the card finds named in them once
+/// it has run the change putting it in the book. The tables they held
+/// before go into `displaced`, for the list making the change to keep
+/// until its reset, as the lists sent before it may read what those name.
+/// Nothing for a bottom level.
+fn name(
+    structure: &Structure,
+    (range, array): (Option<Arc<Fill>>, Option<Arc<Fill>>),
+    displaced: &mut Vec<Arc<Fill>>,
+) {
+    if !structure.top {
+        return;
+    }
+    displaced.extend(structure.range.named().replace(range));
+    if let Some(piece) = &structure.copy {
+        displaced.extend(piece.named().replace(array));
+    }
+}
+
+/// The tables `structure`, put at an address as a copy of the structure
+/// lying in `range` with the instance array `array`, takes: what the card
+/// finds named in those as it runs the copy, its range's and its array's,
+/// the first made its own table too.
+fn copy_named(
+    structure: &mut Structure,
+    (range, array): (&Range, Option<&Piece>),
+) -> (Option<Arc<Fill>>, Option<Arc<Fill>>) {
+    let held = range.named().get();
+    let listed = array.and_then(|piece| piece.named().get());
+    structure.held.clone_from(&held);
+    (held, listed)
 }
 
 /// Gives the bottom level in `book` at title address `at`, while it lies

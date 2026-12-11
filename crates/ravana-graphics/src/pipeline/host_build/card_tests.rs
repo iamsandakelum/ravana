@@ -73,7 +73,7 @@ void main() {}
 
 /// The program `source` compiled for `profile` by the PC's shader
 /// compiler; none without one.
-fn compiled(source: &str, profile: &str) -> Option<Vec<u8>> {
+pub(crate) fn compiled(source: &str, profile: &str) -> Option<Vec<u8>> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let compiler = ravana_d3d::pc_compiler()?;
     let number = NEXT.fetch_add(1, Ordering::Relaxed);

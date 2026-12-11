@@ -17,7 +17,9 @@
 //! that structure yet in its order, and is counted apart, named before
 //! built (`stamps`). The same pass writes the top level's instance array
 //! in the pool. A top level built so holds every bottom level the table
-//! names and their copies, as any of them may be named. What a table holds
+//! names and their copies, as any of them may be named, and so do its
+//! range and its array while it is what the card finds built there last
+//! (`Named`). What a table holds
 //! is made again only once a bottom level in the book changed: made, ended,
 //! or given another range, copy or stamp.
 
@@ -172,6 +174,32 @@ pub(super) fn standing(book: &BTreeMap<u64, Structure>) -> Arc<Standing> {
     });
     *last = Some((now, Arc::clone(&made)));
     made
+}
+
+/// The table of the bottom levels named by what the card finds written
+/// last in a piece of structure memory, a top level in its range or its
+/// instances in its array, as the lists sent so far leave it; none for a
+/// bottom level's. The piece holds it while it lives, so a list keeping
+/// the piece for a read keeps what the card finds named there.
+#[derive(Debug, Default)]
+pub(super) struct Named(Mutex<Option<Arc<Fill>>>);
+
+impl Named {
+    /// The table it holds.
+    pub(super) fn get(&self) -> Option<Arc<Fill>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Holds `table` in place of the one held before, which it gives back.
+    pub(super) fn replace(&self, table: Option<Arc<Fill>>) -> Option<Arc<Fill>> {
+        std::mem::replace(
+            &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            table,
+        )
+    }
 }
 
 /// A table of the bottom levels standing that the instance passes of a

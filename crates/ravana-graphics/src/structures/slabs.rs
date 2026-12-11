@@ -5,7 +5,9 @@
 //! its range is, and one of 64 MiB no range of is taken let go once another
 //! such stands spare. A range is free again once nothing holds it: not the book
 //! of structures, no top level built over it and no list that built,
-//! copied or read it, until that list is reset. A range keeps a slot among
+//! copied or read it, until that list is reset; a top level's range holds
+//! the table of the bottom levels the top level the card finds built in it
+//! last names (`instances`). A range keeps a slot among
 //! the stamps that tell what the card built in it while it lives
 //! (`stamps`). Structures take 1 GiB at
 //! most. A call's builds share one scratch buffer of the card's own memory,
@@ -73,12 +75,21 @@ pub(super) struct Range {
     /// Its slot among the stamps telling what the card built in it; none
     /// past the slots.
     slot: Option<super::stamps::Slot>,
+    /// The table of the bottom levels the top level the card finds built
+    /// in it last names.
+    named: super::instances::Named,
 }
 
 impl Range {
     /// Its card address.
     pub(super) fn gpu(&self) -> u64 {
         self.slab.gpu + self.start
+    }
+
+    /// The table of the bottom levels the top level the card finds built
+    /// in it last names, which it holds.
+    pub(super) const fn named(&self) -> &super::instances::Named {
+        &self.named
     }
 
     /// Its bytes.
@@ -224,6 +235,7 @@ pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Range>> {
         start,
         len,
         slot,
+        named: super::instances::Named::default(),
     }))
 }
 
