@@ -46,18 +46,6 @@ static MAPPERS: OnceLock<Mappers> = OnceLock::new();
 /// `RAVANA_MAPPINGS_IN_ORDER`, on unless 0.
 static IN_ORDER: Flag = Flag::new("RAVANA_MAPPINGS_IN_ORDER", Rule::OnUnlessZero);
 
-/// Whether the pool pages a mapping's copies take are looked up at the
-/// call as well as when they are made, and the mappings whose pages moved
-/// meanwhile counted and told: `RAVANA_MAPPING_SOURCES`, on unless 0.
-static SOURCES: Flag = Flag::new("RAVANA_MAPPING_SOURCES", Rule::OnUnlessZero);
-
-/// The mappings with their pool pages looked up twice since the meter
-/// last spoke, those whose pages moved, and the pages that did.
-static MOVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
-/// Mappings whose pool pages moved since the start.
-static MOVED_SEEN: AtomicU64 = AtomicU64::new(0);
-
 /// A copy of a page mapping not made yet: its mapping's number, its
 /// destination's start and end, the pool memory it shows there, 0 for an
 /// unmapping, and when it was asked.
@@ -142,12 +130,6 @@ pub fn shown_pages(from: u64, len: u64) -> Option<(usize, usize)> {
     (mappers.sources)(from, len, &mut pages);
     Some((pages.iter().filter(|&&page| page != 0).count(), pages.len()))
 }
-
-/// Whether the moved mappings' line was given to the meter.
-static MOVED_SPEAKING: AtomicBool = AtomicBool::new(false);
-
-/// The moved mappings told before only powers of two are.
-const MOVED_TOLD_FIRST: u64 = 32;
 
 /// What maps pages: the platform's page-mapping copies, (to, from,
 /// bytes) each, from 0 unmapping; true only when every copy was made.
@@ -244,9 +226,6 @@ pub struct Mapping {
     pool_pages: u32,
     /// Whether every range was planned.
     whole: bool,
-    /// The pool pages its copies took at the call, and when, unless
-    /// `RAVANA_MAPPING_SOURCES=0`.
-    taken: Option<(Vec<u64>, Instant)>,
     /// Its number among the mappings noted as not made; 0 when not noted.
     pending: u64,
 }
@@ -254,17 +233,8 @@ pub struct Mapping {
 impl Mapping {
     /// Makes the copies in one call, once the flights that may write where
     /// they map have landed, spec 03 3.9; a failure warned of once, naming
-    /// the pool. With the pool pages taken at the call, those its copies
-    /// take now are compared with them first.
+    /// the pool.
     pub fn map(self) {
-        if let Some((taken, asked)) = &self.taken {
-            let now = sources_of(&self.mappers, &self.copies);
-            note_moved(
-                (self.pool, moved_copy(&self.copies, taken, &now)),
-                (changed(taken, &now), taken.len()),
-                asked.elapsed(),
-            );
-        }
         let destinations: Vec<(u64, u64)> = self
             .copies
             .iter()
@@ -288,91 +258,6 @@ impl Mapping {
         if failed && !WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", pool = format_args!("{:#x}", self.pool), pool_pages = self.pool_pages, whole = self.whole, mapped, "a page mapping the title asked for failed");
         }
-    }
-}
-
-/// The pool pages `copies` take now, through `mappers`: one word per page
-/// of each copy that takes pages, in order.
-fn sources_of(mappers: &Mappers, copies: &[(u64, u64, u64)]) -> Vec<u64> {
-    let mut pages = Vec::new();
-    for &(_, from, bytes) in copies {
-        if from != 0 {
-            (mappers.sources)(from, bytes, &mut pages);
-        }
-    }
-    pages
-}
-
-/// The pages of `before` and `after`, a mapping's pool pages at its call
-/// and when it is made, that differ, and those only one of them has.
-pub fn changed(before: &[u64], after: &[u64]) -> usize {
-    let differ = before
-        .iter()
-        .zip(after)
-        .filter(|(one, two)| one != two)
-        .count();
-    differ + before.len().abs_diff(after.len())
-}
-
-/// The first of `copies` that takes pool pages whose pages differ
-/// between `before` and `after`, a word per page of each copy that takes
-/// pages, in order: its destination and source.
-pub fn moved_copy(copies: &[(u64, u64, u64)], before: &[u64], after: &[u64]) -> Option<(u64, u64)> {
-    let mut at = 0_usize;
-    for &(to, from, bytes) in copies.iter().filter(|copy| copy.1 != 0) {
-        let pages = usize::try_from(bytes.div_ceil(PAGE)).unwrap_or(usize::MAX);
-        let end = at.saturating_add(pages);
-        if before.get(at..end) != after.get(at..end) {
-            return Some((to, from));
-        }
-        at = end;
-    }
-    None
-}
-
-/// Notes a mapping of the pool at `pool`, made `waited` after its call,
-/// `moved` of whose `pages` pool pages differ from those at the call,
-/// `copy` the first copy whose pages moved: counted, and the moved ones
-/// told among the first 32 and at every power of two.
-fn note_moved(
-    (pool, copy): (u64, Option<(u64, u64)>),
-    (moved, pages): (usize, usize),
-    waited: Duration,
-) {
-    if !MOVED_SPEAKING.swap(true, Ordering::Relaxed) {
-        crate::output::meter::add_speaker(speak_moved);
-    }
-    MOVED[0].fetch_add(1, Ordering::Relaxed);
-    if moved == 0 {
-        return;
-    }
-    MOVED[1].fetch_add(1, Ordering::Relaxed);
-    MOVED[2].fetch_add(u64::try_from(moved).unwrap_or(u64::MAX), Ordering::Relaxed);
-    let seen = MOVED_SEEN.fetch_add(1, Ordering::Relaxed) + 1;
-    if seen <= MOVED_TOLD_FIRST || seen.is_power_of_two() {
-        let (to, from) = copy.unwrap_or_default();
-        tracing::info!(
-            target: "d3d12",
-            seen,
-            pool = format_args!("{pool:#x}"),
-            to = format_args!("{to:#x}"),
-            from = format_args!("{from:#x}"),
-            pages,
-            moved,
-            waited_ms = waited.as_millis(),
-            "a page mapping whose pool pages moved while it waited"
-        );
-    }
-}
-
-/// Tells the mappings looked up twice in the last second, those whose
-/// pool pages moved, and the pages that did, when there were any.
-fn speak_moved(_frames: u64, _long: bool) {
-    let [mappings, moved, pages] = MOVED
-        .each_ref()
-        .map(|count| count.swap(0, Ordering::Relaxed));
-    if mappings > 0 {
-        tracing::info!(target: "d3d12", mappings, moved, pages, "page mappings in the last second, and those whose pool pages moved while they waited");
     }
 }
 
@@ -432,9 +317,6 @@ pub unsafe fn copy_on(
         let ranges = unsafe { std::slice::from_raw_parts(batch.ranges, ranges_length) };
         whole &= plan(batch.destination, ranges, pool, pool_pages, &mut copies);
     }
-    let taken = SOURCES
-        .on()
-        .then(|| (sources_of(&mappers, &copies), Instant::now()));
     let pending = note_pending(&copies);
     let mapping = Mapping {
         mappers,
@@ -442,7 +324,6 @@ pub unsafe fn copy_on(
         pool,
         pool_pages,
         whole,
-        taken,
         pending,
     };
     let mapping = if mapping.copies.is_empty() || !IN_ORDER.on() {

@@ -647,7 +647,6 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_SUBMIT_DEPTH` | a number, 1 or more | 64 | How many submissions may stand in the line when a submission returns. Past it the game's thread waits for room, unless everything in the line stands at a wait |
 | `RAVANA_SUBMIT_FRAMES` | a number | 1 | How many presents may stand in the line when a present returns: with 1 the frame before must have been shown, with 0 this one too |
 | `RAVANA_MAPPINGS_IN_ORDER` | `0` | on | The game's page mappings keep their queue's place, as on the console: they wait behind what the queue was given before them, in the line or behind its wait, and behind what is on the card that may write where they map. `0` maps them at once, as before |
-| `RAVANA_MAPPING_SOURCES` | `0` | on | The pool pages each of the game's page mappings takes are looked up when the game asks for it and again when it is made; a line each second counts the mappings and those whose pages moved while they waited, and the first 32 such mappings, then every power of two, are named with the pool, the first moved copy and how many pages moved. `0` looks them up once, when the mapping is made |
 | `RAVANA_WAIT_ASK` | `1` | off | A list's wait on memory that is not committed counts as met, asking Windows each time. For a list that waits on memory the game has freed |
 
 ### Streaming
