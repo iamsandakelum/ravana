@@ -59,6 +59,8 @@ pub(crate) mod query;
 mod table;
 
 #[cfg(test)]
+mod field_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::BTreeSet;
