@@ -2068,8 +2068,10 @@ fn stamp(
 /// says; else clamped by the list's pass of many when it
 /// runs one record with no count, else alone, the card's clock stamped as
 /// a pass opens or before a clamp alone, not for a record joining an open
-/// pass, which records nothing. None, recording nothing more, when neither
-/// can clamp them.
+/// pass, which records nothing. Reading as made records at most a barrier,
+/// which leaves the bind state standing; the clamps are Ravana's own work,
+/// counted on `pc` so the next bind forgets what the list was given. None,
+/// recording nothing more, when neither can clamp them.
 fn clamped_reading(
     host: &Host,
     pc: &mut HostList,
@@ -2086,6 +2088,7 @@ fn clamped_reading(
         return Some(reading);
     }
     let job = if place.is_some() { fold::FOLDED } else { kind };
+    pc.touch();
     let batched = (most == 1 && counted.is_none() && super::batch::TOGETHER.on())
         .then(|| batched(host, pc, recording, (arguments, source, job)))
         .flatten();
@@ -2137,15 +2140,29 @@ fn as_made(
     })
 }
 
+/// The list an indirect execution of the title's is recorded into on `pc`:
+/// as a call of the title's gives it where the execution `keeps` the bind
+/// state, else among Ravana's own recordings, which forget it.
+fn recording_list(pc: &HostList, keeps: bool) -> ID3D12GraphicsCommandList {
+    if keeps {
+        pc.call_list().clone()
+    } else {
+        pc.list().clone()
+    }
+}
+
 /// Records on `pc` the indirect execution by `signature` of what
-/// `reading` says.
-fn execute(pc: &HostList, signature: &ID3D12CommandSignature, reading: &Reading) {
+/// `reading` says: as a call of the title's where `keeps`, the signature
+/// setting no root arguments, so the bind state the list was given stands;
+/// else among the recordings that forget it.
+fn execute(pc: &HostList, signature: &ID3D12CommandSignature, reading: &Reading, keeps: bool) {
     let (count_in, count_at) = reading
         .count
         .as_ref()
         .map_or((None, 0), |(buffer, at)| (Some(buffer), *at));
+    let list = if keeps { pc.call_list() } else { pc.list() };
     unsafe {
-        pc.list().ExecuteIndirect(
+        list.ExecuteIndirect(
             signature,
             reading.most,
             &reading.arguments,
@@ -2592,7 +2609,8 @@ unsafe fn run_indirect(
         let record = (kind, stride, arguments, source);
         return run_together(host, pc, call.0, call.1, record, (made_signature, timed));
     }
-    let recording = pc.list().clone();
+    let keeps = super::sent::indirect_keeps();
+    let recording = recording_list(pc, keeps);
     let number = noted(pc, pipeline, &made, (kind, stride, most));
     if kind != DISPATCH && most == 1 && count.is_none() {
         pc.targets.waited();
@@ -2631,7 +2649,7 @@ unsafe fn run_indirect(
     stamp(host, pc, || {
         crate::output::card_times::Program::Title(Arc::clone(&made))
     });
-    execute(pc, made_signature, &reading);
+    execute(pc, made_signature, &reading, keeps && place.is_none());
     timed.part(Part::Recorded);
     snap(host, pc, &watched, "after");
     read_back(
@@ -2882,7 +2900,7 @@ fn run_first(
     let (signature, skipped) = run.map_or((alone, 0), |run| {
         (&run.signature, u64::from(run.layout.prefix) * 4)
     });
-    execute(pc, signature, &reading);
+    execute(pc, signature, &reading, false);
     timed.part(Part::Recorded);
     if run.is_some() {
         let (calls, recorded) = (pc.title_calls(), pc.recorded());
@@ -3061,7 +3079,121 @@ unsafe fn execute_indirect_now(
 
 #[cfg(test)]
 mod tests {
-    use super::{mesh_as_made, skewed};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        D3D12_SHADER_BYTECODE, ID3D12DescriptorHeap, ID3D12PipelineState, ID3D12RootSignature,
+    };
+
+    use super::{DISPATCH, HostList, Reading, execute, mesh_as_made, signature, skewed};
+    use crate::host::Host;
+    use crate::memory::factory::{Kind, make};
+
+    /// A compute program that does nothing, with its root signature.
+    const NOTHING: &str = r#"
+[RootSignature("")]
+[numthreads(1, 1, 1)]
+void main() {}
+"#;
+
+    /// A shader-visible descriptor heap of one slot of `kind` on `host`.
+    fn heap(host: &Host, kind: D3D12_DESCRIPTOR_HEAP_TYPE) -> ID3D12DescriptorHeap {
+        let description = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: kind,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        unsafe { host.device().CreateDescriptorHeap(&raw const description) }.unwrap()
+    }
+
+    /// Binds the compute `root` and `pipeline` under `heaps` on `pc`, as a
+    /// dispatch's bind does with binds-once on: whether each of the heaps,
+    /// the root signature and the pipeline was sent.
+    fn bind(
+        pc: &mut HostList,
+        heaps: &[ID3D12DescriptorHeap; 2],
+        (root, pipeline): (&ID3D12RootSignature, &ID3D12PipelineState),
+    ) -> [bool; 3] {
+        let mut sent = std::mem::take(&mut pc.binds);
+        sent.meet(pc.touched());
+        let sends = [
+            sent.heaps([&heaps[0], &heaps[1]]),
+            sent.root(true, root),
+            sent.pipeline(pipeline),
+        ];
+        let list = pc.state_list();
+        if sends[0] {
+            unsafe { list.SetDescriptorHeaps(&[Some(heaps[0].clone()), Some(heaps[1].clone())]) };
+        }
+        if sends[1] {
+            unsafe { list.SetComputeRootSignature(root) };
+        }
+        if sends[2] {
+            unsafe { list.SetPipelineState(pipeline) };
+        }
+        pc.binds = sent;
+        sends
+    }
+
+    /// On the card: an indirect execution recorded as a call of the
+    /// title's, its signature holding only the dispatch, leaves the list's
+    /// count of other recordings where it was, and the next bind finds the
+    /// heaps, root signature and pipeline the list holds; one recorded
+    /// among Ravana's own recordings moves the count, as a clamp counted
+    /// with `touch` does, and the next bind sends all three again.
+    #[test]
+    fn executions_as_calls_keep_the_bind_state() {
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let device = host.device();
+        let code = ravana_d3d::compile_hlsl(NOTHING, "main", "cs_5_1").unwrap();
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code) }.unwrap();
+        let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            },
+            ..Default::default()
+        };
+        let pipeline: ID3D12PipelineState =
+            unsafe { device.CreateComputePipelineState(&raw const description) }.unwrap();
+        let heaps = [
+            heap(host, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+            heap(host, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
+        ];
+        let records = make(host, Kind::Upload, 256).unwrap();
+        let to = std::ptr::with_exposed_provenance_mut::<u32>(records.cpu);
+        unsafe { to.copy_from_nonoverlapping([0_u32; 3].as_ptr(), 3) };
+        let reading = Reading {
+            arguments: records.resource.clone(),
+            offset: 0,
+            most: 1,
+            count: None,
+        };
+        let dispatches = signature(device, DISPATCH, 12).unwrap();
+        let state = (&root, &pipeline);
+        let mut pc = HostList::fresh(host).unwrap();
+        let first = bind(&mut pc, &heaps, state);
+        let before = pc.touched();
+        execute(&pc, dispatches, &reading, true);
+        let kept = (pc.touched() == before, bind(&mut pc, &heaps, state));
+        execute(&pc, dispatches, &reading, false);
+        let forgotten = bind(&mut pc, &heaps, state);
+        pc.touch();
+        let touched = bind(&mut pc, &heaps, state);
+        assert!(pc.close().is_ok());
+        assert_eq!(first, [true; 3]);
+        assert_eq!(kept, (true, [false; 3]));
+        assert_eq!(forgotten, [true; 3]);
+        assert_eq!(touched, [true; 3]);
+    }
 
     /// A mesh record runs as made only where the tessellation pass makes
     /// its records whole: then every one where mesh records run as made,

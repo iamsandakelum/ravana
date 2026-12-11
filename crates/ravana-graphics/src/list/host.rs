@@ -2618,6 +2618,13 @@ impl HostList {
         self.uses.touched.load(Ordering::Relaxed)
     }
 
+    /// Counts a recording of Ravana's own that may set state, made through
+    /// the list as [`HostList::call_list`] gave it, as [`HostList::list`]
+    /// counts one: the next bind forgets what the list was given.
+    pub fn touch(&self) {
+        counted(&self.list, &self.uses);
+    }
+
     /// Takes the scopes `kept` of a call of the title's global barriers:
     /// with `RAVANA_MERGE_BARRIERS` on, held back until anything else is
     /// recorded into the list, state calls aside with

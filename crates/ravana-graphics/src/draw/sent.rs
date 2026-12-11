@@ -8,10 +8,14 @@
 //! its arguments standing, and new heaps none of either bind point's. Any
 //! other recording into the list but a call of the title's, the binds and
 //! the fixed-function state may set state of its own, Ravana's passes and
-//! indirect executions among them, so the list counts those recordings and
-//! what it was given is forgotten whenever the count moved since the last
-//! bind. What a bind sends and leaves unsent is counted until the list
-//! closes, and told a frame on the frame costs line and the extended panel.
+//! indirect executions whose signatures set root arguments among them, so
+//! the list counts those recordings and what it was given is forgotten
+//! whenever the count moved since the last bind. An indirect execution
+//! whose signature holds only the draw or dispatch sets nothing, and with
+//! `RAVANA_INDIRECT_KEEPS_BINDS`, on unless 0, it is recorded as a call of
+//! the title's, the bind state standing. What a bind sends and leaves
+//! unsent is counted until the list closes, and told a frame on the frame
+//! costs line and the extended panel.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -28,6 +32,11 @@ use crate::pipeline::root::ViewKind;
 /// `RAVANA_BINDS_ONCE`, on unless 0.
 static BINDS_ONCE: Flag = Flag::new("RAVANA_BINDS_ONCE", Rule::OnUnlessZero);
 
+/// Whether an indirect execution whose signature sets no root arguments
+/// leaves what the PC list was given standing:
+/// `RAVANA_INDIRECT_KEEPS_BINDS`, on unless 0.
+static INDIRECT_KEEPS: Flag = Flag::new("RAVANA_INDIRECT_KEEPS_BINDS", Rule::OnUnlessZero);
+
 /// The binds' sets sent to PC lists and those left unsent, from lists
 /// closed since the line last took them.
 static BIND_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -35,6 +44,13 @@ static BIND_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether binds leave unsent what the PC list holds already.
 pub fn on() -> bool {
     BINDS_ONCE.on()
+}
+
+/// Whether an indirect execution whose signature sets no root arguments
+/// is recorded as a call of the title's, leaving what the PC list was
+/// given standing.
+pub fn indirect_keeps() -> bool {
+    INDIRECT_KEEPS.on()
 }
 
 /// The binds' sets sent to PC lists and those left unsent, from lists
