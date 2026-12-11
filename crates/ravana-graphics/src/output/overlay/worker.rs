@@ -20,7 +20,9 @@
 //! off what does not fit. While the settings menu shows, each press wakes
 //! the thread, which does it and draws the menu again with the panels'
 //! letters when it changed, trying again soon while the place it goes into
-//! is still read.
+//! is still read. While the cover over a recording run's picture shows, it
+//! reads the recording's progress at each wake and draws the cover again
+//! whenever what it says changed.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -31,6 +33,7 @@ use ravana_core::overlay::PanelSize;
 use ravana_sys::font::{Letters, Weight};
 
 use super::blend::Blender;
+use super::covering;
 use super::extended;
 use super::figures::{self, Card, Figures};
 use super::fit::{self, Pair, Plan, Wanted};
@@ -38,7 +41,7 @@ use super::frames::Frames;
 use super::handoff::{Writer, handoff};
 use super::menu::Side;
 use super::paint::{Look, Picture, cover, paint};
-use super::panel::{DIM, LABEL, Panel, VALUE};
+use super::panel::Panel;
 use super::pill;
 use super::ring::Reading;
 use super::sheets::{self, Output, Placed, Slot};
@@ -49,6 +52,7 @@ use super::{
     SHOWING, SPENT, STATUS, UPLOADS, status,
 };
 use crate::host::Host;
+use crate::pipeline::book::progress;
 
 /// How long the thread rests between wakes while a panel shows.
 const TICK: Duration = Duration::from_millis(250);
@@ -75,7 +79,7 @@ const ROW_POINTS: u32 = 13;
 const LEAST_POINTS: u32 = 10;
 
 /// The fewest pixels the letters are ever drawn at.
-const LEAST_HEIGHT: u32 = 12;
+pub(super) const LEAST_HEIGHT: u32 = 12;
 
 /// The most sizes of letters kept drawn.
 const KEPT_LETTERS: usize = 32;
@@ -144,7 +148,7 @@ fn run(writer: Writer<Slot>) {
 
 /// The rows' letters' cell height on a display drawn at `dpi` dots per
 /// inch for panels of `size`, at least [`LEAST_HEIGHT`].
-fn letter_height(dpi: u32, size: PanelSize) -> u32 {
+pub(super) fn letter_height(dpi: u32, size: PanelSize) -> u32 {
     let points = ROW_POINTS * dpi * size.twentieths();
     ((points + 720) / 1_440).max(LEAST_HEIGHT)
 }
@@ -198,6 +202,8 @@ struct Worker {
     blender: Option<Result<Arc<Blender>, u32>>,
     /// The settings menu's side.
     menu: Side,
+    /// The cover last handed over and the output it was drawn for.
+    covered: Option<(Panel, Output)>,
     /// Drawings so far.
     number: u64,
     /// When the cost was last told.
@@ -223,6 +229,7 @@ impl Worker {
             counted: None,
             blender: None,
             menu: Side::new(),
+            covered: None,
             number: 0,
             told: None,
         }
@@ -239,6 +246,7 @@ impl Worker {
         self.disk = None;
         self.drawn = None;
         self.told = None;
+        self.covered = None;
         self.menu.closed();
     }
 
@@ -299,20 +307,10 @@ impl Worker {
             self.extended = (gathered, Some(now));
         }
         if let Some(output) = output {
-            let every = if showing & COUNTER == 0 {
-                FULL_EVERY
+            if showing & COVER != 0 {
+                self.draw_cover(host, output, now);
             } else {
-                TICK
-            };
-            let panels = showing & (COUNTER | STATUS | EXTENDED) != 0;
-            let due = self.drawn.is_none_or(|(at, shown, drawn_for)| {
-                shown != showing
-                    || drawn_for != output
-                    || (panels
-                        && now.saturating_duration_since(at) >= every.saturating_sub(TICK / 4))
-            }) || self.menu.owed();
-            if due {
-                self.draw(host, showing, output, now);
+                self.draw_when_due(host, showing, output, now);
             }
         }
         if self
@@ -325,6 +323,27 @@ impl Worker {
                 take_spent();
             }
             self.told = Some(now);
+        }
+    }
+
+    /// Draws the panels of `showing` for `output` on `host` at `now` when
+    /// they are due: when what shows or the output changed, the menu owes a
+    /// drawing, or, for the counter and the larger panels, their time to
+    /// be drawn again came.
+    fn draw_when_due(&mut self, host: &Host, showing: u32, output: Output, now: Instant) {
+        let every = if showing & COUNTER == 0 {
+            FULL_EVERY
+        } else {
+            TICK
+        };
+        let panels = showing & (COUNTER | STATUS | EXTENDED) != 0;
+        let due = self.drawn.is_none_or(|(at, shown, drawn_for)| {
+            shown != showing
+                || drawn_for != output
+                || (panels && now.saturating_duration_since(at) >= every.saturating_sub(TICK / 4))
+        }) || self.menu.owed();
+        if due {
+            self.draw(host, showing, output, now);
         }
     }
 
@@ -436,10 +455,6 @@ impl Worker {
     /// the fit module places them, the letters as large as lets all fit,
     /// and hands them over once the card is past the place they go into.
     fn draw(&mut self, host: &Host, showing: u32, output: Output, now: Instant) {
-        if showing & COVER != 0 {
-            self.draw_cover(host, output, now);
-            return;
-        }
         let (counter, panels, measured) = self.panels(host, showing, output);
         let blender = if counter.is_some() {
             self.blender(host, output)
@@ -541,22 +556,24 @@ impl Worker {
 
 impl Worker {
     /// Draws the cover over the whole of `output` for the presenter, at
-    /// `now`, alone: the panels' ground with [`cover_panel`] in its middle,
-    /// in letters twice the panels' size where they fit.
+    /// `now`, alone, when what it says changed since it was last handed
+    /// over: the panels' ground with [`covering::panel`] of the recording's
+    /// progress now in its middle, in letters as large as
+    /// [`covering::height`] gives.
     fn draw_cover(&mut self, host: &Host, output: Output, now: Instant) {
-        let dpi = super::dpi();
-        let panel = cover_panel();
-        let mut height = letter_height(dpi, super::panel_size()).saturating_mul(2);
-        while height > least_height(dpi) {
-            let fits = letters_for(&mut self.letters, height).is_some_and(|letters| {
-                let (width, tall) = Look::of(letters).size(&panel);
-                width <= output.width && tall <= output.height
-            });
-            if fits {
-                break;
-            }
-            height = height.saturating_mul(4) / 5;
+        let recording = progress::snapshot();
+        let panel = covering::panel(&recording, progress::shown(&recording));
+        if self
+            .covered
+            .as_ref()
+            .is_some_and(|(drawn, drawn_for)| *drawn == panel && *drawn_for == output)
+        {
+            return;
         }
+        let sizes = (super::dpi(), super::panel_size());
+        let Some(height) = covering::height(&mut self.letters, sizes, &panel, output) else {
+            return;
+        };
         let Some(letters) = letters_for(&mut self.letters, height) else {
             return;
         };
@@ -578,26 +595,9 @@ impl Worker {
         if sheets::fill(slot, host, output, &placed, (self.number, None)) {
             self.writer.publish();
             self.drawn = Some((now, COVER, output));
+            self.covered = Some((panel, output));
         }
     }
-}
-
-/// What the cover over the picture says while a run records the book of
-/// pipelines: that it is not play, what Ravana does, that the player's
-/// input goes nowhere and the sound is off, and that it ends by itself.
-fn cover_panel() -> Panel {
-    let mut panel = Panel::new(52);
-    panel.heading("PREPARING THE GAME'S PIPELINES");
-    panel.note("This is not gameplay.", VALUE);
-    panel.note("Ravana plays the game's first screens by itself,", LABEL);
-    panel.note("once, to learn every pipeline it makes.", LABEL);
-    panel.note(
-        "Your keys, mouse and pads are ignored; the sound is off.",
-        DIM,
-    );
-    panel.note("This window closes by itself, then the game starts.", DIM);
-    panel.foot();
-    panel
 }
 
 /// The friendly letters' cell height of the counter's pill for rows'
@@ -779,7 +779,7 @@ fn cut_to(output: Output, at: u32, corners: &mut [Option<Pair>; 4], pictures: &m
 /// The letters kept in `kept` for letters a cell `height` pixels high, in
 /// the heavier cut, drawn the first time each height is asked for, the
 /// oldest let go past [`KEPT_LETTERS`] sizes; none when Windows draws none.
-fn letters_for(kept: &mut Vec<(u32, Letters)>, height: u32) -> Option<&Letters> {
+pub(super) fn letters_for(kept: &mut Vec<(u32, Letters)>, height: u32) -> Option<&Letters> {
     match kept.iter().position(|(drawn, _)| *drawn == height) {
         Some(0) => {}
         Some(at) => {

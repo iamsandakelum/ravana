@@ -62,6 +62,7 @@
 //!    the frame rate with the panel shown and hidden.
 
 mod blend;
+mod covering;
 mod extended;
 mod figures;
 mod fit;
@@ -213,8 +214,9 @@ pub fn pressed(key: Key) {
 }
 
 /// Covers the whole picture, from the next present on, with a panel
-/// saying the run is not play but Ravana learning the game's pipelines, as
-/// a run recording the book shows it; nothing while `RAVANA_OVERLAY=0`.
+/// saying the run is not play but Ravana learning the game's pipelines,
+/// and how far the recording is, as a run recording the book shows it;
+/// nothing while `RAVANA_OVERLAY=0`.
 pub fn cover_for_recording() {
     if !OVERLAY.on() {
         return;

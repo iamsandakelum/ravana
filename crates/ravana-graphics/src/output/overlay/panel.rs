@@ -7,7 +7,8 @@
 //! rule running on from it; a history strip is a filled area across the
 //! panel under a short underlined label; a stacked bar carries the names of
 //! its parts inside them; a row of tabs stands over a rule, the open tab
-//! framed and joined to what lies under it; the foot carries Ravana's name
+//! framed and joined to what lies under it; a meter fills from its left in
+//! the strip's colours, its figure after it; the foot carries Ravana's name
 //! and, where it has room, where Ravana is made. The colours are Ravana's own,
 //! gold and sapphire on the warm ground, and carry meaning only: the frame
 //! rate and the sections' titles in gold, frame generation's rate in
@@ -177,6 +178,16 @@ pub(super) enum Line {
     /// A row of tabs over a rule across the panel, the rule broken under
     /// the open tab, which opens into what lies under it.
     Tabs(Vec<Tab>),
+    /// A meter as tall as a row's capitals across the panel, filled from
+    /// its left in the colours of the strip along the panel's top to
+    /// `reached` thousandths of its length over the empty track, and
+    /// `right` ending at the right edge, a letter after it.
+    Meter {
+        /// How far it is filled, in thousandths.
+        reached: u16,
+        /// What ends at the right, its figure.
+        right: Vec<Span>,
+    },
     /// The foot: `left` from the left edge and, where the line has room
     /// for both [`CREDIT_GAP`] letters apart, `credit` ending at the right
     /// edge; the credit never widens the panel and goes before anything
@@ -363,5 +374,10 @@ impl Panel {
     /// Adds a stacked bar of `parts`.
     pub(super) fn bar(&mut self, parts: Vec<Part>) {
         self.lines.push(Line::Bar(parts));
+    }
+
+    /// Adds a meter filled to `reached` thousandths, `right` after it.
+    pub(super) fn meter(&mut self, reached: u16, right: Vec<Span>) {
+        self.lines.push(Line::Meter { reached, right });
     }
 }

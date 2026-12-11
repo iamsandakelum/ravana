@@ -14,6 +14,7 @@ pub mod overlay;
 pub mod panel;
 pub mod pipelines;
 pub mod progress;
+pub mod recording;
 pub mod refresh;
 pub mod relay;
 pub mod routes;

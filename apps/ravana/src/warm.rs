@@ -42,10 +42,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use ravana_core::Config;
 use ravana_core::graphics::RayTracing;
-use ravana_core::panel::{Mark, Piece, Surface};
+use ravana_core::panel::{Mark, Piece, Surface, clock};
 use ravana_core::pipelines::FIRST_PIPELINES;
 use ravana_core::progress::{self, Ending, Line, Progress, Spec, Stage, Tone, Unit, Watch};
-use ravana_core::sheet::{Row, Sheet};
+use ravana_core::recording::{self, Snapshot};
+use ravana_core::sheet::{Row, Sheet, Under};
 use ravana_core::switches::{Flag, Rule};
 use ravana_d3d::probe::DriverVersion;
 use ravana_sys::console::Stream;
@@ -1590,7 +1591,8 @@ impl Work<'_> {
         let known = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
         if wants_record(&self.folder, self.options.mode) {
             progress.done_doing();
-            let now = record_book(self.config, self.game, &self.folder, &recorded)?;
+            let line = progress.line(0);
+            let now = record_book(self.config, self.game, &self.folder, (&recorded, &line))?;
             if self.together {
                 progress
                     .stage(self.places.pipelines)
@@ -2260,16 +2262,27 @@ fn scope(
 /// Records the book in `folder` by starting the game once, as `ravana
 /// warm` does when it is empty: the prepared image starts as a start from
 /// Ravana does, its saves in a temporary folder of their own, and ends
-/// itself once the book has taken nothing new for 20 s after the first
-/// frame, or after 4 minutes; the records so far shown on `stage`
-/// meanwhile. A run past six minutes is ended. The pipelines recorded.
+/// itself once the game has made its render phases and the book has then
+/// taken nothing new for 30 s, or after 5 minutes. Meanwhile `stage` shows
+/// the most pipelines counted so far, in the game's book as it tells it
+/// beside the book or on disk where its line does not read, and `line` the
+/// recording's progress, [`recording_row`], each read every half second;
+/// the line is emptied at the end. A run past seven minutes is ended. The
+/// pipelines recorded.
 ///
 /// # Errors
 ///
 /// Returns an error when the game cannot be started.
-fn record_book(config: &Config, game: &Prepared, folder: &Path, stage: &Stage) -> Result<u64> {
+fn record_book(
+    config: &Config,
+    game: &Prepared,
+    folder: &Path,
+    (stage, line): (&Stage, &Line),
+) -> Result<u64> {
     stage.open();
     stage.show(RECORDING);
+    let told = folder.join(recording::FILE);
+    let _ = std::fs::remove_file(&told);
     let saves = std::env::temp_dir().join(format!("ravana-record-saves-{}", std::process::id()));
     std::fs::create_dir_all(&saves).with_context(|| format!("making {}", saves.display()))?;
     copy_profiles(&config.data_dir(), &saves);
@@ -2297,9 +2310,21 @@ fn record_book(config: &Config, game: &Prepared, folder: &Path, stage: &Stage) -
         .with_context(|| format!("starting {}", game.image.display()))?;
     let started = Instant::now();
     let pipelines = folder.join(BOOK_PIPELINES);
+    let mut counted = book_records(&pipelines).unwrap_or(0) as u64;
+    let mut shown = recording::Shown::default();
     loop {
-        let count = book_records(&pipelines).unwrap_or(0) as u64;
-        stage.reach(count);
+        let heard = std::fs::read_to_string(&told)
+            .ok()
+            .and_then(|text| Snapshot::read(&text));
+        let count = match heard {
+            Some((now, at)) => {
+                line.put(recording_row(&now, shown.reach(at)));
+                now.book
+            }
+            None => book_records(&pipelines).unwrap_or(0) as u64,
+        };
+        counted = counted.max(count);
+        stage.reach(counted);
         if child.try_wait().ok().flatten().is_some() {
             break;
         }
@@ -2311,10 +2336,55 @@ fn record_book(config: &Config, game: &Prepared, folder: &Path, stage: &Stage) -
         std::thread::sleep(COUNT_EVERY);
     }
     let _ = std::fs::remove_dir_all(&saves);
+    let _ = std::fs::remove_file(&told);
+    line.set(Vec::new());
     let recorded = book_records(&pipelines).unwrap_or(0) as u64;
     stage.reach(recorded);
     stage.finish();
     Ok(recorded)
+}
+
+/// The line under the stages while the game records the book, `now` with
+/// `shown` thousandths of its bar shown, saying what the cover over the
+/// game's picture says: the step's place with the bar, what the run does
+/// and the percentage; under them the pipelines learned and the book's
+/// count, against a whole book's where one was counted; then whether the
+/// render phases are made, the time taken and the time left.
+fn recording_row(now: &Snapshot, shown: u16) -> Row {
+    let mut counts = vec![
+        plain(progress::grouped(now.learned)),
+        quiet(" learned · "),
+        plain(progress::grouped(now.book)),
+    ];
+    if let Some(against) = now.against() {
+        counts.push(quiet(format!(" {against}")));
+    }
+    counts.push(quiet(" in the book"));
+    let time = vec![
+        quiet("render phases made: "),
+        plain(now.phases_made()),
+        quiet(" · "),
+        plain(clock(now.elapsed, false)),
+        quiet(" elapsed · "),
+        plain(now.left().words()),
+    ];
+    Row::Status {
+        mark: Mark::Busy,
+        name: now.place(),
+        bar: Some((f64::from(shown) / f64::from(recording::WHOLE), Tone::Accent)),
+        text: vec![
+            plain(now.doing()),
+            quiet(" · "),
+            plain(format!("{}%", recording::percent(shown))),
+        ],
+        more: [counts, time]
+            .into_iter()
+            .map(|text| Under {
+                text,
+                detail: String::new(),
+            })
+            .collect(),
+    }
 }
 
 /// Copies the game's own folders of the player's data in `data`, those
@@ -3273,6 +3343,7 @@ pub(crate) mod tests {
 
     use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, visible_width};
     use ravana_core::progress::{EMPTY, FILLED, Spec};
+    use ravana_core::recording::{Snapshot, Step};
     use ravana_core::sheet::{Row, Sheet};
 
     use super::{
@@ -3280,9 +3351,9 @@ pub(crate) mod tests {
         FIRST_PIPELINES, FIRST_SAMPLERS, Face, LINES, Order, Outcome, Places, SLOW_FILE, Slot,
         Tally, Translation, about, book_bytes, book_entries, book_keys, book_records, book_share,
         book_source, building_row, chosen, first_samplers, keys_of, mark_rt_cores, note_rows,
-        nothing_sheet, play_tiers, records_taken, rt_cores_warmed, runtime_fingerprint,
-        samplers_source, shipped, slow_of, stages, structures_kept, time_left, translating_row,
-        warm_environment, with_rays, with_structures, write_built_keys,
+        nothing_sheet, play_tiers, recording_row, records_taken, rt_cores_warmed,
+        runtime_fingerprint, samplers_source, shipped, slow_of, stages, structures_kept, time_left,
+        translating_row, warm_environment, with_rays, with_structures, write_built_keys,
     };
     use crate::guard::WIDEST;
 
@@ -4012,6 +4083,81 @@ pub(crate) mod tests {
             "{}",
             drawn(&settling, 296)
         );
+    }
+
+    /// While the game records the book, the line under the stages says
+    /// what the cover over its picture says: the step's place with the bar
+    /// at the share shown, what the run does and the percentage; under
+    /// them the pipelines learned and the book's count, against a whole
+    /// book's where one was counted; then whether the render phases are
+    /// made, the time taken and the time left. Settling, it tells how long
+    /// nothing new came. On a panel 80 columns wide every line of every
+    /// step reads whole, with counts as long as a book's.
+    #[test]
+    fn the_line_follows_the_recording() {
+        let now = Snapshot {
+            step: Step::Phases,
+            elapsed: Duration::from_secs(72),
+            began: Duration::from_secs(30),
+            learned: 23_481,
+            book: 60_012,
+            ..Snapshot::start()
+        };
+        let wide = drawn(&recording_row(&now, 452), 296);
+        let lines: Vec<&str> = wide.lines().collect();
+        assert_eq!(lines.len(), 3, "{wide}");
+        assert!(lines[0].starts_with("● step 6 of 8 "), "{wide}");
+        assert!(
+            lines[0].ends_with(" waiting for the render phases · 45%"),
+            "{wide}"
+        );
+        assert_eq!(lines[1].trim(), "23,481 learned · 60,012 in the book");
+        assert_eq!(
+            lines[2].trim(),
+            "render phases made: not yet · 1:12 elapsed · at most 3:48 left"
+        );
+        let known = Snapshot {
+            expected: Some(88_798),
+            ..now
+        };
+        let against = drawn(&recording_row(&known, 452), 296);
+        assert!(
+            against.contains("23,481 learned · 60,012 of about 88,798 in the book"),
+            "{against}"
+        );
+        let settling = Snapshot {
+            step: Step::Settling,
+            elapsed: Duration::from_secs(52),
+            began: Duration::from_secs(40),
+            phases: Some(Duration::from_secs(40)),
+            last_new: Duration::from_secs(40),
+            ..now
+        };
+        let late = drawn(&recording_row(&settling, 760), 296);
+        assert!(
+            late.contains("settling: nothing new for 0:12 · 76%"),
+            "{late}"
+        );
+        assert!(
+            late.contains("render phases made: yes · 0:52 elapsed · about 0:18 left"),
+            "{late}"
+        );
+        let longest = Snapshot {
+            learned: 188_798,
+            book: 188_798,
+            expected: Some(188_798),
+            ..settling
+        };
+        for step in Step::ALL {
+            for at in [now, longest] {
+                let row = recording_row(&Snapshot { step, ..at }, 1_000);
+                let narrow = drawn(&row, 76);
+                for line in narrow.lines() {
+                    assert!(visible_width(line) <= 76, "{line}");
+                    assert!(!line.contains('…'), "{step:?} cut: {narrow}");
+                }
+            }
+        }
     }
 
     /// An estimate reads plainly: seconds under a minute, whole minutes
