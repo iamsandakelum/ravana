@@ -8,9 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use ravana_sys::vm::{self, Placement};
 
 use super::arena::{Arena, Calls, first_fit, longest_free, slot_bits};
-use super::budget::{
-    CATEGORIES, asked, card_third, from_card, from_card_memory, gpu_memory, lower_of, lower_to,
-};
+use super::budget::{CATEGORIES, asked, from_card, gpu_memory, lower_to};
 use super::{
     BREACHES, Count, GAME, Locked, ResourceMap, SECOND, Title, block_back, block_out, estimate,
     map_chunks, unmap_chunks,
@@ -320,56 +318,18 @@ fn the_card_gives_its_ratio() {
     assert!(budget > 4400 << 20 && budget < 4440 << 20);
 }
 
-/// A card with less than 10 GiB of its own memory gives the pool a third of
-/// the smaller of that and its budget on 64 KiB, so the 8 GB laptop card,
-/// a budget of 7,123 MiB, gives 2,374 MiB where the console's ratio gave
-/// 4,337; a larger card, or one whose memory is not known, gives none; and
-/// the lower of the two budgets given is taken.
-#[test]
-fn a_small_card_gives_a_third() {
-    let gib = |count: u64| count << 30;
-    let mib = |count: u64| count << 20;
-    let laptop = from_card_memory(mib(7123), mib(8188)).unwrap();
-    assert_eq!(laptop & 0xFFFF, 0);
-    assert_eq!(laptop >> 20, 2374);
-    assert_eq!(from_card_memory(gib(9), gib(6)), Some(gib(2)));
-    assert_eq!(from_card_memory(gib(10), gib(10)), None);
-    assert_eq!(from_card_memory(gib(15), gib(16)), None);
-    assert_eq!(from_card_memory(gib(7), 0), None);
-    let ratio = from_card(mib(6236), mib(7123), gib(10));
-    assert_eq!(ratio.map(|bytes| bytes >> 20), Some(4337));
-    assert_eq!(lower_of(ratio, Some(laptop)), Some(laptop));
-    assert_eq!(lower_of(ratio, None), ratio);
-    assert_eq!(lower_of(None, Some(laptop)), Some(laptop));
-    assert_eq!(lower_of(None, None), None);
-}
-
-/// With its switch unset, its default, a card's own memory gives the pool
-/// no third: in a story run on the 8 GB laptop card a pool cut to a third
-/// filled at the end of the prologue and the game never brought its world
-/// in.
-#[test]
-fn a_card_gives_no_third_unless_asked() {
-    if std::env::var_os("RAVANA_STREAM_BUDGET_CARD").is_some() {
-        return;
-    }
-    assert!(!card_third());
-}
-
-/// The laptop card set against a Series X: without the third the pool
-/// keeps the console's ratio, 4,337 MiB of the game's 6,236; with it, the
-/// third of the card, 2,374; a budget named in MiB stands either way, and
+/// The laptop card set against a Series X: the pool keeps the console's
+/// ratio, 4,337 MiB of the game's 6,236; a budget named in MiB stands, and
 /// 0 keeps the game's.
 #[test]
-fn the_third_comes_only_with_its_switch() {
+fn a_named_budget_stands_over_the_ratio() {
     let mib = |count: u64| count << 20;
-    let laptop = (Some(mib(7123)), Some(mib(8188)), Some(10 << 30));
+    let laptop = (Some(mib(7123)), Some(10 << 30));
     let own = mib(6236);
-    let asked_mib = |named, third| asked(own, named, laptop, third).map(|bytes| bytes >> 20);
-    assert_eq!(asked_mib(None, false), Some(4337));
-    assert_eq!(asked_mib(None, true), Some(2374));
-    assert_eq!(asked_mib(Some(3000), true), Some(3000));
-    assert_eq!(asked_mib(Some(0), false), None);
+    let asked_mib = |named| asked(own, named, laptop).map(|bytes| bytes >> 20);
+    assert_eq!(asked_mib(None), Some(4337));
+    assert_eq!(asked_mib(Some(3000)), Some(3000));
+    assert_eq!(asked_mib(Some(0)), None);
 }
 
 /// A Series X is set against the card by its GPU-optimal memory; a Series
