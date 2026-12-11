@@ -1,9 +1,9 @@
 //! The card's clocks, heat and power, read from NVIDIA's management
 //! library once a second on a thread of its own, so no frame waits for its
 //! calls: the graphics and memory clocks, the temperature, the power drawn
-//! against the limit the driver holds it to, and what the driver says
-//! holds the clocks down. The frame line tells the last reading and the
-//! panels show it. Other makers' cards are not asked, and their figures
+//! against the limit the driver holds it to, what the driver says holds
+//! the clocks down, and the performance state it runs the card in. The
+//! frame line tells the last reading and the panels show it. Other makers' cards are not asked, and their figures
 //! stay blank.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,6 +113,8 @@ pub(crate) struct Told {
     pub limit: String,
     /// What holds the clocks down, joined by `+`, or `none`.
     pub held: String,
+    /// The performance state, `P0` the fastest.
+    pub performance_state: String,
 }
 
 /// The frame line's figures of `reading`.
@@ -139,6 +141,9 @@ pub(crate) fn told(reading: Option<Reading>) -> Told {
             .limit_milliwatts
             .map_or_else(|| String::from("-"), watts),
         held,
+        performance_state: reading
+            .performance_state
+            .map_or_else(|| String::from("-"), |state| format!("P{state}")),
     }
 }
 
@@ -151,7 +156,7 @@ mod tests {
     use super::{held_names, look, told};
 
     /// A card at 2.1 GHz, its memory at 12 GHz, 71 degrees, drawing 84.6 W
-    /// of its 115 W, held by `reasons`.
+    /// of its 115 W in its fastest performance state, held by `reasons`.
     fn reading(reasons: u64) -> Reading {
         Reading {
             clock: Some(2_130),
@@ -160,6 +165,7 @@ mod tests {
             milliwatts: Some(84_600),
             limit_milliwatts: Some(115_000),
             reasons: Some(Reasons(reasons)),
+            performance_state: Some(0),
         }
     }
 
@@ -192,9 +198,10 @@ mod tests {
         assert_eq!(held_names(Reasons(0x1)), Vec::<&str>::new());
     }
 
-    /// The frame line tells each figure, the watts to a tenth, and what
-    /// holds the clocks down joined; none told where nothing holds them,
-    /// and a dash for each figure of a card not read.
+    /// The frame line tells each figure, the watts to a tenth, what holds
+    /// the clocks down joined and the performance state by its name; none
+    /// told where nothing holds them, and a dash for each figure of a card
+    /// not read.
     #[test]
     fn tells_the_frame_line() {
         let held = told(Some(reading(0x4 | 0x40)));
@@ -206,9 +213,15 @@ mod tests {
                 held.watts.as_str(),
                 held.limit.as_str(),
                 held.held.as_str(),
+                held.performance_state.as_str(),
             ],
-            ["2130", "12001", "71", "84.6", "115.0", "power+heat"]
+            ["2130", "12001", "71", "84.6", "115.0", "power+heat", "P0"]
         );
+        let slower = Reading {
+            performance_state: Some(8),
+            ..reading(0)
+        };
+        assert_eq!(told(Some(slower)).performance_state, "P8");
         assert_eq!(told(Some(reading(0x1))).held, "none");
         let blank = told(None);
         assert_eq!(
@@ -219,8 +232,9 @@ mod tests {
                 blank.watts.as_str(),
                 blank.limit.as_str(),
                 blank.held.as_str(),
+                blank.performance_state.as_str(),
             ],
-            ["-"; 6]
+            ["-"; 7]
         );
     }
 }

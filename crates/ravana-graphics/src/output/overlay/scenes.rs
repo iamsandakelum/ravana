@@ -312,8 +312,8 @@ pub(super) fn figures() -> Figures {
 }
 
 /// The card at a hot moment: its clock at 2130 MHz and its memory's at
-/// 12001, 87 degrees, at its 115 W limit, its clocks held for power, for
-/// heat and by the hardware's slowdown.
+/// 12001, 87 degrees, at its 115 W limit in its fastest performance state,
+/// its clocks held for power, for heat and by the hardware's slowdown.
 pub(super) const fn card_state() -> Reading {
     Reading {
         clock: Some(2_130),
@@ -322,6 +322,7 @@ pub(super) const fn card_state() -> Reading {
         milliwatts: Some(115_000),
         limit_milliwatts: Some(115_000),
         reasons: Some(Reasons(0x4 | 0x8 | 0x20)),
+        performance_state: Some(0),
     }
 }
 

@@ -1,10 +1,10 @@
 //! The frame meter (spec 03 3.16, spec 04 3.11.7). Each present is counted
 //! with the milliseconds since the one before. Once a second has passed
 //! the meter speaks: the frames presented with their rate and times and
-//! the card's clocks, heat and power as its driver last told them
-//! ([`super::card_state`]), what a frame cost, its preparing in parts,
-//! then the line each other part of the runtime gives for the second,
-//! with its longer line every five seconds; and the window's caption
+//! the card's clocks, heat, power and performance state as its driver last
+//! told them ([`super::card_state`]), what a frame cost, its preparing in
+//! parts, then the line each other part of the runtime gives for the
+//! second, with its longer line every five seconds; and the window's caption
 //! follows the frame rate. The lines are written as the old
 //! runtime's heartbeat is, a message and named figures. Every present the
 //! title makes is counted, whether a picture shows or not, so the frame
@@ -552,6 +552,7 @@ pub fn speak(second: &Second, window: usize) {
         over_100_ms = times.over_100,
         gpu_mhz = %card.clock,
         gpu_memory_mhz = %card.memory_clock,
+        gpu_pstate = %card.performance_state,
         gpu_c = %card.celsius,
         gpu_w = %card.watts,
         gpu_limit_w = %card.limit,
