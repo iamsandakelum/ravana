@@ -1955,7 +1955,7 @@ impl HostList {
     /// now, once: as [`HostList::refresh`] of any range of it notes it,
     /// asking nothing to be brought up.
     pub fn note_fed(&mut self, copy: &memory::copy::Copy) {
-        fed_use(&mut self.open_uses, copy);
+        fed_use((&mut self.open_uses, &mut self.asked), copy);
     }
 
     /// Notes that its commands read the buffer object `object` while a
@@ -2007,7 +2007,7 @@ impl HostList {
                 }
             }
             for copy in &asked.fed {
-                fed_use(&mut self.open_uses, copy);
+                fed_use((&mut self.open_uses, &mut self.asked), copy);
             }
             for object in asked.objects {
                 if object.in_class() && object.lock_open() {
