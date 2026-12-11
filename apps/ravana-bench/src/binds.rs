@@ -7,13 +7,13 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ravana_graphics::descriptor::pc::{Rests, constant_view};
+use ravana_graphics::descriptor::pc::constant_view;
 use ravana_graphics::descriptor::record::{self, VIEW_TAG};
 use ravana_graphics::descriptor::table;
 use ravana_graphics::descriptor::view::TitleView;
 use ravana_graphics::descriptor::write::view_at;
 use ravana_graphics::draw::clamp::Kept;
-use ravana_graphics::draw::tables::Readied;
+use ravana_graphics::draw::tables::{Readied, Rested};
 
 /// How many times each way is timed. The median is printed.
 const ROUNDS: usize = 101;
@@ -189,15 +189,22 @@ fn readied_binds(handles: &[usize], by_kind: bool) -> (Duration, usize) {
         for (entry, &handle) in handles.iter().enumerate() {
             let words = unsafe { record::read(handle, VIEW_TAG) };
             let key = words.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
-            if readied.again(stamp, (key, false), by_kind).is_none() {
+            if readied
+                .again(stamp, (key, false), (by_kind, false, false))
+                .is_none()
+            {
                 again += 1;
                 black_box(words.and_then(|(i, g)| table::decode(i, g)));
-                let rests = if entry % 4 == 3 {
-                    Rests::Textures
+                let rested = if entry % 4 == 3 {
+                    Rested::Pending
                 } else {
-                    Rests::Memory
+                    Rested::Memory {
+                        at: 0,
+                        span: (0, 0),
+                        opened: None,
+                    }
                 };
-                readied.rests((key, false), rests);
+                readied.rests((key, false), rested);
             }
         }
     }
