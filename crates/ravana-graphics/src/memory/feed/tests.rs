@@ -6,12 +6,13 @@
 use std::sync::{Arc, PoisonError};
 
 use super::{
-    Cut, Event, Feed, HEAP_FLAGS, Scratch, cards_own, holds, hooked, made, queued, send,
-    send_early, written,
+    Cut, Event, Feed, HEAP_FLAGS, Scratch, cards_own, cut_until, holds, hooked, made, queued, send,
+    send_early, send_through, written,
 };
 use crate::list::host::HostList;
 use crate::memory::arena::{Arenas, Want};
-use crate::memory::factory::{Kind, make};
+use crate::memory::copy::Copy;
+use crate::memory::factory::{Buffer, Kind, make};
 
 /// The `bytes` bytes from `at` of `resource` on the card, read back by a
 /// list run at once.
@@ -405,14 +406,52 @@ fn small_writes_planned_over_ranges_go_up_merged_byte_for_byte() {
     crate::tests::in_own_process_with(MERGED_CHILD, &[("RAVANA_COPY_PLANS_SORTED", "0")]);
 }
 
+/// The fed heap made on `host` over a reservation of `size` bytes made
+/// with the heap's flags and filled with 0x11, the hooks in: the
+/// reservation's address and the heap's copy; none where the reservation
+/// cannot be had.
+fn fed_heap(host: &crate::host::Host, size: usize) -> Option<(usize, Arc<Copy>)> {
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1D_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement).ok()?;
+    let base = u64::try_from(memory).unwrap();
+    assert!(ravana_sys::safe::write(memory, &vec![0x11; size]));
+    ravana_watch::notices::reserved(memory, size, (HEAP_FLAGS, 0x04));
+    super::TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    hooked();
+    let copy = crate::memory::table::find(host, base + 0x1000, 0x100).unwrap();
+    Some((memory, copy))
+}
+
+/// Asserts that `read` holds the bytes of `wanted`, telling the first that
+/// differs and the `round`.
+fn assert_holds(read: &[u8], wanted: &[u8], round: usize) {
+    let first = read
+        .iter()
+        .zip(wanted)
+        .position(|(found, want)| found != want);
+    assert_eq!(
+        first,
+        None,
+        "round {round}: {:?}",
+        first.map(|at| (at, read[at], wanted[at]))
+    );
+}
+
 /// The body of [`random_writes_go_up_byte_for_byte`]: the fed heap over a
 /// 512 KiB reservation filled with 0x11, then rounds of announcements of a
 /// byte value each, mostly small, some large, at random places, sends of
-/// either kind between them, and after each round a submission's send and
-/// a read back of the card buffer, which must match every write applied in
-/// cut order, the host's queue told to wait for the copy queue's fence at
-/// the last send's value and the fence past it. A sender pass that keeps up
-/// with the cuts leaves nothing queued.
+/// every kind between them, and after each round a submission's send, or
+/// its send apart, and a read back of the card buffer, which must match
+/// every write applied in cut order, the host's queue told to wait for the
+/// copy queue's fence at the last send's value and the fence past it. A
+/// sender pass that keeps up with the cuts leaves nothing queued; a send
+/// apart leaves every copy cut before it sent, and finds nothing to send
+/// right after a submission's send.
 #[test]
 fn random_child() {
     if !crate::tests::own_process(RANDOM_CHILD) {
@@ -427,21 +466,9 @@ fn random_child() {
         return;
     };
     let size = 512 << 10;
-    let placement = ravana_sys::vm::Placement {
-        lowest: 0x1D_0000_0000,
-        highest: (1 << 37) - 1,
-        alignment: 64 << 10,
-        top_down: false,
-    };
-    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement) else {
+    let Some((memory, copy)) = fed_heap(host, size) else {
         return;
     };
-    let base = u64::try_from(memory).unwrap();
-    assert!(ravana_sys::safe::write(memory, &vec![0x11; size]));
-    ravana_watch::notices::reserved(memory, size, (HEAP_FLAGS, 0x04));
-    super::TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
-    hooked();
-    let copy = crate::memory::table::find(host, base + 0x1000, 0x100).unwrap();
     let mut wanted = vec![0x11_u8; size];
     let mut seed = 0xFEED_5EED_u64;
     let mut next = |below: usize| {
@@ -481,11 +508,23 @@ fn random_child() {
                 }
                 1 => {
                     send(host);
+                    assert!(!send_through(host, cut_until()));
+                }
+                2 => {
+                    let needed = cut_until();
+                    send_through(host, needed);
+                    assert!(
+                        super::SENT_THROUGH.load(std::sync::atomic::Ordering::Acquire) >= needed
+                    );
                 }
                 _ => {}
             }
         }
-        send(host);
+        if round % 2 == 0 {
+            send(host);
+        } else {
+            send_through(host, cut_until());
+        }
         let read = read_back(
             host,
             &copy.shader_buffer().resource,
@@ -499,15 +538,128 @@ fn random_child() {
                 && crate::memory::copy_queue::finished() >= sent,
             "round {round}"
         );
-        let first = read
-            .iter()
-            .zip(&wanted)
-            .position(|(found, want)| found != want);
-        assert_eq!(
-            first,
-            None,
-            "round {round}: {:?}",
-            first.map(|at| (at, read[at], wanted[at]))
+        assert_holds(&read, &wanted, round);
+    }
+}
+
+/// The child test for submissions sent apart, in a process of its own as
+/// the fed heap's card buffer is made once a process.
+const APART_CHILD: &str = "memory::feed::tests::apart_child";
+
+/// On the card, with flights on and submissions sent apart: the list of a
+/// submission that copies the fed heap out reads every byte announced
+/// before it, which the thread that sends it put on the copy queue ahead
+/// of it, the thread that prepared it sending none.
+#[test]
+fn a_submission_sent_apart_reads_the_bytes_announced_before_it() {
+    crate::tests::in_own_process(APART_CHILD);
+}
+
+/// [`a_submission_sent_apart_reads_the_bytes_announced_before_it`] with the
+/// copies sent while the submission is prepared,
+/// `RAVANA_FEED_SENT_APART=0`.
+#[test]
+fn a_submission_sending_its_copies_reads_the_bytes_announced_before_it() {
+    crate::tests::in_own_process_with(APART_CHILD, &[("RAVANA_FEED_SENT_APART", "0")]);
+}
+
+/// A run on `host` as the title's queue numbered `title` makes it, alone on
+/// the main queue, whose one list copies the `size` bytes of `copy`'s card
+/// buffer out, sent and run by the card: the read-back buffer they went to.
+fn run_reading(host: &crate::host::Host, copy: &Copy, size: u64, title: usize) -> Buffer {
+    let back = make(host, Kind::ReadBack, size).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&back.resource, 0, &copy.shader_buffer().resource, 0, size);
+    }
+    list.note_work();
+    assert!(list.close().is_ok());
+    let run = crate::list::handoff::Run {
+        sides: vec![crate::list::handoff::Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    };
+    crate::list::beside::routed(title, crate::host::HostQueue::Main, || run.run(host));
+    crate::list::send::wait_sent();
+    assert!(host.run_now(&[]).is_ok());
+    back
+}
+
+/// The body of [`a_submission_sent_apart_reads_the_bytes_announced_before_it`]:
+/// the fed heap over a 256 KiB reservation filled with 0x11, then rounds of
+/// announcements of a byte value each, mostly small, some large, each
+/// round's last overlapping the one before, then a run whose one list
+/// copies the whole card buffer into a read-back buffer. Once the run is
+/// sent and the card has run it, the read-back buffer must hold every
+/// write applied in cut order; with the switch on the thread that sent the
+/// run sent the copies, else none.
+#[test]
+fn apart_child() {
+    if !crate::tests::own_process(APART_CHILD) {
+        return;
+    }
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 256 << 10;
+    let Some((memory, copy)) = fed_heap(host, size) else {
+        return;
+    };
+    crate::list::send::wait_sent();
+    crate::list::flights::force(true);
+    if !crate::list::send::on(host) {
+        return;
+    }
+    let apart = super::sent_apart();
+    let mut wanted = vec![0x11_u8; size];
+    let mut seed = 0xA9A2_75EE_u64;
+    let mut next = |below: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(seed >> 33).unwrap() % below
+    };
+    let mut byte = 0x20_u8;
+    for round in 0..6_usize {
+        let mut before = (0, 0);
+        for place in 0..40 + next(200) {
+            let length = if next(8) == 0 {
+                4_097 + next(16_000)
+            } else {
+                1 + next(4_096)
+            };
+            let at = if place % 7 == 6 {
+                before.0 + before.1 / 2
+            } else {
+                next(size)
+            }
+            .min(size - length);
+            before = (at, length);
+            byte = byte.wrapping_add(1).max(0x20);
+            assert!(ravana_sys::safe::write(memory + at, &vec![byte; length]));
+            written(memory + at, length, Event::WriteBack);
+            wanted[at..at + length].fill(byte);
+        }
+        let sent_apart = super::SENT_APART.load(std::sync::atomic::Ordering::Acquire);
+        let back = run_reading(
+            host,
+            &copy,
+            u64::try_from(size).unwrap(),
+            0x5EC1_0000 + round,
         );
+        let made_apart = super::SENT_APART.load(std::sync::atomic::Ordering::Acquire) > sent_apart;
+        assert_eq!(made_apart, apart, "round {round}");
+        let read = unsafe {
+            std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(back.cpu), size)
+        };
+        assert_holds(read, &wanted, round);
     }
 }
