@@ -173,8 +173,10 @@ impl LoopLimit {
 /// of them `RAVANA_RT_SEE_THROUGH` lists stepping through every triangle,
 /// their walks without a body splitting them by facing, unless
 /// `RAVANA_RT_SEE_THROUGH_STEPS` is `0`, where their walks with a body
-/// skip the triangles not opaque instead. The loop limit keeps its
-/// default, as only a diagnostics build reads it.
+/// skip the triangles not opaque instead, and the walks with a body
+/// keeping each triangle's own opacity of those `RAVANA_RT_STEPS` lists
+/// stepping too unless `RAVANA_RT_STEPS_BOUNDED` is `0`. The loop limit
+/// keeps its default, as only a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
@@ -228,6 +230,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         see_through: SeeThrough::parse(read("RAVANA_RT_SEE_THROUGH").as_deref()),
         steps: Steps::parse(read("RAVANA_RT_STEPS").as_deref()),
         see_through_steps: read("RAVANA_RT_SEE_THROUGH_STEPS").as_deref() != Some("0"),
+        steps_bounded: read("RAVANA_RT_STEPS_BOUNDED").as_deref() != Some("0"),
         node_tests: if one("RAVANA_BVH_BUILDER")
             || read("RAVANA_NODES_MISS").as_deref() == Some("0")
         {
@@ -713,6 +716,10 @@ mod tests {
             lower_switches(|name| (name == "RAVANA_RT_SEE_THROUGH_STEPS").then(|| "0".into()));
         assert!(!skipped.see_through_steps);
         assert_eq!(skipped.see_through, SeeThrough::default());
+        assert!(none.steps_bounded && set.steps_bounded && !off.steps_bounded);
+        let forced = lower_switches(|name| (name == "RAVANA_RT_STEPS_BOUNDED").then(|| "0".into()));
+        assert!(!forced.steps_bounded && forced.see_through_steps);
+        assert_eq!(forced.steps, Steps::default());
     }
 
     /// The ladder's switches read by name: nothing set gives the defaults;

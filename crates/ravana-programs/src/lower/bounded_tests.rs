@@ -536,3 +536,174 @@ fn see_through_walks_timed() {
         }
     }
 }
+
+/// The screen probes' rays, whose first walk, of their near structure
+/// culling back faces and keeping each triangle's own opacity, the
+/// screen-probe tests take the registers of.
+const SCREEN_PROBES: u64 = 0xf22a_76fc_b967_ee59;
+
+/// The place among the screen probes' walks of their first.
+const SCREEN_PROBES_FIRST: usize = 0;
+
+/// The screen probes' first walk around the bounded tests' body, its
+/// decision and candidate distance in the walk's own registers: each lane
+/// stores whether it hit, the distance, the committed geometry and
+/// primitive, the kept distance, and the walk's instance, hit kind and
+/// first weight.
+fn screen_probe_rays() -> Shape {
+    let shape = Shape {
+        program: SCREEN_PROBES,
+        place: SCREEN_PROBES_FIRST,
+        entries: vec![(PASSED_KEPT, FAR.to_bits())],
+        body: None,
+        results: [
+            30,
+            28,
+            committed_geometry(),
+            committed_primitive(),
+            PASSED_KEPT,
+            31,
+            29,
+            17,
+        ],
+    };
+    let walked = walk(shape.ordinal()).unwrap();
+    let body = walked.body.as_ref().unwrap();
+    assert_eq!(walked.flags, CULL_BACK);
+    assert_eq!((body.decision, body.commit), (59, Commit::When(u32::MAX)));
+    assert_eq!(body.candidates[0], (44, Meaning::CandidateDistance));
+    assert_eq!(
+        walked.outputs[..4],
+        [
+            (30, Meaning::Hit),
+            (31, Meaning::Instance),
+            (28, Meaning::Distance),
+            (29, Meaning::HitKind),
+        ]
+    );
+    assert_eq!(walked.outputs[4], (17, Meaning::WeightI));
+    let words = [
+        vec![
+            vop2("v_lshrrev_b32", 54, int(3), candidate_geometry()),
+            vop2("v_add_nc_u32", 54, vgpr(candidate_primitive()), 54),
+            vop2("v_lshlrev_b32", 54, int(2), 54),
+            vop2("v_add_nc_u32", 54, LITERAL, 54),
+            CLASSES,
+        ],
+        mubuf("buffer_load_dword", 55, 54, DESCRIPTOR, int(0), 0).to_vec(),
+        vec![
+            sopp("s_waitcnt", 0),
+            vop2("v_and_b32", 56, LITERAL, 55),
+            PASSED_CLASS,
+        ],
+        vop3("v_cmp_eq_u32", 40, int(0), vgpr(56)).to_vec(),
+        vop3_three("v_cndmask_b32", 59, int(0), MINUS_ONE, 40).to_vec(),
+        vec![
+            sop1("s_not_b32", 41, 40),
+            vop2("v_min_f32", 57, vgpr(PASSED_KEPT), 44),
+        ],
+        vop3_three(
+            "v_cndmask_b32",
+            PASSED_KEPT,
+            vgpr(PASSED_KEPT),
+            vgpr(57),
+            41,
+        )
+        .to_vec(),
+    ]
+    .concat();
+    Shape {
+        body: Some(words),
+        ..shape
+    }
+}
+
+/// The screen probes' first walk, stepped bounded and as the card walks
+/// candidates, gives the same hit, distance, geometry, primitive, kept
+/// distance, instance, hit kind and weight in every lane: before an opaque
+/// wall a square not opaque of the class the body passes over leaves the
+/// wall as the hit and its own distance kept, an opaque square of that
+/// class commits without the body, and a square not opaque the body
+/// commits stops the ray. Taking every triangle as opaque, as before,
+/// the square the body passes over stops the ray instead.
+#[test]
+fn the_screen_probes_step_as_their_walk_of_candidates() {
+    let scenes = [
+        (
+            layered(&[(1.0, true, PASSED_CLASS, false), (2.0, true, 0, true)]),
+            (OPAQUE_GEOMETRY, 2.0, Some(1.0)),
+        ),
+        (
+            layered(&[(1.0, true, PASSED_CLASS, true), (2.0, true, 0, false)]),
+            (OPAQUE_GEOMETRY, 1.0, None),
+        ),
+        (
+            layered(&[(1.0, true, 0, false), (2.0, true, 0, true)]),
+            (SEE_THROUGH_GEOMETRY, 1.0, None),
+        ),
+    ];
+    let ways = [Way::Stepped, Way::Candidates];
+    for (scene, (geometry, depth, kept)) in &scenes {
+        for run in walked(&screen_probe_rays(), &ways, scene) {
+            for (lane, ray) in scene.rays.iter().enumerate() {
+                let (stepped, candidates) = (run[0][lane], run[1][lane]);
+                assert_eq!(stepped, candidates, "lane {lane}");
+                assert_eq!([stepped[0], stepped[2]], [1, *geometry], "lane {lane}");
+                assert!(near(stepped[1], depth_of(ray, *depth)), "lane {lane}");
+                match kept {
+                    Some(at) => assert!(near(stepped[4], depth_of(ray, *at)), "lane {lane}"),
+                    None => assert_eq!(stepped[4], FAR.to_bits(), "lane {lane}"),
+                }
+            }
+        }
+    }
+    for run in walked(&screen_probe_rays(), &[Way::Opaque], &scenes[0].0) {
+        for (lane, ray) in scenes[0].0.rays.iter().enumerate() {
+            let forced = run[0][lane];
+            assert_eq!(
+                [forced[0], forced[2]],
+                [1, SEE_THROUGH_GEOMETRY],
+                "lane {lane}"
+            );
+            assert!(near(forced[1], depth_of(ray, 1.0)), "lane {lane}");
+        }
+    }
+}
+
+/// The card's time for the screen probes' first walk stepped bounded
+/// beside taking every triangle as opaque, as before, 4,096 groups of 32
+/// rays, median of nine: in a room of opaque walls alone, where the bound
+/// adds a query to each ray, and before eight squares of the class the
+/// body passes over. Run by hand with `--ignored`.
+#[test]
+#[ignore = "a measurement, printed: run with --ignored --nocapture"]
+#[expect(
+    clippy::print_stdout,
+    reason = "the card time of each way is the test's record"
+)]
+fn screen_probes_timed() {
+    let room = layered(&[(4.0, true, 0, true), (6.0, true, 0, true)]);
+    let mut layers: Vec<(f32, bool, u32, bool)> = (1..=8_u8)
+        .map(|layer| (f32::from(layer), true, PASSED_CLASS, false))
+        .collect();
+    layers.push((9.0, true, 0, true));
+    let squares_before = layered(&layers);
+    let Some(mut gpu) = cards().into_iter().next() else {
+        return;
+    };
+    for (name, scene) in [("room", &room), ("eight squares", &squares_before)] {
+        let Some(top) = top_level(&mut gpu, scene) else {
+            return;
+        };
+        let start = start_of(scene);
+        for way in [Way::Stepped, Way::Opaque] {
+            let output = lowered(&screen_probe_rays(), way, HostFacts::default());
+            let times = traced_timed(&mut gpu, &output, (&start, &top), (4096, 9));
+            println!(
+                "screen probes, {name}, {way:?}: median {:.3} ms, least {:.3} ms",
+                times[times.len() / 2].as_secs_f64() * 1000.0,
+                times[0].as_secs_f64() * 1000.0
+            );
+        }
+    }
+}

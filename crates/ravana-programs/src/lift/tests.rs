@@ -553,7 +553,7 @@ fn stepped_walks_are_the_gathers_walks_of_every_triangle() {
     let (mut ordinal, mut stepping) = (0_u32, 0);
     for listed in TABLE {
         for walked in listed.walks {
-            let steps = stepped(ordinal, true, SeeThrough::default(), held, false);
+            let steps = stepped(ordinal, true, SeeThrough::default(), held, (false, false));
             let wanted = STEPS.contains(&listed.key)
                 && walked.body.is_some()
                 && walked.flags & FORCE_NON_OPAQUE != 0;
@@ -564,16 +564,22 @@ fn stepped_walks_are_the_gathers_walks_of_every_triangle() {
                 assert_eq!(step_flags(walked.flags), FORCE_OPAQUE);
                 assert!(d3d12_takes(step_flags(walked.flags)));
             }
-            assert!(!stepped(ordinal, false, SeeThrough::default(), held, false));
+            assert!(!stepped(
+                ordinal,
+                false,
+                SeeThrough::default(),
+                held,
+                (false, false)
+            ));
             assert!(!stepped(
                 ordinal,
                 true,
                 SeeThrough::default(),
                 Steps::NONE,
-                false
+                (false, false)
             ));
             let seen_through = SeeThrough::of(STEPS.iter().copied());
-            assert!(!stepped(ordinal, true, seen_through, held, false));
+            assert!(!stepped(ordinal, true, seen_through, held, (false, false)));
             ordinal += 1;
         }
     }
@@ -590,10 +596,16 @@ fn stepped_walks_are_the_gathers_walks_of_every_triangle() {
             true,
             SeeThrough::default(),
             Steps::of([grid]),
-            false
+            (false, false)
         ));
         assert_eq!(
-            stepped(place, true, SeeThrough::NONE, Steps::of([grid]), false),
+            stepped(
+                place,
+                true,
+                SeeThrough::NONE,
+                Steps::of([grid]),
+                (false, false)
+            ),
             walked.flags & FORCE_NON_OPAQUE != 0
         );
     }
@@ -616,7 +628,13 @@ fn see_through_walks_step_with_their_own_opacity() {
     for listed in TABLE {
         let through = SEE_THROUGH.contains(&listed.key);
         for (place, walked) in (first_ordinal(listed.key)..).zip(listed.walks) {
-            let steps = stepped(place, true, SeeThrough::default(), Steps::default(), true);
+            let steps = stepped(
+                place,
+                true,
+                SeeThrough::default(),
+                Steps::default(),
+                (true, false),
+            );
             let gathers = STEPS.contains(&listed.key)
                 && walked.body.is_some()
                 && walked.flags & FORCE_NON_OPAQUE != 0;
@@ -630,7 +648,7 @@ fn see_through_walks_step_with_their_own_opacity() {
                 (true, SeeThrough::NONE, true),
                 (true, SeeThrough::default(), false),
             ] {
-                assert!(!stepped(place, opaque, held, Steps::NONE, seen));
+                assert!(!stepped(place, opaque, held, Steps::NONE, (seen, false)));
             }
             let traced = step_flags(walked.flags);
             assert!(d3d12_takes(traced));
@@ -654,6 +672,74 @@ fn see_through_walks_step_with_their_own_opacity() {
         }
     }
     assert_eq!((stepping, bounded_walks, split), (14, 9, 2));
+}
+
+/// With the bounded switch, the walks with a body that cull back faces
+/// and keep each triangle's own opacity of the programs the steps switch
+/// holds step too, bounded by the nearest opaque triangle: the screen
+/// probes' three walks of their near and far structures and the other
+/// build's one; every other walk steps as without it. Their steps take
+/// every triangle as opaque and keep the culling of back faces, the bound
+/// culls the triangles not opaque, and D3D12 takes both. None with the
+/// switch off, with the steps switch holding none, or with the opaque
+/// switch off.
+#[test]
+fn the_screen_probes_walks_step_bounded() {
+    let screen_probes = [0xf22a_76fc_b967_ee59_u64, 0x9ac4_b1d1_24bf_5473];
+    let mut bounded_walks = Vec::new();
+    for listed in TABLE {
+        for (place, walked) in (first_ordinal(listed.key)..).zip(listed.walks) {
+            let with = stepped(
+                place,
+                true,
+                SeeThrough::default(),
+                Steps::default(),
+                (true, true),
+            );
+            let without = stepped(
+                place,
+                true,
+                SeeThrough::default(),
+                Steps::default(),
+                (true, false),
+            );
+            let own = STEPS.contains(&listed.key)
+                && walked.body.is_some()
+                && bounded(walked.flags)
+                && walked.bottom.is_none()
+                && walked.lane_flags.is_none();
+            assert_eq!(with, without || own, "{:016x} {place}", listed.key);
+            if !own {
+                continue;
+            }
+            assert!(!without, "{:016x} {place}", listed.key);
+            bounded_walks.push((listed.key, walked.entry));
+            assert_eq!(walked.flags, CULL_BACK_FACING_TRIANGLES);
+            let traced = step_flags(walked.flags);
+            assert_eq!(traced, CULL_BACK_FACING_TRIANGLES | FORCE_OPAQUE);
+            let bound = bound_flags(walked.flags);
+            assert_eq!(bound, CULL_BACK_FACING_TRIANGLES | CULL_NON_OPAQUE);
+            assert!(d3d12_takes(traced) && d3d12_takes(bound));
+            for (opaque, held) in [(true, Steps::NONE), (false, Steps::default())] {
+                assert!(!stepped(
+                    place,
+                    opaque,
+                    SeeThrough::default(),
+                    held,
+                    (true, true)
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        bounded_walks,
+        [
+            (screen_probes[0], 0x8b0),
+            (screen_probes[0], 0x1738),
+            (screen_probes[0], 0x22e8),
+            (screen_probes[1], 0x8d0),
+        ]
+    );
 }
 
 /// A stepped walk's steps read back with their mark, which an unstepped
@@ -737,8 +823,11 @@ fn steps_read_program_keys() {
 /// archive and translated for a card of 32-lane waves, lift every walk and
 /// lower to programs the validator takes with the switch's default and at
 /// `0`, the two differing; the reflections' V-buffer, which it does not
-/// hold, lowers to the same bytes either way. Skipped without
-/// `RAVANA_GAME_DIR`.
+/// hold, lowers to the same bytes either way. With the bounded switch at
+/// `0` the screen probes' two programs lower otherwise than with it on,
+/// their walks culling back faces taking every triangle as opaque, and
+/// the two gathers to the same bytes, as they have no such walk. Skipped
+/// without `RAVANA_GAME_DIR`.
 #[test]
 fn stepped_programs_lift_and_validate() {
     let Some(archive) = crate::pack::tests::game_archive() else {
@@ -761,11 +850,12 @@ fn stepped_programs_lift_and_validate() {
             .iter()
             .find(|entry| entry.key == short)
             .map(|entry| u32::try_from(entry.walks.len()).unwrap());
-        let made = |steps| {
+        let made = |steps, steps_bounded| {
             let options = Options {
                 host,
                 switches: LowerSwitches {
                     steps,
+                    steps_bounded,
                     ..LowerSwitches::default()
                 },
                 ladder: LadderSwitches::default(),
@@ -774,11 +864,15 @@ fn stepped_programs_lift_and_validate() {
             assert_eq!(program.lift, walks.map(Lifted::Walks), "{short:016x}");
             crate::dxil::tests::signed(&program.finished.container)
         };
-        let (on, off) = (made(Steps::default()), made(Steps::NONE));
+        let (on, off) = (made(Steps::default(), true), made(Steps::NONE, true));
+        let forced = made(Steps::default(), false);
         if short == unheld {
             assert_eq!(on, off, "{short:016x}");
+            assert_eq!(on, forced, "{short:016x}");
         } else {
             assert_ne!(on, off, "{short:016x}");
+            let screen_probes = [0xf22a_76fc_b967_ee59, 0x9ac4_b1d1_24bf_5473];
+            assert_eq!(on != forced, screen_probes.contains(&short), "{short:016x}");
         }
     }
 }
