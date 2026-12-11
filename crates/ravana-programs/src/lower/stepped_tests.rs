@@ -6,34 +6,44 @@
 //! face passed over; one keeping the nearest front face and committing a
 //! back face. Each is lowered stepping through its candidates, as the card
 //! walks candidates not opaque, and as one query taking every triangle as
-//! opaque, and run over structures built on the card. Inside a closed box
-//! of single-sided faces no face commits and the nearest back face is
-//! kept; a face of a class passed over lets the wall behind it commit; a
-//! two-sided back face commits; the walk keeping front faces commits the
-//! back face behind the nearest; past the cap the walk takes the nearest
-//! triangle, counted where the program reports its events; and over random
-//! triangles the stepped walk and the walk of candidates agree lane for
-//! lane wherever the order the card shows candidates in cannot change what
-//! the walk leaves.
+//! opaque, and run over structures built on the card. Stepped, neither
+//! calls a candidate's getter or commits a candidate, and every query and
+//! trace takes every triangle as opaque. Inside a closed box of
+//! single-sided faces no face commits and the nearest back face is kept; a
+//! face of a class passed over lets the wall behind it commit; a two-sided
+//! back face commits; the walk keeping front faces commits the back face
+//! behind the nearest; two copies of a square at one distance facing apart
+//! are shown the one facing the rays first, whichever the card reports;
+//! past the cap the walk takes the nearest triangle, counted where the
+//! program reports its events; and over random triangles the stepped walk
+//! and the walk of candidates agree lane for lane wherever the order the
+//! card shows candidates in cannot change what the walk leaves.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use ravana_d3d::{BufferView, Gpu, TopLevel};
 
+use super::attempt::Attempt;
 use super::card::{
     Around, DESCRIPTOR, HeapView, Held, LANES, MINUS_ONE, descriptor, table_program, traced_ran,
     traced_timed,
 };
 use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::{LowerInput, LowerOutput, lower_program};
+use crate::dxil::op::Operation;
 use crate::dxil::tests::signed;
+use crate::dxil::{Op, Value};
 use crate::emit::binding::{EVENT_BYTES, EVENTS, STEPS_CAPPED, events_slot};
 use crate::emit::console_signature::ConsoleSignatures;
 use crate::encode::{LITERAL, Random, int, mubuf, smem, sop1, sop2, sopp, vgpr, vop1, vop2, vop3};
 use crate::encode::{vop3_three, vopc};
 use crate::front::rebuild::rebuilt;
 use crate::lift::query::{QueryOp, Step};
-use crate::lift::{COMMITTED_FIELDS, Commit, Meaning, STEP_CAP, first_ordinal, walk};
+use crate::lift::{
+    COMMITTED_FIELDS, Commit, Meaning, OPACITY, STEP_CAP, back_flags, first_ordinal, front_flags,
+    step_flags, walk,
+};
 use crate::native;
 use crate::prepare::{Prepared, prepare, prepare_form};
 
@@ -411,21 +421,25 @@ enum Way {
     Opaque,
 }
 
+/// The lowering's switches for a walk lowered `way`.
+fn switches_of(way: Way) -> LowerSwitches {
+    LowerSwitches {
+        opaque_rays: way != Way::Candidates,
+        ..LowerSwitches::default()
+    }
+}
+
 /// `shape`'s program lowered `way`, for a host of `host`, as the
 /// validator takes it.
 fn lowered(shape: &Shape, way: Way, host: HostFacts) -> LowerOutput {
     let (native, marks) = walk_program(shape);
     let prepared = walked_form(&native, marks, shape.place, way == Way::Stepped);
-    let switches = LowerSwitches {
-        opaque_rays: way != Way::Candidates,
-        ..LowerSwitches::default()
-    };
     let output = lower_program(&LowerInput {
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
         host,
-        switches,
+        switches: switches_of(way),
         modes: LowerModes::default(),
         program: KEY,
     })
@@ -435,6 +449,118 @@ fn lowered(shape: &Shape, way: Way, host: HostFacts) -> LowerOutput {
         output.finished.container
     );
     output
+}
+
+/// The DXIL operations `shape`'s program lowered `way`, untidied, calls:
+/// each by its code, with its arguments past the code that are constant
+/// integers.
+fn operations(shape: &Shape, way: Way) -> Vec<(u32, Vec<Option<i64>>)> {
+    let (native, marks) = walk_program(shape);
+    let prepared = walked_form(&native, marks, shape.place, way == Way::Stepped);
+    let input = LowerInput {
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: HostFacts::default(),
+        switches: switches_of(way),
+        modes: LowerModes::default(),
+        program: KEY,
+    };
+    let missing = BTreeMap::new();
+    let mut attempt = Attempt::new(&input, &missing, false).unwrap();
+    attempt.walk().unwrap();
+    let module = &attempt.out.module;
+    module
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|&at| {
+            let Op::Call(Value::Function(function), arguments) =
+                &module.instructions[at as usize].op
+            else {
+                return None;
+            };
+            module
+                .functions
+                .get(*function as usize)
+                .filter(|function| function.name.starts_with("dx.op."))?;
+            let (&code, rest) = arguments.split_first()?;
+            let code = u32::try_from(module.int_value(code)?).ok()?;
+            Some((
+                code,
+                rest.iter().map(|&value| module.int_value(value)).collect(),
+            ))
+        })
+        .collect()
+}
+
+/// The ray-query operations that show the card a candidate or take one:
+/// the candidate's getters and its commit.
+const CANDIDATE_OPERATIONS: [Operation; 9] = [
+    Operation::RayQueryCandidateTriangleFrontFace,
+    Operation::RayQueryCandidateTriangleBarycentrics,
+    Operation::RayQueryCandidateTriangleRayT,
+    Operation::RayQueryCandidateInstanceIndex,
+    Operation::RayQueryCandidateInstanceId,
+    Operation::RayQueryCandidateGeometryIndex,
+    Operation::RayQueryCandidatePrimitiveIndex,
+    Operation::RayQueryCandidateInstanceContribution,
+    Operation::RayQueryCommitNonOpaqueTriangleHit,
+];
+
+/// Stepped, both walks call no candidate's getter and commit no candidate,
+/// and every query they make and every trace takes every triangle as
+/// opaque, the flags constant, so no triangle reaches the card as a
+/// candidate; the two traces looking for a face facing the ray at one
+/// distance cull back faces and the one looking for a face facing away
+/// culls front faces. Lowered as the card walks candidates, they call
+/// those getters and the commit.
+#[test]
+fn stepped_walks_show_the_card_no_candidate() {
+    let shown = CANDIDATE_OPERATIONS.map(|operation| operation as u32);
+    let opaque = step_flags(0);
+    for shape in [recorded(), facing()] {
+        let flags = walk(ordinal(shape.place)).unwrap().flags;
+        let stepped = operations(&shape, Way::Stepped);
+        assert!(stepped.iter().all(|(code, _)| !shown.contains(code)));
+        let made: Vec<_> = stepped
+            .iter()
+            .filter(|(code, _)| *code == Operation::AllocateRayQuery as u32)
+            .map(|(_, arguments)| arguments[0].unwrap())
+            .collect();
+        let traced: Vec<_> = stepped
+            .iter()
+            .filter(|(code, _)| *code == Operation::RayQueryTraceRayInline as u32)
+            .map(|(_, arguments)| arguments[2].unwrap())
+            .collect();
+        assert_eq!(
+            made.len(),
+            2,
+            "the walk's query and the one looking for a face"
+        );
+        for flags in made.into_iter().chain(traced.iter().copied()) {
+            let flags = u32::try_from(flags).unwrap();
+            assert_eq!(flags & OPACITY, opaque, "{flags:#x}");
+        }
+        let taking = |wanted: u32| {
+            traced
+                .iter()
+                .filter(|&&taken| taken == i64::from(wanted))
+                .count()
+        };
+        assert_eq!(
+            (taking(front_flags(flags)), taking(back_flags(flags))),
+            (2, 1),
+            "{traced:x?}"
+        );
+        let walked = operations(&shape, Way::Candidates);
+        for operation in [
+            Operation::RayQueryCandidateTriangleRayT,
+            Operation::RayQueryCommitNonOpaqueTriangleHit,
+        ] {
+            assert!(walked.iter().any(|(code, _)| *code == operation as u32));
+        }
+    }
 }
 
 /// A lane's ray: its extent, origin and direction.
@@ -740,6 +866,139 @@ fn a_facing_walk_commits_the_back_face_behind() {
     }
 }
 
+/// The primitives of the copy facing the rays and of the one facing away
+/// of the sheet [`sheet`] makes, the copy facing the rays first among the
+/// triangles where `front_first`.
+fn copies(front_first: bool) -> (Range<u32>, Range<u32>) {
+    if front_first {
+        (0..2, 2..4)
+    } else {
+        (2..4, 0..2)
+    }
+}
+
+/// Where the tests put a sheet of two copies: at depth 1 along
+/// [`squares`]' rays, which meet it at a distance a float holds, and at
+/// depth 1.37 along rays of odd directions from odd points, whose
+/// distances round.
+const SHEETS: [(f32, bool); 2] = [(1.0, false), (1.37, true)];
+
+/// A square across the rays at the depth `placed` gives as two copies of
+/// the same corners facing apart, the one facing the rays of class `front`
+/// and the other of class `back`, the copy facing the rays first among the
+/// triangles where `front_first`, and a wall facing the rays one further:
+/// each ray meets both copies at one distance. Where `placed` says so, each
+/// lane's ray starts at an odd point of z = 0 and takes an odd direction.
+fn sheet((front, back): (u32, u32), front_first: bool, placed: (f32, bool)) -> Scene {
+    let (depth, odd) = placed;
+    let (facing, away) = ((depth, true, front), (depth, false, back));
+    let [first, second] = if front_first {
+        [facing, away]
+    } else {
+        [away, facing]
+    };
+    let mut scene = squares(&[first, second, (depth + 1.0, true, 0)]);
+    if odd {
+        let mut random = Random(0x5EED_0000_0001_0137);
+        for ray in &mut scene.rays {
+            let toward = [
+                random.between(-0.15, 0.15),
+                random.between(-0.15, 0.15),
+                random.between(0.6, 1.0),
+            ];
+            let length = toward.iter().map(|side| side * side).sum::<f32>().sqrt();
+            ray.direction = toward.map(|side| side / length);
+            ray.origin = [random.between(-0.5, 0.5), random.between(-0.5, 0.5), 0.0];
+        }
+    }
+    scene
+}
+
+/// Two copies of a square at one distance facing apart, before a wall, in
+/// either order among the triangles and at a distance a float holds or one
+/// that rounds: stepped, the copy facing the rays is shown first and the
+/// one facing away after it, whichever the card reports at that distance.
+/// A sheet whose front commits and whose back is single-sided stops every
+/// ray at its front, its back never shown; one whose front is of a class
+/// passed over commits its two-sided back, the front's distance kept; the
+/// walk keeping front faces commits the back copy at the front copy's
+/// distance, so no ray reads as inside. The walk of candidates agrees
+/// wherever the order of candidates cannot change what the walk leaves,
+/// and in every dword in the lanes where the card showed it the front copy
+/// first, as its kept distances tell; the card at hand does in the lanes
+/// of the sheets whose front copy comes first among the triangles.
+#[test]
+fn two_copies_at_one_distance_show_the_front_first() {
+    let ways = [Way::Stepped, Way::Candidates];
+    let far = FAR.to_bits();
+    let (mut ran, mut alike) = (0, 0);
+    for front_first in [true, false] {
+        let (fronts, backs) = copies(front_first);
+        for placed in SHEETS {
+            let plain = sheet((0, 0), front_first, placed);
+            for run in walked(&recorded(), &ways, &plain) {
+                ran += 1;
+                for (lane, ray) in plain.rays.iter().enumerate() {
+                    let (ours, theirs) = (&run[0][lane], &run[1][lane]);
+                    assert_eq!(
+                        [ours[0], ours[2]],
+                        [1, FRONT_FACE],
+                        "lane {lane}: {ours:x?}"
+                    );
+                    assert!(near(ours[1], depth_of(ray, placed.0)), "lane {lane}");
+                    assert!(fronts.contains(&ours[5]), "lane {lane}: the front copy");
+                    assert_eq!([ours[6], ours[7]], [far; 2], "lane {lane}");
+                    assert!(
+                        records_agree(ours, theirs),
+                        "lane {lane}: {ours:x?} {theirs:x?}"
+                    );
+                    if theirs[6] == far {
+                        assert_eq!(ours, theirs, "lane {lane}");
+                        alike += 1;
+                    }
+                }
+            }
+            let passed = sheet((PASSED_CLASS, TWO_SIDED), front_first, placed);
+            for run in walked(&recorded(), &ways, &passed) {
+                for (lane, ray) in passed.rays.iter().enumerate() {
+                    let (ours, theirs) = (&run[0][lane], &run[1][lane]);
+                    assert_eq!([ours[0], ours[2]], [1, BACK_FACE], "lane {lane}: {ours:x?}");
+                    assert!(near(ours[1], depth_of(ray, placed.0)), "lane {lane}");
+                    assert!(backs.contains(&ours[5]), "lane {lane}: the back copy");
+                    assert_eq!(ours[6], far, "lane {lane}");
+                    assert_eq!(ours[7], ours[1], "lane {lane}: the front passed over");
+                    assert!(
+                        records_agree(ours, theirs),
+                        "lane {lane}: {ours:x?} {theirs:x?}"
+                    );
+                    if theirs[7] == theirs[1] {
+                        assert_eq!(ours, theirs, "lane {lane}");
+                        alike += 1;
+                    }
+                }
+            }
+            for run in walked(&facing(), &ways, &passed) {
+                for (lane, ray) in passed.rays.iter().enumerate() {
+                    let (ours, theirs) = (&run[0][lane], &run[1][lane]);
+                    assert_eq!(ours[0], 1, "lane {lane}: {ours:x?}");
+                    assert!(near(ours[1], depth_of(ray, placed.0)), "lane {lane}");
+                    assert_eq!(ours[2], ours[1], "lane {lane}: the front's distance kept");
+                    assert!(backs.contains(&ours[3]), "lane {lane}: the back copy");
+                    assert!(
+                        facings_agree(ours, theirs),
+                        "lane {lane}: {ours:x?} {theirs:x?}"
+                    );
+                    if theirs[2] == theirs[1] {
+                        assert_eq!(ours, theirs, "lane {lane}");
+                        alike += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(ran == 0 || alike > 0, "no lane compared in every dword");
+}
+
 /// The dwords of the events' raw view on the heap of the capped run.
 fn events_view() -> Vec<u32> {
     vec![0; usize::try_from(EVENTS * EVENT_BYTES / 4).unwrap()]
@@ -814,6 +1073,28 @@ fn kept_alike(ours: u32, theirs: u32, committed: Option<f32>) -> bool {
     }
 }
 
+/// Whether two lanes of the walk reading each candidate's class, `ours`
+/// and `theirs`, agree past what the order of candidates decides: in
+/// whether they hit, the distance, the hit kind, the weights and the
+/// committed primitive, and in the two kept distances as [`kept_alike`]
+/// says.
+fn records_agree(ours: &[u32; RESULT_DWORDS], theirs: &[u32; RESULT_DWORDS]) -> bool {
+    let committed = (ours[0] == 1).then(|| f32::from_bits(ours[1]));
+    ours[..6] == theirs[..6]
+        && [6, 7]
+            .into_iter()
+            .all(|kept| kept_alike(ours[kept], theirs[kept], committed))
+}
+
+/// Whether two lanes of the walk keeping front faces, `ours` and
+/// `theirs`, agree past what the order of candidates decides: in whether
+/// they hit, the distance and the committed primitive, and in the front
+/// face's distance as [`kept_alike`] says.
+fn facings_agree(ours: &[u32; RESULT_DWORDS], theirs: &[u32; RESULT_DWORDS]) -> bool {
+    let committed = (ours[0] == 1).then(|| f32::from_bits(ours[1]));
+    ours[..2] == theirs[..2] && ours[3] == theirs[3] && kept_alike(ours[2], theirs[2], committed)
+}
+
 /// The random scenes the stepped walks are compared over.
 const SCENES: u32 = 16;
 
@@ -855,23 +1136,19 @@ fn stepped_walks_match_the_walk_of_candidates() {
         let ways = [Way::Stepped, Way::Candidates];
         for run in walked(&recorded(), &ways, &scene) {
             for (lane, (ours, theirs)) in run[0].iter().zip(&run[1]).enumerate() {
-                assert_eq!(ours[..6], theirs[..6], "lane {lane}");
-                let committed = (ours[0] == 1).then(|| f32::from_bits(ours[1]));
-                for kept in [6, 7] {
-                    assert!(
-                        kept_alike(ours[kept], theirs[kept], committed),
-                        "lane {lane}: {ours:x?} {theirs:x?}"
-                    );
-                }
+                assert!(
+                    records_agree(ours, theirs),
+                    "lane {lane}: {ours:x?} {theirs:x?}"
+                );
                 compared += 1;
             }
         }
         for run in walked(&facing(), &ways, &scene) {
             for (lane, (ours, theirs)) in run[0].iter().zip(&run[1]).enumerate() {
-                assert_eq!(ours[..2], theirs[..2], "lane {lane}");
-                assert_eq!(ours[3], theirs[3], "lane {lane}");
-                let committed = (ours[0] == 1).then(|| f32::from_bits(ours[1]));
-                assert!(kept_alike(ours[2], theirs[2], committed), "lane {lane}");
+                assert!(
+                    facings_agree(ours, theirs),
+                    "lane {lane}: {ours:x?} {theirs:x?}"
+                );
             }
         }
     }
@@ -880,8 +1157,11 @@ fn stepped_walks_match_the_walk_of_candidates() {
 
 /// The card's time of the stepped walk beside one opaque query a ray, over
 /// 4,096 groups of a wave: in a room whose walls face in, where the first
-/// face commits, and behind eight layers of a class passed over before a
-/// wall, where the walk steps nine times. Run by hand with `--ignored`.
+/// face commits; behind eight layers of a class passed over before a wall,
+/// where the walk steps nine times, looking behind each layer for a face
+/// facing away; and for the walk keeping front faces, a box's front and
+/// back, two steps, the front looked behind and the back looked at for a
+/// face facing the rays. Run by hand with `--ignored`.
 #[test]
 #[ignore = "a measurement, printed: run with --ignored --nocapture"]
 #[expect(
@@ -895,17 +1175,26 @@ fn stepped_walks_timed() {
         .collect();
     layers.push((9.0, true, 0));
     let layered = squares(&layers);
+    let closed = squares(&[(4.0, true, 0), (6.0, false, 0)]);
     let ways = [Way::Stepped, Way::Opaque];
-    let outputs = ways.map(|way| lowered(&recorded(), way, HostFacts::default()));
+    let shapes = [recorded(), facing()];
+    let outputs = shapes
+        .each_ref()
+        .map(|shape| ways.map(|way| lowered(shape, way, HostFacts::default())));
     let Some(mut gpu) = cards().into_iter().next() else {
         return;
     };
-    for (name, scene) in [("room", &room), ("eight layers", &layered)] {
+    let scenes = [
+        ("room", &room, 0),
+        ("eight layers", &layered, 0),
+        ("a box's front and back, keeping front faces", &closed, 1),
+    ];
+    for (name, scene, shape) in scenes {
         let Some(top) = top_level(&mut gpu, scene) else {
             return;
         };
         let start = start_of(scene);
-        for (way, output) in ways.iter().zip(&outputs) {
+        for (way, output) in ways.iter().zip(&outputs[shape]) {
             let times = traced_timed(&mut gpu, output, (&start, &top), (4096, 9));
             println!(
                 "{name}, {way:?}: median {:.3} ms, least {:.3} ms",

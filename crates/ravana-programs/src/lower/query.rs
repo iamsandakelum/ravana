@@ -19,10 +19,25 @@
 //! nearest is shown; where it commits, the walk ends with the query
 //! holding it, which the edge out reads as its committed hit, as it reads
 //! a miss where the triangles ran out. Candidates so come nearest first,
-//! and the first the body commits is the walk's committed hit. Past
-//! [`STEP_CAP`] candidates shown the head traces once more from the least
-//! distance and the walk ends with that nearest triangle, as an opaque
-//! query has it, the lane counted where the program reports its events.
+//! and the first the body commits is the walk's committed hit.
+//!
+//! A walk that culls neither facing shows two triangles at one distance,
+//! such as a wall built as two copies facing apart, the one facing the ray
+//! first and then the one facing away, each found by one more opaque query
+//! culling the other facing from the float below that distance to the one
+//! above it, its hit counted only at the distance itself: where the
+//! nearest triangle a trace finds faces away, a query of its own looks
+//! there for one facing the ray, and the walk's query is traced there again
+//! for it where there is one; after a triangle facing the ray the head
+//! looks at its distance for one facing away before it traces onward. Two
+//! at one distance facing alike, or on an instance that turns the culling
+//! of faces off, cannot be told apart by opaque queries: the card shows one
+//! of them and the walk passes the others.
+//!
+//! Past [`STEP_CAP`] candidates shown the head traces once more from the
+//! least distance and the walk ends with that nearest triangle, as an
+//! opaque query has it, the lane counted where the program reports its
+//! events.
 
 use super::attempt::{Attempt, Form};
 use crate::dxil::op::Operation;
@@ -33,7 +48,8 @@ use crate::isa::effects::Register;
 use crate::lift::query::{QueryOp, Step};
 use crate::lift::{
     Commit, Mask, Meaning, Minimum, OPACITY, STEP_CAP, STEP_DONE, STRUCTURE_VIEWS, Walk,
-    made_flags, pair_view, query_flags, step_flags, vector, view_slot,
+    back_flags, both_facings, front_flags, made_flags, pair_view, query_flags, step_flags, vector,
+    view_slot,
 };
 use crate::native::RootKind;
 use crate::trace::Base;
@@ -702,14 +718,14 @@ impl Attempt<'_> {
     }
 
     /// A stepped walk at the loop's head, in every lane: where the lane
-    /// traced and its walk has not ended, the next candidate. Its trace at
-    /// E holds the first; after a candidate its body did not commit, the
-    /// query traced again from the next float past it; at [`STEP_CAP`]
-    /// candidates, traced once more from the least distance, the walk
-    /// ending with the nearest triangle, the lane counted where the program
-    /// reports its events. The proceed flag 1 where the query's hit is a
-    /// candidate, its step word counting it; else 0, the step word
-    /// [`STEP_DONE`].
+    /// traced and its walk has not ended, the next candidate,
+    /// [`Attempt::stepped_trace`]. Its trace at E holds the first; after a
+    /// candidate its body did not commit, the query traced again for the
+    /// next, nearest first; at [`STEP_CAP`] candidates, traced once more
+    /// from the least distance, the walk ending with the nearest triangle,
+    /// the lane counted where the program reports its events. The proceed
+    /// flag 1 where the query's hit is a candidate, its step word counting
+    /// it; else 0, the step word [`STEP_DONE`].
     fn stepped_proceed(&mut self, op: &Op, query: QueryOp) -> Result<(), &'static str> {
         let open = self.open_query(query)?;
         let (ray, flags) = open
@@ -741,26 +757,33 @@ impl Attempt<'_> {
 
     /// The trace a stepped walk's head makes in the current block for the
     /// query `query` of `ray` and `flags`, its step word `step`: none for
-    /// the first candidate, which the trace at E found; from the next float
-    /// past the candidate shown, and where that finds it again, from
-    /// [`Attempt::wider_float`]'s start; or at the cap from the least
-    /// distance, the lane counted where the program reports its events.
-    /// Lowering goes on in a block of its own after it; whether the lane
-    /// was capped.
+    /// the first candidate, which the trace at E found; at the cap, from the
+    /// least distance, the lane counted where the program reports its
+    /// events; else from the next float past the candidate shown, and where
+    /// that finds it again, from [`Attempt::wider_float`]'s start. Where the
+    /// walk meets both facings, after a candidate facing the ray the head
+    /// looks at its distance alone for a triangle facing away first and
+    /// shows it where there is one, and a triangle facing away that the
+    /// trace at E or an onward one found comes after one facing the ray at
+    /// its distance, [`Attempt::front_first`]. Lowering goes on in a block
+    /// of its own after it; whether the lane was capped.
     fn stepped_trace(
         &mut self,
         query: dxil::Value,
         (ray, flags): (Ray, u32),
         step: dxil::Value,
     ) -> dxil::Value {
+        let ties = both_facings(flags);
         let zero = self.int(0);
         let first = self.compare(Predicate::Eq, step, zero);
         let start = self.current;
         let again = self.out.module.block();
         let cap = self.out.module.block();
         let next = self.out.module.block();
+        let onward = self.out.module.block();
+        let faced = self.out.module.block();
         let join = self.out.module.block();
-        self.out.module.branch(start, first, join, again);
+        self.out.module.branch(start, first, faced, again);
         self.current = again;
         let limit = self.int(STEP_CAP);
         let capped = self.compare(Predicate::UGe, step, limit);
@@ -773,8 +796,23 @@ impl Attempt<'_> {
         }
         let capped_end = self.current;
         self.out.module.jump(capped_end, join);
+        let (no, yes) = (self.out.module.bool(false), self.out.module.bool(true));
+        let mut ends = vec![(yes, capped_end)];
         self.current = next;
         let shown = self.query_float(Operation::RayQueryCommittedRayT, query);
+        if ties {
+            let facing = self.query_bit(Operation::RayQueryCommittedTriangleFrontFace, query);
+            let behind = self.out.module.block();
+            self.out.module.branch(next, facing, behind, onward);
+            self.current = behind;
+            let found = self.faces_at(query, (ray, back_flags(flags)), shown, false);
+            let behind_end = self.current;
+            self.out.module.branch(behind_end, found, join, onward);
+            ends.push((no, behind_end));
+        } else {
+            self.out.module.jump(next, onward);
+        }
+        self.current = onward;
         let past = self.next_float(shown);
         self.trace_onward(query, (ray, flags), past);
         let status = self.query_word(Operation::RayQueryCommittedStatus, query);
@@ -783,26 +821,98 @@ impl Attempt<'_> {
         let found_at = self.query_float(Operation::RayQueryCommittedRayT, query);
         let before = self.compare(Predicate::Olt, found_at, past);
         let found_again = self.binary(Binary::And, hit, before);
-        let (checked, wider, onward) = (
+        let (checked, wider, onward_end) = (
             self.current,
             self.out.module.block(),
             self.out.module.block(),
         );
-        self.out.module.branch(checked, found_again, wider, onward);
+        self.out
+            .module
+            .branch(checked, found_again, wider, onward_end);
         self.current = wider;
         let wide = self.wider_float(shown, past);
         self.trace_onward(query, (ray, flags), wide);
         let widened = self.current;
-        self.out.module.jump(widened, onward);
-        self.out.module.jump(onward, join);
+        self.out.module.jump(widened, onward_end);
+        self.out.module.jump(onward_end, faced);
+        self.current = faced;
+        if ties {
+            self.front_first(query, (ray, flags));
+        }
+        let faced_end = self.current;
+        self.out.module.jump(faced_end, join);
+        ends.push((no, faced_end));
         self.current = join;
-        let bit = self.out.types.bit;
-        let (no, yes) = (self.out.module.bool(false), self.out.module.bool(true));
-        let joined = self.out.module.phi(join, bit);
-        for (value, from) in [(no, start), (yes, capped_end), (no, onward)] {
+        let joined = self.out.module.phi(join, self.out.types.bit);
+        for (value, from) in ends {
             self.out.module.incoming(joined, value, from);
         }
         joined
+    }
+
+    /// Where the query `query` of `ray` and `flags` holds a triangle facing
+    /// away, puts a triangle facing the ray at its distance first: a query
+    /// of its own, made in the lanes that hold one, is traced at that
+    /// distance alone culling back faces, and where it finds a triangle
+    /// facing the ray, `query` is traced there as it was, so it holds that
+    /// triangle and the next step finds the one facing away again. Lowering
+    /// goes on in a block of its own after it.
+    fn front_first(&mut self, query: dxil::Value, (ray, flags): (Ray, u32)) {
+        let status = self.query_word(Operation::RayQueryCommittedStatus, query);
+        let triangle = self.int(TRIANGLE_HIT);
+        let hit = self.compare(Predicate::Eq, status, triangle);
+        let facing = self.query_bit(Operation::RayQueryCommittedTriangleFrontFace, query);
+        let away = self.not(facing);
+        let wanted = self.binary(Binary::And, hit, away);
+        let fronts = front_flags(flags);
+        self.guarded(Some(wanted), |attempt| {
+            let distance = attempt.query_float(Operation::RayQueryCommittedRayT, query);
+            let check = attempt.allocate_query(fronts);
+            let found = attempt.faces_at(check, (ray, fronts), distance, true);
+            attempt.guarded(Some(found), |attempt| {
+                attempt.trace_at(query, (ray, fronts), distance);
+            });
+        });
+    }
+
+    /// Traces `query` along `ray` with `flags` from the float below the
+    /// distance `distance` to the float above it and steps it to its end;
+    /// lowering goes on in a block of its own after it. The card takes a
+    /// triangle lying at either end of a ray as outside it, even at the
+    /// distance of both, so a query from `distance` to itself finds none.
+    fn trace_at(&mut self, query: dxil::Value, (ray, flags): (Ray, u32), distance: dxil::Value) {
+        let at = Ray {
+            minimum: self.float_below(distance),
+            extent: self.next_float(distance),
+            ..ray
+        };
+        self.trace_ray(query, flags, &at);
+        self.stepped_to_end(query);
+    }
+
+    /// [`Attempt::trace_at`], and whether `query` then holds a triangle at
+    /// `distance` itself facing the ray where `front`, else facing away. One
+    /// at a float beside it, as a card taking the ends as inside the ray may
+    /// find, or one facing the other way, as an instance that turns the
+    /// culling of faces off gives, counts for none. Lowering goes on in a
+    /// block of its own after it.
+    fn faces_at(
+        &mut self,
+        query: dxil::Value,
+        (ray, flags): (Ray, u32),
+        distance: dxil::Value,
+        front: bool,
+    ) -> dxil::Value {
+        self.trace_at(query, (ray, flags), distance);
+        let status = self.query_word(Operation::RayQueryCommittedStatus, query);
+        let triangle = self.int(TRIANGLE_HIT);
+        let hit = self.compare(Predicate::Eq, status, triangle);
+        let found_at = self.query_float(Operation::RayQueryCommittedRayT, query);
+        let there = self.compare(Predicate::Oeq, found_at, distance);
+        let hit = self.binary(Binary::And, hit, there);
+        let facing = self.query_bit(Operation::RayQueryCommittedTriangleFrontFace, query);
+        let facing = if front { facing } else { self.not(facing) };
+        self.binary(Binary::And, hit, facing)
     }
 
     /// The steps of `query`, traced in the current block taking every
@@ -875,6 +985,18 @@ impl Attempt<'_> {
         let up = self.select(small, least, up);
         let next = self.select(below, toward, up);
         self.float_of(next)
+    }
+
+    /// The greatest float below `distance`, a hit's distance at or past 0:
+    /// the next float down, or 0 for a distance of 0 or below it.
+    fn float_below(&mut self, distance: dxil::Value) -> dxil::Value {
+        let [bits, size, below] = self.distance_bits(distance);
+        let (zero, one) = (self.int(0), self.int(1));
+        let down = self.binary(Binary::Sub, bits, one);
+        let none = self.compare(Predicate::Eq, size, zero);
+        let floor = self.binary(Binary::Or, none, below);
+        let lower = self.select(floor, zero, down);
+        self.float_of(lower)
     }
 
     /// The query of a walk with a body, its trace made first.
