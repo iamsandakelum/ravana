@@ -6,11 +6,8 @@
 //! how many waits on the card a frame takes can be read beside the
 //! executions.
 
-use std::cell::Cell;
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-use crate::output::tally::{self, Held};
 
 /// What closed a list's last pass of clamps.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -42,11 +39,15 @@ pub enum How {
     Untaken,
     /// Alone: more records than one, a count, or passes turned off.
     Alone,
-    /// Not clamped: run from the record as made, `ordered` when a barrier
-    /// was recorded for it, else under the one standing.
-    Made {
-        /// Whether a barrier was recorded for it.
-        ordered: bool,
+    /// Not clamped: run from the record as made under the barrier recorded
+    /// for an execution before it.
+    Made,
+    /// Not clamped: run from the record as made, a barrier recorded for it,
+    /// right behind a barrier of the title's with no work of the title's
+    /// recorded between when `behind`, else alone among work.
+    Ordered {
+        /// Whether the barrier lies right behind one of the title's.
+        behind: bool,
     },
     /// Not clamped: run from the record as made under a barrier of the
     /// title's own that orders the argument fetch, no barrier of Ravana's
@@ -55,20 +56,10 @@ pub enum How {
 }
 
 /// The ways counted here.
-const WAYS: usize = 11;
+const WAYS: usize = 12;
 
 /// The executions clamped each way so far, in the order of [`How::index`].
 static COUNTS: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
-
-/// The barriers recorded for records run as made since the last line:
-/// those right behind a barrier of the title's, no work of the title's
-/// recorded between, and those alone among work.
-static MADE_WHERE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-thread_local! {
-    /// This thread's counts of [`MADE_WHERE`] not yet added to it.
-    static MADE_HELD: Held<2> = const { Cell::new(([0; 2], 0)) };
-}
 
 /// The budget's words the lists' runs left since the last line: the most
 /// mesh groups one record asked, the mesh groups asked, the records run
@@ -88,9 +79,10 @@ impl How {
             Self::Opened(Closed::Wait) => 5,
             Self::Untaken => 6,
             Self::Alone => 7,
-            Self::Made { ordered: false } => 8,
-            Self::Made { ordered: true } => 9,
-            Self::TitleOrdered => 10,
+            Self::Made => 8,
+            Self::Ordered { behind: true } => 9,
+            Self::Ordered { behind: false } => 10,
+            Self::TitleOrdered => 11,
         }
     }
 }
@@ -100,13 +92,6 @@ pub fn count(how: How) {
     static SPEAKER: Once = Once::new();
     SPEAKER.call_once(|| crate::output::meter::add_speaker(speak));
     COUNTS[how.index()].fetch_add(1, Ordering::Relaxed);
-}
-
-/// Counts a barrier recorded for a record run as made, right behind a
-/// barrier of the title's with no work of the title's recorded between
-/// when `behind`, else alone among work.
-pub fn made_barrier(behind: bool) {
-    tally::add(&MADE_HELD, &MADE_WHERE, usize::from(!behind));
 }
 
 /// Takes the budget's words a list's last run left, read at its
@@ -167,7 +152,7 @@ fn totals() -> [u64; WAYS] {
     clippy::cast_precision_loss,
     reason = "executions and frames in a second are far below 2^52"
 )]
-fn per_frame<const N: usize>(totals: [u64; N], last: &[AtomicU64; N], frames: u64) -> [f64; N] {
+fn per_frame(totals: [u64; WAYS], last: &[AtomicU64; WAYS], frames: u64) -> [f64; WAYS] {
     std::array::from_fn(|index| {
         let since =
             totals[index].saturating_sub(last[index].swap(totals[index], Ordering::Relaxed));
@@ -188,13 +173,7 @@ fn per_frame<const N: usize>(totals: [u64; N], last: &[AtomicU64; N], frames: u6
 /// nothing for a second with none.
 fn speak(frames: u64, _long: bool) {
     static LAST: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
-    static MADE_LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let rates = per_frame(totals(), &LAST, frames);
-    let made_where = per_frame(
-        std::array::from_fn(|at| MADE_WHERE[at].load(Ordering::Relaxed)),
-        &MADE_LAST,
-        frames,
-    );
     if rates.iter().all(|&rate| rate == 0.0) {
         return;
     }
@@ -208,7 +187,8 @@ fn speak(frames: u64, _long: bool) {
         untaken,
         alone,
         made,
-        ordered,
+        behind,
+        apart,
         title_ordered,
     ] = rates;
     tracing::info!(
@@ -222,10 +202,10 @@ fn speak(frames: u64, _long: bool) {
         after_a_wait = format_args!("{wait:.1}"),
         record_not_taken = format_args!("{untaken:.1}"),
         alone = format_args!("{alone:.1}"),
-        as_made = format_args!("{:.1}", made + ordered + title_ordered),
-        made_barriers = format_args!("{ordered:.1}"),
-        made_behind = format_args!("{:.1}", made_where[0]),
-        made_alone = format_args!("{:.1}", made_where[1]),
+        as_made = format_args!("{:.1}", made + behind + apart + title_ordered),
+        made_barriers = format_args!("{:.1}", behind + apart),
+        made_behind = format_args!("{behind:.1}"),
+        made_alone = format_args!("{apart:.1}"),
         title_ordered = format_args!("{title_ordered:.1}"),
         "indirect executions' clamps, a frame"
     );
@@ -249,8 +229,9 @@ mod tests {
             How::Opened(Closed::Wait),
             How::Untaken,
             How::Alone,
-            How::Made { ordered: false },
-            How::Made { ordered: true },
+            How::Made,
+            How::Ordered { behind: true },
+            How::Ordered { behind: false },
             How::TitleOrdered,
         ];
         let mut places: Vec<usize> = ways.iter().map(|how| how.index()).collect();
@@ -265,18 +246,18 @@ mod tests {
     #[test]
     fn counts_come_a_frame_each() {
         let last: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
-        let first = per_frame([40, 4, 2, 0, 0, 2, 0, 6, 8, 2, 4], &last, 2);
+        let first = per_frame([40, 4, 2, 0, 0, 2, 0, 6, 8, 2, 6, 4], &last, 2);
         assert_eq!(
             first,
-            [20.0, 2.0, 1.0, 0.0, 0.0, 1.0, 0.0, 3.0, 4.0, 1.0, 2.0]
+            [20.0, 2.0, 1.0, 0.0, 0.0, 1.0, 0.0, 3.0, 4.0, 1.0, 3.0, 2.0]
         );
-        let second = per_frame([100, 4, 2, 0, 0, 2, 0, 6, 8, 2, 4], &last, 3);
+        let second = per_frame([100, 4, 2, 0, 0, 2, 0, 6, 8, 2, 6, 4], &last, 3);
         assert_eq!(
             second,
-            [20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            [20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         );
         assert_eq!(
-            per_frame([110, 4, 2, 0, 0, 2, 0, 6, 8, 2, 4], &last, 0),
+            per_frame([110, 4, 2, 0, 0, 2, 0, 6, 8, 2, 6, 4], &last, 0),
             [0.0; WAYS]
         );
     }

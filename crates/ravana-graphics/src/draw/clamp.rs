@@ -1133,13 +1133,15 @@ impl ListIndirect {
     /// a wait of the title's, and one global barrier then stands for every
     /// such execution until what may write records comes, as a pass of
     /// clamps stays open; a barrier of the title's that orders the argument
-    /// fetch stands so too. Whether a barrier was recorded for it; none
+    /// fetch stands so too. A barrier recorded is counted as right behind
+    /// one of the title's where `behind` says no work of the title's was
+    /// recorded since its last. Whether a barrier was recorded for it; none
     /// where the host takes no enhanced barriers, the record then clamped.
     pub fn made(
         &mut self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        (kind, writes): (u32, u64),
+        (kind, writes, behind): (u32, u64, bool),
     ) -> Option<bool> {
         if kind != indirect::DISPATCH && kind != fold::FOLDED {
             self.waited();
@@ -1148,7 +1150,7 @@ impl ListIndirect {
             clamped::count(if self.made_by_title {
                 How::TitleOrdered
             } else {
-                How::Made { ordered: false }
+                How::Made
             });
             return Some(false);
         }
@@ -1157,7 +1159,7 @@ impl ListIndirect {
         }
         self.made = Some(writes);
         self.made_by_title = false;
-        clamped::count(How::Made { ordered: true });
+        clamped::count(How::Ordered { behind });
         Some(true)
     }
 
