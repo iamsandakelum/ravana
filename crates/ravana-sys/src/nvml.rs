@@ -1,9 +1,10 @@
 //! NVIDIA's management library, `nvml.dll`, loaded at run time from
 //! System32 where NVIDIA's driver installs it beside its driver interface:
 //! a card's graphics and memory clocks, its heat, the power it draws
-//! against the limit the driver holds it to, and what the driver says
-//! holds its clocks down. The driver interface's published header has the
-//! clocks and the heat but no power in watts, which this library gives.
+//! against the limit the driver holds it to, what the driver says holds
+//! its clocks down, and the performance state it runs the card in. The
+//! driver interface's published header has the clocks and the heat but no
+//! power in watts, which this library gives.
 //! Nothing is fetched or shipped; where the library is missing or does
 //! not start, or knows no card of the PCI ids asked, there is no reading.
 //! Each call takes a moment, so readings belong on a thread of their own.
@@ -24,6 +25,9 @@ const MEMORY_CLOCK: u32 = 2;
 
 /// `NVML_TEMPERATURE_GPU`.
 const GPU_SENSOR: u32 = 0;
+
+/// The slowest performance state, `NVML_PSTATE_15`; the fastest is 0.
+const SLOWEST_STATE: u32 = 15;
 
 /// The clocks held to the power limit the driver sets.
 const SOFTWARE_POWER_CAP: u64 = 0x4;
@@ -67,6 +71,10 @@ type Milliwatts = unsafe extern "C" fn(Device, *mut u32) -> u32;
 /// `nvmlDeviceGetCurrentClocksEventReasons`: the reasons' mask out.
 type ReasonsOf = unsafe extern "C" fn(Device, *mut u64) -> u32;
 
+/// `nvmlDeviceGetPerformanceState`: the performance state out, 0 the
+/// fastest.
+type StateOf = unsafe extern "C" fn(Device, *mut u32) -> u32;
+
 /// `nvmlPciInfo_t`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -106,6 +114,8 @@ struct Api {
     limit: Option<Milliwatts>,
     /// What holds a card's clocks down.
     reasons: Option<ReasonsOf>,
+    /// The performance state a card runs in.
+    state: Option<StateOf>,
 }
 
 /// What the driver says holds a card's clocks down: its mask of reasons.
@@ -145,6 +155,9 @@ pub struct Reading {
     pub limit_milliwatts: Option<u32>,
     /// What holds its clocks down.
     pub reasons: Option<Reasons>,
+    /// The performance state the driver runs it in, 0 the fastest up to
+    /// 15 the slowest; none where the driver does not know it.
+    pub performance_state: Option<u32>,
 }
 
 /// The library's functions, found and started once; none where the
@@ -177,6 +190,8 @@ fn api() -> Option<Api> {
                 .map(|function| unsafe { std::mem::transmute::<usize, Milliwatts>(function) }),
             reasons: reasons
                 .map(|function| unsafe { std::mem::transmute::<usize, ReasonsOf>(function) }),
+            state: found("nvmlDeviceGetPerformanceState")
+                .map(|function| unsafe { std::mem::transmute::<usize, StateOf>(function) }),
         })
     })
 }
@@ -214,6 +229,16 @@ fn milliwatts(call: Option<Milliwatts>, device: Device) -> Option<u32> {
     (unsafe { call(device, &raw mut value) } == OK).then_some(value)
 }
 
+/// The performance state of `device` by `call`; none where it gives none,
+/// or one past the slowest, as it gives for a state it does not know.
+fn performance_state(call: Option<StateOf>, device: Device) -> Option<u32> {
+    let call = call?;
+    let mut value = 0_u32;
+    (unsafe { call(device, &raw mut value) } == OK)
+        .then_some(value)
+        .filter(|&state| state <= SLOWEST_STATE)
+}
+
 /// What the driver says now of the card of PCI ids `ids`, the device id
 /// over the vendor id as DXGI gives them, and `subsystem`; none where the
 /// library is missing or does not start, or knows no such card.
@@ -231,12 +256,42 @@ pub fn read(ids: u32, subsystem: u32) -> Option<Reading> {
         milliwatts: milliwatts(api.power, device),
         limit_milliwatts: milliwatts(api.limit, device),
         reasons,
+        performance_state: performance_state(api.state, device),
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PciInfo, Reasons, read};
+    use super::{Device, OK, PciInfo, Reasons, performance_state, read};
+
+    /// A driver's answer of the third performance state.
+    unsafe extern "C" fn third(_: Device, state: *mut u32) -> u32 {
+        unsafe { state.write(2) };
+        OK
+    }
+
+    /// A driver's answer of a performance state it does not know.
+    unsafe extern "C" fn unknown(_: Device, state: *mut u32) -> u32 {
+        unsafe { state.write(32) };
+        OK
+    }
+
+    /// A driver refusing the call.
+    unsafe extern "C" fn refused(_: Device, _: *mut u32) -> u32 {
+        3
+    }
+
+    /// The performance state reads as the driver gives it; a refused call,
+    /// a state the driver does not know and a library without the call
+    /// read as none.
+    #[test]
+    fn performance_states_read_known_states_only() {
+        let device: Device = std::ptr::null_mut();
+        assert_eq!(performance_state(Some(third), device), Some(2));
+        assert_eq!(performance_state(Some(unknown), device), None);
+        assert_eq!(performance_state(Some(refused), device), None);
+        assert_eq!(performance_state(None, device), None);
+    }
 
     /// `nvmlPciInfo_t` is 68 bytes: two bus ids around five words.
     #[test]

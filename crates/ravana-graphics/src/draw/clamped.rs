@@ -39,11 +39,15 @@ pub enum How {
     Untaken,
     /// Alone: more records than one, a count, or passes turned off.
     Alone,
-    /// Not clamped: run from the record as made, `ordered` when a barrier
-    /// was recorded for it, else under the one standing.
-    Made {
-        /// Whether a barrier was recorded for it.
-        ordered: bool,
+    /// Not clamped: run from the record as made under the barrier recorded
+    /// for an execution before it.
+    Made,
+    /// Not clamped: run from the record as made, a barrier recorded for it,
+    /// right behind a barrier of the title's with no work of the title's
+    /// recorded between when `behind`, else alone among work.
+    Ordered {
+        /// Whether the barrier lies right behind one of the title's.
+        behind: bool,
     },
     /// Not clamped: run from the record as made under a barrier of the
     /// title's own that orders the argument fetch, no barrier of Ravana's
@@ -52,7 +56,7 @@ pub enum How {
 }
 
 /// The ways counted here.
-const WAYS: usize = 11;
+const WAYS: usize = 12;
 
 /// The executions clamped each way so far, in the order of [`How::index`].
 static COUNTS: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
@@ -75,9 +79,10 @@ impl How {
             Self::Opened(Closed::Wait) => 5,
             Self::Untaken => 6,
             Self::Alone => 7,
-            Self::Made { ordered: false } => 8,
-            Self::Made { ordered: true } => 9,
-            Self::TitleOrdered => 10,
+            Self::Made => 8,
+            Self::Ordered { behind: true } => 9,
+            Self::Ordered { behind: false } => 10,
+            Self::TitleOrdered => 11,
         }
     }
 }
@@ -163,11 +168,17 @@ fn per_frame(totals: [u64; WAYS], last: &[AtomicU64; WAYS], frames: u64) -> [f64
 /// executions a frame joined an open pass, the passes opened, what closed
 /// the pass before each, those opened as the open one could not take a
 /// record, those clamped alone, those run as made with the barriers
-/// recorded for them, and those run as made under the title's own barrier;
-/// nothing for a second with none.
+/// recorded for them, those barriers right behind one of the title's and
+/// alone among work, and those run as made under the title's own barrier;
+/// nothing for a second with none. The barriers recorded for records run
+/// as made go to the extended panel every second.
 fn speak(frames: u64, _long: bool) {
     static LAST: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
     let rates = per_frame(totals(), &LAST, frames);
+    crate::output::overlay::made_second(
+        rates[How::Ordered { behind: true }.index()],
+        rates[How::Ordered { behind: false }.index()],
+    );
     if rates.iter().all(|&rate| rate == 0.0) {
         return;
     }
@@ -181,7 +192,8 @@ fn speak(frames: u64, _long: bool) {
         untaken,
         alone,
         made,
-        ordered,
+        behind,
+        apart,
         title_ordered,
     ] = rates;
     tracing::info!(
@@ -195,8 +207,10 @@ fn speak(frames: u64, _long: bool) {
         after_a_wait = format_args!("{wait:.1}"),
         record_not_taken = format_args!("{untaken:.1}"),
         alone = format_args!("{alone:.1}"),
-        as_made = format_args!("{:.1}", made + ordered + title_ordered),
-        made_barriers = format_args!("{ordered:.1}"),
+        as_made = format_args!("{:.1}", made + behind + apart + title_ordered),
+        made_barriers = format_args!("{:.1}", behind + apart),
+        made_behind = format_args!("{behind:.1}"),
+        made_alone = format_args!("{apart:.1}"),
         title_ordered = format_args!("{title_ordered:.1}"),
         "indirect executions' clamps, a frame"
     );
@@ -220,8 +234,9 @@ mod tests {
             How::Opened(Closed::Wait),
             How::Untaken,
             How::Alone,
-            How::Made { ordered: false },
-            How::Made { ordered: true },
+            How::Made,
+            How::Ordered { behind: true },
+            How::Ordered { behind: false },
             How::TitleOrdered,
         ];
         let mut places: Vec<usize> = ways.iter().map(|how| how.index()).collect();
@@ -236,18 +251,18 @@ mod tests {
     #[test]
     fn counts_come_a_frame_each() {
         let last: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
-        let first = per_frame([40, 4, 2, 0, 0, 2, 0, 6, 8, 2, 4], &last, 2);
+        let first = per_frame([40, 4, 2, 0, 0, 2, 0, 6, 8, 2, 6, 4], &last, 2);
         assert_eq!(
             first,
-            [20.0, 2.0, 1.0, 0.0, 0.0, 1.0, 0.0, 3.0, 4.0, 1.0, 2.0]
+            [20.0, 2.0, 1.0, 0.0, 0.0, 1.0, 0.0, 3.0, 4.0, 1.0, 3.0, 2.0]
         );
-        let second = per_frame([100, 4, 2, 0, 0, 2, 0, 6, 8, 2, 4], &last, 3);
+        let second = per_frame([100, 4, 2, 0, 0, 2, 0, 6, 8, 2, 6, 4], &last, 3);
         assert_eq!(
             second,
-            [20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            [20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         );
         assert_eq!(
-            per_frame([110, 4, 2, 0, 0, 2, 0, 6, 8, 2, 4], &last, 0),
+            per_frame([110, 4, 2, 0, 0, 2, 0, 6, 8, 2, 6, 4], &last, 0),
             [0.0; WAYS]
         );
     }

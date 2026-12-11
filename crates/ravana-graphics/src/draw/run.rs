@@ -2063,6 +2063,7 @@ unsafe fn run(
     snap(host, pc, &watched, "after");
     if recorded_call {
         pc.note_work();
+        pc.recorded_work();
         count_ran(false);
         crate::phase::ran(call == Call::Dispatch);
         if call == Call::Dispatch {
@@ -2312,10 +2313,11 @@ fn clamped_reading(
 /// Where the execution of the one record of `kind` at title `arguments`,
 /// at card address `source` in its copy, reads it as the title made it,
 /// as `RAVANA_CLAMP_MADE` lets it: in the copy itself, the list ordered after
-/// what may have written the record (`ListIndirect::made`); none, the
-/// record then clamped as before, where the copy's buffer cannot be had,
-/// the record lies off four bytes, which an execution cannot read, or
-/// the host takes no enhanced barriers.
+/// what may have written the record (`ListIndirect::made`), a barrier
+/// recorded for it counted as right behind one of the title's or alone
+/// among work; none, the record then clamped as before, where the copy's
+/// buffer cannot be had, the record lies off four bytes, which an
+/// execution cannot read, or the host takes no enhanced barriers.
 fn as_made(
     host: &Host,
     pc: &mut HostList,
@@ -2327,14 +2329,30 @@ fn as_made(
         .checked_sub(buffer.gpu)
         .filter(|offset| offset.is_multiple_of(4))?
         + buffer.at;
-    let writes = super::clamp::epoch(pc);
-    pc.indirect.made(host, recording, (kind, writes))?;
+    made_ordered(host, pc, recording, kind)?;
     Some(Reading {
         arguments: buffer.resource,
         offset,
         most: 1,
         count: None,
     })
+}
+
+/// Orders on `recording` of `pc` the execution of a record of `kind` read
+/// as made after what may have written it, as
+/// [`super::clamp::ListIndirect::made`] does, a barrier recorded for it
+/// counted as right behind one of the title's where no work of the title's
+/// was recorded since its last, else alone among work: whether one was
+/// recorded; none where the host takes no enhanced barriers.
+fn made_ordered(
+    host: &Host,
+    pc: &mut HostList,
+    recording: &ID3D12GraphicsCommandList,
+    kind: u32,
+) -> Option<bool> {
+    let writes = super::clamp::epoch(pc);
+    let behind = !pc.worked_since_barrier();
+    pc.indirect.made(host, recording, (kind, writes, behind))
 }
 
 /// The list an indirect execution of the title's is recorded into on `pc`:
@@ -2351,7 +2369,8 @@ fn recording_list(pc: &HostList, keeps: bool) -> ID3D12GraphicsCommandList {
 /// Records on `pc` the indirect execution by `signature` of what
 /// `reading` says: as a call of the title's where `keeps`, the signature
 /// setting no root arguments, so the bind state the list was given stands;
-/// else among the recordings that forget it.
+/// else among the recordings that forget it. The list is told work of the
+/// title's was recorded.
 fn execute(pc: &HostList, signature: &ID3D12CommandSignature, reading: &Reading, keeps: bool) {
     let (count_in, count_at) = reading
         .count
@@ -2368,6 +2387,7 @@ fn execute(pc: &HostList, signature: &ID3D12CommandSignature, reading: &Reading,
             count_at,
         );
     }
+    pc.recorded_work();
 }
 
 /// Where the execution of the one record of `kind` at title `arguments`,
@@ -3276,16 +3296,28 @@ unsafe fn execute_indirect_now(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::PoisonError;
+    use std::sync::atomic::Ordering;
+
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE,
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-        D3D12_SHADER_BYTECODE, ID3D12DescriptorHeap, ID3D12PipelineState, ID3D12RootSignature,
+        D3D12_SHADER_BYTECODE, ID3D12DescriptorHeap, ID3D12GraphicsCommandList,
+        ID3D12PipelineState, ID3D12RootSignature,
     };
+    use windows::core::Interface;
 
-    use super::{DISPATCH, HostList, Reading, execute, mesh_as_made, signature, skewed};
+    use super::{
+        DISPATCH, HostList, Reading, execute, made_ordered, mesh_as_made, recording_list,
+        signature, skewed,
+    };
     use crate::host::Host;
+    use crate::list::barrier::barrier_groups;
+    use crate::list::barrier::scopes::{self, TitleBuffer, TitleGroup};
+    use crate::list::object::{List, make_list};
     use crate::memory::factory::{Kind, make};
+    use crate::object::{Object, S_OK, release};
 
     /// A compute program that does nothing, with its root signature.
     const NOTHING: &str = r#"
@@ -3293,6 +3325,53 @@ mod tests {
 [numthreads(1, 1, 1)]
 void main() {}
 "#;
+
+    /// Writes a dispatch record of two groups at the start of its buffer.
+    const WRITER: &str = r#"
+RWByteAddressBuffer records : register(u0);
+[RootSignature("UAV(u0)")]
+[numthreads(1, 1, 1)]
+void main() { records.Store3(0, uint3(2, 1, 1)); }
+"#;
+
+    /// Counts its groups at the start of its buffer.
+    const COUNTER: &str = r#"
+RWByteAddressBuffer counted : register(u0);
+[RootSignature("UAV(u0)")]
+[numthreads(1, 1, 1)]
+void main() { uint before; counted.InterlockedAdd(0, 1, before); }
+"#;
+
+    /// The compute program of HLSL `source` on `host`, with its root
+    /// signature.
+    fn program(host: &Host, source: &str) -> (ID3D12RootSignature, ID3D12PipelineState) {
+        let device = host.device();
+        let code = ravana_d3d::compile_hlsl(source, "main", "cs_5_1").unwrap();
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code) }.unwrap();
+        let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            },
+            ..Default::default()
+        };
+        let pipeline: ID3D12PipelineState =
+            unsafe { device.CreateComputePipelineState(&raw const description) }.unwrap();
+        (root, pipeline)
+    }
+
+    /// A barrier entry of the title's for a buffer of `sync` and `access`
+    /// before and after.
+    const fn title_buffer(sync: [u32; 2], access: [u32; 2]) -> TitleBuffer {
+        TitleBuffer {
+            sync,
+            access,
+            resource: 0,
+            offset: 0,
+            size: u64::MAX,
+        }
+    }
 
     /// A shader-visible descriptor heap of one slot of `kind` on `host`.
     fn heap(host: &Host, kind: D3D12_DESCRIPTOR_HEAP_TYPE) -> ID3D12DescriptorHeap {
@@ -3344,23 +3423,12 @@ void main() {}
     fn executions_as_calls_keep_the_bind_state() {
         let _turn = crate::tests::host::CARD
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         let Some(host) = crate::host::host() else {
             return;
         };
         let device = host.device();
-        let code = ravana_d3d::compile_hlsl(NOTHING, "main", "cs_5_1").unwrap();
-        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code) }.unwrap();
-        let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: code.as_ptr().cast(),
-                BytecodeLength: code.len(),
-            },
-            ..Default::default()
-        };
-        let pipeline: ID3D12PipelineState =
-            unsafe { device.CreateComputePipelineState(&raw const description) }.unwrap();
+        let (root, pipeline) = program(host, NOTHING);
         let heaps = [
             heap(host, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
             heap(host, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
@@ -3390,6 +3458,103 @@ void main() {}
         assert_eq!(kept, (true, [false; 3]));
         assert_eq!(forgotten, [true; 3]);
         assert_eq!(touched, [true; 3]);
+    }
+
+    /// On the card, where it takes enhanced barriers, with the debug layer
+    /// when asked: on a title list, after a dispatch that wrote a record,
+    /// the title's call of a global barrier from compute's unordered writes
+    /// to the argument fetch is held, and it stands for the record run as
+    /// made, so the execution takes no barrier of Ravana's, recorded as a
+    /// call of the title's or among Ravana's own recordings; the list the
+    /// execution is recorded into puts the held barrier on the list first.
+    /// After another dispatch, the title's barrier for shaders' reads alone
+    /// does not stand, and Ravana's own is recorded. The three executions
+    /// run the two groups the record asks, each.
+    #[test]
+    fn held_title_barriers_order_records_run_as_made() {
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ravana_sys::probe::install();
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if !crate::list::barrier::takes_enhanced(host.device()) {
+            return;
+        }
+        scopes::TESTED.store(scopes::SCOPES, Ordering::Relaxed);
+        let (writer_root, writer) = program(host, WRITER);
+        let (counter_root, counter) = program(host, COUNTER);
+        let dispatches = signature(host.device(), DISPATCH, 12).unwrap();
+        let records = make(host, Kind::Unordered, 256).unwrap();
+        let tally = make(host, Kind::Shared, 256).unwrap();
+        let groups_ran = std::ptr::with_exposed_provenance_mut::<u32>(tally.cpu);
+        unsafe { groups_ran.write_volatile(0) };
+        let reading = Reading {
+            arguments: records.resource.clone(),
+            offset: 0,
+            most: 1,
+            count: None,
+        };
+        let fetch = [title_buffer([0x80, 0x800], [0x10, 0x200])];
+        let reads = [title_buffer([0x80, 0x80], [0x10, 0x80])];
+        let mut list = std::ptr::null_mut();
+        let id = ID3D12GraphicsCommandList::IID;
+        assert_eq!(
+            unsafe { make_list(0, true, &raw const id, &raw mut list) },
+            S_OK
+        );
+        let state = unsafe { Object::<List>::state(list) };
+        let mut seen = Vec::new();
+        for (entries, keeps) in [(&fetch, true), (&fetch, false), (&reads, true)] {
+            {
+                let mut fields = state.lock();
+                let pc = fields.host.as_mut().unwrap();
+                let recording = pc.list();
+                unsafe { recording.SetComputeRootSignature(&writer_root) };
+                unsafe { recording.SetPipelineState(&writer) };
+                unsafe { recording.SetComputeRootUnorderedAccessView(0, records.gpu) };
+                unsafe { recording.Dispatch(1, 1, 1) };
+                pc.recorded_work();
+                pc.indirect.dispatched();
+            }
+            let groups = [TitleGroup {
+                kind: 2,
+                count: 1,
+                records: entries.as_ptr().expose_provenance(),
+            }];
+            unsafe { barrier_groups(list, 1, groups.as_ptr()) };
+            unsafe { crate::list::thin::settle(list) };
+            let mut fields = state.lock();
+            let pc = fields.host.as_mut().unwrap();
+            let held = pc.holds_barriers();
+            let recording = recording_list(pc, keeps);
+            let put = !pc.holds_barriers();
+            let ordered = made_ordered(host, pc, &recording, DISPATCH);
+            let set = pc.state_list();
+            unsafe { set.SetComputeRootSignature(&counter_root) };
+            unsafe { set.SetPipelineState(&counter) };
+            unsafe { set.SetComputeRootUnorderedAccessView(0, tally.gpu) };
+            execute(pc, dispatches, &reading, keeps);
+            seen.push((held, put, ordered));
+        }
+        scopes::TESTED.store(0, Ordering::Relaxed);
+        let mut recorded = state.lock().host.take().unwrap();
+        assert!(recorded.close().is_ok());
+        host.run_now(&[recorded.command_list()]).unwrap();
+        let ran = unsafe { groups_ran.read_volatile() };
+        drop(recorded);
+        assert_eq!(unsafe { release::<List>(list) }, 0);
+        assert_eq!(
+            seen,
+            [
+                (true, true, Some(false)),
+                (true, true, Some(false)),
+                (true, true, Some(true)),
+            ]
+        );
+        assert_eq!(ran, 6);
+        assert_eq!(crate::removal::layer_messages(host.device()), None);
     }
 
     /// A mesh record runs as made only where the tessellation pass makes

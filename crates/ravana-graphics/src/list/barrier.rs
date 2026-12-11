@@ -13,9 +13,10 @@
 //! records nothing, as the PC's barriers make memory seen, and its wait
 //! for earlier work one global barrier from all work to all work. Records
 //! run as made, where the device takes enhanced barriers, are ordered
-//! after earlier work by one global barrier to the argument fetch; with
-//! `RAVANA_CLAMP_TITLE_ORDERS=1` a barrier of the title's own that orders
-//! the fetch after shaders' writes stands for it, none of Ravana's recorded.
+//! after earlier work by one global barrier to the argument fetch, unless
+//! a barrier of the title's own that orders the fetch after shaders' writes
+//! stands for it, none of Ravana's recorded, as it does unless
+//! `RAVANA_CLAMP_TITLE_ORDERS` is `0`.
 
 pub(crate) mod counts;
 pub mod laid;
@@ -350,7 +351,8 @@ pub(crate) fn enhanced(device: &ID3D12Device) -> bool {
 
 /// Records what `plan` comes to on `host` in one call, if anything; a
 /// wait for every unordered access told to the list's indirect state, as
-/// what wrote records before it is there for the passes of clamps after.
+/// what wrote records before it is there for the passes of clamps after,
+/// and the list told a barrier of the title's was recorded.
 fn record(host: &mut HostList, plan: Plan) {
     if plan.every_access {
         host.indirect.all_waited();
@@ -361,7 +363,8 @@ fn record(host: &mut HostList, plan: Plan) {
         (false, true) => vec![every_access()],
         (false, false) => return,
     };
-    unsafe { host.list().ResourceBarrier(&barriers) };
+    unsafe { host.barrier_list().ResourceBarrier(&barriers) };
+    host.recorded_title_barrier();
     counts::count(Counted::Recorded, 1);
 }
 
@@ -470,6 +473,7 @@ unsafe fn barriers_now(this: *mut c_void, given: &[TitleBarrier], laid: bool) {
     host.indirect.waited();
     host.targets.waited();
     time_barrier(host);
+    let before = host.recorded();
     let mut plan = plan(given, |resource| unsafe { named(resource) });
     if plan.texture && laid {
         unsafe { laid::transitions(host, given) };
@@ -478,9 +482,13 @@ unsafe fn barriers_now(this: *mut c_void, given: &[TitleBarrier], laid: bool) {
         });
     } else if plan.texture {
         unsafe { shared_transitions(host, given) };
-        if unsafe { move_copies(host, given) } {
-            plan.every_access = true;
-        }
+        host.title_moves(true);
+        let access = unsafe { move_copies(host, given) };
+        host.title_moves(false);
+        plan.every_access |= access;
+    }
+    if host.recorded() != before {
+        host.recorded_title_barrier();
     }
     record(host, plan);
 }
@@ -739,12 +747,12 @@ fn time_barrier(host: &mut HostList) {
 /// Whether a barrier of the title's that orders what shaders wrote before
 /// the argument fetch stands for the barrier records executed as made
 /// take, with none of Ravana's recorded for them: `RAVANA_CLAMP_TITLE_ORDERS`,
-/// only with 1.
-static TITLE_ORDERS: Flag = Flag::new("RAVANA_CLAMP_TITLE_ORDERS", Rule::OnlyIfOne);
+/// on unless 0.
+static TITLE_ORDERS: Flag = Flag::new("RAVANA_CLAMP_TITLE_ORDERS", Rule::OnUnlessZero);
 
-/// Tells the clamp of `host`, with `RAVANA_CLAMP_TITLE_ORDERS=1`, that the
-/// title's barrier of scopes `kept`, just recorded, orders what shaders
-/// wrote before the argument fetch, where one of its scopes does,
+/// Tells the clamp of `host`, unless `RAVANA_CLAMP_TITLE_ORDERS` is `0`,
+/// that the title's barrier of scopes `kept`, just recorded, orders what
+/// shaders wrote before the argument fetch, where one of its scopes does,
 /// [`scopes::orders_arguments`].
 fn title_orders(host: &mut HostList, kept: &[scopes::Scope]) {
     if TITLE_ORDERS.on() && scopes::orders_arguments(kept) {

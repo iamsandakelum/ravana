@@ -621,16 +621,16 @@ fn runs_records_as_made() {
             };
             write(&list);
             indirect.dispatched();
-            let mut barriers = vec![indirect.made(&host, list.list(), (DISPATCH, 0))];
+            let mut barriers = vec![indirect.made(&host, list.list(), (DISPATCH, 0, true))];
             execute(&list);
-            barriers.push(indirect.made(&host, list.list(), (DISPATCH, 0)));
+            barriers.push(indirect.made(&host, list.list(), (DISPATCH, 0, true)));
             execute(&list);
             write(&list);
             indirect.dispatched();
             indirect.waited();
-            barriers.push(indirect.made(&host, list.list(), (DISPATCH, 0)));
+            barriers.push(indirect.made(&host, list.list(), (DISPATCH, 0, true)));
             execute(&list);
-            barriers.push(indirect.made(&host, list.list(), (DISPATCH, 1)));
+            barriers.push(indirect.made(&host, list.list(), (DISPATCH, 1, true)));
             execute(&list);
             ran(&host, &mut list);
             let record = if records.cpu == 0 {
@@ -717,7 +717,7 @@ fn the_title_s_barrier_stands_for_records_as_made() {
             if title(&list, scope) {
                 indirect.title_ordered(0);
             }
-            barriers.push(indirect.made(&host, list.list(), (DISPATCH, 0)));
+            barriers.push(indirect.made(&host, list.list(), (DISPATCH, 0, true)));
             execute(&list);
         }
         ran(&host, &mut list);

@@ -160,7 +160,8 @@ pub fn known_or_any(entry: &TitleTexture) -> TitleTexture {
 /// place overlaps its own, and that the call does not name, in no layout
 /// from there in the list, as the title gave them up.
 /// The title barrier counts get the call recorded, and the texture entries
-/// given as global barriers that were dropped or made full.
+/// given as global barriers that were dropped or made full; the list is
+/// told a barrier of the title's was recorded.
 ///
 /// # Safety
 ///
@@ -226,9 +227,10 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
         tally(Counted::TwinsOut, 1);
         host.twins_at_entry(depth, false);
     }
-    if let Ok(newer) = host.list().cast::<ID3D12GraphicsCommandList7>() {
+    if let Ok(newer) = host.barrier_list().cast::<ID3D12GraphicsCommandList7>() {
         record_on(&newer, &read.kept, &barriers);
         if !read.kept.is_empty() || !barriers.is_empty() {
+            host.recorded_title_barrier();
             count(Frame::Recorded, 1);
         }
     }
