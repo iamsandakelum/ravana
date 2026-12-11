@@ -23,9 +23,12 @@
 //! tile and every list after them find it mapped, and the reserved
 //! buffers are kept until the fence has passed the send.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
+
+use ravana_core::switches::{Flag, Rule};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
@@ -38,6 +41,23 @@ use windows::core::Interface;
 
 use super::factory::Buffer;
 use crate::host::Host;
+
+mod plan;
+
+/// Whether the copy queue's runs and the fed heap's merges are planned over
+/// sorted copies and marks rather than maps: `RAVANA_COPY_PLANS_SORTED`, on
+/// unless 0.
+static SORTED: Flag = Flag::new("RAVANA_COPY_PLANS_SORTED", Rule::OnUnlessZero);
+
+thread_local! {
+    /// The planner of the runs of this thread's sends.
+    static PLANNER: RefCell<plan::Planner> = RefCell::new(plan::Planner::default());
+}
+
+/// Whether copies are planned sorted, [`SORTED`].
+pub(super) fn sorted_plans() -> bool {
+    SORTED.on()
+}
 
 /// A copy the copy queue makes: `length` bytes from `offset` of upload
 /// buffer `from` to `at` of buffer `to` on the card, both borrowed from the
@@ -430,7 +450,12 @@ fn put(queue: &Queue, host: &Host, ups: &[Up<'_>], held: Vec<Buffer>, value: u64
         .map(|up| (up.to.as_raw().addr(), up.at, up.length))
         .collect();
     let mut tally = [0_u64; 4];
-    for run in runs(&places) {
+    let runs = if sorted_plans() {
+        PLANNER.with_borrow_mut(|planner| planner.runs(&places))
+    } else {
+        plan::Runs::from(runs(&places))
+    };
+    for run in runs.each() {
         let Some((allocator, list)) = fresh_list(host) else {
             crate::failure::fail("no list for the copy queue of bytes sent up");
         };

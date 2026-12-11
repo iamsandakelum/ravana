@@ -433,3 +433,105 @@ fn lists_wait_on_the_card_for_a_promised_pass() {
     after.recycle();
     assert!(super::finished() >= owed);
 }
+
+/// The test of sends that overlap, touch and come out of order, run in a
+/// process of its own with the copy queue's runs planned over maps.
+const ORDER_GIVEN: &str =
+    "memory::copy_queue::tests::sends_leave_on_the_card_the_bytes_the_order_given_leaves";
+
+/// [`sends_leave_on_the_card_the_bytes_the_order_given_leaves`] with
+/// `RAVANA_COPY_PLANS_SORTED=0`, in a process of its own as the switch is
+/// read once.
+#[test]
+fn sends_planned_over_maps_leave_the_same_bytes() {
+    crate::tests::in_own_process_with(ORDER_GIVEN, &[("RAVANA_COPY_PLANS_SORTED", "0")]);
+}
+
+/// On the card: rounds of sends whose copies overlap, touch, nest and come
+/// out of order, from pieces of upload memory each filled with a byte of
+/// its own, leave in the buffer they write the bytes that writing every
+/// copy in the order given leaves, read back after each round by a list
+/// the host's queue runs behind them; each send's value is one above the
+/// last, the host's queue was told to wait for it and the fence has passed
+/// it.
+#[test]
+fn sends_leave_on_the_card_the_bytes_the_order_given_leaves() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 8192_usize;
+    let target = make(host, Kind::Unordered, 8192).unwrap();
+    let back = make(host, Kind::ReadBack, 8192).unwrap();
+    let mut arenas = Arenas::new();
+    let mut made = Want {
+        length: 1 << 20,
+        own: false,
+    }
+    .make(host);
+    let mut seed = 0x51F1_5EED_u64;
+    let mut next = |below: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % below
+    };
+    let mut wanted = vec![0_u8; size];
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut sent_before = None;
+    for round in 0..32_u64 {
+        let count = 1 + next(160);
+        let mut copies: Vec<(u64, u64, Piece)> = Vec::new();
+        for place in 0..count {
+            let (at, length) = match round % 4 {
+                0 => (place * 48 % 8_000, 48),
+                1 => (next(8_000 / 16) * 16, 16 + next(8) * 16),
+                2 => (next(7_900), 1 + next(300)),
+                _ => (8_000 - (place * 64 % 8_000), 64 + next(2) * 32),
+            };
+            let length = length.min(8_192 - at);
+            let piece = arenas.cut_from(length, &mut made, 0).unwrap();
+            let byte = u8::try_from((round * 37 + place) % 251 + 1).unwrap();
+            piece.fill(&vec![byte; usize::try_from(length).unwrap()]);
+            let from = usize::try_from(at).unwrap();
+            wanted[from..from + usize::try_from(length).unwrap()].fill(byte);
+            copies.push((at, length, piece));
+        }
+        let ups: Vec<Up<'_>> = copies
+            .iter()
+            .map(|(at, length, piece)| copy_of(&target.resource, *at, piece, 0, *length))
+            .collect();
+        let value = send(host, &ups, Vec::new()).unwrap();
+        if let Some(before) = sent_before {
+            assert_eq!(value, before + 1, "round {round}");
+        }
+        sent_before = Some(value);
+        assert_eq!(super::sent(), value);
+        pieces.extend(copies.into_iter().map(|(.., piece)| piece));
+        let mut list = crate::list::host::HostList::fresh(host).unwrap();
+        unsafe {
+            list.list()
+                .CopyBufferRegion(&back.resource, 0, &target.resource, 0, 8192);
+        }
+        assert!(list.close().is_ok());
+        assert!(host.run_now(&[list.command_list()]).is_ok());
+        list.recycle();
+        assert!(waited() >= value, "round {round}");
+        assert!(super::finished() >= value, "round {round}");
+        let read = unsafe {
+            std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(back.cpu), size)
+        };
+        let first = read
+            .iter()
+            .zip(&wanted)
+            .position(|(found, want)| found != want);
+        assert_eq!(
+            first,
+            None,
+            "round {round}: {:?}",
+            first.map(|at| (at, read[at], wanted[at]))
+        );
+    }
+}

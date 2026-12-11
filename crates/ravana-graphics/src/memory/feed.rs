@@ -859,8 +859,9 @@ pub fn queued() -> bool {
 
 /// The turn of sends: one at a time, from taking the copies to their
 /// send's fence, so copies cut earlier never go up after later ones and a
-/// submission's send waits for one the sender has begun.
-static SEND_TURN: Mutex<()> = Mutex::new(());
+/// submission's send waits for one the sender has begun; with the grains
+/// the sends' plans mark.
+static SEND_TURN: Mutex<merge::Grains> = Mutex::new(merge::Grains::new());
 
 /// Sends every copy cut so far to the copy queue on `host`, ahead of a
 /// submission's lists.
@@ -899,7 +900,7 @@ fn send_cut(
     holding: bool,
     send: impl FnOnce(&[Up<'_>], Vec<factory::Buffer>) -> Option<u64>,
 ) -> bool {
-    let _turn = SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut turn = SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     if !QUEUED.swap(false, Ordering::AcqRel) {
         return false;
     }
@@ -908,7 +909,7 @@ fn send_cut(
         return false;
     };
     let taken = entries.len();
-    let (outs, kept) = lay_out(entries, holding);
+    let (outs, kept) = lay_out(entries, holding, &mut turn);
     MERGES[0].fetch_add(
         u64::try_from(taken - kept.len()).unwrap_or(0),
         Ordering::Relaxed,
@@ -965,11 +966,16 @@ enum Planned {
     Merged(Vec<merge::Small>, Vec<merge::Span>),
 }
 
-/// Plans the upload of `entries` with [`merge::plan`]. `holding` applies only
+/// Plans the upload of `entries` with [`merge::plan`], over `grains` with
+/// `RAVANA_COPY_PLANS_SORTED`, else over ranges. `holding` applies only
 /// while the held writes total at most [`MOST_HELD`] bytes. Returns the
 /// steps in order, the held writes, and the chunk of each uploaded small
 /// write.
-fn plan_entries(entries: Vec<Entry>, holding: bool) -> (Vec<Planned>, Vec<Held>, Vec<usize>) {
+fn plan_entries(
+    entries: Vec<Entry>,
+    holding: bool,
+    grains: &mut merge::Grains,
+) -> (Vec<Planned>, Vec<Held>, Vec<usize>) {
     let shape: Vec<(bool, u64, u64)> = entries
         .iter()
         .map(|entry| match entry {
@@ -977,13 +983,21 @@ fn plan_entries(entries: Vec<Entry>, holding: bool) -> (Vec<Planned>, Vec<Held>,
             Entry::Alone(at, length, _) => (false, *at, *length),
         })
         .collect();
-    let (mut steps, mut left) = merge::plan(&shape, holding);
+    let mut spans = copy_queue::Spans::default();
+    let mut plan = |hold: bool| {
+        if copy_queue::sorted_plans() {
+            merge::plan(&shape, hold, grains)
+        } else {
+            merge::plan(&shape, hold, &mut spans)
+        }
+    };
+    let (mut steps, mut left) = plan(holding);
     let kept_bytes: u64 = left
         .iter()
         .filter_map(|&index| shape.get(index).map(|&(_, _, length)| length))
         .sum();
     if kept_bytes > MOST_HELD {
-        (steps, left) = merge::plan(&shape, false);
+        (steps, left) = plan(false);
     }
     let mut slots: Vec<Option<Entry>> = entries.into_iter().map(Some).collect();
     let mut take = |index: usize| slots.get_mut(index).and_then(Option::take);
@@ -1022,13 +1036,17 @@ fn plan_entries(entries: Vec<Entry>, holding: bool) -> (Vec<Planned>, Vec<Held>,
 /// Turns `entries`, in cut order, into copies in upload order.
 ///
 /// Large copies pass through. Small writes are merged into spans
-/// ([`plan_entries`]). Each span gets an upload piece, and its bytes are
-/// copied there with the lock released. The merged writes' cached memory
-/// is then released. Returns the copies and the held small writes. A span
-/// whose upload memory cannot be made is dropped and counted, as for an
-/// announcement.
-fn lay_out(entries: Vec<Entry>, holding: bool) -> (Vec<Out>, Vec<Held>) {
-    let (planned, kept, chunks) = plan_entries(entries, holding);
+/// ([`plan_entries`], marking `grains`). Each span gets an upload piece,
+/// and its bytes are copied there with the lock released. The merged
+/// writes' cached memory is then released. Returns the copies and the held
+/// small writes. A span whose upload memory cannot be made is dropped and
+/// counted, as for an announcement.
+fn lay_out(
+    entries: Vec<Entry>,
+    holding: bool,
+    grains: &mut merge::Grains,
+) -> (Vec<Out>, Vec<Held>) {
+    let (planned, kept, chunks) = plan_entries(entries, holding, grains);
     let lengths: Vec<u64> = planned
         .iter()
         .filter_map(|planned| match planned {

@@ -253,3 +253,126 @@ fn merged_child() {
         first.map(|at| (at, read[at], wanted[at]))
     );
 }
+
+/// The child test for random announcements, in a process of its own as
+/// the fed heap's card buffer is made once a process.
+const RANDOM_CHILD: &str = "memory::feed::tests::random_child";
+
+/// On the GPU: random announcements of small writes and large copies that
+/// overlap, touch, nest and come out of order, sent by sender passes and
+/// submission sends between them, arrive as applied in cut order.
+#[test]
+fn random_writes_go_up_byte_for_byte() {
+    crate::tests::in_own_process(RANDOM_CHILD);
+}
+
+/// [`random_writes_go_up_byte_for_byte`] with the copies planned over
+/// ranges and maps, `RAVANA_COPY_PLANS_SORTED=0`.
+#[test]
+fn random_writes_planned_over_ranges_go_up_byte_for_byte() {
+    crate::tests::in_own_process_with(RANDOM_CHILD, &[("RAVANA_COPY_PLANS_SORTED", "0")]);
+}
+
+/// [`merged_child`] with the copies planned over ranges and maps,
+/// `RAVANA_COPY_PLANS_SORTED=0`.
+#[test]
+fn small_writes_planned_over_ranges_go_up_merged_byte_for_byte() {
+    crate::tests::in_own_process_with(MERGED_CHILD, &[("RAVANA_COPY_PLANS_SORTED", "0")]);
+}
+
+/// The body of [`random_writes_go_up_byte_for_byte`]: the fed heap over a
+/// 512 KiB reservation filled with 0x11, then rounds of announcements of a
+/// byte value each, mostly small, some large, at random places, sends of
+/// either kind between them, and after each round a submission's send and
+/// a read back of the card buffer, which must match every write applied in
+/// cut order.
+#[test]
+fn random_child() {
+    if !crate::tests::own_process(RANDOM_CHILD) {
+        return;
+    }
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 512 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1D_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    assert!(ravana_sys::safe::write(memory, &vec![0x11; size]));
+    ravana_watch::notices::reserved(memory, size, (HEAP_FLAGS, 0x04));
+    super::TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    hooked();
+    let copy = crate::memory::table::find(host, base + 0x1000, 0x100).unwrap();
+    let mut wanted = vec![0x11_u8; size];
+    let mut seed = 0xFEED_5EED_u64;
+    let mut next = |below: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(seed >> 33).unwrap() % below
+    };
+    let mut byte = 0x20_u8;
+    for round in 0..12 {
+        let count = 50 + next(400);
+        let window = 64 << 10;
+        let low = next(size - window);
+        for place in 0..count {
+            let large = next(10) == 0;
+            let length = if large {
+                4_097 + next(20_000)
+            } else if next(3) == 0 {
+                64 * (1 + next(16))
+            } else {
+                1 + next(4_096)
+            };
+            let at = match round % 3 {
+                0 => low + next(window),
+                1 => low + (place * 64) % window,
+                _ => low + window - (place * 96) % window,
+            }
+            .min(size - length);
+            byte = byte.wrapping_add(1).max(0x20);
+            assert!(ravana_sys::safe::write(memory + at, &vec![byte; length]));
+            written(memory + at, length, Event::WriteBack);
+            wanted[at..at + length].fill(byte);
+            match next(40) {
+                0 => {
+                    send_early(host);
+                }
+                1 => {
+                    send(host);
+                }
+                _ => {}
+            }
+        }
+        send(host);
+        let read = read_back(
+            host,
+            &copy.shader_buffer().resource,
+            0,
+            u64::try_from(size).unwrap(),
+        );
+        let first = read
+            .iter()
+            .zip(&wanted)
+            .position(|(found, want)| found != want);
+        assert_eq!(
+            first,
+            None,
+            "round {round}: {:?}",
+            first.map(|at| (at, read[at], wanted[at]))
+        );
+    }
+}
