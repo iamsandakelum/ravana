@@ -206,6 +206,7 @@ reach the card, streaming and the game's services.
 | `RAVANA_EFFICIENCY_MODE` | `1` | off | Lets Windows run the game in efficiency mode. Ravana otherwise opts out, so the game runs at full speed |
 | `RAVANA_PROCESS_PRIORITY` | `normal` or `0` | above normal | Keeps the process at normal priority. Above normal stops a busy program from starving the game's streaming thread |
 | `RAVANA_TITLE_PRIORITIES` | `0` | on | `0` leaves the game's threads at the priorities they ask for. By default a thread asking for idle up to lowest gets below normal, as on a busy PC such a thread ran about once in four seconds |
+| `RAVANA_TITLE_AFFINITIES` | `0` | on | The processor masks the game gives its threads, made for the console's fourteen processors, are not passed to Windows, which numbers a core's two logical processors side by side: they put the game's five list-recording threads on two cores and a half. Each thread keeps the processors it has. `0` passes the masks on as the game asks |
 
 ### Pipelines
 

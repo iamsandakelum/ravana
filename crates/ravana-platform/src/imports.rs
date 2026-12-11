@@ -123,6 +123,7 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
                 "kernelbase.dll",
                 "api-ms-win-core-libraryloader-*",
                 "api-ms-win-core-processthreads-*",
+                "api-ms-win-core-processtopology-*",
                 "api-ms-win-core-debug-*",
                 "api-ms-win-core-errorhandling-*",
                 "api-ms-win-crt-runtime-*",

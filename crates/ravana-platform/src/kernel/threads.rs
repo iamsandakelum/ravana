@@ -1,16 +1,26 @@
-//! The game's threads: the priorities they ask for, and the argument list
-//! its `main` reads. Six of the game's threads ask for idle priority, the
-//! streaming pager among them; on the console they get what the rest of
-//! the title leaves of their cores, but on a PC whose cores are busy such a
-//! thread ran about once in four seconds, so idle through lowest become
-//! below normal.
+//! The game's threads: the priorities they ask for, the processors it
+//! places them on, and the argument list its `main` reads. Six of the
+//! game's threads ask for idle priority, the streaming pager among them; on
+//! the console they get what the rest of the title leaves of their cores,
+//! but on a PC whose cores are busy such a thread ran about once in four
+//! seconds, so idle through lowest become below normal. The game places its
+//! threads by the console's fourteen processors, its five list-recording
+//! threads on 8 to 12; Windows numbers a core's two logical processors side
+//! by side, which put those five on two cores and a half, so with
+//! `RAVANA_TITLE_AFFINITIES` (on unless 0) its masks are not passed on and
+//! each thread keeps the processors it has.
 
 use std::ffi::{CString, c_char};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY};
+use windows::Win32::System::SystemInformation::GROUP_AFFINITY;
+use windows::Win32::System::Threading::{
+    GetThreadGroupAffinity, SetThreadAffinityMask, SetThreadGroupAffinity, SetThreadPriority,
+    THREAD_PRIORITY,
+};
 
 use crate::process::record;
 
@@ -34,6 +44,67 @@ pub fn lifted(asked: i32) -> i32 {
 /// `thread` must be a thread handle the game holds.
 pub unsafe extern "system" fn set_thread_priority(thread: HANDLE, priority: i32) -> i32 {
     i32::from(unsafe { SetThreadPriority(thread, THREAD_PRIORITY(lifted(priority))) }.is_ok())
+}
+
+/// `0` passes the game's processor masks for its threads to Windows.
+static TITLE_AFFINITIES: Flag = Flag::new("RAVANA_TITLE_AFFINITIES", Rule::OnUnlessZero);
+
+/// Whether a mask of the game's was told as not passed on.
+static MASK_TOLD: AtomicBool = AtomicBool::new(false);
+
+/// Tells, the first time, that the game's mask `mask` for a thread is not
+/// passed on.
+fn not_passed(mask: usize) {
+    if !MASK_TOLD.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            mask = format_args!("{mask:#x}"),
+            "the game's processor masks for its threads, made for the console's processors, are not passed on (RAVANA_TITLE_AFFINITIES)"
+        );
+    }
+}
+
+/// `SetThreadGroupAffinity`: with `RAVANA_TITLE_AFFINITIES` the game's mask
+/// is not passed on and `previous` gets the mask the thread has, as the
+/// call would tell it; else, or for a null mask, Windows' call as it is.
+///
+/// # Safety
+///
+/// `thread` must be a thread handle the game holds; `affinity` is null or
+/// a `GROUP_AFFINITY`, and `previous` null or room for one.
+pub unsafe extern "system" fn set_thread_group_affinity(
+    thread: HANDLE,
+    affinity: *const GROUP_AFFINITY,
+    previous: *mut GROUP_AFFINITY,
+) -> i32 {
+    if affinity.is_null() || !TITLE_AFFINITIES.on() {
+        let previous = (!previous.is_null()).then_some(previous);
+        return i32::from(unsafe { SetThreadGroupAffinity(thread, affinity, previous) }.as_bool());
+    }
+    not_passed(unsafe { affinity.read_unaligned() }.Mask);
+    if previous.is_null() {
+        return 1;
+    }
+    i32::from(unsafe { GetThreadGroupAffinity(thread, previous) }.as_bool())
+}
+
+/// `SetThreadAffinityMask`: with `RAVANA_TITLE_AFFINITIES` the game's mask
+/// is not passed on and the answer is the mask the thread has, as the
+/// call's would be; else Windows' call as it is.
+///
+/// # Safety
+///
+/// `thread` must be a thread handle the game holds.
+pub unsafe extern "system" fn set_thread_affinity_mask(thread: HANDLE, mask: usize) -> usize {
+    if !TITLE_AFFINITIES.on() {
+        return unsafe { SetThreadAffinityMask(thread, mask) };
+    }
+    not_passed(mask);
+    let mut has = GROUP_AFFINITY::default();
+    if unsafe { GetThreadGroupAffinity(thread, &raw mut has) }.as_bool() {
+        has.Mask
+    } else {
+        0
+    }
 }
 
 /// The argument block the game's `main` reads, made once and kept for the

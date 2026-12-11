@@ -1,13 +1,18 @@
 use std::path::Path;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{GetLastError, HANDLE};
+use windows::Win32::System::SystemInformation::GROUP_AFFINITY;
 use windows::Win32::System::Threading::GetCurrentThread;
 
 use super::modules::{
     free_library, get_module_file_name_a, get_module_file_name_w, get_module_handle_a,
     get_module_handle_w, get_proc_address, load_library_a, load_library_ex_w, load_library_w,
 };
-use super::threads::{argc_address, argv_address, lifted, set_thread_priority};
+use super::threads::{
+    argc_address, argv_address, lifted, set_thread_affinity_mask, set_thread_group_affinity,
+    set_thread_priority,
+};
 use crate::imports;
 use crate::process::record::{self, LateLoad};
 
@@ -56,6 +61,91 @@ fn low_priorities_are_lifted() {
     })
     .join()
     .unwrap();
+}
+
+/// Whether the test `test` of this program passes when run alone in a
+/// child process with the variable `name` set to `value`; the child is
+/// ended after 30 s.
+fn passes_alone(test: &str, (name, value): (&str, &str)) -> bool {
+    let program = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(program)
+        .args([test, "--exact", "--test-threads=1"])
+        .env(name, value)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let began = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.success();
+        }
+        if began.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A group mask of the processors `mask` of group 0.
+fn group_mask(mask: usize) -> GROUP_AFFINITY {
+    GROUP_AFFINITY {
+        Mask: mask,
+        Group: 0,
+        Reserved: [0; 3],
+    }
+}
+
+/// The game's masks for its threads are not passed on: each call answers
+/// with the mask the thread has, which stays as it was.
+#[test]
+fn thread_masks_are_not_passed_on() {
+    std::thread::spawn(|| {
+        let thread = unsafe { GetCurrentThread() };
+        let whole = ravana_sys::cpu::current_thread().processors;
+        let asked = group_mask(1);
+        let mut previous = GROUP_AFFINITY::default();
+        let answer =
+            unsafe { set_thread_group_affinity(thread, &raw const asked, &raw mut previous) };
+        assert_eq!(answer, 1);
+        assert_eq!(previous.Mask as u64, whole);
+        let answer =
+            unsafe { set_thread_group_affinity(thread, &raw const asked, std::ptr::null_mut()) };
+        assert_eq!(answer, 1);
+        assert_eq!(unsafe { set_thread_affinity_mask(thread, 2) } as u64, whole);
+        assert_eq!(ravana_sys::cpu::current_thread().processors, whole);
+    })
+    .join()
+    .unwrap();
+}
+
+/// The child of [`masks_pass_with_the_switch_off`], run only with
+/// `RAVANA_TITLE_AFFINITIES=0`: the game's masks reach Windows as it asks.
+#[test]
+fn masks_passed_child() {
+    if std::env::var("RAVANA_TITLE_AFFINITIES").as_deref() != Ok("0") {
+        return;
+    }
+    let thread = unsafe { GetCurrentThread() };
+    let asked = group_mask(1);
+    let mut previous = GROUP_AFFINITY::default();
+    let answer = unsafe { set_thread_group_affinity(thread, &raw const asked, &raw mut previous) };
+    assert_eq!(answer, 1);
+    assert_ne!(previous.Mask, 0);
+    assert_eq!(ravana_sys::cpu::current_thread().processors, 1);
+    assert_eq!(unsafe { set_thread_affinity_mask(thread, 3) }, 1);
+    assert_eq!(ravana_sys::cpu::current_thread().processors, 3);
+}
+
+/// With `RAVANA_TITLE_AFFINITIES=0` the game's masks reach Windows as
+/// before.
+#[test]
+fn masks_pass_with_the_switch_off() {
+    assert!(passes_alone(
+        "kernel::tests::masks_passed_child",
+        ("RAVANA_TITLE_AFFINITIES", "0")
+    ));
 }
 
 /// Cases 8.3.2 and 8.3.6: a title image's path is its original file,
