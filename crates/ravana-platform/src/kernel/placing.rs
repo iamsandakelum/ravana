@@ -1,7 +1,7 @@
 //! The game's threads as Ravana places them (`RAVANA_TITLE_CORES`, on
 //! unless 0). With the game's masks not passed on, its threads could run
-//! anywhere, the efficiency cores among them, where its job workers at
-//! highest priority would stand behind none. So each thread the game
+//! anywhere, the efficiency cores among them, its job workers at highest
+//! priority too. So each thread the game
 //! starts is placed as it starts, before any of its code runs, and again
 //! when it moves its priority across normal: at normal priority or above
 //! on the fast cores the submission line's core leaves
