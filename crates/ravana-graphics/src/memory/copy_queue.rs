@@ -28,6 +28,16 @@
 //! only to hand its value out, map its tiles, put the lists on the queue
 //! and signal, so sends of other memories wait for no recording
 //! (`RAVANA_COPIES_RECORDED_UNLOCKED`); the waits for the lock are counted.
+//!
+//! The queue has two lanes, each with a fence, values, a lock of sends and
+//! what its sends keep, its own: the fed heap's passes go in a lane of
+//! their own where they are promised to submissions
+//! (`RAVANA_FEED_PROMISED`), every other send in the shared one. A pass of
+//! that lane is handed its value as it begins, the value promised to the
+//! next pass where one is owed, so a submission's lists wait on the card
+//! for exactly the pass promised to them while every other list waits for
+//! the lane's passes already on the queue. The lanes' copies write buffers
+//! apart, so neither lane's sends wait for the other's.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -112,13 +122,30 @@ pub struct Tile {
     pub memory: Option<(ID3D12Heap, u32)>,
 }
 
-/// The copy queue and its fence, made at the first send.
+/// A lane of the copy queue, with a fence of its own signalled behind the
+/// sends that go in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    /// Every send but the fed heap's passes promised to submissions.
+    Shared = 0,
+    /// The fed heap's passes, where they are promised to submissions.
+    Fed = 1,
+}
+
+/// The copy queue and its lanes' fences, made at the first send.
 #[derive(Debug)]
 struct Queue {
     /// The queue.
     queue: ID3D12CommandQueue,
-    /// Its fence, signalled behind each send.
-    fence: ID3D12Fence,
+    /// The fence of each lane, by [`Lane`], signalled behind its sends.
+    fences: [ID3D12Fence; 2],
+}
+
+impl Queue {
+    /// The fence of `lane`.
+    const fn fence(&self, lane: Lane) -> &ID3D12Fence {
+        &self.fences[lane as usize]
+    }
 }
 
 /// The copy queue, made once; none where the device made none.
@@ -128,13 +155,7 @@ static QUEUE: OnceLock<Option<Queue>> = OnceLock::new();
 /// before. Only a queue of that device can be told to wait for the fence.
 static DEVICE: AtomicUsize = AtomicUsize::new(0);
 
-/// The value of the fence signalled behind the last send.
-static SENT: AtomicU64 = AtomicU64::new(0);
-
-/// Taken around a send, so sends' lists and signals go in order.
-static SENDING: Mutex<()> = Mutex::new(());
-
-/// The fence's values handed out, under its lock.
+/// A lane's values handed out, under its lock.
 #[derive(Debug)]
 struct Handing {
     /// The last value handed out.
@@ -142,44 +163,105 @@ struct Handing {
     /// The value promised to the next pass of sends; none while nothing
     /// is promised.
     promised: Option<u64>,
+    /// When the value promised was first promised.
+    promised_at: Option<Instant>,
 }
 
 impl Handing {
+    /// None handed out.
+    const fn new() -> Self {
+        Self {
+            last: 0,
+            promised: None,
+            promised_at: None,
+        }
+    }
+
     /// A new value, above every one handed out before.
     const fn hand(&mut self) -> u64 {
         self.last += 1;
         self.last
     }
 
-    /// The value promised to the next pass, handed out now when none is.
-    const fn promise(&mut self) -> u64 {
+    /// The value promised to the next pass, handed out now, the time
+    /// noted, when none is.
+    fn promise(&mut self) -> u64 {
         if let Some(value) = self.promised {
             return value;
         }
         let value = self.hand();
         self.promised = Some(value);
+        self.promised_at = Some(Instant::now());
         value
     }
 
-    /// The value of a pass beginning now, and whether a submission was
+    /// The value of a pass beginning now, and when a submission was
     /// promised it: the value promised to the next pass, taken, or a new
     /// one.
-    const fn begin(&mut self) -> (u64, bool) {
+    fn begin_timed(&mut self) -> (u64, Option<Instant>) {
         match self.promised.take() {
-            Some(value) => (value, true),
-            None => (self.hand(), false),
+            Some(value) => (
+                value,
+                Some(self.promised_at.take().unwrap_or_else(Instant::now)),
+            ),
+            None => (self.hand(), None),
+        }
+    }
+
+    /// [`Handing::begin_timed`], with whether a submission was promised
+    /// the value.
+    fn begin(&mut self) -> (u64, bool) {
+        let (value, promised) = self.begin_timed();
+        (value, promised.is_some())
+    }
+}
+
+/// What a lane of the copy queue holds.
+#[derive(Debug)]
+struct Track {
+    /// The value of its fence signalled behind its last send or pass.
+    sent: AtomicU64,
+    /// Taken around a send's or a pass's lists and signal, so the lane's
+    /// lists and signals go in order.
+    sending: Mutex<()>,
+    /// Its values handed out.
+    handing: Mutex<Handing>,
+    /// The value promised to its next pass while one is owed, 0 while
+    /// none: read without the lock.
+    owed: AtomicU64,
+    /// The lists kept for later sends, each with its allocator and the
+    /// value of the send it went in.
+    lists: Mutex<Vec<Kept>>,
+    /// For each send, the upload buffers of its own its copies read and,
+    /// once each, the buffers they write, kept with the send's value until
+    /// the lane's fence passes it.
+    held: Mutex<Vec<(u64, ID3D12Resource)>>,
+}
+
+impl Track {
+    /// A lane with nothing sent.
+    const fn new() -> Self {
+        Self {
+            sent: AtomicU64::new(0),
+            sending: Mutex::new(()),
+            handing: Mutex::new(Handing::new()),
+            owed: AtomicU64::new(0),
+            lists: Mutex::new(Vec::new()),
+            held: Mutex::new(Vec::new()),
         }
     }
 }
 
-/// The fence's values handed out.
-static HANDING: Mutex<Handing> = Mutex::new(Handing {
-    last: 0,
-    promised: None,
-});
+/// The lanes, by [`Lane`].
+static TRACKS: [Track; 2] = [Track::new(), Track::new()];
 
-/// The highest value promised to a pass, which the host's queue waits for
-/// as for the last send's.
+/// The track of `lane`.
+fn track(lane: Lane) -> &'static Track {
+    &TRACKS[lane as usize]
+}
+
+/// The highest value promised to a pass of the shared lane, which the
+/// host's queue waits for as for the last send's.
 static PROMISED: AtomicU64 = AtomicU64::new(0);
 
 /// A pass of sends the fence is signalled behind once, at its end.
@@ -201,24 +283,42 @@ impl Pass {
     }
 }
 
-/// The value of the fence each of the host's queues was told to wait for
-/// last, by the queue's address.
-static WAITED: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
-
-/// The lists kept for later sends, each with its allocator and the value
-/// of the send it went in.
-static LISTS: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
-
-/// For each send, the upload buffers of its own its copies read and, once
-/// each, the buffers they write, kept with the send's value until the
-/// fence passes it.
-static HELD: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+/// The value of each lane's fence each of the host's queues was told to
+/// wait for last, by the queue's address.
+static WAITED: Mutex<Vec<(usize, [u64; 2])>> = Mutex::new(Vec::new());
 
 /// Since the meter last spoke: sends, copies, bytes, calls, waits of the
-/// host's queue, copies joined to the one before them, values promised,
-/// passes that signalled a promised value with nothing to send, and the
-/// microseconds sends and passes waited for the lock of sends.
-static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// host's queues, copies joined to the one before them, values promised,
+/// passes that signalled a promised value with nothing to send, the
+/// microseconds sends and passes waited for a lock of sends; then of the
+/// fed heap's lane the passes signalled, the promises asked for, the passes
+/// promised with nothing to send and the waits of the host's queues.
+static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+
+/// Where [`COUNTS`] counts the fed heap's lane's passes signalled.
+const FED_PASSES: usize = 9;
+
+/// Where it counts the promises of that lane asked for.
+const FED_PROMISED: usize = 10;
+
+/// Where it counts that lane's promised passes with nothing to send.
+const FED_OWED_EMPTY: usize = 11;
+
+/// Where it counts the waits for that lane the host's queues were told,
+/// the fence short of them.
+const FED_WAITS: usize = 12;
+
+/// The buckets of [`PROMISE_TIMES`].
+const BUCKETS: usize = 80;
+
+/// Since the meter last spoke, the times from a promise of the fed heap's
+/// lane to the signal of the pass promised, counted by [`bucket`].
+static PROMISE_TIMES: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
+
+/// Every value the fed heap's lane signalled, in the order signalled, for
+/// the tests.
+#[cfg(test)]
+pub(crate) static FED_SIGNALS_TESTED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// Whether the line was given to the meter.
 static SPEAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -240,32 +340,41 @@ struct Recorded {
     tally: [u64; 3],
 }
 
-/// The lock of sends, the wait for it counted.
-fn sending() -> MutexGuard<'static, ()> {
+/// The microseconds since `since`.
+fn micros(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// The lock of sends of `lane`, the wait for it counted.
+fn sending(lane: Lane) -> MutexGuard<'static, ()> {
     let began = Instant::now();
-    let sending = SENDING.lock().unwrap_or_else(PoisonError::into_inner);
-    COUNTS[8].fetch_add(
-        u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
-    );
+    let sending = track(lane)
+        .sending
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    COUNTS[8].fetch_add(micros(began), Ordering::Relaxed);
     sending
 }
 
 /// `ups` recorded on `host`'s lists, [`record_runs`], and the lock of
-/// sends taken: after the recording with `RAVANA_COPIES_RECORDED_UNLOCKED`,
-/// else before it.
-fn recorded_in_turn(host: &Host, ups: &[Up<'_>]) -> (Option<Recorded>, MutexGuard<'static, ()>) {
+/// sends of `lane` taken: after the recording with
+/// `RAVANA_COPIES_RECORDED_UNLOCKED`, else before it.
+fn recorded_in_turn(
+    host: &Host,
+    ups: &[Up<'_>],
+    lane: Lane,
+) -> (Option<Recorded>, MutexGuard<'static, ()>) {
     if UNLOCKED.on() {
         let recorded = record_runs(host, ups);
-        (recorded, sending())
+        (recorded, sending(lane))
     } else {
-        let sending = sending();
+        let sending = sending(lane);
         (record_runs(host, ups), sending)
     }
 }
 
-/// The copy queue of `host`'s device, made the first time; none where the
-/// device makes no queue or fence.
+/// The copy queue of `host`'s device, made the first time with a fence
+/// for each lane; none where the device makes no queue or fence.
 fn queue(host: &Host) -> Option<&'static Queue> {
     QUEUE
         .get_or_init(|| {
@@ -277,21 +386,36 @@ fn queue(host: &Host) -> Option<&'static Queue> {
             let queue: ID3D12CommandQueue =
                 unsafe { device.CreateCommandQueue(&raw const description) }.ok()?;
             crate::removal::name(&queue, || String::from("the copy queue of bytes sent up"));
-            let fence: ID3D12Fence =
+            let shared: ID3D12Fence =
                 unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            let fed: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
             DEVICE.store(device.as_raw().addr(), Ordering::Release);
-            Some(Queue { queue, fence })
+            Some(Queue {
+                queue,
+                fences: [shared, fed],
+            })
         })
         .as_ref()
 }
 
-/// The value of the copy queue's fence the card has passed: every send up
-/// to it has run.
-pub fn finished() -> u64 {
+/// The value of `lane`'s fence the card has passed: every send of the
+/// lane up to it has run.
+pub fn finished_on(lane: Lane) -> u64 {
     QUEUE
         .get()
         .and_then(Option::as_ref)
-        .map_or(0, |queue| unsafe { queue.fence.GetCompletedValue() })
+        .map_or(0, |queue| unsafe { queue.fence(lane).GetCompletedValue() })
+}
+
+/// The value of the shared lane's fence the card has passed: every send
+/// up to it has run.
+pub fn finished() -> u64 {
+    finished_on(Lane::Shared)
+}
+
+/// The value of `lane`'s fence signalled behind its last send or pass.
+pub fn sent_on(lane: Lane) -> u64 {
+    track(lane).sent.load(Ordering::Acquire)
 }
 
 /// Sends `ups` on `host`'s copy queue in the order given, the order their
@@ -313,16 +437,17 @@ pub fn send_mapped(host: &Host, tiles: &[Tile], ups: &[Up<'_>], held: Vec<Buffer
         return None;
     }
     let queue = queue(host)?;
-    let (recorded, _sending) = recorded_in_turn(host, ups);
-    let value = HANDING
+    let (recorded, _sending) = recorded_in_turn(host, ups, Lane::Shared);
+    let value = track(Lane::Shared)
+        .handing
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .hand();
     map(queue, tiles, value);
     if let Some(recorded) = recorded {
-        put(queue, recorded, held, ups, value);
+        put(queue, recorded, held, ups, (Lane::Shared, value));
     }
-    signal(queue, value);
+    signal(queue, Lane::Shared, value);
     Some(value)
 }
 
@@ -335,7 +460,8 @@ pub fn send_mapped(host: &Host, tiles: &[Tile], ups: &[Up<'_>], held: Vec<Buffer
 /// pass.
 pub fn promise(host: &Host) -> Option<u64> {
     queue(host)?;
-    let value = HANDING
+    let value = track(Lane::Shared)
+        .handing
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .promise();
@@ -347,17 +473,24 @@ pub fn promise(host: &Host) -> Option<u64> {
     Some(value)
 }
 
-/// The highest value of the fence any of the host's queues was told to
-/// wait for last.
+/// The highest value of `lane`'s fence any of the host's queues was told
+/// to wait for last.
 #[cfg(test)]
-pub(crate) fn waited() -> u64 {
+pub(crate) fn waited_on(lane: Lane) -> u64 {
     WAITED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .map(|&(_, told)| told)
+        .map(|&(_, told)| told[lane as usize])
         .max()
         .unwrap_or(0)
+}
+
+/// The highest value of the shared lane's fence any of the host's queues
+/// was told to wait for last.
+#[cfg(test)]
+pub(crate) fn waited() -> u64 {
+    waited_on(Lane::Shared)
 }
 
 /// A pass of sends on `host`'s copy queue: `sends` puts each memory's
@@ -366,7 +499,8 @@ pub(crate) fn waited() -> u64 {
 /// taken as the pass begins, or else a new one; with nothing sent it is
 /// signalled only when promised. The value signalled, if any.
 pub fn pass(host: &Host, sends: impl FnOnce(&mut Pass)) -> Option<u64> {
-    let (value, owed) = HANDING
+    let (value, owed) = track(Lane::Shared)
+        .handing
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .begin();
@@ -380,11 +514,11 @@ pub fn pass(host: &Host, sends: impl FnOnce(&mut Pass)) -> Option<u64> {
         return None;
     }
     let queue = queue(host)?;
-    let _sending = sending();
+    let _sending = sending(Lane::Shared);
     if !pass.sent {
         COUNTS[7].fetch_add(1, Ordering::Relaxed);
     }
-    signal(queue, pass.value);
+    signal(queue, Lane::Shared, pass.value);
     Some(pass.value)
 }
 
@@ -411,18 +545,113 @@ pub fn send_in_mapped(
     let Some(queue) = queue(host) else {
         return false;
     };
-    let (recorded, _sending) = recorded_in_turn(host, ups);
+    let (recorded, _sending) = recorded_in_turn(host, ups, Lane::Shared);
     map(queue, tiles, pass.value);
     if let Some(recorded) = recorded {
-        put(queue, recorded, held, ups, pass.value);
+        put(queue, recorded, held, ups, (Lane::Shared, pass.value));
     }
     pass.sent = true;
     true
 }
 
+/// A pass of the fed heap's lane begun: its value, and when a submission
+/// was promised it, where one was.
+#[derive(Debug, Clone, Copy)]
+pub struct Begun {
+    /// Its value.
+    value: u64,
+    /// When its value was first promised, where it was.
+    promised: Option<Instant>,
+}
+
+impl Begun {
+    /// Its value, which what it sends is kept under until the lane's fence
+    /// passes it.
+    pub const fn value(&self) -> u64 {
+        self.value
+    }
+
+    /// Whether a submission was promised its value, which it then signals
+    /// whatever it sends.
+    pub const fn owed(&self) -> bool {
+        self.promised.is_some()
+    }
+}
+
+/// Begins a pass of the fed heap's lane on `host`'s copy queue, in the fed
+/// heap's turn of sends, which holds every pass of the lane from its
+/// beginning to its signal so the lane's values are signalled in the
+/// order handed out: its value is the one promised to the next pass,
+/// taken, where one is owed, else a new one; none where there is no copy
+/// queue.
+pub fn begin_fed(host: &Host) -> Option<Begun> {
+    queue(host)?;
+    let track = track(Lane::Fed);
+    let mut handing = track.handing.lock().unwrap_or_else(PoisonError::into_inner);
+    let (value, promised) = handing.begin_timed();
+    track.owed.store(0, Ordering::Release);
+    drop(handing);
+    Some(Begun { value, promised })
+}
+
+/// Puts `ups` on `host`'s copy queue in the fed heap's pass `begun`,
+/// recorded before the lane's lock of sends is taken where
+/// `RAVANA_COPIES_RECORDED_UNLOCKED` says, keeping `held` and the buffers
+/// they write under its value until the lane's fence passes it, and
+/// signals the lane's fence to its value behind them where anything went
+/// or a submission was promised it, the time since the promise counted:
+/// the value signalled. None where nothing went and nothing was promised,
+/// the value then never signalled, as the next pass's passes it.
+pub fn put_fed(host: &Host, begun: Begun, ups: &[Up<'_>], held: Vec<Buffer>) -> Option<u64> {
+    if ups.is_empty() && !begun.owed() {
+        return None;
+    }
+    let queue = queue(host)?;
+    let (recorded, _sending) = recorded_in_turn(host, ups, Lane::Fed);
+    if let Some(recorded) = recorded {
+        put(queue, recorded, held, ups, (Lane::Fed, begun.value));
+    } else {
+        COUNTS[FED_OWED_EMPTY].fetch_add(1, Ordering::Relaxed);
+    }
+    signal(queue, Lane::Fed, begun.value);
+    if !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    COUNTS[FED_PASSES].fetch_add(1, Ordering::Relaxed);
+    if let Some(promised) = begun.promised {
+        PROMISE_TIMES[bucket(micros(promised))].fetch_add(1, Ordering::Relaxed);
+    }
+    Some(begun.value)
+}
+
+/// Promises a submission on `host` the value of the fed heap's lane's
+/// next pass, which takes every copy cut before now: handed out once for
+/// that pass, the same while it is owed, for that submission's lists to
+/// wait for, [`behind_for`]. Never waits for a pass. None where there is
+/// no copy queue.
+pub fn promise_fed(host: &Host) -> Option<u64> {
+    queue(host)?;
+    let track = track(Lane::Fed);
+    let mut handing = track.handing.lock().unwrap_or_else(PoisonError::into_inner);
+    let value = handing.promise();
+    track.owed.store(value, Ordering::Release);
+    drop(handing);
+    if !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    COUNTS[FED_PROMISED].fetch_add(1, Ordering::Relaxed);
+    Some(value)
+}
+
+/// The value promised to the fed heap's lane's next pass while one is
+/// owed, no pass having begun with it yet; 0 while none is.
+pub fn owed_fed() -> u64 {
+    track(Lane::Fed).owed.load(Ordering::Acquire)
+}
+
 /// Puts `tiles` on `queue`, one call for the tiles of each reserved buffer
 /// mapped to one heap, or to no memory, and keeps each buffer until the
-/// fence passes `value`. Under the turn of sends.
+/// shared lane's fence passes `value`. Under the turn of sends.
 fn map(queue: &Queue, tiles: &[Tile], value: u64) {
     if tiles.is_empty() {
         return;
@@ -487,18 +716,23 @@ fn map(queue: &Queue, tiles: &[Tile], value: u64) {
     }
     crate::failure::if_lost(|| String::from("tile mappings on the copy queue of bytes sent up"));
     let mut kept = HashSet::new();
-    HELD.lock().unwrap_or_else(PoisonError::into_inner).extend(
-        tiles
-            .iter()
-            .filter(|tile| kept.insert(tile.resource.as_raw().addr()))
-            .map(|tile| (value, tile.resource.clone())),
-    );
+    track(Lane::Shared)
+        .held
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(
+            tiles
+                .iter()
+                .filter(|tile| kept.insert(tile.resource.as_raw().addr()))
+                .map(|tile| (value, tile.resource.clone())),
+        );
 }
 
-/// The value of the fence signalled behind the last send or pass.
+/// The value of the shared lane's fence signalled behind the last send or
+/// pass.
 #[cfg(test)]
 pub(crate) fn sent() -> u64 {
-    SENT.load(Ordering::Acquire)
+    sent_on(Lane::Shared)
 }
 
 /// Records `ups` on `host`'s lists of the copy queue as runs and closes
@@ -552,19 +786,19 @@ fn record_runs(host: &Host, ups: &[Up<'_>]) -> Option<Recorded> {
 }
 
 /// Puts the lists of `recorded`, the runs of `ups`, on `queue`, each in a
-/// call of its own and kept under `value`, and `held` and the buffers the
-/// copies write kept under it until the fence passes it; counted once for
-/// the send. Under the lock of sends.
-fn put(queue: &Queue, recorded: Recorded, held: Vec<Buffer>, ups: &[Up<'_>], value: u64) {
+/// call of its own and kept under the value of `lane` of `at`, and `held`
+/// and the buffers the copies write kept under it until the lane's fence
+/// passes it; counted once for the send. Under the lane's lock of sends.
+fn put(queue: &Queue, recorded: Recorded, held: Vec<Buffer>, ups: &[Up<'_>], at: (Lane, u64)) {
     let Recorded {
         lists,
         tally: [copies, bytes, joined],
     } = recorded;
     let calls = u64::try_from(lists.len()).unwrap_or(u64::MAX);
     for list in lists {
-        execute(queue, list, value);
+        execute(queue, list, at);
     }
-    keep(value, held, ups);
+    keep(at, held, ups);
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
@@ -616,9 +850,9 @@ fn record(list: &ID3D12GraphicsCommandList, run: &[usize], ups: &[Up<'_>], tally
 }
 
 /// Puts the closed list of `open` on `queue` in a call of its own, kept
-/// with its allocator under `value`. The run ends where it cannot be put
-/// there.
-fn execute(queue: &Queue, (allocator, list): Open, value: u64) {
+/// with its allocator under the value of the lane of `at`. The run ends
+/// where it cannot be put there.
+fn execute(queue: &Queue, (allocator, list): Open, (lane, value): (Lane, u64)) {
     match list.cast::<ID3D12CommandList>() {
         Ok(sent) => unsafe { queue.queue.ExecuteCommandLists(&[Some(sent)]) },
         Err(error) => crate::failure::fail(&format!(
@@ -626,21 +860,24 @@ fn execute(queue: &Queue, (allocator, list): Open, value: u64) {
         )),
     }
     crate::failure::if_lost(|| String::from("a list of the copy queue of bytes sent up"));
-    LISTS
+    track(lane)
+        .lists
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push((value, allocator, list));
 }
 
 /// Keeps `held`, the upload buffers of their own a send's copies read, and
-/// each buffer `ups` write once, under the send's `value` until the fence
-/// passes it.
-fn keep(value: u64, held: Vec<Buffer>, ups: &[Up<'_>]) {
+/// each buffer `ups` write once, under the send's value of the lane of
+/// `at` until the lane's fence passes it.
+fn keep((lane, value): (Lane, u64), held: Vec<Buffer>, ups: &[Up<'_>]) {
     let kept = held
         .into_iter()
         .map(|buffer| buffer.resource)
         .chain(written(ups).into_iter().cloned());
-    HELD.lock()
+    track(lane)
+        .held
+        .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .extend(kept.map(|resource| (value, resource)));
 }
@@ -664,32 +901,54 @@ fn written<'a>(ups: &[Up<'a>]) -> Vec<&'a ID3D12Resource> {
     written
 }
 
-/// Signals `queue`'s fence to `value` behind what it was given, the last
-/// send's value from then on. Under the turn of sends.
-fn signal(queue: &Queue, value: u64) {
-    if let Err(error) = unsafe { queue.queue.Signal(&queue.fence, value) } {
+/// Signals the fence of `lane` of `queue` to `value` behind what it was
+/// given, the lane's last send's value from then on. Under the lane's lock
+/// of sends.
+fn signal(queue: &Queue, lane: Lane, value: u64) {
+    if let Err(error) = unsafe { queue.queue.Signal(queue.fence(lane), value) } {
         crate::failure::fail(&format!(
             "the fence of the copy queue of bytes sent up could not be signalled: {error}"
         ));
     }
-    SENT.fetch_max(value, Ordering::AcqRel);
+    track(lane).sent.fetch_max(value, Ordering::AcqRel);
+    #[cfg(test)]
+    if lane == Lane::Fed {
+        FED_SIGNALS_TESTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(value);
+    }
 }
 
 /// Makes the host's queue `queue` of `device` run nothing put on it from
-/// now on before the copy queue has run every send so far and every pass
-/// promised: told to wait for the higher of the fence's value of the last
-/// send and the last value promised, which a pass not begun yet signals,
-/// unless it was told to wait for as much already or the fence has passed
-/// it. A queue of another device than the copy queue's, as a host made on
-/// WARP beside the card's is, is left as it is: its device would refuse
-/// the wait, and nothing sent up is in its memory. Called under the host's
-/// submission lock, as lists are put on its queue, so whatever goes there
-/// after it is behind the copies. Whether a wait was put.
+/// now on before the copy queue has run what it waits for: in the shared
+/// lane every send so far and every pass promised, the higher of the
+/// fence's value of the last send and the last value promised, which a
+/// pass not begun yet signals; in the fed heap's lane every pass so far,
+/// [`behind_for`]. A queue of another device than the copy queue's, as a
+/// host made on WARP beside the card's is, is left as it is: its device
+/// would refuse the wait, and nothing sent up is in its memory. Called
+/// under the host's submission lock, as lists are put on its queue, so
+/// whatever goes there after it is behind the copies. Whether a wait was
+/// put.
 pub fn behind(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> bool {
-    let value = SENT
-        .load(Ordering::Acquire)
-        .max(PROMISED.load(Ordering::Acquire));
-    if value == 0 {
+    behind_for(device, queue, None)
+}
+
+/// [`behind`], the fed heap's lane waited for to `need`, the value of the
+/// pass a submission's lists were promised or its own pass signalled,
+/// where one is given: those lists then wait for that pass and not for one
+/// promised to a later submission. Each lane's wait is put unless the
+/// queue was told to wait for as much of it already, [`tell`], or its
+/// fence has passed it; the waits for the fed heap's lane are counted.
+/// Whether a wait was put.
+pub fn behind_for(device: &ID3D12Device, queue: &ID3D12CommandQueue, need: Option<u64>) -> bool {
+    let needs = needs_of(
+        (sent_on(Lane::Shared), PROMISED.load(Ordering::Acquire)),
+        need,
+        sent_on(Lane::Fed),
+    );
+    if needs == [0, 0] {
         return false;
     }
     let Some(copies) = QUEUE.get().and_then(Option::as_ref) else {
@@ -700,29 +959,76 @@ pub fn behind(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> bool {
     }
     let mut waited = WAITED.lock().unwrap_or_else(PoisonError::into_inner);
     let key = queue.as_raw().addr();
-    if !waited.iter().any(|&(queue, _)| queue == key) {
-        waited.push((key, 0));
-    }
-    let Some(told) = waited
-        .iter_mut()
-        .find(|(queue, _)| *queue == key)
-        .map(|(_, told)| told)
-    else {
+    let place = if let Some(place) = waited.iter().position(|&(queue, _)| queue == key) {
+        place
+    } else {
+        waited.push((key, [0, 0]));
+        waited.len() - 1
+    };
+    let Some((_, told)) = waited.get_mut(place) else {
         return false;
     };
-    if value <= *told {
+    let mut put = false;
+    let waits = to_wait(told, needs, |lane| unsafe {
+        copies.fence(lane).GetCompletedValue()
+    });
+    for (lane, wait) in [Lane::Shared, Lane::Fed].into_iter().zip(waits) {
+        let Some(value) = wait else {
+            continue;
+        };
+        if let Err(error) = unsafe { queue.Wait(copies.fence(lane), value) } {
+            crate::failure::fail(&format!(
+                "the host's queue could not be told to wait for the copy queue of bytes sent up: {error}"
+            ));
+        }
+        COUNTS[4].fetch_add(1, Ordering::Relaxed);
+        if lane == Lane::Fed {
+            COUNTS[FED_WAITS].fetch_add(1, Ordering::Relaxed);
+        }
+        put = true;
+    }
+    put
+}
+
+/// What lists queued now wait for of each lane, by [`Lane`]: of the shared
+/// lane the higher of the value signalled behind its last send and the
+/// last promised to a pass, `shared`; of the fed heap's lane the value of
+/// the pass the lists `need`, where one is given, else every pass of the
+/// lane so far, whose last signalled `fed`.
+fn needs_of(shared: (u64, u64), need: Option<u64>, fed: u64) -> [u64; 2] {
+    [shared.0.max(shared.1), need.unwrap_or(fed)]
+}
+
+/// Of each lane, by [`Lane`], the value a host's queue that was told
+/// `told` must now be told to wait for so it waits for `needs`: none where
+/// it was told as much of the lane already, or the lane's fence has passed
+/// it, as `passed` reads it, asked only where the queue was not told as
+/// much; `told` raised to each need either way.
+fn to_wait(told: &mut [u64; 2], needs: [u64; 2], passed: impl Fn(Lane) -> u64) -> [Option<u64>; 2] {
+    let mut waits = [None; 2];
+    for ((lane, value), wait) in [Lane::Shared, Lane::Fed]
+        .into_iter()
+        .zip(needs)
+        .zip(&mut waits)
+    {
+        if tell(told, lane, value) && passed(lane) < value {
+            *wait = Some(value);
+        }
+    }
+    waits
+}
+
+/// Whether a host's queue told, of each lane, the values `told` must be
+/// told to wait for `value` of `lane`: where it is above what the queue was
+/// told of that lane, which it then becomes.
+fn tell(told: &mut [u64; 2], lane: Lane, value: u64) -> bool {
+    let Some(at) = told.get_mut(lane as usize) else {
+        return false;
+    };
+    if value <= *at {
         return false;
     }
-    *told = value;
-    if unsafe { copies.fence.GetCompletedValue() } >= value {
-        return false;
-    }
-    if let Err(error) = unsafe { queue.Wait(&copies.fence, value) } {
-        crate::failure::fail(&format!(
-            "the host's queue could not be told to wait for the copy queue of bytes sent up: {error}"
-        ));
-    }
-    COUNTS[4].fetch_add(1, Ordering::Relaxed);
+    *at = value;
     true
 }
 
@@ -730,17 +1036,23 @@ pub fn behind(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> bool {
 /// run, reset, or a new one; the buffers held for sends that have run let
 /// go on the way. None where the device makes none.
 fn fresh_list(host: &Host) -> Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
-    let done = finished();
-    HELD.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .retain(|&(value, _)| value > done);
-    let kept = {
-        let mut lists = LISTS.lock().unwrap_or_else(PoisonError::into_inner);
-        lists
-            .iter()
-            .position(|&(value, ..)| value <= done)
-            .map(|place| lists.swap_remove(place))
-    };
+    let mut kept = None;
+    for lane in [Lane::Shared, Lane::Fed] {
+        let done = finished_on(lane);
+        let track = track(lane);
+        track
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|&(value, _)| value > done);
+        if kept.is_none() {
+            let mut lists = track.lists.lock().unwrap_or_else(PoisonError::into_inner);
+            kept = lists
+                .iter()
+                .position(|&(value, ..)| value <= done)
+                .map(|place| lists.swap_remove(place));
+        }
+    }
     if let Some((_, allocator, list)) = kept {
         let reset =
             unsafe { allocator.Reset() }.and_then(|()| unsafe { list.Reset(&allocator, None) });
@@ -875,13 +1187,58 @@ pub fn joins(copies: &[Shape]) -> Vec<(usize, u64)> {
     joined
 }
 
+/// The bucket of [`PROMISE_TIMES`] `micros` falls in: each microsecond to
+/// 4, then four a doubling, the last holding every time above.
+fn bucket(micros: u64) -> usize {
+    if micros < 4 {
+        return usize::try_from(micros).unwrap_or(0);
+    }
+    let power = u64::from(micros.ilog2());
+    let quarter = (micros >> (power - 2)) & 3;
+    usize::try_from(4 * (power - 1) + quarter)
+        .unwrap_or(BUCKETS - 1)
+        .min(BUCKETS - 1)
+}
+
+/// The microseconds the times of bucket `at` of [`PROMISE_TIMES`] reach up
+/// to.
+fn bucket_top(at: usize) -> u64 {
+    let at = u64::try_from(at).unwrap_or(u64::MAX);
+    if at < 4 {
+        return at + 1;
+    }
+    (5 + at % 4) << (at / 4 - 1)
+}
+
+/// The microseconds below which `percent` of the times counted in `times`
+/// lie, as the bucket reaching them bounds them; 0 where none is counted.
+fn percentile(times: &[u64; BUCKETS], percent: u64) -> u64 {
+    let total: u64 = times.iter().sum();
+    if total == 0 {
+        return 0;
+    }
+    let wanted = total.saturating_mul(percent).div_ceil(100);
+    let mut seen = 0;
+    for (at, &count) in times.iter().enumerate() {
+        seen += count;
+        if seen >= wanted {
+            return bucket_top(at);
+        }
+    }
+    bucket_top(BUCKETS - 1)
+}
+
 /// Tells what the copy queue sent in the last second, when it sent
 /// anything or was promised a pass: sends, copies, kibibytes, calls, the
-/// waits of the host's queue behind them, the copies joined to the one
+/// waits of the host's queues behind them, the copies joined to the one
 /// before them, the values promised to passes, the passes that signalled
 /// a promised value with nothing to send, and the milliseconds a frame of
-/// the second's `frames` sends and passes waited for the lock of sends;
-/// the passes promised a frame handed to Ravana's panels while one shows.
+/// the second's `frames` sends and passes waited for a lock of sends; of
+/// the fed heap's lane, the passes signalled, the promises asked for, the
+/// promised passes with nothing to send, the waits the host's queues were
+/// told while the fence was short of them, and the milliseconds from a
+/// promise to its pass's signal half and 99 in 100 stayed within; the
+/// passes promised a frame handed to Ravana's panels while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's passes and microseconds are far below 2^52"
@@ -897,18 +1254,28 @@ fn speak(frames: u64, _long: bool) {
         promised,
         owed_empty,
         sending_waited,
+        fed_passes,
+        fed_promised,
+        fed_owed_empty,
+        fed_waits,
     ] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
-    crate::output::overlay::promised_second(promised as f64 / frames.max(1) as f64);
-    if sends == 0 && promised == 0 {
+    let times: [u64; BUCKETS] = PROMISE_TIMES
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    crate::output::overlay::promised_second(
+        (promised + fed_promised) as f64 / frames.max(1) as f64,
+    );
+    if sends == 0 && promised == 0 && fed_promised == 0 {
         return;
     }
+    let ms = |micros: u64| format!("{:.2}", micros as f64 / 1_000.0);
     let sending_waited_ms = format!(
         "{:.2}",
         sending_waited as f64 / 1_000.0 / frames.max(1) as f64
     );
-    tracing::info!(target: "d3d12", sends, copies, kib = bytes >> 10, calls, waits, joined, promised, owed_empty, sending_waited_ms = %sending_waited_ms, "bytes sent up on the copy queue in the last second, the passes of sends promised to submissions (RAVANA_SENDS_ASIDE), and the milliseconds a frame sends waited for the lock of sends");
+    tracing::info!(target: "d3d12", sends, copies, kib = bytes >> 10, calls, waits, joined, promised, owed_empty, sending_waited_ms = %sending_waited_ms, fed_passes, fed_promised, fed_owed_empty, fed_waits, promise_p50_ms = %ms(percentile(&times, 50)), promise_p99_ms = %ms(percentile(&times, 99)), "bytes sent up on the copy queue in the last second, the passes of sends promised to submissions (RAVANA_SENDS_ASIDE), the milliseconds a frame sends waited for a lock of sends, and of the fed heap's lane of passes promised to submissions (RAVANA_FEED_PROMISED) the passes signalled, the promises asked for, the promised passes with nothing to send, the waits of the host's queues for it while short, and the milliseconds from a promise to its pass's signal at the half and at 99 in 100");
 }
 
 #[cfg(test)]

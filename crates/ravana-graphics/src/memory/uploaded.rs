@@ -1748,6 +1748,13 @@ pub fn ahead() {
 /// submission's send waits for one another thread has begun.
 static SEND_TURN: Mutex<()> = Mutex::new(());
 
+/// The turn of sends, held for a test that keeps the uploads' sends
+/// waiting for it.
+#[cfg(test)]
+pub(crate) fn turn_tested() -> std::sync::MutexGuard<'static, ()> {
+    SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Every upload waiting on `host` goes to the copy queue in the order cut
 /// once its bytes are in, the host's queue behind them, the pieces of
 /// arenas noted taken by that send and buffers of their own kept until it

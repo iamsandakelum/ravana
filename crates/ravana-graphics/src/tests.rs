@@ -113,6 +113,12 @@ pub(crate) fn in_own_process(name: &str) {
 /// [`in_own_process`], the process given the environment variables
 /// `variables` besides: for tests of switches read once a run.
 pub(crate) fn in_own_process_with(name: &str, variables: &[(&str, &str)]) {
+    in_own_process_told(name, variables);
+}
+
+/// [`in_own_process_with`]: what the test printed, for benches that run in
+/// a process of their own.
+pub(crate) fn in_own_process_told(name: &str, variables: &[(&str, &str)]) -> String {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([name, "--exact", "--test-threads=1", "--nocapture"])
         .env(OWN_PROCESS, name)
@@ -126,6 +132,7 @@ pub(crate) fn in_own_process_with(name: &str, variables: &[(&str, &str)]) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 /// Whether this process is the one [`in_own_process`] made to run the test

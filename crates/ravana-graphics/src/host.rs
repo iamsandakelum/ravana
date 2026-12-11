@@ -409,6 +409,20 @@ impl Host {
         after: Option<u64>,
         lists: &[Option<ID3D12CommandList>],
     ) {
+        self.queue_lists_needing((which, after), lists, None);
+    }
+
+    /// As [`Host::queue_lists_on`] on the queue `which` names, behind the
+    /// wait `after` gives, the lists waiting on the card for the pass of
+    /// the fed heap's lane of the copy queue of `need`, the one promised to
+    /// their submission, where one is given, rather than for every pass of
+    /// that lane so far (`RAVANA_FEED_PROMISED`).
+    pub fn queue_lists_needing(
+        &self,
+        (which, after): (HostQueue, Option<u64>),
+        lists: &[Option<ID3D12CommandList>],
+        need: Option<u64>,
+    ) {
         if crate::list::send::collect(which, after, lists) {
             return;
         }
@@ -421,7 +435,7 @@ impl Host {
             crate::list::beside::waited(crate::list::beside::Why::Own);
         }
         let queue = self.queue_on(which);
-        if crate::memory::copy_queue::behind(&self.device, queue) {
+        if crate::memory::copy_queue::behind_for(&self.device, queue, need) {
             between::waited(which, between::WAIT_COPY);
         }
         between::sending(queue, which, lists);
@@ -579,12 +593,15 @@ impl Host {
 
     /// Waits on `event` until the card has finished every submission up
     /// to the one numbered `value`, on whichever queue each went: for each
-    /// queue's fence at the highest of its numbers not above `value`;
+    /// queue's fence at the highest of its numbers not above `value`, a
+    /// pass of the fed heap's lane owed and not begun made first, as lists
+    /// may wait on the card for it, [`crate::memory::feed::settle`];
     /// whether it could wait.
     pub(crate) fn wait_for(&self, value: u64, event: &Event) -> bool {
         if self.finished() >= value {
             return true;
         }
+        crate::memory::feed::settle(self);
         let targets: Vec<(HostQueue, u64)> = if self.second.is_some() {
             let numbers = self.numbers.lock().unwrap_or_else(PoisonError::into_inner);
             [HostQueue::Main, HostQueue::Second]
@@ -639,9 +656,11 @@ impl Host {
     /// Runs `lists` on the main queue and waits for the card to finish them,
     /// and with a second queue every submission numbered before them on
     /// either queue, under the submission lock, behind every send of bytes
-    /// up on the copy queue so far: a submission with nothing in flight. One
-    /// the card took over 250 ms with is warned of, and a device lost
-    /// meanwhile ends the run.
+    /// up on the copy queue so far: a submission with nothing in flight. A
+    /// pass of the fed heap's lane owed and not begun is made before the
+    /// wait, as lists before them may wait on the card for it. One the card
+    /// took over 250 ms with is warned of, and a device lost meanwhile ends
+    /// the run.
     ///
     /// # Errors
     ///
@@ -665,6 +684,7 @@ impl Host {
             self.queue.Signal(&self.submit_fence, value)
         })?;
         SIGNALLED.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
+        crate::memory::feed::settle(self);
         if self.second.is_some() {
             if !self.wait_for(value, &self.submit_event) {
                 return Err(GraphicsError::Call {

@@ -26,6 +26,23 @@
 //! at most 1,024 copies or 4 MiB, so a submission's send never waits out a
 //! long one, and goes again at once where 256 copies or a mebibyte are
 //! left.
+//!
+//! After the fed heap's copies each pass sends the streamed buffers'
+//! allotments' copies whose bytes are in, in the order cut up to the first
+//! a thread is still taking, unless `RAVANA_ALLOTMENTS_EARLY=0`: never
+//! waiting for those bytes nor for the allotments' lock, it leaves what is
+//! not ready, or held, to the submission's send.
+//!
+//! With `RAVANA_FEED_PROMISED`, on unless 0, and `RAVANA_SENDS_ASIDE` off,
+//! the fed heap's passes go in a lane of the copy queue's own and a
+//! submission sent apart is promised the next, which wakes the sender for
+//! it (`super::feed::promised_for`); decided once as the sender starts,
+//! before its first pass, and never changed. With a pass owed, the
+//! sender's pass makes it before the buffer objects' uploads. A thread
+//! about to wait for the card leaves an owed pass to the sender where
+//! another thread has the fed heap's turn of sends, so a panic in the
+//! sender ends the run, as a promised pass it would have made may be
+//! waited for.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -51,6 +68,16 @@ static ASIDE: Flag = Flag::new("RAVANA_SENDS_ASIDE", Rule::OnlyIfOne);
 /// helper, rung by the cuts and holding nothing for the next submission,
 /// `RAVANA_SENDER_KEEPS_UP`, on unless 0.
 static KEEPS_UP: Flag = Flag::new("RAVANA_SENDER_KEEPS_UP", Rule::OnUnlessZero);
+
+/// Whether the fed heap's passes go in a lane of their own, promised to
+/// submissions: `RAVANA_FEED_PROMISED`, on unless 0.
+static FEED_PROMISED: Flag = Flag::new("RAVANA_FEED_PROMISED", Rule::OnUnlessZero);
+
+/// Whether the fed heap's passes go in the copy queue's lane of their own,
+/// promised to submissions: decided once, as the sender starts, and never
+/// changed, as upload memory noted taken by a value of a lane is free again
+/// only past that lane's fence.
+static PROMISED: OnceLock<bool> = OnceLock::new();
 
 /// The time between the sender's passes.
 const EVERY: Duration = Duration::from_millis(2);
@@ -88,19 +115,41 @@ fn wanted() -> bool {
     }
 }
 
-/// Starts the sender once, where it runs; nothing after the first call.
+/// Starts the sender once, where it runs, and decides whether the fed
+/// heap's passes are promised to submissions: where it started, with
+/// `RAVANA_FEED_PROMISED` on and `RAVANA_SENDS_ASIDE` off; nothing after
+/// the first call.
 pub fn start() {
     STARTED.get_or_init(|| {
         if !wanted() {
+            let _ = PROMISED.set(false);
             return false;
         }
         let started = std::thread::Builder::new()
             .name(String::from("ravana sender"))
             .spawn(run)
             .is_ok();
-        tracing::info!(target: "d3d12", started, every_ms = EVERY.as_millis(), aside = ASIDE.on(), keeps_up = KEEPS_UP.on(), "the fed heap's copies and the buffer objects' uploads go up as they come");
+        let promised = started && FEED_PROMISED.on() && !ASIDE.on();
+        let _ = PROMISED.set(promised);
+        tracing::info!(target: "d3d12", started, every_ms = EVERY.as_millis(), aside = ASIDE.on(), keeps_up = KEEPS_UP.on(), promised, "the fed heap's copies and the buffer objects' uploads go up as they come, the fed heap's in passes promised to submissions where promised (RAVANA_FEED_PROMISED)");
         started
     });
+}
+
+/// Whether the fed heap's passes go in the copy queue's lane of their own,
+/// promised to submissions, as decided when the sender started; not
+/// before.
+pub fn promised() -> bool {
+    PROMISED.get().copied().unwrap_or(false)
+}
+
+/// Decides for a test in a process of its own, before its first send,
+/// whether the fed heap's passes are promised to submissions, as the
+/// switches say, with no sender: the passes owed are made by the threads
+/// that wait for the card. What was decided, first or before.
+#[cfg(test)]
+pub(crate) fn decide_lane_tested() -> bool {
+    *PROMISED.get_or_init(|| FEED_PROMISED.on() && !ASIDE.on())
 }
 
 /// Whether the sender does all of the sending: started, with
@@ -147,14 +196,36 @@ pub fn promise(host: &Host) -> Option<u64> {
     value
 }
 
+/// Promises a submission on `host` the next pass of the fed heap's lane,
+/// which takes every copy cut before now, and wakes the sender for it: the
+/// value of the lane's fence the pass signals, the one owed while one is,
+/// none without a copy queue.
+pub fn promise_fed(host: &Host) -> Option<u64> {
+    let value = copy_queue::promise_fed(host);
+    *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    BELL.notify_one();
+    value
+}
+
+/// The sender's thread: once its start has decided whether the fed heap's
+/// passes are promised to submissions, [`serve`]; a panic in it ends the
+/// run, as a pass promised to a submission may be waited for.
+fn run() {
+    STARTED.wait();
+    if std::panic::catch_unwind(serve).is_err() {
+        crate::failure::fail("the sender of the fed heap's copies panicked");
+    }
+}
+
 /// The sender's loop: a pass every two milliseconds, or sooner when asked
 /// for one, while the host is there, ending once its device is lost. With
 /// `RAVANA_SENDS_ASIDE` on its passes do all of the sending from the
 /// first, before the submission that started it is told it runs. Where it
 /// keeps up with the cuts it is placed as a helper first, and the cuts ask
 /// for passes too, the buffer objects' uploads sent in those two
-/// milliseconds or more after the last that sent them.
-fn run() {
+/// milliseconds or more after the last that sent them; where the fed
+/// heap's passes are promised to submissions, the promises ask for passes.
+fn serve() {
     let aside = ASIDE.on();
     let keeps_up = KEEPS_UP.on();
     if keeps_up {
@@ -162,7 +233,7 @@ fn run() {
     }
     let mut objects_sent = Instant::now();
     loop {
-        rest(aside || keeps_up);
+        rest(aside || keeps_up || promised());
         let Some(host) = crate::host::made() else {
             continue;
         };
@@ -201,11 +272,14 @@ pub fn pass(host: &Host) {
     pass_as(host, aside(), true);
 }
 
-/// One pass on `host`: the buffer objects' uploads, where `objects`, and
-/// the fed heap's copies waiting now sent up on the copy queue, each
-/// memory's in its turn, and when it does all of the sending, `aside`, the
-/// uploads and the allotments' bytes too, in one pass of the copy queue's;
-/// timed, and counted when any sent anything.
+/// One pass on `host`: the buffer objects' uploads, where `objects`, the
+/// fed heap's copies waiting now and the allotments' copies whose bytes
+/// are in sent up on the copy queue, each memory's in its turn, the fed
+/// heap's first where a pass of their lane promised to a submission is
+/// owed, as that submission's lists may wait on the card for it while the
+/// objects' send waits for bytes or its turn; and when it does all of the
+/// sending, `aside`, the uploads and every allotments' copy too, in one
+/// pass of the copy queue's; timed, and counted when any sent anything.
 fn pass_as(host: &Host, aside: bool, objects: bool) {
     let began = Instant::now();
     let went = if aside {
@@ -218,9 +292,12 @@ fn pass_as(host: &Host, aside: bool, objects: bool) {
         });
         went
     } else {
+        let owed = copy_queue::owed_fed() != 0;
+        let fed_first = owed && super::feed::send_early(host);
         let objects = objects && super::uploaded::send_queued(host);
-        let fed = super::feed::send_early(host);
-        objects || fed
+        let fed = fed_first || (!owed && super::feed::send_early(host));
+        let allotted = super::allotted::send_early(host);
+        objects || fed || allotted
     };
     PASS_MICROS.fetch_add(
         u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),

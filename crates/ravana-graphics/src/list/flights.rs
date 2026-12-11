@@ -729,8 +729,10 @@ pub fn drain_for(why: Why) -> bool {
 /// asked first and again each time the relay or the lander has done
 /// something, spec 03 3.7 step 7's wait for landings: a submission goes on
 /// once the flights it reaches have landed, those after them left in the
-/// air. Nothing on the relay or with flights off. Whether it waited,
-/// counted for `why` with the time.
+/// air. Before each wait a pass of the fed heap's lane owed and not begun
+/// is made, as a flight's lists may wait on the card for it. Nothing on the
+/// relay or with flights off. Whether it waited, counted for `why` with the
+/// time.
 pub fn settle(why: Why, still: impl Fn() -> bool) -> bool {
     debug_assert!(
         !crate::queue::line::holds_line(),
@@ -753,6 +755,7 @@ pub fn settle(why: Why, still: impl Fn() -> bool) -> bool {
             break;
         }
         waited = true;
+        crate::memory::feed::settle_made();
         let mut line = line();
         while line.landings == seen && (!line.items.is_empty() || line.landing || !lander_idle()) {
             line = LANDED.wait(line).unwrap_or_else(PoisonError::into_inner);

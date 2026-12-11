@@ -25,7 +25,10 @@
 //! cuts reached when it prepared them, and the sender, before it waits
 //! for the record round, makes sure every copy cut before that is on the
 //! copy queue, sending what the early sends have not, so the lists it puts
-//! on the queue go behind them.
+//! on the queue go behind them. Where the fed heap's passes are promised
+//! to submissions (`RAVANA_FEED_PROMISED`), the line's thread notes the
+//! value of the pass the lists wait for instead, and the sender puts each
+//! call behind a wait on the card for exactly that pass.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -74,6 +77,10 @@ pub struct Collected {
     /// The number below which the fed heap's copies its lists may read
     /// were cut, which go on the copy queue ahead of them; 0 for none.
     fed: u64,
+    /// The value of the pass of the fed heap's lane its lists wait for on
+    /// the card, where its passes are promised to submissions; none
+    /// otherwise.
+    promised: Option<u64>,
 }
 
 /// One thing that would have gone on a queue.
@@ -131,7 +138,8 @@ impl Sending {
     /// they are not yet, its record round waited for, the slots that waited
     /// for textures made again and the held slots showing nothing whose
     /// copies its lead-ins fill made over them, the calls put on the queue
-    /// in order, the value signalled.
+    /// in order, each behind the pass of the fed heap's lane promised to it
+    /// where one was, the value signalled.
     fn send(self, host: &Host) {
         let device = host.device();
         for (slot, address, size) in self.collected.views {
@@ -155,7 +163,11 @@ impl Sending {
             match put {
                 Put::Lists(which, after, lists) => {
                     let own = self.value.saturating_sub(1);
-                    host.queue_lists_on(*which, Some(after.unwrap_or(own)), lists);
+                    host.queue_lists_needing(
+                        (*which, Some(after.unwrap_or(own))),
+                        lists,
+                        self.collected.promised,
+                    );
                 }
                 Put::Signal(which, value) => {
                     if let Err(error) = host.signal_value_on(*which, *value) {
@@ -281,6 +293,19 @@ pub fn collect_fed(needed: u64) -> bool {
     COLLECTED.with_borrow_mut(|collected| {
         collected.as_mut().is_some_and(|collected| {
             collected.fed = collected.fed.max(needed);
+            true
+        })
+    })
+}
+
+/// Notes for the submission this thread collects for that its lists wait
+/// on the card for the pass of the fed heap's lane of `value`, the highest
+/// noted for a submission prepared within it among them; whether this
+/// thread collects.
+pub fn collect_promised(value: u64) -> bool {
+    COLLECTED.with_borrow_mut(|collected| {
+        collected.as_mut().is_some_and(|collected| {
+            collected.promised = Some(collected.promised.unwrap_or(0).max(value));
             true
         })
     })
