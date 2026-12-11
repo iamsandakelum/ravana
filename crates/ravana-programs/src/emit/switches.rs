@@ -8,7 +8,7 @@
 use crate::dxil::Passes;
 use crate::dxil::container::Kind;
 use crate::emit::early_depth::early_depth_switch;
-use crate::lift::SeeThrough;
+use crate::lift::{SeeThrough, Steps};
 use crate::lower::options::{AmdForms, LowerSwitches, NodeTests};
 
 /// The AMD card's forms by the switch that leaves each out with `0`.
@@ -170,8 +170,9 @@ impl LoopLimit {
 /// opaque hang the card taking every triangle as opaque unless
 /// `RAVANA_RT_OPAQUE` is `0`, the walks with a body of those of them
 /// `RAVANA_RT_SEE_THROUGH` lists skipping the triangles not opaque
-/// instead. The loop limit keeps its default, as only a diagnostics build
-/// reads it.
+/// instead and those of them `RAVANA_RT_STEPS` lists stepping through
+/// their candidates. The loop limit keeps its default, as only a
+/// diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
@@ -223,6 +224,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
             }),
         opaque_rays: read("RAVANA_RT_OPAQUE").as_deref() != Some("0"),
         see_through: SeeThrough::parse(read("RAVANA_RT_SEE_THROUGH").as_deref()),
+        steps: Steps::parse(read("RAVANA_RT_STEPS").as_deref()),
         node_tests: if one("RAVANA_BVH_BUILDER")
             || read("RAVANA_NODES_MISS").as_deref() == Some("0")
         {
@@ -522,8 +524,9 @@ fn number(text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GroupSync, LadderSwitches, LoopLimit, LoopsWave, Optimisation, SeeThrough, WaveForms,
-        WaveLocal, WaveWide, host_float, host_wave, ladder_switches, lower_switches, rdna_float,
+        GroupSync, LadderSwitches, LoopLimit, LoopsWave, Optimisation, SeeThrough, Steps,
+        WaveForms, WaveLocal, WaveWide, host_float, host_wave, ladder_switches, lower_switches,
+        rdna_float,
     };
     use crate::dxil::Passes;
     use crate::dxil::container::Kind;
@@ -640,9 +643,9 @@ mod tests {
     /// atomics of loops, the first-lane reads of values alike in every
     /// lane, the claimed console thread numbers, folded dispatches and the
     /// first thread's LDS set-up on but at 0; node tests missed unless the
-    /// structure builder runs or their switch is 0; the see-through walks
-    /// of the default programs unset, of the programs listed when set and
-    /// of none at 0; nothing set gives the defaults.
+    /// structure builder runs or their switch is 0; the see-through and the
+    /// stepped walks of the default programs unset, of the programs listed
+    /// when set and of none at 0; nothing set gives the defaults.
     #[test]
     fn reads_the_lowering_switches() {
         let none = lower_switches(|_| None);
@@ -694,6 +697,13 @@ mod tests {
             (name == "RAVANA_RT_SEE_THROUGH").then(|| format!("{reflections:016x}"))
         });
         assert_eq!(listed.see_through, SeeThrough::of([reflections]));
+        assert_eq!(none.steps, Steps::default());
+        assert_eq!(off.steps, Steps::NONE);
+        let probes = 0x3592_426e_3e91_42d8;
+        let stepped =
+            lower_switches(|name| (name == "RAVANA_RT_STEPS").then(|| format!("{probes:016x}")));
+        assert_eq!(stepped.steps, Steps::of([probes]));
+        assert_eq!(stepped.see_through, SeeThrough::default());
     }
 
     /// The ladder's switches read by name: nothing set gives the defaults;

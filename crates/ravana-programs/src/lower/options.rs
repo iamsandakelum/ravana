@@ -3,7 +3,7 @@
 //! the driver lowers a console wave of 64 lanes in.
 
 use crate::emit::switches::{GroupSync, LoopLimit, Optimisation};
-use crate::lift::SeeThrough;
+use crate::lift::{SeeThrough, Steps};
 use crate::native::ColourExports;
 
 /// The float forms a host's own operations can stand for, one bit each.
@@ -85,10 +85,10 @@ pub struct HostFacts {
     pub amd: bool,
     /// Whether a program reports its events at its place in the raw view
     /// at [`crate::emit::binding::events_slot`] of the null slot: each lane
-    /// cut off at a loop's limit, and each meeting of a console wave's
-    /// halves that one host wave gives up waiting for the other; never in
-    /// a pixel program whose depth test does not come before it. Off, a
-    /// program carries none of it.
+    /// cut off at a loop's limit, each meeting of a console wave's halves
+    /// that one host wave gives up waiting for the other, and each stepped
+    /// walk capped; never in a pixel program whose depth test does not come
+    /// before it. Off, a program carries none of it.
     pub events: bool,
 }
 
@@ -301,6 +301,11 @@ pub struct LowerSwitches {
     /// triangles not opaque instead, so see-through surfaces stop none
     /// of their rays.
     pub see_through: SeeThrough,
+    /// The programs among those whose walks with a body that take every
+    /// triangle as not opaque step through their candidates instead,
+    /// nearest first, an opaque query a step, so their bodies decide as on
+    /// the console.
+    pub steps: Steps,
     /// What the title's ray-tracing node tests find: missed while its
     /// structure builder does not run, as its structures are then never
     /// built, a program of shadow rays meeting a stand-in occluder.
@@ -345,6 +350,7 @@ impl Default for LowerSwitches {
             colour_exports: ColourExports::default(),
             opaque_rays: true,
             see_through: SeeThrough::default(),
+            steps: Steps::default(),
             node_tests: NodeTests::Missed,
             amd: AmdForms::ALL,
         }

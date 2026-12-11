@@ -1,18 +1,23 @@
 //! The events translated programs report, `RAVANA_SHADER_EVENTS=1`, off by
 //! default: each lane a program cut off at a loop's limit, which then
-//! returns and loses what it would have stored after the loop, and each
+//! returns and loses what it would have stored after the loop, each
 //! meeting of a console wave's halves that one host wave gave up waiting
-//! for the other. The translations are told to report them
+//! for the other, and each stepped walk that showed its body as many
+//! candidates as it may and took the nearest triangle whatever it was
+//! (`RAVANA_RT_STEPS`). The translations are told to report them
 //! (`HostFacts::events`), so turning the switch on translates every program
 //! again. Each program adds its events at its place in a raw view that the
 //! view heaps keep two below their null slot, over a buffer the processor
-//! reads. A line a second tells the lanes cut off and the meetings given up
-//! in the second, and the programs with the most, by short hash.
+//! reads. A line a second tells the lanes cut off, the meetings given up
+//! and the walks capped in the second, and the programs with the most, by
+//! short hash.
 
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
-use ravana_programs::emit::binding::{CUT_OFF, EVENT_BYTES, EVENT_KEY, EVENTS, GIVEN_UP};
+use ravana_programs::emit::binding::{
+    CUT_OFF, EVENT_BYTES, EVENT_KEY, EVENTS, GIVEN_UP, STEPS_CAPPED,
+};
 use windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE;
 
 use super::tallies;
@@ -56,36 +61,37 @@ pub fn events_view(host: &Host, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 /// The events each program reported since `seen`, the events' dwords at
 /// the last look, from `events`, their dwords now: by the program's short
-/// hash, the lanes cut off at a loop's limit and the meetings given up,
-/// for each place whose counts moved, wrapping past 2^32, most first;
-/// `seen` takes the dwords now.
-pub fn moved(events: &[u32], seen: &mut Vec<u32>) -> Vec<(u64, [u64; 2])> {
-    let dwords = usize::try_from(EVENT_BYTES / 4).unwrap_or(4);
-    let [cut_off, given_up, key] =
-        [CUT_OFF, GIVEN_UP, EVENT_KEY].map(|byte| usize::try_from(byte / 4).unwrap_or(0));
+/// hash, the lanes cut off at a loop's limit, the meetings given up and
+/// the stepped walks capped, for each place whose counts moved, wrapping
+/// past 2^32, most first; `seen` takes the dwords now.
+pub fn moved(events: &[u32], seen: &mut Vec<u32>) -> Vec<(u64, [u64; 3])> {
+    let dwords = usize::try_from(EVENT_BYTES / 4).unwrap_or(8);
+    let [cut_off, given_up, capped, key] = [CUT_OFF, GIVEN_UP, STEPS_CAPPED, EVENT_KEY]
+        .map(|byte| usize::try_from(byte / 4).unwrap_or(0));
     let read = |words: &[u32], at: usize| words.get(at).copied().unwrap_or(0);
     let mut programs = Vec::new();
     for (place, entry) in events.chunks_exact(dwords).enumerate() {
         let at = place * dwords;
-        let lanes = read(entry, cut_off).wrapping_sub(read(seen, at + cut_off));
-        let meetings = read(entry, given_up).wrapping_sub(read(seen, at + given_up));
-        if lanes == 0 && meetings == 0 {
+        let counts = [cut_off, given_up, capped]
+            .map(|count| u64::from(read(entry, count).wrapping_sub(read(seen, at + count))));
+        if counts == [0; 3] {
             continue;
         }
         let program = u64::from(read(entry, key)) | u64::from(read(entry, key + 1)) << 32;
-        programs.push((program, [u64::from(lanes), u64::from(meetings)]));
+        programs.push((program, counts));
     }
-    programs.sort_unstable_by_key(|&(program, [lanes, meetings])| {
-        (std::cmp::Reverse(lanes + meetings), program)
+    programs.sort_unstable_by_key(|&(program, counts)| {
+        (std::cmp::Reverse(counts.iter().sum::<u64>()), program)
     });
     seen.clear();
     seen.extend_from_slice(events);
     programs
 }
 
-/// Says, once a meter second with any, the lanes cut off at a loop's limit
-/// and the meetings given up in the second, and the programs with the
-/// most, by short hash, lanes then meetings.
+/// Says, once a meter second with any, the lanes cut off at a loop's
+/// limit, the meetings given up and the stepped walks capped in the
+/// second, and the programs with the most, by short hash, lanes, meetings
+/// then walks.
 fn speak(_frames: u64, _long: bool) {
     let Some(now) = tallies::now(&EVENTS_BUFFER, EVENTS * EVENT_BYTES) else {
         return;
@@ -94,21 +100,19 @@ fn speak(_frames: u64, _long: bool) {
         &now,
         &mut SEEN.lock().unwrap_or_else(PoisonError::into_inner),
     );
-    let [lanes, meetings] = programs
-        .iter()
-        .fold([0, 0], |[lanes, meetings], &(_, [cut, given])| {
-            [lanes + cut, meetings + given]
-        });
-    if lanes + meetings == 0 {
+    let [lanes, meetings, capped] = programs.iter().fold([0; 3], |sums, (_, counts)| {
+        std::array::from_fn(|at| sums[at] + counts[at])
+    });
+    if lanes + meetings + capped == 0 {
         return;
     }
     let named = programs
         .iter()
         .take(NAMED)
-        .map(|&(program, [cut, given])| format!("{program:016x} {cut}/{given}"))
+        .map(|&(program, [cut, given, walks])| format!("{program:016x} {cut}/{given}/{walks}"))
         .collect::<Vec<String>>()
         .join(", ");
-    tracing::info!(target: "d3d12", lanes_cut_off = lanes, meetings_given_up = meetings, programs = named, "translated programs' events in the last second: lanes cut off at a loop's limit, which return and lose their later stores, and meetings of a console wave's halves given up; by program, most first, lanes/meetings (RAVANA_SHADER_EVENTS)");
+    tracing::info!(target: "d3d12", lanes_cut_off = lanes, meetings_given_up = meetings, walks_capped = capped, programs = named, "translated programs' events in the last second: lanes cut off at a loop's limit, which return and lose their later stores, meetings of a console wave's halves given up, and stepped walks that showed their bodies as many candidates as they may and took the nearest triangle whatever it was (RAVANA_RT_STEPS); by program, most first, lanes/meetings/walks (RAVANA_SHADER_EVENTS)");
 }
 
 #[cfg(test)]
@@ -120,27 +124,28 @@ mod tests {
     /// move gives nothing, and the look is kept for the next.
     #[test]
     fn tells_what_moved_by_program() {
-        let mut now = vec![0; 12];
-        now[..4].copy_from_slice(&[3, 0, 0xAB, 0x12]);
-        now[4..8].copy_from_slice(&[0, 1, 0xCD, 0]);
+        let mut now = vec![0; 24];
+        now[..5].copy_from_slice(&[3, 0, 0xAB, 0x12, 0]);
+        now[8..13].copy_from_slice(&[0, 1, 0xCD, 0, 0]);
         let mut seen = Vec::new();
         assert_eq!(
             moved(&now, &mut seen),
-            [(0x12_0000_00AB, [3, 0]), (0xCD, [0, 1])]
+            [(0x12_0000_00AB, [3, 0, 0]), (0xCD, [0, 1, 0])]
         );
         assert_eq!(seen, now);
         now[0] = 4;
-        now[9] = 2;
-        now[10] = 0xEF;
+        now[17] = 2;
+        now[18] = 0xEF;
+        now[20] = 5;
         assert_eq!(
             moved(&now, &mut seen),
-            [(0xEF, [0, 2]), (0x12_0000_00AB, [1, 0])]
+            [(0xEF, [0, 2, 5]), (0x12_0000_00AB, [1, 0, 0])]
         );
         assert_eq!(moved(&now, &mut seen), []);
         now[0] = 1;
         assert_eq!(
             moved(&now, &mut seen),
-            [(0x12_0000_00AB, [u64::from(1_u32.wrapping_sub(4)), 0])]
+            [(0x12_0000_00AB, [u64::from(1_u32.wrapping_sub(4)), 0, 0])]
         );
     }
 }

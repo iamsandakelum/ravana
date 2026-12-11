@@ -2,12 +2,12 @@
 
 use super::checks::meanings;
 use super::query::{LANE_VIEW, QueryOp, Step};
-use super::table::{OPAQUE, ROOTED, SEE_THROUGH, TABLE};
+use super::table::{OPAQUE, ROOTED, SEE_THROUGH, STEPS, TABLE};
 use super::{
     CULL_BACK_FACING_TRIANGLES, CULL_FRONT_FACING_TRIANGLES, CULL_NON_OPAQUE, FORCE_NON_OPAQUE,
-    FORCE_OPAQUE, Lift, Lifted, Meaning, OPACITY, SKIP_PROCEDURAL_PRIMITIVES, STRUCTURE_VIEWS,
-    SeeThrough, key, keys, listed, made_flags, pair_view, program_views, query_flags, vector,
-    view_slot, walk,
+    FORCE_OPAQUE, Lift, Lifted, Meaning, OPACITY, SKIP_PROCEDURAL_PRIMITIVES, STEP,
+    STRUCTURE_VIEWS, SeeThrough, Steps, first_ordinal, key, keys, listed, made_flags, pair_view,
+    program_views, query_flags, step_flags, stepped, vector, view_slot, walk,
 };
 use crate::emit::switches::{LadderSwitches, host_float};
 use crate::emit::translate::{Options, translate_lifted};
@@ -95,6 +95,7 @@ fn query_steps_read_back() {
         spare: 64,
         fields: 70,
         target: 0,
+        stepped: false,
     };
     let op = step.op(0x438, false);
     assert_eq!(QueryOp::of(&op), Some(step));
@@ -175,6 +176,7 @@ fn copied_rays_are_read_from_their_scalars() {
         spare: 96,
         fields: 102,
         target: 0,
+        stepped: false,
     };
     let op = step.op(held.entry, false);
     let read = |register: Register| op.reads.iter().any(|&(read, _)| read == register);
@@ -207,6 +209,7 @@ fn candidate_steps_write_body_scalars() {
         spare: 96,
         fields: 102,
         target: 0,
+        stepped: false,
     };
     let op = step.op(body.c, false);
     for &(sgpr, _) in body.scalars {
@@ -426,6 +429,7 @@ fn whole_queries_fill_the_fields_their_loads_read() {
         spare: 64,
         fields: 70,
         target: 0,
+        stepped: false,
     };
     let (reads, writes) = step.effects(false);
     let held = walk(loaded).unwrap();
@@ -481,6 +485,7 @@ fn lane_flags_are_read_with_the_ray() {
                     spare: 64,
                     fields: 70,
                     target: 0,
+                    stepped: false,
                 };
                 assert!(step.operand_reads(false).contains(&vector(vgpr)));
             } else {
@@ -512,6 +517,7 @@ fn candidate_steps_write_the_face_and_winding() {
         spare: 64,
         fields: 70,
         target: 0,
+        stepped: false,
     };
     let (_, writes) = step.effects(false);
     for &(register, meaning) in body.candidates {
@@ -525,4 +531,186 @@ fn candidate_steps_write_the_face_and_winding() {
         }
     }
     assert!(meanings(held).is_ok());
+}
+
+/// With the opaque switch on and the default programs, the walks with a
+/// body that take every triangle as not opaque of the four programs the
+/// steps switch holds step through their candidates, twenty in all, each
+/// of the 64-bit form, its lanes naming no flags of their own, and traced
+/// with every triangle opaque and no other flag; none with the switch
+/// holding none, with the opaque switch off, or for a program the
+/// see-through switch holds, whose walks skip triangles not opaque
+/// instead. The grid gather, named by the steps switch, steps
+/// through its walks of every triangle only once the see-through switch
+/// lets it go.
+#[test]
+fn stepped_walks_are_the_gathers_walks_of_every_triangle() {
+    let held = Steps::default();
+    let (mut ordinal, mut stepping) = (0_u32, 0);
+    for listed in TABLE {
+        for walked in listed.walks {
+            let steps = stepped(ordinal, true, SeeThrough::default(), held);
+            let wanted = STEPS.contains(&listed.key)
+                && walked.body.is_some()
+                && walked.flags & FORCE_NON_OPAQUE != 0;
+            assert_eq!(steps, wanted, "{:016x}, ordinal {ordinal}", listed.key);
+            if steps {
+                stepping += 1;
+                assert!(walked.bottom.is_none() && walked.lane_flags.is_none());
+                assert_eq!(step_flags(walked.flags), FORCE_OPAQUE);
+                assert!(d3d12_takes(step_flags(walked.flags)));
+            }
+            assert!(!stepped(ordinal, false, SeeThrough::default(), held));
+            assert!(!stepped(ordinal, true, SeeThrough::default(), Steps::NONE));
+            let seen_through = SeeThrough::of(STEPS.iter().copied());
+            assert!(!stepped(ordinal, true, seen_through, held));
+            ordinal += 1;
+        }
+    }
+    assert_eq!(stepping, 20);
+    let grid = 0x36f0_4a4e_d0ad_1d9b;
+    let walks = TABLE
+        .iter()
+        .find(|listed| listed.key == grid)
+        .unwrap()
+        .walks;
+    for (place, walked) in (first_ordinal(grid)..).zip(walks) {
+        assert!(!stepped(
+            place,
+            true,
+            SeeThrough::default(),
+            Steps::of([grid])
+        ));
+        assert_eq!(
+            stepped(place, true, SeeThrough::NONE, Steps::of([grid])),
+            walked.flags & FORCE_NON_OPAQUE != 0
+        );
+    }
+}
+
+/// A stepped walk's steps read back with their mark, which an unstepped
+/// step's dwords never hold; its trace, head and commit read and write its
+/// step word, among its spares past the committed fields and their view,
+/// besides what an unstepped step does, and its other steps do as an
+/// unstepped walk's.
+#[test]
+fn stepped_steps_keep_a_step_word() {
+    let ordinal = first_ordinal(0x3592_426e_3e91_42d8);
+    let steps = [
+        Step::Init,
+        Step::Trace,
+        Step::Proceed,
+        Step::Candidate,
+        Step::Commit,
+        Step::Committed,
+    ];
+    for step in steps {
+        let plain = QueryOp {
+            step,
+            walk: ordinal,
+            spare: 64,
+            fields: 70,
+            target: 0,
+            stepped: false,
+        };
+        let marked = QueryOp {
+            stepped: true,
+            ..plain
+        };
+        assert_eq!(QueryOp::of(&marked.op(0x1494, false)), Some(marked));
+        let op = plain.op(0x1494, false);
+        assert_eq!(QueryOp::of(&op), Some(plain));
+        assert_eq!(op.machine.words()[4] >> 24, 0);
+        let word = marked.step_word();
+        assert_eq!(word, vector(64 + STEP));
+        let (reads, writes) = plain.effects(false);
+        let (marked_reads, marked_writes) = marked.effects(false);
+        if matches!(step, Step::Trace | Step::Proceed | Step::Commit) {
+            assert_eq!(marked_writes, [writes, vec![word]].concat(), "{step:?}");
+            assert!(marked_reads.contains(&word), "{step:?}");
+            let others: Vec<Register> = marked_reads
+                .into_iter()
+                .filter(|&read| read != word)
+                .collect();
+            assert_eq!(others, reads, "{step:?}");
+        } else {
+            assert_eq!((marked_reads, marked_writes), (reads, writes), "{step:?}");
+        }
+    }
+}
+
+/// The steps switch unset holds its default programs, all on the opaque
+/// list; set, the programs of that list whose keys it names, 16 hex
+/// digits each, commas between, case and spaces around each aside, other
+/// words and the keys of programs off that list left out, so `0` holds
+/// none.
+#[test]
+fn steps_read_program_keys() {
+    assert_eq!(Steps::parse(None), Steps::default());
+    for key in OPAQUE {
+        assert_eq!(
+            Steps::default().holds(*key),
+            STEPS.contains(key),
+            "{key:016x}"
+        );
+    }
+    for key in STEPS {
+        assert!(OPAQUE.contains(key), "{key:016x}");
+    }
+    for text in ["0", "", "none", "3592426e3e91", "f607780aa8e502d0"] {
+        assert_eq!(Steps::parse(Some(text)), Steps::NONE, "{text}");
+    }
+    let named = Steps::parse(Some(" 3592426E3E9142D8 ,f607780aa8e502d0,other"));
+    assert_eq!(named, Steps::of([0x3592_426e_3e91_42d8]));
+    assert!(!named.holds(0xb58e_b3ca_6ee4_6427));
+}
+
+/// The programs the steps switch holds by default, read from the game's
+/// archive and translated for a card of 32-lane waves, lift every walk and
+/// lower to programs the validator takes with the switch's default and at
+/// `0`, the two differing; the reflections' V-buffer, which it does not
+/// hold, lowers to the same bytes either way. Skipped without
+/// `RAVANA_GAME_DIR`.
+#[test]
+fn stepped_programs_lift_and_validate() {
+    let Some(archive) = crate::pack::tests::game_archive() else {
+        return;
+    };
+    let unheld = 0x6d7f_e774_5ab9_c6d8;
+    let found: std::collections::BTreeMap<u64, Vec<u8>> = crate::archive::records(&archive)
+        .filter_map(|record| record.unpack().ok())
+        .map(|data| (key(&data), data))
+        .filter(|(short, _)| STEPS.contains(short) || *short == unheld)
+        .collect();
+    assert_eq!(found.len(), STEPS.len() + 1);
+    let host = HostFacts {
+        float_forms: host_float(None),
+        widest_wave: 32,
+        ..HostFacts::default()
+    };
+    for (short, data) in found {
+        let walks = TABLE
+            .iter()
+            .find(|entry| entry.key == short)
+            .map(|entry| u32::try_from(entry.walks.len()).unwrap());
+        let made = |steps| {
+            let options = Options {
+                host,
+                switches: LowerSwitches {
+                    steps,
+                    ..LowerSwitches::default()
+                },
+                ladder: LadderSwitches::default(),
+            };
+            let program = translate_lifted(&data, &options, Lift::On).0.unwrap();
+            assert_eq!(program.lift, walks.map(Lifted::Walks), "{short:016x}");
+            crate::dxil::tests::signed(&program.finished.container)
+        };
+        let (on, off) = (made(Steps::default()), made(Steps::NONE));
+        if short == unheld {
+            assert_eq!(on, off, "{short:016x}");
+        } else {
+            assert_ne!(on, off, "{short:016x}");
+        }
+    }
 }

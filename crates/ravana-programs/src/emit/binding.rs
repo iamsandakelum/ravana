@@ -129,9 +129,10 @@ pub const fn report_slot(null_slot: u32) -> u32 {
 pub const EVENTS: u32 = 4096;
 
 /// The bytes of a program's events: the lanes cut off at a loop's limit,
-/// the meetings of a console wave's halves given up, and the program's
-/// key, its short hash, low dword then high.
-pub const EVENT_BYTES: u32 = 16;
+/// the meetings of a console wave's halves given up, the program's key,
+/// its short hash, low dword then high, and the stepped walks capped,
+/// three dwords left 0 after them.
+pub const EVENT_BYTES: u32 = 32;
 
 /// The byte of a program's events that counts the lanes cut off at a
 /// loop's limit.
@@ -142,6 +143,11 @@ pub const GIVEN_UP: u32 = 4;
 
 /// The byte of a program's events where its key begins.
 pub const EVENT_KEY: u32 = 8;
+
+/// The byte of a program's events that counts the stepped walks that
+/// showed their bodies as many candidates as they may and took the nearest
+/// triangle whatever it was.
+pub const STEPS_CAPPED: u32 = 16;
 
 /// The view heap slot of the raw view the programs' events land in: two
 /// below the null slot, which the host's view heaps keep out of their

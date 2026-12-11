@@ -5,7 +5,7 @@
 //! lowering makes it; a VGPR it writes is read too, for the lanes that keep
 //! it.
 
-use super::{CANDIDATE_FIELDS, FIELD_REGISTERS, PROCEED, SPARES, Walk, unique, vector, walk};
+use super::{CANDIDATE_FIELDS, FIELD_REGISTERS, PROCEED, SPARES, STEP, Walk, unique, vector, walk};
 use crate::front::ir::{Op, Value};
 use crate::isa::effects::Register;
 use crate::isa::fields::{EXEC, Fields};
@@ -46,16 +46,20 @@ pub(crate) enum Step {
     /// 0 in every lane.
     Init,
     /// A walk with a body, at E: the query made and the ray traced in the
-    /// lanes that run it whose ray is valid; writes nothing.
+    /// lanes that run it whose ray is valid; writes nothing but, for a
+    /// stepped walk, its step word, 0.
     Trace,
     /// At the loop's head: the proceed flag 1 where the query has a
-    /// candidate, only in lanes that traced, else 0, in every lane.
+    /// candidate, only in lanes that traced, else 0, in every lane; for a
+    /// stepped walk, the next opaque query's hit the candidate, its step
+    /// word counting the candidates shown.
     Proceed,
     /// On the edge into the body: the candidate registers and the
-    /// candidate's field registers.
+    /// candidate's field registers, for a stepped walk of its query's hit.
     Candidate,
     /// At J: the candidate committed where the decision register holds a
-    /// commit value, in J's lanes.
+    /// commit value, in J's lanes; for a stepped walk, whose query holds
+    /// the candidate as its hit, its step word saying it has ended.
     Commit,
     /// On the edge out to X: the committed outputs and field registers.
     Committed,
@@ -80,6 +84,10 @@ const STEPS: [Step; 8] = [
     Step::Field,
 ];
 
+/// The bit of a query step's last dword's top byte marking a step of a
+/// walk that steps through its candidates.
+const STEPPED: u32 = 1 << 24;
+
 /// A query step of the walk of ordinal `walk`, with the first of its
 /// spare registers and the first committed field register it writes (its
 /// own, or for the second walk of a pair the first walk's); a field step
@@ -99,6 +107,10 @@ pub(crate) struct QueryOp {
     pub(crate) fields: u8,
     /// For a field step, the first VGPR it writes.
     pub(crate) target: u8,
+    /// Whether its walk steps through its candidates, each step an opaque
+    /// query whose hit is the candidate, with a step word among its spares
+    /// ([`super::stepped`]).
+    pub(crate) stepped: bool,
 }
 
 impl QueryOp {
@@ -122,6 +134,7 @@ impl QueryOp {
             spare,
             fields,
             target,
+            stepped: words[4] & STEPPED != 0,
         })
     }
 
@@ -143,7 +156,8 @@ impl QueryOp {
                 self.walk,
                 u32::from(self.spare)
                     | (u32::from(self.fields) << 8)
-                    | (u32::from(self.target) << 16),
+                    | (u32::from(self.target) << 16)
+                    | if self.stepped { STEPPED } else { 0 },
             ],
             len: u8::try_from(LONGEST).unwrap_or(0),
         }
@@ -197,6 +211,11 @@ impl QueryOp {
         vector(self.fields + VIEW)
     }
 
+    /// The step word of a walk that steps through its candidates.
+    pub(crate) fn step_word(self) -> Register {
+        vector(self.spare + STEP)
+    }
+
     /// Its spare registers: the proceed flag and the candidate's fields,
     /// then the committed hit's.
     pub(crate) fn spares(self) -> Vec<Register> {
@@ -242,11 +261,20 @@ impl QueryOp {
         let and = |written: &[Register]| -> Vec<Register> {
             operands.iter().chain(written).copied().collect()
         };
+        let stepping = if self.stepped {
+            vec![self.step_word()]
+        } else {
+            Vec::new()
+        };
         let (reads, writes) = match self.step {
             Step::Query => (and(&queried), queried),
             Step::Init => (Vec::new(), self.spares()),
-            Step::Trace | Step::Commit => (operands.clone(), Vec::new()),
-            Step::Proceed => (and(&[self.proceed()]), vec![self.proceed()]),
+            Step::Trace | Step::Commit => (and(&stepping), stepping),
+            Step::Proceed => {
+                let written: Vec<Register> =
+                    std::iter::once(self.proceed()).chain(stepping).collect();
+                (and(&written), written)
+            }
             Step::Candidate => {
                 let scalars = walk.body.iter().flat_map(|body| {
                     body.scalars
@@ -275,6 +303,7 @@ impl QueryOp {
             spare: first,
             fields: code,
             target,
+            stepped: false,
         }
     }
 

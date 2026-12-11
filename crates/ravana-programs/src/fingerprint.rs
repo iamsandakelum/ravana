@@ -101,7 +101,7 @@ mod tests {
     use super::source::{TestModules, outside_tests};
     use super::{Hash128, fingerprint_with, switch_names};
     use crate::emit::translate::Options;
-    use crate::lift::SeeThrough;
+    use crate::lift::{SeeThrough, Steps};
     use crate::lower::options::NodeTests;
     use crate::native::ColourExport;
 
@@ -219,6 +219,8 @@ mod tests {
         nodes.switches.node_tests = NodeTests::Read;
         let mut see_through = options;
         see_through.switches.see_through = SeeThrough::NONE;
+        let mut steps = options;
+        steps.switches.steps = Steps::NONE;
         for (label, changed) in [
             ("widest wave", host),
             ("float forms", floats),
@@ -233,6 +235,7 @@ mod tests {
             ("colour exports", exports),
             ("node tests", nodes),
             ("see-through walks", see_through),
+            ("stepped walks", steps),
         ] {
             assert_ne!(fingerprint_with(&changed, unset), plain, "{label}");
         }

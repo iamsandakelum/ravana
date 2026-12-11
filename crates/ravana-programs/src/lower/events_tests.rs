@@ -103,19 +103,17 @@ fn lanes_cut_off_at_the_limit_are_counted() {
             let reported = held.last().unwrap();
             let cut_off = usize::try_from(CUT_OFF / 4).unwrap();
             let key_at = usize::try_from(EVENT_KEY / 4).unwrap();
-            let wanted = if events {
-                let mut wanted = [0; 4];
+            let mut wanted = [0; (EVENT_BYTES / 4) as usize];
+            if events {
                 wanted[cut_off] = LANES;
                 wanted[key_at] = key[0];
                 wanted[key_at + 1] = key[1];
-                wanted
-            } else {
-                [0; 4]
-            };
-            assert_eq!(&reported[place..place + 4], &wanted, "events {events}");
+            }
+            let end = place + wanted.len();
+            assert_eq!(&reported[place..end], &wanted, "events {events}");
             let untouched = reported[..place]
                 .iter()
-                .chain(&reported[place + 4..])
+                .chain(&reported[end..])
                 .all(|&dword| dword == 0);
             assert!(untouched, "events {events}");
         }
