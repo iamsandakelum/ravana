@@ -6,7 +6,8 @@
 //! table's moves named and, with their check, the changes found that no
 //! event named, the first 32 said; then the milliseconds asking lists for
 //! what the passes in the call found, the slots looked at by what their
-//! views read, and the passes whose check of quiet passes found what they
+//! views read, the slots made over quiet copies left unnamed to the passes
+//! and named, and the passes whose check of quiet passes found what they
 //! ask differ.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -183,9 +184,10 @@ fn nanos(span: std::time::Duration) -> u64 {
 /// a frame, the changes no event named and the moves of the memory table's
 /// answers over all memory in the second; the milliseconds a frame asking
 /// lists for what the passes in the call found, the slots looked at a
-/// frame by what their views read, and the passes in the second whose
-/// check found what they ask differ; the whole, the slots and the moves
-/// over all memory handed to Ravana's panels too while one shows.
+/// frame by what their views read, the slots made over quiet copies a
+/// frame left unnamed and named, and the passes in the second whose check
+/// found what they ask differ; the whole, the slots and the moves over all
+/// memory handed to Ravana's panels too while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and nanoseconds are far below 2^52"
@@ -211,7 +213,7 @@ fn speak(frames: u64, _long: bool) {
     let [named, unheard] = EVENTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
-    let differed = super::quiet::taken();
+    let [unnamed, named_quiet, differed] = super::quiet::taken();
     let everywhere = crate::memory::table::moves_everywhere();
     crate::output::overlay::passes_second(
         whole as f64 / 1e6 / frames,
@@ -223,7 +225,7 @@ fn speak(frames: u64, _long: bool) {
     }
     let ms = |nanos: u64| format!("{:.2}", nanos as f64 / 1e6 / frames);
     let per = |count: u64| format!("{:.0}", count as f64 / frames);
-    tracing::info!(target: "d3d12", passes, slots = %per(slots), choose_ms = %ms(choosing), look_ms = %ms(looking), note_ms = %ms(noting), join_ms = %ms(joining), pass_ms = %ms(whole), named = %per(named), unheard, moves_everywhere = everywhere, ask_ms = %ms(asking), quiet = %per(quiet), objects = %per(objects), asked = %per(asked), nothing = %per(empty), quiet_differed = differed, "the heap buffer passes a frame, on whichever thread ran them: the passes that looked, the slots they looked at, the milliseconds choosing them, looking, noting what they found and joining it by copy, and the passes whole; the slots the memory table's moves named a frame, the changes in the last second the check of the events found that no event named (RAVANA_PASS_EVENTS), and the moves of the memory table's answers over all memory in the last second, after each of which a pass by events looks at a sixteenth in turn; the milliseconds asking lists for what the passes in the call found, the slots looked at by what their views read, fed copies with no object, buffer objects' copies, ranges asked and nothing (RAVANA_PASS_QUIET), and the passes in the last second whose check found what they ask differ (RAVANA_PASS_QUIET_CHECK)");
+    tracing::info!(target: "d3d12", passes, slots = %per(slots), choose_ms = %ms(choosing), look_ms = %ms(looking), note_ms = %ms(noting), join_ms = %ms(joining), pass_ms = %ms(whole), named = %per(named), unheard, moves_everywhere = everywhere, ask_ms = %ms(asking), quiet = %per(quiet), objects = %per(objects), asked = %per(asked), nothing = %per(empty), quiet_unnamed = %per(unnamed), quiet_named = %per(named_quiet), quiet_differed = differed, "the heap buffer passes a frame, on whichever thread ran them: the passes that looked, the slots they looked at, the milliseconds choosing them, looking, noting what they found and joining it by copy, and the passes whole; the slots the memory table's moves named a frame, the changes in the last second the check of the events found that no event named (RAVANA_PASS_EVENTS), and the moves of the memory table's answers over all memory in the last second, after each of which a pass by events looks at a sixteenth in turn; the milliseconds asking lists for what the passes in the call found, the slots looked at by what their views read, fed copies with no object, buffer objects' copies, ranges asked and nothing (RAVANA_PASS_QUIET), the slots made over fed copies with no object left unnamed to the passes and named as a pass held something for them (RAVANA_QUIET_SLOTS), and the passes in the last second whose check found what they ask differ (RAVANA_PASS_QUIET_CHECK)");
 }
 
 #[cfg(test)]

@@ -21,7 +21,9 @@
 //! date; `RAVANA_HEAP_SPREAD=0` looks at all of them every time, and
 //! `RAVANA_BUFFER_KEEP=1` keeps a slot's range while what it rests on
 //! stands; with `RAVANA_PASS_QUIET`, on unless 0, a slot reading a fed
-//! copy keeps only what asking a list for it does, `quiet`. With
+//! copy keeps only what asking a list for it does, and with
+//! `RAVANA_QUIET_SLOTS`, on unless 0, a slot made over such a copy is not
+//! named to the pass while it holds nothing the slot asks, `quiet`. With
 //! `RAVANA_PASS_EVENTS`, on unless 0, it looks only at the
 //! slots something named since its last pass: the title wrote them, or
 //! the memory table's answers moved over the memory their views read, a
@@ -769,12 +771,14 @@ impl BufferSlots {
     /// in step, and, while the pass looks by events, `indexed`, the slot
     /// listed to be kept by the memory its view reads, unless what it was
     /// last found from read that memory, by which it was kept then.
+    /// Whether the pass asks something for the slot now, where that
+    /// changed; none where it did not.
     fn put(
         &mut self,
         (slot, memory): (u32, Option<(u64, u64)>),
         (shown, looked): (Shown, Option<keep::Looked>),
         indexed: bool,
-    ) {
+    ) -> Option<bool> {
         let Self {
             found,
             joined,
@@ -782,13 +786,12 @@ impl BufferSlots {
             unplaced,
             ..
         } = self;
-        let Some(place) = found.place(slot) else {
-            return;
-        };
+        let place = found.place(slot)?;
         let old = std::mem::replace(&mut place.shown, shown);
         let before = std::mem::replace(&mut place.looked, looked);
         let new = &place.shown;
         let now = (!new.is_nothing(), place.looked.is_some());
+        let flipped = (old.asks() != new.asks()).then_some(new.asks());
         if !quiet::same_shown(&old, new) {
             if let Some(joined) = joined.as_mut() {
                 if let Some(range) = old.asked() {
@@ -805,6 +808,7 @@ impl BufferSlots {
         if indexed && before.is_none_or(|before| Some(before.memory) != memory) {
             unplaced.push((slot, memory));
         }
+        flipped
     }
 
     /// The ranges asked joined by copy, kept in step while `keeps`, else
@@ -893,6 +897,10 @@ pub struct HeapState {
     /// The slots made since the last buffer pass that show buffer views or
     /// did, a bit each, taken by the pass.
     changed_buffers: Marked,
+    /// The slots the buffer pass holds a range or a buffer object's copy
+    /// for, a bit each, changed by the pass under its lock and read with
+    /// no lock by the slots' makers.
+    asking: Marked,
     /// Where its placed texture views lie.
     footprints: Mutex<Footprints>,
     /// The slots that may be noted in the footprints, a bit each: set
@@ -920,6 +928,7 @@ impl HeapState {
             open_objects: Mutex::new(Vec::new()),
             buffer_slots: Marked::new(slots),
             changed_buffers: Marked::new(slots),
+            asking: Marked::new(slots),
             footprints: Mutex::new(Footprints::new(Staleness::chosen())),
             spanned: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         }
@@ -1297,25 +1306,42 @@ fn texture_bytes(resource: usize) -> u64 {
 /// to 5: a placed texture view not a table's lately notes its span, newer
 /// when the title wrote it, and any other view forgets the slot's. The
 /// slots it made stale, out of the backlog, for the caller to make null
-/// once it let go of the slot.
+/// once it let go of the slot; a buffer view's slot is named to the buffer
+/// pass at once.
 pub fn slot_made(
     heap: &DescriptorHeap,
     slot: u32,
     view: Option<&TitleView>,
     seen: bool,
 ) -> Vec<u32> {
-    slot_made_with(heap, (slot, view, seen), None)
+    slot_made_with(heap, (slot, view, seen), None).stale
+}
+
+/// What [`slot_made_with`] leaves its caller: the slots the view made
+/// stale, to make null once it let go of the slot, and, for a buffer
+/// view's slot with `RAVANA_QUIET_SLOTS`, its mark for the buffer pass,
+/// set as it goes unless the view's making finds it quiet.
+#[derive(Debug)]
+pub struct SlotMade<'a> {
+    /// The slots made stale.
+    pub stale: Vec<u32>,
+    /// The buffer view's mark held for its making.
+    pub mark: Option<BufferMark<'a>>,
 }
 
 /// [`slot_made`] with the pick backlog's change held in `batch` when there
-/// is one, to be applied with a table's others.
-pub fn slot_made_with(
-    heap: &DescriptorHeap,
+/// is one, to be applied with a table's others, and a buffer view's mark
+/// for the buffer pass held for its making with `RAVANA_QUIET_SLOTS`.
+pub fn slot_made_with<'a>(
+    heap: &'a DescriptorHeap,
     (slot, view, seen): (u32, Option<&TitleView>, bool),
     batch: Option<&mut Batch<'_>>,
-) -> Vec<u32> {
+) -> SlotMade<'a> {
     let Some(state) = state_of(heap) else {
-        return Vec::new();
+        return SlotMade {
+            stale: Vec::new(),
+            mark: None,
+        };
     };
     let frame = crate::frames_begun();
     let switches = Switches::chosen();
@@ -1365,13 +1391,21 @@ pub fn slot_made_with(
             backlog.remove(old);
         }
     }
+    let mut made = SlotMade {
+        stale: outdated,
+        mark: None,
+    };
     if view.and_then(buffer_memory).is_some() {
         state.buffer_slots.mark_one(slot);
-        state.changed_buffers.mark_one(slot);
+        if quiet::slots_on() {
+            made.mark = Some(BufferMark::new(state, slot));
+        } else {
+            state.changed_buffers.mark_one(slot);
+        }
     } else if state.buffer_slots.unmark(slot) {
         state.changed_buffers.mark_one(slot);
     }
-    outdated
+    made
 }
 
 /// The heap buffer pass over the title view heap `heap` on `list`, spec
@@ -1516,6 +1550,10 @@ pub struct PassSwitches {
     /// `RAVANA_PASS_QUIET`, and every range beside for its check,
     /// `RAVANA_PASS_QUIET_CHECK`.
     quiet: Checked,
+    /// Whether slots made over quiet copies may go unnamed to the pass,
+    /// `RAVANA_QUIET_SLOTS`, a slot it begins to hold something for then
+    /// read again.
+    slots: bool,
 }
 
 impl PassSwitches {
@@ -1538,6 +1576,7 @@ impl PassSwitches {
                 on: quiet::on(),
                 checks: quiet::checks(),
             },
+            slots: quiet::slots_on(),
         }
     }
 
@@ -1726,13 +1765,18 @@ fn chosen_slots(state: &HeapState, turn: Turn, events: Checked) -> (Vec<u32>, Ve
 /// list for it does while the switch says so, the ranges asked joined by
 /// copy and the buffer objects' copies counted; the objects behind those
 /// copies kept for the lists noting open ones, made again only when the
-/// copies moved. With the check, every range is kept and joined beside,
-/// and what the two ask compared. The looks of 1,024 slots or more are
-/// spread over the helpers free to help when the pass runs as a job,
-/// `spread` then giving the host and the heap object the job holds. Its
-/// phases, and the slots it looked at by what their views read, are
-/// counted for their line. What it found, to be asked of a list; the
-/// objects are left to a job to fill.
+/// copies moved. The slots it holds something for are marked for their
+/// makers, and, while slots made over quiet copies may go unnamed, each it
+/// began to hold something for is named to the next pass where its record
+/// changed since the look, [`quiet::named_again`], and the check of the
+/// events counts no change between findings that ask nothing. With the
+/// check of quiet passes, every range is kept and joined beside, and what
+/// the two ask compared. The looks of 1,024 slots or more are spread over
+/// the helpers free to help when the pass runs as a job, `spread` then
+/// giving the host and the heap object the job holds. Its phases, and the
+/// slots it looked at by what their views read, are counted for their
+/// line. What it found, to be asked of a list; the objects are left to a
+/// job to fill.
 fn find_spans(
     host: &Host,
     (state, heap): (&HeapState, &DescriptorHeap),
@@ -1766,6 +1810,7 @@ fn find_spans(
         buffers.check = Some(Box::new(quiet::Check::begun(after)));
     }
     let mut classes = [0_u64; 4];
+    let mut newly = Vec::new();
     for seen in found {
         let (shown, full) = if state.buffer_slots.is_marked(seen.slot) {
             (seen.shown, seen.full)
@@ -1784,7 +1829,10 @@ fn find_spans(
         if seen.again.region {
             crate::memory::table::region_checked(!differs, seen.memory.unwrap_or((0, 0)));
         }
-        if seen.again.swept && differs {
+        if seen.again.swept
+            && differs
+            && !quiet::unnamed_alike(switches.slots, buffers.found.shown(seen.slot), &shown)
+        {
             phases::unheard(seen.slot);
         }
         let looked = seen.looked.filter(|_| !shown.is_nothing());
@@ -1794,11 +1842,22 @@ fn find_spans(
         if let Some(check) = buffers.check.as_deref_mut() {
             check.put(seen.slot, full);
         }
-        buffers.put(
+        match buffers.put(
             (seen.slot, seen.memory),
             (shown, looked),
             switches.events.on,
-        );
+        ) {
+            Some(true) => {
+                state.asking.mark_one(seen.slot);
+                if switches.slots {
+                    newly.push((seen.slot, seen.record));
+                }
+            }
+            Some(false) => {
+                state.asking.unmark(seen.slot);
+            }
+            None => {}
+        }
     }
     phases.noted(classes);
     let asked = buffers.asking(
@@ -1810,6 +1869,7 @@ fn find_spans(
     );
     let unplaced = std::mem::take(&mut buffers.unplaced);
     drop(buffers);
+    quiet::named_again(state, &newly, |slot| record_of(heap, slot));
     state.placing.hand(unplaced);
     phases.joined();
     asked
@@ -2348,6 +2408,7 @@ mod phases;
 mod quiet;
 
 pub use job::Coming;
+pub use quiet::BufferMark;
 
 #[cfg(test)]
 pub(crate) use job::TESTED as JOB_TESTED;
@@ -2359,6 +2420,19 @@ pub(crate) use phases::events_counted;
 pub(crate) use phases::taken as phases_taken;
 #[cfg(test)]
 pub(crate) use quiet::{TESTED as QUIET_TESTED, differed_here as quiet_differed};
+
+/// The slots of the title view heap `heap` named to its buffer pass since
+/// it last looked, and those the pass holds a range or a buffer object's
+/// copy for, both left as they are, for the tests.
+#[cfg(test)]
+pub(crate) fn buffer_marks(heap: &DescriptorHeap) -> (Vec<u32>, Vec<u32>) {
+    state_of(heap).map_or_else(Default::default, |state| {
+        (
+            state.changed_buffers.marked(|_| true),
+            state.asking.marked(|_| true),
+        )
+    })
+}
 
 #[cfg(test)]
 mod tests;

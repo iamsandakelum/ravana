@@ -5,8 +5,13 @@
 //! asked where the pass began once the list's submission takes them; a
 //! pass keeping slots by what asking does, `RAVANA_PASS_QUIET`, asks as
 //! one asking every range over buffer objects, takes and copies of title
-//! memory; and a bench of the pass over many slots.
+//! memory, and notes alike an open buffer object that left its class, in
+//! the call and as a job; slots made over quiet copies go unnamed to the
+//! pass only where it holds nothing they ask, `RAVANA_QUIET_SLOTS`, makers
+//! and passes at once leaving nothing missing; and a bench of the pass
+//! over many slots.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -16,8 +21,8 @@ use windows::core::Interface;
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::write::{shader_resource, view_at};
 use crate::draw::heap_pass::{
-    JOB_TESTED, KEEP_TESTED, QUIET_TESTED, buffer_pass, forget_heap, kept_counted, phases_taken,
-    slot_made,
+    JOB_TESTED, KEEP_TESTED, QUIET_TESTED, buffer_marks, buffer_pass, forget_heap, kept_counted,
+    phases_taken, slot_made, slot_made_with,
 };
 use crate::host::Host;
 use crate::list::host::{HostList, Step};
@@ -349,6 +354,20 @@ fn buffer_passes_look_where_events_name() {
 }
 
 /// Writes a view of the whole of `buffer` into slot `slot` of `heap` and
+/// tells it made as a slot's making tells it, over a quiet copy when
+/// `quiet`: named to the buffer pass at once, or with `RAVANA_QUIET_SLOTS`
+/// as its mark says once its view is made.
+fn show_made(heap: &DescriptorHeap, slot: u32, buffer: *mut c_void, quiet: bool) {
+    let handle = heap.handle(slot).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), buffer, std::ptr::null(), handle) };
+    let view = unsafe { view_at(handle) };
+    let made = slot_made_with(heap, (slot, view.as_ref(), false), None);
+    if let Some(mark) = made.mark {
+        mark.made(quiet);
+    }
+}
+
+/// Writes a view of the whole of `buffer` into slot `slot` of `heap` and
 /// tells it made, as the title would.
 fn show(heap: &DescriptorHeap, slot: u32, buffer: *mut c_void) {
     let handle = heap.handle(slot).unwrap();
@@ -526,7 +545,7 @@ fn make_buffer(bind: u16, made: crate::memory::finals::Buffer) {
 /// ranges it asks and the buffer objects it notes under an open write
 /// lock.
 fn whole_pass(host: &Host, resources: &[*mut c_void], quiet: bool) -> (Vec<(u64, u64)>, usize) {
-    QUIET_TESTED.set((quiet, false));
+    QUIET_TESTED.set((quiet, false, true));
     let views = view_heap(16);
     let heap = unsafe { Object::<DescriptorHeap>::state(views) };
     for (slot, &resource) in (0_u32..).step_by(2).zip(resources) {
@@ -538,7 +557,7 @@ fn whole_pass(host: &Host, resources: &[*mut c_void], quiet: bool) -> (Vec<(u64,
     drop(list);
     forget_heap(heap);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
-    QUIET_TESTED.set((true, false));
+    QUIET_TESTED.set((true, false, true));
     asked
 }
 
@@ -613,6 +632,419 @@ fn quiet_passes_ask_alike_over_objects_takes_and_copies() {
     assert_eq!(quiet, every);
 }
 
+/// A raw shader view, in the PC's layout, of the whole of a buffer of
+/// `bytes` bytes: typeless 32-bit words from its first.
+const fn raw_view(bytes: u32) -> [u32; 10] {
+    [39, 1, 0x1688, 0, 0, 0, bytes / 4, 0, 1, 0]
+}
+
+/// Writes a view of the buffer resource at `buffer` into slot `slot` of
+/// the view heap at `views`, as the title would, nothing told beside: the
+/// raw view of its whole `bytes` with them, its view with no description
+/// without. A heap whose card side is made makes the slot at once, on the
+/// thread writing.
+fn write_view(views: usize, slot: u32, buffer: usize, bytes: Option<u32>) {
+    let heap =
+        unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance_mut(views)) };
+    let description = bytes.map(raw_view);
+    let words = description
+        .as_ref()
+        .map_or(std::ptr::null(), std::ptr::from_ref);
+    let handle = heap.handle(slot).unwrap();
+    let resource = std::ptr::with_exposed_provenance_mut(buffer);
+    unsafe { shader_resource(std::ptr::null_mut(), resource, words, handle) };
+}
+
+/// What the tests of slots made over quiet copies make: a buffer of 8 KiB
+/// the card writes, taken, in memory of their own, resources over all of it
+/// and over its second half, and two resources over 8 KiB each of title
+/// memory, by address; all let go as it goes.
+struct QuietScene {
+    /// The memory the take lies in.
+    memory: usize,
+    /// The title memory of the other two.
+    title: Vec<u8>,
+    /// The resource over the whole take.
+    take: usize,
+    /// The resource over the take's second half.
+    part: usize,
+    /// The resource over the first 8 KiB of title memory.
+    one: usize,
+    /// The resource over the second 8 KiB of title memory.
+    two: usize,
+}
+
+/// The bytes of the memory a quiet scene's take lies in.
+const SCENE_BYTES: usize = 64 << 10;
+
+impl QuietScene {
+    /// The scene, its take made on this thread; none where no memory is
+    /// had for it.
+    fn new() -> Option<Self> {
+        let placement = ravana_sys::vm::Placement {
+            lowest: 0x1F_6000_0000,
+            highest: (1 << 37) - 1,
+            alignment: 64 << 10,
+            top_down: false,
+        };
+        let memory = ravana_sys::vm::allocate(None, SCENE_BYTES, 0x3000, 0x04, placement).ok()?;
+        ravana_watch::notices::reserved(memory, SCENE_BYTES, COMBINED);
+        crate::memory::taken::TESTED.set(true);
+        make_buffer(
+            0x80,
+            crate::memory::finals::Buffer {
+                flags: 4,
+                memory,
+                length: 0x2000,
+            },
+        );
+        let title = vec![0_u8; 16384];
+        let start = title.as_ptr().expose_provenance() as u64;
+        let taken = u64::try_from(memory).unwrap();
+        let at = |pointer: *mut c_void| pointer.expose_provenance();
+        Some(Self {
+            memory,
+            take: at(buffer_at(taken, 0x2000)),
+            part: at(buffer_at(taken + 0x1000, 0x1000)),
+            one: at(buffer_at(start, 8192)),
+            two: at(buffer_at(start + 8192, 8192)),
+            title,
+        })
+    }
+
+    /// The ranges the pass asks for the views of `one` and of `two`.
+    fn ranges(&self) -> [(u64, u64); 2] {
+        let start = self.title.as_ptr().expose_provenance() as u64;
+        [(start, start + 8192), (start + 8192, start + 16384)]
+    }
+}
+
+impl Drop for QuietScene {
+    /// Lets go of the resources, the take and its memory.
+    fn drop(&mut self) {
+        for resource in [self.take, self.part, self.one, self.two] {
+            let _ = unsafe { release::<Resource>(std::ptr::with_exposed_provenance_mut(resource)) };
+        }
+        crate::memory::taken::released(self.memory);
+        crate::memory::taken::TESTED.set(false);
+        ravana_watch::notices::freed(self.memory, SCENE_BYTES);
+        let _ = unsafe { ravana_sys::vm::free(self.memory, 0, 0x8000) };
+    }
+}
+
+/// On the card, with a view heap's card side made so the slots the title
+/// writes are made at once, ranges kept as `keeps` and views kept per
+/// record as `kept`: a slot made over a take, a fed copy with no object, is
+/// not named to the buffer pass while the pass holds nothing it asks for
+/// it, written over again or not; one made over title memory's copy is
+/// named, and so is one the pass asks a range for made over the take,
+/// whose range the next pass asks no more, and one whose view could not be
+/// made; with `RAVANA_QUIET_SLOTS=0` every buffer slot made is named.
+fn quiet_slots_named(host: &Host, scene: &QuietScene, (keeps, kept): (bool, bool)) {
+    KEEP_TESTED.set((keeps, false));
+    crate::descriptor::kept::TESTED.set(kept);
+    let views = view_heap(16);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let card = heap.card_side();
+    assert!(card.is_some(), "no card side of a view heap");
+    let at = views.expose_provenance();
+    write_view(at, 2, scene.take, Some(0x2000));
+    write_view(at, 4, scene.one, Some(8192));
+    write_view(at, 6, scene.two, Some(8192));
+    let [one, two] = scene.ranges();
+    assert_eq!(pass_over(host, heap, &[]), [one, two]);
+    assert_eq!(buffer_marks(heap), (Vec::new(), vec![4, 6]));
+    write_view(at, 2, scene.part, Some(0x1000));
+    assert_eq!(
+        buffer_marks(heap).0,
+        Vec::<u32>::new(),
+        "a quiet slot was named"
+    );
+    write_view(at, 8, scene.one, Some(8192));
+    write_view(at, 6, scene.take, Some(0x2000));
+    write_view(at, 10, scene.take, None);
+    assert_eq!(buffer_marks(heap).0, [6, 8, 10]);
+    assert_eq!(pass_over(host, heap, &[]), [one]);
+    assert_eq!(buffer_marks(heap), (Vec::new(), vec![4, 8]));
+    QUIET_TESTED.set((true, false, false));
+    write_view(at, 2, scene.take, Some(0x2000));
+    QUIET_TESTED.set((true, false, true));
+    assert_eq!(buffer_marks(heap).0, [2]);
+    drop(card);
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+    crate::descriptor::kept::TESTED.set(false);
+    KEEP_TESTED.set((false, false));
+}
+
+/// On the card, slots made over a take go unnamed to the buffer pass only
+/// while it holds nothing they ask, as [`quiet_slots_named`] tells, with
+/// ranges found afresh, with ranges kept and with views kept per record.
+#[test]
+fn quiet_slots_are_named_only_where_the_pass_asks_for_them() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(scene) = QuietScene::new() else {
+        return;
+    };
+    for switches in [(false, false), (true, false), (false, true)] {
+        quiet_slots_named(host, &scene, switches);
+    }
+    drop(scene);
+}
+
+/// The next of a run of numbers from `state`, the same run every time.
+fn next(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+/// Three threads each making 1,500 times one of 64 slots of its own over
+/// the take or one of the two buffers of `scene`, chosen at random, in the
+/// view heap at `views` while passes over `heap` run one after another on
+/// `host`: the buffer each slot written shows last, by the order of
+/// `choices`, once the makers stopped.
+fn made_at_once(
+    host: &Host,
+    (views, heap): (usize, &DescriptorHeap),
+    choices: [(usize, u32); 3],
+) -> HashMap<u32, usize> {
+    std::thread::scope(|scope| {
+        let makers: Vec<_> = (0..3_u32)
+            .map(|thread| {
+                scope.spawn(move || {
+                    let mut state = 0x2545_F491_4F6C_DD1D_u64 ^ u64::from(thread + 1);
+                    let mut last = HashMap::new();
+                    for _ in 0..1500 {
+                        let slot = thread + 3 * u32::try_from(next(&mut state) % 64).unwrap();
+                        let choice = usize::try_from(next(&mut state) % 3).unwrap();
+                        let (buffer, bytes) = choices[choice];
+                        write_view(views, slot, buffer, Some(bytes));
+                        last.insert(slot, choice);
+                    }
+                    last
+                })
+            })
+            .collect();
+        while !makers
+            .iter()
+            .all(std::thread::ScopedJoinHandle::is_finished)
+        {
+            let _ = pass_over(host, heap, &[]);
+        }
+        makers
+            .into_iter()
+            .flat_map(|maker| maker.join().unwrap())
+            .collect()
+    })
+}
+
+/// On the card, three threads making slots of a view heap of their own
+/// over `scene`'s take or over title memory's copies, chosen at random,
+/// while passes run one after another: once they stop, one more pass asks
+/// exactly the ranges of the buffers the slots show then, none missing and
+/// none left over, and holds something for exactly the slots showing those
+/// buffers.
+fn makers_meet_passes(host: &Host, scene: &QuietScene) {
+    let views = view_heap(256);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let card = heap.card_side();
+    assert!(card.is_some(), "no card side of a view heap");
+    let at = views.expose_provenance();
+    for slot in 0..192 {
+        write_view(at, slot, scene.take, Some(0x2000));
+    }
+    let _ = pass_over(host, heap, &[]);
+    let choices = [(scene.take, 0x2000), (scene.one, 8192), (scene.two, 8192)];
+    let last = made_at_once(host, (at, heap), choices);
+    let shown: Vec<usize> = (0..192)
+        .map(|slot| last.get(&slot).copied().unwrap_or(0))
+        .collect();
+    let ranges = scene.ranges();
+    let expected: Vec<(u64, u64)> = [1, 2]
+        .into_iter()
+        .filter(|choice| shown.contains(choice))
+        .map(|choice| ranges[choice - 1])
+        .collect();
+    let asking: Vec<u32> = (0..192)
+        .filter(|&slot| shown[usize::try_from(slot).unwrap()] != 0)
+        .collect();
+    assert_eq!(pass_over(host, heap, &[]), expected);
+    assert_eq!(buffer_marks(heap).1, asking);
+    drop(card);
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+}
+
+/// On the card, makers and passes at once leave nothing missing, as
+/// [`makers_meet_passes`] tells, with ranges found afresh and kept.
+#[test]
+fn makers_and_passes_at_once_leave_nothing_missing() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(scene) = QuietScene::new() else {
+        return;
+    };
+    for keeps in [false, true] {
+        KEEP_TESTED.set((keeps, false));
+        makers_meet_passes(host, &scene);
+    }
+    KEEP_TESTED.set((false, false));
+    drop(scene);
+}
+
+/// A view heap of its own whose slots 0, 2, 4, 6 and 8 show views of
+/// `resources`, after a whole pass over it in the call, kept by what
+/// asking does when `quiet`.
+fn passed_heap(host: &Host, resources: &[*mut c_void], quiet: bool) -> *mut c_void {
+    QUIET_TESTED.set((quiet, false, true));
+    let views = view_heap(16);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    for (slot, &resource) in (0_u32..).step_by(2).zip(resources) {
+        show(heap, slot, resource);
+    }
+    crate::frame_begun();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(buffer_pass(host, &mut list, heap));
+    drop(list);
+    QUIET_TESTED.set((true, false, true));
+    views
+}
+
+/// The next pass over the heap at `views` from [`passed_heap`], kept by
+/// what asking does when `quiet` and run as a job when `job`, looking at no
+/// slot, as none was made since and its sixteenth in turn holds none: the
+/// ranges its list asks once its submission took what the pass found, and
+/// the buffer objects the list notes under an open write lock; the heap
+/// let go.
+fn second_pass(
+    host: &Host,
+    views: *mut c_void,
+    (quiet, job): (bool, bool),
+) -> (Vec<(u64, u64)>, usize) {
+    QUIET_TESTED.set((quiet, false, true));
+    crate::draw::heap_pass::EVENTS_TESTED.set((false, false));
+    JOB_TESTED.set(job);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    crate::frame_begun();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(buffer_pass(host, &mut list, heap));
+    list.take_pass_finds();
+    let asked = (refreshed(&list), list.open_uses().len());
+    drop(list);
+    JOB_TESTED.set(false);
+    crate::draw::heap_pass::EVENTS_TESTED.set((true, false));
+    QUIET_TESTED.set((true, false, true));
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+    asked
+}
+
+/// On the card, over a buffer in title memory, three buffer objects, two
+/// with a write lock open, and a buffer the card writes, taken: heaps whose
+/// slots show them are passed over whole, asking every range or keeping
+/// slots by what asking does, and then one open object leaves its class;
+/// the next passes, which look at no slot, in the call or run as jobs, all
+/// ask the title buffer's range alone and note both open objects, the one
+/// that left its class too, as asking a range of its copy notes it.
+#[test]
+fn passes_note_an_open_object_that_left_its_class_alike() {
+    use crate::memory::finals::{Buffer as Made, Lock};
+    use crate::memory::uploaded::{Leave, leave_over, locked, released, unlocking};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 64 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1F_8000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement) else {
+        return;
+    };
+    ravana_watch::notices::reserved(memory, size, COMBINED);
+    crate::memory::uploaded::TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::memory::taken::TESTED.set(true);
+    let made = |offset: usize| Made {
+        flags: 4,
+        memory: memory + offset,
+        length: 0x2000,
+    };
+    let (open, left, closed, take) = (made(0), made(0x2000), made(0x4000), made(0x6000));
+    for object in [open, left, closed] {
+        make_buffer(8, object);
+    }
+    make_buffer(0x80, take);
+    let lock_of = |made: Made| Lock {
+        pointer: made.memory,
+        size: made.length,
+        mode: 2,
+        buffer: Some(made),
+    };
+    assert!(locked(&lock_of(open)) && locked(&lock_of(left)));
+    let title = vec![0_u8; 8192];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let at = |made: Made| u64::try_from(made.memory).unwrap();
+    let resources = [
+        buffer_at(start, 8192),
+        buffer_at(at(open), 0x2000),
+        buffer_at(at(left), 0x2000),
+        buffer_at(at(closed), 0x2000),
+        buffer_at(at(take), 0x2000),
+    ];
+    let ways = [(false, false), (true, false), (false, true), (true, true)];
+    let heaps: Vec<*mut c_void> = ways
+        .iter()
+        .map(|&(quiet, _)| passed_heap(host, &resources, quiet))
+        .collect();
+    leave_over(left.memory, left.length, Leave::ShaderWrites);
+    let asked: Vec<(Vec<(u64, u64)>, usize)> = heaps
+        .into_iter()
+        .zip(ways)
+        .map(|(views, way)| second_pass(host, views, way))
+        .collect();
+    assert!(unlocking(&lock_of(open)));
+    for resource in resources {
+        assert_eq!(unsafe { release::<Resource>(resource) }, 0);
+    }
+    for object in [open, left, closed] {
+        released(object.memory);
+    }
+    crate::memory::taken::released(take.memory);
+    crate::memory::taken::TESTED.set(false);
+    ravana_watch::notices::freed(memory, size);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+    drop(title);
+    for (way, asked) in ways.iter().zip(&asked) {
+        assert_eq!(
+            *asked,
+            (vec![(start, start + 8192)], 2),
+            "kept by what asking does and run as a job: {way:?}"
+        );
+    }
+}
+
 /// Buffer slots in the bench's view heaps.
 const BENCH_SLOTS: u32 = 1 << 18;
 
@@ -683,44 +1115,70 @@ fn bench_buffer(slot: u32, count: u32, scattered: bool) -> usize {
     usize::try_from(at % count).unwrap()
 }
 
+/// What a bench heap's passes keep of their slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BenchKept {
+    /// Every range, as before.
+    Every,
+    /// What asking a list for each does.
+    Quiet,
+    /// What asking a list for each does, slots made over quiet copies left
+    /// unnamed.
+    Unnamed,
+}
+
+impl BenchKept {
+    /// The switches of quiet passes the tests take it to say: kept by what
+    /// asking does, no check, and slots made over quiet copies unnamed.
+    fn tested(self) -> (bool, bool, bool) {
+        (self != Self::Every, false, self == Self::Unnamed)
+    }
+}
+
 /// How a bench heap's passes look: spread over the helpers free to help,
-/// by events, and keeping slots by what asking does.
+/// by events, and what they keep of their slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BenchLooks {
     /// Whether the looks are spread.
     wide: bool,
     /// Whether the pass looks by events.
     events: bool,
-    /// Whether the pass keeps slots by what asking does.
-    quiet: bool,
+    /// What the pass keeps of its slots.
+    kept: BenchKept,
 }
 
 /// A sixteenth in turn.
 const SIXTEENTH: BenchLooks = BenchLooks {
     wide: false,
     events: false,
-    quiet: false,
+    kept: BenchKept::Every,
 };
 
 /// By events.
 const BY_EVENTS: BenchLooks = BenchLooks {
     wide: false,
     events: true,
-    quiet: false,
+    kept: BenchKept::Every,
 };
 
 /// By events, the looks spread.
 const SPREAD: BenchLooks = BenchLooks {
     wide: true,
     events: true,
-    quiet: false,
+    kept: BenchKept::Every,
 };
 
 /// By events, slots kept by what asking does.
 const QUIET: BenchLooks = BenchLooks {
-    wide: false,
-    events: true,
-    quiet: true,
+    kept: BenchKept::Quiet,
+    ..BY_EVENTS
+};
+
+/// By events, slots kept by what asking does, slots made over quiet copies
+/// left unnamed.
+const QUIET_SLOTS: BenchLooks = BenchLooks {
+    kept: BenchKept::Unnamed,
+    ..BY_EVENTS
 };
 
 /// A heap of the bench and what its passes took.
@@ -750,7 +1208,7 @@ fn bench_pass(
 ) -> (Duration, [u64; 12], [u64; 2]) {
     crate::draw::heap_pass::LOOKS_WIDE_TESTED.set(looks.wide);
     crate::draw::heap_pass::EVENTS_TESTED.set((looks.events, false));
-    QUIET_TESTED.set((looks.quiet, false));
+    QUIET_TESTED.set(looks.kept.tested());
     KEEP_TESTED.set((keeps, false));
     let heap = unsafe { Object::<DescriptorHeap>::state(views) };
     let before = kept_counted();
@@ -768,18 +1226,22 @@ fn bench_pass(
 /// What the passes over `bench` took, said in two lines under `case`.
 #[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
 fn bench_told(case: &str, bench: &mut BenchHeap) {
-    let looked = match (bench.looks.wide, bench.looks.events, bench.looks.quiet) {
-        (true, ..) => ", looks spread",
-        (false, true, true) => ", by events, slots kept by what asking does",
-        (false, true, false) => ", by events",
-        (false, false, _) => ", a sixteenth in turn",
+    let looked = match (bench.looks.wide, bench.looks.events) {
+        (true, _) => ", looks spread",
+        (false, true) => ", by events",
+        (false, false) => ", a sixteenth in turn",
+    };
+    let kept = match bench.looks.kept {
+        BenchKept::Every => "",
+        BenchKept::Quiet => ", slots kept by what asking does",
+        BenchKept::Unnamed => ", slots kept by what asking does, quiet slots unnamed",
     };
     bench.times.sort_unstable();
     let times = &bench.times;
     let mean = times.iter().sum::<Duration>() / BENCH_PASSES;
     let passes = u64::from(BENCH_PASSES) + 1;
     println!(
-        "{case}{looked}: first pass {:.2} ms, then median {:.2} ms, mean {:.2} ms, slowest {:.2} ms; kept {} and found {} a pass",
+        "{case}{looked}{kept}: first pass {:.2} ms, then median {:.2} ms, mean {:.2} ms, slowest {:.2} ms; kept {} and found {} a pass",
         bench.first.0.as_secs_f64() * 1e3,
         times[times.len() / 2].as_secs_f64() * 1e3,
         mean.as_secs_f64() * 1e3,
@@ -794,23 +1256,44 @@ fn bench_told(case: &str, bench: &mut BenchHeap) {
     );
 }
 
+/// The name of a bench case over `kind`, with ranges kept as `keeps`, the
+/// answers moving as `moves`, the buffers in order or `scattered`, and
+/// `changed` slots made ahead of each pass.
+fn case_named(
+    kind: &str,
+    (keeps, moves, scattered): (bool, BenchMoves, bool),
+    changed: u32,
+) -> String {
+    let kept_or_not = if keeps { "ranges kept" } else { "as before" };
+    let answers = match moves {
+        BenchMoves::Still => "",
+        BenchMoves::Everywhere => ", answers moved everywhere each pass",
+        BenchMoves::OneBuffer => ", answers moved over a buffer each pass",
+    };
+    let order = if scattered { ", buffers scattered" } else { "" };
+    format!("{kind}, {kept_or_not}{answers}{order}, {changed} made a pass")
+}
+
 /// The bench's cases over `kind`, buffers laid one after another from
 /// `base`: as before; with ranges kept, a sixteenth in turn and by events
 /// side by side, the memory table's answers still, moved everywhere or
 /// over one buffer ahead of each pass, the last with the slots showing the
 /// buffers in order or scattered; with the looks spread; and by events
 /// with every range asked and with slots kept by what asking does side by
-/// side, 2,048 and then 12,000 slots made ahead of each pass. Each look has
-/// a heap of its own, its slots showing the buffers in turn unless
+/// side, 2,048 and then 12,000 slots made ahead of each pass, the latter
+/// also with slots made over quiet copies left unnamed, `fed` telling
+/// whether the buffers' copies are quiet. Each look has a heap of its own,
+/// its slots showing the buffers in turn unless
 /// scattered; looks side by side have the same slots made and the same
 /// moves, their passes taking turns at going first in every frame, so
 /// both run as the machine is then. Said on two lines each.
-fn bench_cases(host: &Host, kind: &str, base: u64) {
+fn bench_cases(host: &Host, (kind, fed): (&str, bool), base: u64) {
     let buffers: Vec<*mut c_void> = (0..BENCH_BUFFERS)
         .map(|n| buffer_at(base + u64::from(n) * BENCH_BYTES, BENCH_BYTES))
         .collect();
     let pair: &[BenchLooks] = &[SIXTEENTH, BY_EVENTS];
     let quiet: &[BenchLooks] = &[BY_EVENTS, QUIET];
+    let unnamed: &[BenchLooks] = &[BY_EVENTS, QUIET, QUIET_SLOTS];
     for (keeps, moves, scattered, changed, group) in [
         (
             false,
@@ -825,7 +1308,7 @@ fn bench_cases(host: &Host, kind: &str, base: u64) {
         (true, BenchMoves::OneBuffer, true, BENCH_CHANGED, pair),
         (true, BenchMoves::Still, false, BENCH_CHANGED, &[SPREAD][..]),
         (true, BenchMoves::Still, false, BENCH_CHANGED, quiet),
-        (true, BenchMoves::Still, false, BENCH_CHANGED_BUSY, quiet),
+        (true, BenchMoves::Still, false, BENCH_CHANGED_BUSY, unnamed),
     ] {
         let of = |n: u32| buffers[bench_buffer(n, BENCH_BUFFERS, scattered)];
         let mut heaps: Vec<BenchHeap> = group
@@ -855,9 +1338,10 @@ fn bench_cases(host: &Host, kind: &str, base: u64) {
         for pass in 0..BENCH_PASSES {
             for bench in &heaps {
                 let heap = unsafe { Object::<DescriptorHeap>::state(bench.views) };
+                QUIET_TESTED.set(bench.looks.kept.tested());
                 for n in 0..changed {
                     let slot = (pass * changed + n * 127) % BENCH_SLOTS;
-                    show(heap, slot, of(slot + pass + 1));
+                    show_made(heap, slot, of(slot + pass + 1), fed);
                 }
             }
             match moves {
@@ -883,19 +1367,10 @@ fn bench_cases(host: &Host, kind: &str, base: u64) {
             }
         }
         KEEP_TESTED.set((false, false));
-        QUIET_TESTED.set((true, false));
-        let kept_or_not = if keeps { "ranges kept" } else { "as before" };
-        let moved = match moves {
-            BenchMoves::Still => "",
-            BenchMoves::Everywhere => ", answers moved everywhere each pass",
-            BenchMoves::OneBuffer => ", answers moved over a buffer each pass",
-        };
-        let order = if scattered { ", buffers scattered" } else { "" };
+        QUIET_TESTED.set((true, false, true));
+        let case = case_named(kind, (keeps, moves, scattered), changed);
         for mut bench in heaps {
-            bench_told(
-                &format!("{kind}, {kept_or_not}{moved}{order}, {changed} made a pass"),
-                &mut bench,
-            );
+            bench_told(&case, &mut bench);
             forget_heap(unsafe { Object::<DescriptorHeap>::state(bench.views) });
             assert_eq!(unsafe { release::<DescriptorHeap>(bench.views) }, 0);
         }
@@ -933,7 +1408,7 @@ fn buffer_passes_of_many_slots() {
     let title = vec![0_u8; bytes];
     bench_cases(
         host,
-        "buffer objects",
+        ("buffers in title memory", false),
         title.as_ptr().expose_provenance() as u64,
     );
     drop(title);
@@ -949,5 +1424,5 @@ fn buffer_passes_of_many_slots() {
     ravana_watch::notices::reserved(memory, bytes, (crate::memory::feed::HEAP_FLAGS, 0x04));
     crate::memory::feed::TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
     crate::memory::feed::hooked();
-    bench_cases(host, "the fed heap", u64::try_from(memory).unwrap());
+    bench_cases(host, ("the fed heap", true), u64::try_from(memory).unwrap());
 }

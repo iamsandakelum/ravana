@@ -14,16 +14,33 @@
 //! the spans of copies not fed, the buffer objects' copies whose open locks
 //! are noted, and the objects of the class behind them; a pass that finds
 //! them apart is counted, the first 16 said.
+//!
+//! With `RAVANA_QUIET_SLOTS`, on unless 0 while slots are kept so, a slot
+//! made over a fed copy with no object is not named to the pass unless the
+//! pass holds a range or an object for it: the pass would ask nothing for
+//! it, as the view the slot shows was made over that very copy. The pass
+//! marks the slots it holds one for, and a maker reads the mark after a
+//! full fence; a slot the pass begins to hold one for has its record read
+//! again after a full fence, and is named to the next pass where it changed
+//! since the look, so neither misses the other's newer write. That rests
+//! on the processor's store order, as x86 keeps it: the pass sets its mark
+//! with a locked step, the maker's fence stands between its read of the
+//! record it made the view from and its read of the mark, and the record
+//! words are plain title memory, read with no lock as the pass always read
+//! them. A lost race only leaves the pass an older range or object. Whole
+//! passes and the sixteenths in turn still look at such slots, and the
+//! check of the events counts no change from one finding that asks nothing
+//! to another, as such slots go unnamed on purpose.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use ravana_core::switches::{Flag, Rule};
 
-use super::{Range, keep};
+use super::{HeapState, Range, keep};
 use crate::list::host::Spread;
 use crate::memory::copy::Copy as TitleCopy;
 use crate::memory::uploaded::Object;
@@ -44,12 +61,23 @@ static PASS_QUIET: Flag = Flag::new("RAVANA_PASS_QUIET", Rule::OnUnlessZero);
 )]
 static PASS_QUIET_CHECK: Flag = Flag::new("RAVANA_PASS_QUIET_CHECK", Rule::OnlyIfOne);
 
+/// Whether slots made over quiet copies may go unnamed to the pass:
+/// `RAVANA_QUIET_SLOTS`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests leave quiet slots unnamed only as each test says"
+    )
+)]
+static QUIET_SLOTS: Flag = Flag::new("RAVANA_QUIET_SLOTS", Rule::OnUnlessZero);
+
 #[cfg(test)]
 thread_local! {
-    /// What the tests take [`on`] and [`checks`] to say on their thread:
-    /// on and off unless a test says.
-    pub(crate) static TESTED: std::cell::Cell<(bool, bool)> =
-        const { std::cell::Cell::new((true, false)) };
+    /// What the tests take [`on`], [`checks`] and [`slots_on`] to say on
+    /// their thread: on, off and on unless a test says.
+    pub(crate) static TESTED: std::cell::Cell<(bool, bool, bool)> =
+        const { std::cell::Cell::new((true, false, true)) };
 }
 
 /// Whether the buffer pass keeps slots by what asking does,
@@ -76,6 +104,21 @@ pub(super) fn checks() -> bool {
     #[cfg(not(test))]
     {
         PASS_QUIET_CHECK.on()
+    }
+}
+
+/// Whether a slot made over a quiet copy may go unnamed to the pass,
+/// `RAVANA_QUIET_SLOTS` on unless 0, and only while the pass keeps slots
+/// by what asking does; in tests as the test on the thread says.
+pub(super) fn slots_on() -> bool {
+    #[cfg(test)]
+    {
+        let (quiet, _, slots) = TESTED.get();
+        quiet && slots
+    }
+    #[cfg(not(test))]
+    {
+        QUIET_SLOTS.on() && PASS_QUIET.on()
     }
 }
 
@@ -114,6 +157,12 @@ impl Shown {
             return Self::Object(range.0);
         }
         Self::Asked(range)
+    }
+
+    /// Whether the pass asks a list something for it: an object's open
+    /// lock noted, or a range brought up.
+    pub(super) const fn asks(&self) -> bool {
+        matches!(self, Self::Object(_) | Self::Asked(_))
     }
 
     /// Whether it is nothing.
@@ -164,6 +213,14 @@ pub(super) fn same_shown(one: &Shown, other: &Shown) -> bool {
 /// [`same_shown`] with a finding kept, `kept`, none counting as nothing.
 pub(super) fn same_kept(kept: Option<&Shown>, found: &Shown) -> bool {
     kept.map_or(found.is_nothing(), |kept| same_shown(kept, found))
+}
+
+/// Whether the finding kept, `kept`, and the one found, `found`, both ask
+/// nothing while slots made over quiet copies go unnamed, `slots`: a
+/// change between them is one a maker leaves unnamed on purpose, which the
+/// check of the events does not count.
+pub(super) fn unnamed_alike(slots: bool, kept: Option<&Shown>, found: &Shown) -> bool {
+    slots && !found.asks() && !kept.is_some_and(Shown::asks)
 }
 
 /// The buffer objects' copies the slots' views read, each with how many
@@ -380,9 +437,25 @@ impl Check {
     }
 }
 
-/// Passes whose check found what they ask differ, since the line last
-/// spoke.
-static DIFFERED: AtomicU64 = AtomicU64::new(0);
+/// Since the line last spoke: slots made over quiet copies left unnamed,
+/// those named as the pass held something for them, and passes whose
+/// check found what they ask differ, by the places below.
+static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The place in [`COUNTS`] of slots made over quiet copies left unnamed.
+const UNNAMED: usize = 0;
+
+/// The place in [`COUNTS`] of slots made over quiet copies named as the
+/// pass held something for them.
+const NAMED: usize = 1;
+
+/// The place in [`COUNTS`] of passes whose check found a difference.
+const DIFFERED: usize = 2;
+
+thread_local! {
+    /// This thread's counts of quiet makings not yet added to [`COUNTS`].
+    static HELD: crate::output::tally::Held<3> = const { std::cell::Cell::new(([0; 3], 0)) };
+}
 
 #[cfg(test)]
 thread_local! {
@@ -403,7 +476,7 @@ pub(super) fn checked(part: Option<&'static str>) {
     let Some(part) = part else {
         return;
     };
-    DIFFERED.fetch_add(1, Ordering::Relaxed);
+    COUNTS[DIFFERED].fetch_add(1, Ordering::Relaxed);
     #[cfg(test)]
     DIFFERED_HERE.set(DIFFERED_HERE.get() + 1);
     if SAID.fetch_add(1, Ordering::Relaxed) < MOST_SAID {
@@ -418,8 +491,78 @@ pub(crate) fn differed_here() -> u64 {
     DIFFERED_HERE.get()
 }
 
-/// The passes whose check found a difference since the line last spoke,
-/// taken.
-pub(super) fn taken() -> u64 {
-    DIFFERED.swap(0, Ordering::Relaxed)
+/// What was counted since the line last spoke, taken: slots made over
+/// quiet copies left unnamed and named, and passes whose check found a
+/// difference.
+pub(super) fn taken() -> [u64; 3] {
+    COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
+/// A buffer slot's mark for the heap buffer pass, held while its view is
+/// made with `RAVANA_QUIET_SLOTS`: set as it goes, unless
+/// [`BufferMark::made`] finds the view made over a quiet copy and the pass
+/// holding nothing it asks for the slot.
+#[derive(Debug)]
+#[must_use = "the slot is named to the pass as its mark goes"]
+pub struct BufferMark<'a> {
+    /// The pass state of the slot's heap, until the mark is set or left.
+    state: Option<&'a HeapState>,
+    /// The slot.
+    slot: u32,
+}
+
+impl<'a> BufferMark<'a> {
+    /// The mark of slot `slot` of the heap whose pass state is `state`.
+    pub(super) const fn new(state: &'a HeapState, slot: u32) -> Self {
+        Self {
+            state: Some(state),
+            slot,
+        }
+    }
+
+    /// The slot's view was made, over a fed copy with no object when
+    /// `quiet`: then, read after a full fence, the pass's mark of the
+    /// slots it holds something for decides, the slot left unnamed where
+    /// it holds nothing; named otherwise, as the mark goes.
+    pub fn made(mut self, quiet: bool) {
+        let Some(state) = self.state.filter(|_| quiet) else {
+            return;
+        };
+        fence(Ordering::SeqCst);
+        let counted = if state.asking.is_marked(self.slot) {
+            NAMED
+        } else {
+            self.state = None;
+            UNNAMED
+        };
+        crate::output::tally::add(&HELD, &COUNTS, counted);
+    }
+}
+
+impl Drop for BufferMark<'_> {
+    /// Names the slot to the pass, unless its making left it unnamed.
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            state.changed_buffers.mark_one(self.slot);
+        }
+    }
+}
+
+/// Names to the next pass each of `newly`, slots of the heap the pass
+/// over it began to hold something for, with the record words their views
+/// were read from, whose record words `now` gives differ: read after a
+/// full fence, so a maker that found the pass held nothing for the slot
+/// before it held something leaves the newer record to be seen here.
+pub(super) fn named_again(state: &HeapState, newly: &[(u32, u64)], now: impl Fn(u32) -> u64) {
+    if newly.is_empty() {
+        return;
+    }
+    fence(Ordering::SeqCst);
+    for &(slot, record) in newly {
+        if now(slot) != record {
+            state.changed_buffers.mark_one(slot);
+        }
+    }
 }

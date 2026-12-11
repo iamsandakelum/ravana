@@ -1160,7 +1160,11 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
 }
 
 /// [`rebuild_slot`] with the pick backlog's change held in `batch` when
-/// there is one, to be applied with a table's others.
+/// there is one, to be applied with a table's others. A buffer view made
+/// over a fed copy with no object is named to the heap buffer pass only
+/// where the pass holds something it asks for the slot, as
+/// [`crate::draw::heap_pass::BufferMark`] says; any other making names a
+/// buffer slot as before.
 pub fn rebuild_slot_with(
     host: &Host,
     pc: &PcHeap,
@@ -1196,17 +1200,24 @@ pub fn rebuild_slot_with(
         })
         .flatten();
     let view = unsafe { view_at(handle) };
-    let stale =
+    let noted =
         crate::draw::heap_pass::slot_made_with(heap, (slot, view.as_ref(), for_draw), batch);
+    let mut quiet = false;
     let slot_now = make_slot_in(
         host,
         pc,
         heap,
         (slot, slot),
         (for_draw, old.as_ref()),
-        |held| pc.hold(slot, held),
+        |held| {
+            quiet = shows_quiet(held.as_ref());
+            pc.hold(slot, held);
+        },
     );
     let made = slot_now == Slot::Made;
+    if let Some(mark) = noted.mark {
+        mark.made(made && quiet);
+    }
     let interim = levels::take_interim();
     let held_back = standin::take_noted().and_then(|copy| copy.upgrade());
     if !made
@@ -1225,13 +1236,21 @@ pub fn rebuild_slot_with(
         standin::hold(handle, &copy);
     }
     drop(gate);
-    for stale in stale {
+    for stale in noted.stale {
         let key = pc.built_key(stale);
         let shown = heap
             .handle(stale)
             .and_then(|handle| unsafe { view_at(handle) });
         null_slot(host, pc, stale, shown.as_ref(), key);
     }
+}
+
+/// Whether `held`, what a view made keeps alive, is a copy of title memory
+/// no refresh brings up and no open write lock names: a fed copy that is
+/// no buffer object's, so the heap buffer pass asks nothing for the slot
+/// showing it.
+fn shows_quiet(held: Option<&Held>) -> bool {
+    matches!(held, Some(Held::Memory(copy)) if copy.is_fed() && !copy.has_object())
 }
 
 /// Makes again from their records, for draws, the PC slots of every

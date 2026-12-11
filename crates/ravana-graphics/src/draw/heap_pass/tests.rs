@@ -1,9 +1,10 @@
 //! Spec 05 3.13 step 2, 3.16 and 3.17.1 through a title view heap: slots
 //! made showing textures queued, others taken out, tables' reads taking
 //! them out and the title's writes soon after waiting 8 frames; sampler
-//! heaps keep nothing; spec 06 3.20's slots held back without room; and
-//! the buffer pass asking lists alike whether it keeps slots by what
-//! asking does or asks every range.
+//! heaps keep nothing; spec 06 3.20's slots held back without room; the
+//! buffer pass asking lists alike whether it keeps slots by what asking
+//! does or asks every range; and slots made over quiet copies named to the
+//! pass only where it may ask something for them.
 
 use std::ffi::c_void;
 
@@ -393,6 +394,52 @@ fn marks_buffer_slots_without_a_lock() {
     assert_eq!(state.changed_buffers.take_marked(), [4]);
     slot_made(heap, 5, None, false);
     assert_eq!(state.changed_buffers.take_marked(), Vec::<u32>::new());
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+}
+
+/// With `RAVANA_QUIET_SLOTS`, a buffer slot's mark: a view made over a
+/// quiet copy leaves its slot unnamed while the pass holds nothing for it,
+/// and named once the pass holds something; a view made over any other
+/// copy, or not made, names it, as a mark let go unmade does; the slot
+/// stays among the buffer slots either way. Without the switch a slot is
+/// named at once and no mark is held. The slots a pass began to hold
+/// something for are named again only where their records changed since
+/// the look.
+#[test]
+fn buffer_marks_name_what_the_pass_may_ask() {
+    let views = title_heap(0, 16);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let mut resource = [0; 14];
+    resource[0] = 1;
+    resource[4] = 256;
+    let mut view = [0; 16];
+    view[10] = 0x5000;
+    view[11] = 0x2;
+    let buffer = TitleView::Placed {
+        unordered: false,
+        resource,
+        view,
+    };
+    let made = |slot: u32| super::slot_made_with(heap, (slot, Some(&buffer), false), None);
+    let state = state_of(heap).unwrap();
+    made(4).mark.unwrap().made(true);
+    assert!(state.buffer_slots.is_marked(4));
+    assert_eq!(state.changed_buffers.take_marked(), Vec::<u32>::new());
+    made(4).mark.unwrap().made(false);
+    assert_eq!(state.changed_buffers.take_marked(), [4]);
+    drop(made(6));
+    assert_eq!(state.changed_buffers.take_marked(), [6]);
+    state.asking.mark_one(4);
+    made(4).mark.unwrap().made(true);
+    assert_eq!(state.changed_buffers.take_marked(), [4]);
+    super::QUIET_TESTED.set((true, false, false));
+    assert!(made(7).mark.is_none());
+    super::QUIET_TESTED.set((true, false, true));
+    assert_eq!(state.changed_buffers.take_marked(), [7]);
+    let records = |slot: u32| if slot == 5 { 0x55 } else { 0x99 };
+    super::quiet::named_again(state, &[(5, 0x55), (9, 0x90)], records);
+    assert_eq!(state.changed_buffers.take_marked(), [9]);
     forget_heap(heap);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
 }
