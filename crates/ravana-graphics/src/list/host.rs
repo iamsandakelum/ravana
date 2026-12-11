@@ -2503,7 +2503,9 @@ impl HostList {
             && self.alive.is_empty()
             && self.pooled.is_empty();
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
-        crate::draw::trail::forget(self.number);
+        if crate::removal::marked() {
+            crate::draw::trail::forget(self.number);
+        }
         self.deferred.clear();
         self.raced.clear();
         self.held.clear();

@@ -7,11 +7,35 @@ use std::sync::PoisonError;
 use super::{Clamped, MARK, Note, What, clamped, describe, keep, mark_of, note, told};
 use crate::list::host::HostList;
 
-/// On the card, with the removal records kept: the marker a note puts on
-/// a list is not counted as a recording, so executions noted one after
-/// another may still run together.
+/// The whole path of [`marked_child`], which
+/// [`markers_are_not_counted_as_recordings`] runs in a process of its own.
+const MARKED_CHILD: &str = "draw::trail::tests::marked_child";
+
+/// On the card: the marker a note puts on a list with the removal records
+/// following each list's operations, `RAVANA_DRED_LEAN=0` in a process of
+/// its own, is not counted as a recording, so executions noted one after
+/// another may still run together; lean, as by default, a note marks
+/// nothing and counts nothing either.
 #[test]
 fn markers_are_not_counted_as_recordings() {
+    notes_record_nothing();
+    crate::tests::in_own_process_with(MARKED_CHILD, &[("RAVANA_DRED_LEAN", "0")]);
+}
+
+/// The body of [`markers_are_not_counted_as_recordings`] with the records
+/// following each list's operations.
+#[test]
+fn marked_child() {
+    if !crate::tests::own_process(MARKED_CHILD) {
+        return;
+    }
+    assert_eq!(crate::removal::marked(), crate::removal::kept());
+    notes_record_nothing();
+}
+
+/// On the card: two notes on a fresh list, marked or not, leave its count
+/// of recordings as it was.
+fn notes_record_nothing() {
     let _turn = crate::tests::host::CARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner);

@@ -424,12 +424,39 @@ fn list_names_are_read_back() {
     assert!(names.ends_with(", a list without a name"), "{names}");
 }
 
+/// The whole path of [`full_records_child`], which
+/// [`the_device_keeps_its_records`] runs in a process of its own.
+const FULL_RECORDS_CHILD: &str = "tests::removal::full_records_child";
+
 /// On the card, the device made for the tests keeps its removal records,
-/// as they were turned on before it was made: asked for its lists and its
-/// faulting page while it stands, it answers that they are not available
-/// yet, as only a device keeping them does.
+/// as they were turned on before it was made: asked for its faulting page
+/// while it stands, it answers that it is not available yet, as only a
+/// device keeping it does. Lean, as by default, the lists' operations are
+/// not followed; with `RAVANA_DRED_LEAN=0`, in a process of its own, they
+/// are, and the device answers the same of its lists.
 #[test]
 fn the_device_keeps_its_records() {
+    assert_eq!(crate::removal::enablements(true), [false, true, false]);
+    assert_eq!(crate::removal::enablements(false), [true, true, true]);
+    assert!(!crate::removal::marked());
+    keeps_records();
+    crate::tests::in_own_process_with(FULL_RECORDS_CHILD, &[("RAVANA_DRED_LEAN", "0")]);
+}
+
+/// The body of [`the_device_keeps_its_records`] with the records not lean.
+#[test]
+fn full_records_child() {
+    if !crate::tests::own_process(FULL_RECORDS_CHILD) {
+        return;
+    }
+    assert_eq!(crate::removal::marked(), crate::removal::kept());
+    keeps_records();
+}
+
+/// On the card, with the records kept: the device made for the tests
+/// answers that its faulting page is not available yet, and so of its
+/// lists where the records follow their operations.
+fn keeps_records() {
     use windows::Win32::Graphics::Direct3D12::ID3D12DeviceRemovedExtendedData1;
     let _turn = super::host::CARD
         .lock()
@@ -442,11 +469,14 @@ fn the_device_keeps_its_records() {
     }
     let records: ID3D12DeviceRemovedExtendedData1 = host.device().cast().unwrap();
     let standing = 0x887A_0022_u32.cast_signed();
-    let lists = unsafe { records.GetAutoBreadcrumbsOutput1() }
-        .err()
-        .map(|error| error.code().0);
     let pages = unsafe { records.GetPageFaultAllocationOutput1() }
         .err()
         .map(|error| error.code().0);
-    assert_eq!((lists, pages), (Some(standing), Some(standing)));
+    assert_eq!(pages, Some(standing));
+    if crate::removal::marked() {
+        let lists = unsafe { records.GetAutoBreadcrumbsOutput1() }
+            .err()
+            .map(|error| error.code().0);
+        assert_eq!(lists, Some(standing));
+    }
 }

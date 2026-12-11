@@ -1,7 +1,10 @@
-//! The device's removal records. With them on, the runtime keeps for each
-//! list the operations the card was given and how many it finished, and
-//! for a page the card faulted on the objects that held it or had just
-//! let it go, so a lost device can be told by list, operation and object.
+//! The device's removal records. With them on, the runtime keeps for a
+//! page the card faulted on the objects that held it or had just let it
+//! go, which costs next to nothing, and with `RAVANA_DRED_LEAN=0` for each
+//! list the operations the card was given and how many it finished, so a
+//! lost device can be told by list, operation and object; that costs a
+//! record and a write on the card for every operation, and a text for
+//! every marked one.
 //! They are turned on before the device is made, unless `RAVANA_DRED=0`;
 //! the queues, the lists and the card copies of the title's memory and
 //! textures are named for them, and a failure that finds the device lost
@@ -10,7 +13,8 @@
 //! all of that list's counted by kind, the chunk of structure work whose
 //! event holds the stop with the item it stopped at, and the faulting
 //! page with the objects there and the copies of title memory nearest it.
-//! Indirect executions and dispatches are marked in
+//! While the lists' operations are followed, indirect executions and
+//! dispatches are marked in
 //! their lists, and the report tells a stopped operation by the note of
 //! the last marked one before it, found by counting the markers the
 //! records keep in its list, `draw::trail`, with what the clamp of the
@@ -29,10 +33,10 @@ use windows::Win32::Graphics::Direct3D::WKPDID_D3DDebugObjectNameW;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_AUTO_BREADCRUMB_NODE1, D3D12_AUTO_BREADCRUMB_OP, D3D12_DRED_ALLOCATION_NODE1,
     D3D12_DRED_DEVICE_STATE, D3D12_DRED_DEVICE_STATE_FAULT, D3D12_DRED_DEVICE_STATE_HUNG,
-    D3D12_DRED_DEVICE_STATE_PAGEFAULT, D3D12_DRED_ENABLEMENT_FORCED_ON,
-    D3D12_DRED_PAGE_FAULT_OUTPUT1, D3D12_MESSAGE, D3D12_MESSAGE_SEVERITY_ERROR,
-    D3D12GetDebugInterface, ID3D12CommandList, ID3D12Debug, ID3D12Debug1, ID3D12Device,
-    ID3D12DeviceRemovedExtendedData1, ID3D12DeviceRemovedExtendedData2,
+    D3D12_DRED_DEVICE_STATE_PAGEFAULT, D3D12_DRED_ENABLEMENT, D3D12_DRED_ENABLEMENT_FORCED_OFF,
+    D3D12_DRED_ENABLEMENT_FORCED_ON, D3D12_DRED_PAGE_FAULT_OUTPUT1, D3D12_MESSAGE,
+    D3D12_MESSAGE_SEVERITY_ERROR, D3D12GetDebugInterface, ID3D12CommandList, ID3D12Debug,
+    ID3D12Debug1, ID3D12Device, ID3D12DeviceRemovedExtendedData1, ID3D12DeviceRemovedExtendedData2,
     ID3D12DeviceRemovedExtendedDataSettings, ID3D12DeviceRemovedExtendedDataSettings1,
     ID3D12InfoQueue, ID3D12Object,
 };
@@ -40,6 +44,11 @@ use windows::core::{Interface, PCWSTR};
 
 /// Whether the records are kept: `RAVANA_DRED`, on unless 0.
 static KEPT: Flag = Flag::new("RAVANA_DRED", Rule::OnUnlessZero);
+
+/// Whether the records keep only the objects at a faulting page, leaving
+/// out the lists' operations, their markers and contexts:
+/// `RAVANA_DRED_LEAN`, on unless 0.
+static LEAN: Flag = Flag::new("RAVANA_DRED_LEAN", Rule::OnUnlessZero);
 
 /// How far the debug layer checks: `RAVANA_D3D12_DEBUG`, 1 for every
 /// call, 2 for the card's work as it runs too; off otherwise.
@@ -130,6 +139,29 @@ pub fn kept() -> bool {
     KEPT.on()
 }
 
+/// Whether the records follow each list's operations, so indirect
+/// executions and dispatches are marked and structure work told by its
+/// events: kept, and not lean.
+pub fn marked() -> bool {
+    KEPT.on() && !LEAN.on()
+}
+
+/// What the records turn on, lean or not: each list's operations, the
+/// objects at faulting pages and the operations' contexts, in that order.
+pub const fn enablements(lean: bool) -> [bool; 3] {
+    [!lean, true, !lean]
+}
+
+/// The enablement that turns a part of the records on when `on`, and off
+/// otherwise, whatever the system's own settings say.
+const fn enablement(on: bool) -> D3D12_DRED_ENABLEMENT {
+    if on {
+        D3D12_DRED_ENABLEMENT_FORCED_ON
+    } else {
+        D3D12_DRED_ENABLEMENT_FORCED_OFF
+    }
+}
+
 /// What the runtime answers an ask for the records of a device that
 /// stands, when it keeps them.
 const STANDING: i32 = 0x887A_0022_u32.cast_signed();
@@ -138,7 +170,7 @@ const STANDING: i32 = 0x887A_0022_u32.cast_signed();
 /// answers when asked for the lists and the faulting page before any
 /// loss, as the runtime refuses such an ask as not yet available on a
 /// device that keeps them, and answers otherwise on one that does not,
-/// warned of.
+/// warned of; lean records are judged by the faulting page alone.
 pub fn tell_kept(device: &ID3D12Device) {
     if !KEPT.on() {
         return;
@@ -153,15 +185,17 @@ pub fn tell_kept(device: &ID3D12Device) {
     let pages = unsafe { records.GetPageFaultAllocationOutput1() }
         .err()
         .map_or(0, |error| error.code().0);
-    let kept = lists == STANDING && pages == STANDING;
-    tracing::info!(target: "d3d12", kept, lists = format_args!("{lists:#010x}"), pages = format_args!("{pages:#010x}"), "the device's removal records, as it answers before any loss");
+    let lean = LEAN.on();
+    let kept = pages == STANDING && (lean || lists == STANDING);
+    tracing::info!(target: "d3d12", kept, lean, lists = format_args!("{lists:#010x}"), pages = format_args!("{pages:#010x}"), "the device's removal records, as it answers before any loss");
     if !kept {
         tracing::warn!(target: "d3d12", "the device does not keep its removal records though they were asked for: a lost card will not be told by list or page");
     }
 }
 
 /// Turns the records on for the devices made after, when they are kept:
-/// every operation with its context, and the objects at faulting pages.
+/// the objects at faulting pages, and unless lean every operation with its
+/// context, the parts left out turned off whatever the system says.
 /// Whether they are on.
 pub fn turn_on() -> bool {
     if !KEPT.on() {
@@ -174,10 +208,11 @@ pub fn turn_on() -> bool {
     let Some(settings) = settings else {
         return false;
     };
-    unsafe { settings.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON) };
-    unsafe { settings.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON) };
+    let [operations, pages, contexts] = enablements(LEAN.on());
+    unsafe { settings.SetAutoBreadcrumbsEnablement(enablement(operations)) };
+    unsafe { settings.SetPageFaultEnablement(enablement(pages)) };
     if let Ok(context) = settings.cast::<ID3D12DeviceRemovedExtendedDataSettings1>() {
-        unsafe { context.SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON) };
+        unsafe { context.SetBreadcrumbContextEnablement(enablement(contexts)) };
     }
     true
 }
@@ -309,7 +344,8 @@ pub fn report(device: &ID3D12Device) -> Vec<String> {
 /// execution the card clamped; and with host structures, the instances
 /// found naming one before it was built and the structure work recorded
 /// last, the manifest of the chunk the records named first. A line saying
-/// the records were off when they are.
+/// the records were off when they are, and one saying the lists'
+/// operations were not followed when the records are lean.
 pub fn records(device: &ID3D12Device) -> Vec<String> {
     let mut lines = Vec::new();
     if !KEPT.on() {
@@ -326,9 +362,15 @@ pub fn records(device: &ID3D12Device) -> Vec<String> {
         lines.push(String::from("the runtime keeps no removal records"));
         return lines;
     };
-    match unsafe { records.GetAutoBreadcrumbsOutput1() } {
-        Ok(output) => lines.extend(unsafe { lists(output.pHeadAutoBreadcrumbNode) }),
-        Err(error) => lines.push(format!("no records of lists: {error}")),
+    if LEAN.on() {
+        lines.push(String::from(
+            "the records did not follow the lists' operations (RAVANA_DRED_LEAN=0 follows them)",
+        ));
+    } else {
+        match unsafe { records.GetAutoBreadcrumbsOutput1() } {
+            Ok(output) => lines.extend(unsafe { lists(output.pHeadAutoBreadcrumbNode) }),
+            Err(error) => lines.push(format!("no records of lists: {error}")),
+        }
     }
     match unsafe { records.GetPageFaultAllocationOutput1() } {
         Ok(output) => {
