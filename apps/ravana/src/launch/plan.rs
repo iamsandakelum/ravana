@@ -125,10 +125,7 @@ pub(crate) struct Plan {
 /// starting the game.
 pub(crate) fn settings(screen: &Screen) -> Vec<Plan> {
     if screen.imports() {
-        return vec![
-            import(crate::tables::carried().is_some()),
-            start(screen, true),
-        ];
+        return vec![import(), start(screen, true)];
     }
     match screen.fetches() {
         Some(extra) => vec![fetch(extra), start(screen, true)],
@@ -136,25 +133,18 @@ pub(crate) fn settings(screen: &Screen) -> Vec<Plan> {
     }
 }
 
-/// What getting the BCPack tables does: where they belong, the copy this
-/// program carries when it `carried` one, else the places a person leaves
-/// a copy, when they are not there, the check, where they stay, and coming
-/// back here.
-fn import(carried: bool) -> Plan {
-    let source = if carried {
-        format!(
-            "else copies bcpack-tables.bin from {}",
-            crate::tables::CARRIED
-        )
-    } else {
-        String::from("else imports a copy found beside ravana.exe, in Downloads or on the Desktop")
-    };
+/// What getting the BCPack tables does: where they belong, the places a
+/// person leaves a copy of their own, when they are not there, the check,
+/// where they stay, and coming back here.
+fn import() -> Plan {
     Plan {
         then: false,
         does: String::from("gets the BCPack tables"),
         steps: vec![
             Step::plain(r"looks in Ravana's data folder, %LOCALAPPDATA%\Ravana\data"),
-            Step::plain(source),
+            Step::plain(
+                "else imports a copy found beside ravana.exe, in Downloads or on the Desktop",
+            ),
             Step::plain("checked by its size and SHA-256"),
             Step::plain("kept there for every start"),
             Step::plain("then back here saying they are ready, or what to do"),
@@ -192,13 +182,8 @@ fn fetch(extra: Extra) -> Plan {
 /// areas and how the game is closed.
 pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
     let config = &screen.config;
-    let tables = (!screen.tables).then(|| {
-        Step::plain(if crate::tables::carried().is_some() {
-            "the BCPack tables are copied from ravana.exe first"
-        } else {
-            "the BCPack tables are looked for first: no start without them"
-        })
-    });
+    let tables = (!screen.tables)
+        .then(|| Step::plain("the BCPack tables are looked for first: no start without them"));
     let steps = tables
         .into_iter()
         .chain([

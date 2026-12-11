@@ -7,9 +7,8 @@
 //! its maker's code signature. The launch screen fetches the same downloads
 //! on the same panel, erased at its end so the screen comes back, and asks
 //! which are here. The BCPack decoder tables, which streamed textures need,
-//! are built into `ravana.exe` and copied from there, or imported from a
-//! file the user has, told on a sheet, checked by size and SHA-256 every
-//! way; nothing fetches them.
+//! are imported from a copy the user has, told on a sheet and checked by
+//! size and SHA-256; Ravana ships none and downloads none.
 
 use std::fmt::Write as _;
 use std::os::windows::ffi::OsStrExt;
@@ -1086,30 +1085,27 @@ fn take(package: &[u8], entries: &[zip::Entry], name: &str) -> Result<Vec<u8>> {
     zip::unpack(entry, package.get(header..).context("a damaged archive")?)
 }
 
-/// Imports Microsoft's BCPack decoder tables from `file` into the data
-/// folder when it is the file Ravana's decoder is written against, and
-/// prints the sheet that says so on standard output; a file refused is told
-/// on standard error, as a sheet on a console whose hint says that a key
-/// closes the window when `alone`. Without a file, copies the tables this
-/// program carries, or says, when it was built without them, that a copy
-/// of one's own is imported instead. `plain` asks for lines.
+/// Imports Microsoft's BCPack decoder tables from `file`, a copy the user
+/// has, into the data folder when it is the file Ravana's decoder is
+/// written against, by its size and SHA-256, and prints the sheet that
+/// says so on standard output; a file refused is told on standard error,
+/// as a sheet on a console whose hint says that a key closes the window
+/// when `alone`. Without a file, says where a copy of one's own goes,
+/// [`unnamed`]. `plain` asks for lines.
 ///
 /// # Errors
 ///
-/// Returns an error when the file cannot be read or kept, it is not the
-/// file Ravana knows, or this program carries no tables, as [`Shown`] when
-/// its sheet told it.
+/// Returns an error when the file cannot be read or kept or it is not the
+/// file Ravana knows, or when no file is named while the tables are not
+/// here, as [`Shown`] when its sheet told it.
 fn bcpack(config: &Config, file: Option<&Path>, plain: bool, alone: bool) -> Result<()> {
     let Some(file) = file else {
-        return match crate::tables::carried() {
-            Some(bytes) => copy_carried(config, bytes, plain),
-            None => not_carried(config, plain, alone),
-        };
+        return unnamed(config, plain, alone);
     };
     let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let size = u64::try_from(bytes.len())?;
     let hash = sha256(&bytes);
-    if hash != TABLES_SHA256 {
+    if bytes.len() != TABLES_BYTES || hash != TABLES_SHA256 {
         let error = anyhow!(
             "{} is not the BCPack table file Ravana knows ({} bytes, SHA-256 {hash}); not \
              imported",
@@ -1138,72 +1134,60 @@ fn bcpack(config: &Config, file: Option<&Path>, plain: bool, alone: bool) -> Res
     Ok(())
 }
 
-/// Keeps `bytes`, the BCPack tables this program carries, in the data
-/// folder and prints the sheet that says so on standard output; `plain`
-/// asks for lines.
+/// Says where a copy of the BCPack tables of one's own goes, as `ravana
+/// get bcpack` without a file asks, on a sheet: on standard output while
+/// the tables in the data folder are ready, else on standard error, whose
+/// hint then says that a key closes the window when `alone`. `plain` asks
+/// for lines.
 ///
 /// # Errors
 ///
-/// Returns an error when the tables cannot be kept or the sheet cannot be
-/// printed.
-fn copy_carried(config: &Config, bytes: &[u8], plain: bool) -> Result<()> {
-    crate::tables::keep(config, bytes)?;
-    terminal::print(
-        &imported(
-            crate::tables::CARRIED,
-            &shown_path(&config.data_dir()),
-            u64::try_from(bytes.len())?,
-        ),
-        Stream::Output,
-        plain,
-    )?;
-    Ok(())
-}
-
-/// Says that this program carries no BCPack tables to copy, as a build
-/// made without them, on a sheet on standard error that says what to do
-/// instead; `plain` asks for lines, and the hint says that a key closes
-/// the window when `alone`.
-///
-/// # Errors
-///
-/// Always: nothing was imported, as [`Shown`] when its sheet told it.
-fn not_carried(config: &Config, plain: bool, alone: bool) -> Result<()> {
-    let error = anyhow!(
-        "this ravana.exe was built without the BCPack tables: run ravana get bcpack FILE \
-         with a copy you have, or {}",
-        crate::tables::put(config)
-    );
-    let sheet = uncarried(&shown_path(&config.data_dir()), alone);
+/// Returns an error while the tables are not here, as nothing was
+/// imported; as [`Shown`] when its sheet told it.
+fn unnamed(config: &Config, plain: bool, alone: bool) -> Result<()> {
+    let into = shown_path(&config.data_dir());
+    if crate::tables::ready(config) {
+        terminal::print(&where_to(&into, true, alone), Stream::Output, plain)?;
+        return Ok(());
+    }
+    let error = anyhow!("no file named: {}", crate::tables::get(config));
     if matches!(
         terminal::surface(Stream::Error, plain),
         Surface::Console { .. }
-    ) && terminal::print(&sheet, Stream::Error, plain).is_ok()
+    ) && terminal::print(&where_to(&into, false, alone), Stream::Error, plain).is_ok()
     {
         return Err(anyhow::Error::new(Shown(error)));
     }
     Err(error)
 }
 
-/// The sheet of `ravana get bcpack` on a build made without the tables: no
-/// copy in `ravana.exe` to put into `into`, and what to do instead, or that
-/// a key closes the window when `alone`.
-fn uncarried(into: &str, alone: bool) -> Sheet {
-    let hint = if alone {
-        KEY
+/// The sheet of `ravana get bcpack` without a file: the tables in `into`
+/// imported and checked when `ready`, else not here, as Ravana ships and
+/// downloads none; the steps to a copy of one's own; and nothing imported,
+/// for no file was named, or, while they are not here, that a key closes
+/// the window when `alone`.
+fn where_to(into: &str, ready: bool, alone: bool) -> Sheet {
+    let (state, hint) = if ready {
+        (
+            Row::item(Mark::Done, TABLES_FILE, "imported and checked"),
+            "no file named",
+        )
     } else {
-        "ravana get bcpack FILE imports a copy you have"
+        (
+            Row::item(
+                Mark::Failed,
+                TABLES_FILE,
+                "not here: Ravana ships and downloads none",
+            ),
+            if alone { KEY } else { "no file named" },
+        )
     };
     Sheet::new("get bcpack")
         .context(TABLES)
-        .label("from", vec![plain(crate::tables::CARRIED)])
         .label("into", vec![plain(into)])
         .label("checks", vec![plain(TABLES_CHECK)])
-        .block(vec![Row::item(
-            Mark::Failed,
-            TABLES_FILE,
-            "not built into this ravana.exe",
-        )])
+        .block(vec![state])
+        .block(crate::tables::steps(into, ""))
         .footer(vec![plain("nothing imported")], hint)
 }
 
@@ -1345,7 +1329,7 @@ pub(crate) mod tests {
         AGILITY_SDK, AGILITY_VERSION, AMD, Check, Extra, KEY, MICROSOFT, NVIDIA, Source,
         aftermath_source, agility_source, answered, busy, checked, extras, fidelityfx_source,
         finished, footer, header, imported, kept, kept_words, missing, refusal, refused,
-        sdk_version, sha256, stalled, stopped, streamline_source, uncarried, waiting,
+        sdk_version, sha256, stalled, stopped, streamline_source, waiting, where_to,
         windows_against_agility, windows_d3d12,
     };
     use crate::guard::WIDEST;
@@ -1854,8 +1838,8 @@ pub(crate) mod tests {
         assert_eq!(square(&aftermath), AFTERMATH);
     }
 
-    /// The BCPack tables imported and a file refused, for the guard over
-    /// every view.
+    /// The BCPack tables imported, a file refused, and the tables not here
+    /// and ready without a file named, for the guard over every view.
     pub(crate) fn samples() -> Vec<Sheet> {
         vec![
             imported(
@@ -1864,37 +1848,81 @@ pub(crate) mod tests {
                 u64::try_from(TABLES_BYTES).unwrap(),
             ),
             refusal(r"D:\Files\x.bin", "x.bin", 4_096, true),
-            uncarried(r"%LOCALAPPDATA%\Ravana\data", true),
+            where_to(r"%LOCALAPPDATA%\Ravana\data", false, true),
+            where_to(r"%LOCALAPPDATA%\Ravana\data", true, true),
         ]
     }
 
-    /// `ravana get bcpack` on a build made without the tables imports
-    /// nothing: its sheet is failed, names ravana.exe as where the copy
-    /// would come from, and its hint says that a copy of one's own is
-    /// imported instead, or that a key closes the window when Ravana has
-    /// its console to itself.
+    /// `ravana get bcpack` without a file imports nothing and says where a
+    /// copy of one's own goes, as Ravana ships and downloads none: while
+    /// the tables are not here its sheet is failed with both steps, its
+    /// hint the key that closes the window when Ravana has its console to
+    /// itself, and the command fails with the same steps in its words;
+    /// once they are here the sheet reads them imported and checked.
     #[test]
-    fn a_build_without_the_tables_says_what_to_do() {
-        let sheet = uncarried(r"%LOCALAPPDATA%\Ravana\data", false);
-        assert_eq!(sheet.worst(), Mark::Failed);
-        let lines = sheet.lines();
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("not built into this ravana.exe")),
-            "{lines:#?}"
-        );
+    fn without_a_file_says_where_a_copy_goes() {
+        let into = r"%LOCALAPPDATA%\Ravana\data";
+        let missing = where_to(into, false, false);
+        assert_eq!(missing.worst(), Mark::Failed);
+        let lines = missing.lines();
+        for said in [
+            "× bcpack-tables.bin  not here: Ravana ships and downloads none",
+            "· run ravana get bcpack FILE  imports a copy you have",
+            r"· or put bcpack-tables.bin in %LOCALAPPDATA%\Ravana\data  your own copy",
+            "nothing imported  no file named",
+        ] {
+            assert!(lines.contains(&String::from(said)), "{said}: {lines:#?}");
+        }
+        assert!(!lines.iter().any(|line| line.contains("ravana.exe")));
         assert_eq!(
-            lines.last().map(String::as_str),
-            Some("nothing imported  ravana get bcpack FILE imports a copy you have")
-        );
-        assert_eq!(
-            uncarried(r"%LOCALAPPDATA%\Ravana\data", true)
+            where_to(into, false, true)
                 .lines()
                 .last()
                 .map(String::as_str),
             Some(format!("nothing imported  {KEY}").as_str())
         );
+        let ready = where_to(into, true, true);
+        assert_eq!(ready.worst(), Mark::Done);
+        let lines = ready.lines();
+        assert!(
+            lines.contains(&String::from("√ bcpack-tables.bin  imported and checked")),
+            "{lines:#?}"
+        );
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("nothing imported  no file named")
+        );
+        let home = tempfile::tempdir().unwrap();
+        let settings = config(home.path());
+        let error = super::bcpack(&settings, None, true, false).unwrap_err();
+        assert!(
+            error.to_string().starts_with(&format!(
+                "no file named: run ravana get bcpack FILE, which imports a copy you have into {}",
+                crate::words::shown_path(&settings.data_dir())
+            )),
+            "{error}"
+        );
+        assert!(!settings.data_dir().exists());
+    }
+
+    /// A file named that is not the tables, of their size or not, is
+    /// refused, and nothing is kept.
+    #[test]
+    fn refuses_a_file_that_is_not_the_tables() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = config(home.path());
+        let file = home.path().join("bcpack-tables.bin");
+        for size in [4_096, TABLES_BYTES] {
+            std::fs::write(&file, vec![0_u8; size]).unwrap();
+            let error = super::bcpack(&settings, Some(&file), true, false).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("is not the BCPack table file Ravana knows"),
+                "{error}"
+            );
+        }
+        assert!(!crate::tables::kept(&settings).exists());
     }
 
     /// The D3D12 SDK version a core runtime is reads from its export: this

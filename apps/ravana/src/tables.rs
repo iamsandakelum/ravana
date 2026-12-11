@@ -1,17 +1,13 @@
 //! Microsoft's BCPack decoder tables, which the game's streamed textures
 //! need: whether they are imported and checked in Ravana's data folder,
-//! the copy a release build of `ravana.exe` carries inside it, what every
-//! message tells a person to do for them (run `ravana get bcpack`, which
-//! copies them there from `ravana.exe`, or on a build made without them
-//! `ravana get bcpack FILE` with a copy of one's own, or put a copy there),
-//! the files that
-//! may be them in the places a person leaves a download (beside
+//! what every message tells a person to do for them (import a copy of
+//! their own with `ravana get bcpack FILE`, or put one there), the files
+//! that may be them in the places a person leaves a download (beside
 //! `ravana.exe`, then Downloads, then the Desktop), taken in quietly, and
-//! keeping them as `ravana get bcpack` does. Every start looks for them
-//! when they are missing, copies them from `ravana.exe` when it carries
-//! them, and is refused, with what to do, while they still are; nothing
-//! downloads them. The launch screen and the run view read the file
-//! itself, and nothing of this is logged.
+//! keeping them as `ravana get bcpack` does. Ravana ships none and
+//! downloads none. Every start looks for them when they are missing and is
+//! refused, with what to do, while they still are. The launch screen and
+//! the run view read the file itself, and nothing of this is logged.
 
 use std::path::{Path, PathBuf};
 
@@ -32,58 +28,35 @@ pub(crate) const WHAT: &str = "BCPack decoder tables";
 /// Why a start needs the tables.
 pub(crate) const WHY: &str = "the game's streamed textures need them: without them faces, bodies and much of the world draw black";
 
-/// Where to put the tables for `config`'s starts: its data folder, as views
-/// show a path.
-pub(crate) fn put(config: &Config) -> String {
-    format!(
-        "put {TABLES_FILE} in {}",
-        crate::words::shown_path(&config.data_dir())
-    )
+/// The command that imports a copy of the tables one has.
+const RUN: &str = "run ravana get bcpack FILE";
+
+/// What that command does.
+const DOES: &str = "imports a copy you have";
+
+/// Where to put the tables for starts whose data folder is `into`, as
+/// views show a path.
+fn put(into: &str) -> String {
+    format!("put {TABLES_FILE} in {into}")
 }
 
-/// Where a copy this program carries comes from, in sheets and news.
-pub(crate) const CARRIED: &str = "ravana.exe";
-
-/// The BCPack tables built into this program by a release build.
-#[cfg(embedded_tables)]
-const EMBEDDED: Option<&[u8]> = Some(include_bytes!(env!("RAVANA_TABLES_PATH")));
-
-/// The BCPack tables built into this program by a release build.
-#[cfg(not(embedded_tables))]
-const EMBEDDED: Option<&[u8]> = None;
-
-/// The tables this program carries, when its build put them in and they
-/// are the ones Ravana's decoder is written against: their size and their
-/// SHA-256 are the ones it knows.
-pub(crate) fn carried() -> Option<&'static [u8]> {
-    EMBEDDED.filter(|bytes| is_bytes(bytes, TABLES_BYTES, TABLES_SHA256))
-}
-
-/// Whether `bytes` are `size` long and their SHA-256 is `hash`.
-fn is_bytes(bytes: &[u8], size: usize, hash: &str) -> bool {
-    bytes.len() == size && crate::get::sha256(bytes).eq_ignore_ascii_case(hash)
-}
-
-/// The command that gets the tables on this build, and what it does:
-/// `ravana get bcpack` copies the tables this program carries; on a build
-/// made without them, `ravana get bcpack FILE` imports a copy one has.
-fn command() -> (&'static str, &'static str) {
-    if carried().is_some() {
-        ("run ravana get bcpack", "copies them from ravana.exe")
-    } else {
-        ("run ravana get bcpack FILE", "imports a copy you have")
-    }
-}
-
-/// What to do for `config`'s starts to have the tables: copy them from this
-/// program into its data folder when it carries them, else import a copy
-/// of one's own there, or put a copy there, as views show a path.
+/// What to do for `config`'s starts to have the tables: import a copy of
+/// one's own into its data folder, or put one there, as views show a path.
 pub(crate) fn get(config: &Config) -> String {
-    let (run, does) = command();
     format!(
-        "{run}, which {does} into {}, or put your own {TABLES_FILE} there",
+        "{RUN}, which {DOES} into {}, or put your own {TABLES_FILE} there",
         crate::words::shown_path(&config.data_dir())
     )
+}
+
+/// The steps to the tables for starts whose data folder is `into`, a row
+/// each: import a copy of one's own, what that does followed by `then`, or
+/// put one there.
+pub(crate) fn steps(into: &str, then: &str) -> Vec<Row> {
+    vec![
+        Row::item(Mark::Waiting, RUN, &format!("{DOES}{then}")),
+        Row::item(Mark::Waiting, &format!("or {}", put(into)), "your own copy"),
+    ]
 }
 
 /// The tables as a start or Enter on their row finds them.
@@ -91,12 +64,9 @@ pub(crate) fn get(config: &Config) -> String {
 pub(crate) enum Found {
     /// Imported and checked already.
     Ready,
-    /// Copied just now from the copy this program carries.
-    Carried,
     /// Imported just now from this file.
     Imported(PathBuf),
-    /// Not imported, not carried, and no file in the places looked in is
-    /// them.
+    /// Not imported, and no file in the places looked in is them.
     Missing,
 }
 
@@ -173,26 +143,18 @@ pub(crate) fn keep(config: &Config, bytes: &[u8]) -> Result<PathBuf> {
 
 /// The tables for `config` as a start finds them, against tables `bytes`
 /// long with the SHA-256 `hash`: ready when imported and checked; else
-/// copied from `carried`, the copy this program carries, when it is them;
-/// else imported from the first file in `folders` that is them; else
-/// missing.
+/// imported from the first file in `folders` that is them; else missing.
 ///
 /// # Errors
 ///
-/// Returns an error when the copy carried or a file found cannot be read
-/// or kept.
+/// Returns an error when a file found cannot be read or kept.
 pub(crate) fn find_or_import(
     config: &Config,
     folders: &[PathBuf],
     (bytes, hash): (usize, &str),
-    carried: Option<&[u8]>,
 ) -> Result<Found> {
     if is_tables(&kept(config), bytes, hash) {
         return Ok(Found::Ready);
-    }
-    if let Some(carried) = carried.filter(|carried| is_bytes(carried, bytes, hash)) {
-        keep(config, carried)?;
-        return Ok(Found::Carried);
     }
     let Some(file) = find_in(folders, bytes, hash) else {
         return Ok(Found::Missing);
@@ -205,12 +167,11 @@ pub(crate) fn find_or_import(
     Ok(Found::Imported(file))
 }
 
-/// [`find_or_import`] with the copy this program carries and the places a
-/// person leaves the tables, for the tables Ravana's decoder is written
-/// against; missing when they cannot be read or kept.
+/// [`find_or_import`] with the places a person leaves the tables, for the
+/// tables Ravana's decoder is written against; missing when they cannot be
+/// read or kept.
 pub(crate) fn ensure(config: &Config) -> Found {
-    find_or_import(config, &places(), (TABLES_BYTES, TABLES_SHA256), carried())
-        .unwrap_or(Found::Missing)
+    find_or_import(config, &places(), (TABLES_BYTES, TABLES_SHA256)).unwrap_or(Found::Missing)
 }
 
 /// What a start of `config` refused for want of the tables says, with what
@@ -244,18 +205,10 @@ pub(crate) fn refusal(config: &Config, alone: bool) -> Sheet {
             "BCPack",
             vec![plain("not here: "), plain(WHY)],
         )])
-        .block(vec![
-            Row::item(
-                Mark::Waiting,
-                command().0,
-                &format!("{}, then start again", command().1),
-            ),
-            Row::item(
-                Mark::Waiting,
-                &format!("or {}", put(config)),
-                "your own copy",
-            ),
-        ])
+        .block(steps(
+            &crate::words::shown_path(&config.data_dir()),
+            ", then start again",
+        ))
         .footer(vec![plain("the game was not started")], hint)
 }
 
@@ -293,55 +246,25 @@ mod tests {
         assert_eq!(find_in(&folders, wanted.0, &wanted.1), Some(right.clone()));
         let home = tempfile::tempdir().unwrap();
         let settings = config(home.path().to_path_buf());
-        let found = find_or_import(&settings, &folders, (wanted.0, &wanted.1), None).unwrap();
+        let found = find_or_import(&settings, &folders, (wanted.0, &wanted.1)).unwrap();
         assert_eq!(found, Found::Imported(right));
         assert_eq!(std::fs::read(kept(&settings)).unwrap(), tables);
         assert_eq!(
-            find_or_import(&settings, &[], (wanted.0, &wanted.1), None).unwrap(),
+            find_or_import(&settings, &[], (wanted.0, &wanted.1)).unwrap(),
             Found::Ready
         );
         let empty = tempfile::tempdir().unwrap();
         let bare = config(empty.path().to_path_buf());
         assert_eq!(
-            find_or_import(&bare, &[], (wanted.0, &wanted.1), None).unwrap(),
+            find_or_import(&bare, &[], (wanted.0, &wanted.1)).unwrap(),
             Found::Missing
         );
     }
 
-    /// A copy this program carries is copied in before any folder is
-    /// looked in, once it is the tables; a copy that is not them is passed
-    /// over for the folders, and the tables already in the data folder
-    /// stay as they are.
-    #[test]
-    fn copies_the_tables_it_carries() {
-        let tables = b"the tables, as a test has them".to_vec();
-        let wanted = (tables.len(), hash(&tables));
-        let folder = tempfile::tempdir().unwrap();
-        let left = folder.path().join("bcpack-tables.bin");
-        std::fs::write(&left, &tables).unwrap();
-        let folders = vec![PathBuf::from(folder.path())];
-        let home = tempfile::tempdir().unwrap();
-        let settings = config(home.path().to_path_buf());
-        let found = find_or_import(&settings, &folders, (wanted.0, &wanted.1), Some(&tables));
-        assert_eq!(found.unwrap(), Found::Carried);
-        assert_eq!(std::fs::read(kept(&settings)).unwrap(), tables);
-        assert_eq!(
-            find_or_import(&settings, &folders, (wanted.0, &wanted.1), Some(&tables)).unwrap(),
-            Found::Ready
-        );
-        let other = tempfile::tempdir().unwrap();
-        let fresh = config(other.path().to_path_buf());
-        let wrong = vec![7_u8; tables.len()];
-        assert_eq!(
-            find_or_import(&fresh, &folders, (wanted.0, &wanted.1), Some(&wrong)).unwrap(),
-            Found::Imported(left)
-        );
-    }
-
     /// A start refused says why and what to do, on its sheet and in its
-    /// words: on a build made without the tables, import a copy of one's own
-    /// into the home's data folder, or put the file there; neither names the
-    /// places a copy is taken in from.
+    /// words: import a copy of one's own into the home's data folder, or
+    /// put the file there; neither names the places a copy is taken in
+    /// from, nor offers a copy from ravana.exe.
     #[test]
     fn a_start_without_the_tables_says_what_to_do() {
         let home = tempfile::tempdir().unwrap();
@@ -357,6 +280,7 @@ mod tests {
             "{words}"
         );
         assert!(!words.contains("Downloads"), "{words}");
+        assert!(!words.contains("ravana.exe"), "{words}");
         let drawn = refusal(&settings, false)
             .framed(100, &ravana_core::panel::PLAIN)
             .join("\n");
@@ -374,6 +298,7 @@ mod tests {
             "{drawn}"
         );
         assert!(!drawn.contains("Downloads"), "{drawn}");
+        assert!(!drawn.contains("ravana.exe"), "{drawn}");
         assert!(drawn.contains("the game was not started"), "{drawn}");
     }
 }

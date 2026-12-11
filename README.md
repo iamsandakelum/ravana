@@ -195,11 +195,13 @@ The doctor checks Windows, the CPU, memory, power, the sound device, the GPU and
 
 The game's streamed textures need Microsoft's BCPack decoder tables. Without them, faces, bodies and much of the world render black.
 
-- The tables are built into the `ravana.exe` of each release. The first start copies them into place. There is nothing to fetch.
-- A `ravana.exe` you build yourself contains them only if your data folder held them at build time.
-- To use your own copy, run `ravana get bcpack <file>`. A start also imports a matching file with `bcpack` in its name from beside `ravana.exe`, from Downloads or from the Desktop.
+Ravana does not ship or download these tables. You supply your own copy:
 
-The tables go to `%LOCALAPPDATA%\Ravana\data\bcpack-tables.bin`, and Ravana checks their size and SHA-256. Ravana never downloads them. If the tables are missing, a start stops and says what to do.
+- Run `ravana get bcpack <file>`. Ravana checks the file's size and SHA-256, then copies it to `%LOCALAPPDATA%\Ravana\data\bcpack-tables.bin`.
+- Or put the file there yourself. A start checks it the same way.
+- A start also imports a matching file with `bcpack` in its name from beside `ravana.exe`, from Downloads or from the Desktop.
+
+Without a file, `ravana get bcpack` says where your copy goes. If the tables are missing, a start stops and says what to do.
 
 <details>
 <summary><b>Sample import</b></summary>
@@ -285,7 +287,7 @@ The launch screen shows your PC and game, and lists Ravana's settings with the v
 | <kbd>R</kbd> | Reset Ravana's settings to this PC's defaults |
 | <kbd>Esc</kbd> or <kbd>Q</kbd> | Quit |
 
-- **Settings page:** Ravana's settings, then `get` rows for the BCPack tables, DLSS, FSR and the Direct3D 12 Agility runtime.
+- **Settings page:** Ravana's settings, then a `get` row that finds your copy of the BCPack tables, and `get` rows for DLSS, FSR and the Direct3D 12 Agility runtime.
 - **Game settings page:** the game's own settings. `console` marks the Series X value, and <kbd>R</kbd> restores the game's defaults.
 - **Saves page:** back up the saves, restore a backup (<kbd>Enter</kbd> twice) or open the saves folder. Each start from the launch screen also backs up changed saves first, keeping the 10 newest automatic backups.
 - **Log page:** open a log or the logs folder.
@@ -408,7 +410,7 @@ With the mouse, click a row, the arrows beside a value, or a tab. The wheel scro
 | `ravana paths` | Shows the game folder, Ravana's folder and the settings file in use |
 | `ravana controls [--defaults]` | Lists every key binding. `--defaults` leaves out your changes. |
 | `ravana get dlss` · `fsr` · `d3d12` · `aftermath` | Downloads an [optional extra](#optional-extras) |
-| `ravana get bcpack [FILE]` | Copies the BCPack tables built into `ravana.exe` into place, or imports them from `FILE` |
+| `ravana get bcpack [FILE]` | Imports your own copy of the BCPack tables from `FILE`. Without `FILE`, says where your copy goes. |
 
 Until the pipeline records are complete, `ravana warm` first starts the game by itself to record them.
 
@@ -711,7 +713,7 @@ Ravana downloads these only when you ask, with `ravana get` or a `get` row on th
 | `ravana get fsr` | AMD FSR upscaling and frame generation | FSR SDK v2.4.0, AMD's GitHub | 83 MB | AMD's signature and SHA-256 |
 | `ravana get d3d12` | Direct3D 12 Agility runtime, for older Windows builds only | Agility SDK 1.614.1, nuget.org | 3 MB | SHA-256 and Microsoft's signature |
 | `ravana get aftermath` | NVIDIA Nsight Aftermath, for GPU crash dumps | Nsight Aftermath SDK 2026.3.0, NVIDIA's developer site | | SHA-256 and NVIDIA's signature |
-| `ravana get bcpack` | BCPack decoder tables | Built into `ravana.exe` | 76 KB | Size and SHA-256 |
+| `ravana get bcpack FILE` | BCPack decoder tables | Your own copy. Ravana ships and downloads none. | 76 KB | Size and SHA-256 |
 
 Downloads go to `%LOCALAPPDATA%\Ravana\data\redist`, with each maker's licence. NVIDIA Image Scaling is built in. Aftermath is not on the launch screen, and your own `GFSDK_Aftermath_Lib.x64.dll` beside `ravana.exe` also works.
 
@@ -739,7 +741,7 @@ When the game stops, Ravana shows the reason and saves the log in `%LOCALAPPDATA
 | `VCRUNTIME140.dll` was not found | Visual C++ runtime missing | Install the Visual C++ Redistributable (x64): `winget install Microsoft.VCRedist.2015+.x64` |
 | *no game found* | No game folder found or named | Move `ravana.exe` into the game folder, or use `--game-dir` or `[paths] game_dir`. |
 | *does not hold the game* | The named folder lacks `MicrosoftGame.Config` or its program | Name the folder that contains `MicrosoftGame.Config`. |
-| A start is refused for missing BCPack tables | Tables not in place | Run `ravana get bcpack`, or `ravana get bcpack <file>` with your own copy. |
+| A start is refused for missing BCPack tables | Tables not in place | Run `ravana get bcpack <file>` with your own copy. Ravana ships and downloads none. |
 | Corrupted graphics or missing textures | Pipelines not built yet | Run `ravana warm`, then start again. |
 | Pipelines are rebuilt on every start | The NVIDIA shader cache is full | In the NVIDIA Control Panel, under **Manage 3D settings**, set **Shader Cache Size** to **Unlimited**. Then run `ravana warm`. |
 | A driver warning, or a stop while pipelines build | NVIDIA driver older than 621.47 | Update the driver. |
@@ -882,7 +884,7 @@ cd ravana
 cargo xtask dist
 ```
 
-The result is `target\dist\ravana.exe`, a single file with the runtime built in. If `%LOCALAPPDATA%\Ravana\data\bcpack-tables.bin` exists and matches, it is embedded too.
+The result is `target\dist\ravana.exe`, a single file with the runtime built in. It contains no BCPack tables.
 
 - `rust-toolchain.toml` pins Rust 1.100.1. Rustup installs it on the first build.
 - The build compiles three HLSL shaders with the Windows SDK's `dxc.exe`, which the C++ build tools install.
@@ -939,13 +941,13 @@ Ravana is free software, and forks are welcome. Every fork follows these rules:
 
 A fork is its own project, run by its owner alone. Ravana's creator does not review, control, host or endorse any fork, and takes no responsibility for what one contains or says. A fork that breaks these rules does so on its owner's responsibility and is not part of Ravana.
 
-**For rights holders.** This repository contains no files, assets or keys from the game or its platform, and it does not name the game. It holds only the facts about the supported build listed in the [FAQ](#is-this-legal). Its releases contain one platform file, Microsoft's BCPack decoder tables. A concern about a fork is for that fork's owner, or for GitHub about that fork's repository.
+**For rights holders.** This repository contains no files, assets or keys from the game or its platform, and it does not name the game. It holds only the facts about the supported build listed in the [FAQ](#is-this-legal). Ravana does not ship or download Microsoft's BCPack decoder tables. Each user supplies their own copy. A concern about a fork is for that fork's owner, or for GitHub about that fork's repository.
 
 ## Legal
 
 Ravana's code contains no files, assets or programs from the game, the console or its platform. It holds only the facts about the supported build listed in the [FAQ](#is-this-legal). Ravana is not affiliated with or endorsed by the game's publisher, Microsoft, NVIDIA or AMD. It decrypts nothing and holds no keys. It runs only a copy of the game you already have, and names neither the game nor its makers. Forks are not covered by this section (see [Forking](#forking)).
 
-Optional downloads come from their makers under their own licences, which are saved beside the files. Microsoft's BCPack decoder tables are not part of Ravana's code. They are the one platform file in Ravana's releases: beta releases carry them inside `ravana.exe`, and a start copies them into place.
+Optional downloads come from their makers under their own licences, which are saved beside the files. Microsoft's BCPack decoder tables are not part of Ravana. Ravana does not ship or download them, and each user supplies their own copy.
 
 **Use at your own risk.** Ravana is a compatibility layer, written from scratch, that lets software built for one machine run on another. It is not a key. The facts it holds about the supported build are there only so it can do that job. It ships, unlocks and obtains no game, so it cannot run anything you do not already have. What you run with it, and whether you may, is your decision and your responsibility. Ravana comes with no warranty of any kind, and its authors accept no liability for how anyone uses it, as sections 15 and 16 of the [licence](LICENSE) set out. Nothing in this README is legal advice.
 
