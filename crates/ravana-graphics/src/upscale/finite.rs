@@ -16,14 +16,17 @@
 //!
 //! The counts come back a few evaluations later, and a line a second tells
 //! the values replaced a frame. An input in a format or state the pass
-//! cannot read or write is left as the game made it and counted, and why is
-//! said once for each input. With `RAVANA_DLSS_MOTION_CHECKED`, on unless
-//! 0, an input DLSS is told is in the common state is taken too: a texture
-//! the title's own barriers keep, the motion vectors among them, which the
-//! lists hand DLSS in the common layout, where compute shaders read it. A
-//! motion texture of four float channels is copied as it is. A refusal of
-//! the pass's objects is said once and the pass given up for the run, DLSS
-//! then reading the game's textures as before.
+//! cannot read or write is left as the game made it and counted. With
+//! `RAVANA_DLSS_MOTION_CHECKED`, on unless 0, the pass takes more and says
+//! once for each input why it leaves it: an input DLSS is told is in the
+//! common state, a texture the title's own barriers keep, the motion vectors
+//! among them, which the lists hand DLSS in the common layout, where compute
+//! shaders read it; and motion vectors of four float channels. The motion
+//! vectors are then checked in x and y alone, which DLSS reads, z and w
+//! copied as they are. At 0 the pass takes, checks and counts what it did
+//! before and says nothing. A refusal of the pass's objects is said once and
+//! the pass given up for the run, DLSS then reading the game's textures as
+//! before.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -61,9 +64,11 @@ use crate::resource::copies::PcTexture;
 /// 0.
 static FINITE: Flag = Flag::new("RAVANA_DLSS_FINITE", Rule::OnUnlessZero);
 
-/// Whether the pass takes an input DLSS is told is in the common state:
+/// Whether the pass also takes the inputs DLSS is told are in the common
+/// state and motion vectors of four float channels, checks the motion
+/// vectors in x and y alone and says why it leaves an input:
 /// `RAVANA_DLSS_MOTION_CHECKED`, on unless 0.
-static COMMON_INPUTS: Flag = Flag::new("RAVANA_DLSS_MOTION_CHECKED", Rule::OnUnlessZero);
+static MOTION_CHECKED: Flag = Flag::new("RAVANA_DLSS_MOTION_CHECKED", Rule::OnUnlessZero);
 
 /// The inputs' names, as the line saying why one is left gives them.
 const NAMES: [&str; INPUTS] = ["colour", "depth", "motion vectors"];
@@ -71,14 +76,16 @@ const NAMES: [&str; INPUTS] = ["colour", "depth", "motion vectors"];
 /// Whether why each input was left has been said.
 static LEFT_SAID: [AtomicBool; INPUTS] = [const { AtomicBool::new(false) }; INPUTS];
 
-/// The pass's program: a thread a texel, its components that are not finite
-/// replaced by the fill, the texel counted at its input's place.
+/// The pass's program: a thread a texel, its components among those
+/// checked, a bit each from x's, that are not finite replaced by the fill,
+/// the texel counted at its input's place; the others copied as they are.
 const SOURCE: &str = "cbuffer Constants : register(b0)
 {
     uint width;
     uint height;
     uint place;
     float fill;
+    uint components;
 };
 Texture2D<float4> source : register(t0);
 RWTexture2D<float4> target : register(u0);
@@ -91,7 +98,7 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     }
     float4 value = source.Load(int3(id.xy, 0));
-    bool4 kept = isfinite(value);
+    bool4 kept = isfinite(value) || (components & uint4(1, 2, 4, 8)) == 0;
     if (!all(kept))
     {
         value = kept ? value : fill.xxxx;
@@ -102,9 +109,17 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 ";
 
-/// The pass's root signature: its four constants, the input's view and its
+/// The pass's root signature: its five constants, the input's view and its
 /// copy's, and the counts.
-const SIGNATURE: &str = "#define SIGNATURE \"RootConstants(num32BitConstants = 4, b0), DescriptorTable(SRV(t0), UAV(u0)), UAV(u1)\"\n";
+const SIGNATURE: &str = "#define SIGNATURE \"RootConstants(num32BitConstants = 5, b0), DescriptorTable(SRV(t0), UAV(u0)), UAV(u1)\"\n";
+
+/// The components the pass checks of an input, a bit each from x's: all
+/// four.
+const EVERY_COMPONENT: u32 = 0xF;
+
+/// The components it checks of the motion vectors with
+/// `RAVANA_DLSS_MOTION_CHECKED`: x and y, the two DLSS reads.
+const MOTION_COMPONENTS: u32 = 0x3;
 
 /// The texels a group of the pass covers on a side.
 const GROUP: u32 = 8;
@@ -222,12 +237,15 @@ pub fn scalars(view: &mut View, exposure: &mut f32) {
 /// writes its copy in: the colour's typed format for both, sRGB ones left
 /// out as unordered views cannot be; the depth as 32-bit floats or the
 /// float plane of its typeless format, written as 32-bit floats; the motion
-/// vectors' typed float format of two channels or of four for both. None
-/// for any other.
-pub const fn formats(place: usize, format: u32) -> Option<(u32, u32)> {
+/// vectors' typed float format of two channels for both, and where
+/// `checked`, with `RAVANA_DLSS_MOTION_CHECKED`, of four. None for any
+/// other.
+pub const fn formats(place: usize, format: u32, checked: bool) -> Option<(u32, u32)> {
     match (place, format) {
-        (COLOUR | MOTION, 1 | 2) => Some((2, 2)),
-        (COLOUR | MOTION, 9 | 10) => Some((10, 10)),
+        (COLOUR, 1 | 2) => Some((2, 2)),
+        (COLOUR, 9 | 10) => Some((10, 10)),
+        (MOTION, 1 | 2) if checked => Some((2, 2)),
+        (MOTION, 9 | 10) if checked => Some((10, 10)),
         (COLOUR, 23 | 24) => Some((24, 24)),
         (COLOUR, 26) => Some((26, 26)),
         (COLOUR, 27 | 28) => Some((28, 28)),
@@ -591,36 +609,73 @@ const fn readable(state: u32, common: bool) -> bool {
     state & SHADER_READ.0.cast_unsigned() != 0 || (common && state == 0)
 }
 
+/// The components the pass checks of input `place`, a bit each from x's:
+/// where `checked`, x and y of the motion vectors; else all four.
+const fn components(place: usize, checked: bool) -> u32 {
+    if checked && place == MOTION {
+        MOTION_COMPONENTS
+    } else {
+        EVERY_COMPONENT
+    }
+}
+
+/// Why the pass leaves an input as the game made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// The state DLSS is told it is in, not one the pass reads.
+    State(u32),
+    /// Its dimension, samples and format, of no plain 2D texture.
+    Shape(i32, u32, u32),
+    /// Its format, not one the pass reads.
+    Format(u32),
+    /// The formats it is read and written in, which the card does not load
+    /// in shaders or store through unordered views.
+    Support(u32, u32),
+}
+
+impl Left {
+    /// The words the log says it in.
+    fn words(self) -> String {
+        match self {
+            Self::State(state) => format!("its state {state:#x} is not one compute shaders read"),
+            Self::Shape(dimension, samples, format) => format!(
+                "it is no plain 2D texture: dimension {dimension}, {samples} samples, format {format}"
+            ),
+            Self::Format(format) => format!("its format {format} is not one the pass reads"),
+            Self::Support(read, written) => format!(
+                "the card does not load format {read} or store format {written} through unordered views"
+            ),
+        }
+    }
+}
+
 /// Input `place`, `input` in `state`, as the pass can take it on `device`:
-/// a plain 2D texture in a state [`readable`] takes with `common`, of a
-/// format the pass reads and writes; else why not.
+/// a plain 2D texture in a state [`readable`] takes, of a format
+/// [`formats`] gives, both with `checked`, that the card reads and writes;
+/// else why not.
 fn admitted<'a>(
     device: &ID3D12Device,
     place: usize,
     (input, state): (&'a ID3D12Resource, u32),
-    common: bool,
-) -> Result<Taken<'a>, String> {
-    if !readable(state, common) {
-        return Err(format!(
-            "its state {state:#x} is not one compute shaders read"
-        ));
+    checked: bool,
+) -> Result<Taken<'a>, Left> {
+    if !readable(state, checked) {
+        return Err(Left::State(state));
     }
     let description = unsafe { input.GetDesc() };
     let format = u32::try_from(description.Format.0).unwrap_or(0);
     if description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || description.SampleDesc.Count != 1
     {
-        return Err(format!(
-            "it is no plain 2D texture: dimension {}, {} samples, format {format}",
-            description.Dimension.0, description.SampleDesc.Count
+        return Err(Left::Shape(
+            description.Dimension.0,
+            description.SampleDesc.Count,
+            format,
         ));
     }
-    let (read, written) = formats(place, format)
-        .ok_or_else(|| format!("its format {format} is not one the pass reads"))?;
+    let (read, written) = formats(place, format, checked).ok_or(Left::Format(format))?;
     if !supported(device, read, written) {
-        return Err(format!(
-            "the card does not load format {read} or store format {written} through unordered views"
-        ));
+        return Err(Left::Support(read, written));
     }
     Ok(Taken {
         texture: input,
@@ -631,44 +686,61 @@ fn admitted<'a>(
     })
 }
 
-/// Says once for input `place` why the pass left it as the game made it.
-fn left_said(place: usize, why: &str) {
+/// Says once for input `place` why the pass left it as the game made it,
+/// its words made only then.
+fn left_said(place: usize, why: Left) {
     let (Some(said), Some(name)) = (LEFT_SAID.get(place), NAMES.get(place)) else {
         return;
     };
     if !said.swap(true, Ordering::Relaxed) {
-        tracing::info!(target: "d3d12", input = name, why, "an input of DLSS's is left as the game made it, its values not made finite (RAVANA_DLSS_FINITE, RAVANA_DLSS_MOTION_CHECKED)");
+        let words = why.words();
+        tracing::info!(target: "d3d12", input = name, why = words.as_str(), "an input of DLSS's is left as the game made it, its values not made finite (RAVANA_DLSS_FINITE, RAVANA_DLSS_MOTION_CHECKED)");
     }
+}
+
+/// The inputs of `inputs` the pass takes on `device`, as [`admitted`] says
+/// with `checked`; each one given and left counted and, where `checked`,
+/// why said.
+fn taken_of<'a>(
+    device: &ID3D12Device,
+    inputs: &[Option<(&'a ID3D12Resource, u32)>; INPUTS],
+    checked: bool,
+) -> Vec<Taken<'a>> {
+    inputs
+        .iter()
+        .enumerate()
+        .filter_map(
+            |(place, input)| match admitted(device, place, (*input)?, checked) {
+                Ok(found) => Some(found),
+                Err(why) => {
+                    COUNTS[LEFT + place].fetch_add(1, Ordering::Relaxed);
+                    if checked {
+                        left_said(place, why);
+                    }
+                    None
+                }
+            },
+        )
+        .collect()
 }
 
 /// Records into `list` on `device` the pass over `inputs` with `kept`'s
 /// objects, the depth's components that are not finite replaced by
 /// `far`: each input taken written into its copy, the counts copied for
-/// reading back and those of the oldest reading added to the line's. The
-/// copies by input, each told in the state DLSS reads it in, and what to
-/// keep alive until the list has run; why the pass cannot run.
+/// reading back and those of the oldest reading added to the line's. Where
+/// `checked`, with `RAVANA_DLSS_MOTION_CHECKED`, it takes and checks the
+/// inputs as [`admitted`] and [`components`] say and says why it leaves
+/// one. The copies by input, each told in the state DLSS reads it in, and
+/// what to keep alive until the list has run; why the pass cannot run.
 fn record_on(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
     kept: &mut Kept,
     (inputs, far): ([Option<(&ID3D12Resource, u32)>; INPUTS], f32),
+    checked: bool,
 ) -> Result<(Swapped, Alive), String> {
     let mut swapped: Swapped = [None, None, None];
-    let common = COMMON_INPUTS.on();
-    let taken: Vec<Taken<'_>> = inputs
-        .iter()
-        .enumerate()
-        .filter_map(
-            |(place, input)| match admitted(device, place, (*input)?, common) {
-                Ok(found) => Some(found),
-                Err(why) => {
-                    COUNTS[LEFT + place].fetch_add(1, Ordering::Relaxed);
-                    left_said(place, &why);
-                    None
-                }
-            },
-        )
-        .collect();
+    let taken = taken_of(device, &inputs, checked);
     if taken.is_empty() {
         return Ok((swapped, Vec::new()));
     }
@@ -707,8 +779,10 @@ fn record_on(
             input.size.1,
             u32::try_from(input.place).unwrap_or(0),
             fill.to_bits(),
+            components(input.place, checked),
         ];
-        unsafe { list.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0) };
+        let count = u32::try_from(words.len()).unwrap_or(0);
+        unsafe { list.SetComputeRoot32BitConstants(0, count, words.as_ptr().cast(), 0) };
         unsafe { list.SetComputeRootDescriptorTable(1, table) };
         unsafe {
             list.Dispatch(width.div_ceil(GROUP), input.size.1.div_ceil(GROUP), 1);
@@ -811,7 +885,13 @@ pub fn textures(
     SPEAKER.call_once(|| crate::output::meter::add_speaker(speak));
     let textures = inputs.map(|input| input.map(|(copy, state)| (copy.texture(), state)));
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-    let recorded = record_on(host.device(), list.list(), &mut kept, (textures, far));
+    let recorded = record_on(
+        host.device(),
+        list.list(),
+        &mut kept,
+        (textures, far),
+        MOTION_CHECKED.on(),
+    );
     drop(kept);
     match recorded {
         Ok((swapped, alive)) => {
