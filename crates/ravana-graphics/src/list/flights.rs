@@ -782,6 +782,21 @@ pub fn meets(wait: &ValueWait) -> Option<bool> {
     found
 }
 
+/// Whether only a landing may meet `wait`, for the line's gaps: flights in
+/// the line or being landed may write its place, or write it with a value
+/// not known before they land. Not counted as a wait met.
+pub fn waits_for_landing(wait: &ValueWait) -> bool {
+    let line = line();
+    if line.items.is_empty() && !line.landing {
+        return false;
+    }
+    let queued = line.items.iter().flat_map(|item| match item {
+        Item::Flight(flown) => flown.values.as_slice(),
+        Item::Signal(..) | Item::Present(..) => &[],
+    });
+    met_in(&line.written, line.in_hand.iter().chain(queued), wait).is_none()
+}
+
 /// The value of the host's fence behind the first flight in the line
 /// whose landing meets `wait` exactly, 0 where one being landed does, as
 /// the card has run those; none where none does, `RAVANA_MET_BY_FLIGHTS=0`
@@ -1101,6 +1116,14 @@ fn relay() {
                 }
                 line.landing = true;
                 let taken = line.items.drain(..ready).collect::<Vec<Item>>();
+                if crate::queue::jobs::gaps_on()
+                    && !line
+                        .items
+                        .iter()
+                        .any(|item| matches!(item, Item::Flight(_)))
+                {
+                    crate::queue::jobs::card_idle();
+                }
                 if CROWD_BY_CARD.on() {
                     line.lists = lists_in(&line.items);
                     line.landings = line.landings.wrapping_add(1);

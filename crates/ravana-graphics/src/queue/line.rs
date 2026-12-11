@@ -14,9 +14,9 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the serving thread waits for work before it looks again
 /// anyway: memory values the processor writes wake nobody.
@@ -48,6 +48,217 @@ pub fn drains_here() -> bool {
     !NEVER_DRAIN.get()
 }
 
+/// Why the serving thread waits, read from the first entries of its
+/// queues once a look found nothing more to do, for the line's gaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Park {
+    /// Nothing in the line.
+    Empty,
+    /// A submission's lists still being gathered.
+    Gathering,
+    /// A memory wait only a landing can meet: flights in the air may write
+    /// its place, or write it with a value not known before they land.
+    Landing,
+    /// A memory wait its writer, not sent yet, or the processor meets.
+    Writer,
+    /// A wait for a title fence.
+    Fence,
+    /// Presents alone, behind older work of other queues.
+    Presents,
+    /// Queues standing for different reasons.
+    Mixed,
+}
+
+/// How many reasons the serving thread waits for.
+pub const PARKS: usize = 7;
+
+impl Park {
+    /// Every reason, in the order the counts say them.
+    pub const ALL: [Self; PARKS] = [
+        Self::Empty,
+        Self::Gathering,
+        Self::Landing,
+        Self::Writer,
+        Self::Fence,
+        Self::Presents,
+        Self::Mixed,
+    ];
+
+    /// Its place among the counts.
+    pub const fn slot(self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Gathering => 1,
+            Self::Landing => 2,
+            Self::Writer => 3,
+            Self::Fence => 4,
+            Self::Presents => 5,
+            Self::Mixed => 6,
+        }
+    }
+
+    /// Its word in the counts' lines.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Gathering => "gathering",
+            Self::Landing => "landing",
+            Self::Writer => "writer",
+            Self::Fence => "fence",
+            Self::Presents => "presents",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+/// What the serving thread does, as the line's gaps split its time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Doing {
+    /// Work it found free, from the first step that found some to the look
+    /// that found nothing more.
+    Working,
+    /// Looking for work, or about to park.
+    Looking,
+    /// Parked and asked to look, not looking yet.
+    Woken,
+    /// Parked, for the reason given.
+    Parked(Park),
+}
+
+/// How many bins the line's gaps split time into: working, looking, woken,
+/// then parked for each reason.
+pub const DOINGS: usize = 3 + PARKS;
+
+impl Doing {
+    /// Its bin.
+    pub const fn slot(self) -> usize {
+        match self {
+            Self::Working => 0,
+            Self::Looking => 1,
+            Self::Woken => 2,
+            Self::Parked(park) => 3 + park.slot(),
+        }
+    }
+
+    /// The word of the bin `slot`, a park's by its reason.
+    pub fn word(slot: usize) -> &'static str {
+        match slot {
+            0 => "working",
+            1 => "looking",
+            2 => "woken",
+            _ => Park::ALL.get(slot - 3).map_or("parked", |park| park.word()),
+        }
+    }
+}
+
+/// The serving thread's time split by what it does, and the card's gap
+/// open now, its time split the same way.
+#[derive(Debug)]
+struct Clock {
+    /// What the thread does now.
+    doing: Doing,
+    /// When the split was last brought up to date; none before the first
+    /// time.
+    last: Option<Instant>,
+    /// When the card's gap open now began; none while none is.
+    opened: Option<Instant>,
+    /// Since the last take, the thread's microseconds by what it did.
+    line: [u64; DOINGS],
+    /// Since the last take, the card's gaps' microseconds by what the
+    /// thread did in them.
+    card: [u64; DOINGS],
+    /// Since the last take, the card's gaps that ended, and the longest of
+    /// them in microseconds.
+    gaps: [u64; 2],
+}
+
+impl Clock {
+    /// Nothing counted, the thread looking.
+    const fn new() -> Self {
+        Self {
+            doing: Doing::Looking,
+            last: None,
+            opened: None,
+            line: [0; DOINGS],
+            card: [0; DOINGS],
+            gaps: [0; 2],
+        }
+    }
+
+    /// Brings the split up to `now`: the time since it was last brought up
+    /// to date goes to what the thread does, and to the card's gap too
+    /// while one is open.
+    fn advance(&mut self, now: Instant) {
+        if let Some(last) = self.last {
+            let spent = micros(now.saturating_duration_since(last));
+            let slot = self.doing.slot();
+            self.line[slot] = self.line[slot].saturating_add(spent);
+            if self.opened.is_some() {
+                self.card[slot] = self.card[slot].saturating_add(spent);
+            }
+        }
+        self.last = Some(now);
+    }
+}
+
+/// What the serving thread's waits came to, counted while the line's gaps
+/// are asked for.
+#[derive(Debug)]
+struct Gaps {
+    /// Whether they are counted.
+    on: bool,
+    /// Waits that ran out their relook, and of the looks after them those
+    /// that did work.
+    relooks: [AtomicU64; 2],
+    /// Wakes of the parked thread by an ask, their microseconds from the
+    /// ask to the end of the wait, summed, and the longest.
+    woken: [AtomicU64; 3],
+    /// The thread's time and the card's gaps, split by what it does.
+    clock: Mutex<Clock>,
+}
+
+impl Gaps {
+    /// None counted, counting `on` or not.
+    const fn new(on: bool) -> Self {
+        Self {
+            on,
+            relooks: [const { AtomicU64::new(0) }; 2],
+            woken: [const { AtomicU64::new(0) }; 3],
+            clock: Mutex::new(Clock::new()),
+        }
+    }
+}
+
+/// The serving thread's waits and the card's gaps since the last take, as
+/// [`SubmitLine::take_gaps`] gives them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GapCounts {
+    /// The thread's microseconds by what it did, by [`Doing::slot`].
+    pub line: [u64; DOINGS],
+    /// The card's gaps' microseconds by what the thread did in them.
+    pub card: [u64; DOINGS],
+    /// The card's gaps that ended.
+    pub gaps: u64,
+    /// The longest of them, in microseconds.
+    pub longest: u64,
+    /// Waits that ran out their relook.
+    pub relooks: u64,
+    /// Of the looks after them, those that did work: what freed a wait
+    /// with nothing to tell the line, a value the processor wrote.
+    pub relooks_found: u64,
+    /// Wakes of the parked thread by an ask.
+    pub wakes: u64,
+    /// Their microseconds from the ask to the end of the wait, summed.
+    pub woken: u64,
+    /// The longest of them.
+    pub woken_longest: u64,
+}
+
+/// Microseconds in `elapsed`, at most `u64::MAX`.
+fn micros(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+}
+
 /// What the line needs of the work it holds.
 pub trait LineWork: Send + Sized {
     /// What a job may stand at: a fence and a value, a memory wait, or
@@ -61,6 +272,12 @@ pub trait LineWork: Send + Sized {
 
     /// Whether `condition` holds now; it may block briefly.
     fn is_met(condition: &Self::Condition) -> bool;
+
+    /// Why the line waits while a job stands at `condition`, for its gaps:
+    /// for its writer unless the work says.
+    fn parks_at(_condition: &Self::Condition) -> Park {
+        Park::Writer
+    }
 
     /// Whether the job is a present.
     fn is_present(&self) -> bool;
@@ -170,6 +387,11 @@ struct State<W> {
     submissions: usize,
     /// Per queue, the highest mark taken when one of its waits went.
     floors: Vec<(usize, u64)>,
+    /// Whether the serving thread is parked waiting for an ask, while the
+    /// line's gaps are counted.
+    parked: bool,
+    /// When the first ask came while it was parked.
+    asked_at: Option<Instant>,
 }
 
 impl<W: LineWork> State<W> {
@@ -302,6 +524,8 @@ pub struct SubmitLine<W> {
     /// Whether the serving thread is doing work it found free, from a step
     /// that found some to a look that found nothing more.
     busy: AtomicBool,
+    /// Where the serving thread waits, counted when asked for.
+    gaps: Gaps,
 }
 
 impl<W: LineWork> SubmitLine<W> {
@@ -318,11 +542,109 @@ impl<W: LineWork> SubmitLine<W> {
                 presents: 0,
                 submissions: 0,
                 floors: Vec::new(),
+                parked: false,
+                asked_at: None,
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
             forcing,
             busy: AtomicBool::new(false),
+            gaps: Gaps::new(false),
+        }
+    }
+
+    /// The line, its serving thread's waits counted when `on`: its time
+    /// split by what it does, parked by reason among it, the relooks and
+    /// those that found work, how long a parked thread takes from an ask
+    /// to its look, and the card's gaps it is told of, split the same way.
+    #[must_use]
+    pub const fn measured(mut self, on: bool) -> Self {
+        self.gaps.on = on;
+        self
+    }
+
+    /// Whether the serving thread's waits are counted.
+    pub fn gaps_on(&self) -> bool {
+        self.gaps.on
+    }
+
+    /// The clock of the line's gaps, locked.
+    fn clock(&self) -> MutexGuard<'_, Clock> {
+        self.gaps
+            .clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes that the serving thread does `doing` from now, while its waits
+    /// are counted.
+    fn change(&self, doing: Doing) {
+        if !self.gaps.on {
+            return;
+        }
+        let mut clock = self.clock();
+        if clock.doing != doing {
+            clock.advance(Instant::now());
+            clock.doing = doing;
+        }
+    }
+
+    /// Notes, while the line's gaps are counted, that the card has run
+    /// everything it was sent as far as is known: a gap opens unless one
+    /// is open, its time split by what the serving thread does until the
+    /// card is sent more.
+    pub fn card_idle(&self) {
+        if !self.gaps.on {
+            return;
+        }
+        let mut clock = self.clock();
+        if clock.opened.is_none() {
+            let now = Instant::now();
+            clock.advance(now);
+            clock.opened = Some(now);
+        }
+    }
+
+    /// Notes, while the line's gaps are counted, that lists went to the
+    /// card: the gap open, if any, ends, counted with its length.
+    pub fn card_fed(&self) {
+        if !self.gaps.on {
+            return;
+        }
+        let mut clock = self.clock();
+        let Some(opened) = clock.opened else {
+            return;
+        };
+        let now = Instant::now();
+        clock.advance(now);
+        clock.opened = None;
+        clock.gaps[0] = clock.gaps[0].saturating_add(1);
+        clock.gaps[1] = clock.gaps[1].max(micros(now.saturating_duration_since(opened)));
+    }
+
+    /// The serving thread's waits and the card's gaps since the last take,
+    /// taken, the split brought up to now so that a long wait or gap is
+    /// counted in the takes it spans; none while they are not counted.
+    pub fn take_gaps(&self) -> GapCounts {
+        if !self.gaps.on {
+            return GapCounts::default();
+        }
+        let take = |count: &AtomicU64| count.swap(0, Ordering::Relaxed);
+        let [wakes, woken, woken_longest] = self.gaps.woken.each_ref().map(take);
+        let [relooks, relooks_found] = self.gaps.relooks.each_ref().map(take);
+        let mut clock = self.clock();
+        clock.advance(Instant::now());
+        let [gaps, longest] = std::mem::take(&mut clock.gaps);
+        GapCounts {
+            line: std::mem::take(&mut clock.line),
+            card: std::mem::take(&mut clock.card),
+            gaps,
+            longest,
+            relooks,
+            relooks_found,
+            wakes,
+            woken,
+            woken_longest,
         }
     }
 
@@ -338,9 +660,20 @@ impl<W: LineWork> SubmitLine<W> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Counts one more ask in `state`; the first while the serving thread
+    /// is parked, which it only is while its waits are counted, is timed
+    /// and wakes it.
+    fn count_ask(&self, state: &mut State<W>) {
+        state.asked += 1;
+        if state.parked && state.asked_at.is_none() {
+            state.asked_at = Some(Instant::now());
+            self.change(Doing::Woken);
+        }
+    }
+
     /// Counts one more ask and wakes the serving thread.
     fn ask(&self, mut state: MutexGuard<'_, State<W>>) {
-        state.asked += 1;
+        self.count_ask(&mut state);
         drop(state);
         self.work.notify_one();
     }
@@ -555,7 +888,7 @@ impl<W: LineWork> SubmitLine<W> {
         if state.entries.is_empty() && state.running.is_empty() {
             return;
         }
-        state.asked += 1;
+        self.count_ask(&mut state);
         let ticket = state.asked;
         self.work.notify_one();
         while state.served < ticket {
@@ -607,8 +940,47 @@ impl<W: LineWork> SubmitLine<W> {
     /// finds nothing to do, the line busy from the first step that finds
     /// work until then. Only one thread looks.
     pub fn look(&self, limit: u64) {
-        while self.step(limit) {}
+        self.look_found(limit);
+    }
+
+    /// Looks as [`SubmitLine::look`] does: whether a step did anything.
+    fn look_found(&self, limit: u64) -> bool {
+        let mut found = false;
+        while self.step(limit) {
+            found = true;
+        }
         self.busy.store(false, Ordering::Release);
+        self.change(Doing::Looking);
+        found
+    }
+
+    /// Why the line would wait now, from the first entry of each queue
+    /// below `limit`: nothing there, or of the heads that are not
+    /// presents, a translation being gathered or what each stands at, by
+    /// [`LineWork::parks_at`], one reason when all give it; presents alone
+    /// when every head is one.
+    fn park_at(&self, limit: u64) -> Park {
+        let (heads, _) = self.heads(limit);
+        if heads.is_empty() {
+            return Park::Empty;
+        }
+        let mut reasons = heads
+            .iter()
+            .filter(|head| !head.present)
+            .filter_map(|head| {
+                if head.placeholder {
+                    return Some(Park::Gathering);
+                }
+                head.condition.as_ref().map(W::parks_at)
+            });
+        let Some(first) = reasons.next() else {
+            return Park::Presents;
+        };
+        if reasons.all(|reason| reason == first) {
+            first
+        } else {
+            Park::Mixed
+        }
     }
 
     /// The first entry of each queue below `limit`, whether a present is
@@ -664,7 +1036,9 @@ impl<W: LineWork> SubmitLine<W> {
         let Some((number, forced)) = self.choose(&heads, present_waits) else {
             return false;
         };
-        self.busy.store(true, Ordering::Release);
+        if !self.busy.swap(true, Ordering::AcqRel) {
+            self.change(Doing::Working);
+        }
         let mut state = self.lock();
         let Some(index) = state
             .entries
@@ -725,37 +1099,107 @@ impl<W: LineWork> SubmitLine<W> {
     /// Serves the line on the calling thread for ever: waits for asks (or
     /// a millisecond while the line holds anything), looks as far as the
     /// line went when it woke, then marks the asks it followed and wakes
-    /// the title threads waiting.
+    /// the title threads waiting; with its waits counted, a relook whose
+    /// look did work is counted too.
     pub fn serve(&self) -> ! {
         never_drain_here();
         SERVING.set(true);
         loop {
-            let (asked, limit) = {
-                let mut state = self.lock();
-                while state.asked == state.served {
-                    if state.entries.is_empty() {
-                        state = self
-                            .work
-                            .wait(state)
-                            .unwrap_or_else(PoisonError::into_inner);
-                    } else {
-                        let (guard, waited) = self
-                            .work
-                            .wait_timeout(state, RELOOK)
-                            .unwrap_or_else(PoisonError::into_inner);
-                        state = guard;
-                        if waited.timed_out() {
-                            break;
-                        }
-                    }
-                }
-                (state.asked, state.next)
+            let (asked, limit, relooked) = if self.gaps.on {
+                self.wait_counted()
+            } else {
+                let (asked, limit) = self.wait_for_ask();
+                (asked, limit, false)
             };
-            self.look(limit);
+            let found = self.look_found(limit);
+            if relooked && found {
+                self.gaps.relooks[1].fetch_add(1, Ordering::Relaxed);
+            }
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
             self.moved.notify_all();
         }
+    }
+
+    /// Waits until an ask comes that no look has followed, or a
+    /// millisecond while the line holds anything: the asks then and the
+    /// line's next number, a look's limit.
+    fn wait_for_ask(&self) -> (u64, u64) {
+        let mut state = self.lock();
+        while state.asked == state.served {
+            if state.entries.is_empty() {
+                state = self
+                    .work
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            } else {
+                let (guard, waited) = self
+                    .work
+                    .wait_timeout(state, RELOOK)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = guard;
+                if waited.timed_out() {
+                    break;
+                }
+            }
+        }
+        (state.asked, state.next)
+    }
+
+    /// [`SubmitLine::wait_for_ask`] with its waits counted: once no ask is
+    /// left to follow, why the line waits is read from its heads, outside
+    /// its lock, and if still no ask has come the thread parks for that
+    /// reason, a wait that ran out counted as a relook and the time from
+    /// the first ask meanwhile to the end of the wait as a wake.
+    fn wait_counted(&self) -> (u64, u64, bool) {
+        let limit = {
+            let state = self.lock();
+            if state.asked != state.served {
+                return (state.asked, state.next, false);
+            }
+            state.next
+        };
+        let park = self.park_at(limit);
+        let mut state = self.lock();
+        if state.asked != state.served {
+            return (state.asked, state.next, false);
+        }
+        state.parked = true;
+        state.asked_at = None;
+        self.change(Doing::Parked(park));
+        let mut relooked = false;
+        while state.asked == state.served {
+            if state.entries.is_empty() {
+                state = self
+                    .work
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            } else {
+                let (guard, waited) = self
+                    .work
+                    .wait_timeout(state, RELOOK)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = guard;
+                if waited.timed_out() {
+                    relooked = true;
+                    break;
+                }
+            }
+        }
+        state.parked = false;
+        self.change(Doing::Looking);
+        let asked_at = state.asked_at.take();
+        let gaps = &self.gaps;
+        if relooked {
+            gaps.relooks[0].fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(asked_at) = asked_at {
+            let woken = micros(asked_at.elapsed());
+            gaps.woken[0].fetch_add(1, Ordering::Relaxed);
+            gaps.woken[1].fetch_add(woken, Ordering::Relaxed);
+            gaps.woken[2].fetch_max(woken, Ordering::Relaxed);
+        }
+        (state.asked, state.next, relooked)
     }
 }

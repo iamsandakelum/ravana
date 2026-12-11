@@ -2,14 +2,15 @@
 //! tests' own (waits on a fence, runs, a slow run behind a gate, signals,
 //! presents, groups that join up to three, some across queues, and
 //! submissions still being gathered), with values of their own; the jobs
-//! steps take out, told so; and when the line counts as busy, sending
-//! what scratch slots wait for.
+//! steps take out, told so; when the line counts as busy, sending what
+//! scratch slots wait for; and where its thread's time and the card's
+//! gaps go when its gaps are counted.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::queue::line::{LineWork, SubmitLine};
+use crate::queue::line::{Doing, LineWork, Park, SubmitLine};
 
 /// The mark the next batch with a submission takes.
 static MARK_NOW: AtomicU64 = AtomicU64::new(0);
@@ -129,6 +130,10 @@ impl LineWork for Fake {
 
     fn is_met(condition: &Reaches) -> bool {
         condition.0.load(Ordering::Acquire) >= condition.1
+    }
+
+    fn parks_at(_condition: &Reaches) -> Park {
+        Park::Fence
     }
 
     fn is_present(&self) -> bool {
@@ -752,4 +757,87 @@ fn joins_across_queues_take_gathered_submissions() {
     look(&line);
     assert_eq!(record.ran(), ["a+b", "c"]);
     assert_eq!(line.counts(), (0, 0, 0));
+}
+
+/// The microseconds `gaps` split into the bin of `doing`.
+fn spent(split: &[u64], doing: Doing) -> u64 {
+    split.get(doing.slot()).copied().unwrap_or(0)
+}
+
+/// With its gaps counted, the serving thread's time goes by what it does:
+/// parked while a submission is gathered, at a fence, at both at once and
+/// with nothing in the line, each by its reason; waits that ran out their
+/// relook are counted, and the looks after them that found work, what the
+/// processor set with no ask; asks that wake it are counted with their
+/// time; and a gap of the card's opened and closed meanwhile is counted
+/// once, its length split by what the thread did in it, here parked with
+/// nothing in the line.
+#[test]
+fn gaps_split_the_serving_threads_time() {
+    let line = Arc::new(SubmitLine::new(true).measured(true));
+    let (record, fence, gathered) = (
+        Arc::new(Record::default()),
+        Fence::default(),
+        Fence::default(),
+    );
+    let server = Arc::clone(&line);
+    std::thread::spawn(move || server.serve());
+    let pause = Duration::from_millis(25);
+    let parts = vec![run("gathered", &record)];
+    line.put(2, vec![Fake::Gathering(Arc::clone(&gathered), parts)]);
+    std::thread::sleep(pause);
+    line.put(1, vec![wait(&fence, 1, &record), run("held", &record)]);
+    std::thread::sleep(pause);
+    gathered.store(1, Ordering::Release);
+    within_a_second(|| record.ran().len() == 1);
+    std::thread::sleep(pause);
+    fence.store(1, Ordering::Release);
+    within_a_second(|| record.ran().len() == 2);
+    std::thread::sleep(pause);
+    line.card_idle();
+    std::thread::sleep(pause);
+    line.card_fed();
+    line.card_fed();
+    line.put(3, vec![run("last", &record)]);
+    within_a_second(|| record.ran().len() == 3);
+    let gaps = line.take_gaps();
+    assert_eq!(record.ran(), ["gathered", "held", "last"]);
+    let least = 5_000;
+    for park in [Park::Gathering, Park::Mixed, Park::Fence, Park::Empty] {
+        let parked = spent(&gaps.line, Doing::Parked(park));
+        assert!(parked >= least, "{park:?} {parked} {gaps:?}");
+    }
+    assert!(gaps.relooks >= 2 && gaps.relooks_found >= 2, "{gaps:?}");
+    assert!(gaps.wakes >= 2 && gaps.woken > 0, "{gaps:?}");
+    assert_eq!(gaps.gaps, 1, "{gaps:?}");
+    let card: u64 = gaps.card.iter().sum();
+    assert!(gaps.longest >= 20_000, "{gaps:?}");
+    assert!(
+        card <= gaps.longest && card + 50 >= gaps.longest,
+        "{gaps:?}"
+    );
+    assert!(
+        spent(&gaps.card, Doing::Parked(Park::Empty)) >= 20_000,
+        "{gaps:?}"
+    );
+    let again = line.take_gaps();
+    assert_eq!((again.gaps, again.relooks, again.wakes), (0, 0, 0));
+}
+
+/// A line whose gaps are not asked for counts nothing, whatever its thread
+/// waits for and whatever it is told of the card.
+#[test]
+fn gaps_count_nothing_unless_asked() {
+    let line = Arc::new(SubmitLine::new(true));
+    let (record, fence) = (Arc::new(Record::default()), Fence::default());
+    let server = Arc::clone(&line);
+    std::thread::spawn(move || server.serve());
+    line.put(1, vec![wait(&fence, 1, &record), run("held", &record)]);
+    line.card_idle();
+    std::thread::sleep(Duration::from_millis(10));
+    fence.store(1, Ordering::Release);
+    within_a_second(|| record.ran().len() == 1);
+    line.card_fed();
+    assert!(!line.gaps_on());
+    assert_eq!(line.take_gaps(), crate::queue::line::GapCounts::default());
 }
