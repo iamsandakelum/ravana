@@ -29,9 +29,8 @@
 //! buffer. A copy or upload memory that cannot be had takes it out too,
 //! so no copy is ever read before its bytes are there. Its release takes
 //! it out of the registry; lists holding its copy keep it.
-//! The class is on unless `RAVANA_BUFFER_OBJECTS=0`, and with
-//! `RAVANA_BUFFER_OBJECTS_COUNT=1` objects are registered and counted only,
-//! their buffers copied as before. With `RAVANA_BUFFER_OBJECTS_CHECK=1`
+//! The class is on unless `RAVANA_BUFFER_OBJECTS=0`. With
+//! `RAVANA_BUFFER_OBJECTS_CHECK=1`
 //! each object's bytes are digested at its registration, at every upload
 //! and at a close before its first use, and a sweep digests up to 16 MiB of
 //! objects with no lock open each frame: one whose bytes changed with no
@@ -65,10 +64,6 @@ use crate::host::Host;
 /// Whether buffer objects are registered: `RAVANA_BUFFER_OBJECTS`, on
 /// unless 0.
 static BUFFER_OBJECTS: Flag = Flag::new("RAVANA_BUFFER_OBJECTS", Rule::OnUnlessZero);
-
-/// Whether objects are registered and counted only, their buffers copied
-/// as before: `RAVANA_BUFFER_OBJECTS_COUNT`, only with 1.
-static COUNT_ONLY: Flag = Flag::new("RAVANA_BUFFER_OBJECTS_COUNT", Rule::OnlyIfOne);
 
 /// Whether the tests register objects whatever the switch says.
 #[cfg(test)]
@@ -558,12 +553,6 @@ pub fn wanted() -> bool {
         return true;
     }
     BUFFER_OBJECTS.on()
-}
-
-/// Whether objects' copies answer for their memory, as they do unless
-/// they are counted only.
-fn copies_on() -> bool {
-    wanted() && !COUNT_ONLY.on()
 }
 
 /// Whether objects are swept for writes with no event:
@@ -1147,9 +1136,9 @@ pub fn meets_object(start: usize, end: usize) -> bool {
 }
 
 /// The copy of the object of the class holding title memory `[at, at +
-/// length)`, when it was made and objects' copies answer for their memory.
+/// length)`, when it was made and objects are registered.
 pub fn copy_holding(at: u64, length: u64) -> Option<Arc<Copy>> {
-    if !copies_on() {
+    if !wanted() {
         return None;
     }
     let (at, length) = (usize::try_from(at).ok()?, usize::try_from(length).ok()?);
@@ -1163,11 +1152,11 @@ pub fn copy_holding(at: u64, length: u64) -> Option<Arc<Copy>> {
 /// submission before the copy can be found, so no list reads it before its
 /// bytes are there, the bytes of a piece past the object's end zeroed with
 /// it where another piece held them, and a close on another thread queues
-/// behind it. None where no object holds the range, objects are counted
-/// only, or the card gives no buffer or no upload memory, when the object
-/// leaves the class.
+/// behind it. None where no object holds the range, objects are not
+/// registered, or the card gives no buffer or no upload memory, when the
+/// object leaves the class.
 pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
-    if !ANY.load(Ordering::Acquire) || !copies_on() {
+    if !ANY.load(Ordering::Acquire) || !wanted() {
         return None;
     }
     let (start, bytes) = (usize::try_from(at).ok()?, usize::try_from(length).ok()?);
