@@ -140,7 +140,7 @@ The doctor checks Windows, the CPU, memory, power, the sound device, the GPU and
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.3.0-beta4 · doctor                          1.0.2.1 · Xbox Series X │
+│ RAVANA 0.4.0-beta1 · doctor                          1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ windows     Windows 11 Pro 26H2 · build 26300.10075                        │
 │ » processor   Intel(R) Core(TM) i9-14900HX · 16 performance and 16           │
@@ -208,7 +208,7 @@ ravana get bcpack "D:\Files\bcpack-tables.bin"
 ```text
 > ravana get bcpack D:\Files\bcpack-tables.bin
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.3.0-beta4 · get bcpack                        BCPack decoder tables │
+│ RAVANA 0.4.0-beta1 · get bcpack                        BCPack decoder tables │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      D:\Files\bcpack-tables.bin                                         │
 │ into      %LOCALAPPDATA%\Ravana\data                                         │
@@ -247,7 +247,7 @@ The launch screen shows your PC and game, and lists Ravana's settings with the v
 
 ```text
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.3.0-beta4 · ready to play                                  1.0.2.1 · Xbox Series X │
+│ RAVANA 0.4.0-beta1 · ready to play                                  1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              performance                  │ upscaling              auto by default │
@@ -308,7 +308,7 @@ One row of workers follows the step at hand: the workers busy, the count done, t
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.3.0-beta4 · warming pipelines               1.0.2.1 · Xbox Series X │
+│ RAVANA 0.4.0-beta1 · warming pipelines               1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -328,7 +328,7 @@ The window then shows the run panel:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.3.0-beta4 · start screen                    1.0.2.1 · Xbox Series X │
+│ RAVANA 0.4.0-beta1 · start screen                    1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 │ display   2560x1600 @ 240 Hz · ASUS ROG Strix G16 display · 1440p output     │
