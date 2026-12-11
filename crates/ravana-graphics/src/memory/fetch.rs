@@ -89,7 +89,9 @@ impl Kit {
     }
 
     /// Records `record` on the list and runs it on the queue, waiting for
-    /// it; a card lost by then is reported as met on this queue.
+    /// it, `meanwhile` given once it is on its way, before the wait, word
+    /// of whether the queue is still copying it; a card lost by then is
+    /// reported as met on this queue.
     ///
     /// # Errors
     ///
@@ -98,6 +100,7 @@ impl Kit {
     fn run(
         &mut self,
         record: impl FnOnce(&ID3D12GraphicsCommandList),
+        meanwhile: Meanwhile<'_>,
     ) -> Result<(), GraphicsError> {
         check("Reset", unsafe { self.allocator.Reset() })?;
         check("Reset", unsafe { self.list.Reset(&self.allocator, None) })?;
@@ -110,6 +113,10 @@ impl Kit {
         check("Signal", unsafe {
             self.queue.Signal(&self.fence, self.value)
         })?;
+        let (fence, value) = (&self.fence, self.value);
+        meanwhile(&|| copying(fence, value));
+        #[cfg(test)]
+        held();
         if unsafe { self.fence.GetCompletedValue() } < self.value {
             check("SetEventOnCompletion", unsafe {
                 self.fence.SetEventOnCompletion(self.value, self.event.0)
@@ -119,6 +126,21 @@ impl Kit {
         crate::failure::if_lost(|| String::from("a fetch on the landing's copy queue, waited for"));
         Ok(())
     }
+}
+
+/// What a fetch's waiter does once the fetch is on its way, before its
+/// wait, told whether the copy queue is still copying it.
+pub type Meanwhile<'a> = &'a mut dyn FnMut(&dyn Fn() -> bool);
+
+/// Whether the copy queue has yet to reach `value` on `fence`, or a test
+/// holds fetches.
+fn copying(fence: &ID3D12Fence, value: u64) -> bool {
+    #[cfg(test)]
+    if holding() {
+        return true;
+    }
+    let reached = unsafe { fence.GetCompletedValue() };
+    reached < value
 }
 
 /// Makes the kit in `kit` on `host` the first time, said; a refusal is
@@ -159,10 +181,16 @@ pub fn own_queue(host: &Host) -> bool {
     }
 }
 
-/// Records `record` on the copy queue's list and runs it there, waiting:
-/// whether it ran. Nothing runs, and false is given, with
-/// `RAVANA_RELAY_COPY=0` or when no copy queue can be made, said once.
-pub fn run(host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+/// Records `record` on the copy queue's list and runs it there, waiting,
+/// `meanwhile` given once it is on its way, before the wait, word of
+/// whether the queue is still copying it: whether it ran. Nothing runs,
+/// and false is given, with `RAVANA_RELAY_COPY=0` or when no copy queue
+/// can be made, said once.
+pub fn run(
+    host: &Host,
+    record: impl FnOnce(&ID3D12GraphicsCommandList),
+    meanwhile: Meanwhile<'_>,
+) -> bool {
     if !RELAY_COPY.on() {
         return false;
     }
@@ -171,12 +199,43 @@ pub fn run(host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool
     let Some(made) = kit.0.as_mut() else {
         return false;
     };
-    match made.run(record) {
+    match made.run(record, meanwhile) {
         Ok(()) => true,
         Err(error) => {
             tracing::warn!(target: "d3d12", %error, "a fetch on the copy queue was refused");
             false
         }
+    }
+}
+
+/// A test's hold on fetches: while set, a fetch on its way counts as still
+/// copying and waits, once its waiter's own work has run, until the hold
+/// is let go; with the bell that tells it so.
+#[cfg(test)]
+static HOLD: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+/// Holds every fetch on its way, or lets them go on, for a test that looks
+/// at a landing in the middle of its fetch.
+#[cfg(test)]
+pub fn hold(held: bool) {
+    let (state, bell) = &HOLD;
+    *state.lock().unwrap_or_else(PoisonError::into_inner) = held;
+    bell.notify_all();
+}
+
+/// Whether a test holds fetches.
+#[cfg(test)]
+fn holding() -> bool {
+    *HOLD.0.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Waits while a test holds fetches.
+#[cfg(test)]
+fn held() {
+    let (state, bell) = &HOLD;
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    while *state {
+        state = bell.wait(state).unwrap_or_else(PoisonError::into_inner);
     }
 }
 

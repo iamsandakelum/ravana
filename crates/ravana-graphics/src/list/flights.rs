@@ -384,6 +384,46 @@ static RELAY_WAKES: Flag = Flag::new("RAVANA_RELAY_WAKES", Rule::OnUnlessZero);
 /// line's lock was held.
 static WAKES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether the relay gives the scratch slots of a batch's flights back
+/// while it waits for the batch's fetch on the copy queue, flight by
+/// flight as long as the copy runs, rather than once the batch's memory
+/// has landed and its signals are set: `RAVANA_SLOTS_AT_TAKE`, on unless
+/// 0. The flights the copy left no time for give theirs back as before.
+static SLOTS_AT_TAKE: Flag = Flag::new("RAVANA_SLOTS_AT_TAKE", Rule::OnUnlessZero);
+
+/// A test's word on giving slots back at the take, for the relay it cannot
+/// reach otherwise: 0 as `RAVANA_SLOTS_AT_TAKE` says, 1 off, 2 on.
+#[cfg(test)]
+static SLOTS_FORCED: AtomicU8 = AtomicU8::new(0);
+
+/// Since the last counts line: the flights whose scratch slots the relay
+/// gave back while their batch's fetch ran.
+static AT_TAKE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the relay gives slots back while a fetch runs,
+/// `RAVANA_SLOTS_AT_TAKE`.
+fn slots_at_take() -> bool {
+    #[cfg(test)]
+    match SLOTS_FORCED.load(Ordering::SeqCst) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    SLOTS_AT_TAKE.on()
+}
+
+/// Has the relay give slots back while a fetch runs or not, whatever
+/// `RAVANA_SLOTS_AT_TAKE` says; none goes back to it.
+#[cfg(test)]
+pub fn force_slots_at_take(on: Option<bool>) {
+    let word = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    SLOTS_FORCED.store(word, Ordering::SeqCst);
+}
+
 /// Whether the rest of a landing, its lists recycled and what it holds let
 /// go, is left to the lander once the signals behind it are set, rather
 /// than done before the next item of the line: `RAVANA_LANDER`, on unless
@@ -1227,16 +1267,17 @@ fn signal_landed(fence: usize, value: u64, taken: Instant) {
 }
 
 /// Lands `items` taken out of the line at `taken`, spec 03 3.10's batch:
-/// what the shaders of all its flights wrote compared, fetched together
-/// and merged, before anything else; then in order what title memory
-/// shows of each flight landed, with the rest of its landing unless the
-/// lander takes that, and each signal set, how long after `taken`
-/// counted; then what the lists of the flights left to the lander held
-/// only while they could run let go, their scratch slots given back in one
-/// step a heap for the whole batch, timed; then the line's written
-/// memory made again of what is left, the waiters told, and the line
-/// woken, by the relay itself with `RAVANA_RELAY_WAKES` where its lock is
-/// free, else by the helper poked; and last, with `RAVANA_LANDER=1`, the
+/// what the shaders of all its flights wrote compared, fetched together and
+/// merged, before anything else, with `RAVANA_SLOTS_AT_TAKE` the flights'
+/// scratch slots given back while the fetch runs on the copy queue; then in
+/// order what title memory shows of each flight landed, with the rest of
+/// its landing unless the lander takes that, and each signal set, how long
+/// after `taken` counted; then what the lists of the flights left to the
+/// lander held only while they could run let go, their scratch slots given
+/// back in one step a heap for the whole batch, timed; then the line's
+/// written memory made again of what is left, the waiters told, and the
+/// line woken, by the relay itself with `RAVANA_RELAY_WAKES` where its lock
+/// is free, else by the helper poked; and last, with `RAVANA_LANDER=1`, the
 /// rest of each flight's landing handed to the lander.
 fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
     if host.removed().is_some() {
@@ -1251,7 +1292,13 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
         .collect();
     if !plans.is_empty() {
         let bringing_back = Instant::now();
-        crate::memory::back::after_all(host, plans);
+        let at_take = slots_at_take();
+        let mut meanwhile = |copying: &dyn Fn() -> bool| {
+            if at_take {
+                hand_back_while(&mut items, copying);
+            }
+        };
+        crate::memory::back::after_all(host, plans, &mut meanwhile);
         crate::output::costs::add(
             crate::output::costs::Cost::CopyBack,
             bringing_back.elapsed(),
@@ -1328,6 +1375,36 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
             .append(&mut rest);
         TO_LAND_MOVED.notify_one();
     }
+}
+
+/// Hands the scratch slots of the flights among `items` back, in order,
+/// while `copying` says their batch's fetch is still on the copy queue,
+/// given back together, one step a heap, timed with the relay's letting go
+/// and counted; the flights the copy left no time for hand theirs back
+/// where they did before, and those handed here then find none.
+fn hand_back_while(items: &mut [Item], copying: &dyn Fn() -> bool) {
+    let letting_go = Instant::now();
+    let mut returns = SlotReturns::default();
+    let mut handed = 0_u64;
+    for item in items.iter_mut() {
+        let Item::Flight(flown) = item else {
+            continue;
+        };
+        if !copying() {
+            break;
+        }
+        flown.land.ran(&mut returns);
+        handed += 1;
+    }
+    if handed == 0 {
+        return;
+    }
+    returns.give_back();
+    COUNTS[11].fetch_add(
+        u64::try_from(letting_go.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    AT_TAKE.fetch_add(handed, Ordering::Relaxed);
 }
 
 /// Wakes the line after a landing: with `RAVANA_RELAY_WAKES`, on the relay
@@ -1420,13 +1497,14 @@ fn helper() {
 /// waiting for the card, the lander's milliseconds and the landings it has
 /// yet to do, the relay's milliseconds landing what title memory shows of
 /// its flights and letting go of what their lists held only while they
-/// could run, the milliseconds from the relay taking a batch to a signal
-/// of it set, on average and at the longest, the wakes of the line the
-/// relay did itself and those it left to the helper as the line's lock
-/// was held, and the merges under flights' writes; the relay's landing,
-/// the lag to a signal, the waits with the most lists in the air, the
-/// sweep's waits and the objects let go and not dropped yet handed to
-/// Ravana's panels too while one shows.
+/// could run, the milliseconds from the relay taking a batch to a signal of
+/// it set, on average and at the longest, the wakes of the line the relay
+/// did itself and those it left to the helper as the line's lock was held,
+/// the flights whose scratch slots came back while their batch's fetch ran,
+/// and the merges under flights' writes; the relay's landing, the lag to a
+/// signal, the waits with the most lists in the air, the sweep's waits and
+/// the objects let go and not dropped yet handed to Ravana's panels too
+/// while one shows.
 fn speak(frames: u64, _long: bool) {
     let [
         sent,
@@ -1447,6 +1525,7 @@ fn speak(frames: u64, _long: bool) {
     let [relay_wakes, helper_wakes] = WAKES
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
+    let at_take = AT_TAKE.swap(0, Ordering::Relaxed);
     let waits = WAITS.each_ref().map(|[count, micros]| {
         (
             count.swap(0, Ordering::Relaxed),
@@ -1504,7 +1583,7 @@ fn speak(frames: u64, _long: bool) {
         per_frame(swept, frames) / 1000.0,
         per_frame(crate::resource::release::counts().0, 1),
     );
-    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), met_by_flights = per(met), reasons, read_by, relay_landing_ms = millis(landing), relay_waiting_ms = millis(idle), lander_ms = millis(recycling), relay_memory_ms = millis(shown), relay_slots_ms = millis(letting_go), lander_behind = LANDER_PENDING.load(Ordering::Relaxed), signal_lag_ms = signal_lag, signal_lag_longest_ms = signal_lag_longest, relay_wakes = per(relay_wakes), helper_wakes = per(helper_wakes), under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
+    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), met_by_flights = per(met), reasons, read_by, relay_landing_ms = millis(landing), relay_waiting_ms = millis(idle), lander_ms = millis(recycling), relay_memory_ms = millis(shown), relay_slots_ms = millis(letting_go), lander_behind = LANDER_PENDING.load(Ordering::Relaxed), signal_lag_ms = signal_lag, signal_lag_longest_ms = signal_lag_longest, relay_wakes = per(relay_wakes), helper_wakes = per(helper_wakes), slots_at_take = per(at_take), under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
 }
 
 /// `count` a frame of `frames` frames.

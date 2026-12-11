@@ -870,7 +870,12 @@ fn whole_run(
 /// flights on the merges follow spec 01 3.13, and every fetch still to be
 /// merged is then known to have come after the plan's last send.
 pub fn after(host: &Host, plan: Plan) {
-    land_plans(host, vec![plan], (crate::list::flights::on(), false));
+    land_plans(
+        host,
+        vec![plan],
+        (crate::list::flights::on(), false),
+        &mut |_| {},
+    );
 }
 
 /// After the lists of a batch of flights, the card having run them all,
@@ -882,8 +887,10 @@ pub fn after(host: &Host, plan: Plan) {
 /// behind that plan's last send; then the snapshots of copies without a
 /// card side merged, in order, as a landing's copies on the card come
 /// before its others; then every plan's copies done with their ranges.
-pub fn after_all(host: &Host, plans: Vec<Plan>) {
-    land_plans(host, plans, (true, true));
+/// `meanwhile` is given the wait for a fetch on the copy queue, before it
+/// waits, with word of whether the queue is still copying.
+pub fn after_all(host: &Host, plans: Vec<Plan>, meanwhile: super::fetch::Meanwhile<'_>) {
+    land_plans(host, plans, (true, true), meanwhile);
 }
 
 /// Lands `plans` as [`after`] and [`after_all`] say, by spec 01 3.13's
@@ -891,8 +898,14 @@ pub fn after_all(host: &Host, plans: Vec<Plan>) {
 /// any plan's compare flagged, each piece once, behind the last send of
 /// the newest plan, as the card ran every plan's lists before it; or, for
 /// a batch the relay lands, `relayed`, the second, those pieces merged
-/// from its one plan to fetch's copies with its flight where it made them.
-fn land_plans(host: &Host, plans: Vec<Plan>, (flying, relayed): (bool, bool)) {
+/// from its one plan to fetch's copies with its flight where it made them;
+/// a fetch on the copy queue gives `meanwhile` its wait.
+fn land_plans(
+    host: &Host,
+    plans: Vec<Plan>,
+    (flying, relayed): (bool, bool),
+    meanwhile: super::fetch::Meanwhile<'_>,
+) {
     let behind = plans.iter().map(|plan| plan.behind).max().unwrap_or(0);
     let several = plans.len() > 1;
     let count = plans.len();
@@ -943,7 +956,7 @@ fn land_plans(host: &Host, plans: Vec<Plan>, (flying, relayed): (bool, bool)) {
     }
     FETCHED.fetch_add(pieces_flagged, Ordering::Relaxed);
     if !with_flight::land(relayed && flying, count, &fetching, &cut) {
-        fetch_and_merge(host, &cut, flying.then_some(behind));
+        fetch_and_merge(host, &cut, flying.then_some(behind), meanwhile);
     }
     drop(fetching);
     let snapping = Instant::now();
@@ -1315,8 +1328,14 @@ fn merge_snapshot_parts(
 /// are on; what went in through Ravana's own views of the game's pages is
 /// noted in the log together once all are in, and a copy that alone
 /// landed in a block is noted up to date with it, as the spec's landing
-/// leaves it. Each card side read is noted as fetched.
-fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64, u64)], flying: Option<u64>) {
+/// leaves it. Each card side read is noted as fetched. A fetch on the copy
+/// queue gives `meanwhile` its wait.
+fn fetch_and_merge(
+    host: &Host,
+    flagged: &[(Arc<Copy>, u64, u64)],
+    flying: Option<u64>,
+    meanwhile: super::fetch::Meanwhile<'_>,
+) {
     if flagged.is_empty() {
         return;
     }
@@ -1342,7 +1361,7 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64, u64)], flying: Optio
         }
     };
     let fetching = Instant::now();
-    let aside = flying.is_some() && super::fetch::run(host, record);
+    let aside = flying.is_some() && super::fetch::run(host, record, meanwhile);
     if !aside {
         run_on_card(host, |list| record(list.list()));
     }
