@@ -43,7 +43,12 @@
 //! per-lane loop of query steps around the body, which stays as it is;
 //! where it steps through its candidates, each step is an opaque query
 //! from just past the candidate before, nearest first, whose hit the body
-//! is shown as the candidate.
+//! is shown as the candidate. Where such a walk keeps each triangle's own
+//! opacity, a query culling the triangles not opaque finds the nearest
+//! opaque one at its trace, which bounds the steps and commits without the
+//! body; a walk without a body that splits its candidates by facing steps
+//! the same way, each triangle facing the ray lowering its distance and
+//! the first facing away committing.
 
 mod checks;
 mod edit;
@@ -759,21 +764,63 @@ pub(crate) fn made_flags(ordinal: u32, flags: u32, opaque: bool, see_through: Se
 }
 
 /// Whether the walk of ordinal `ordinal` steps through its candidates,
-/// with the opaque switch `opaque` and the programs `see_through` and
-/// `steps` hold: a walk with a body, of the 64-bit form, that takes every
-/// triangle as not opaque and whose lanes name no flags of their own, of a
-/// program `steps` holds, whose query [`query_flags`] makes take every
-/// triangle as opaque.
-pub(crate) fn stepped(ordinal: u32, opaque: bool, see_through: SeeThrough, steps: Steps) -> bool {
+/// with the opaque switch `opaque`, the programs `see_through` and `steps`
+/// hold and `seen`, whether the programs `see_through` holds step in
+/// place of skipping (`RAVANA_RT_SEE_THROUGH_STEPS`): a walk of the
+/// 64-bit form whose lanes name no flags of their own and that culls no
+/// opacity, of a program whose queries take every triangle as opaque
+/// while `opaque` holds ([`table::OPAQUE`]); of a program `see_through`
+/// holds only with `seen`. Of a program `steps` or `see_through` holds, a
+/// walk with a body that takes every triangle as not opaque; of one
+/// `see_through` holds, also a walk with a body that keeps each
+/// triangle's own opacity ([`bounded`]) and a walk without one that takes
+/// every triangle as not opaque and splits them by facing.
+pub(crate) fn stepped(
+    ordinal: u32,
+    opaque: bool,
+    see_through: SeeThrough,
+    steps: Steps,
+    seen: bool,
+) -> bool {
     let (Some(listed), Some(held)) = (program_of(ordinal), walk(ordinal)) else {
         return false;
     };
-    steps.holds(listed.key)
-        && held.body.is_some()
-        && held.bottom.is_none()
-        && held.lane_flags.is_none()
-        && held.flags & FORCE_NON_OPAQUE != 0
-        && query_flags(ordinal, held.flags, opaque, see_through) & FORCE_OPAQUE != 0
+    if !opaque
+        || !table::OPAQUE.contains(&listed.key)
+        || held.bottom.is_some()
+        || held.lane_flags.is_some()
+        || held.flags & CULL_NON_OPAQUE != 0
+    {
+        return false;
+    }
+    let through = see_through.holds(listed.key);
+    if through && !seen {
+        return false;
+    }
+    let every = held.flags & FORCE_NON_OPAQUE != 0;
+    match held.body {
+        Some(_) if every => through || steps.holds(listed.key),
+        Some(_) => through && bounded(held.flags),
+        None => through && every && held.front_distance().is_some(),
+    }
+}
+
+/// Whether a stepped walk with a body whose walk's flags are `flags`
+/// keeps each triangle's own opacity, naming no opacity flag: an opaque
+/// triangle commits without its body, as on the console, so its steps
+/// show the body only the triangles nearer than the nearest opaque one,
+/// which a query of its own culling the triangles not opaque finds at the
+/// walk's trace ([`bound_flags`]).
+pub(crate) const fn bounded(flags: u32) -> bool {
+    flags & OPACITY == 0
+}
+
+/// The ray flags of the query a bounded stepped walk whose walk's flags
+/// are `flags` finds the nearest opaque triangle with: the triangles not
+/// opaque culled, the walk's culling of faces kept and no end at a first
+/// hit.
+pub(crate) const fn bound_flags(flags: u32) -> u32 {
+    (flags & !(OPACITY | ACCEPT_FIRST_HIT_AND_END_SEARCH)) | CULL_NON_OPAQUE
 }
 
 /// The ray flags each query of a stepped walk whose walk's flags are
@@ -909,6 +956,7 @@ pub(crate) fn lifted(key: u64, prepared: &Prepared, switches: &LowerSwitches) ->
             switches.opaque_rays,
             switches.see_through,
             switches.steps,
+            switches.see_through_steps,
         );
     }
     let walks = plan.len();

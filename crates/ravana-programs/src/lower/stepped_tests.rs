@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use ravana_d3d::probe::device_capabilities;
 use ravana_d3d::{BufferView, Gpu, TopLevel};
 
 use super::attempt::Attempt;
@@ -41,8 +42,8 @@ use crate::encode::{vop3_three, vopc};
 use crate::front::rebuild::rebuilt;
 use crate::lift::query::{QueryOp, Step};
 use crate::lift::{
-    COMMITTED_FIELDS, Commit, Meaning, OPACITY, STEP_CAP, back_flags, first_ordinal, front_flags,
-    step_flags, walk,
+    COMMITTED_FIELDS, Commit, Meaning, OPACITY, STEP_CAP, SeeThrough, back_flags, first_ordinal,
+    front_flags, step_flags, walk,
 };
 use crate::native;
 use crate::prepare::{Prepared, prepare, prepare_form};
@@ -59,11 +60,11 @@ const RECORDED: usize = 0;
 const FACING: usize = 6;
 
 /// The program's key in these tests.
-const KEY: u64 = 0x5EED_0000_0000_5735;
+pub(super) const KEY: u64 = 0x5EED_0000_0000_5735;
 
 /// The first spare VGPR the tests give a walk, past every register the
 /// programs name.
-const SPARE: u8 = 64;
+pub(super) const SPARE: u8 = 64;
 
 /// The VGPRs the programs declare.
 const VGPRS: u16 = 64;
@@ -80,7 +81,7 @@ const STAGED: u32 = 2;
 const RAY_BYTES: u32 = 32;
 
 /// The byte the triangles' classes start at, past every lane's ray.
-const CLASSES: u32 = LANES * RAY_BYTES;
+pub(super) const CLASSES: u32 = LANES * RAY_BYTES;
 
 /// The classes a scene may give, one a triangle.
 const CLASS_COUNT: u32 = 64;
@@ -105,7 +106,7 @@ const MARKS: u32 = 90;
 const PASSED: u32 = 0x3_D800;
 
 /// A class the body passes over.
-const PASSED_CLASS: u32 = 0x800;
+pub(super) const PASSED_CLASS: u32 = 0x800;
 
 /// The class of a face committed from either side.
 const TWO_SIDED: u32 = 0x100;
@@ -115,7 +116,7 @@ const TWO_SIDED: u32 = 0x100;
 const UNCOMMITTED: u32 = 0x200;
 
 /// The distance the bodies' trackers start at, as the title's do.
-const FAR: f32 = 10_000.0;
+pub(super) const FAR: f32 = 10_000.0;
 
 /// The candidate's hit kind of a front face.
 const FRONT_FACE: u32 = 0xFE;
@@ -141,18 +142,28 @@ struct Marks {
     exit: u32,
 }
 
-/// A walk the tests put a body around: its place in the probes' gather,
-/// the registers set before it with their values, its body's words and
-/// the eight registers each lane stores after it.
-struct Shape {
+/// A walk the tests put a body around, or with none run as one query: the
+/// listed program it is of and its place there, the registers set before
+/// it with their values, its body's words and the eight registers each
+/// lane stores after it.
+pub(super) struct Shape {
+    /// The key of the listed program the walk is of.
+    pub(super) program: u64,
     /// The walk's place.
-    place: usize,
+    pub(super) place: usize,
     /// The registers set before E.
-    entries: Vec<(u32, u32)>,
-    /// The body.
-    body: Vec<u32>,
+    pub(super) entries: Vec<(u32, u32)>,
+    /// The body; none for a walk run as one query.
+    pub(super) body: Option<Vec<u32>>,
     /// The registers stored after X.
-    results: [u32; RESULT_DWORDS],
+    pub(super) results: [u32; RESULT_DWORDS],
+}
+
+impl Shape {
+    /// The walk's ordinal through the lift's table.
+    pub(super) fn ordinal(&self) -> u32 {
+        first_ordinal(self.program) + u32::try_from(self.place).unwrap()
+    }
 }
 
 /// The ordinal of the walk at `place` of the probes' gather.
@@ -237,6 +248,7 @@ fn recorded() -> Shape {
     ]
     .concat();
     Shape {
+        program: PROBES,
         place: RECORDED,
         entries: vec![
             (12, 0x77),
@@ -246,7 +258,7 @@ fn recorded() -> Shape {
             (51, far),
             (52, far),
         ],
-        body: words,
+        body: Some(words),
         results: [22, 20, 12, 13, 14, committed_primitive(), 51, 52],
     }
 }
@@ -274,9 +286,10 @@ fn facing() -> Shape {
     ]
     .concat();
     Shape {
+        program: PROBES,
         place: FACING,
         entries: vec![(46, 0), (50, FAR.to_bits())],
-        body: words,
+        body: Some(words),
         results: [19, 14, 50, committed_primitive(), 19, 19, 19, 19],
     }
 }
@@ -289,6 +302,25 @@ fn mark(words: &mut Vec<u32>, which: u32) -> u32 {
     at
 }
 
+/// The words of the VGPR moves `pairs`, each a target and its source, as
+/// one parallel move: each move goes before any that overwrites its
+/// source.
+fn moved(words: &mut Vec<u32>, pairs: &[(u32, u32)]) {
+    let mut left: Vec<(u32, u32)> = pairs
+        .iter()
+        .copied()
+        .filter(|(target, source)| target != source)
+        .collect();
+    while !left.is_empty() {
+        let free = left
+            .iter()
+            .position(|&(target, _)| left.iter().all(|&(_, source)| source != target))
+            .unwrap_or_else(|| panic!("a cycle of moves: {left:?}"));
+        let (target, source) = left.remove(free);
+        words.push(vop1("v_mov_b32", target, vgpr(source)));
+    }
+}
+
 /// The branch offset, in dwords past the branch, from the branch at word
 /// `from` to word `to`.
 fn branch_to(from: usize, to: usize) -> i16 {
@@ -296,10 +328,11 @@ fn branch_to(from: usize, to: usize) -> i16 {
 }
 
 /// A program of one wave whose lanes each load their ray, walk it around
-/// `shape`'s body, marked where the query steps go, and store their
-/// results; and its marks.
+/// `shape`'s body, or with none in one query, marked where the query steps
+/// go, and store their results; and its marks, those of steps it has none
+/// of past every word.
 fn walk_program(shape: &Shape) -> (native::Program, Marks) {
-    let walked = walk(ordinal(shape.place)).unwrap();
+    let walked = walk(shape.ordinal()).unwrap();
     let mut words = descriptor(Around::Plain);
     words.push(vop2("v_lshlrev_b32", BYTE, int(5), 0));
     for half in 0..2 {
@@ -313,9 +346,11 @@ fn walk_program(shape: &Shape) -> (native::Program, Marks) {
         ));
     }
     words.push(sopp("s_waitcnt", 0));
-    for (at, &register) in (STAGED..).zip(&walked.ray) {
-        words.push(vop1("v_mov_b32", u32::from(register), vgpr(at)));
-    }
+    let staged: Vec<(u32, u32)> = (STAGED..)
+        .zip(&walked.ray)
+        .map(|(at, &register)| (u32::from(register), at))
+        .collect();
+    moved(&mut words, &staged);
     for &(register, value) in &shape.entries {
         words.extend([vop1("v_mov_b32", register, LITERAL), value]);
     }
@@ -327,22 +362,27 @@ fn walk_program(shape: &Shape) -> (native::Program, Marks) {
     words.extend(smem("s_load_dwordx4", VIEWED, TABLE, 0));
     words.push(sopp("s_waitcnt", 0));
     let entry = mark(&mut words, 0);
-    let head_word = words.len();
-    let head = mark(&mut words, 1);
-    words.push(vopc("v_cmp_ne_u32", int(0), u32::from(SPARE)));
-    let leave = words.len();
-    words.push(0);
-    let candidate = mark(&mut words, 2);
-    words.extend(&shape.body);
-    let commit = mark(&mut words, 3);
-    let back = words.len();
-    words.push(sopp("s_branch", branch_to(back, head_word)));
-    let exit_word = words.len();
-    let exit = mark(&mut words, 4);
-    words[leave] = sopp("s_cbranch_vccz", branch_to(leave, exit_word));
-    for (at, &register) in (STAGED..).zip(&shape.results) {
-        words.push(vop1("v_mov_b32", at, vgpr(register)));
-    }
+    let (head, candidate, commit, exit) = match &shape.body {
+        Some(body) => {
+            let head_word = words.len();
+            let head = mark(&mut words, 1);
+            words.push(vopc("v_cmp_ne_u32", int(0), u32::from(SPARE)));
+            let leave = words.len();
+            words.push(0);
+            let candidate = mark(&mut words, 2);
+            words.extend(body);
+            let commit = mark(&mut words, 3);
+            let back = words.len();
+            words.push(sopp("s_branch", branch_to(back, head_word)));
+            let exit_word = words.len();
+            let exit = mark(&mut words, 4);
+            words[leave] = sopp("s_cbranch_vccz", branch_to(leave, exit_word));
+            (head, candidate, commit, exit)
+        }
+        None => (u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+    };
+    let stored: Vec<(u32, u32)> = (STAGED..).zip(shape.results).collect();
+    moved(&mut words, &stored);
     words.extend([vop2("v_add_nc_u32", BYTE, LITERAL, BYTE), RESULTS]);
     for half in 0..2 {
         words.extend(mubuf(
@@ -368,13 +408,13 @@ fn walk_program(shape: &Shape) -> (native::Program, Marks) {
     (native, marks)
 }
 
-/// `native`'s program form with its marks made the query steps of the walk
-/// at `place` of the probes' gather, stepping through its candidates where
-/// `stepped`, and its structure view's load given the listed view's
-/// offset.
-fn walked_form(native: &native::Program, marks: Marks, place: usize, stepped: bool) -> Prepared {
+/// `native`'s program form with its marks made the query steps of
+/// `shape`'s walk, stepping through its candidates where `stepped`, its
+/// mark at E the one query of a walk without a body, and its structure
+/// view's load given the listed view's offset.
+fn walked_form(native: &native::Program, marks: Marks, shape: &Shape, stepped: bool) -> Prepared {
     let prepared = prepare(native).unwrap();
-    let ordinal = ordinal(place);
+    let ordinal = shape.ordinal();
     let listed_view = walk(ordinal).unwrap().view;
     let query = |step| QueryOp {
         step,
@@ -384,8 +424,9 @@ fn walked_form(native: &native::Program, marks: Marks, place: usize, stepped: bo
         target: 0,
         stepped,
     };
+    let whole = shape.body.is_none();
     let steps = [
-        (marks.entry, Step::Trace),
+        (marks.entry, if whole { Step::Query } else { Step::Trace }),
         (marks.head, Step::Proceed),
         (marks.candidate, Step::Candidate),
         (marks.commit, Step::Commit),
@@ -401,9 +442,11 @@ fn walked_form(native: &native::Program, marks: Marks, place: usize, stepped: bo
                 op.machine.offset = listed_view;
             }
         }
-        let start = blocks.first().map_or(0, |block| block.offset);
-        let first = blocks.first_mut().ok_or("no block")?;
-        first.ops.insert(0, query(Step::Init).op(start, false));
+        if !whole {
+            let start = blocks.first().map_or(0, |block| block.offset);
+            let first = blocks.first_mut().ok_or("no block")?;
+            first.ops.insert(0, query(Step::Init).op(start, false));
+        }
         Ok(())
     })
     .unwrap();
@@ -412,28 +455,50 @@ fn walked_form(native: &native::Program, marks: Marks, place: usize, stepped: bo
 
 /// How a test lowers a walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Way {
+pub(super) enum Way {
     /// Stepping through its candidates.
     Stepped,
+    /// Stepping through its candidates, its body's first-lane reads giving
+    /// the first lane's value as elsewhere.
+    SteppedFirstLane,
     /// Walking candidates not opaque as the card shows them.
     Candidates,
-    /// One query taking every triangle as opaque.
+    /// One query taking every triangle as opaque, no program held to skip
+    /// the triangles not opaque.
     Opaque,
+    /// As the see-through programs skipping: one query, culling the
+    /// triangles not opaque where the walk of a program the see-through
+    /// switch holds has a body.
+    Skipping,
+}
+
+impl Way {
+    /// Whether the walk steps through its candidates.
+    fn stepped(self) -> bool {
+        matches!(self, Self::Stepped | Self::SteppedFirstLane)
+    }
 }
 
 /// The lowering's switches for a walk lowered `way`.
 fn switches_of(way: Way) -> LowerSwitches {
     LowerSwitches {
         opaque_rays: way != Way::Candidates,
+        see_through: if way == Way::Opaque {
+            SeeThrough::NONE
+        } else {
+            SeeThrough::default()
+        },
+        see_through_steps: way != Way::Skipping,
+        steps_own_lanes: way != Way::SteppedFirstLane,
         ..LowerSwitches::default()
     }
 }
 
 /// `shape`'s program lowered `way`, for a host of `host`, as the
 /// validator takes it.
-fn lowered(shape: &Shape, way: Way, host: HostFacts) -> LowerOutput {
+pub(super) fn lowered(shape: &Shape, way: Way, host: HostFacts) -> LowerOutput {
     let (native, marks) = walk_program(shape);
-    let prepared = walked_form(&native, marks, shape.place, way == Way::Stepped);
+    let prepared = walked_form(&native, marks, shape, way.stepped());
     let output = lower_program(&LowerInput {
         native: &native,
         prepared: &prepared,
@@ -474,9 +539,9 @@ fn leaves(module: &Module, value: Value) -> Vec<i64> {
 /// The DXIL operations `shape`'s program lowered `way`, untidied, calls:
 /// each by its code, with the integer constants each argument past the code
 /// may hold, [`leaves`].
-fn operations(shape: &Shape, way: Way) -> Vec<(u32, Vec<Vec<i64>>)> {
+pub(super) fn operations(shape: &Shape, way: Way) -> Vec<(u32, Vec<Vec<i64>>)> {
     let (native, marks) = walk_program(shape);
-    let prepared = walked_form(&native, marks, shape.place, way == Way::Stepped);
+    let prepared = walked_form(&native, marks, shape, way.stepped());
     let input = LowerInput {
         native: &native,
         prepared: &prepared,
@@ -516,7 +581,7 @@ fn operations(shape: &Shape, way: Way) -> Vec<(u32, Vec<Vec<i64>>)> {
 
 /// The ray-query operations that show the card a candidate or take one:
 /// the candidate's getters and its commit.
-const CANDIDATE_OPERATIONS: [Operation; 9] = [
+pub(super) const CANDIDATE_OPERATIONS: [Operation; 9] = [
     Operation::RayQueryCandidateTriangleFrontFace,
     Operation::RayQueryCandidateTriangleBarycentrics,
     Operation::RayQueryCandidateTriangleRayT,
@@ -542,7 +607,7 @@ fn stepped_walks_show_the_card_no_candidate() {
     let shown = CANDIDATE_OPERATIONS.map(|operation| operation as u32);
     let opaque = step_flags(0);
     for shape in [recorded(), facing()] {
-        let flags = walk(ordinal(shape.place)).unwrap().flags;
+        let flags = walk(shape.ordinal()).unwrap().flags;
         let stepped = operations(&shape, Way::Stepped);
         assert!(stepped.iter().all(|(code, _)| !shown.contains(code)));
         let argument = |operation: Operation, place: usize| -> Vec<Vec<i64>> {
@@ -582,28 +647,62 @@ fn stepped_walks_show_the_card_no_candidate() {
 
 /// A lane's ray: its extent, origin and direction.
 #[derive(Debug, Clone, Copy)]
-struct Ray {
+pub(super) struct Ray {
     /// The extent.
-    extent: f32,
+    pub(super) extent: f32,
     /// The origin.
-    origin: [f32; 3],
+    pub(super) origin: [f32; 3],
     /// The direction.
-    direction: [f32; 3],
+    pub(super) direction: [f32; 3],
 }
 
-/// Triangles, each with its class, and a ray a lane.
-struct Scene {
+/// Triangles, each with its class, and a ray a lane; and which triangles
+/// are not opaque, none where it is empty.
+#[derive(Clone)]
+pub(super) struct Scene {
     /// The triangles, three corners each.
-    triangles: Vec<[f32; 9]>,
+    pub(super) triangles: Vec<[f32; 9]>,
     /// Each triangle's class.
-    classes: Vec<u32>,
+    pub(super) classes: Vec<u32>,
     /// Each lane's ray.
-    rays: Vec<Ray>,
+    pub(super) rays: Vec<Ray>,
+    /// Whether each triangle is not opaque; empty where every one is.
+    pub(super) see_through: Vec<bool>,
+}
+
+/// The most triangles of a scene with triangles not opaque in each of its
+/// two geometries, whose classes start [`GEOMETRY_CLASSES`] apart.
+pub(super) const GEOMETRY_CLASSES: usize = 32;
+
+impl Scene {
+    /// Its triangles by geometry: the opaque ones, then those not opaque
+    /// where there are any, each set in the scene's order, with each
+    /// triangle's class.
+    fn geometries(&self) -> Vec<(Vec<[f32; 9]>, Vec<u32>, bool)> {
+        if self.see_through.is_empty() {
+            return vec![(self.triangles.clone(), self.classes.clone(), true)];
+        }
+        [true, false]
+            .into_iter()
+            .map(|opaque| {
+                let kept = self
+                    .see_through
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &through)| through != opaque)
+                    .map(|(at, _)| at);
+                let (triangles, classes) = kept
+                    .map(|at| (self.triangles[at], self.classes[at]))
+                    .unzip();
+                (triangles, classes, opaque)
+            })
+            .collect()
+    }
 }
 
 /// The buffer a run of `scene` starts from: the rays, the classes, and
 /// room for the results.
-fn start_of(scene: &Scene) -> Vec<u32> {
+pub(super) fn start_of(scene: &Scene) -> Vec<u32> {
     let mut start = vec![0; usize::try_from(RESULTS / 4).unwrap() + RESULT_DWORDS * LANES as usize];
     for (lane, ray) in scene.rays.iter().enumerate() {
         let floats = [ray.extent]
@@ -615,14 +714,17 @@ fn start_of(scene: &Scene) -> Vec<u32> {
         }
     }
     let classes = usize::try_from(CLASSES / 4).unwrap();
-    for (at, &class) in (classes..).zip(&scene.classes) {
-        start[at] = class;
+    for (geometry, (_, held, _)) in scene.geometries().iter().enumerate() {
+        let first = classes + geometry * GEOMETRY_CLASSES;
+        for (at, &class) in (first..).zip(held) {
+            start[at] = class;
+        }
     }
     start
 }
 
 /// The results each lane stores, from a run's buffer `after`.
-fn results_of(after: &[u32]) -> Vec<[u32; RESULT_DWORDS]> {
+pub(super) fn results_of(after: &[u32]) -> Vec<[u32; RESULT_DWORDS]> {
     let first = usize::try_from(RESULTS / 4).unwrap();
     after[first..].as_chunks::<RESULT_DWORDS>().0.to_vec()
 }
@@ -631,26 +733,62 @@ fn results_of(after: &[u32]) -> Vec<[u32; RESULT_DWORDS]> {
 /// of WARP's from the next float past a triangle it reported can find that
 /// triangle again, and further past it than any step a walk could take
 /// without stepping over others, so its stepped walks reach their cap.
-fn cards() -> Vec<Gpu> {
+pub(super) fn cards() -> Vec<Gpu> {
     Gpu::new().into_iter().collect()
 }
 
-/// The structures of `scene` on `gpu`; none where the card builds none.
-fn top_level(gpu: &mut Gpu, scene: &Scene) -> Option<TopLevel> {
-    TopLevel::of_triangles(gpu, &scene.triangles).ok()
+/// The ray tracing tier of inline ray queries, D3D12's 1.1.
+const RAY_QUERIES: i32 = 11;
+
+/// Whether `gpu` walks inline ray queries, so builds structures.
+pub(super) fn walks_rays(gpu: &Gpu) -> bool {
+    device_capabilities(gpu.device()).raytracing_tier >= RAY_QUERIES
+}
+
+/// The structures of `scene` on `gpu`, a geometry for its opaque
+/// triangles and one for the others where there are any; none where the
+/// card walks no ray queries. A card that walks them and refuses the
+/// structures fails the test.
+pub(super) fn top_level(gpu: &mut Gpu, scene: &Scene) -> Option<TopLevel> {
+    let geometries = scene.geometries();
+    let sets: Vec<(&[[f32; 9]], bool)> = geometries
+        .iter()
+        .map(|(triangles, _, opaque)| (triangles.as_slice(), *opaque))
+        .collect();
+    let built = TopLevel::of_geometries(gpu, &sets);
+    assert!(
+        built.is_ok() || !walks_rays(gpu),
+        "a card walking ray queries refused the structures: {:?}",
+        built.as_ref().err()
+    );
+    built.ok()
 }
 
 /// What each lane of `shape`'s walk lowered each of `ways` stores over
 /// `scene`, on every card that builds structures, a list of the ways'
 /// results a card.
-fn walked(shape: &Shape, ways: &[Way], scene: &Scene) -> Vec<Vec<Vec<[u32; RESULT_DWORDS]>>> {
+pub(super) fn walked(
+    shape: &Shape,
+    ways: &[Way],
+    scene: &Scene,
+) -> Vec<Vec<Vec<[u32; RESULT_DWORDS]>>> {
+    walked_on(cards(), shape, ways, scene)
+}
+
+/// As [`walked`], on each of `gpus` that builds structures.
+pub(super) fn walked_on(
+    gpus: impl IntoIterator<Item = Gpu>,
+    shape: &Shape,
+    ways: &[Way],
+    scene: &Scene,
+) -> Vec<Vec<Vec<[u32; RESULT_DWORDS]>>> {
     let outputs: Vec<LowerOutput> = ways
         .iter()
         .map(|&way| lowered(shape, way, HostFacts::default()))
         .collect();
     let start = start_of(scene);
     let mut runs = Vec::new();
-    for mut gpu in cards() {
+    for mut gpu in gpus {
         let Some(top) = top_level(&mut gpu, scene) else {
             continue;
         };
@@ -690,7 +828,7 @@ fn square(z: f32, front: bool, class: u32) -> ([[f32; 9]; 2], [u32; 2]) {
 /// A scene of squares, each at its depth, facing and class, and rays
 /// along about +z from z = 0, reaching 100, each crossing every square
 /// within it and on one side of its diagonal.
-fn squares(layers: &[(f32, bool, u32)]) -> Scene {
+pub(super) fn squares(layers: &[(f32, bool, u32)]) -> Scene {
     let mut triangles = Vec::new();
     let mut classes = Vec::new();
     for &(z, front, class) in layers {
@@ -712,16 +850,17 @@ fn squares(layers: &[(f32, bool, u32)]) -> Scene {
         triangles,
         classes,
         rays,
+        see_through: Vec::new(),
     }
 }
 
 /// The distance along `ray` to the plane z = `z`.
-fn depth_of(ray: &Ray, z: f32) -> f32 {
+pub(super) fn depth_of(ray: &Ray, z: f32) -> f32 {
     (z - ray.origin[2]) / ray.direction[2]
 }
 
 /// Whether the float bits `got` are within a part in 10^5 of `wanted`.
-fn near(got: u32, wanted: f32) -> bool {
+pub(super) fn near(got: u32, wanted: f32) -> bool {
     (f32::from_bits(got) - wanted).abs() <= wanted.abs() * 1e-5
 }
 
@@ -770,6 +909,7 @@ fn a_probe_inside_a_box_commits_no_face() {
         classes: vec![0; triangles.len()],
         triangles,
         rays,
+        see_through: Vec::new(),
     };
     let ways = [Way::Stepped, Way::Candidates, Way::Opaque];
     for run in walked(&recorded(), &ways, &scene) {
@@ -898,7 +1038,7 @@ fn copies(front_first: bool) -> (Range<u32>, Range<u32>) {
 /// [`squares`]' rays, which meet it at a distance a float holds, and at
 /// depth 1.37 along rays of odd directions from odd points, whose
 /// distances round.
-const SHEETS: [(f32, bool); 2] = [(1.0, false), (1.37, true)];
+pub(super) const SHEETS: [(f32, bool); 2] = [(1.0, false), (1.37, true)];
 
 /// A square across the rays at the depth `placed` gives as two copies of
 /// the same corners facing apart, the one facing the rays of class `front`
@@ -906,7 +1046,7 @@ const SHEETS: [(f32, bool); 2] = [(1.0, false), (1.37, true)];
 /// triangles where `front_first`, and a wall facing the rays one further:
 /// each ray meets both copies at one distance. Where `placed` says so, each
 /// lane's ray starts at an odd point of z = 0 and takes an odd direction.
-fn sheet((front, back): (u32, u32), front_first: bool, placed: (f32, bool)) -> Scene {
+pub(super) fn sheet((front, back): (u32, u32), front_first: bool, placed: (f32, bool)) -> Scene {
     let (depth, odd) = placed;
     let (facing, away) = ((depth, true, front), (depth, false, back));
     let [first, second] = if front_first {
@@ -1017,12 +1157,12 @@ fn two_copies_at_one_distance_show_the_front_first() {
 }
 
 /// The dwords of the events' raw view on the heap of the capped run.
-fn events_view() -> Vec<u32> {
+pub(super) fn events_view() -> Vec<u32> {
     vec![0; usize::try_from(EVENTS * EVENT_BYTES / 4).unwrap()]
 }
 
 /// The host's null slot in the capped run.
-const NULL: u32 = 47;
+pub(super) const NULL: u32 = 47;
 
 /// Twenty squares of a class passed over before a wall: stepped, the walk
 /// shows its body the cap's candidates, passes over each, and takes the
@@ -1083,7 +1223,7 @@ const _: () = assert!(STEP_CAP < 20);
 /// the order of candidates decides: equal where below the committed
 /// distance `committed`, or where nothing committed; else both at or past
 /// it.
-fn kept_alike(ours: u32, theirs: u32, committed: Option<f32>) -> bool {
+pub(super) fn kept_alike(ours: u32, theirs: u32, committed: Option<f32>) -> bool {
     match committed {
         Some(distance) if f32::from_bits(ours) >= distance => f32::from_bits(theirs) >= distance,
         _ => ours == theirs,
@@ -1149,6 +1289,7 @@ fn stepped_walks_match_the_walk_of_candidates() {
                 })
                 .collect(),
             triangles,
+            see_through: Vec::new(),
         };
         let ways = [Way::Stepped, Way::Candidates];
         for run in walked(&recorded(), &ways, &scene) {
@@ -1169,7 +1310,14 @@ fn stepped_walks_match_the_walk_of_candidates() {
             }
         }
     }
-    assert!(compared == 0 || compared >= SCENES * LANES);
+    assert_eq!(compared, walking_cards() * SCENES * LANES);
+}
+
+/// How many cards walk ray queries, each of which a comparison over random
+/// scenes runs on.
+pub(super) fn walking_cards() -> u32 {
+    let walking = cards().iter().filter(|gpu| walks_rays(gpu)).count();
+    u32::try_from(walking).unwrap()
 }
 
 /// The card's time of the stepped walk beside one opaque query a ray, over
