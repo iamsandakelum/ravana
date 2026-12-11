@@ -37,13 +37,19 @@ pub fn lifted(asked: i32) -> i32 {
     }
 }
 
-/// `SetThreadPriority` with the game's low priorities lifted.
+/// `SetThreadPriority` with the game's low priorities lifted; a thread of
+/// the game's whose priority crosses normal is placed again
+/// (`super::placing`).
 ///
 /// # Safety
 ///
 /// `thread` must be a thread handle the game holds.
 pub unsafe extern "system" fn set_thread_priority(thread: HANDLE, priority: i32) -> i32 {
-    i32::from(unsafe { SetThreadPriority(thread, THREAD_PRIORITY(lifted(priority))) }.is_ok())
+    let done = unsafe { SetThreadPriority(thread, THREAD_PRIORITY(lifted(priority))) }.is_ok();
+    if done {
+        super::placing::moved(thread);
+    }
+    i32::from(done)
 }
 
 /// `0` passes the game's processor masks for its threads to Windows.

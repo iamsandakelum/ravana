@@ -28,6 +28,11 @@
 //! alone there, its second logical processor stays free, where on a busy
 //! core the two share one core's units. None is kept where the process was
 //! started held to some processors or with default sets of its own.
+//!
+//! The plan also reads where the game's threads may go: on a processor
+//! that mixes core kinds with ten or more fast logical processors left
+//! beside the line's core, those; elsewhere none, as the game's threads
+//! held to one die of two lost more than they gained.
 
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
@@ -68,6 +73,10 @@ const NORMAL: i32 = 0;
 /// The lowest priority a thread of Ravana's takes.
 const LOWEST: i32 = -2;
 
+/// The fewest fast logical processors, the line's core's left out, the
+/// game's threads are placed on.
+const TITLE_FAST: usize = 10;
+
 /// Group 0's fastest cores, asked once where no plan was made; empty on a
 /// processor of one kind.
 static FAST: OnceLock<Vec<u32>> = OnceLock::new();
@@ -86,6 +95,9 @@ struct Plan {
     processors: u64,
     /// The fast cores' sets less the kept core's.
     fast: Vec<u32>,
+    /// The sets the game's threads at normal priority or above keep to;
+    /// empty where they are not placed.
+    title: Vec<u32>,
 }
 
 /// A core kept for one thread.
@@ -147,6 +159,25 @@ fn kept_for_line(
     Ok(kept)
 }
 
+/// The sets the game's threads at normal priority or above keep to, from
+/// the processor's `sets` and `fast` the fast sets less the line's core's:
+/// those, on a processor that mixes core kinds with [`TITLE_FAST`] of them
+/// or more; none otherwise.
+fn title_sets_of(sets: &[CpuSet], fast: &[u32]) -> Vec<u32> {
+    let mut classes: Vec<u8> = sets
+        .iter()
+        .filter(|set| set.group == 0)
+        .map(|set| set.class)
+        .collect();
+    classes.sort_unstable();
+    classes.dedup();
+    if classes.len() > 1 && fast.len() >= TITLE_FAST {
+        fast.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 /// The ids of `sets` that are not in `left`.
 fn without(sets: &[u32], left: &[u32]) -> Vec<u32> {
     sets.iter()
@@ -198,8 +229,10 @@ fn made() -> Plan {
             Vec::new()
         }
     };
+    let fast = without(&fast, &kept);
     Plan {
-        fast: without(&fast, &kept),
+        title: title_sets_of(&sets, &fast),
+        fast,
         processors: mask_of(&sets, &kept),
         kept,
     }
@@ -223,6 +256,12 @@ fn keep(sets: &[CpuSet], kept: Vec<u32>) -> Vec<u32> {
             Vec::new()
         }
     }
+}
+
+/// The sets the game's threads at normal priority or above keep to: the
+/// plan's, none before it is made or where they are not placed.
+pub(crate) fn title_sets() -> &'static [u32] {
+    PLAN.get().map_or(&[], |plan| &plan.title)
 }
 
 /// The core kept for the line and the fast sets less its own: the plan's,
@@ -366,7 +405,10 @@ pub(crate) fn place(role: Role) {
 mod tests {
     use ravana_sys::cpu::CpuSet;
 
-    use super::{Kept, Placement, Role, Switches, Unkept, chosen, kept_for_line, mask_of, without};
+    use super::{
+        Kept, Placement, Role, Switches, Unkept, chosen, kept_for_line, mask_of, title_sets_of,
+        without,
+    };
 
     /// The fast sets the tests place threads on.
     const FAST: [u32; 4] = [256, 257, 258, 259];
@@ -578,6 +620,19 @@ mod tests {
             kept_for_line(true, &hx[..8], &fast[..8], true, false),
             Err(Unkept::Few)
         );
+    }
+
+    /// The game's threads keep to the fast sets left beside the line's core
+    /// on an i9-14900HX, fourteen of them, but to none where fewer than ten
+    /// are left or every core is of one kind.
+    #[test]
+    fn the_games_threads_keep_to_ten_fast_processors_or_more() {
+        let hx = raptor_lake_hx();
+        let fast: Vec<u32> = (256..270).collect();
+        assert_eq!(title_sets_of(&hx, &fast), fast);
+        assert_eq!(title_sets_of(&hx, &fast[..9]), [] as [u32; 0]);
+        let uniform: Vec<CpuSet> = hx.iter().map(|set| CpuSet { class: 0, ..*set }).collect();
+        assert_eq!(title_sets_of(&uniform, &fast), [] as [u32; 0]);
     }
 
     /// A thread placed by its role takes the priority chosen and keeps to

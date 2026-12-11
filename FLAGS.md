@@ -207,6 +207,7 @@ reach the card, streaming and the game's services.
 | `RAVANA_PROCESS_PRIORITY` | `normal` or `0` | above normal | Keeps the process at normal priority. Above normal stops a busy program from starving the game's streaming thread |
 | `RAVANA_TITLE_PRIORITIES` | `0` | on | `0` leaves the game's threads at the priorities they ask for. By default a thread asking for idle up to lowest gets below normal, as on a busy PC such a thread ran about once in four seconds |
 | `RAVANA_TITLE_AFFINITIES` | `0` | on | The processor masks the game gives its threads, made for the console's fourteen processors, are not passed to Windows, which numbers a core's two logical processors side by side: they put the game's five list-recording threads on two cores and a half. Each thread keeps the processors it has. `0` passes the masks on as the game asks |
+| `RAVANA_TITLE_CORES` | `0` | on | On a processor that mixes core kinds with ten fast logical processors or more beside the submission line's core, each of the game's threads keeps to those fast ones while at normal priority or above, placed as it starts and again when its priority crosses normal, and runs on any processor below normal. `0` leaves the game's threads where Windows puts them |
 
 ### Pipelines
 

@@ -196,8 +196,10 @@ fn started_in(images: &[Attached]) -> bool {
 
 /// A thread's start (`DLL_THREAD_ATTACH`) or end (`DLL_THREAD_DETACH`) as
 /// Windows tells the runtime library: a start goes to the attached images
-/// in initialisation order when one of them started the thread; an end
-/// goes to all of them, in reverse.
+/// in initialisation order when one of them started the thread, which is
+/// placed first as one of the game's (`ravana_platform::kernel::placing`);
+/// an end goes to all of them, in reverse, and the thread is no longer one
+/// of the game's.
 pub(crate) fn thread(reason: u32) {
     if EXITING.load(Ordering::SeqCst) || (reason != THREAD_ATTACH && reason != THREAD_DETACH) {
         return;
@@ -211,11 +213,13 @@ pub(crate) fn thread(reason: u32) {
     }
     if reason == THREAD_ATTACH {
         if started_in(&images) {
+            ravana_platform::kernel::placing::started();
             for image in &images {
                 tell(image, reason, 0);
             }
         }
     } else {
+        ravana_platform::kernel::placing::ended();
         for image in images.iter().rev() {
             tell(image, reason, 0);
         }

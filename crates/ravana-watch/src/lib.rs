@@ -42,6 +42,14 @@ pub fn plan_placement() {
     place::plan();
 }
 
+/// The CPU sets the game's threads at normal priority or above keep to,
+/// as the plan read them: the fast cores the line's core leaves, on a
+/// processor that mixes core kinds with ten fast logical processors or
+/// more there; none before the plan or where they are not placed.
+pub fn title_sets() -> &'static [u32] {
+    place::title_sets()
+}
+
 /// Places the calling thread as a helper of Ravana's that a frame waits
 /// for one by one: at the helpers' priority and, from `RAVANA_FAST_CORES`
 /// 1, on the fast cores, as the write watch's own askers are placed.

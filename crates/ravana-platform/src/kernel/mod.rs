@@ -6,6 +6,7 @@
 
 pub mod exits;
 pub mod modules;
+pub mod placing;
 pub mod threads;
 
 /// The module's exports, by name.

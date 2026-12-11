@@ -64,13 +64,13 @@ fn low_priorities_are_lifted() {
 }
 
 /// Whether the test `test` of this program passes when run alone in a
-/// child process with the variable `name` set to `value`; the child is
-/// ended after 30 s.
-fn passes_alone(test: &str, (name, value): (&str, &str)) -> bool {
+/// child process with the variables `variables` set; the child is ended
+/// after 30 s.
+fn passes_alone(test: &str, variables: &[(&str, &str)]) -> bool {
     let program = std::env::current_exe().unwrap();
     let mut child = std::process::Command::new(program)
         .args([test, "--exact", "--test-threads=1"])
-        .env(name, value)
+        .envs(variables.iter().copied())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -144,7 +144,64 @@ fn masks_passed_child() {
 fn masks_pass_with_the_switch_off() {
     assert!(passes_alone(
         "kernel::tests::masks_passed_child",
-        ("RAVANA_TITLE_AFFINITIES", "0")
+        &[("RAVANA_TITLE_AFFINITIES", "0")]
+    ));
+}
+
+/// The child of [`title_threads_are_placed_by_the_plan`], run only with
+/// `RAVANA_TEST_TITLE_CORES` set: after the plan, a thread of the game's
+/// keeps to the plan's sets for the game's threads, ten or more on a
+/// hybrid processor with twelve fast logical processors, or none with it
+/// `0`, and a priority below normal lets it go.
+#[test]
+fn title_cores_child() {
+    let Ok(placed) = std::env::var("RAVANA_TEST_TITLE_CORES") else {
+        return;
+    };
+    ravana_watch::plan_placement();
+    super::placing::ready();
+    let mut sets = if placed == "1" {
+        ravana_watch::title_sets().to_vec()
+    } else {
+        Vec::new()
+    };
+    sets.sort_unstable();
+    let hybrid = ravana_sys::cpu::core_layout().unwrap().is_hybrid();
+    if placed == "1" && hybrid && ravana_sys::cpu::fast_sets().unwrap().len() >= 12 {
+        assert!(sets.len() >= 10, "{sets:?}");
+    }
+    std::thread::spawn(move || {
+        let thread = unsafe { GetCurrentThread() };
+        super::placing::started();
+        let mut kept = ravana_sys::cpu::current_thread_sets().unwrap();
+        kept.sort_unstable();
+        assert_eq!(kept, sets);
+        assert_eq!(unsafe { set_thread_priority(thread, -15) }, 1);
+        assert_eq!(
+            ravana_sys::cpu::current_thread_sets().unwrap(),
+            [] as [u32; 0]
+        );
+        super::placing::ended();
+    })
+    .join()
+    .unwrap();
+}
+
+/// After the plan the game's threads are placed by their priority, and
+/// with `RAVANA_TITLE_CORES=0` left where Windows puts them, as before;
+/// each in a process of its own, as the plan is the whole process's.
+#[test]
+fn title_threads_are_placed_by_the_plan() {
+    assert!(passes_alone(
+        "kernel::tests::title_cores_child",
+        &[("RAVANA_TEST_TITLE_CORES", "1")]
+    ));
+    assert!(passes_alone(
+        "kernel::tests::title_cores_child",
+        &[
+            ("RAVANA_TEST_TITLE_CORES", "0"),
+            ("RAVANA_TITLE_CORES", "0")
+        ]
     ));
 }
 
