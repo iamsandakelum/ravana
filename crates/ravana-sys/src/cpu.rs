@@ -421,7 +421,7 @@ pub fn current_thread_sets() -> SysResult<Vec<u32>> {
 
 /// The calling thread's group and logical processor in it, where it runs
 /// now.
-pub fn current_processor() -> (u16, u8) {
+pub(crate) fn current_processor() -> (u16, u8) {
     let number = unsafe { GetCurrentProcessorNumberEx() };
     (number.Group, number.Number)
 }
@@ -486,7 +486,7 @@ pub struct CpuSet {
     pub cache: u8,
     /// Its efficiency class: the higher, the faster.
     pub class: u8,
-    /// Windows' flags for it, [`ALLOCATED`] and [`REALTIME`] among them.
+    /// Windows' flags for it, [`ALLOCATED`] and `REALTIME` (8) among them.
     pub flags: u8,
 }
 
@@ -494,7 +494,7 @@ pub struct CpuSet {
 pub const ALLOCATED: u8 = 2;
 
 /// A flag of [`CpuSet`]: the set is kept for real-time work.
-pub const REALTIME: u8 = 8;
+pub(crate) const REALTIME: u8 = 8;
 
 /// The fewest cores a core is kept out of for one thread.
 const KEPT_OUT_OF: usize = 6;
