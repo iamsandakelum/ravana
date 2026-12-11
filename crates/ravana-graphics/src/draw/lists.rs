@@ -10,11 +10,13 @@
 //! the same records at another place.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
 use super::scratch::{Piece, Scratch};
 use super::tables::{FreshKey, ReadyAt};
 use crate::host::Host;
+use crate::list::host::Spread;
 
 /// The bytes of upload memory a list takes at a time for its calls' lists.
 const PIECE_BYTES: u64 = 4096;
@@ -34,13 +36,17 @@ struct WordsPiece {
     size: u64,
 }
 
+/// A table's list, with what its views were last made readable at.
+type Made = (Arc<[u32]>, Option<ReadyAt>);
+
 /// The tables a list read through lists and the words of its calls' lists,
 /// until it is reset.
 #[derive(Debug, Default)]
 pub struct Listed {
     /// Each table's list, with what its views were last made readable at,
-    /// by the table's key.
-    made: HashMap<FreshKey, (Arc<[u32]>, Option<ReadyAt>)>,
+    /// by the table's key, hashed in a few multiplications as each table a
+    /// call reads through its list is looked up.
+    made: HashMap<FreshKey, Made, BuildHasherDefault<Spread>>,
     /// The piece the words go into.
     piece: Option<WordsPiece>,
     /// The words written last.

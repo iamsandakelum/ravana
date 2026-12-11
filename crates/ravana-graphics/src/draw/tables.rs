@@ -14,11 +14,13 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::BuildHasherDefault;
+use std::sync::Arc;
 
 use ravana_core::switches::{Flag, Rule};
 
 use crate::descriptor::pc::Rests;
 use crate::list::host::Spread;
+use crate::resource::copies::PcTexture;
 
 /// Up to `N` items held inline, more on the heap.
 #[derive(Debug, Clone)]
@@ -210,58 +212,221 @@ pub fn ready_by_kind() -> bool {
     }
 }
 
+/// Whether each view a list readied stands on what it rests on alone:
+/// `RAVANA_READY_STANDS`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests let readied views stand alone only as each test says"
+    )
+)]
+static READY_STANDS: Flag = Flag::new("RAVANA_READY_STANDS", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`ready_stands`] returns on this test thread.
+    pub(crate) static STANDS_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether each view a list readied stands on what it rests on alone, a
+/// view of the game's memory while no change of the memory table's answers
+/// came over its own memory and a texture's view while its copy is still
+/// the texture's, rather than every view the list readied being readied
+/// again at a change of the answers anywhere or at any slot an event made
+/// again: `RAVANA_READY_STANDS`, on unless 0. In tests, the test thread
+/// decides.
+pub fn ready_stands() -> bool {
+    #[cfg(test)]
+    {
+        STANDS_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        READY_STANDS.on()
+    }
+}
+
 /// Whether views readied at stamp `at` are still ready at `stamp`. They are
 /// when the stamps match. With `by_kind`, views that depend on no texture
 /// also stay ready when only the first word, the list's texture state
 /// changes, differs.
-pub fn stands(at: [u64; 4], stamp: [u64; 4], (textures, by_kind): (bool, bool)) -> bool {
+pub fn stands<const N: usize>(
+    at: [u64; N],
+    stamp: [u64; N],
+    (textures, by_kind): (bool, bool),
+) -> bool {
     at == stamp || (by_kind && !textures && at[1..] == stamp[1..])
 }
 
+/// The write locks a view a list readied over a buffer object the
+/// processor writes rests on, as an object read while a lock on it is
+/// open has its bytes sent up ahead of the list.
+#[derive(Debug, Clone)]
+pub enum Opened {
+    /// The object its readying read, with its opens, closes and uploads
+    /// counted before its lock was looked at.
+    Object(Arc<crate::memory::uploaded::Object>, u64),
+    /// Any such object, for a readying that read more than one: the write
+    /// locks opened on them all before it began.
+    Anywhere(u64),
+}
+
+impl Opened {
+    /// Whether no lock opened on what it names since.
+    fn stands(&self) -> bool {
+        match self {
+            Self::Object(object, events) => object.events() == *events,
+            Self::Anywhere(opened) => *opened == crate::memory::uploaded::opened(),
+        }
+    }
+}
+
+/// What a view a list readied rests on besides the list's own moves of
+/// copies and writes of title memory, which it stands on alone with
+/// `RAVANA_READY_STANDS`.
+#[derive(Debug, Clone)]
+pub enum Rested {
+    /// Nothing it stands on: a view being readied, until
+    /// [`Readied::rests`] says what it rests on, or a texture view without
+    /// `RAVANA_READY_STANDS`, which stands on the stamp alone. Counted as
+    /// a texture view.
+    Pending,
+    /// The game's memory, the memory table's answers over it standing at
+    /// `at`, and for a view whose copy is a buffer object's the processor
+    /// writes, the write locks opened on it.
+    Memory {
+        /// The table's answers it stands at.
+        at: u64,
+        /// The memory it reads, as address and bytes; none for a view of
+        /// no memory.
+        span: (u64, u64),
+        /// The write locks opened on the buffer objects its readying read.
+        opened: Option<Opened>,
+    },
+    /// A texture's copy, standing while it is still the texture's.
+    Copy(Arc<PcTexture>),
+    /// Anything else, standing while neither the memory table's answers
+    /// moved nor an event made slots again, as every view stood before.
+    Events {
+        /// The table's answers when it was readied.
+        answers: u64,
+        /// The slots made again by events when it was readied.
+        views: u64,
+    },
+}
+
+impl Rested {
+    /// What it depends on by kind: title memory alone, title memory through
+    /// a buffer object the processor writes, or textures too.
+    pub const fn kind(&self) -> Rests {
+        match self {
+            Self::Memory { opened: None, .. } => Rests::Memory,
+            Self::Memory {
+                opened: Some(_), ..
+            } => Rests::Objects,
+            Self::Pending | Self::Copy(_) | Self::Events { .. } => Rests::Textures,
+        }
+    }
+
+    /// Whether it stands now, the memory table's answers trusted by their
+    /// regions when `by_region` and not at an allotment's address, as
+    /// [`crate::memory::table::kept_with`] judges them. A view of memory
+    /// found standing by its regions stands from then on at the answers
+    /// read before the look, as every move up to them was seen against its
+    /// regions, so the next look at those answers looks at none.
+    fn stands(&mut self, by_region: bool) -> bool {
+        match self {
+            Self::Pending => false,
+            Self::Memory { at, span, opened } => {
+                if opened.as_ref().is_some_and(|opened| !opened.stands()) {
+                    return false;
+                }
+                if *span == (0, 0) {
+                    return true;
+                }
+                let now = crate::memory::table::answers();
+                if now == *at {
+                    return true;
+                }
+                let memory = (span.0, span.1.max(1));
+                let kept = crate::memory::table::kept_with(*at, memory, by_region);
+                if kept == crate::memory::table::Kept::Moved {
+                    return false;
+                }
+                *at = now;
+                true
+            }
+            Self::Copy(copy) => crate::resource::copies::current(copy),
+            Self::Events { answers, views } => {
+                *answers == crate::memory::table::answers()
+                    && *views == crate::descriptor::pc::views_moves()
+            }
+        }
+    }
+}
+
 /// The records whose views a list readied at one stamp, with whether a
-/// storing stage reads each and what each depends on, hashed in one
+/// storing stage reads each and what each rests on, hashed in one
 /// multiplication as each is looked up for every view a call reads. A new
 /// stamp forgets them all. With by kind, a stamp that differs only in
-/// texture state changes forgets only the texture views.
+/// texture state changes forgets only the texture views. With
+/// `RAVANA_READY_STANDS` the stamp holds the list's own moves alone, and
+/// each record stands on what it rests on.
 #[derive(Debug, Default)]
 pub struct Readied {
     /// The stamp: the list's texture state changes and title memory
-    /// writes, the memory table's answers, and slots rebuilt by events.
+    /// writes, and without `RAVANA_READY_STANDS` the memory table's
+    /// answers and slots rebuilt by events.
     stamp: [u64; 4],
-    /// Each record, whether a storing stage reads it, and what it depends
-    /// on. A new record counts as a texture view until
-    /// [`Readied::rests`] says otherwise.
-    records: HashMap<(u64, bool), Rests, BuildHasherDefault<Spread>>,
+    /// Each record, whether a storing stage reads it, and what it rests
+    /// on. A new record stands on nothing until [`Readied::rests`] says
+    /// what it rests on.
+    records: HashMap<(u64, bool), Rested, BuildHasherDefault<Spread>>,
 }
 
 impl Readied {
     /// What the readied view of `record` depends on, if it was readied at
-    /// `stamp`. Otherwise notes it as readied, as a texture view, and
+    /// `stamp` and, `alone`, still stands on what it rests on, the memory
+    /// table's answers trusted by their regions when `by_region`.
+    /// Otherwise notes it as being readied, standing on nothing, and
     /// returns `None`. A new stamp first forgets every record, or with
     /// `by_kind`, only the texture views when only texture state changes
     /// differ.
-    pub fn again(&mut self, stamp: [u64; 4], record: (u64, bool), by_kind: bool) -> Option<Rests> {
+    pub fn again(
+        &mut self,
+        stamp: [u64; 4],
+        record: (u64, bool),
+        (by_kind, alone, by_region): (bool, bool, bool),
+    ) -> Option<Rests> {
         if stamp != self.stamp {
             if stands(self.stamp, stamp, (false, by_kind)) {
-                self.records.retain(|_, rests| *rests == Rests::Memory);
+                self.records
+                    .retain(|_, rested| rested.kind() != Rests::Textures);
             } else {
                 self.records.clear();
             }
             self.stamp = stamp;
         }
         match self.records.entry(record) {
-            Entry::Occupied(found) => Some(*found.get()),
+            Entry::Occupied(mut found) => {
+                if !alone || found.get_mut().stands(by_region) {
+                    return Some(found.get().kind());
+                }
+                found.insert(Rested::Pending);
+                None
+            }
             Entry::Vacant(free) => {
-                free.insert(Rests::Textures);
+                free.insert(Rested::Pending);
                 None
             }
         }
     }
 
-    /// Notes what the readied view of `record` depends on.
-    pub fn rests(&mut self, record: (u64, bool), rests: Rests) {
+    /// Notes what the readied view of `record` rests on.
+    pub fn rests(&mut self, record: (u64, bool), rested: Rested) {
         if let Some(kept) = self.records.get_mut(&record) {
-            *kept = rests;
+            *kept = rested;
         }
     }
 
@@ -320,18 +485,45 @@ pub struct FreshKey {
     pub written: u64,
 }
 
-/// When a list readied a table's views: the stamp, as [`Readied`] keeps it,
-/// whether a storing stage reads them, and whether any of them depends on
-/// texture state.
-pub type ReadyAt = ([u64; 4], bool, bool);
+/// When a list readied a table's views and what they depend on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadyAt {
+    /// The stamp: the list's texture state changes and title memory
+    /// writes, the memory table's answers, slots rebuilt by events and,
+    /// with `RAVANA_READY_STANDS`, the write locks opened on buffer objects
+    /// the processor writes.
+    pub stamp: [u64; 5],
+    /// Whether a storing stage reads them.
+    pub stores: bool,
+    /// Whether any of them depends on texture state.
+    pub textures: bool,
+    /// Whether any of them was read through a buffer object the processor
+    /// writes, so the write locks opened since count.
+    pub objects: bool,
+}
+
+impl ReadyAt {
+    /// Whether the views stand at the list's stamp `stamp` for readers
+    /// that store or not as `stores` says, as [`stands`] decides, by kind
+    /// when `by_kind`; the write locks opened count only where a view was
+    /// read through a buffer object the processor writes.
+    pub fn stands_at(&self, mut stamp: [u64; 5], stores: bool, by_kind: bool) -> bool {
+        if !self.objects {
+            stamp[4] = self.stamp[4];
+        }
+        self.stores == stores && stands(self.stamp, stamp, (self.textures, by_kind))
+    }
+}
 
 /// The tables a list made afresh, each with the first of the scratch
 /// slots it took, the title handle it was made from and what its views
 /// were last made readable at, held until the list is reset.
 #[derive(Debug, Default)]
 pub struct FreshTables {
-    /// The first slot, the title handle and the readying of each, by key.
-    made: HashMap<FreshKey, (u32, u64, Option<ReadyAt>)>,
+    /// The first slot, the title handle and the readying of each, by key,
+    /// hashed in a few multiplications as each table made afresh a call
+    /// reads is looked up.
+    made: HashMap<FreshKey, (u32, u64, Option<ReadyAt>), BuildHasherDefault<Spread>>,
     /// The tables the latest bind took, made or found again: root slot,
     /// first slot and how many.
     latest: Vec<(u8, u32, u32)>,
@@ -518,8 +710,10 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        FreshKey, FreshTables, Inline, RECORD_BYTES, Reader, Ready, records_hash, records_hash_at,
+        FreshKey, FreshTables, Inline, Opened, RECORD_BYTES, Reader, Readied, Ready, ReadyAt,
+        Rested, records_hash, records_hash_at,
     };
+    use crate::descriptor::pc::Rests;
 
     /// Spec 06 case 22: order is kept for 0 to 9 items across the inline
     /// room; sorting; dedup inline and spilled, moving back inline when
@@ -692,10 +886,16 @@ mod tests {
             hash: 77,
             written: 0,
         };
+        let ready = ReadyAt {
+            stamp: [1, 2, 3, 4, 5],
+            stores: true,
+            textures: false,
+            objects: false,
+        };
         let mut tables = FreshTables::default();
         tables.begin_bind();
         tables.insert(key, (640, 0x4000));
-        tables.readied(&key, ([1, 2, 3, 4], true, false));
+        tables.readied(&key, ready);
         tables.took(2, 640, 9);
         tables.took(0, 700, 3);
         assert_eq!(tables.taken(2), Some((640, 9)));
@@ -703,12 +903,95 @@ mod tests {
         assert_eq!(tables.taken(1), None);
         tables.begin_bind();
         assert_eq!(tables.taken(2), None);
-        assert_eq!(
-            tables.get(&key),
-            Some((640, 0x4000, Some(([1, 2, 3, 4], true, false))))
-        );
+        assert_eq!(tables.get(&key), Some((640, 0x4000, Some(ready))));
         tables.took(2, 640, 9);
         tables.reset();
         assert_eq!((tables.taken(2), tables.get(&key)), (None, None));
+    }
+
+    /// A table's views stand at the stamp they were readied at, for the
+    /// same readers; by kind, through texture state changes alone where
+    /// none depends on texture state; and through write locks opened since
+    /// unless one was read through a buffer object the processor writes.
+    #[test]
+    fn tables_stand_at_their_stamp() {
+        let ready = ReadyAt {
+            stamp: [1, 2, 3, 4, 5],
+            stores: true,
+            textures: false,
+            objects: false,
+        };
+        assert!(ready.stands_at([1, 2, 3, 4, 5], true, false));
+        assert!(!ready.stands_at([1, 2, 3, 4, 5], false, false));
+        assert!(ready.stands_at([1, 2, 3, 4, 6], true, false));
+        assert!(!ready.stands_at([1, 2, 3, 5, 5], true, false));
+        assert!(!ready.stands_at([1, 2, 4, 4, 5], true, false));
+        assert!(!ready.stands_at([1, 3, 3, 4, 5], true, false));
+        assert!(!ready.stands_at([9, 2, 3, 4, 5], true, false));
+        assert!(ready.stands_at([9, 2, 3, 4, 6], true, true));
+        let objects = ReadyAt {
+            objects: true,
+            ..ready
+        };
+        assert!(objects.stands_at([1, 2, 3, 4, 5], true, false));
+        assert!(!objects.stands_at([1, 2, 3, 4, 6], true, false));
+        assert!(!objects.stands_at([9, 2, 3, 4, 6], true, true));
+        let textures = ReadyAt {
+            textures: true,
+            ..ready
+        };
+        assert!(!textures.stands_at([9, 2, 3, 4, 5], true, true));
+    }
+
+    /// With views standing alone, a readied view of no memory stands, one
+    /// still being readied never does, and one read through buffer objects
+    /// the processor writes is readied again once a lock opened on them
+    /// since; it counts as such a view, and like a view of memory alone it
+    /// is kept through texture state changes, while views still being
+    /// readied are let go then.
+    #[test]
+    fn readied_views_stand_alone() {
+        let alone = (true, true, false);
+        let stamp = [1, 2, 0, 0];
+        let moved = [3, 2, 0, 0];
+        let nothing = Rested::Memory {
+            at: 0,
+            span: (0, 0),
+            opened: None,
+        };
+        let opened_since = Rested::Memory {
+            at: 0,
+            span: (0, 0),
+            opened: Some(Opened::Anywhere(u64::MAX)),
+        };
+        let mut readied = Readied::default();
+        assert_eq!(readied.again(stamp, (10, false), alone), None);
+        readied.rests((10, false), nothing);
+        assert_eq!(
+            readied.again(stamp, (10, false), alone),
+            Some(Rests::Memory)
+        );
+        assert_eq!(readied.again(stamp, (20, false), alone), None);
+        assert_eq!(readied.again(stamp, (20, false), alone), None);
+        assert_eq!(readied.again(stamp, (30, false), alone), None);
+        readied.rests((30, false), opened_since.clone());
+        assert_eq!(
+            readied.again(stamp, (30, false), (true, false, false)),
+            Some(Rests::Objects)
+        );
+        assert_eq!(readied.again(stamp, (30, false), alone), None);
+        readied.rests((30, false), opened_since);
+        assert_eq!(
+            readied.again(moved, (10, false), alone),
+            Some(Rests::Memory)
+        );
+        assert_eq!(
+            readied.again(moved, (30, false), (true, false, false)),
+            Some(Rests::Objects)
+        );
+        assert_eq!(
+            readied.again(moved, (20, false), (true, false, false)),
+            None
+        );
     }
 }

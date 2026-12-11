@@ -5,8 +5,8 @@
 //! region refusing; two lists making one record at once; the region's share
 //! of a heap's scratch slots; constant views found at their address alone;
 //! views of title memory standing through moves of the memory table's
-//! answers over other memory, by region; and records readied from the
-//! views staged for them.
+//! answers over other memory, by region, and keeping the answers they
+//! stood at; and records readied from the views staged for them.
 
 use std::sync::Arc;
 
@@ -215,6 +215,63 @@ fn views_stand_by_region_through_moves_elsewhere() {
     assert!(first != after_far && after_far != after_own);
     let (first, after_far, _) = by_region(true, (0, 0));
     assert_ne!(first, after_far);
+}
+
+/// A view found standing by its regions after a move of the answers over
+/// other memory keeps the answers it stood at, `RAVANA_STAGED_STOOD`: the
+/// next find at those answers is judged from them, where without it each
+/// find is judged from the answers the view was made at; either way a move
+/// over its own memory then ends it. The retries ride out a move over a
+/// region hashed to the same place coming between.
+#[test]
+fn views_keep_the_answers_they_stood_at() {
+    use crate::memory::table::{answers, answers_moved_over};
+    let (own, far) = (0x7E59_0000_0000_u64, 0x7E59_4000_0000_u64);
+    let span = (own + 0x100, 0x100);
+    let judged = std::cell::Cell::new(None);
+    let take = |region: &Region, live: &mut Live| {
+        let now = answers();
+        let slot = region.take(
+            5,
+            (live, 1, now, 0x1000),
+            |held, made_at, over| {
+                judged.set(made_at);
+                super::stands(held, made_at, now, over)
+            },
+            |_| Some((None, true, span, None)),
+        );
+        (slot, now)
+    };
+    let once = |kept: bool| {
+        super::STOOD_TESTED.set(kept);
+        let region = Region::new(0, 8);
+        let mut live = Live::default();
+        let (first, made_at) = take(&region, &mut live);
+        answers_moved_over(far, 0x40);
+        let (after_far, stood_at) = take(&region, &mut live);
+        let (again, _) = take(&region, &mut live);
+        let judged_at = judged.get();
+        answers_moved_over(own, 0x40);
+        let (after_own, _) = take(&region, &mut live);
+        super::STOOD_TESTED.set(true);
+        let stood = first.is_some() && after_far == first && again == first;
+        (stood, (made_at, stood_at, judged_at), after_own != first)
+    };
+    super::BY_REGION_TESTED.set(true);
+    for kept in [true, false] {
+        let found = (0..64).find_map(|_| {
+            let (stood, answers_seen, ended) = once(kept);
+            stood.then_some((answers_seen, ended))
+        });
+        let Some(((made_at, stood_at, judged_at), ended)) = found else {
+            super::BY_REGION_TESTED.set(false);
+            panic!("a move over far memory ended the view every time");
+        };
+        let expected = if kept { stood_at } else { made_at };
+        assert_eq!(judged_at, Some(expected), "kept {kept}");
+        assert!(ended, "a move over its own memory left the view standing");
+    }
+    super::BY_REGION_TESTED.set(false);
 }
 
 /// A list live in a region readies a record from the view staged for it,

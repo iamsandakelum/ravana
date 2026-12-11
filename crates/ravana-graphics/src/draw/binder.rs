@@ -860,7 +860,8 @@ fn tables(
         .and_then(|(mirrored, null)| past_title::between_from(null, mirrored));
     laps.lap(Part::Plan as usize);
     let mut made = Made::default();
-    let mut words: Vec<u32> = Vec::new();
+    let mut words = CALL_WORDS.take();
+    words.clear();
     let census = super::census::on();
     let mut met = super::census::Stage::default();
     for slot in &plan.slots {
@@ -946,7 +947,15 @@ fn tables(
         };
         made.lists_at = Some(gpu);
     }
+    CALL_WORDS.set(words);
     Some(made)
+}
+
+thread_local! {
+    /// The words of the lists of the stage a bind on this thread makes the
+    /// tables of, kept for the next bind, so a bind takes no allocation for
+    /// them once a bind before took as many.
+    static CALL_WORDS: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// What a bind made of a stage's tables: those made afresh or read as the

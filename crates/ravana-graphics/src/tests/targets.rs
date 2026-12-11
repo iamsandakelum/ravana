@@ -1088,19 +1088,19 @@ fn alias_fills_again_only_after_a_write() {
         list.want(&written, 0x8);
         let start = fills_made();
         assert!(unsafe { fill(host, &mut list, object, address) });
-        let filled = list.ready_stamp();
+        let filled = list.ready_stamp(None);
         assert!(unsafe { fill(host, &mut list, object, address) });
-        let read = list.ready_stamp();
+        let read = list.ready_stamp(None);
         let twice = fills_made() - start;
         list.want(&written, 0x8);
-        let wanted = list.ready_stamp();
+        let wanted = list.ready_stamp(None);
         assert!(unsafe { fill(host, &mut list, object, address) });
         let after_want = fills_made() - start;
         list.targets
             .bound(vec![std::sync::Arc::clone(&written)], None);
-        let bound = list.ready_stamp();
+        let bound = list.ready_stamp(None);
         list.drawn();
-        let drawn = list.ready_stamp();
+        let drawn = list.ready_stamp(None);
         assert!(unsafe { fill(host, &mut list, object, address) });
         let after_draw = fills_made() - start;
         list.targets.bound(Vec::new(), None);

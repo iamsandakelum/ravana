@@ -52,16 +52,17 @@ use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::plan::DESCRIPTOR_DWORDS;
 use super::primitive::{Element, Expansion};
 use super::runs::{OpenRun, Way};
+use super::seen::Lasts;
 use super::stand_ins;
 use super::tables::{FreshKey, ReadyAt, records_hash_at};
 use super::trail::{self, Note, What};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc::{
-    PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, make_slot_staged, readable,
+    PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, make_slot_staged,
     readied_by_list, rebuild_slot, stride_word, view_address,
 };
-use crate::descriptor::pc::{Rests, memory_span, readable_decoded, readable_kept};
+use crate::descriptor::pc::{Rests, memory_span, readable_decoded, readable_kept, readable_staged};
 use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::staged;
 use crate::descriptor::view::TitleView;
@@ -85,6 +86,16 @@ use crate::resource::copies::PcTexture;
 
 /// Whether a staged view a check found to differ was said.
 static LIST_DIFFERED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a staged slot found readied that asked something new when
+/// readied again was said.
+static SEEN_DIFFERED_SAID: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The words of the table list being made on this thread, kept for the
+    /// next, so making one takes one allocation, its own.
+    static LIST_WORDS: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
+}
 
 /// Counts a dispatch flagged as counted in threads as groups at `0`.
 static THREAD_DIMENSIONS: Flag = Flag::new("RAVANA_THREAD_DIMENSIONS", Rule::OnUnlessZero);
@@ -551,8 +562,8 @@ impl CardHeaps<'_> {
     /// the record is read once, and decoded once unless its staged view
     /// kept what readying it takes, `RAVANA_STAGED_READY`: the view the list
     /// found is live while the list is. Otherwise it is read again for the
-    /// constant check and again for the view. Returns what the view depends
-    /// on.
+    /// constant check and again for the view. What a view readied rests on
+    /// is noted with it. Returns what the view depends on.
     fn ready_entry(
         &mut self,
         (pc, heap, slot): (&PcHeap, &DescriptorHeap, u32),
@@ -568,19 +579,23 @@ impl CardHeaps<'_> {
             if let Some(rests) = self.list.readied(key, stores) {
                 return rests;
             }
-            let answers = table::answers();
+            let readying = self.list.readying();
             let kept = pc
                 .staged()
-                .and_then(|region| region.kept(key, &self.list.live, answers));
-            let rests = if let Some(kept) = kept {
+                .and_then(|region| region.kept(key, &self.list.live, readying.answers()));
+            let rested = if let Some(kept) = kept {
                 let (view, held) = unsafe { kept.parts() };
                 let parts = (view, held, kept.span());
-                readable_kept(self.host, self.list, (heap, slot), parts, stores)
+                let rests = readable_kept(self.host, self.list, (heap, slot), parts, stores);
+                self.list.rested(readying, rests, Some(view))
             } else {
                 let view = words.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
-                readable_decoded(self.host, self.list, (heap, slot), view.as_ref(), stores)
+                let rests =
+                    readable_decoded(self.host, self.list, (heap, slot), view.as_ref(), stores);
+                self.list.rested(readying, rests, view.as_ref())
             };
-            self.list.rests(key, stores, rests);
+            let rests = rested.kind();
+            self.list.rests(key, stores, rested);
             return rests;
         }
         let key = unsafe { record::read(handle, VIEW_TAG) }
@@ -591,9 +606,186 @@ impl CardHeaps<'_> {
         if let Some(rests) = self.list.readied(key, stores) {
             return rests;
         }
-        let rests = readable(self.host, self.list, heap, slot, stores);
-        self.list.rests(key, stores, rests);
+        self.ready_record(key, (heap, slot), Some(handle), stores)
+    }
+
+    /// Makes the view of title slot `slot` of `heap`, whose record `key`
+    /// lies at `handle`, readable by the list's commands as
+    /// [`crate::descriptor::pc::readable`] makes it, its record decoded
+    /// where it lies, nothing for no handle, for a storing stage or not as
+    /// `stores` says, and notes what it rests on with it. Returns what the
+    /// view depends on.
+    fn ready_record(
+        &mut self,
+        key: u64,
+        (heap, slot): (&DescriptorHeap, u32),
+        handle: Option<usize>,
+        stores: bool,
+    ) -> Rests {
+        let readying = self.list.readying();
+        let view = handle.and_then(|handle| unsafe { crate::descriptor::write::view_at(handle) });
+        let rests = readable_decoded(self.host, self.list, (heap, slot), view.as_ref(), stores);
+        let rested = self.list.rested(readying, rests, view.as_ref());
+        let rests = rested.kind();
+        self.list.rests(key, stores, rested);
         rests
+    }
+
+    /// Makes the view of title slot `slot` of `heap`, whose card side is
+    /// `pc` and whose record lies at `handle`, readable by the list's
+    /// commands where the list names staged slot `word` of `region` for it,
+    /// the list's serial there being `serial`, for a storing stage or not
+    /// as `stores` says, `RAVANA_STAGED_SEEN`: nothing where the list
+    /// readied the slot already and what keeps it ready stands; else a
+    /// buffer view readied from the view made into the slot, which the slot
+    /// shows while the list is live, and a constant view left to its
+    /// table, the slot noted as readied with what keeps it so, the buffer
+    /// object behind a copy fed on the card noted too; any other view
+    /// readied from its record as [`CardHeaps::ready_entry`] readies it.
+    /// With `RAVANA_STAGED_SEEN_CHECK=1`, a slot found readied is readied
+    /// again and what that asked compared. Returns what the view depends on.
+    fn ready_staged(
+        &mut self,
+        (pc, heap, slot): (&PcHeap, &DescriptorHeap, u32),
+        handle: usize,
+        (region, serial, word): (&staged::Region, u64, u32),
+        stores: bool,
+    ) -> Rests {
+        let under = (region.id(), serial);
+        let n = word.saturating_sub(region.span().0);
+        if self
+            .list
+            .seen
+            .ready(under, n, (stores, self.list.scratch.written()))
+        {
+            if super::seen::check_on() {
+                self.check_staged(region, word, stores);
+            }
+            return Rests::Memory;
+        }
+        let Some(named) = region.named(word, &self.list.live) else {
+            return self.ready_entry((pc, heap, slot), handle, stores);
+        };
+        let (constant, view, held, span) = unsafe { named.parts() };
+        let written = self.list.scratch.written();
+        if constant {
+            self.list
+                .seen
+                .readied(under, n, (Lasts::List, true), written);
+            return Rests::Memory;
+        }
+        let (Some(view), Some(crate::descriptor::pc::Held::Memory(copy))) = (view, held) else {
+            return self.ready_entry((pc, heap, slot), handle, stores);
+        };
+        let Some(unordered) = readable_staged(self.list, view, (copy, span), stores) else {
+            return self.ready_entry((pc, heap, slot), handle, stores);
+        };
+        let lasts = if copy.is_fed() {
+            if let Some(object) = copy.object() {
+                self.list.seen.read_object(object);
+            }
+            Lasts::List
+        } else {
+            Lasts::Written
+        };
+        super::seen::note_readied();
+        self.list
+            .seen
+            .readied(under, n, (lasts, !unordered || stores), written);
+        Rests::Memory
+    }
+
+    /// Makes the views of the entries of `table` its program reads, from
+    /// title slot `first_title` of `heap`, whose card side is `pc`, on,
+    /// `inside` of them in the heap, readable by the list's commands as
+    /// its list `words` names them, the list held as `key`, `null` the null
+    /// slot: a slot the PC heap mirrors that the list names in place made
+    /// again for the draw; the views not readied again where the list
+    /// readied them at `ready` and nothing they rest on moved, else a
+    /// staged slot through what the list readied there,
+    /// `RAVANA_STAGED_SEEN`, the buffer objects such slots read noted open
+    /// again first where a lock opened since, and any other entry as
+    /// [`CardHeaps::ready_entry`] readies it, the table noted as readied at
+    /// the stamp read before.
+    fn ready_listed(
+        &mut self,
+        (pc, heap): (&PcHeap, &DescriptorHeap),
+        table: &Fresh<'_>,
+        (first_title, inside, null): (u32, u32, u32),
+        (words, key, ready): (&[u32], &FreshKey, Option<ReadyAt>),
+    ) {
+        let read = (0..inside).filter(|&number| table.reads(number));
+        let seen_in = if super::seen::on() {
+            self.list.seen_opened();
+            pc.staged().and_then(|region| {
+                region
+                    .serial(&self.list.live)
+                    .map(|serial| (region, serial))
+            })
+        } else {
+            None
+        };
+        let before = self.list.ready_stamp(None);
+        let readied = readied_at(before, ready, table.stores);
+        let mut rested = (false, false);
+        for number in read {
+            let slot = first_title + number;
+            let Some(handle) = heap.handle(slot) else {
+                continue;
+            };
+            let place = usize::try_from(number).unwrap_or(usize::MAX);
+            let word = words.get(place).copied();
+            if word == Some(slot) {
+                readied_by_list(|| rebuild_slot(self.host, pc, heap, slot, true));
+            }
+            if !readied {
+                let staged = word
+                    .zip(seen_in)
+                    .filter(|&(word, (region, _))| word != null && region.holds(word));
+                let rests = match staged {
+                    Some((word, (region, serial))) => self.ready_staged(
+                        (pc, heap, slot),
+                        handle,
+                        (region, serial, word),
+                        table.stores,
+                    ),
+                    None => self.ready_entry((pc, heap, slot), handle, table.stores),
+                };
+                rested.0 |= rests == Rests::Textures;
+                rested.1 |= rests == Rests::Objects;
+            }
+            unsafe { views::slot(self.list.number(), handle) };
+        }
+        if !readied && let Some(stamp) = self.list.ready_stamp(before) {
+            self.list
+                .listed
+                .readied(key, ready_at(stamp, table.stores, rested));
+        }
+    }
+
+    /// Readies again staged slot `word` of `region`, which the list found
+    /// readied, for a storing stage or not as `stores` says, and counts it,
+    /// the first said, where that asked something new of the copy the slot
+    /// shows: another step, a wider range or a range its shaders write,
+    /// `RAVANA_STAGED_SEEN_CHECK=1`.
+    fn check_staged(&mut self, region: &staged::Region, word: u32, stores: bool) {
+        let Some(named) = region.named(word, &self.list.live) else {
+            return;
+        };
+        let (_, view, held, span) = unsafe { named.parts() };
+        let (Some(view), Some(crate::descriptor::pc::Held::Memory(copy))) = (view, held) else {
+            return;
+        };
+        super::seen::note_checked();
+        let before = self.list.asks_of(copy);
+        let _ = readable_staged(self.list, view, (copy, span), stores);
+        let after = self.list.asks_of(copy);
+        if after != before {
+            super::seen::note_differed();
+            if !SEEN_DIFFERED_SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(target: "d3d12", word, stores, ?before, ?after, "a staged slot a list found readied asked something new when readied again (RAVANA_STAGED_SEEN_CHECK; the first is said)");
+            }
+        }
     }
 
     /// The words of the list of `table`, read through lists, from title slot
@@ -619,7 +811,9 @@ impl CardHeaps<'_> {
         let answers = table::answers();
         let frame = crate::queue::presents();
         let host = self.host;
-        let mut words = Vec::with_capacity(usize::try_from(table.count).ok()?);
+        let mut words = LIST_WORDS.take();
+        words.clear();
+        words.reserve(usize::try_from(table.count).ok()?);
         for number in 0..table.count {
             let title_slot = first_title + number;
             let Some(handle) = heap.handle(title_slot).filter(|_| number < inside) else {
@@ -687,7 +881,9 @@ impl CardHeaps<'_> {
             };
             words.push(slot);
         }
-        Some(words.into())
+        let made = Arc::from(words.as_slice());
+        LIST_WORDS.set(words);
+        Some(made)
     }
 
     /// The staged slot for the constant view `view` (address and size) of
@@ -945,13 +1141,16 @@ impl Heaps for CardHeaps<'_> {
             let words = unsafe { record::read(address, VIEW_TAG) };
             let key = words.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
             if self.list.readied(key, stores).is_none() {
-                let rests = if super::tables::records_once() {
+                if super::tables::records_once() {
+                    let readying = self.list.readying();
                     let view = words.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
-                    readable_decoded(self.host, self.list, (heap, slot), view.as_ref(), stores)
+                    let rests =
+                        readable_decoded(self.host, self.list, (heap, slot), view.as_ref(), stores);
+                    let rested = self.list.rested(readying, rests, view.as_ref());
+                    self.list.rests(key, stores, rested);
                 } else {
-                    readable(self.host, self.list, heap, slot, stores)
-                };
-                self.list.rests(key, stores, rests);
+                    self.ready_record(key, (heap, slot), heap.handle(slot), stores);
+                }
             }
             table_slot(heap, slot, true, self.list.backlog_batch(heap));
             unsafe { views::slot(self.list.number(), address) };
@@ -1041,22 +1240,24 @@ impl Heaps for CardHeaps<'_> {
             }
         }
         laps.lap(FreshPart::Mirrored as usize);
-        let readied = readied_at(self.list.ready_stamp(), ready, table.stores);
-        let mut textures = false;
+        let before = self.list.ready_stamp(None);
+        let readied = readied_at(before, ready, table.stores);
+        let mut rested = (false, false);
         for slot in read {
             let Some(handle) = heap.handle(slot) else {
                 continue;
             };
             if !readied {
-                textures |=
-                    self.ready_entry((pc, heap, slot), handle, table.stores) == Rests::Textures;
+                let rests = self.ready_entry((pc, heap, slot), handle, table.stores);
+                rested.0 |= rests == Rests::Textures;
+                rested.1 |= rests == Rests::Objects;
             }
             unsafe { views::slot(self.list.number(), handle) };
         }
-        if !readied && let Some(stamp) = self.list.ready_stamp() {
+        if !readied && let Some(stamp) = self.list.ready_stamp(before) {
             self.list
                 .tables
-                .readied(&key, (stamp, table.stores, textures));
+                .readied(&key, ready_at(stamp, table.stores, rested));
         }
         laps.lap(FreshPart::Readied as usize);
         first.checked_mul(DESCRIPTOR_BYTES)
@@ -1136,28 +1337,12 @@ impl Heaps for CardHeaps<'_> {
             batch,
         );
         laps.lap(FreshPart::Noted as usize);
-        let readied = readied_at(self.list.ready_stamp(), ready, table.stores);
-        let mut textures = false;
-        for number in read {
-            let slot = first_title + number;
-            let Some(handle) = heap.handle(slot) else {
-                continue;
-            };
-            let place = usize::try_from(number).unwrap_or(usize::MAX);
-            if words.get(place) == Some(&slot) {
-                readied_by_list(|| rebuild_slot(self.host, pc, heap, slot, true));
-            }
-            if !readied {
-                textures |=
-                    self.ready_entry((pc, heap, slot), handle, table.stores) == Rests::Textures;
-            }
-            unsafe { views::slot(self.list.number(), handle) };
-        }
-        if !readied && let Some(stamp) = self.list.ready_stamp() {
-            self.list
-                .listed
-                .readied(&key, (stamp, table.stores, textures));
-        }
+        self.ready_listed(
+            (pc, heap),
+            table,
+            (first_title, inside, null),
+            (&words, &key, ready),
+        );
         self.list.listed.took(table.plan.slot, Arc::clone(&words));
         laps.lap(FreshPart::Readied as usize);
         Some(words)
@@ -1205,14 +1390,26 @@ impl Heaps for CardHeaps<'_> {
 }
 
 /// Whether a table readied at `ready` for the same `stores` is still ready
-/// at the list's stamp `stamp`, as [`super::tables::stands`] decides. Never
+/// at the list's stamp `stamp`, as [`ReadyAt::stands_at`] decides. Never
 /// without a stamp.
-fn readied_at(stamp: Option<[u64; 4]>, ready: Option<ReadyAt>, stores: bool) -> bool {
-    let (Some(stamp), Some((at, ready_stores, textures))) = (stamp, ready) else {
+fn readied_at(stamp: Option<[u64; 5]>, ready: Option<ReadyAt>, stores: bool) -> bool {
+    let (Some(stamp), Some(ready)) = (stamp, ready) else {
         return false;
     };
-    let by_kind = super::tables::ready_by_kind();
-    ready_stores == stores && super::tables::stands(at, stamp, (textures, by_kind))
+    ready.stands_at(stamp, stores, super::tables::ready_by_kind())
+}
+
+/// When a table's views were readied: at `stamp`, for readers that store
+/// or not as `stores` says, with whether any of them depends on texture
+/// state and whether any was read through a buffer object the processor
+/// writes, as `(textures, objects)` say.
+const fn ready_at(stamp: [u64; 5], stores: bool, (textures, objects): (bool, bool)) -> ReadyAt {
+    ReadyAt {
+        stamp,
+        stores,
+        textures,
+        objects,
+    }
 }
 
 /// Notes a table's making of slot `slot` of the title view heap `heap`,
