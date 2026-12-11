@@ -3,15 +3,18 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{GetLastError, HANDLE};
 use windows::Win32::System::SystemInformation::GROUP_AFFINITY;
-use windows::Win32::System::Threading::GetCurrentThread;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, GetProcessPriorityBoost,
+};
+use windows::core::BOOL;
 
 use super::modules::{
     free_library, get_module_file_name_a, get_module_file_name_w, get_module_handle_a,
     get_module_handle_w, get_proc_address, load_library_a, load_library_ex_w, load_library_w,
 };
 use super::threads::{
-    argc_address, argv_address, lifted, set_thread_affinity_mask, set_thread_group_affinity,
-    set_thread_priority,
+    argc_address, argv_address, lifted, set_process_priority_boost, set_thread_affinity_mask,
+    set_thread_group_affinity, set_thread_priority,
 };
 use crate::imports;
 use crate::process::record::{self, LateLoad};
@@ -145,6 +148,77 @@ fn masks_pass_with_the_switch_off() {
     assert!(passes_alone(
         "kernel::tests::masks_passed_child",
         &[("RAVANA_TITLE_AFFINITIES", "0")]
+    ));
+}
+
+/// Whether the process has wake boosts.
+fn process_boosts() -> bool {
+    let mut disabled = BOOL::default();
+    let process = unsafe { GetCurrentProcess() };
+    unsafe { GetProcessPriorityBoost(process, &raw mut disabled) }.unwrap();
+    !disabled.as_bool()
+}
+
+/// The calling thread's wake boosts.
+fn own_boosts() -> Option<bool> {
+    ravana_sys::cpu::thread_boosts(unsafe { GetCurrentThread() })
+}
+
+/// The game's turning off of wake boosts reaches its own live threads and
+/// those it starts after, and turning them on gives them back; the process
+/// and a thread of Ravana's keep theirs.
+#[test]
+fn the_games_boosts_stay_its_own() {
+    let (to_game, game_waits) = std::sync::mpsc::channel::<()>();
+    let (told, heard) = std::sync::mpsc::channel::<Option<bool>>();
+    let game = std::thread::spawn(move || {
+        super::placing::started();
+        told.send(None).unwrap();
+        game_waits.recv().unwrap();
+        told.send(own_boosts()).unwrap();
+        game_waits.recv().unwrap();
+        told.send(own_boosts()).unwrap();
+        super::placing::ended();
+    });
+    assert_eq!(heard.recv().unwrap(), None);
+    let process = unsafe { GetCurrentProcess() };
+    assert_eq!(unsafe { set_process_priority_boost(process, 1) }, 1);
+    to_game.send(()).unwrap();
+    assert_eq!(heard.recv().unwrap(), Some(false));
+    assert!(process_boosts());
+    assert_eq!(std::thread::spawn(own_boosts).join().unwrap(), Some(true));
+    let later = std::thread::spawn(|| {
+        super::placing::started();
+        let boosts = own_boosts();
+        super::placing::ended();
+        boosts
+    });
+    assert_eq!(later.join().unwrap(), Some(false));
+    assert_eq!(unsafe { set_process_priority_boost(process, 0) }, 1);
+    to_game.send(()).unwrap();
+    assert_eq!(heard.recv().unwrap(), Some(true));
+    game.join().unwrap();
+}
+
+/// The child of [`boosts_pass_with_the_switch_off`], run only with
+/// `RAVANA_KEEP_BOOSTS=0`: the game's call turns the process's boosts off.
+#[test]
+fn boosts_passed_child() {
+    if std::env::var("RAVANA_KEEP_BOOSTS").as_deref() != Ok("0") {
+        return;
+    }
+    let process = unsafe { GetCurrentProcess() };
+    assert_eq!(unsafe { set_process_priority_boost(process, 1) }, 1);
+    assert!(!process_boosts());
+}
+
+/// With `RAVANA_KEEP_BOOSTS=0` the game turns the whole process's wake
+/// boosts off, as before.
+#[test]
+fn boosts_pass_with_the_switch_off() {
+    assert!(passes_alone(
+        "kernel::tests::boosts_passed_child",
+        &[("RAVANA_KEEP_BOOSTS", "0")]
     ));
 }
 

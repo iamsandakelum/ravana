@@ -1,8 +1,8 @@
 //! The kernel module of Ravana's import table: module handles, paths,
 //! procedures and library loads; debug output, exits and the unhandled-
-//! exception filter; thread priorities, the processors threads are placed
-//! on and the argument list. Every export is bound for every DLL the module
-//! serves.
+//! exception filter; thread priorities and wake boosts, the processors
+//! threads are placed on and the argument list. Every export is bound for
+//! every DLL the module serves.
 
 pub mod exits;
 pub mod modules;
@@ -87,6 +87,10 @@ pub fn exports() -> Vec<(&'static str, usize)> {
         (
             "SetThreadAffinityMask",
             threads::set_thread_affinity_mask as *const () as usize,
+        ),
+        (
+            "SetProcessPriorityBoost",
+            threads::set_process_priority_boost as *const () as usize,
         ),
         ("__p___argc", threads::argc_address as *const () as usize),
         ("__p___argv", threads::argv_address as *const () as usize),

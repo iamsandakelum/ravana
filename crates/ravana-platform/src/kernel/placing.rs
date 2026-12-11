@@ -10,8 +10,12 @@
 //! nothing is placed. Each decision reads the thread's priority as Windows
 //! has it, under one lock, so a priority set while the thread starts never
 //! leaves it where its old priority put it.
+//!
+//! The game turns Windows' wake-up priority boosts off for its whole
+//! process; with `RAVANA_KEEP_BOOSTS` (on unless 0) that is applied to its
+//! live threads and to each it starts after, and Ravana's keep theirs.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
@@ -40,6 +44,9 @@ static LIVE: Mutex<Vec<Live>> = Mutex::new(Vec::new());
 /// The sets the game's threads at normal priority or above keep to, taken
 /// before its code runs; empty where they are not placed.
 static SETS: OnceLock<&'static [u32]> = OnceLock::new();
+
+/// Whether the game asked for its threads to have no wake boosts.
+static BOOSTS_OFF: AtomicBool = AtomicBool::new(false);
 
 /// [`COUNTS`]: the game's threads placed as they started.
 const PLACED: usize = 0;
@@ -119,6 +126,9 @@ fn started_on(sets: &[u32]) {
     if fast.is_some() {
         COUNTS[PLACED].fetch_add(1, Ordering::Relaxed);
     }
+    if BOOSTS_OFF.load(Ordering::SeqCst) {
+        let _ = ravana_sys::cpu::set_thread_boosts(unsafe { GetCurrentThread() }, false);
+    }
     match live.iter_mut().find(|thread| thread.id == id) {
         Some(thread) => thread.fast = fast,
         None => live.push(Live { id, fast }),
@@ -130,6 +140,19 @@ fn started_on(sets: &[u32]) {
 /// time.
 pub fn started() {
     started_on(SETS.get().copied().unwrap_or(&[]));
+}
+
+/// Gives the game's live threads wake boosts (`on`) or none, and those it
+/// starts from now on the same: the game's wish for its process, kept to
+/// its own threads.
+pub(crate) fn boosts(on: bool) {
+    BOOSTS_OFF.store(!on, Ordering::SeqCst);
+    let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    for thread in live.iter() {
+        if ravana_sys::cpu::set_boosts_of(thread.id, on).is_err() {
+            COUNTS[REFUSED].fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The calling thread, ending, no longer one of the game's live threads.

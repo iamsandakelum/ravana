@@ -69,8 +69,9 @@ fn overrides_win() {
     );
 }
 
-/// The game's calls placing its threads on processors are Ravana's, its
-/// reads of where they run and its hints Windows' own.
+/// The game's calls placing its threads on processors and turning its
+/// wake boosts off are Ravana's, its reads of where they run and its hints
+/// Windows' own.
 #[test]
 fn placement_calls_are_answered() {
     for (dll, symbol) in [
@@ -83,6 +84,10 @@ fn placement_calls_are_answered() {
             "SetThreadAffinityMask",
         ),
         ("kernel32.dll", "SetThreadAffinityMask"),
+        (
+            "api-ms-win-core-processthreads-l1-1-2.dll",
+            "SetProcessPriorityBoost",
+        ),
     ] {
         assert_eq!(
             classify(dll, symbol, PassThrough::Default),

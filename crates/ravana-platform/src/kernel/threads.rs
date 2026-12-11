@@ -18,8 +18,8 @@ use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::SystemInformation::GROUP_AFFINITY;
 use windows::Win32::System::Threading::{
-    GetThreadGroupAffinity, SetThreadAffinityMask, SetThreadGroupAffinity, SetThreadPriority,
-    THREAD_PRIORITY,
+    GetThreadGroupAffinity, SetProcessPriorityBoost, SetThreadAffinityMask, SetThreadGroupAffinity,
+    SetThreadPriority, THREAD_PRIORITY,
 };
 
 use crate::process::record;
@@ -111,6 +111,35 @@ pub unsafe extern "system" fn set_thread_affinity_mask(thread: HANDLE, mask: usi
     } else {
         0
     }
+}
+
+/// `0` passes the game's turning off of wake boosts for its process to
+/// Windows, Ravana's threads among those losing them.
+static KEEP_BOOSTS: Flag = Flag::new("RAVANA_KEEP_BOOSTS", Rule::OnUnlessZero);
+
+/// Whether the game's turning off of wake boosts was told.
+static BOOSTS_TOLD: AtomicBool = AtomicBool::new(false);
+
+/// `SetProcessPriorityBoost`: with `RAVANA_KEEP_BOOSTS`, the game's wish
+/// for its own process is applied to its own threads
+/// (`super::placing::boosts`), told once, and the process keeps its
+/// boosts, so Ravana's threads keep theirs; else, or for another process,
+/// Windows' call as it is.
+///
+/// # Safety
+///
+/// `process` must be a process handle the game holds.
+pub unsafe extern "system" fn set_process_priority_boost(process: HANDLE, disable: i32) -> i32 {
+    if !KEEP_BOOSTS.on() || !ravana_sys::process::is_current_process(process) {
+        return i32::from(unsafe { SetProcessPriorityBoost(process, disable != 0) }.is_ok());
+    }
+    if disable != 0 && !BOOSTS_TOLD.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            "the game turns wake boosts off for its process; only its own threads lose them (RAVANA_KEEP_BOOSTS)"
+        );
+    }
+    super::placing::boosts(disable == 0);
+    1
 }
 
 /// The argument block the game's `main` reads, made once and kept for the
