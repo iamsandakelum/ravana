@@ -23,12 +23,17 @@
 //! A send may map tiles of reserved buffers first, on this queue, ahead
 //! of its copies: a copy queue takes tile mappings, so the copies into a
 //! tile and every list after them find it mapped, and the reserved
-//! buffers are kept until the fence has passed the send.
+//! buffers are kept until the fence has passed the send. A send records
+//! and closes its lists before it takes the lock of sends, which it holds
+//! only to hand its value out, map its tiles, put the lists on the queue
+//! and signal, so sends of other memories wait for no recording
+//! (`RAVANA_COPIES_RECORDED_UNLOCKED`); the waits for the lock are counted.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -66,6 +71,10 @@ thread_local! {
 /// next, where the device takes enhanced barriers: `RAVANA_COPIES_ONE_LIST`,
 /// on unless 0.
 static ONE_LIST: Flag = Flag::new("RAVANA_COPIES_ONE_LIST", Rule::OnUnlessZero);
+
+/// Whether a send's lists are recorded before it takes the lock of sends:
+/// `RAVANA_COPIES_RECORDED_UNLOCKED`, on unless 0.
+static UNLOCKED: Flag = Flag::new("RAVANA_COPIES_RECORDED_UNLOCKED", Rule::OnUnlessZero);
 
 /// Whether copies are planned sorted, [`SORTED`].
 pub(super) fn sorted_plans() -> bool {
@@ -207,8 +216,9 @@ static HELD: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
 
 /// Since the meter last spoke: sends, copies, bytes, calls, waits of the
 /// host's queue, copies joined to the one before them, values promised,
-/// and passes that signalled a promised value with nothing to send.
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// passes that signalled a promised value with nothing to send, and the
+/// microseconds sends and passes waited for the lock of sends.
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// Whether the line was given to the meter.
 static SPEAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -216,6 +226,43 @@ static SPEAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// A list of the copy queue's kept for a later send: the value of the send
 /// it went in, its allocator and the list.
 type Kept = (u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// A list of the copy queue's with its allocator.
+type Open = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// A send's copies recorded on lists, closed and not yet put on the queue,
+/// with the copies, their bytes and the copies joined.
+#[derive(Debug)]
+struct Recorded {
+    /// The lists, in the order they go on the queue.
+    lists: Vec<Open>,
+    /// The copies, their bytes and the copies joined.
+    tally: [u64; 3],
+}
+
+/// The lock of sends, the wait for it counted.
+fn sending() -> MutexGuard<'static, ()> {
+    let began = Instant::now();
+    let sending = SENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    COUNTS[8].fetch_add(
+        u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    sending
+}
+
+/// `ups` recorded on `host`'s lists, [`record_runs`], and the lock of
+/// sends taken: after the recording with `RAVANA_COPIES_RECORDED_UNLOCKED`,
+/// else before it.
+fn recorded_in_turn(host: &Host, ups: &[Up<'_>]) -> (Option<Recorded>, MutexGuard<'static, ()>) {
+    if UNLOCKED.on() {
+        let recorded = record_runs(host, ups);
+        (recorded, sending())
+    } else {
+        let sending = sending();
+        (record_runs(host, ups), sending)
+    }
+}
 
 /// The copy queue of `host`'s device, made the first time; none where the
 /// device makes no queue or fence.
@@ -266,14 +313,14 @@ pub fn send_mapped(host: &Host, tiles: &[Tile], ups: &[Up<'_>], held: Vec<Buffer
         return None;
     }
     let queue = queue(host)?;
-    let _sending = SENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let (recorded, _sending) = recorded_in_turn(host, ups);
     let value = HANDING
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .hand();
     map(queue, tiles, value);
-    if !ups.is_empty() {
-        put(queue, host, ups, held, value);
+    if let Some(recorded) = recorded {
+        put(queue, recorded, held, ups, value);
     }
     signal(queue, value);
     Some(value)
@@ -333,7 +380,7 @@ pub fn pass(host: &Host, sends: impl FnOnce(&mut Pass)) -> Option<u64> {
         return None;
     }
     let queue = queue(host)?;
-    let _sending = SENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let _sending = sending();
     if !pass.sent {
         COUNTS[7].fetch_add(1, Ordering::Relaxed);
     }
@@ -364,10 +411,10 @@ pub fn send_in_mapped(
     let Some(queue) = queue(host) else {
         return false;
     };
-    let _sending = SENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let (recorded, _sending) = recorded_in_turn(host, ups);
     map(queue, tiles, pass.value);
-    if !ups.is_empty() {
-        put(queue, host, ups, held, pass.value);
+    if let Some(recorded) = recorded {
+        put(queue, recorded, held, ups, pass.value);
     }
     pass.sent = true;
     true
@@ -454,25 +501,30 @@ pub(crate) fn sent() -> u64 {
     SENT.load(Ordering::Acquire)
 }
 
-/// Puts `ups` on `queue` as runs, each list kept under `value`, and `held`
-/// and the buffers the copies write kept under it until the fence passes
-/// it; counted once for the send. With `RAVANA_COPIES_ONE_LIST`, where the
-/// device takes enhanced barriers, the runs go in one list, a barrier
-/// between each run's copies and the next run's, and one call; otherwise
-/// each run is a list and a call of its own. Under the turn of sends.
-fn put(queue: &Queue, host: &Host, ups: &[Up<'_>], held: Vec<Buffer>, value: u64) {
+/// Records `ups` on `host`'s lists of the copy queue as runs and closes
+/// them, none where there is no copy: with `RAVANA_COPIES_ONE_LIST`, where
+/// the device takes enhanced barriers, the runs go in one list, a barrier
+/// between each run's copies and the next run's; otherwise each run is a
+/// list of its own.
+fn record_runs(host: &Host, ups: &[Up<'_>]) -> Option<Recorded> {
+    if ups.is_empty() {
+        return None;
+    }
     let places: Vec<(usize, u64, u64)> = ups
         .iter()
         .map(|up| (up.to.as_raw().addr(), up.at, up.length))
         .collect();
-    let mut tally = [0_u64; 4];
     let runs = if sorted_plans() {
         PLANNER.with_borrow_mut(|planner| planner.runs(&places))
     } else {
         plan::Runs::from(runs(&places))
     };
     let one_list = ONE_LIST.on();
-    let mut open: Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> = None;
+    let mut recorded = Recorded {
+        lists: Vec::new(),
+        tally: [0; 3],
+    };
+    let mut open: Option<Open> = None;
     for run in runs.each() {
         let (allocator, list) = match open.take() {
             Some((allocator, list))
@@ -480,27 +532,42 @@ fn put(queue: &Queue, host: &Host, ups: &[Up<'_>], held: Vec<Buffer>, value: u64
             {
                 (allocator, list)
             }
-            Some((allocator, list)) => {
-                execute(queue, (allocator, list), value, &mut tally);
+            Some(done) => {
+                recorded.lists.push(closed(done));
                 fresh_or_fail(host)
             }
             None => fresh_or_fail(host),
         };
-        record(&list, run, ups, &mut tally);
+        record(&list, run, ups, &mut recorded.tally);
         if one_list {
             open = Some((allocator, list));
         } else {
-            execute(queue, (allocator, list), value, &mut tally);
+            recorded.lists.push(closed((allocator, list)));
         }
     }
     if let Some(last) = open {
-        execute(queue, last, value, &mut tally);
+        recorded.lists.push(closed(last));
+    }
+    Some(recorded)
+}
+
+/// Puts the lists of `recorded`, the runs of `ups`, on `queue`, each in a
+/// call of its own and kept under `value`, and `held` and the buffers the
+/// copies write kept under it until the fence passes it; counted once for
+/// the send. Under the lock of sends.
+fn put(queue: &Queue, recorded: Recorded, held: Vec<Buffer>, ups: &[Up<'_>], value: u64) {
+    let Recorded {
+        lists,
+        tally: [copies, bytes, joined],
+    } = recorded;
+    let calls = u64::try_from(lists.len()).unwrap_or(u64::MAX);
+    for list in lists {
+        execute(queue, list, value);
     }
     keep(value, held, ups);
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
-    let [copies, bytes, joined, calls] = tally;
     #[cfg(test)]
     LAST_CALLS.set(calls);
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -512,17 +579,28 @@ fn put(queue: &Queue, host: &Host, ups: &[Up<'_>], held: Vec<Buffer>, value: u64
 
 /// A list of the copy queue's open on its allocator, [`fresh_list`]; the
 /// run ends where none can be had.
-fn fresh_or_fail(host: &Host) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+fn fresh_or_fail(host: &Host) -> Open {
     let Some(fresh) = fresh_list(host) else {
         crate::failure::fail("no list for the copy queue of bytes sent up");
     };
     fresh
 }
 
+/// The list of `open` closed, with its allocator; the run ends where it
+/// cannot be closed.
+fn closed(open: Open) -> Open {
+    if let Err(error) = unsafe { open.1.Close() } {
+        crate::failure::fail(&format!(
+            "copies could not be sent on the copy queue of bytes sent up: {error}"
+        ));
+    }
+    open
+}
+
 /// Records on `list` the copies of `ups` at the places `run` gives, those
 /// that go on where the one before ended joined; the copies, their bytes
-/// and the copies joined added to `tally`'s first three counts.
-fn record(list: &ID3D12GraphicsCommandList, run: &[usize], ups: &[Up<'_>], tally: &mut [u64; 4]) {
+/// and the copies joined added to `tally`.
+fn record(list: &ID3D12GraphicsCommandList, run: &[usize], ups: &[Up<'_>], tally: &mut [u64; 3]) {
     let taken: Vec<&Up<'_>> = run.iter().filter_map(|&index| ups.get(index)).collect();
     let shapes: Vec<Shape> = taken.iter().map(|up| shape(up)).collect();
     let joins = joins(&shapes);
@@ -537,25 +615,17 @@ fn record(list: &ID3D12GraphicsCommandList, run: &[usize], ups: &[Up<'_>], tally
     tally[2] += u64::try_from(taken.len() - joins.len()).unwrap_or(0);
 }
 
-/// Closes the list of `kept` and puts it on `queue` in a call of its own,
-/// kept with its allocator under `value`; the call added to `tally`'s
-/// fourth count. The run ends where it cannot be put there.
-fn execute(
-    queue: &Queue,
-    (allocator, list): (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
-    value: u64,
-    tally: &mut [u64; 4],
-) {
-    let closed = unsafe { list.Close() };
-    let sent = closed.and_then(|()| list.cast::<ID3D12CommandList>());
-    match sent {
+/// Puts the closed list of `open` on `queue` in a call of its own, kept
+/// with its allocator under `value`. The run ends where it cannot be put
+/// there.
+fn execute(queue: &Queue, (allocator, list): Open, value: u64) {
+    match list.cast::<ID3D12CommandList>() {
         Ok(sent) => unsafe { queue.queue.ExecuteCommandLists(&[Some(sent)]) },
         Err(error) => crate::failure::fail(&format!(
             "copies could not be sent on the copy queue of bytes sent up: {error}"
         )),
     }
     crate::failure::if_lost(|| String::from("a list of the copy queue of bytes sent up"));
-    tally[3] += 1;
     LISTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -808,13 +878,13 @@ pub fn joins(copies: &[Shape]) -> Vec<(usize, u64)> {
 /// Tells what the copy queue sent in the last second, when it sent
 /// anything or was promised a pass: sends, copies, kibibytes, calls, the
 /// waits of the host's queue behind them, the copies joined to the one
-/// before them, the values promised to passes, and the passes that
-/// signalled a promised value with nothing to send; the passes promised a
-/// frame of the second's `frames` handed to Ravana's panels while one
-/// shows.
+/// before them, the values promised to passes, the passes that signalled
+/// a promised value with nothing to send, and the milliseconds a frame of
+/// the second's `frames` sends and passes waited for the lock of sends;
+/// the passes promised a frame handed to Ravana's panels while one shows.
 #[expect(
     clippy::cast_precision_loss,
-    reason = "a second's passes are far below 2^52"
+    reason = "a second's passes and microseconds are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
     let [
@@ -826,6 +896,7 @@ fn speak(frames: u64, _long: bool) {
         joined,
         promised,
         owed_empty,
+        sending_waited,
     ] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
@@ -833,7 +904,11 @@ fn speak(frames: u64, _long: bool) {
     if sends == 0 && promised == 0 {
         return;
     }
-    tracing::info!(target: "d3d12", sends, copies, kib = bytes >> 10, calls, waits, joined, promised, owed_empty, "bytes sent up on the copy queue in the last second, and the passes of sends promised to submissions (RAVANA_SENDS_ASIDE)");
+    let sending_waited_ms = format!(
+        "{:.2}",
+        sending_waited as f64 / 1_000.0 / frames.max(1) as f64
+    );
+    tracing::info!(target: "d3d12", sends, copies, kib = bytes >> 10, calls, waits, joined, promised, owed_empty, sending_waited_ms = %sending_waited_ms, "bytes sent up on the copy queue in the last second, the passes of sends promised to submissions (RAVANA_SENDS_ASIDE), and the milliseconds a frame sends waited for the lock of sends");
 }
 
 #[cfg(test)]

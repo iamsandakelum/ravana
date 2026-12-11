@@ -567,3 +567,99 @@ fn planned_runs(ups: &[Up<'_>]) -> usize {
 fn sends_of_a_list_a_run_leave_the_same_bytes() {
     crate::tests::in_own_process_with(ORDER_GIVEN, &[("RAVANA_COPIES_ONE_LIST", "0")]);
 }
+
+/// [`sends_leave_on_the_card_the_bytes_the_order_given_leaves`] with each
+/// send's lists recorded under the lock of sends,
+/// `RAVANA_COPIES_RECORDED_UNLOCKED=0`.
+#[test]
+fn sends_recorded_under_the_lock_leave_the_same_bytes() {
+    crate::tests::in_own_process_with(ORDER_GIVEN, &[("RAVANA_COPIES_RECORDED_UNLOCKED", "0")]);
+}
+
+/// On the card: two threads send at once, each rounds of copies that
+/// overlap and come out of order into a buffer of its own, their lists
+/// recorded side by side; after each round the buffer holds the bytes its
+/// copies leave in the order given, and each thread's values rise.
+#[test]
+fn sends_from_two_threads_at_once_leave_their_bytes() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let sides: Vec<std::thread::JoinHandle<()>> = (0..2_u64)
+        .map(|side| std::thread::spawn(move || send_rounds(host, side)))
+        .collect();
+    for side in sides {
+        assert!(side.join().is_ok());
+    }
+}
+
+/// Rounds of sends on `host` from this thread into a buffer of its own,
+/// seeded by `side`, the buffer read back after each round and held to
+/// the bytes its copies leave in the order given; each send's value above
+/// the one before.
+fn send_rounds(host: &crate::host::Host, side: u64) {
+    let whole = 4096_usize;
+    let target = make(host, Kind::Unordered, 4096).unwrap();
+    let back = make(host, Kind::ReadBack, 4096).unwrap();
+    let mut arenas = Arenas::new();
+    let mut made = Want {
+        length: 1 << 20,
+        own: false,
+    }
+    .make(host);
+    let mut seed = 0x7A11_5EED_u64 + side;
+    let mut next = |below: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % below
+    };
+    let mut wanted = vec![0_u8; whole];
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut before = 0;
+    for round in 0..40_u64 {
+        let mut copies: Vec<(u64, u64, Piece)> = Vec::new();
+        for place in 0..=next(40) {
+            let at = next(4_000);
+            let length = (1 + next(64)).min(4_096 - at);
+            let piece = arenas.cut_from(length, &mut made, 0).unwrap();
+            let byte = u8::try_from((side * 101 + round * 7 + place) % 251 + 1).unwrap();
+            piece.fill(&vec![byte; usize::try_from(length).unwrap()]);
+            let from = usize::try_from(at).unwrap();
+            wanted[from..from + usize::try_from(length).unwrap()].fill(byte);
+            copies.push((at, length, piece));
+        }
+        let ups: Vec<Up<'_>> = copies
+            .iter()
+            .map(|(at, length, piece)| copy_of(&target.resource, *at, piece, 0, *length))
+            .collect();
+        let value = send(host, &ups, Vec::new()).unwrap();
+        assert!(value > before, "side {side} round {round}");
+        before = value;
+        pieces.extend(copies.into_iter().map(|(.., piece)| piece));
+        let mut list = crate::list::host::HostList::fresh(host).unwrap();
+        unsafe {
+            list.list()
+                .CopyBufferRegion(&back.resource, 0, &target.resource, 0, 4096);
+        }
+        assert!(list.close().is_ok());
+        assert!(host.run_now(&[list.command_list()]).is_ok());
+        list.recycle();
+        let read = unsafe {
+            std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(back.cpu), whole)
+        };
+        let first = read
+            .iter()
+            .zip(&wanted)
+            .position(|(found, want)| found != want);
+        assert_eq!(
+            first,
+            None,
+            "side {side} round {round}: {:?}",
+            first.map(|at| (at, read[at], wanted[at]))
+        );
+    }
+}
