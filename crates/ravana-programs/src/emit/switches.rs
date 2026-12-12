@@ -153,7 +153,9 @@ impl LoopLimit {
 /// gathers at a level by hand addressing past the level's edges as their
 /// immediate sampler says unless `RAVANA_GATHER_EDGES` is `0`;
 /// `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops fenced
-/// unless `RAVANA_LDS_LOOP_ATOMICS` is `0`; first-lane reads of values alike
+/// unless `RAVANA_LDS_LOOP_ATOMICS` is `0`; the block closing a loop each
+/// lane of a console wave leaves on its own taken as one not every lane
+/// runs unless `RAVANA_LANE_LOOPS` is `0`; first-lane reads of values alike
 /// in every lane taken as each lane's own unless `RAVANA_FIRSTLANE_ALIKE` is
 /// `0`; console thread numbers claimed from a counter in groups of more than
 /// 32 threads of waves of 32 lanes unless `RAVANA_WAVE_BASES` is `0`; group
@@ -222,6 +224,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         lds_allocation: read("RAVANA_LDS_ALLOCATION").as_deref() != Some("0"),
         lds_inside: read("RAVANA_LDS_INSIDE").as_deref() != Some("0"),
         lds_zero: read("RAVANA_LDS_ZERO").as_deref() != Some("0"),
+        lane_loops: read("RAVANA_LANE_LOOPS").as_deref() != Some("0"),
         amd: AMD_SWITCHES
             .iter()
             .fold(AmdForms::ALL, |forms, &(form, name)| {
@@ -803,6 +806,16 @@ mod tests {
         let off = ladder_switches(|name| (name == "RAVANA_LANE_PAIRS").then(|| String::from("0")));
         assert!(!off.lane_pairs);
         assert!(off.more_pairs);
+    }
+
+    /// The closing blocks of loops each lane leaves on its own count as not
+    /// run by every lane unless `RAVANA_LANE_LOOPS` is `0`.
+    #[test]
+    fn lane_loops_are_on_unless_switched_off() {
+        assert!(super::LowerSwitches::default().lane_loops);
+        assert!(lower_switches(|_| None).lane_loops);
+        let off = lower_switches(|name| (name == "RAVANA_LANE_LOOPS").then(|| String::from("0")));
+        assert!(!off.lane_loops);
     }
 
     /// More lane pairs are on unless `RAVANA_LANE_PAIRS_MORE` is `0`, apart

@@ -45,7 +45,7 @@ use crate::emit::translate::HostProgram;
 use crate::lower::options::HostFacts;
 
 #[cfg(test)]
-mod card;
+pub(crate) mod card;
 #[cfg(test)]
 mod exact;
 #[cfg(test)]

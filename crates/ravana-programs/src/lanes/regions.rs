@@ -31,7 +31,10 @@ pub struct Variant {
     pub group: bool,
     /// Whether a branch that closes a loop lies in its own region, as a
     /// lane that left the loop does not run it again; so with each console
-    /// wave's halves meeting on their own.
+    /// wave's halves meeting on their own, and with their meetings at the
+    /// group's barriers where the lowering's switch for loops each lane
+    /// leaves on its own is on, as a host wave whose lanes all left would
+    /// pass the meetings of later rounds.
     pub pairs: bool,
     /// Whether a region ends at the blocks that post-dominate its branch,
     /// what lies past them left to the branches there, as in the last

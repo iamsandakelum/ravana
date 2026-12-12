@@ -1071,7 +1071,7 @@ impl Ladder<'_> {
             }
             let variant = Variant {
                 group: false,
-                pairs,
+                pairs: pairs || self.options.switches.lane_loops,
                 bounded: self.modes.bounded,
             };
             let around: Vec<usize> = Regions::of(&prepared.program, &prepared.lanes, variant)
@@ -1131,5 +1131,7 @@ fn wave_latch(program: &Program, block: usize) -> bool {
     names == ["s_cbranch_scc1", "s_andn2_wrexec_b64"] && taken <= block && not_taken > block
 }
 
+#[cfg(test)]
+mod card_tests;
 #[cfg(test)]
 mod tests;

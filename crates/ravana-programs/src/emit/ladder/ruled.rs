@@ -219,8 +219,15 @@ const LANE_PAIRS: [u64; 28] = [
 /// twin, the tiled lights' first material tiles and the water's tiled
 /// transmission volumetrics, and the luminance bilateral grid, otherwise
 /// skipping; each one console wave a host wave, with the same bytes as
-/// those forms.
-const LANE_PAIRS_MORE: [u64; 7] = [
+/// those forms. Then four whose loops each lane leaves on its own read
+/// other lanes in their closing blocks, where two host waves of a console
+/// wave cannot meet as the lanes leave at different rounds: the shadow
+/// mask's two Poisson-disc denoises, whose eight loops each read a value
+/// at a lane each lane names, the entity fire's classification and the
+/// liquid trail's decal ray pre-pass, whose loops serve one descriptor a
+/// round; in lane pairs each loop goes round with its whole console wave,
+/// with the bytes of the widened forms.
+const LANE_PAIRS_MORE: [u64; 11] = [
     0xF0C9_1B4D_2578_F5BF,
     0xA64F_464C_720E_BAED,
     0x5567_9A05_4764_9D0B,
@@ -228,6 +235,10 @@ const LANE_PAIRS_MORE: [u64; 7] = [
     0xBAD0_1F53_F532_48E5,
     0x5DC3_B259_8662_2949,
     0xFD46_5200_3220_8BED,
+    0xB1EB_5DB3_61C1_0621,
+    0xC078_2359_1D4C_66C0,
+    0x41AA_4D3D_5109_4531,
+    0x8149_6061_1204_0C03,
 ];
 
 /// The programs whose stripped forms keep the branches they leave out as
@@ -480,8 +491,9 @@ mod tests {
     /// lanes a host thread under their own switch, apart from lane pairs
     /// and with no rule of their own, and so do the tree culls, the first
     /// material tiles, the water's transmission volumetrics and the
-    /// luminance bilateral grid, with their rules kept for the switch off;
-    /// no other program does so, the raster classification results, which
+    /// luminance bilateral grid, with their rules kept for the switch off,
+    /// and the shadow mask's two denoises, the entity fire's classification
+    /// and the liquid trail's decal ray pre-pass; no other program does so, the raster classification results, which
     /// have a built-in replacement, among them.
     #[test]
     fn more_lane_pairs_are_found_by_short_key() {
@@ -496,6 +508,10 @@ mod tests {
             0xBAD0_1F53_F532_48E5,
             0x5DC3_B259_8662_2949,
             0xFD46_5200_3220_8BED,
+            0xB1EB_5DB3_61C1_0621,
+            0xC078_2359_1D4C_66C0,
+            0x41AA_4D3D_5109_4531,
+            0x8149_6061_1204_0C03,
         ] {
             assert!(more_paired(key), "{key:016x}");
             assert!(!lane_paired(key), "{key:016x}");
