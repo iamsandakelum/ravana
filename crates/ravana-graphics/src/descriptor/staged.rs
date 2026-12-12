@@ -8,7 +8,7 @@
 //! stand: until its copy of title memory answers no more for its memory,
 //! its texture's copy is taken out of its slot or its registry texture
 //! leaves, an event makes its record's slot again or null, or no list asked
-//! for it for eight frames: with `RAVANA_STAGED_SWEEPS`, on unless 0, a
+//! for it for eight frames: with `RAVANA_STAGED_SWEEPS`, only with 1, a
 //! thread of its own ends such views within four frames more, looking at a
 //! share of each region's index every frame, where the meter ended them once
 //! a second, so a busy frame's views no longer fill the region for a second
@@ -359,8 +359,8 @@ fn touch(used: &AtomicU64, frame: u64) {
 const IDLE_FRAMES: u64 = 8;
 
 /// Whether a thread of its own ends the idle staged views every frame, a
-/// share of each region's index at a time: `RAVANA_STAGED_SWEEPS`, on unless
-/// 0; else the meter ends them once a second.
+/// share of each region's index at a time: `RAVANA_STAGED_SWEEPS`, only with
+/// 1; else the meter ends them once a second.
 #[cfg_attr(
     test,
     expect(
@@ -368,7 +368,7 @@ const IDLE_FRAMES: u64 = 8;
         reason = "tests sweep staged views every frame only as each test says"
     )
 )]
-static SWEEPS: Flag = Flag::new("RAVANA_STAGED_SWEEPS", Rule::OnUnlessZero);
+static SWEEPS: Flag = Flag::new("RAVANA_STAGED_SWEEPS", Rule::OnlyIfOne);
 
 /// The frames in which the sweeping thread looks at every shard of a
 /// region's index once.
@@ -382,7 +382,7 @@ const SWEEP_REST: std::time::Duration = std::time::Duration::from_millis(2);
 static SWEEPS_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Whether a thread of its own ends the idle staged views every frame:
-/// `RAVANA_STAGED_SWEEPS`, on unless 0. In tests, the test thread decides.
+/// `RAVANA_STAGED_SWEEPS`, only with 1. In tests, the test thread decides.
 fn sweeps_on() -> bool {
     #[cfg(test)]
     {

@@ -5,7 +5,7 @@
 //! cut a few at a time from one piece, the words of the call before found
 //! again where a call's are the same; and the lists the latest bind took,
 //! by root slot, for the passes that bind what a call's tables hold. With
-//! `RAVANA_LISTS_BY_RECORDS`, on unless 0, a list made stands on the moves
+//! `RAVANA_LISTS_BY_RECORDS`, only with 1, a list made stands on the moves
 //! read before its words were taken, the memory table's answers and the
 //! staged views ended because what they showed changed: it is found again
 //! only while neither moved, at its place, and, where it names no slot by
@@ -33,7 +33,7 @@ use crate::list::host::Spread;
 
 /// Whether a table's list stands on the moves read before it was made and
 /// is found by its records wherever the game filled them:
-/// `RAVANA_LISTS_BY_RECORDS`, on unless 0.
+/// `RAVANA_LISTS_BY_RECORDS`, only with 1.
 #[cfg_attr(
     test,
     expect(
@@ -41,7 +41,7 @@ use crate::list::host::Spread;
         reason = "tests find lists by their records only as each test says"
     )
 )]
-static BY_RECORDS: Flag = Flag::new("RAVANA_LISTS_BY_RECORDS", Rule::OnUnlessZero);
+static BY_RECORDS: Flag = Flag::new("RAVANA_LISTS_BY_RECORDS", Rule::OnlyIfOne);
 
 /// Whether a list found by its records is made again and the two compared:
 /// `RAVANA_LISTS_BY_RECORDS_CHECK`, only with 1.
@@ -65,7 +65,7 @@ thread_local! {
 
 /// Whether a table's list stands on the moves read before it was made and
 /// is found by its records wherever the game filled them:
-/// `RAVANA_LISTS_BY_RECORDS`, on unless 0. In tests, the test thread
+/// `RAVANA_LISTS_BY_RECORDS`, only with 1. In tests, the test thread
 /// decides.
 pub fn by_records() -> bool {
     #[cfg(test)]
