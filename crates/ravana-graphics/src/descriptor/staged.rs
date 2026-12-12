@@ -1363,7 +1363,7 @@ pub fn register(region: &Arc<Region>) {
 
 /// The share of a region's index's shards the sweeping thread looks at
 /// once `frames` frames passed since it last looked: as many as end a whole
-/// pass of the index in [`SWEEP_FRAMES`] frames, every shard at most.
+/// pass of the index in `SWEEP_FRAMES` frames, every shard at most.
 pub fn sweep_share(frames: u64) -> usize {
     let shards = u64::try_from(SHARDS).unwrap_or(u64::MAX);
     let share = shards
