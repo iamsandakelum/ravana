@@ -49,7 +49,7 @@ const JOIN_BYTES: u64 = 32;
 
 /// Where in the check the lock is taken and waited on, past the compare
 /// before it.
-const TAKING: std::ops::Range<u64> = 0x07..0x24;
+const TAKING: std::ops::Range<u64> = 0x07..0x2A;
 
 /// What an unsubscribe calls with the registry and the entry.
 type Core = extern "system" fn(usize, usize);
@@ -535,16 +535,16 @@ fn the_stand_in_lies_as_the_game_s() {
 /// The check's code fills its room, names the join and the count where its
 /// jumps and increment read them, the lock word where it takes, waits on
 /// and gives back the lock, the entry's registry where it compares before
-/// and under the lock, and refuses offsets a byte's displacement cannot
-/// reach.
+/// the lock, while waiting on it and under it, and refuses offsets a
+/// byte's displacement cannot reach.
 #[test]
 fn the_check_names_its_join_and_count() {
     let code = check_code(0x7C, 8, 0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00).unwrap();
     assert_eq!(u64::try_from(code.len()).unwrap(), CHECK_BYTES);
-    assert_eq!(code[0x2C..0x34], 0x1122_3344_5566_7788_u64.to_le_bytes());
-    assert_eq!(code[0x40..0x48], 0x99AA_BBCC_DDEE_FF00_u64.to_le_bytes());
-    assert_eq!([code[0x14], code[0x1E], code[0x39]], [0x7C; 3]);
-    assert_eq!([code[0x04], code[0x27]], [8; 2]);
+    assert_eq!(code[0x32..0x3A], 0x1122_3344_5566_7788_u64.to_le_bytes());
+    assert_eq!(code[0x4A..0x52], 0x99AA_BBCC_DDEE_FF00_u64.to_le_bytes());
+    assert_eq!([code[0x14], code[0x24], code[0x43]], [0x7C; 3]);
+    assert_eq!([code[0x04], code[0x1F], code[0x2D]], [8; 3]);
     assert_eq!(check_code(0x80, 8, 0, 0), None);
     assert_eq!(check_code(0x7C, 0x80, 0, 0), None);
 }
@@ -610,10 +610,10 @@ fn a_detached_entry_comes_back_without_touching_the_registry() {
 
 /// An unsubscribe that finds its entry still named and waits on the lock
 /// the destructor holds, seen waiting there, comes back without the walk
-/// once the destructor has taken the entry out and given the lock back: it
-/// gives the lock back in turn, and the entry is counted gone. A walk of
-/// its stack while it waits, a crash report's, passes through the check to
-/// its caller in this program.
+/// once the destructor has taken the entry out and given the lock back,
+/// the lock word left free, and the entry is counted gone. A walk of its
+/// stack while it waits, a crash report's, passes through the check to its
+/// caller in this program.
 #[test]
 fn a_waiting_unsubscribe_finds_its_entry_gone_under_the_lock() {
     let table = table();
@@ -647,6 +647,49 @@ fn a_waiting_unsubscribe_finds_its_entry_gone_under_the_lock() {
     assert_eq!(stand_in.registry.count(WALKS), 0);
     assert_eq!(check.gone(), 1);
     assert_eq!(target.lock.load(Ordering::Acquire), 0);
+    assert_eq!(stand_in.keys(1), (vec![0, 1, 2], vec![0, 1, 2]));
+}
+
+/// An unsubscribe waiting on the lock the destructor holds comes back as
+/// soon as the destructor's turn takes its entry out, the lock still held:
+/// without the walk and without touching the lock word, which lies in the
+/// registry the destructor frees once it gives the lock back; the entry is
+/// counted gone.
+#[test]
+fn a_waiting_unsubscribe_leaves_the_lock_alone_once_its_entry_is_out() {
+    let table = table();
+    let check = Check::new(table.second, table.registry_at);
+    let stand_in = StandIn::new(3, 1);
+    let entry = &stand_in.entries[1];
+    let target = &stand_in.registry.lists[1];
+    let registry = entry.registry.load(Ordering::Acquire);
+    take(target);
+    let core = check.core();
+    let at = address(entry);
+    let (send, given) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        send.send(own_stack()).unwrap();
+        core(registry, at);
+        done.send(()).unwrap();
+    });
+    let stack = given.recv().unwrap();
+    let thread = HANDLE(waiter.as_raw_handle());
+    let mut frames = [0_u64; FRAMES];
+    while !TAKING.contains(&frames[0].wrapping_sub(check.code)) {
+        std::thread::yield_now();
+        frames = [0; FRAMES];
+        frames_of(thread, stack, &mut frames);
+    }
+    detach_held(target);
+    let left = finished.recv_timeout(Duration::from_secs(10));
+    let held = target.lock.load(Ordering::Acquire);
+    target.lock.store(0, Ordering::Release);
+    waiter.join().unwrap();
+    assert!(left.is_ok());
+    assert_eq!(held, 1);
+    assert_eq!(stand_in.registry.count(WALKS), 0);
+    assert_eq!(check.gone(), 1);
     assert_eq!(stand_in.keys(1), (vec![0, 1, 2], vec![0, 1, 2]));
 }
 
@@ -793,15 +836,15 @@ fn unwound(at: u64, offset: u64, stack: &[u64]) -> (u64, u64) {
 /// the jump to the join, and in its epilogue.
 #[test]
 fn the_check_unwinds_to_its_caller_from_every_instruction() {
-    const STARTS: [u64; 21] = [
-        0x00, 0x01, 0x05, 0x07, 0x0D, 0x0F, 0x15, 0x18, 0x1A, 0x1C, 0x20, 0x22, 0x24, 0x28, 0x2A,
-        0x34, 0x37, 0x3E, 0x48, 0x4C, 0x4D,
+    const STARTS: [u64; 25] = [
+        0x00, 0x01, 0x05, 0x07, 0x0D, 0x0F, 0x15, 0x18, 0x1A, 0x1C, 0x20, 0x22, 0x26, 0x28, 0x2A,
+        0x2E, 0x30, 0x3A, 0x3D, 0x3F, 0x41, 0x48, 0x52, 0x56, 0x57,
     ];
     const RETURN: u64 = 0x0123_4567;
     let table = table();
     let check = Check::new(table.second, table.registry_at);
     for offset in STARTS {
-        let framed = offset != 0x00 && offset != 0x4D;
+        let framed = offset != 0x00 && offset != 0x57;
         let stack = if framed {
             [0x7777, RETURN, 0]
         } else {

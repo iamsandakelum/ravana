@@ -21,9 +21,13 @@
 //! after its own turn under that lock, so they stay whole while the check
 //! holds it. When they agree the game's walk goes on with the lock taken
 //! and the stack as the game's push of `rax` left it; when the destructor
-//! has cleared the name meanwhile, the check gives the lock back and
-//! returns. Either way out is counted, and a line each second tells the
-//! count when it moves. `0` leaves the game's code as it is.
+//! has cleared the name meanwhile, the check gives the lock back, where it
+//! took it, and returns. While it waits on the lock it compares at each
+//! turn, so an entry the destructor's turn takes out returns at once,
+//! without touching the lock word again: the registry holding it may be
+//! freed as soon as the destructor gives the lock back. Each way out is
+//! counted, and a line each second tells the count when it moves. `0`
+//! leaves the game's code as it is.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -49,7 +53,7 @@ const FRAME: Frame = Frame {
 };
 
 /// The bytes of a check's code.
-const CHECK_BYTES: u64 = 0x4E;
+const CHECK_BYTES: u64 = 0x58;
 
 /// The code of the check in front of an unsubscribe whose list's lock word
 /// lies `lock_at` bytes into a registry, an entry naming its registry
@@ -66,6 +70,8 @@ const CHECK_BYTES: u64 = 0x4E;
 ///        cmp eax, 1                    ; only a word of 1 is waited on,
 ///        jne held                      ; as the game waits
 /// wait:  pause
+///        cmp [rdx+registry], rcx       ; taken out while waiting: the
+///        jne early                     ; lock word is left alone
 ///        cmp dword [rcx+lock], 1
 ///        je wait
 ///        jmp take
@@ -73,7 +79,9 @@ const CHECK_BYTES: u64 = 0x4E;
 ///        jne gone
 ///        mov r8, join
 ///        jmp r8
-/// gone:  mov dword [rcx+lock], 0
+/// gone:  test eax, eax                 ; given back only where taken
+///        jne early
+///        mov dword [rcx+lock], 0
 /// early: mov r8, count
 ///        lock inc qword [r8]
 ///        pop rax
@@ -92,14 +100,16 @@ pub(crate) fn check_code(
 ) -> Option<Vec<u8>> {
     let lock = u8::try_from(lock_at).ok().filter(|&at| at < 0x80)?;
     let registry = u8::try_from(registry_at).ok().filter(|&at| at < 0x80)?;
-    let mut code = vec![0x50, 0x48, 0x39, 0x4A, registry, 0x75, 0x37];
+    let mut code = vec![0x50, 0x48, 0x39, 0x4A, registry, 0x75, 0x41];
     code.extend([0x41, 0xB8, 0x01, 0x00, 0x00, 0x00]);
     code.extend([0x31, 0xC0, 0xF0, 0x44, 0x0F, 0xB1, 0x41, lock]);
-    code.extend([0x83, 0xF8, 0x01, 0x75, 0x0A]);
-    code.extend([0xF3, 0x90, 0x83, 0x79, lock, 0x01, 0x74, 0xF8, 0xEB, 0xE9]);
+    code.extend([0x83, 0xF8, 0x01, 0x75, 0x10]);
+    code.extend([0xF3, 0x90, 0x48, 0x39, 0x4A, registry, 0x75, 0x26]);
+    code.extend([0x83, 0x79, lock, 0x01, 0x74, 0xF2, 0xEB, 0xE3]);
     code.extend([0x48, 0x39, 0x4A, registry, 0x75, 0x0D, 0x49, 0xB8]);
     code.extend(join.to_le_bytes());
     code.extend([0x41, 0xFF, 0xE0]);
+    code.extend([0x85, 0xC0, 0x75, 0x07]);
     code.extend([0xC7, 0x41, lock, 0x00, 0x00, 0x00, 0x00, 0x49, 0xB8]);
     code.extend(count.to_le_bytes());
     code.extend([0xF0, 0x49, 0xFF, 0x00, 0x58, 0xC3]);
