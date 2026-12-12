@@ -419,9 +419,10 @@ pub fn current_thread_sets() -> SysResult<Vec<u32>> {
 }
 
 /// The calling thread's group and logical processor in it, where it runs
-/// now; the placement tests ask it where a thread landed.
-#[cfg(test)]
-pub(crate) fn current_processor() -> (u16, u8) {
+/// now: the placement tests ask it where a thread landed, and the list
+/// threads' line counts their time by the kind of core.
+#[must_use]
+pub fn current_processor() -> (u16, u8) {
     let number = unsafe { windows::Win32::System::Threading::GetCurrentProcessorNumberEx() };
     (number.Group, number.Number)
 }
