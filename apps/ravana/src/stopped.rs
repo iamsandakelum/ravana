@@ -142,7 +142,7 @@ pub(crate) mod tests {
     /// console shows it: 80 columns wide and without colour.
     const NO_GAME: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.4.0-beta3 · census                                                  │
+│ RAVANA 0.4.0-beta4 · census                                                  │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ × stopped     no game found: C:\\Users\\you\\Downloads, the folder ravana.exe   │
 │               is in, has no MicrosoftGame.Config · put ravana.exe in the     │
@@ -158,7 +158,7 @@ pub(crate) mod tests {
     /// console shows it.
     const BOGUS: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.4.0-beta3 · doctor                                                  │
+│ RAVANA 0.4.0-beta4 · doctor                                                  │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ × stopped     --bogus is not an option of doctor                             │
 ├──────────────────────────────────────────────────────────────────────────────┤

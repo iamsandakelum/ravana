@@ -696,7 +696,7 @@ fn readme_shows_the_panel() {
 /// any console taller.
 const STOPPED: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.4.0-beta3 · stopped                                   Xbox Series X │
+│ RAVANA 0.4.0-beta4 · stopped                                   Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 │ display   known once the game opens its window                               │
@@ -817,7 +817,7 @@ fn stops_before_the_game_starts() {
         .map(|line| line.trim_end().to_owned())
         .collect();
     assert_eq!(compact.len(), 3, "{compact:#?}");
-    assert_eq!(compact[0], "RAVANA 0.4.0-beta3 · stopped · 0:00");
+    assert_eq!(compact[0], "RAVANA 0.4.0-beta4 · stopped · 0:00");
     assert!(compact[1].starts_with("× no game found: "), "{compact:#?}");
     assert_eq!(compact[2], "log none: the game did not start");
 }
@@ -1252,7 +1252,7 @@ fn keeps_nothing_above_the_panel() {
 /// lines that end it left to [`bottom`].
 const WARMING: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.4.0-beta3 · preparing                       1.0.2.1 · Xbox Series X │
+│ RAVANA 0.4.0-beta4 · preparing                       1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 │ display   known once the game opens its window · 1440p output                │
@@ -1759,7 +1759,7 @@ fn the_key_switches_the_view() {
     assert_eq!(compact.len(), 3, "{compact:#?}");
     assert_eq!(
         compact[0].trim_end(),
-        "RAVANA 0.4.0-beta3 · start screen · 0:24"
+        "RAVANA 0.4.0-beta4 · start screen · 0:24"
     );
     assert!(compact[1].starts_with("frames 30.0 fps"), "{compact:#?}");
     assert!(
