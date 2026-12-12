@@ -49,7 +49,7 @@
 //! `RAVANA_RT_STREAMED_RELEASES=0` ([`released`]). A structure the title
 //! builds or copies in its arena of bottom levels spans the range the
 //! arena handed out there, as the arena tells it at the call, unless
-//! `RAVANA_RT_ARENA_SPANS=0` ([`spanned`]), so one put next to it never
+//! `RAVANA_RT_ARENA_SPANS=0` (`spanned`), so one put next to it never
 //! takes it out as one over its bytes. What a
 //! list does to the book is seen by other lists only once it is sent, in
 //! the order the card runs them (`book`), and every build or copy takes a
@@ -717,7 +717,7 @@ pub enum Told {
     Elsewhere,
     /// Nothing, the arena not known: a give-back at a block's address is
     /// judged its first range alone or the block by what stands in the
-    /// block ([`first_range`]).
+    /// block (`first_range`).
     Unknown,
 }
 
