@@ -17,7 +17,10 @@
 //! answers moved or a staged view it names ended, never found elsewhere
 //! where it names slots in place, one naming a texture's staged view found
 //! until the texture's copy is taken out, and with the check on, made again
-//! and compared, a difference counted and the one made again used.
+//! and compared, a difference counted and the one made again used, staged
+//! views made again for the same records alike and the list made again
+//! standing on its own views; and a table two programs read readies the
+//! entries each reads, found by its records or at its place.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -28,13 +31,14 @@ use windows::core::Interface;
 
 use super::method;
 use crate::descriptor::heap::{DescriptorHeap, create};
-use crate::descriptor::pc::{PcHeap, SHADER_READ};
+use crate::descriptor::pc::{PcHeap, Rests, SHADER_READ};
 use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::write::{constant, shader_resource};
 use crate::draw::binder::{Fresh, Heaps};
 use crate::draw::lists::{HADS, Had};
 use crate::draw::plan::{Entry, SlotPlan};
 use crate::draw::run::CardHeaps;
+use crate::draw::tables::{FreshKey, records_hash_at};
 use crate::host::Host;
 use crate::list::host::{HostList, Step};
 use crate::object::{Object, S_OK};
@@ -939,4 +943,325 @@ fn lists_found_by_their_records_are_checked_against_lists_made_again() {
     had[Had::Checked as usize] = 2;
     had[Had::Differed as usize] = 1;
     assert_eq!(counted, had);
+}
+
+/// The plan of a table of three descriptors whose program reads those
+/// `read` names, a shader resource each.
+fn plan_reading(read: &[u32]) -> SlotPlan {
+    SlotPlan {
+        slot: 1,
+        cbv: false,
+        uav: false,
+        highest: 16,
+        entries: read
+            .iter()
+            .map(|&number| Entry {
+                offset: 8 * number,
+                kind: ResourceKind::Srv,
+            })
+            .collect(),
+        views: Vec::new(),
+        descriptors: read.iter().copied().zip(0..).collect(),
+    }
+}
+
+/// Has this test thread ready views as play readies them when `on`: once
+/// while what they rest on stands, standing alone and by kind, records read
+/// once, staged slots readied once, and the memory table's answers and
+/// staged views trusted by their regions; else none of it.
+fn readying(on: bool) {
+    crate::draw::tables::READY_TESTED.set(on);
+    crate::draw::tables::RECORDS_TESTED.set(on);
+    crate::draw::tables::KIND_TESTED.set(on);
+    crate::draw::tables::STANDS_TESTED.set(on);
+    crate::draw::seen::TESTED.set((on, false));
+    crate::memory::table::BY_REGION_TESTED.set((on, false));
+    crate::descriptor::staged::BY_REGION_TESTED.set(on);
+}
+
+/// The key `list` holds the list of the table of `count` descriptors from
+/// title slot `slot` of `state` under, at its place.
+fn list_key(state: &DescriptorHeap, (slot, count): (u32, u32), list: &HostList) -> FreshKey {
+    let start = state.handle(slot).unwrap();
+    FreshKey {
+        handle: start as u64,
+        count,
+        hash: unsafe { records_hash_at(start, count) },
+        written: list.scratch.written(),
+    }
+}
+
+/// Two programs read one table of two buffer views with a texture's view
+/// between them, at the same count: the first the buffer views alone, the
+/// second all three. The second's bind readies the texture's view the first
+/// did not read, its list found by its records where the game filled them
+/// anew or at its place with `RAVANA_LISTS_BY_RECORDS`, and at its place
+/// without; the list's readying then covers all three, and the first
+/// program's bind after, at a third place found by its records or at the
+/// same place, readies nothing more and leaves it as it was. Before, the
+/// second bind took the first's readying for its own, and the texture's
+/// view was never readied.
+#[test]
+fn lists_ready_the_entries_each_program_reads() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let past = pc.sizing().mirrored + 400;
+    let title = vec![0_u8; 8192 + 256];
+    let start = on_256(&title);
+    let object = buffer(start);
+    let picture = texture(0x7746_0000_0000);
+    let typed: [u32; 10] = [41, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0];
+    let none = std::ptr::null_mut();
+    for slot in [past, past + 2] {
+        let handle = state.handle(slot).unwrap();
+        unsafe { shader_resource(none, object, &raw const typed, handle) };
+    }
+    let pictured_at = state.handle(past + 1).unwrap();
+    unsafe { shader_resource(none, picture, std::ptr::null(), pictured_at) };
+    fill_again(state, (past, 3), &[past + 8, past + 16]);
+    let (first, second) = (plan_reading(&[0, 2]), plan_reading(&[0, 1, 2]));
+    let pictured = key_at(state, past + 1);
+    let title_heaps = [views.expose_provenance(), 0];
+    readying(true);
+    let mut seen = Vec::new();
+    for (by_records, again) in [(true, past + 8), (true, past), (false, past)] {
+        crate::draw::lists::TESTED.set((by_records, false));
+        crate::draw::lists::COUNTED_TESTED.set([0; HADS]);
+        let mut list = HostList::fresh(host).unwrap();
+        let mut card = CardHeaps {
+            host,
+            list: &mut list,
+            title: title_heaps,
+        };
+        let bound = card.list(&table_in(state, past, &first)).is_some();
+        let before = card.list.readied(pictured, false);
+        let found = card.list(&table_in(state, again, &second)).is_some();
+        let after = card.list.readied(pictured, false);
+        let key = list_key(state, (past, 3), card.list);
+        let covered = card.list.listed.get(&key).and_then(|(_, ready)| ready);
+        let third_at = if by_records { past + 16 } else { past };
+        let third = card.list(&table_in(state, third_at, &first)).is_some();
+        let kept = card.list.listed.get(&key).and_then(|(_, ready)| ready);
+        let counted = crate::draw::lists::COUNTED_TESTED.get();
+        assert!(list.reset().is_ok());
+        seen.push((
+            bound && found && third,
+            (before, after),
+            (covered, kept),
+            counted,
+        ));
+    }
+    crate::draw::lists::TESTED.set((false, false));
+    readying(false);
+    drop(pc);
+    for made in [object, picture] {
+        let let_go: Count = unsafe { method(made, 0x10) };
+        assert_eq!(unsafe { let_go(made) }, 0);
+    }
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    for (bound, (before, after), (covered, kept), _) in &seen {
+        assert!(*bound);
+        assert_eq!(
+            *before, None,
+            "the first program readied a view it does not read"
+        );
+        assert_eq!(
+            *after,
+            Some(Rests::Textures),
+            "the second program's texture view was not readied"
+        );
+        let covered = covered.unwrap();
+        assert!((0..3).all(|number| covered.entries.covers(number)));
+        assert_eq!(*kept, Some(covered));
+    }
+    let mut had = [0; HADS];
+    had[Had::Made as usize] = 1;
+    had[Had::ByRecords as usize] = 2;
+    assert_eq!(seen[0].3, had);
+    had[Had::AtPlace as usize] = 1;
+    had[Had::ByRecords as usize] = 1;
+    assert_eq!(seen[1].3, had);
+    assert_eq!(seen[2].3, [0; HADS]);
+}
+
+/// With `RAVANA_LISTS_BY_RECORDS_CHECK=1`, a list found by its records whose
+/// staged views ended idle, the list naming them still, names the same
+/// views as the list made again for the check, whose staged views of the
+/// same records at the same card addresses lie in other slots: no
+/// difference is counted and the list found is used. Once its constants'
+/// slot of its own is noted as made for other constants, of the same
+/// stride word, the check counts the difference and the list made again
+/// is used.
+#[test]
+fn checked_lists_tell_views_alike_from_views_that_differ() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let past = pc.sizing().mirrored + 500;
+    let title = vec![0_u8; 8192 + 256];
+    let start = on_256(&title);
+    let object = buffer(start);
+    write_views(state, (object, start), [5, 6, past], [past + 1, past + 2]);
+    fill_again(state, (past, 3), &[past + 8, past + 16]);
+    let plan = plan_of(&[ResourceKind::Srv, ResourceKind::Cbv, ResourceKind::Cbv]);
+    let title_heaps = [views.expose_provenance(), 0];
+    crate::descriptor::staged::BY_REGION_TESTED.set(true);
+    crate::draw::lists::TESTED.set((true, true));
+    crate::draw::lists::COUNTED_TESTED.set([0; HADS]);
+    let mut list = HostList::fresh(host).unwrap();
+    let mut card = CardHeaps {
+        host,
+        list: &mut list,
+        title: title_heaps,
+    };
+    let made = card.list(&table_in(state, past, &plan)).unwrap();
+    let region = pc.staged().unwrap();
+    region.sweep_idle(u64::MAX);
+    let alike = card.list(&table_in(state, past + 8, &plan)).unwrap();
+    let standing = crate::draw::lists::COUNTED_TESTED.get();
+    card.list.listed.made_for(made[2], Some((start + 512, 256)));
+    let differing = card.list(&table_in(state, past + 16, &plan)).unwrap();
+    let counted = crate::draw::lists::COUNTED_TESTED.get();
+    assert!(list.reset().is_ok());
+    drop(list);
+    crate::draw::lists::TESTED.set((false, false));
+    crate::descriptor::staged::BY_REGION_TESTED.set(false);
+    let staged = region.holds(made[0]) && region.holds(made[1]);
+    let strides = (pc.stride(made[2]), pc.stride(differing[2]));
+    drop(pc);
+    let let_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    assert!(staged);
+    assert_eq!(
+        strides.0, strides.1,
+        "the constants' slots differ by stride"
+    );
+    assert_eq!(*alike, *made);
+    let mut had = [0; HADS];
+    had[Had::Made as usize] = 1;
+    had[Had::ByRecords as usize] = 1;
+    had[Had::Checked as usize] = 1;
+    assert_eq!(standing, had);
+    assert_ne!((differing[0], differing[1]), (made[0], made[1]));
+    assert_ne!(differing[2], made[2]);
+    had[Had::ByRecords as usize] = 2;
+    had[Had::Checked as usize] = 2;
+    had[Had::Differed as usize] = 1;
+    assert_eq!(counted, had);
+}
+
+/// With `RAVANA_LISTS_BY_RECORDS_CHECK=1`, the list made again for a list
+/// found by its records that differs from it stands at its place on its own
+/// staged views: a found list kept as naming no texture's view, as one made
+/// while its texture's view showed none, gives way to a list made again
+/// naming the texture's staged view, which stands at its place as one that
+/// does, for its texture to be looked at before it is found again.
+#[test]
+fn lists_made_again_by_the_check_stand_on_their_own_views() {
+    use crate::draw::lists::{Moves, RecordsKey, Standing, Stood};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 8192 + 256];
+    let start = on_256(&title);
+    let object = buffer(start);
+    let past = pc.sizing().mirrored + 600;
+    let picture = texture(0x7748_0000_0000);
+    let none = std::ptr::null_mut();
+    unsafe { shader_resource(none, picture, std::ptr::null(), state.handle(past).unwrap()) };
+    let off_256 = [
+        u32::try_from((start + 16) & 0xFFFF_FFFF).unwrap(),
+        u32::try_from((start + 16) >> 32).unwrap(),
+        256,
+        0,
+    ];
+    let constants = state.handle(past + 1).unwrap();
+    unsafe { constant(none, &raw const off_256, constants) };
+    fill_again(state, (past, 2), &[past + 8]);
+    let pictures = plan_of(&[ResourceKind::Srv, ResourceKind::Cbv]);
+    let title_heaps = [views.expose_provenance(), 0];
+    crate::draw::lists::TESTED.set((true, true));
+    crate::draw::lists::COUNTED_TESTED.set([0; HADS]);
+    let mut list = HostList::fresh(host).unwrap();
+    let mut card = CardHeaps {
+        host,
+        list: &mut list,
+        title: title_heaps,
+    };
+    let made = card.list(&table_in(state, past, &pictures)).unwrap();
+    let key = list_key(state, (past, 2), card.list);
+    let records = RecordsKey {
+        heap: std::ptr::from_ref(&*pc).addr(),
+        count: 2,
+        hash: key.hash,
+        written: key.written,
+    };
+    let keys = Box::from([key_at(state, past), key_at(state, past + 1)].as_slice());
+    let blind = Stood {
+        at: Moves::now(),
+        textures: false,
+        records: Some((records, keys)),
+    };
+    card.list.listed.insert(key, Arc::clone(&made), Some(blind));
+    pc.set_stride(made[1], 7);
+    let again = card.list(&table_in(state, past + 8, &pictures)).unwrap();
+    let at_place = list_key(state, (past + 8, 2), card.list);
+    let textures = match card.list.listed.standing(&at_place, Moves::now()) {
+        Standing::Stands(_, _, textures) => Some(textures),
+        Standing::Moved | Standing::Absent => None,
+    };
+    let counted = crate::draw::lists::COUNTED_TESTED.get();
+    assert!(list.reset().is_ok());
+    drop(list);
+    crate::draw::lists::TESTED.set((false, false));
+    let staged = pc.staged().is_some_and(|region| region.holds(made[0]));
+    drop(pc);
+    for made in [object, picture] {
+        let let_go: Count = unsafe { method(made, 0x10) };
+        assert_eq!(unsafe { let_go(made) }, 0);
+    }
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    assert!(staged);
+    assert_eq!(again[0], made[0]);
+    assert_ne!(again[1], made[1]);
+    let mut had = [0; HADS];
+    had[Had::Made as usize] = 1;
+    had[Had::ByRecords as usize] = 1;
+    had[Had::Checked as usize] = 1;
+    had[Had::Differed as usize] = 1;
+    assert_eq!(counted, had);
+    assert_eq!(
+        textures,
+        Some(true),
+        "the list made again stands as naming no texture's view"
+    );
 }

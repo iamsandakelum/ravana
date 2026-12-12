@@ -529,6 +529,29 @@ impl Named {
             entry.span,
         )
     }
+
+    /// Whether what the view shows went: a texture's copy taken out or a
+    /// registry texture that left, for which a find would take the view as
+    /// standing no more.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Named::parts`]: the list that named the slot is live still.
+    pub unsafe fn gone(self) -> bool {
+        super::kept::gone_from(unsafe { self.entry.as_ref() }.held.as_ref())
+    }
+
+    /// The record the view was made from and the card address a constant
+    /// view reads, 0 for any other view: two views alike in both show the
+    /// same.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Named::parts`]: the list that named the slot is live still.
+    pub unsafe fn made_from(self) -> (u64, u64) {
+        let entry = unsafe { self.entry.as_ref() };
+        (entry.key, entry.at)
+    }
 }
 
 /// Why staged views end, for the line's counts.
@@ -1000,17 +1023,6 @@ impl Region {
         std::ptr::NonNull::new(seen).map(|entry| Named { entry })
     }
 
-    /// Whether the view made into heap slot `slot`, which the list whose
-    /// place in the order is `live` named while live, shows what went: a
-    /// texture's copy taken out or a registry texture that left, for which a
-    /// find would take the view as standing no more. False where the list is
-    /// not live in the order or no view is made into the slot.
-    pub fn gone_in(&self, slot: u32, live: &Live) -> bool {
-        self.named(slot, live).is_some_and(|named| {
-            super::kept::gone_from(unsafe { named.entry.as_ref() }.held.as_ref())
-        })
-    }
-
     /// Whether heap slot `slot` is one of its slots.
     pub fn holds(&self, slot: u32) -> bool {
         slot.checked_sub(self.first)
@@ -1364,7 +1376,7 @@ pub fn register(region: &Arc<Region>) {
 /// The share of a region's index's shards the sweeping thread looks at
 /// once `frames` frames passed since it last looked: as many as end a whole
 /// pass of the index in [`SWEEP_FRAMES`] frames, every shard at most.
-pub fn sweep_share(frames: u64) -> usize {
+fn sweep_share(frames: u64) -> usize {
     let shards = u64::try_from(SHARDS).unwrap_or(u64::MAX);
     let share = shards
         .saturating_mul(frames)
@@ -1389,15 +1401,7 @@ fn start_sweeping() {
                 let mut looked = crate::queue::presents();
                 loop {
                     std::thread::sleep(SWEEP_REST);
-                    let frame = crate::queue::presents();
-                    if frame == looked {
-                        continue;
-                    }
-                    let share = sweep_share(frame.saturating_sub(looked));
-                    for region in regions() {
-                        region.sweep_some(frame, share);
-                    }
-                    looked = frame;
+                    looked = swept(regions, looked, crate::queue::presents());
                 }
             });
         if let Err(error) = started {
@@ -1405,6 +1409,23 @@ fn start_sweeping() {
             SWEEPS_FAILED.store(true, Ordering::Relaxed);
         }
     });
+}
+
+/// The sweeping thread's look at the frame count, `frame`, its look before
+/// at `looked`: where the count moved, the idle views of a share of the
+/// index of each region `regions` gives end, as many shards as
+/// [`sweep_share`] gives for the frames passed, none for a count gone back,
+/// judged at `frame`; where it did not, nothing is asked. The count looked
+/// at last after it.
+fn swept(regions: impl FnOnce() -> Vec<Arc<Region>>, looked: u64, frame: u64) -> u64 {
+    if frame == looked {
+        return looked;
+    }
+    let share = sweep_share(frame.saturating_sub(looked));
+    for region in regions() {
+        region.sweep_some(frame, share);
+    }
+    frame
 }
 
 /// The regions alive now.

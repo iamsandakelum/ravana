@@ -237,6 +237,10 @@ pub struct Listed {
     /// made for last, by the table's count, records' hash and the list's
     /// writes of title memory.
     places: HashMap<(u32, u64, u64), u64>,
+    /// With `RAVANA_LISTS_BY_RECORDS_CHECK=1`, the constant view, address
+    /// and bytes, each slot of the list's own a table's list names was made
+    /// for, by slot, for the check to tell two such slots apart by.
+    constants: HashMap<u32, (u64, u32), BuildHasherDefault<Spread>>,
 }
 
 impl Listed {
@@ -367,6 +371,28 @@ impl Listed {
             .is_some_and(|handle| handle != key.handle)
     }
 
+    /// Notes that slot `slot` of the list's own, which a table's list
+    /// names, was made for the constant view `view`, address and bytes, or
+    /// for a view of another kind, none, with
+    /// `RAVANA_LISTS_BY_RECORDS_CHECK=1`.
+    pub fn made_for(&mut self, slot: u32, view: Option<(u64, u32)>) {
+        match view {
+            Some(view) => {
+                self.constants.insert(slot, view);
+            }
+            None => {
+                self.constants.remove(&slot);
+            }
+        }
+    }
+
+    /// The constant view, address and bytes, slot `slot` of the list's own
+    /// was made for, as [`Listed::made_for`] noted it; none for a view of
+    /// another kind or a slot not noted.
+    pub fn constant_of(&self, slot: u32) -> Option<(u64, u32)> {
+        self.constants.get(&slot).copied()
+    }
+
     /// Begins a bind: no list taken yet.
     pub fn begin_bind(&mut self) {
         self.latest.clear();
@@ -396,6 +422,7 @@ impl Listed {
         self.last.clear();
         self.latest.clear();
         self.places.clear();
+        self.constants.clear();
     }
 }
 

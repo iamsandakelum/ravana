@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use super::{Listed, Moves, RecordsKey, Standing, Stood};
-use crate::draw::tables::{FreshKey, ReadyAt};
+use crate::draw::tables::{Covered, FreshKey, ReadyAt};
 
 /// The key of a table of four records hashing to `hash` at `handle`.
 const fn key(handle: u64, hash: u64) -> FreshKey {
@@ -126,6 +126,7 @@ fn lists_are_found_by_their_records_while_they_stand() {
         stores: false,
         textures: false,
         objects: false,
+        entries: Covered::default(),
     };
     listed.readied(&made, ready);
     let found = listed.by_records(&records(7), &keys, at);
