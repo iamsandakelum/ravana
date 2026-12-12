@@ -564,8 +564,9 @@ const PUBLISH_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 /// often held for a moment by a virus scanner reading it, and the move is
 /// refused as access denied until it lets go, so the move is tried again
 /// for up to ten seconds; then the bytes are copied to `target` and the
-/// written file removed. A `target` another start put there meanwhile is
-/// kept and the written file removed.
+/// written file removed. A `target` already there, put by another start
+/// into the same folder of the same image, is kept and the written file
+/// removed, so a game running from it is never disturbed.
 ///
 /// # Errors
 ///
@@ -573,12 +574,12 @@ const PUBLISH_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 fn publish(partial: &Path, target: &Path) -> std::io::Result<()> {
     let mut last = None;
     for _ in 0..PUBLISH_TRIES {
+        if target.is_file() {
+            let _ = std::fs::remove_file(partial);
+            return Ok(());
+        }
         match std::fs::rename(partial, target) {
             Ok(()) => return Ok(()),
-            Err(_) if target.is_file() => {
-                let _ = std::fs::remove_file(partial);
-                return Ok(());
-            }
             Err(error) => last = Some(error),
         }
         std::thread::sleep(PUBLISH_WAIT);
