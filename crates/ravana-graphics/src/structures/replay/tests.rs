@@ -25,7 +25,10 @@ const AS_RUN: Sending = Sending {
 /// theirs, with what it found, by the run's name; where `slow`, after work
 /// measured slow taught the budget an eightfold ratio and halved its share
 /// for ten seconds, as heavy load on the card leaves it; none without a
-/// card that answers DXR 1.1.
+/// card that answers DXR 1.1. Host structures' memory is left unbound: a
+/// sweep another test's submission ran reads the card's own figures, and
+/// past its target they held the builds for memory and changed what the
+/// replays found.
 #[expect(
     clippy::print_stderr,
     reason = "the replays tell what each found, for the report of the proof"
@@ -36,7 +39,10 @@ fn replayed(mode: Mode, slow: bool) -> Option<Vec<(&'static str, Found)>> {
     for (seed, (name, stretches)) in (1_u64..).zip(RUNS) {
         let outcome = on_the_card(mode, |host| {
             let _taught = slow.then(|| timing::Lesson::new(8_000, Some(Duration::from_secs(10))));
-            Replay::new(host, (mode, AS_RUN), (&meshes, 0), seed).run(stretches)
+            super::super::BOUND_TESTED.set(Some(u64::MAX));
+            let replayed = Replay::new(host, (mode, AS_RUN), (&meshes, 0), seed).run(stretches);
+            super::super::BOUND_TESTED.set(None);
+            replayed
         })?;
         match outcome {
             Ok(one) => {
