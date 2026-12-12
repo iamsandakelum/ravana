@@ -582,7 +582,7 @@ impl Presenter {
         }
         self.choose_pacing(host);
         if !self.hold.keeps(hold::waiting(), Instant::now()) {
-            self.present_frame(number, planned.place, &generation);
+            self.present_frame((number, picture.frame), planned.place, &generation);
         }
         self.note_draws(number);
         true
@@ -625,13 +625,15 @@ impl Presenter {
         }
     }
 
-    /// Presents frame `number`, its picture filling `place`, frame
-    /// generation told before and after what it may tag of it: the frame
-    /// without the game's interface and the interface alone `generation`
-    /// holds, and Ravana's panels' layer while they show.
+    /// Presents frame `number`, the game's present `title` where it is
+    /// one, its picture filling `place`, frame generation told before and
+    /// after what it may tag of it: the frame without the game's interface
+    /// and the interface alone `generation` holds, and Ravana's panels'
+    /// layer while they show; NVIDIA Reflex's markers stand around the
+    /// present call itself.
     fn present_frame(
         &mut self,
-        number: u64,
+        (number, title): (u64, Option<u64>),
         place: Place,
         (hudless, interface): &(Option<Tagged>, Option<Tagged>),
     ) {
@@ -643,7 +645,9 @@ impl Presenter {
             panels: self.panels.layer(),
         };
         let presenting = crate::upscale::generation::present_begins(number, &shows);
+        let reflex = crate::reflex::present_begins(title);
         self.present();
+        crate::reflex::present_ends(reflex);
         crate::upscale::generation::present_ends(presenting.as_ref());
     }
 

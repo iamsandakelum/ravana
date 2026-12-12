@@ -303,6 +303,7 @@ impl Worker {
                 screen: super::screen::told(),
                 output: output.map(|output| (output.width, output.height)),
                 card_state: self.figures.0.card_state,
+                reflex: crate::reflex::shown(),
             };
             self.extended = (gathered, Some(now));
         }

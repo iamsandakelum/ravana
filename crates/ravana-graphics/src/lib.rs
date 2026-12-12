@@ -33,6 +33,7 @@ pub mod phase;
 pub mod pipeline;
 pub mod queue;
 pub mod rays;
+pub mod reflex;
 pub mod removal;
 pub mod residency;
 pub mod resource;

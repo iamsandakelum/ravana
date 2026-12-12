@@ -659,7 +659,9 @@ pub const fn presenting_at(presents: u64, last: u64, now: u64) -> bool {
 /// flights' stage 3 once they have all landed. While frame generation
 /// runs, the call ends the frame's render submission for the latency
 /// markers and its return starts the next frame's simulation
-/// (`crate::upscale::markers`).
+/// (`crate::upscale::markers`); otherwise the frame waits for Ravana's
+/// present of it, which ends its render submission for NVIDIA Reflex
+/// (`crate::reflex`).
 ///
 /// # Safety
 ///
@@ -683,6 +685,7 @@ unsafe extern "system" fn present_x(
     let given = present::read(frame, planes, plane_parameters.addr(), parameters.addr());
     present::keep_placements(&given);
     crate::upscale::markers::game_presents(frame);
+    crate::reflex::game_presents(frame);
     if on_line {
         jobs::present(this.addr(), given);
     } else {

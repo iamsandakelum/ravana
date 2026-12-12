@@ -235,6 +235,8 @@ pub(super) struct Figures {
     /// The card's clocks, heat and power as its driver last told them;
     /// none on cards not NVIDIA's.
     pub card_state: Option<Reading>,
+    /// What NVIDIA Reflex comes to; none on cards not NVIDIA's.
+    pub reflex: Option<crate::reflex::Shown>,
 }
 
 /// `share` of `whole` as 65,535ths of a bar.
@@ -345,10 +347,12 @@ fn whole_watts(milliwatts: u32) -> String {
 
 /// Adds the card's clocks, heat and power as its driver last told them,
 /// `reading`: the graphics clock with the memory clock and the performance
-/// state after it, the temperature, the power drawn against the limit the
-/// driver holds it to, and what holds the clocks down, ember while anything
-/// does; a dash for each figure not told, every one on cards not NVIDIA's.
-fn card(panel: &mut Panel, reading: Option<Reading>) {
+/// state after it, what NVIDIA Reflex comes to, `reflex`, with its mean
+/// sleep dim after it while the sleep runs, the temperature, the power
+/// drawn against the limit the driver holds it to, and what holds the
+/// clocks down, ember while anything does; a dash for each figure not
+/// told, every one on cards not NVIDIA's, which have no Reflex row.
+fn card(panel: &mut Panel, reading: Option<Reading>, reflex: Option<crate::reflex::Shown>) {
     panel.heading("GPU");
     let reading = reading.unwrap_or_default();
     let shown = |figure: Option<u32>| figure.map_or_else(|| String::from("-"), |n| n.to_string());
@@ -365,6 +369,12 @@ fn card(panel: &mut Panel, reading: Option<Reading>) {
         )
     };
     panel.row("CLOCK", clock);
+    if let Some(reflex) = reflex {
+        let sleep = reflex
+            .sleep_ms
+            .map_or_else(String::new, |ms| format!(" · {ms:.1} MS SLEEP"));
+        panel.row("REFLEX", value(reflex.standing.shown(), VALUE, &sleep));
+    }
     let heat = reading
         .celsius
         .map_or_else(dash, |celsius| value(&celsius.to_string(), VALUE, " C"));
@@ -1186,7 +1196,7 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
     };
     split(&mut panel, &second, figures, beside);
     panel.rank(RANKS[1]);
-    card(&mut panel, figures.card_state);
+    card(&mut panel, figures.card_state, figures.reflex);
     let told = &figures.told;
     if let Some(memory_told) = figures.memory {
         panel.rank(RANKS[0]);
@@ -1292,6 +1302,14 @@ mod tests {
             .unwrap()
     }
 
+    /// Whether `panel` has a row whose left reads `title`.
+    fn rows_named(panel: &Panel, title: &str) -> bool {
+        panel
+            .lines
+            .iter()
+            .any(|line| matches!(line, Row::Text { left, .. } if joined(left).ends_with(title)))
+    }
+
     /// A frame of 40 ms, 30 of them preparing: watch asks 12, flight waits
     /// 9, refreshes 6, 3 in none, fills 0.5, the rest under a tenth of a
     /// millisecond.
@@ -1365,6 +1383,7 @@ mod tests {
             screen: None,
             output: None,
             card_state: None,
+            reflex: None,
         }
     }
 
@@ -1703,14 +1722,17 @@ mod tests {
 
     /// The card's clocks, heat and power read as its driver told them: the
     /// graphics clock with the memory clock and the performance state dim
-    /// after it, the state left out where the driver gives none, the
-    /// degrees, the watts drawn of the limit, and what holds the clocks
-    /// down named in ember, NONE where nothing does; each row a dash where
-    /// the driver told nothing, as on cards not NVIDIA's.
+    /// after it, the state left out where the driver gives none, NVIDIA
+    /// Reflex's mode with its mean sleep dim after it, the mode alone with
+    /// no sleep, the degrees, the watts drawn of the limit, and what holds
+    /// the clocks down named in ember, NONE where nothing does; each row a
+    /// dash where the driver told nothing, as on cards not NVIDIA's, which
+    /// have no Reflex row.
     #[test]
     fn shows_the_card_clocks_heat_and_power() {
         let held = Figures {
             card_state: Some(scenes::card_state()),
+            reflex: Some(scenes::reflex()),
             ..figures()
         };
         let shown = panel(&held, &[]);
@@ -1725,6 +1747,11 @@ mod tests {
             (String::from("2130 MHZ · 12001 MHZ MEM · P0"), VALUE)
         );
         assert_eq!(right_of(&shown, "CLOCK")[1].colour, DIM);
+        assert_eq!(
+            read("REFLEX"),
+            (String::from("ON + BOOST · 0.4 MS SLEEP"), VALUE)
+        );
+        assert_eq!(right_of(&shown, "REFLEX")[1].colour, DIM);
         assert_eq!(read("TEMP"), (String::from("87 C"), VALUE));
         assert_eq!(read("POWER"), (String::from("115 W OF 115 W"), VALUE));
         assert_eq!(
@@ -1746,7 +1773,19 @@ mod tests {
         assert_eq!(right_of(&cool, "THROTTLED BY")[0].colour, VALUE);
         assert_eq!(joined(right_of(&cool, "POWER")), "115 W");
         assert_eq!(joined(right_of(&cool, "CLOCK")), "2130 MHZ · 12001 MHZ MEM");
+        let boost = panel(
+            &Figures {
+                reflex: Some(crate::reflex::Shown {
+                    standing: crate::reflex::Standing::Boost,
+                    sleep_ms: None,
+                }),
+                ..figures()
+            },
+            &[],
+        );
+        assert_eq!(joined(right_of(&boost, "REFLEX")), "BOOST");
         let blank = panel(&figures(), &[]);
+        assert!(!rows_named(&blank, "REFLEX"));
         for title in ["CLOCK", "TEMP", "POWER", "THROTTLED BY"] {
             assert_eq!(
                 (

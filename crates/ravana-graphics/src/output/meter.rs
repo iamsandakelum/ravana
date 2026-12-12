@@ -525,7 +525,8 @@ fn present_age() -> (f64, f64) {
 /// parts, handed to Ravana's panels too while one shows, then every other
 /// part's line, and parks the caption of `window` (an address; 0 for
 /// none). The frame line also gives the present age, as `present_age`
-/// takes it.
+/// takes it, and what NVIDIA Reflex comes to, whose own line follows the
+/// upscaler's.
 pub fn speak(second: &Second, window: usize) {
     let mut figures = FIGURES
         .lock()
@@ -559,6 +560,7 @@ pub fn speak(second: &Second, window: usize) {
         gpu_held = %card.held,
         present_age_ms = format_args!("{mean_ms:.1}"),
         present_age_max_ms = format_args!("{most_ms:.1}"),
+        reflex = crate::reflex::standing().name(),
         "frames presented"
     );
     tracing::info!(
@@ -614,6 +616,7 @@ pub fn speak(second: &Second, window: usize) {
     );
     crate::list::pending::tell_counts(second.presents);
     crate::upscale::line(second.presents);
+    crate::reflex::line();
     let speakers = SPEAKERS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

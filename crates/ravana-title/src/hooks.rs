@@ -10,6 +10,7 @@ mod camera;
 mod combined;
 mod constants;
 mod copy_back;
+mod frame_loop;
 mod game_settings;
 mod heap;
 mod interface;
@@ -44,6 +45,7 @@ pub use camera::{
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
 pub use copy_back::{CallSite, CopyBack, CopyBackCalls, CopyBackGlobals};
+pub use frame_loop::FrameLoop;
 pub use game_settings::{
     Choice, GameSetting, Group, Storage, Takes, check_settings, checked, offered,
 };
@@ -277,6 +279,8 @@ pub struct Hooks {
     pub interface_movies: InterfaceMovies,
     /// The unsubscribes of the game's registries of subscribers.
     pub unsubscribes: Unsubscribes,
+    /// The frame loop's tick and frame token post.
+    pub frame_loop: FrameLoop,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -396,6 +400,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     shape_globals: shape::SHAPE_GLOBALS_1_0_2_1,
     interface_movies: interface::INTERFACE_MOVIES_1_0_2_1,
     unsubscribes: subscriptions::UNSUBSCRIBES_1_0_2_1,
+    frame_loop: frame_loop::FRAME_LOOP_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
