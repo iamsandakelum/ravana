@@ -834,6 +834,9 @@ struct Wanted {
     sizes: Option<Arc<Sizes>>,
     /// The range it is compacted into, once a call did.
     compacted: Option<Arc<Range>>,
+    /// Whether Ravana compacts it on its own, which then hands the cache
+    /// its compaction ([`own_compacted`]).
+    own: bool,
     /// The frame it was last asked of the card at.
     asked: u64,
 }
@@ -842,9 +845,15 @@ struct Wanted {
 static WANTED: Mutex<Vec<Wanted>> = Mutex::new(Vec::new());
 
 /// Notes the bottom level of `key` built in `built`, whose build writes its
-/// compacted size into `compacted_size`, to be serialized at later calls;
-/// nothing where memory or the disk holds `key` already.
-pub(super) fn wanted(key: Key, built: &Arc<Range>, compacted_size: Arc<super::posted::Slot>) {
+/// compacted size into `compacted_size`, to be serialized at later calls,
+/// from the compaction Ravana makes on its own where `own`; nothing where
+/// memory or the disk holds `key` already.
+pub(super) fn wanted(
+    key: Key,
+    built: &Arc<Range>,
+    compacted_size: Arc<super::posted::Slot>,
+    own: bool,
+) {
     if memory(|memory| memory.blobs.contains_key(&key))
         || disk(|disk| disk.files.contains_key(&key))
     {
@@ -860,69 +869,118 @@ pub(super) fn wanted(key: Key, built: &Arc<Range>, compacted_size: Arc<super::po
         compacted_size,
         sizes: None,
         compacted: None,
+        own,
         asked: crate::frames_begun(),
     });
+}
+
+/// Hands the cache `range`, which Ravana compacts the bottom level built
+/// in `built` into on its own, for the cache to serialize it from there.
+pub(super) fn own_compacted(built: &Arc<Range>, range: &Arc<Range>) {
+    if !on() {
+        return;
+    }
+    let mut wanted = WANTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(one) = wanted
+        .iter_mut()
+        .find(|one| one.compacted.is_none() && std::ptr::eq(one.built.as_ptr(), Arc::as_ptr(built)))
+    {
+        one.compacted = Some(Arc::clone(range));
+        one.asked = crate::frames_begun();
+    }
 }
 
 /// What a call does for the structures waiting to be serialized.
 #[derive(Debug, Default)]
 struct Steps {
-    /// Those whose compacted size the card wrote: compacted, then their
-    /// serialized size asked.
-    compact: Vec<(Arc<Range>, Arc<Range>, Arc<Sizes>)>,
+    /// Those whose compacted size the card wrote, Ravana not compacting
+    /// them on its own: each built range compacted into a range of its own.
+    compact: Vec<(Arc<Range>, Arc<Range>)>,
+    /// Those compacted: their serialized size asked.
+    measure: Vec<(Arc<Range>, Arc<Sizes>)>,
     /// Those whose serialized size the card wrote: serialized.
     serialize: Vec<(Key, Arc<Range>, u64)>,
 }
 
+impl Steps {
+    /// How many structures it steps.
+    fn len(&self) -> usize {
+        self.measure.len() + self.serialize.len()
+    }
+}
+
 /// Takes at most [`A_CALL`] steps of the structures waiting to be
-/// serialized, letting go of those whose range went, that waited past
-/// [`PATIENCE`] frames or whose sizes pass [`MOST`], counted; ranges are
-/// taken on `host` for the compactions.
+/// serialized, letting go of those whose range went before they were
+/// compacted, that waited past [`PATIENCE`] frames or whose sizes pass
+/// [`MOST`], counted; ranges are taken on `host` for the compactions the
+/// cache makes itself.
 fn steps(host: &Host) -> Steps {
     let now = crate::frames_begun();
     let mut steps = Steps::default();
     let mut wanted = WANTED.lock().unwrap_or_else(PoisonError::into_inner);
     wanted.retain_mut(|one| {
-        if steps.compact.len() + steps.serialize.len() >= A_CALL {
+        if steps.len() >= A_CALL {
             return true;
         }
-        let Some(built) = one.built.upgrade() else {
-            return false;
-        };
-        if let (Some(compacted), Some(sizes)) = (&one.compacted, &one.sizes) {
-            let len = sizes.read();
-            if len == 0 {
-                return now.saturating_sub(one.asked) <= PATIENCE;
-            }
-            if len > MOST {
-                refused(Why::Large);
-                return false;
-            }
-            steps.serialize.push((one.key, Arc::clone(compacted), len));
-            return false;
+        let waiting = now.saturating_sub(one.asked) <= PATIENCE;
+        if let Some(compacted) = &one.compacted {
+            return measured(host, one, Arc::clone(compacted), &mut steps).unwrap_or(waiting);
+        }
+        if one.own || one.built.strong_count() == 0 {
+            return one.built.strong_count() > 0 && waiting;
         }
         let len = one.compacted_size.read();
         if len == 0 {
-            return now.saturating_sub(one.asked) <= PATIENCE;
+            return waiting;
         }
         if len > MOST {
             refused(Why::Large);
             return false;
         }
-        let (Some(range), Some(sizes)) = (
+        let (Some(built), Some(range)) = (
+            one.built.upgrade(),
             slabs::take(host, len.div_ceil(slabs::ALIGNMENT) * slabs::ALIGNMENT),
-            Sizes::made(host),
         ) else {
             refused(Why::Room);
             return false;
         };
         one.compacted = Some(Arc::clone(&range));
-        one.sizes = Some(Arc::clone(&sizes));
-        one.asked = now;
-        steps.compact.push((built, range, sizes));
-        true
+        steps.compact.push((built, Arc::clone(&range)));
+        measured(host, one, range, &mut steps).unwrap_or(true)
     });
     steps
+}
+
+/// The step of `one`, compacted into `compacted`, added to `steps`: its
+/// serialized size asked of the card where not yet, made on `host`, else
+/// its serialization once the card wrote that size. Whether `one` waits
+/// still; none while the card has not written the size asked.
+fn measured(
+    host: &Host,
+    one: &mut Wanted,
+    compacted: Arc<Range>,
+    steps: &mut Steps,
+) -> Option<bool> {
+    let Some(sizes) = &one.sizes else {
+        let Some(sizes) = Sizes::made(host) else {
+            refused(Why::Room);
+            return Some(false);
+        };
+        one.sizes = Some(Arc::clone(&sizes));
+        one.asked = crate::frames_begun();
+        steps.measure.push((compacted, sizes));
+        return Some(true);
+    };
+    let len = sizes.read();
+    if len == 0 {
+        return None;
+    }
+    if len > MOST {
+        refused(Why::Large);
+        return Some(false);
+    }
+    steps.serialize.push((one.key, compacted, len));
+    Some(false)
 }
 
 /// A structure being serialized into memory the processor reads, kept as
@@ -976,7 +1034,7 @@ pub(super) fn settle(host: &Host, list: &mut HostList) {
         return;
     }
     let steps = steps(host);
-    if steps.compact.is_empty() && steps.serialize.is_empty() {
+    if steps.len() == 0 {
         return;
     }
     let Some(newest) = list.newest().cloned() else {
@@ -985,7 +1043,7 @@ pub(super) fn settle(host: &Host, list: &mut HostList) {
     let list4: &ID3D12GraphicsCommandList4 = &newest;
     let wait = [crate::list::barrier::every_access()];
     unsafe { list4.ResourceBarrier(&wait) };
-    for (built, range, sizes) in &steps.compact {
+    for (built, range) in &steps.compact {
         unsafe {
             list4.CopyRaytracingAccelerationStructure(
                 range.gpu(),
@@ -996,22 +1054,21 @@ pub(super) fn settle(host: &Host, list: &mut HostList) {
         account(list, built.len());
         list.keep_alive(Arc::clone(built) as super::Kept);
         list.keep_alive(Arc::clone(range) as super::Kept);
-        list.keep_alive(Arc::clone(sizes) as super::Kept);
     }
     if !steps.compact.is_empty() {
         unsafe { list4.ResourceBarrier(&wait) };
-        for (_, range, sizes) in &steps.compact {
-            let asked = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: sizes.0.gpu,
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION,
-            };
-            unsafe {
-                list4.EmitRaytracingAccelerationStructurePostbuildInfo(
-                    &raw const asked,
-                    &[range.gpu()],
-                );
-            };
-        }
+    }
+    for (range, sizes) in &steps.measure {
+        let asked = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            DestBuffer: sizes.0.gpu,
+            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION,
+        };
+        unsafe {
+            list4
+                .EmitRaytracingAccelerationStructurePostbuildInfo(&raw const asked, &[range.gpu()]);
+        };
+        list.keep_alive(Arc::clone(range) as super::Kept);
+        list.keep_alive(Arc::clone(sizes) as super::Kept);
     }
     for (key, range, len) in steps.serialize {
         let Some(buffer) = factory::make(host, Kind::Shared, len).filter(|buffer| buffer.cpu != 0)

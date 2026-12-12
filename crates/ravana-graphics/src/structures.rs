@@ -1438,7 +1438,7 @@ fn put_placed(list: &mut HostList, placed: Vec<Placed>, rehydrate: bool) {
             cache::restored(*key);
         }
         if let (Some(key), Some(slot)) = (&one.kept, &one.compacted) {
-            cache::wanted(*key, &one.range, Arc::clone(slot));
+            cache::wanted(*key, &one.range, Arc::clone(slot), one.own);
         }
         let kind = if one.from.is_some() { UPDATES } else { counted };
         COUNTS[kind].fetch_add(1, Ordering::Relaxed);
@@ -2070,8 +2070,8 @@ impl Placed {
 /// there it traces what the title built last at that address, as on the
 /// console. A rehydrate the cache holds is restored into a range of its
 /// size in place of a build, and one it does not is kept once built, with
-/// its compacted size written for it (`cache`). None, refused, without
-/// room.
+/// its compacted size written for it, unless it takes updates (`cache`).
+/// None, refused, without room.
 fn placed(
     host: &Host,
     list: &mut HostList,
@@ -2153,7 +2153,7 @@ fn placed(
     let compacted = (built & ALLOW_COMPACTION != 0 && restore.is_none())
         .then(|| posted::take(host))
         .flatten();
-    let kept = key.filter(|_| compacted.is_some());
+    let kept = key.filter(|_| compacted.is_some() && flags & ALLOW_UPDATE == 0);
     Some(Placed {
         destination: job.destination,
         top,
@@ -2973,7 +2973,8 @@ fn own_ready(list: &HostList) -> Vec<(u64, Arc<Range>, u64)> {
 /// Records on `list` of `host` the compactions of Ravana's own whose sizes
 /// the card wrote: each bottom level copied compacted into a range of its
 /// compacted size, which its entry in the book then takes, so the top
-/// levels built after name it there; one built again while it was copied
+/// levels built after name it there, and which the cache serializes from
+/// where it keeps the level (`cache`); one built again while it was copied
 /// keeps its new range.
 fn compact_own(host: &Host, list: &mut HostList) {
     let ready = own_ready(list);
@@ -3009,6 +3010,7 @@ fn compact_own(host: &Host, list: &mut HostList) {
         list.add_structure_work(timing::learnt(cost::copy(built.len())), false);
         list.keep_alive(Arc::clone(&built) as Kept);
         list.keep_alive(Arc::clone(&range) as Kept);
+        cache::own_compacted(&built, &range);
         let stamp = stamps::next();
         stamped.push((range.slot(), stamp));
         if book::swap(list, at, &built, (range, stamp)) {
@@ -3272,7 +3274,8 @@ fn speak_peak() {
 /// lie in, the scratch made and kept and the title's blocks of structure
 /// memory;
 /// then the levels recorded with the top levels' counts and what the
-/// builds were given ([`speak_levels_and_given`]); then the card's sample
+/// builds were given ([`speak_levels_and_given`]); then the binds of the
+/// empty top level by why ([`top::speak_empty`]); then the card's sample
 /// of the addresses instances naming none named, sorted by why, and the
 /// bottom levels taken out as others were put over their bytes
 /// ([`speak_evictions`]).
@@ -3372,6 +3375,7 @@ fn speak(_frames: u64, long: bool) {
         "ray-tracing structures built on the host since the start"
     );
     speak_levels_and_given(&counts);
+    top::speak_empty();
     speak_whys();
     speak_evictions();
 }

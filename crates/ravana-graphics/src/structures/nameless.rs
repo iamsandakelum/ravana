@@ -231,12 +231,16 @@ pub(super) fn why(
     Why::Unput
 }
 
+/// Where [`WHYS`] keeps `why`.
+pub(super) fn place(why: Why) -> usize {
+    WHYS.iter()
+        .position(|&each| each == why)
+        .unwrap_or(WHYS.len() - 1)
+}
+
 /// Counts an instance naming `address` for `why`.
 pub(super) fn count(why: Why, address: u64) {
-    let place = WHYS
-        .iter()
-        .position(|&each| each == why)
-        .unwrap_or(WHYS.len() - 1);
+    let place = place(why);
     COUNTS[place].fetch_add(1, Ordering::Relaxed);
     LAST[place].store(address, Ordering::Relaxed);
 }

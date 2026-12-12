@@ -139,9 +139,15 @@ fn ran(host: &Host, mut list: HostList) {
 /// Records on a list of its own the rehydrate of the mesh at `destination`,
 /// as a call of the title's in a frame of its own, sends and runs it.
 fn rehydrated(host: &Host, destination: u64, mesh: (&[f32], &[u16])) {
+    rehydrated_as(host, rehydrate(destination, mesh), mesh);
+}
+
+/// Records on a list of its own the rehydrate `job` of `mesh`, as a call
+/// of the title's in a frame of its own, sends and runs it.
+fn rehydrated_as(host: &Host, job: Job, mesh: (&[f32], &[u16])) {
     crate::frame_begun();
     let mut list = HostList::fresh(host).unwrap();
-    called(host, &mut list, vec![rehydrate(destination, mesh)], true);
+    called(host, &mut list, vec![job], true);
     brought_up(host, mesh.0);
     brought_up(host, mesh.1);
     submitted(&mut list);
@@ -153,6 +159,19 @@ fn rehydrated(host: &Host, destination: u64, mesh: (&[f32], &[u16])) {
 fn settled(host: &Host, times: u32) {
     for _ in 0..times {
         let mut list = HostList::fresh(host).unwrap();
+        super::settle(host, &mut list);
+        submitted(&mut list);
+        ran(host, list);
+    }
+}
+
+/// Runs the compactions Ravana makes on its own and the cache's steps on
+/// a list of their own `times` times, as calls do, each sent and run
+/// before the next.
+fn settled_own(host: &Host, times: u32) {
+    for _ in 0..times {
+        let mut list = HostList::fresh(host).unwrap();
+        super::super::compact_own(host, &mut list);
         super::settle(host, &mut list);
         submitted(&mut list);
         ran(host, list);
@@ -283,6 +302,57 @@ fn a_restored_bottom_level_traces_as_the_one_built_on_the_card() {
     };
     let met = first.iter().filter(|hit| hit[1] != u32::MAX).count();
     assert!(met > usize::try_from(RAYS * RAYS / 2).unwrap_or(0), "{met}");
+    assert_eq!(first, second);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: a rehydrate that does not ask to be compacted, which
+/// Ravana compacts on its own, is noted to be serialized from that
+/// compaction and is, and the same mesh rehydrated again is restored and
+/// traces as the one built.
+#[test]
+fn a_level_compacted_on_ravanas_own_is_kept_from_its_compaction_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let _using = Using::begin();
+    super::super::OWN_TESTED.set(true);
+    let (vertices, indices) = grid(15);
+    let (built, restored) = (0x7C40_0000_0000_u64, 0x7C40_0010_0000_u64);
+    let unasked = |destination| Job {
+        flags: 0,
+        ..rehydrate(destination, (&vertices, &indices))
+    };
+    let key = super::key_of(&unasked(0)).unwrap();
+    let own = super::super::COUNTS[super::super::OWN_COMPACTED].load(Ordering::Relaxed);
+    let before = [count(SERIALIZED), count(RESTORED)];
+    rehydrated_as(host, unasked(built), (&vertices, &indices));
+    assert!(
+        super::WANTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|one| one.key == key && one.own)
+    );
+    settled_own(host, 2);
+    assert!(super::super::COUNTS[super::super::OWN_COMPACTED].load(Ordering::Relaxed) > own);
+    assert_eq!(count(SERIALIZED), before[0] + 1);
+    assert!(super::memory(|memory| memory.blobs.contains_key(&key)));
+    rehydrated_as(host, unasked(restored), (&vertices, &indices));
+    assert_eq!(count(RESTORED), before[1] + 1);
+    super::super::OWN_TESTED.set(false);
+    let (Some(first), Some(second)) = (
+        traced(host, (0x7C40_0020_0000, built)),
+        traced(host, (0x7C40_0030_0000, restored)),
+    ) else {
+        return;
+    };
     assert_eq!(first, second);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }

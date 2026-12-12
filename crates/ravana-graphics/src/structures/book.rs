@@ -259,6 +259,21 @@ pub(super) fn get(list: &HostList, at: u64) -> Option<Structure> {
     }
 }
 
+/// Whether `list`'s own changes took out the structure at title address
+/// `at`, so the work it records next finds none there.
+pub(super) fn ended_on(list: &HostList, at: u64) -> bool {
+    matches!(list.structures().view.get(&at), Some(None))
+}
+
+/// Whether a top level put at title address `at` waits on a list not sent
+/// yet.
+pub(super) fn waiting(at: u64) -> bool {
+    UNSENT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&at)
+}
+
 /// Whether the work recorded next on `list` finds title address `at` among
 /// the list's own changes, not in the book.
 pub(super) fn own(list: &HostList, at: u64) -> bool {
