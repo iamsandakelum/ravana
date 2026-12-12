@@ -1008,6 +1008,78 @@ fn a_copy_whose_source_waits_on_another_list_builds_it_again_on_the_card() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// On the card, with the card past its memory target and host structures'
+/// own memory with room, as after a load fills the card with textures: a
+/// bottom level held for memory, named by a top level that finds it
+/// unbuilt, goes at the next frame's call past the target, counted, and
+/// the top level that call builds finds it. With
+/// `RAVANA_RT_NAMED_PAST_TARGET=0` it stays waiting while the card stays
+/// past its target, and the top level finds nothing.
+#[test]
+fn a_held_bottom_level_top_levels_name_goes_past_the_cards_target_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let found = |base: u64| {
+        let (bottom, top) = (base, base + 0x10_0000);
+        super::OVER_TARGET_TESTED.set(true);
+        crate::frame_begun();
+        let mut held = HostList::fresh(host).unwrap();
+        let built = job(bottom, 0, 0, Inputs::Bottom(vec![triangles]));
+        super::called(host, &mut held, vec![built], false);
+        let waiting = super::budget::waits_within(bottom, bottom + 1);
+        submitted(&mut held);
+        ran(host, held);
+        let instances = [instance(bottom)];
+        brought_up(
+            host,
+            instances.as_ptr().expose_provenance(),
+            size_of_val(&instances),
+        );
+        let missed = super::instances::missed().0;
+        let mut tops = HostList::fresh(host).unwrap();
+        recorded(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
+        ran(host, tops);
+        let named = super::instances::missed().0.wrapping_sub(missed);
+        crate::frame_begun();
+        let past = super::budget::memory_figures()[3];
+        let missed = super::instances::missed().0;
+        let mut next = HostList::fresh(host).unwrap();
+        super::called(
+            host,
+            &mut next,
+            vec![job(top, 0, 0, laid(&instances))],
+            false,
+        );
+        submitted(&mut next);
+        ran(host, next);
+        super::OVER_TARGET_TESTED.set(false);
+        super::budget::forget(bottom, bottom + 1);
+        (
+            waiting,
+            named,
+            super::budget::memory_figures()[3] - past,
+            super::instances::missed().0.wrapping_sub(missed),
+            at(bottom).is_some(),
+        )
+    };
+    assert_eq!(found(0x7D70_0000_0000), (true, 1, 1, 0, true));
+    super::budget::NAMED_HELD_TESTED.set(true);
+    let held = found(0x7D70_1000_0000);
+    super::budget::NAMED_HELD_TESTED.set(false);
+    assert_eq!(held, (true, 1, 0, 1, false));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// On the card: a top level the title calls before it gives back the
 /// memory of the bottom level its instance names, its list sent after the
 /// give-back, finds that bottom level, which ends once the list is sent.
