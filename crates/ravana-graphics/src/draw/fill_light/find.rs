@@ -3,8 +3,10 @@
 //! the program writes at its place, or for the reflections the first
 //! R11G11B10 image of the program's own views. The depth is the one it
 //! reads at its place unless that view shows a stencil plane; else, for the
-//! diffuse resolve, the first depth among its own views of the image's
-//! size. For the reflections it is the depth their pre-pass read, kept
+//! diffuse resolve and the gather before it, the first depth among its own
+//! views of the image's size. The title address of the texture a view
+//! shows tells the gather's image from the light the resolve reads as its
+//! own frame's. For the reflections it is the depth their pre-pass read, kept
 //! lately at twice the image's size, before any view their program is
 //! given, as the view at their depth's place may show no surface where the
 //! picture does; then that view, then the first 32-bit depth among their
@@ -49,6 +51,7 @@ use crate::list::state::Root;
 use crate::object::Object;
 use crate::resource::copies::{Ask, copy_of};
 use crate::resource::formats::pc_format;
+use crate::resource::objects::{Resource, is_resource};
 use crate::resource::placed::placed_texture;
 use crate::resource::tokens;
 
@@ -109,6 +112,20 @@ pub const DIFFUSE_LIGHT: Place = Place {
     dword: 176,
 };
 
+/// Where the diffuse resolve reads the light the gather wrote this frame,
+/// the light it blends with its own of the frames before.
+pub const GATHERED: Place = Place {
+    slot: 1,
+    dword: 120,
+};
+
+/// Where the gather writes the diffuse light it gathers from the screen
+/// probes, in R9G9B9E5 as 32-bit integers.
+pub const GATHER_LIGHT: Place = Place {
+    slot: 1,
+    dword: 120,
+};
+
 /// Where it reads the picture's depth.
 pub const DIFFUSE_DEPTH: Place = Place {
     slot: 0,
@@ -155,6 +172,7 @@ pub const CAMERA_BYTES: u64 = 52;
 pub const fn light_place(program: Program) -> Option<Place> {
     match program {
         Program::Diffuse => Some(DIFFUSE_LIGHT),
+        Program::Gather => Some(GATHER_LIGHT),
         Program::Emitted => Some(EMITTED_LIGHT),
         Program::Haze => Some(HAZE_LIGHT),
         Program::Reflections => Some(REFLECTED_LIGHT),
@@ -320,12 +338,13 @@ pub fn twice(depth: &Shape, image: &Shape) -> bool {
 }
 
 /// Whether the image and depth found suit the passes after `program`: the
-/// diffuse light's format for the resolve and R11G11B10 for the rest; a
+/// diffuse light's format for the resolve and the gather and R11G11B10 for
+/// the rest; a
 /// volume for the haze pass and the particles' light alone; the depth the
 /// image's size, or for the reflections a 32-bit depth or float from the
 /// image's size to four times its width.
 pub fn suits(program: Program, image: &Shape, depth: &Shape) -> bool {
-    let format = if program == Program::Diffuse {
+    let format = if matches!(program, Program::Diffuse | Program::Gather) {
         DIFFUSE_FORMAT
     } else {
         PACKED_FORMAT
@@ -381,6 +400,24 @@ pub fn raw_bytes(view: &TitleView) -> Option<u64> {
     };
     let buffer = BufferView::of(&words, false);
     buffer.raw.then(|| u64::from(buffer.count) * 4)
+}
+
+/// The title address the texture `view` shows starts at: a resource
+/// object's memory, or a placed view's own address; none for any other
+/// view, a token's or one at no address.
+pub fn shown_address(view: &TitleView) -> Option<u64> {
+    let address = match view {
+        TitleView::Resource { resource, .. } | TitleView::Unordered { resource, .. } => {
+            if !is_resource(*resource) {
+                return None;
+            }
+            let object = std::ptr::with_exposed_provenance::<c_void>(*resource);
+            unsafe { Object::<Resource>::state(object) }.address()
+        }
+        TitleView::Placed { view: placed, .. } => placed_address(placed),
+        _ => return None,
+    };
+    (address != 0 && !tokens::is_token(address)).then_some(address)
 }
 
 /// The title texture `view` shows, and whether through unordered access: a
@@ -526,6 +563,15 @@ impl<'a> Tables<'a> {
         Some(Hit { place, shape })
     }
 
+    /// The title address of the texture the view at `place` shows, where
+    /// the program reads a descriptor there, as [`shown_address`] gives it.
+    pub fn address_at(&self, place: Place) -> Option<u64> {
+        if !self.declares_any(place) {
+            return None;
+        }
+        shown_address(&self.view(place)?)
+    }
+
     /// Whether the view at `place` reads only a stencil plane.
     fn stencil_at(&self, place: Place) -> bool {
         self.view(place).is_some_and(|view| stencil_plane(&view))
@@ -666,7 +712,7 @@ impl<'a> Tables<'a> {
         match program {
             Program::Emitted | Program::Haze | Program::Particles => None,
             Program::PrePass => self.picture_depth().map(Depth::View),
-            Program::Diffuse => self
+            Program::Diffuse | Program::Gather => self
                 .usual_depth(program, DIFFUSE_DEPTH)
                 .or_else(|| {
                     let size = image.map(|shape| (shape.width, shape.height));
@@ -709,7 +755,7 @@ impl<'a> Tables<'a> {
         let image = self.image(program);
         let depth = match program {
             Program::Emitted | Program::Haze | Program::Particles => image.map(Depth::View),
-            Program::Diffuse | Program::Reflections | Program::PrePass => {
+            Program::Diffuse | Program::Gather | Program::Reflections | Program::PrePass => {
                 self.depth(program, image, (kept, first))
             }
         };

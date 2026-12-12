@@ -46,7 +46,7 @@ use super::find::{
     Depth, Hit, PACKED_FORMAT, REFLECTED_DEPTH, Shape, kept_shape, reflections_depth,
 };
 use super::passes::{
-    GAME_LENS, GRID, GRID_BYTES, Passes, Step, constants, kept_bytes, record, steps,
+    GAME_LENS, GRID, GRID_BYTES, Passes, Step, constants, kept_bytes, record, steps, trimmed,
 };
 use super::scenes::{buffer, described, open_list, read_back, run, texture};
 use super::{
@@ -56,10 +56,10 @@ use super::{
 use crate::host::Host;
 
 /// The picture's depth, in texels across and down.
-const PICTURE: [u32; 2] = [640, 360];
+pub(super) const PICTURE: [u32; 2] = [640, 360];
 
 /// The light surfaces send out and the reflections, half the picture's size.
-const HALF: [u32; 2] = [320, 180];
+pub(super) const HALF: [u32; 2] = [320, 180];
 
 /// What the game's misses leave in the reflections: the sky's light.
 const MISSED: f32 = 20.0;
@@ -68,7 +68,7 @@ const MISSED: f32 = 20.0;
 const ROOM: f32 = 0.05;
 
 /// How high the eye stands over the floor, in metres.
-const EYE_HEIGHT: f32 = 1.6;
+pub(super) const EYE_HEIGHT: f32 = 1.6;
 
 /// The byte the room's level starts at in the tiles: past every tile's
 /// light, the slow mean, every tile's point, 25 marks a tile, the slow mean
@@ -103,17 +103,17 @@ const DIFFUSE: u32 = 7;
 const SLOTS: u32 = 8;
 
 /// `value`, a small whole number, as a float.
-fn whole(value: u32) -> f32 {
+pub(super) fn whole(value: u32) -> f32 {
     f32::from(u16::try_from(value).unwrap())
 }
 
 /// The dot product of `a` and `b`.
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(super) fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// `a` and `b` times `scale` added.
-fn along(a: [f32; 3], b: [f32; 3], scale: f32) -> [f32; 3] {
+pub(super) fn along(a: [f32; 3], b: [f32; 3], scale: f32) -> [f32; 3] {
     [
         a[0] + b[0] * scale,
         a[1] + b[1] * scale,
@@ -122,36 +122,36 @@ fn along(a: [f32; 3], b: [f32; 3], scale: f32) -> [f32; 3] {
 }
 
 /// `a` less `b`.
-fn less(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(super) fn less(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     along(a, b, -1.0)
 }
 
 /// The luminance of `light`.
-fn luminance(light: [f32; 3]) -> f32 {
+pub(super) fn luminance(light: [f32; 3]) -> f32 {
     0.2126 * light[0] + 0.7152 * light[1] + 0.0722 * light[2]
 }
 
 /// A box of a room: its lowest and highest corners in metres, x right, y
 /// up and z ahead of an eye with no yaw, and the light it sends out.
 #[derive(Debug, Clone, Copy)]
-struct Block {
+pub(super) struct Block {
     /// The lowest corner.
-    low: [f32; 3],
+    pub(super) low: [f32; 3],
     /// The highest corner.
-    high: [f32; 3],
+    pub(super) high: [f32; 3],
     /// The light it sends out.
-    light: f32,
+    pub(super) light: f32,
 }
 
 /// A box from `low` to `high` sending out `light`.
-const fn block(low: [f32; 3], high: [f32; 3], light: f32) -> Block {
+pub(super) const fn block(low: [f32; 3], high: [f32; 3], light: f32) -> Block {
     Block { low, high, light }
 }
 
 /// A flat pane of glass `height` metres up, over x and z between its
 /// corners.
 #[derive(Debug, Clone, Copy)]
-struct Pane {
+pub(super) struct Pane {
     /// Its height.
     height: f32,
     /// Its lowest x and z.
@@ -163,19 +163,19 @@ struct Pane {
 /// A room: its boxes, the light of the sky where a ray meets none, and its
 /// panes of glass, which the opaque depth does not hold.
 #[derive(Debug, Clone)]
-struct Room {
+pub(super) struct Room {
     /// The boxes.
-    blocks: Vec<Block>,
+    pub(super) blocks: Vec<Block>,
     /// The sky's light.
-    sky: f32,
+    pub(super) sky: f32,
     /// The panes.
-    panes: Vec<Pane>,
+    pub(super) panes: Vec<Pane>,
 }
 
 impl Room {
     /// The nearest box the ray from `from` along `way` meets, at what
     /// multiple of `way` and with its light.
-    fn hit(&self, from: [f32; 3], way: [f32; 3]) -> Option<(f32, f32)> {
+    pub(super) fn hit(&self, from: [f32; 3], way: [f32; 3]) -> Option<(f32, f32)> {
         self.nearest(from, way).map(|(away, sent, _)| (away, sent))
     }
 
@@ -229,21 +229,21 @@ impl Room {
 /// radians, and how far its picture is moved, in texels of the picture,
 /// as the game moves it from frame to frame.
 #[derive(Debug, Clone, Copy)]
-struct Eye {
+pub(super) struct Eye {
     /// Where it stands.
-    at: [f32; 3],
+    pub(super) at: [f32; 3],
     /// Its yaw to the left.
-    yaw: f32,
+    pub(super) yaw: f32,
     /// Its pitch down.
-    pitch: f32,
+    pub(super) pitch: f32,
     /// How far its picture is moved right and down.
-    jitter: [f32; 2],
+    pub(super) jitter: [f32; 2],
 }
 
 impl Eye {
     /// An eye at `at`, turned `yaw` degrees to the left and `pitch`
     /// degrees down, its picture not moved.
-    fn new(at: [f32; 3], yaw: f32, pitch: f32) -> Self {
+    pub(super) fn new(at: [f32; 3], yaw: f32, pitch: f32) -> Self {
         Self {
             at,
             yaw: yaw.to_radians(),
@@ -253,7 +253,7 @@ impl Eye {
     }
 
     /// Its right, up and ahead in the world.
-    fn axes(self) -> [[f32; 3]; 3] {
+    pub(super) fn axes(self) -> [[f32; 3]; 3] {
         let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
         let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
         [
@@ -264,7 +264,7 @@ impl Eye {
     }
 
     /// The tangents of half its field of view across and down.
-    fn spread() -> [f32; 2] {
+    pub(super) fn spread() -> [f32; 2] {
         let height = GAME_LENS.half_height;
         [height * whole(PICTURE[0]) / whole(PICTURE[1]), height]
     }
@@ -272,7 +272,7 @@ impl Eye {
     /// The ray through the middle of `texel` of an image of `size`, the
     /// picture moved by the eye's jitter, its part ahead one long, so the
     /// multiple a box is met at is its depth.
-    fn ray(self, texel: [u32; 2], size: [u32; 2]) -> [f32; 3] {
+    pub(super) fn ray(self, texel: [u32; 2], size: [u32; 2]) -> [f32; 3] {
         let [right, up, ahead] = self.axes();
         let [across, down] = Self::spread();
         let [moved_x, moved_y] = [
@@ -286,7 +286,7 @@ impl Eye {
 
     /// Where `point` lies in an image of `size`, in texels; none behind
     /// the eye or off the image.
-    fn seen(self, point: [f32; 3], size: [u32; 2]) -> Option<[u32; 2]> {
+    pub(super) fn seen(self, point: [f32; 3], size: [u32; 2]) -> Option<[u32; 2]> {
         let [right, up, ahead] = self.axes();
         let [across, down] = Self::spread();
         let apart = less(point, self.at);
@@ -342,7 +342,7 @@ impl Eye {
 /// What `room` shows from `eye` in an image of `size`: at each texel, row
 /// by row, the depth stored, reversed about the game's near plane and 0 for
 /// the sky, and the light sent out.
-fn drawn(room: &Room, eye: Eye, size: [u32; 2]) -> (Vec<f32>, Vec<f32>) {
+pub(super) fn drawn(room: &Room, eye: Eye, size: [u32; 2]) -> (Vec<f32>, Vec<f32>) {
     let mut depth = Vec::new();
     let mut light = Vec::new();
     for y in 0..size[1] {
@@ -889,9 +889,9 @@ impl Seen {
     }
 
     /// The card's time on `host` for each pass after the keeper and after
-    /// the diffuse resolve with `settings` over `passes`, each timed alone
-    /// by the card's clock: the median in microseconds over `runs` lists of
-    /// `frames` frames each.
+    /// the gather or, with the gather left, the diffuse resolve with
+    /// `settings` over `passes`, each timed alone by the card's clock: the
+    /// median in microseconds over `runs` lists of `frames` frames each.
     fn timed(
         &self,
         host: &Host,
@@ -916,17 +916,29 @@ impl Seen {
             ..kept
         };
         let mut planned = Vec::new();
-        for (program, targets) in [(Program::Emitted, kept), (Program::Diffuse, lifted)] {
+        let lifting = if settings.gather {
+            Program::Gather
+        } else {
+            Program::Diffuse
+        };
+        for (program, targets) in [(Program::Emitted, kept), (lifting, lifted)] {
             let Ok((share, even)) = plan(program, settings, true) else {
                 continue;
             };
-            let given = constants((share, even), &targets, settings, (GAME_LENS, OPAQUE_LAYER));
+            let settings = settings.for_program(program);
+            let given = constants(
+                (share, even),
+                &targets,
+                &settings,
+                (GAME_LENS, OPAQUE_LAYER),
+            );
             let alone = even > 0.0 || share <= 0.0;
-            for chosen in steps(
+            let chosen = steps(
                 program,
                 &targets,
-                (alone, filled_by(settings, OPAQUE_LAYER)),
-            ) {
+                (alone, filled_by(&settings, OPAQUE_LAYER)),
+            );
+            for chosen in trimmed(chosen, (false, settings.splits())) {
                 planned.push((targets, given, chosen));
             }
         }
@@ -1061,6 +1073,11 @@ fn asking(gloss: Gloss) -> Settings {
         sky_steady: true,
         cover: true,
         hold_settle: true,
+        gather: true,
+        smooth: true,
+        thin: true,
+        open: true,
+        split: true,
     }
 }
 
@@ -1090,7 +1107,7 @@ fn around_point(light: &[[f32; 3]], (eye, size): (Eye, [u32; 2]), point: [f32; 3
 }
 
 /// The card's host, the test holding the card, or none without a card.
-fn card() -> Option<(&'static Host, std::sync::MutexGuard<'static, ()>)> {
+pub(super) fn card() -> Option<(&'static Host, std::sync::MutexGuard<'static, ()>)> {
     let turn = crate::tests::host::CARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -2362,10 +2379,18 @@ fn the_level_follows_a_cut() {
 /// ahead and 45 degrees right, and the ceiling and walls just under the
 /// picture's top are kept in the memory; pitched 10 degrees down, the
 /// ceiling above the picture, with a dark estimate the floor's diffuse
-/// light is held down as under any roof, with the memory asked or not: no
-/// share of the sky floors it, so the sky the top row shows keeps none of
-/// the game's light on it.
+/// light is held down as under any roof, with the memory asked or not, the
+/// game's light held everywhere (`RAVANA_AMBIENT_OPEN=0`): no share of the
+/// sky floors it, so the sky the top row shows keeps none of the game's
+/// light on it. Held only under a ceiling, covered places off as they are
+/// unless asked, the floor is held as well with the memory, which saw the
+/// ceiling over it; without the memory nothing tells a ceiling over it, and
+/// what it keeps is told.
 #[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "the floor's light without the memory is told"
+)]
 fn the_memory_keeps_the_sky_above_the_picture_honest() {
     let Some((host, _turn)) = card() else {
         return;
@@ -2374,10 +2399,12 @@ fn the_memory_keeps_the_sky_above_the_picture_honest() {
     let level = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 0.0);
     let down = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 10.0);
     let points = floor_points(&[3.5, 4.0, 4.5], &[-1.0, 0.0, 1.0]);
-    let floor = |seen_asked: bool| {
+    let floor = |seen_asked: bool, open: bool| {
         let passes = Passes::new(host).unwrap();
         let settings = Settings {
             sky_seen: seen_asked,
+            open,
+            cover: !open,
             ..asking(Gloss::UNSET)
         };
         for yaw in [45.0, 0.0, -45.0] {
@@ -2398,10 +2425,17 @@ fn the_memory_keeps_the_sky_above_the_picture_honest() {
             .sum();
         total / whole(u32::try_from(points.len()).unwrap())
     };
-    let remembered = floor(true);
+    let remembered = floor(true, false);
     assert!(remembered <= 0.1, "with the memory: {remembered}");
-    let top_row = floor(false);
+    let top_row = floor(false, false);
     assert!(top_row <= 0.1, "without the memory: {top_row}");
+    let remembered_open = floor(true, true);
+    assert!(
+        remembered_open <= 0.1,
+        "with the memory, held only under a ceiling: {remembered_open}"
+    );
+    let unknown = floor(false, true);
+    println!("without the memory, held only under a ceiling: {unknown}");
 }
 
 /// The rooms the sky's tests judge give enough texels each way: the glass
@@ -2520,9 +2554,11 @@ fn a_wall_beside_a_figure_keeps_its_reflections() {
 
 /// The halo, scene 3: in the shaded lot the pillar's face, which sees no
 /// sky, sits at the lift's ceiling over the game's light, four times the
-/// estimate; 0.12 to 0.2 metres beside the leaning figure it keeps at least
-/// 0.9 of the face 1.5 metres from it with the game's cones, the figure's
-/// own shade left to them, and at most 0.88 shaded in the creases.
+/// estimate, with that ceiling held in the open too
+/// (`RAVANA_AMBIENT_OPEN=0`); 0.12 to 0.2 metres beside the leaning figure
+/// it keeps at least 0.9 of the face 1.5 metres from it with the game's
+/// cones, the figure's own shade left to them, and at most 0.88 shaded in
+/// the creases.
 #[test]
 fn a_wall_beside_a_figure_keeps_its_diffuse_light() {
     let Some((host, _turn)) = card() else {
@@ -2536,6 +2572,7 @@ fn a_wall_beside_a_figure_keeps_its_diffuse_light() {
         let seen = Seen::new(host, (&shaded_lot(0.04, 0.04), eye), 1.0, 0.5);
         let settings = Settings {
             game_cones: cones,
+            open: false,
             ..asking(Gloss::UNSET)
         };
         let light = seen.lifted(host, &passes, &settings, 20);
@@ -2580,7 +2617,7 @@ fn poles() -> Room {
 
 /// The `index`th of Halton's points in `base`, counted from the one after
 /// 0, as the game's jitter steps through them.
-fn halton(index: u32, base: u32) -> f32 {
+pub(super) fn halton(index: u32, base: u32) -> f32 {
     let mut left = index + 1;
     let mut part = 1.0;
     let mut point = 0.0;
@@ -2731,7 +2768,10 @@ fn the_sky_share_holds_still_under_the_jitter() {
 
 /// The card's time for each pass over the porch, the shaded lot, the poles
 /// and the hall, without the steady share and the covered places, with
-/// the steady share, and with both: a bench, its times printed.
+/// the steady share, and with both, the lift after the resolve and the
+/// grid spread a thread a point as before; then as the switches stand, the
+/// gather lifted, the grid spread split and the open places asked for: a
+/// bench, its times printed.
 #[test]
 #[ignore = "bench: cargo test -p ravana-graphics the_passes_take_their_time -- --ignored --nocapture"]
 #[expect(clippy::print_stdout, reason = "the times are the bench's record")]
@@ -2756,11 +2796,31 @@ fn the_passes_take_their_time_on_the_card() {
     ];
     for (name, room, eye) in &scenes {
         let seen = Seen::new(host, (room, *eye), 2.0, 1.0);
-        for (sky_steady, cover) in [(false, false), (true, false), (true, true)] {
+        let before = Settings {
+            gather: false,
+            smooth: false,
+            thin: false,
+            open: false,
+            split: false,
+            ..asking(Gloss::UNSET)
+        };
+        let now = Settings {
+            cover: false,
+            ..asking(Gloss::UNSET)
+        };
+        let unmarched = Settings { open: false, ..now };
+        let ways = [
+            (false, false, before),
+            (true, false, before),
+            (true, true, before),
+            (true, false, unmarched),
+            (true, false, now),
+        ];
+        for (sky_steady, cover, way) in ways {
             let settings = Settings {
                 sky_steady,
                 cover,
-                ..asking(Gloss::UNSET)
+                ..way
             };
             seen.settle(host, &passes, &settings, 4);
             let times = seen.timed(host, (&passes, &settings), (9, 8));
@@ -2770,9 +2830,11 @@ fn the_passes_take_their_time_on_the_card() {
                 .collect();
             let on = |asked: bool| if asked { "on" } else { "off" };
             println!(
-                "{name}, steady share {}, covered places {}: {} us",
+                "{name}, steady share {}, covered places {}, gather lifted {}, open places {}: {} us",
                 on(sky_steady),
                 on(cover),
+                on(settings.gather),
+                on(settings.open),
                 told.join(", ")
             );
         }
@@ -2783,7 +2845,7 @@ fn the_passes_take_their_time_on_the_card() {
 /// stone up to 12 metres ahead, the porch floor beyond it in shade, a
 /// building's front wall 20 metres ahead and 6 high, and a canopy 3 metres
 /// up over the porch from 12 metres ahead to the wall.
-fn porch() -> Room {
+pub(super) fn porch() -> Room {
     Room {
         blocks: vec![
             block([-40.0, -0.1, -10.0], [40.0, 0.0, 12.0], 1.0),
@@ -2935,9 +2997,10 @@ fn night_street(lamp: f32) -> Room {
 /// The light on the wall beside the night street's lamp through 48 frames
 /// of the game's jitter, 16 of Halton's points three times, the lamp
 /// sending out 20 for 4 frames after 0.02 for 4, the game's own light flat
-/// at 8, with the settled hold or without as `settled` says: in each frame
-/// the mean luminance around four points of the wall below and beside the
-/// lamp.
+/// at 8 and held under four times the estimate in the open too
+/// (`RAVANA_AMBIENT_OPEN=0`), with the settled hold or without as
+/// `settled` says: in each frame the mean luminance around four points of
+/// the wall below and beside the lamp.
 fn flashing(host: &Host, settled: bool) -> Vec<f32> {
     let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 0.0);
     let wall = [
@@ -2949,6 +3012,7 @@ fn flashing(host: &Host, settled: bool) -> Vec<f32> {
     let passes = Passes::new(host).unwrap();
     let settings = Settings {
         hold_settle: settled,
+        open: false,
         ..asking(Gloss::UNSET)
     };
     (0..48_u32)
