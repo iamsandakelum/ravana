@@ -94,6 +94,7 @@ mod cache;
 pub(crate) mod chunks;
 mod cost;
 mod decode;
+mod evict;
 mod frozen;
 mod homes;
 mod instances;
@@ -508,7 +509,15 @@ struct Structure {
     stamp: u32,
     /// The number of the title's call that put it (`order`); 0 for none.
     born: u64,
+    /// What builds a bottom level again at its address once it was let go
+    /// for room and is named again (`evict`); none for a top level.
+    rebuild: Option<Arc<Rebuild>>,
 }
+
+/// A bottom level's job as its last build or copy asked it at its own
+/// address, and whether it was a rehydrate: what builds it again once let
+/// go for room (`evict`).
+pub(super) type Rebuild = (Job, bool);
 
 /// Builds, updates, rehydrates, copies, top levels whose instances the
 /// processor read, calls on no list of Ravana's, geometries whose indices
@@ -795,6 +804,7 @@ fn ended_released((start, end): (u64, u64), number: u64) {
         }
     }
     drop(book);
+    evict::forget(start, end, number);
     nameless::ended(&ended);
     COUNTS[ENDED_WITH_STREAMED]
         .fetch_add(u64::try_from(ended.len()).unwrap_or(0), Ordering::Relaxed);
@@ -854,6 +864,7 @@ fn ended_in_order(given: &order::Given) {
         }
     }
     drop(book);
+    evict::forget(memory, end, given.number);
     if !given.held && ended.first() == Some(&memory) {
         order::count(order::LATE);
     }
@@ -875,7 +886,9 @@ fn ended_at_call(memory: u64, told: Told) {
             .remove(&memory),
         Told::Unknown => given_block(memory),
     };
-    budget::forget(memory, memory.saturating_add(block.unwrap_or(1)));
+    let end = memory.saturating_add(block.unwrap_or(1));
+    budget::forget(memory, end);
+    evict::forget(memory, end, u64::MAX);
     let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let ended: Vec<u64> = match block {
         Some(size) => book
@@ -984,13 +997,15 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
 /// when `rehydrate`, gives the card, as [`build`] tells: the quarantined
 /// refused, the rest split by the frame's budget, the bottom levels it
 /// gave from those waiting noted until the list is sent (`book`). The pool
-/// of triangle copies first gives back the memory past its pieces, at most
-/// once a second (`positions`).
+/// of triangle copies first gives back the memory past its pieces, and the
+/// bottom levels no top level named lately go while host structures press
+/// on the card, each at most once a second (`positions`, `evict`).
 fn called(host: &Host, current: &mut HostList, jobs: Vec<Job>, rehydrate: bool) {
     if record::on() {
         record::builds(current.number(), &jobs, rehydrate);
     }
     positions::trim(host);
+    evict::run();
     let (quarantined, jobs): (Vec<Job>, Vec<Job>) = jobs
         .into_iter()
         .partition(|job| timing::quarantined(job.destination));
@@ -1071,6 +1086,16 @@ impl budget::Ways for Calling<'_> {
 
     fn own_room(&self, bytes: u64) -> bool {
         own_room_for(bytes)
+    }
+
+    fn revived(&self, wanted: &[u64]) -> Vec<budget::Held> {
+        let held = evict::revived(wanted);
+        for (job, rehydrate, _) in &held {
+            if *rehydrate {
+                cache::prepare(job);
+            }
+        }
+        held
     }
 }
 
@@ -2228,6 +2253,9 @@ struct Placed {
     restore: Option<(cache::Key, Arc<cache::Blob>, u64)>,
     /// The key it is kept under once built (`cache`).
     kept: Option<cache::Key>,
+    /// What builds it again once let go for room (`evict`); none for a top
+    /// level.
+    rebuild: Option<Arc<Rebuild>>,
 }
 
 impl Placed {
@@ -2289,6 +2317,7 @@ impl Placed {
             compacted: self.compacted.clone(),
             stamp: self.stamp.0,
             born: 0,
+            rebuild: self.rebuild.clone(),
         }
     }
 }
@@ -2383,12 +2412,7 @@ fn placed(
     if roomy {
         homes::set(job.destination, &range, copy.as_ref());
     }
-    let making = top.then(|| instances::Making {
-        source: made.source,
-        count: made.instances,
-        into: made.instances_at,
-        array: copy.as_deref().and_then(positions::gpu),
-    });
+    let making = top.then(|| making_of(made, copy.as_deref()));
     let compacted = (built & ALLOW_COMPACTION != 0 && restore.is_none())
         .then(|| posted::take(host))
         .flatten();
@@ -2416,7 +2440,19 @@ fn placed(
         stamp: stamp.map_or_else(|| (stamps::next(), true), |stamp| (stamp, false)),
         restore: restore.map(|(key, blob)| (key, blob, 0)),
         kept,
+        rebuild: (!top).then(|| Arc::new((job.clone(), rehydrate))),
     })
+}
+
+/// The instances a top level made ready as `made` makes on the card, its
+/// instance array in `array` where it has one.
+fn making_of(made: &Ready, array: Option<&positions::Piece>) -> instances::Making {
+    instances::Making {
+        source: made.source,
+        count: made.instances,
+        into: made.instances_at,
+        array: array.and_then(positions::gpu),
+    }
 }
 
 /// What the cache gives a build (`cache`).
@@ -3297,6 +3333,13 @@ fn record_copy(
     {
         record_given(host, list, vec![(&job, frozen.as_ref())], rehydrate);
         COUNTS[SOURCES_AGAIN_BUILT].fetch_add(1, Ordering::Relaxed);
+    } else if book::get(list, from).is_none()
+        && let Some((job, rehydrate, _)) = evict::revived(&[from]).pop()
+    {
+        if rehydrate {
+            cache::prepare(&job);
+        }
+        record_given(host, list, vec![(&job, None)], rehydrate);
     }
     let Some(newest) = list.newest().cloned() else {
         return;
@@ -3370,6 +3413,7 @@ fn record_copy(
         to,
         Structure {
             span: span.unwrap_or(source.span),
+            rebuild: retargeted(source.rebuild.as_deref(), (to, span.unwrap_or(source.span))),
             range,
             copy,
             compacted: kept,
@@ -3378,6 +3422,21 @@ fn record_copy(
         },
         read,
     );
+}
+
+/// `rebuild`, a bottom level's at its own address, as it builds a copy of
+/// it at title address `to` spanning `span` bytes; none for none.
+fn retargeted(rebuild: Option<&Rebuild>, (to, span): (u64, u64)) -> Option<Arc<Rebuild>> {
+    rebuild.map(|(job, rehydrate)| {
+        Arc::new((
+            Job {
+                destination: to,
+                span,
+                ..job.clone()
+            },
+            *rehydrate,
+        ))
+    })
 }
 
 /// Counts `why` a structure at title address `destination` was not
@@ -3470,18 +3529,25 @@ fn speak_levels_and_given(counts: &[u64; 25]) {
 
 /// Tells, of `counts` as [`COUNTS`] holds them, the structures ended since
 /// the start as the streamed memory they lay in was released
-/// ([`released`]), those built or copied in the title's arena spanning the
+/// ([`released`]); the bottom levels let go as no top level named them, the
+/// MiB they took, those built again as named and those let go now
+/// (`evict`); those built or copied in the title's arena spanning the
 /// range it handed out and of them those whose range was smaller than the
 /// size told for their shape ([`spanned`]), and the MiB the pool of
 /// triangle copies gave back (`positions`).
 fn speak_ends_and_spans(counts: &[u64; 25]) {
+    let ([let_go, let_go_bytes, built_again], remembered) = evict::figures();
     tracing::info!(
         target: "d3d12",
         ended_with_streamed = counts[ENDED_WITH_STREAMED],
+        unnamed_let_go = let_go,
+        unnamed_let_go_mib = let_go_bytes >> 20,
+        unnamed_built_again = built_again,
+        unnamed_away = remembered,
         arena_spans = ARENA_SPANNED[0].load(Ordering::Relaxed),
         arena_spans_smaller = ARENA_SPANNED[1].load(Ordering::Relaxed),
         copies_trimmed_mib = positions::trimmed() >> 20,
-        "host structures since the start: those ended with the streamed memory they lay in, those spanning the range the game's arena handed out and of them those whose range was smaller than the size told for their shape, and the MiB the pool of triangle copies gave back"
+        "host structures since the start: those ended with the streamed memory they lay in; the bottom levels let go as no top level named them while host structures pressed on the card, the MiB they took, those built again as named and those let go now; those spanning the range the game's arena handed out and of them those whose range was smaller than the size told for their shape; and the MiB the pool of triangle copies gave back"
     );
 }
 

@@ -312,6 +312,11 @@ pub(super) trait Ways {
     /// Whether `bytes` more of host structures' memory stay within their
     /// own share of the card's target, whatever the card's use.
     fn own_room(&self, bytes: u64) -> bool;
+
+    /// The builds again of the bottom levels let go for room at the
+    /// addresses `wanted`, which top levels named and found no structure at
+    /// (`evict`).
+    fn revived(&self, wanted: &[u64]) -> Vec<Held>;
 }
 
 /// The builds waiting and what the frame gave.
@@ -361,7 +366,10 @@ impl Queue {
     }
 
     /// What a call at `frame` asking `jobs`, rehydrates when `rehydrate`,
-    /// gives the card under `caps`, weighed and kept in the `ways` given:
+    /// gives the card under `caps`, weighed and kept in the `ways` given,
+    /// the bottom levels let go for room that top levels named since the
+    /// last frame waiting first as they are read where `caps` asks
+    /// ([`Ways::revived`]):
     /// the builds waiting that now fit, oldest first, each held with its
     /// inputs as they were at its call where they were kept, then this
     /// call's jobs that fit, its top levels, counted, and refused jobs
@@ -388,6 +396,10 @@ impl Queue {
                 self.wanted = ways.named_since(&mut self.seen);
                 self.wanted.sort_unstable();
                 self.wanted.dedup();
+                let since = frame.saturating_sub(AGED);
+                for held in ways.revived(&self.wanted) {
+                    self.waiting.push_front((held, since));
+                }
             }
         }
         self.given.roll(frame);
@@ -717,6 +729,10 @@ mod tests {
 
         fn own_room(&self, _: u64) -> bool {
             self.own
+        }
+
+        fn revived(&self, _: &[u64]) -> Vec<Held> {
+            Vec::new()
         }
     }
 

@@ -614,6 +614,7 @@ fn put_in(book: &mut BTreeMap<u64, Structure>, at: u64, structure: Structure) {
     }
     if !structure.top {
         nameless::put(at);
+        super::evict::forget(at, at.saturating_add(1), u64::MAX);
     }
     let replaced = book.insert(at, structure);
     if replaced.as_ref().and_then(instances::shown) != shown {

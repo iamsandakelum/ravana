@@ -1151,6 +1151,129 @@ fn bottom_levels_side_by_side_in_the_arena_stand_on_the_card() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// The mark of the slot of the range the bottom level at title address
+/// `at` lies in: the frame a top level last named it, or that it was made.
+fn mark_of(at: u64) -> Option<u32> {
+    let slot = BOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&at)?
+        .range
+        .slot();
+    super::stamps::marked(slot)
+}
+
+/// Records and runs on `host` a top level at title address `top` whose one
+/// instance names the bottom level at `bottom`.
+fn named_by(host: &crate::host::Host, top: u64, bottom: u64) {
+    let instances = [instance(bottom)];
+    brought_up(
+        host,
+        instances.as_ptr().expose_provenance(),
+        size_of_val(&instances),
+    );
+    let mut tops = HostList::fresh(host).unwrap();
+    recorded(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
+    ran(host, tops);
+}
+
+/// On the card: a bottom level's mark is the frame it was made at until a
+/// top level names it, then the frame that top level was recorded at; one
+/// no top level names keeps the frame it was made at.
+#[test]
+fn instances_mark_the_bottom_levels_they_name_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let (named, unnamed, top) = (0x7B50_0000_0000_u64, 0x7B50_0000_1000, 0x7B50_0010_0000);
+    crate::frame_begun();
+    let made = super::stamps::mark_now();
+    let mut list = HostList::fresh(host).unwrap();
+    let jobs = [named, unnamed].map(|at| job(at, 0, 0, Inputs::Bottom(vec![triangles])));
+    recorded(host, &mut list, &jobs, false);
+    ran(host, list);
+    for _ in 0..5 {
+        crate::frame_begun();
+    }
+    let recording = super::stamps::mark_now();
+    named_by(host, top, named);
+    assert_eq!(
+        (mark_of(named), mark_of(unnamed)),
+        (Some(recording), Some(made))
+    );
+    assert_ne!(made, recording);
+    for address in [named, unnamed, top] {
+        given_back(address);
+    }
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: asked to let go of room, a bottom level no top level named
+/// for the frames asked goes and one named lately stays, counted; a top
+/// level naming the one let go names nothing, and at the next frame's call
+/// it is built again first, counted, and found. Not asked, as with
+/// `RAVANA_RT_EVICT_UNNAMED=0`, every one stays.
+#[test]
+fn unnamed_bottom_levels_go_for_room_and_come_back_named_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let (kept, gone) = (0x7B50_0100_0000_u64, 0x7B50_0100_1000);
+    let (first_top, second_top) = (0x7B50_0110_0000_u64, 0x7B50_0120_0000);
+    super::budget::forget(0, u64::MAX);
+    crate::frame_begun();
+    let mut list = HostList::fresh(host).unwrap();
+    let jobs = [kept, gone].map(|at| job(at, 0, 0, Inputs::Bottom(vec![triangles])));
+    recorded(host, &mut list, &jobs, false);
+    ran(host, list);
+    for _ in 0..5 {
+        crate::frame_begun();
+    }
+    named_by(host, first_top, kept);
+    crate::frame_begun();
+    super::evict::run();
+    assert!(at(kept).is_some() && at(gone).is_some());
+    let ([let_go, _, again], _) = super::evict::figures();
+    super::evict::TESTED.set(Some((u64::MAX, 3)));
+    super::evict::run();
+    super::evict::TESTED.set(None);
+    assert_eq!((at(kept).is_some(), at(gone).is_some()), (true, false));
+    assert!(super::evict::figures().0[0] > let_go);
+    let missed = super::instances::missed().0;
+    named_by(host, second_top, gone);
+    assert_eq!(super::instances::missed().0.wrapping_sub(missed), 1);
+    crate::frame_begun();
+    let mut call = HostList::fresh(host).unwrap();
+    super::called(host, &mut call, Vec::new(), false);
+    submitted(&mut call);
+    ran(host, call);
+    assert!(at(gone).is_some());
+    assert!(super::evict::figures().0[2] > again);
+    for address in [kept, gone, first_top, second_top] {
+        given_back(address);
+    }
+    super::budget::forget(0, u64::MAX);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// On the card: a copy the title calls before it gives back its source's
 /// memory, recorded and sent after the give-back, as the list threads and
 /// the submission line run behind the title, still copies the source,

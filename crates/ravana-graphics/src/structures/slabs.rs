@@ -206,6 +206,11 @@ pub(super) fn bytes() -> u64 {
 /// The bytes of the ranges taken and not given back, read without a lock.
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 
+/// The bytes of the ranges taken and not given back, read without a lock.
+pub(super) fn taken() -> u64 {
+    TAKEN.load(Ordering::Relaxed)
+}
+
 /// The bytes of the buffers of structures no range takes, read without
 /// their locks.
 pub(super) fn spare() -> u64 {
