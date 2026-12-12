@@ -12,10 +12,13 @@
 //! card finds written there names, or the pool's array of no instances,
 //! and the pool. Binds made from the book while a top level put at their
 //! address waits on a list not sent yet are counted, and of those the
-//! binds of another range than that one lies in.
+//! binds of another range than that one lies in. Binds of the empty top
+//! level are counted by why the view's address held no top level, the
+//! first of each why said with its address.
 
+use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
@@ -28,7 +31,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::Interface;
 
 use super::slabs::{self, Range};
-use super::{Kept, book, on};
+use super::{Kept, book, nameless, on};
 use crate::host::Host;
 use crate::list::host::HostList;
 
@@ -53,6 +56,26 @@ const BEHIND: usize = 2;
 
 /// Where it counts those of another range than one such lies in.
 const STALE: usize = 3;
+
+/// Binds of the empty top level since the start by why: no address, the
+/// list's own work took out what stood there, a top level put there waits
+/// on a list not sent yet, then the reasons of `nameless` in their order.
+pub(super) static EMPTY_WHYS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+
+/// The last address bound empty for each why of [`EMPTY_WHYS`].
+static EMPTY_LAST: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+
+/// Where [`EMPTY_WHYS`] counts binds with no address.
+pub(super) const UNNAMED: usize = 0;
+
+/// Where it counts those whose structure the list's own work took out.
+const ENDED_ON_LIST: usize = 1;
+
+/// Where it counts those whose top level waits on a list not sent yet.
+const WAITING: usize = 2;
+
+/// Where the reasons of `nameless` start.
+pub(super) const NAMELESS: usize = 3;
 
 /// The card address of the top level a lifted program's structure view
 /// names, for a dispatch recorded on `list` of `host`: the host top level
@@ -81,12 +104,72 @@ pub(super) fn bound_on(host: &Host, list: &mut HostList, address: Option<u64>) -
     } else {
         let empty = EMPTY.get_or_init(|| made_empty(host)).as_ref()?;
         BINDS[EMPTY_BINDS].fetch_add(1, Ordering::Relaxed);
+        empty_bind(list, address);
         empty.gpu()
     };
     if let Some(address) = address {
         behind(list, address, gpu);
     }
     Some(gpu)
+}
+
+/// Counts a bind of the empty top level for the view's title address
+/// `address` on `list` by why none was there ([`EMPTY_WHYS`]), the first
+/// of each why said with its address.
+fn empty_bind(list: &HostList, address: Option<u64>) {
+    let place = match address {
+        None => UNNAMED,
+        Some(at) if book::ended_on(list, at) => ENDED_ON_LIST,
+        Some(at) if book::waiting(at) => WAITING,
+        Some(at) => {
+            let book = super::BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+            let blocks = super::BLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+            NAMELESS + nameless::place(nameless::why(&book, &blocks, at))
+        }
+    };
+    let at = address.unwrap_or(0);
+    EMPTY_LAST[place].store(at, Ordering::Relaxed);
+    if EMPTY_WHYS[place].fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(target: "d3d12", why = EMPTY_NAMES[place], address = format_args!("{at:#x}"), "a lifted program's structure view first bound the empty top level for this why");
+    }
+}
+
+/// The names of [`EMPTY_WHYS`]' places.
+const EMPTY_NAMES: [&str; 13] = [
+    "unnamed",
+    "ended_on_list",
+    "waiting",
+    "zero",
+    "top",
+    "bottom",
+    "inside",
+    "ended",
+    "evicted",
+    "refused",
+    "unbuilt",
+    "unput",
+    "other",
+];
+
+/// Tells, once any bind found no top level, the binds of the empty top
+/// level since the start by why, with the last address of each.
+pub(super) fn speak_empty() {
+    let counts = EMPTY_WHYS
+        .each_ref()
+        .map(|count| count.load(Ordering::Relaxed));
+    if counts.iter().all(|&count| count == 0) {
+        return;
+    }
+    let last = EMPTY_LAST
+        .each_ref()
+        .map(|last| last.load(Ordering::Relaxed));
+    let mut told = String::new();
+    for ((name, count), at) in EMPTY_NAMES.iter().zip(counts).zip(last) {
+        if count > 0 {
+            let _ = write!(told, " {name}={count} last_{name}={at:#x}");
+        }
+    }
+    tracing::info!(target: "d3d12", whys = format_args!("{}", told.trim_start()), "binds of the empty top level since the start by why: no address, taken out by the list's own work, a top level there waiting on a list not sent, else as instances naming none are sorted");
 }
 
 /// Counts a bind of the top level at card address `gpu` for title address

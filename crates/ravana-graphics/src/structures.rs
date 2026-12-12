@@ -75,10 +75,13 @@
 //! the processor reads a geometry's indices naming a vertex past its count
 //! and the copy on the card holds the vertices to the furthest, it is built
 //! with them, counted and the first said. Geometries of boxes are not built: their structure is not,
-//! counted.
+//! counted. A rehydrate whose inputs the cache holds serialized is
+//! restored by a copy in place of its build, and one it does not is kept
+//! once built, unless `RAVANA_RT_CACHE=0` (`cache`).
 
 pub(crate) mod book;
 mod budget;
+mod cache;
 pub(crate) mod chunks;
 mod cost;
 mod decode;
@@ -117,6 +120,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
@@ -834,6 +838,11 @@ fn called(host: &Host, current: &mut HostList, jobs: Vec<Job>, rehydrate: bool) 
     for job in &quarantined {
         refuse(current, job.destination, Refusal::Quarantined);
     }
+    if rehydrate {
+        for job in &jobs {
+            cache::prepare(job);
+        }
+    }
     let (earlier, now, costly) = budget::split(
         (jobs, rehydrate),
         &mut Calling {
@@ -874,6 +883,9 @@ struct Calling<'a> {
 
 impl budget::Ways for Calling<'_> {
     fn weigh(&self, job: &Job) -> (u64, bool) {
+        if let Some(bytes) = cache::restorable(job) {
+            return (timing::learnt(cost::copy(bytes)), false);
+        }
         let refit = job.flags & UPDATE != 0
             && job.source != 0
             && book::get(self.list, job.source).is_some_and(|standing| {
@@ -1280,11 +1292,13 @@ type Given<'a> = (&'a Job, Option<&'a frozen::Frozen>);
 
 /// Records the `jobs` given on `list` of `host`, rehydrates when
 /// `rehydrate`: first the compactions of Ravana's own whose sizes the card
-/// wrote, then the bottom levels, then the top levels, which may name
+/// wrote and the cache's steps (`cache`), then the bottom levels, then the
+/// top levels, which may name
 /// them, each cut where one job would meet another's work in place
 /// ([`apart`]).
 fn record_given(host: &Host, list: &mut HostList, jobs: Vec<Given<'_>>, rehydrate: bool) {
     compact_own(host, list);
+    cache::settle(host, list);
     let (tops, bottoms): (Vec<Given<'_>>, Vec<Given<'_>>) = jobs
         .into_iter()
         .partition(|(job, _)| matches!(job.inputs, Ok(Inputs::Top(_))));
@@ -1353,13 +1367,14 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[Given<'_>], rehydrate:
     let table = standing_table(host, list, &mut ready);
     let upload = uploaded(host, list, &mut ready);
     let written = written(host, list, &mut ready);
-    let placed: Vec<Placed> = ready
+    let mut placed: Vec<Placed> = ready
         .iter()
         .filter_map(|(job, made)| placed(host, list, (device, job, made), rehydrate))
         .collect();
+    let restoring = restore_uploads(host, list, &mut placed);
     let (cuts, scratch_bytes) = cut_level(&placed);
-    let scratch = (scratch_bytes > 0)
-        .then(|| slabs::scratch(host, scratch_bytes))
+    let scratch = (!placed.is_empty())
+        .then(|| slabs::scratch(host, scratch_bytes.max(slabs::ALIGNMENT)))
         .flatten();
     let Some(scratch) = scratch else {
         for one in &placed {
@@ -1369,7 +1384,7 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[Given<'_>], rehydrate:
             slabs::scratch_back(buffer);
         }
         let tables = table.map(|table| table.upload().clone());
-        for upload in upload.into_iter().chain(tables) {
+        for upload in upload.into_iter().chain(tables).chain(restoring) {
             factory::give_back(upload);
         }
         return;
@@ -1406,8 +1421,25 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[Given<'_>], rehydrate:
     if let Some(upload) = upload {
         list.hold_pooled(upload);
     }
+    for upload in restoring {
+        list.hold_pooled(upload);
+    }
+    put_placed(list, placed, rehydrate);
+}
+
+/// Puts on `list` the builds `placed`, rehydrates when `rehydrate`, each
+/// counted and kept until the list's reset with what it holds, a bottom
+/// level Ravana compacts on its own noted, and what the cache restored or
+/// keeps noted (`cache`).
+fn put_placed(list: &mut HostList, placed: Vec<Placed>, rehydrate: bool) {
     let counted = if rehydrate { REHYDRATES } else { BUILDS };
     for one in placed {
+        if let Some((key, _, _)) = &one.restore {
+            cache::restored(*key);
+        }
+        if let (Some(key), Some(slot)) = (&one.kept, &one.compacted) {
+            cache::wanted(*key, &one.range, Arc::clone(slot), one.own);
+        }
         let kind = if one.from.is_some() { UPDATES } else { counted };
         COUNTS[kind].fetch_add(1, Ordering::Relaxed);
         if one.top {
@@ -1434,6 +1466,38 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[Given<'_>], rehydrate:
                 .push((one.destination, Arc::downgrade(&one.range)));
         }
     }
+}
+
+/// Writes into upload memory on `host` the serialized structures the
+/// builds `placed` restore, each on 256 bytes as a deserializing copy reads
+/// it, its card address given to its build; one with no upload memory is
+/// refused on `list` and taken out, counted. The upload memory, which the
+/// list holds until its reset.
+fn restore_uploads(host: &Host, list: &mut HostList, placed: &mut Vec<Placed>) -> Vec<Buffer> {
+    let mut uploads = Vec::new();
+    placed.retain_mut(|one| {
+        let Some((_, blob, from)) = &mut one.restore else {
+            return true;
+        };
+        let Some(upload) = factory::upload(host, blob.len() + slabs::ALIGNMENT) else {
+            cache::refused(cache::Why::Room);
+            refuse(list, one.destination, Refusal::NoMemory);
+            return false;
+        };
+        let start = upload.gpu.next_multiple_of(slabs::ALIGNMENT);
+        let Ok(offset) = usize::try_from(start - upload.gpu) else {
+            return false;
+        };
+        let bytes = blob.bytes();
+        unsafe {
+            std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu + offset)
+                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        };
+        *from = start;
+        uploads.push(upload);
+        true
+    });
+    uploads
 }
 
 /// The `jobs` given made ready on `list` of `host`, each refused told
@@ -1669,6 +1733,16 @@ fn scratch_of(sizes: &[(u64, u64)], cuts: &[std::ops::Range<usize>], costed: boo
 /// `scratch`, its compacted size written as it ends where it is built to
 /// be compacted.
 fn record_build(newest: &ID3D12GraphicsCommandList4, one: &Placed, scratch: u64) {
+    if let Some((_, _, from)) = &one.restore {
+        unsafe {
+            newest.CopyRaytracingAccelerationStructure(
+                one.range.gpu(),
+                *from,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE,
+            );
+        };
+        return;
+    }
     let description = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
         DestAccelerationStructureData: one.range.gpu(),
         Inputs: one.inputs,
@@ -1909,6 +1983,12 @@ struct Placed {
     /// done the build: an update in place keeps its source's stamp, its
     /// range holding a structure the card can read before it and after.
     stamp: (u32, bool),
+    /// The serialized structure restored in place of its build, by its
+    /// key, and the card address of its bytes in upload memory once
+    /// written there (`cache`).
+    restore: Option<(cache::Key, Arc<cache::Blob>, u64)>,
+    /// The key it is kept under once built (`cache`).
+    kept: Option<cache::Key>,
 }
 
 impl Placed {
@@ -1918,6 +1998,9 @@ impl Placed {
     fn cost(&self) -> u64 {
         if self.top {
             return cost::top(u64::from(self.count));
+        }
+        if let Some((_, blob, _)) = &self.restore {
+            return cost::copy(blob.len());
         }
         let triangles = self
             .geometries
@@ -1985,7 +2068,10 @@ impl Placed {
 /// range as it is recorded, which may be before the list building it
 /// again is sent, and the card runs that dispatch after the build, so
 /// there it traces what the title built last at that address, as on the
-/// console. None, refused, without room.
+/// console. A rehydrate the cache holds is restored into a range of its
+/// size in place of a build, and one it does not is kept once built, with
+/// its compacted size written for it, unless it takes updates (`cache`).
+/// None, refused, without room.
 fn placed(
     host: &Host,
     list: &mut HostList,
@@ -1994,9 +2080,11 @@ fn placed(
 ) -> Option<Placed> {
     let top = made.top;
     let flags = crate::rays::host_flags(job.flags) & !UPDATE;
+    let Cached { restore, key } = cached(job, made, (top, rehydrate));
     let own = !top
         && (rehydrate || job.flags & UPDATE == 0)
         && flags & (ALLOW_UPDATE | ALLOW_COMPACTION) == 0
+        && restore.is_none()
         && own_compaction();
     let built = if own { flags | ALLOW_COMPACTION } else { flags };
     let count = if top {
@@ -2019,7 +2107,7 @@ fn placed(
     }
     let alike = top && standing.is_none() && over_alike(list, job.destination, flags, shape);
     let in_place = standing.is_some() && job.source == job.destination;
-    let kept = standing
+    let stamp = standing
         .as_ref()
         .filter(|_| in_place)
         .map(|&(_, stamp)| stamp);
@@ -2040,9 +2128,15 @@ fn placed(
         let range = match &over {
             Some((range, _)) => Arc::clone(range),
             None if roomy => room(host, list, job.destination, top_bytes(device, &inputs))?,
-            None => room(host, list, job.destination, info.ResultDataMaxSizeInBytes)?,
+            None => room(
+                host,
+                list,
+                job.destination,
+                built_len(&info, restore.as_ref()),
+            )?,
         };
-        (range, None, info.ScratchDataSizeInBytes)
+        let scratch = restore.as_ref().map_or(info.ScratchDataSizeInBytes, |_| 0);
+        (range, None, scratch)
     };
     let copy = over
         .and_then(|(_, array)| array)
@@ -2056,9 +2150,10 @@ fn placed(
         into: made.instances_at,
         array: copy.as_deref().and_then(positions::gpu),
     });
-    let compacted = (built & ALLOW_COMPACTION != 0)
+    let compacted = (built & ALLOW_COMPACTION != 0 && restore.is_none())
         .then(|| posted::take(host))
         .flatten();
+    let kept = key.filter(|_| compacted.is_some() && flags & ALLOW_UPDATE == 0);
     Some(Placed {
         destination: job.destination,
         top,
@@ -2079,8 +2174,61 @@ fn placed(
         copy,
         compacted,
         own,
-        stamp: kept.map_or_else(|| (stamps::next(), true), |stamp| (stamp, false)),
+        stamp: stamp.map_or_else(|| (stamps::next(), true), |stamp| (stamp, false)),
+        restore: restore.map(|(key, blob)| (key, blob, 0)),
+        kept,
     })
+}
+
+/// What the cache gives a build (`cache`).
+struct Cached {
+    /// The structure it restores in place of the build, by its key.
+    restore: Option<(cache::Key, Arc<cache::Blob>)>,
+    /// The key the build is kept under where it restores none.
+    key: Option<cache::Key>,
+}
+
+/// What the cache gives the build of `job`, made ready as `made`, a top
+/// level and a rehydrate as `kinds` says: a rehydrate's key read at its
+/// call, the structure it holds restored where it may stand for the build
+/// ([`cache::usable`]), else the key the build is kept under; nothing for
+/// a geometry built with more vertices than its count.
+fn cached(job: &Job, made: &Ready, (top, rehydrate): (bool, bool)) -> Cached {
+    let Some((key, blob)) = (!top && rehydrate).then(|| cache::taken(job)).flatten() else {
+        return Cached {
+            restore: None,
+            key: None,
+        };
+    };
+    let widened = widened(job, made);
+    let restore = blob
+        .filter(|blob| cache::usable(blob, widened))
+        .map(|blob| (key, blob));
+    let key = (restore.is_none() && !widened).then_some(key);
+    Cached { restore, key }
+}
+
+/// The bytes a bottom level placed takes: those the card asks in `info`
+/// for a build, the structure's own for one `restore` restores.
+fn built_len(
+    info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    restore: Option<&(cache::Key, Arc<cache::Blob>)>,
+) -> u64 {
+    restore.map_or(info.ResultDataMaxSizeInBytes, |(_, blob)| blob.restored())
+}
+
+/// Whether a geometry of the bottom level `job`, made ready as `made`, is
+/// built with more vertices than its count, as its indices name them.
+fn widened(job: &Job, made: &Ready) -> bool {
+    let Ok(Inputs::Bottom(geometries)) = &job.inputs else {
+        return false;
+    };
+    geometries
+        .iter()
+        .zip(&made.geometries)
+        .any(|(triangles, described)| {
+            unsafe { described.Anonymous.Triangles }.VertexCount > triangles.vertices
+        })
 }
 
 /// The range and the instance array a top level built whole at title
@@ -2825,7 +2973,8 @@ fn own_ready(list: &HostList) -> Vec<(u64, Arc<Range>, u64)> {
 /// Records on `list` of `host` the compactions of Ravana's own whose sizes
 /// the card wrote: each bottom level copied compacted into a range of its
 /// compacted size, which its entry in the book then takes, so the top
-/// levels built after name it there; one built again while it was copied
+/// levels built after name it there, and which the cache serializes from
+/// where it keeps the level (`cache`); one built again while it was copied
 /// keeps its new range.
 fn compact_own(host: &Host, list: &mut HostList) {
     let ready = own_ready(list);
@@ -2861,6 +3010,7 @@ fn compact_own(host: &Host, list: &mut HostList) {
         list.add_structure_work(timing::learnt(cost::copy(built.len())), false);
         list.keep_alive(Arc::clone(&built) as Kept);
         list.keep_alive(Arc::clone(&range) as Kept);
+        cache::own_compacted(&built, &range);
         let stamp = stamps::next();
         stamped.push((range.slot(), stamp));
         if book::swap(list, at, &built, (range, stamp)) {
@@ -3104,7 +3254,10 @@ fn speak_peak() {
 /// address of a block holding more ([`first_range`]), the give-backs that
 /// waited for calls before them, those that ended a structure the book did
 /// not hold at their call, those that went past a call left open, and the
-/// bottom levels dropped as put after a newer one (`order`), the
+/// bottom levels dropped as put after a newer one (`order`), the bottom
+/// levels the cache restored, serialized, wrote and read, the milliseconds
+/// it spent reading keys, those it refused by why and its bytes on disk
+/// and in memory (`cache`), the
 /// compactions with the bytes they took the ranges from and to and those
 /// made as clones for want of a compacted
 /// size, the compactions of Ravana's own with their bytes, those not
@@ -3121,7 +3274,8 @@ fn speak_peak() {
 /// lie in, the scratch made and kept and the title's blocks of structure
 /// memory;
 /// then the levels recorded with the top levels' counts and what the
-/// builds were given ([`speak_levels_and_given`]); then the card's sample
+/// builds were given ([`speak_levels_and_given`]); then the binds of the
+/// empty top level by why ([`top::speak_empty`]); then the card's sample
 /// of the addresses instances naming none named, sorted by why, and the
 /// bottom levels taken out as others were put over their bytes
 /// ([`speak_evictions`]).
@@ -3136,17 +3290,14 @@ fn speak(_frames: u64, long: bool) {
         .map(|count| count.load(Ordering::Relaxed));
     let (nameless, _) = instances::missed();
     let (learnt_thousandths, slow_chunks, quarantined, stuck_chunks) = timing::figures();
-    let (standing, blocks_bytes) = {
-        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
-        let blocks = BLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
-        nameless::sort_sampled(&book, &blocks);
-        (book.len(), blocks.values().sum::<u64>())
-    };
+    let (standing, blocks_bytes) = standing();
     let (scratch, scratch_kept) = (slabs::scratch_made(), slabs::scratch_kept());
     let (buffers, bytes) = slabs::figures();
     let (pool, copied) = positions::figures();
     let [bound_built, bound_empty, bound_behind, bound_stale] = binds();
     let [waited, late, forced, dropped] = order::figures();
+    let ([restored, serialized, written, read, keying], refusals, on_disk, in_memory) =
+        cache::figures();
     tracing::info!(
         target: "d3d12",
         builds = counts[BUILDS],
@@ -3168,6 +3319,19 @@ fn speak(_frames: u64, long: bool) {
         given_back_late = late,
         given_back_forced = forced,
         puts_dropped = dropped,
+        cache_restored = restored,
+        cache_serialized = serialized,
+        cache_written = written,
+        cache_read = read,
+        cache_key_ms = keying,
+        cache_refused_driver = refusals[0],
+        cache_refused_damaged = refusals[1],
+        cache_refused_unreadable = refusals[2],
+        cache_refused_widened = refusals[3],
+        cache_refused_large = refusals[4],
+        cache_refused_room = refusals[5],
+        cache_disk_mib = on_disk >> 20,
+        cache_memory_mib = in_memory >> 20,
         compacted = counts[COMPACTED],
         compacted_from_mib = counts[COMPACTED_FROM] >> 20,
         compacted_to_mib = counts[COMPACTED_TO] >> 20,
@@ -3211,8 +3375,19 @@ fn speak(_frames: u64, long: bool) {
         "ray-tracing structures built on the host since the start"
     );
     speak_levels_and_given(&counts);
+    top::speak_empty();
     speak_whys();
     speak_evictions();
+}
+
+/// The structures standing in the book and the bytes of the title's
+/// blocks they read, the card's sample of nameless addresses sorted
+/// against both first.
+fn standing() -> (usize, u64) {
+    let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let blocks = BLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    nameless::sort_sampled(&book, &blocks);
+    (book.len(), blocks.values().sum::<u64>())
 }
 
 /// Tells, once any was sorted, the card's sample of the addresses

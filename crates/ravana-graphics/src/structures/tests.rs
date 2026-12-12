@@ -1277,8 +1277,9 @@ fn an_arenas_first_range_given_back_before_its_build_is_sent_ends_alone_on_the_c
 
 /// On the card: a lifted program's structure view binds the host top
 /// level built at its title address, which the binding list keeps alive,
-/// and an address with no top level, or none, binds the empty top level,
-/// built once and the same each time; each bind counted.
+/// and an address with no top level, a bottom level's or none binds the
+/// empty top level, built once and the same each time; each bind counted,
+/// those of the empty one by why.
 #[test]
 fn top_levels_bind_on_the_card() {
     let _turn = crate::tests::host::CARD
@@ -1321,12 +1322,23 @@ fn top_levels_bind_on_the_card() {
         super::top::bound_on(host, &mut binding, Some(top)),
         Some(top_gpu)
     );
+    let why = |place: usize| super::top::EMPTY_WHYS[place].load(Ordering::Relaxed);
+    let bottom_why = super::top::NAMELESS + super::nameless::place(Why::Late);
+    let whys_before = [why(super::top::UNNAMED), why(bottom_why)];
     let empty = super::top::bound_on(host, &mut binding, Some(0x7D00_0000)).unwrap();
     assert!(empty != 0 && empty != top_gpu);
     assert_eq!(super::top::bound_on(host, &mut binding, None), Some(empty));
+    assert_eq!(
+        super::top::bound_on(host, &mut binding, Some(bottom)),
+        Some(empty)
+    );
     let [built_after, empty_after, ..] = super::binds();
     assert_eq!(built_after, built_before + 1);
-    assert_eq!(empty_after, empty_before + 2);
+    assert_eq!(empty_after, empty_before + 3);
+    assert_eq!(
+        [why(super::top::UNNAMED), why(bottom_why)],
+        [whys_before[0] + 1, whys_before[1] + 1]
+    );
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
