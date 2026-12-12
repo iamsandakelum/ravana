@@ -150,6 +150,8 @@ impl LoopLimit {
 /// `RAVANA_CONSTANT_ROWS` is; `RAVANA_STRICT_JOINS` and `RAVANA_MESH_OUTPUT_STRICT` on at any
 /// value; `RAVANA_F16_NEAREST`, `RAVANA_FILTER_3D` and `RAVANA_FIRSTLANE_OWN`
 /// on at `1`; `RAVANA_MESH_RECORDS` and `RAVANA_EARLY_DEPTH` on unless `0`;
+/// gathers at a level by hand addressing past the level's edges as their
+/// immediate sampler says unless `RAVANA_GATHER_EDGES` is `0`;
 /// `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops fenced
 /// unless `RAVANA_LDS_LOOP_ATOMICS` is `0`; first-lane reads of values alike
 /// in every lane taken as each lane's own unless `RAVANA_FIRSTLANE_ALIKE` is
@@ -197,6 +199,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         f16_nearest: one("RAVANA_F16_NEAREST"),
         early_depth: early_depth_switch(read("RAVANA_EARLY_DEPTH").as_deref()),
         filter_3d: one("RAVANA_FILTER_3D"),
+        gather_edges: read("RAVANA_GATHER_EDGES").as_deref() != Some("0"),
         mesh_output_strict: read("RAVANA_MESH_OUTPUT_STRICT").is_some(),
         group_sync: GroupSync::parse(read("RAVANA_GROUP_SYNC").as_deref()),
         loop_atomics: read("RAVANA_LDS_LOOP_ATOMICS").as_deref() != Some("0"),
@@ -650,10 +653,11 @@ mod tests {
     /// rounding, the hand filter and the host wave's own first lane only
     /// at 1, the group sync as it reads, the mesh records, early depth, the
     /// atomics of loops, the first-lane reads of values alike in every
-    /// lane, the claimed console thread numbers, folded dispatches and the
-    /// first thread's LDS set-up on but at 0; node tests missed unless the
-    /// structure builder runs or their switch is 0; the see-through and the
-    /// stepped walks of the default programs unset, of the programs listed
+    /// lane, the claimed console thread numbers, folded dispatches, the
+    /// first thread's LDS set-up and the gathers' edges on but at 0; node
+    /// tests missed unless the structure builder runs or their switch is 0;
+    /// the see-through and the stepped walks of the default programs unset,
+    /// of the programs listed
     /// when set and of none at 0; the see-through programs stepping but at
     /// 0; nothing set gives the defaults.
     #[test]
@@ -691,6 +695,7 @@ mod tests {
         assert!(!off.loop_atomics && !off.fold_groups && !off.first_thread_setup);
         assert!(!off.early_depth && !off.firstlane_alike && !off.wave_bases);
         assert!(!off.mesh_records);
+        assert!(set.gather_edges && other.gather_edges && !off.gather_edges);
         assert_eq!(off.node_tests, super::NodeTests::Read);
         assert_eq!(other.node_tests, super::NodeTests::Missed);
         assert_eq!(set.node_tests, super::NodeTests::Read);

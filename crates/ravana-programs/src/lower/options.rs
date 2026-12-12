@@ -187,6 +187,12 @@ pub struct LowerSwitches {
     /// that filters linearly and clamps reads eight texels and blends them
     /// in the program, rather than through the sampler.
     pub filter_3d: bool,
+    /// Whether a gather at a level, made by hand of four loads, reads the
+    /// texels past the level's edges as the address mode of the immediate
+    /// sampler it goes through says, the border colour where an axis takes
+    /// the border, rather than clamping every axis to the edge whatever
+    /// the sampler says.
+    pub gather_edges: bool,
     /// Whether a mesh program whose outputs pass the host's 32 KiB even at
     /// its thread count is refused, rather than given those maxima.
     pub mesh_output_strict: bool,
@@ -344,6 +350,7 @@ impl Default for LowerSwitches {
             f16_nearest: false,
             early_depth: true,
             filter_3d: false,
+            gather_edges: true,
             mesh_output_strict: false,
             group_sync: GroupSync::DEFAULT,
             loop_atomics: true,
