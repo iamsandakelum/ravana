@@ -163,6 +163,15 @@ static OWN_COMPACTION: Flag = Flag::new("RAVANA_RT_OWN_COMPACTION", Rule::OnUnle
 /// `RAVANA_RT_MEMORY_BOUND`, on unless 0.
 static MEMORY_BOUND: Flag = Flag::new("RAVANA_RT_MEMORY_BOUND", Rule::OnUnlessZero);
 
+/// Whether that bound weighs a build by the memory it would add, the room
+/// free in what host structures took already taking its share:
+/// `RAVANA_RT_FREE_ROOM`, on unless 0.
+static FREE_ROOM: Flag = Flag::new("RAVANA_RT_FREE_ROOM", Rule::OnUnlessZero);
+
+/// Of the bytes `budget` reckons a bottom level takes, 128 a triangle, the
+/// bytes its copy of triangles takes, 36 a triangle.
+const COPY_OF_RECKONED: (u64, u64) = (36, 128);
+
 /// Whether a top level built whole is built in the range of the one built
 /// whole last recorded at its address, else of the top level the list
 /// finds standing there, where that takes it, its range made with room
@@ -218,6 +227,10 @@ thread_local! {
     /// Whether a test on this thread has the card past its memory target,
     /// host structures' own memory with room; off for every other test.
     static OVER_TARGET_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a test on this thread weighs a build by all the memory it is
+    /// reckoned to take, as `RAVANA_RT_FREE_ROOM=0` has it; off for every
+    /// other test.
+    pub(super) static FREE_ROOM_LEFT_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The bottom levels Ravana compacts on its own once the card writes their
@@ -944,11 +957,14 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
 /// Records on `current` of `host` what a call asking `jobs`, rehydrates
 /// when `rehydrate`, gives the card, as [`build`] tells: the quarantined
 /// refused, the rest split by the frame's budget, the bottom levels it
-/// gave from those waiting noted until the list is sent (`book`).
+/// gave from those waiting noted until the list is sent (`book`). The pool
+/// of triangle copies first gives back the memory past its pieces, at most
+/// once a second (`positions`).
 fn called(host: &Host, current: &mut HostList, jobs: Vec<Job>, rehydrate: bool) {
     if record::on() {
         record::builds(current.number(), &jobs, rehydrate);
     }
+    positions::trim(host);
     let (quarantined, jobs): (Vec<Job>, Vec<Job>) = jobs
         .into_iter()
         .partition(|job| timing::quarantined(job.destination));
@@ -1032,45 +1048,79 @@ impl budget::Ways for Calling<'_> {
     }
 }
 
-/// Whether `bytes` more of host structures' memory stay within their bound
-/// with `RAVANA_RT_MEMORY_BOUND`: the card's use with them at or under its
-/// target, and host structures' own memory with them within a quarter of
-/// it; always without the switch or a budget known.
+/// Whether a bottom level reckoned at `bytes` of host structures' memory
+/// stays within their bound with `RAVANA_RT_MEMORY_BOUND`: the memory it
+/// would add ([`growth`]) none, or the card's use with it at or under its
+/// target and host structures' own memory with it within a quarter of it;
+/// always without the switch or a budget known.
 fn room_for(bytes: u64) -> bool {
     #[cfg(test)]
     if OVER_TARGET_TESTED.get() {
         return false;
     }
+    let grown = growth(bytes);
     #[cfg(test)]
     if let Some(bound) = BOUND_TESTED.get() {
-        return card_bytes().saturating_add(bytes) <= bound;
+        return card_bytes().saturating_add(grown) <= bound;
     }
     if !MEMORY_BOUND.on() {
         return true;
     }
     let target = crate::resource::room::target();
     target == 0
-        || (crate::resource::room::stays_under_target(bytes)
-            && card_bytes().saturating_add(bytes) <= target / 4)
+        || grown == 0
+        || (crate::resource::room::stays_under_target(grown)
+            && card_bytes().saturating_add(grown) <= target / 4)
 }
 
-/// Whether `bytes` more of host structures' memory stay within a quarter
-/// of the card's target with `RAVANA_RT_MEMORY_BOUND`, whatever the card's
-/// use; always without the switch or a budget known.
+/// Whether a bottom level reckoned at `bytes` of host structures' memory
+/// stays within a quarter of the card's target with
+/// `RAVANA_RT_MEMORY_BOUND`, whatever the card's use, the memory it would
+/// add weighed ([`growth`]); always without the switch or a budget known.
 fn own_room_for(bytes: u64) -> bool {
     #[cfg(test)]
     if OVER_TARGET_TESTED.get() {
         return true;
     }
+    let grown = growth(bytes);
     #[cfg(test)]
     if let Some(bound) = BOUND_TESTED.get() {
-        return card_bytes().saturating_add(bytes) <= bound;
+        return card_bytes().saturating_add(grown) <= bound;
     }
     if !MEMORY_BOUND.on() {
         return true;
     }
     let target = crate::resource::room::target();
-    target == 0 || card_bytes().saturating_add(bytes) <= target / 4
+    target == 0 || card_bytes().saturating_add(grown) <= target / 4
+}
+
+/// The card memory a bottom level reckoned at `bytes` of host structures'
+/// memory would add, with `RAVANA_RT_FREE_ROOM`: its structure's share
+/// past the room free in the buffers structures lie in, and its copy's
+/// share past the room free in the pool of copies, each beyond a buffer's
+/// or a chunk's worth, as the room free lies in pieces apart; all of
+/// `bytes` without the switch. A build into room already taken from the
+/// card adds none, whatever the card's use.
+fn growth(bytes: u64) -> u64 {
+    if !free_room() {
+        return bytes;
+    }
+    let (share, of) = COPY_OF_RECKONED;
+    let copy = bytes / of * share;
+    let structure = bytes - copy;
+    let in_buffers = slabs::spare().saturating_sub(slabs::SLAB);
+    let in_pool = positions::spare().saturating_sub(reserved::CHUNK);
+    structure.saturating_sub(in_buffers) + copy.saturating_sub(in_pool)
+}
+
+/// Whether the memory bound weighs the memory a build would add: the
+/// switch, and in a test unless its thread turned it off.
+fn free_room() -> bool {
+    #[cfg(test)]
+    if FREE_ROOM_LEFT_TESTED.get() {
+        return false;
+    }
+    FREE_ROOM.on()
 }
 
 /// What `job`, about to be held for a later frame, is kept as on `list`
@@ -3389,8 +3439,8 @@ fn speak_peak() {
 /// the empty one, those of either made while a top level put at their
 /// address waited on a list not sent yet and of those the binds of another
 /// range than one such lay in (`top`), the buffers they
-/// lie in, the scratch made and kept and the title's blocks of structure
-/// memory;
+/// lie in, the pool of their triangle copies and what it gave back, the
+/// scratch made and kept and the title's blocks of structure memory;
 /// then the levels recorded with the top levels' counts and what the
 /// builds were given ([`speak_levels_and_given`]); then the binds of the
 /// empty top level by why ([`top::speak_empty`]); then the card's sample
@@ -3488,6 +3538,7 @@ fn speak(_frames: u64, long: bool) {
         buffers_mib = bytes >> 20,
         copies_mib = copied >> 20,
         copies_pool_mib = pool >> 20,
+        copies_trimmed_mib = positions::trimmed() >> 20,
         scratch_mib = scratch >> 20,
         scratch_kept_mib = scratch_kept >> 20,
         title_blocks_mib = blocks_bytes >> 20,

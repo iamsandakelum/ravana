@@ -171,7 +171,9 @@ fn stressed(sending: Sending, (seconds, seed): (u64, u64), expect: Expect) {
     let Some(outcome) = on_the_card(Mode::Ordered, |host| {
         bound.set(expect.bound.then(|| card_bound(host)).flatten());
         super::super::BOUND_TESTED.set(bound.get());
+        super::super::FREE_ROOM_LEFT_TESTED.set(expect.bound);
         let found = Replay::new(host, (Mode::Ordered, sending), (&meshes, 7), seed).stress(seconds);
+        super::super::FREE_ROOM_LEFT_TESTED.set(false);
         super::super::BOUND_TESTED.set(None);
         found
     }) else {
@@ -404,14 +406,15 @@ fn settled(host: &Host) -> Result<(), String> {
 
 /// On the card, host structures' memory bound 8 MiB past what they hold
 /// as the replay begins, the card settled first ([`settled`]) and nothing
-/// taught, against frames of twenty builds each: bottom levels past the
-/// bound wait for a later frame, counted, and nothing is read unbuilt or
-/// named before built, though once the ring is full those whose inputs
-/// cannot be kept go past the bound. The replay's own scratch, made again
-/// from none once the card is settled, passes the bound whatever free room
-/// earlier work left in the buffers structures lie in, which the replay's
-/// structures may fill without the memory growing. A failure tells the
-/// card's state as the replay began and ended ([`Ring`]).
+/// taught, against frames of twenty builds each, each build weighed by all
+/// the memory it is reckoned to take (`RAVANA_RT_FREE_ROOM=0`): bottom
+/// levels past the bound wait for a later frame, counted, and nothing is
+/// read unbuilt or named before built, though once the ring is full those
+/// whose inputs cannot be kept go past the bound. The replay's own scratch,
+/// made again from none once the card is settled, passes the bound whatever
+/// free room earlier work left in the buffers structures lie in, which the
+/// replay's structures may fill without the memory growing. A failure tells
+/// the card's state as the replay began and ended ([`Ring`]).
 #[test]
 fn builds_past_the_memory_bound_wait_on_the_card() {
     bound_held(None);
@@ -443,7 +446,9 @@ fn bound_held(left: Option<u64>) {
         bound.set(super::super::card_bytes() + (8 << 20));
         began.set(Some(Ring::now()));
         super::super::BOUND_TESTED.set(Some(bound.get()));
+        super::super::FREE_ROOM_LEFT_TESTED.set(true);
         let found = replay.run(&[stretch(60, [1_200, 0, 0, 0, 60, 6_000, 0])]);
+        super::super::FREE_ROOM_LEFT_TESTED.set(false);
         super::super::BOUND_TESTED.set(None);
         found
     }) else {

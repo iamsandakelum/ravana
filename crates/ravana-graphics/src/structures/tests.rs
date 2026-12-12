@@ -1255,6 +1255,67 @@ fn a_held_bottom_level_top_levels_name_goes_past_the_cards_target_on_the_card() 
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// On the card, host structures' memory bound at what they take now: the
+/// bytes their buffers hold free rise by a range let go and fall by one
+/// taken; a bottom level asked with a buffer's worth and more free in
+/// their buffers and a chunk's worth and more free in the pool of copies
+/// adds no memory, so it goes at its call, built; weighed by all the
+/// memory it is reckoned to take (`RAVANA_RT_FREE_ROOM=0`) it waits for a
+/// later frame, as before, though it would have added none.
+#[test]
+fn a_build_into_free_room_goes_at_its_bound_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    super::budget::forget(0, u64::MAX);
+    super::positions::UNTRIMMED_TESTED.set(true);
+    let made = super::slabs::bytes();
+    let mut taken = Vec::new();
+    while super::slabs::bytes() < made + 2 * super::slabs::SLAB {
+        taken.push(super::slabs::take(host, 16 << 20).unwrap());
+    }
+    let spare = super::slabs::spare();
+    let len = taken.pop().map(|one| one.len()).unwrap();
+    assert_eq!(super::slabs::spare(), spare + len);
+    let holding = taken.pop().unwrap();
+    drop(taken);
+    drop(super::positions::take(host, 3 * super::reserved::CHUNK));
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let asked = |address: u64| {
+        let built = job(address, 0, 0, Inputs::Bottom(vec![triangles]));
+        super::BOUND_TESTED.set(Some(super::card_bytes()));
+        crate::frame_begun();
+        let mut list = HostList::fresh(host).unwrap();
+        super::called(host, &mut list, vec![built], false);
+        submitted(&mut list);
+        ran(host, list);
+        super::BOUND_TESTED.set(None);
+        let found = (
+            at(address).is_some(),
+            super::budget::waits_within(address, address + 1),
+        );
+        super::budget::forget(address, address + 1);
+        found
+    };
+    assert_eq!(asked(0x7B30_0000_0000), (true, false));
+    super::FREE_ROOM_LEFT_TESTED.set(true);
+    let whole = asked(0x7B30_0100_0000);
+    super::FREE_ROOM_LEFT_TESTED.set(false);
+    assert_eq!(whole, (false, true));
+    drop(holding);
+    given_back(0x7B30_0000_0000);
+    super::positions::UNTRIMMED_TESTED.set(false);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// On the card: a top level the title calls before it gives back the
 /// memory of the bottom level its instance names, its list sent after the
 /// give-back, finds that bottom level, which ends once the list is sent.

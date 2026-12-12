@@ -108,6 +108,7 @@ impl Range {
 impl Drop for Range {
     fn drop(&mut self) {
         self.slab.give(self.start, self.len);
+        TAKEN.fetch_sub(self.len, Ordering::Relaxed);
     }
 }
 
@@ -202,6 +203,15 @@ pub(super) fn bytes() -> u64 {
     BYTES.load(Ordering::Relaxed)
 }
 
+/// The bytes of the ranges taken and not given back, read without a lock.
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of the buffers of structures no range takes, read without
+/// their locks.
+pub(super) fn spare() -> u64 {
+    bytes().saturating_sub(TAKEN.load(Ordering::Relaxed))
+}
+
 /// A range of `len` bytes for a structure on `host`, on [`ALIGNMENT`], with
 /// a slot among the stamps where one is free: of the first buffer with
 /// room, else of one made for it, the size of [`SLAB`], or its own past
@@ -230,6 +240,7 @@ pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Range>> {
         })
         .flatten();
     let (slab, start) = found.or_else(|| made_for(host, &mut slabs, len, own))?;
+    TAKEN.fetch_add(len, Ordering::Relaxed);
     Some(Arc::new(Range {
         slab,
         start,

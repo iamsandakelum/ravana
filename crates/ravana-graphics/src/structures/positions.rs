@@ -19,14 +19,17 @@
 //! sixteenth of the card's line, past that while the card's use stays
 //! under it; `RAVANA_RT_POSITIONS_MB` sets the most it may take, 1024 MiB
 //! unless set. A copy that finds no room is not made, and the instances
-//! naming its bottom level name none.
+//! naming its bottom level name none. Pieces are cut first fit from the
+//! pool's start, so what is taken lies low, and at most once a second the
+//! memory past the last piece taken and a chunk more goes back, two chunks
+//! at least, unless `RAVANA_RT_POSITIONS_TRIM=0` ([`trim`]).
 
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use ravana_core::switches::Number;
+use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_RAYTRACING_GEOMETRY_DESC, D3D12_SHADER_BYTECODE,
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12RootSignature,
@@ -45,6 +48,34 @@ static POOL_MB: Number = Number::new("RAVANA_RT_POSITIONS_MB");
 
 /// The most the pool may take in MiB unless set.
 const POOL_MB_UNSET: u64 = 1024;
+
+/// Whether the pool gives back the memory past the pieces taken:
+/// `RAVANA_RT_POSITIONS_TRIM`, on unless 0.
+static TRIMS: Flag = Flag::new("RAVANA_RT_POSITIONS_TRIM", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread keeps the pool's memory past its
+    /// pieces, as `RAVANA_RT_POSITIONS_TRIM=0` has it; off for every other
+    /// test.
+    pub(super) static UNTRIMMED_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The memory kept past the last piece taken when the pool gives back.
+const TRIM_SLACK: u64 = CHUNK;
+
+/// The least memory the pool gives back at once.
+const TRIM_LEAST: u64 = 2 * CHUNK;
+
+/// The milliseconds between the pool's looks at what it may give back.
+const TRIM_EVERY_MS: u64 = 1_000;
+
+/// When the pool last looked at what it may give back, by the room's
+/// clock.
+static TRIM_LOOKED: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes the pool gave back since the start.
+static TRIMMED: AtomicU64 = AtomicU64::new(0);
 
 /// What a piece's place and size are multiples of.
 const ALIGNMENT: u64 = 16;
@@ -247,6 +278,79 @@ pub(super) fn figures() -> (u64, u64) {
     })
 }
 
+/// The bytes of the pool's memory no piece takes, read without its locks;
+/// none before it is made.
+pub(super) fn spare() -> u64 {
+    let (mapped, used) = figures();
+    mapped.saturating_sub(used)
+}
+
+/// Gives back on `host`, at most once every [`TRIM_EVERY_MS`], the pool's
+/// memory past its last piece taken and [`TRIM_SLACK`], when that is
+/// [`TRIM_LEAST`] or more ([`trim_now`]); nothing with
+/// `RAVANA_RT_POSITIONS_TRIM=0`.
+pub(super) fn trim(host: &Host) {
+    let now = crate::resource::room::now_ms();
+    let looked = TRIM_LOOKED.load(Ordering::Relaxed);
+    if now < looked.saturating_add(TRIM_EVERY_MS)
+        || TRIM_LOOKED
+            .compare_exchange(looked, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    trim_now(host);
+}
+
+/// Gives back on `host` the pool's memory past its last piece taken and
+/// [`TRIM_SLACK`], kept to the next chunk, when that is [`TRIM_LEAST`] or
+/// more: the free bytes there are taken out of the free pieces first, so
+/// none is cut from them meanwhile; counted. The bytes given back; none
+/// with `RAVANA_RT_POSITIONS_TRIM=0` or before the pool is made.
+pub(super) fn trim_now(host: &Host) -> u64 {
+    if !trims() {
+        return 0;
+    }
+    let Some(Some(pool)) = POOL.get() else {
+        return 0;
+    };
+    let given = pool.memory.shrink(host, |mapped| {
+        let mut free = pool.free.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((&start, &len)) = free.iter().next_back() else {
+            return mapped;
+        };
+        let keep = start
+            .saturating_add(TRIM_SLACK)
+            .next_multiple_of(CHUNK)
+            .max(CHUNK);
+        if start + len != mapped || keep.saturating_add(TRIM_LEAST) > mapped {
+            return mapped;
+        }
+        free.remove(&start);
+        if keep > start {
+            free.insert(start, keep - start);
+        }
+        keep
+    });
+    TRIMMED.fetch_add(given, Ordering::Relaxed);
+    given
+}
+
+/// Whether the pool gives back memory past its pieces: the switch, and in
+/// a test unless its thread turned it off.
+fn trims() -> bool {
+    #[cfg(test)]
+    if UNTRIMMED_TESTED.get() {
+        return false;
+    }
+    TRIMS.on()
+}
+
+/// The bytes the pool gave back since the start.
+pub(super) fn trimmed() -> u64 {
+    TRIMMED.load(Ordering::Relaxed)
+}
+
 /// The triangles of `geometry` as its build reads them.
 fn triangles_of(geometry: &D3D12_RAYTRACING_GEOMETRY_DESC) -> u32 {
     let triangles = unsafe { geometry.Anonymous.Triangles };
@@ -444,6 +548,73 @@ mod tests {
         list.recycle();
         assert_eq!(super::read_back(host, &piece), written);
         crate::memory::factory::give_back(upload);
+        assert_eq!(crate::removal::layer_messages(host.device()), None);
+    }
+
+    /// On the card: memory the pool took for a piece goes back once the
+    /// piece is let go, two chunks at least, a whole number of chunks left,
+    /// counted; a piece taken after takes memory again, and words written
+    /// into all of it read back as written. With
+    /// `RAVANA_RT_POSITIONS_TRIM=0` the memory stays.
+    #[test]
+    fn the_pool_gives_back_what_its_pieces_let_go() {
+        use std::sync::PoisonError;
+
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(pool) = super::pool(host) else {
+            return;
+        };
+        let grown = |bytes: u64| {
+            let (before, _) = super::figures();
+            let piece = super::take(host, before + bytes).unwrap();
+            let (after, _) = super::figures();
+            drop(piece);
+            (before, after)
+        };
+        super::UNTRIMMED_TESTED.set(true);
+        let (before, after) = grown(3 * super::CHUNK);
+        let kept = super::trim_now(host);
+        super::UNTRIMMED_TESTED.set(false);
+        assert_eq!((kept, super::figures().0), (0, after));
+        assert!(after >= before + 3 * super::CHUNK, "{before} {after}");
+        let trimmed = super::trimmed();
+        let given = super::trim_now(host);
+        let (left, _) = super::figures();
+        assert!(given >= 2 * super::CHUNK, "{given}");
+        assert_eq!(left, after - given);
+        assert_eq!(left % super::CHUNK, 0);
+        assert_eq!(super::trimmed(), trimmed + given);
+        let piece = super::take(host, left + 4096).unwrap();
+        assert!(super::figures().0 >= left + piece.len());
+        let words = usize::try_from(piece.len() / 4).unwrap();
+        let written: Vec<u32> = (0..words)
+            .map(|word| u32::try_from(word).unwrap() ^ 0x3C3C_0000)
+            .collect();
+        let upload = crate::memory::factory::upload(host, piece.len()).unwrap();
+        let into = std::ptr::with_exposed_provenance_mut::<u32>(upload.cpu);
+        unsafe { into.copy_from_nonoverlapping(written.as_ptr(), words) };
+        let mut list = crate::list::host::HostList::fresh(host).unwrap();
+        unsafe {
+            list.list().CopyBufferRegion(
+                pool.memory.resource(),
+                piece.start,
+                &upload.resource,
+                0,
+                piece.len(),
+            );
+        };
+        assert!(list.close().is_ok());
+        assert!(host.run_now(&[list.command_list()]).is_ok());
+        list.recycle();
+        assert_eq!(super::read_back(host, &piece), written);
+        crate::memory::factory::give_back(upload);
+        drop(piece);
+        super::trim_now(host);
         assert_eq!(crate::removal::layer_messages(host.device()), None);
     }
 }
