@@ -239,6 +239,7 @@ fn reason(error: PatchError) -> &'static str {
         PatchError::Unwritable => "its trampoline cannot be written",
         PatchError::OutOfReach | PatchError::Unplaced => "it is out of reach",
         PatchError::Mismatch | PatchError::Unreadable => "its code is not as expected",
+        PatchError::Unregistered => "its unwind data was refused",
     }
 }
 

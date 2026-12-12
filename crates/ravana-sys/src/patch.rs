@@ -7,12 +7,17 @@
 //! regions within a 32-bit jump of the places that jump, reserved as
 //! needed and kept for the process's life. Regions stay executable while
 //! code is written into them, for the code other threads may be running
-//! there.
+//! there. Code that keeps a frame of its own on the stack is placed with
+//! unwind data after it, registered with Windows, so a stack walked
+//! through it, a crash report's or a debugger's, finds its caller.
 
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
-use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows::Win32::System::Diagnostics::Debug::{
+    FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0,
+    RtlAddFunctionTable,
+};
 use windows::Win32::System::Threading::{FlushProcessWriteBuffers, GetCurrentProcess};
 
 use crate::vm::{self, Placement};
@@ -53,6 +58,19 @@ const JUMP: u8 = 0xE9;
 /// Bytes of a stub: `jmp [rip+0]` and the address it goes to.
 pub const STUB_BYTES: usize = 14;
 
+/// `int3`, between placed code and its unwind data.
+const PAD: u8 = 0xCC;
+
+/// The first byte of unwind data: version 1, no handler.
+const UNWIND_VERSION: u8 = 1;
+
+/// `UWOP_ALLOC_SMALL`: 8 to 128 bytes taken from the stack, in eights.
+const ALLOC_SMALL: u8 = 2;
+
+/// Bytes of a [`Frame`]'s unwind data: its head and two code slots, one
+/// used, as the count of slots is even.
+const UNWIND_BYTES: usize = 8;
+
 /// Why a change was not made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PatchError {
@@ -75,6 +93,33 @@ pub enum PatchError {
     /// A jump cannot reach.
     #[error("it is out of a 32-bit jump's reach")]
     OutOfReach,
+    /// Windows refused the unwind data of code placed.
+    #[error("its unwind data was refused")]
+    Unregistered,
+}
+
+/// The frame placed code keeps on the stack, for its unwind data: its
+/// first instructions, the prolog, put `bytes` below its return address,
+/// which stay there until it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frame {
+    /// The bytes of the prolog.
+    pub prolog: u8,
+    /// The bytes the prolog puts on the stack: 8 to 128, in eights.
+    pub bytes: u8,
+}
+
+impl Frame {
+    /// Its unwind data: the head, with the prolog's bytes and one code,
+    /// that code, `UWOP_ALLOC_SMALL` at the prolog's end, and the unused
+    /// slot; none for bytes it cannot give.
+    fn unwind_data(self) -> Option<[u8; UNWIND_BYTES]> {
+        if !(8..=128).contains(&self.bytes) || !self.bytes.is_multiple_of(8) {
+            return None;
+        }
+        let small = ((self.bytes / 8 - 1) << 4) | ALLOC_SMALL;
+        Some([UNWIND_VERSION, self.prolog, 1, 0, self.prolog, small, 0, 0])
+    }
 }
 
 /// A region and the bytes used in it.
@@ -127,6 +172,55 @@ pub fn place(
     write_code(at, &code)?;
     region.used += length.next_multiple_of(16);
     Ok(at)
+}
+
+/// Places the code `build` makes for the address it is given, at most
+/// `length` bytes, as [`place`] does, with unwind data after it giving it
+/// `frame`, registered with Windows for the process's life; returns the
+/// code's address.
+///
+/// # Errors
+///
+/// Returns why when [`place`] would, unwind data cannot give the frame,
+/// or Windows refuses the data.
+pub fn place_function(
+    site: u64,
+    length: u64,
+    frame: Frame,
+    build: impl FnOnce(u64) -> Option<Vec<u8>>,
+) -> Result<u64, PatchError> {
+    let data = frame.unwind_data().ok_or(PatchError::Unplaced)?;
+    let data_at = length.next_multiple_of(4);
+    let data_bytes = u64::try_from(data.len()).map_err(|_| PatchError::Unplaced)?;
+    let mut end = 0_u32;
+    let at = place(site, data_at + data_bytes, |at| {
+        let mut code = build(at)?;
+        end = u32::try_from(code.len())
+            .ok()
+            .filter(|&used| u64::from(used) <= length)?;
+        code.resize(usize::try_from(data_at).ok()?, PAD);
+        code.extend_from_slice(&data);
+        Some(code)
+    })?;
+    let data_at = u32::try_from(data_at).map_err(|_| PatchError::Unplaced)?;
+    register(at, end, data_at)
+        .then_some(at)
+        .ok_or(PatchError::Unregistered)
+}
+
+/// Registers with Windows, for the process's life, the unwind data
+/// `data_at` bytes into the code at `base` for its first `end` bytes;
+/// whether Windows took it.
+fn register(base: u64, end: u32, data_at: u32) -> bool {
+    let entry = IMAGE_RUNTIME_FUNCTION_ENTRY {
+        BeginAddress: 0,
+        EndAddress: end,
+        Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
+            UnwindInfoAddress: data_at,
+        },
+    };
+    let table: &'static [IMAGE_RUNTIME_FUNCTION_ENTRY] = Box::leak(Box::new([entry]));
+    unsafe { RtlAddFunctionTable(table, base) }
 }
 
 /// Whether `bytes` more bytes fit in `region` and all of it is within

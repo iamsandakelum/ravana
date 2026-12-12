@@ -26,6 +26,7 @@ mod shape;
 mod slots;
 mod streamed;
 mod structures;
+mod subscriptions;
 mod tables;
 mod unbuilt;
 mod video;
@@ -77,6 +78,7 @@ pub use shape::ShapeGlobals;
 pub use slots::SlotFree;
 pub use streamed::VertexCopyFills;
 pub use structures::StructureMemory;
+pub use subscriptions::{Unsubscribe, Unsubscribes};
 pub use tables::{TableFills, TableLayout};
 pub use unbuilt::UnbuiltWork;
 pub use video::{
@@ -273,6 +275,8 @@ pub struct Hooks {
     pub shape_globals: ShapeGlobals,
     /// The interface movies' scale mode and viewport setters.
     pub interface_movies: InterfaceMovies,
+    /// The unsubscribes of the game's registries of subscribers.
+    pub unsubscribes: Unsubscribes,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -391,6 +395,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     weather: weather::WEATHER_1_0_2_1,
     shape_globals: shape::SHAPE_GLOBALS_1_0_2_1,
     interface_movies: interface::INTERFACE_MOVIES_1_0_2_1,
+    unsubscribes: subscriptions::UNSUBSCRIBES_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to

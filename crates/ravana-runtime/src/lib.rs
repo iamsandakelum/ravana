@@ -55,6 +55,7 @@ mod stacks;
 mod streamed;
 mod structures;
 mod stubs;
+mod subscriptions;
 mod tables;
 mod text_entry;
 mod title_pace;
@@ -391,8 +392,9 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// combined passes, rays, settings, render phases, the rain's height
 /// range, structures, the pager's releases, the mouse's camera, the
 /// reader of the game's camera for frame generation, the weather a test
-/// asks for, the readout of the shape the game draws for, and the
-/// interface movies' 16:9 box and lines.
+/// asks for, the readout of the shape the game draws for, the interface
+/// movies' 16:9 box and lines, and the check in front of the game's
+/// unsubscribes.
 ///
 /// # Errors
 ///
@@ -432,6 +434,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     graph::install(base, BUILD.get());
     shape::install(base, BUILD.get());
     interface_movies::install(base, BUILD.get());
+    subscriptions::install(base, BUILD.get());
     Ok(())
 }
 

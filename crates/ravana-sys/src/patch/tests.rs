@@ -1,9 +1,16 @@
 //! Tests of changes to code on executable pages of the test's own: a call
 //! and a tail jump sent elsewhere still return where they should, wrong
-//! bytes are refused untouched, and a pointer is swapped only when it is
-//! the one expected.
+//! bytes are refused untouched, a pointer is swapped only when it is the
+//! one expected, and Windows unwinds placed code with a frame to its
+//! caller.
 
-use super::{PatchError, holds, rel32, retarget, stub, swap_pointer};
+use std::ffi::c_void;
+
+use windows::Win32::System::Diagnostics::Debug::{
+    CONTEXT, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+};
+
+use super::{Frame, PatchError, holds, place_function, rel32, retarget, stub, swap_pointer};
 use crate::vm::{self, Placement};
 
 /// `lea rax, [rcx + 1]; ret`: its argument plus one.
@@ -108,6 +115,89 @@ fn swaps_pointers() {
     assert_eq!(unsafe { (at as *const usize).read_volatile() }, 0x1234);
     unsafe { swap_pointer(at, 0x1234, 0x5678) }.unwrap();
     assert_eq!(unsafe { (at as *const usize).read_volatile() }, 0x5678);
+}
+
+/// `push rax; nop; pop rax; ret`: a function whose first byte puts eight
+/// bytes below its return address.
+const PUSHES: [u8; 4] = [0x50, 0x90, 0x58, 0xC3];
+
+/// The frame of [`PUSHES`].
+const PUSHED: Frame = Frame {
+    prolog: 1,
+    bytes: 8,
+};
+
+/// A thread's registers on sixteen bytes, as Windows unwinds them.
+#[repr(C, align(16))]
+struct Registers(CONTEXT);
+
+/// The registers after Windows unwinds code placed at `at`, from `offset`
+/// into it with the stack at `stack`: where it returns to and the stack
+/// there.
+fn unwound(at: u64, offset: u64, stack: &[u64]) -> (u64, u64) {
+    let mut base = 0_u64;
+    let entry = unsafe { RtlLookupFunctionEntry(at + offset, &raw mut base, None) };
+    assert!(!entry.is_null());
+    assert_eq!(base, at);
+    let mut registers = Registers(CONTEXT::default());
+    registers.0.Rip = at + offset;
+    registers.0.Rsp = stack.as_ptr() as u64;
+    let mut handler: *mut c_void = std::ptr::null_mut();
+    let mut establisher = 0_u64;
+    let _ = unsafe {
+        RtlVirtualUnwind(
+            UNW_FLAG_NHANDLER,
+            base,
+            at + offset,
+            entry,
+            &raw mut registers.0,
+            &raw mut handler,
+            &raw mut establisher,
+            None,
+        )
+    };
+    (registers.0.Rip, registers.0.Rsp - stack.as_ptr() as u64)
+}
+
+/// Code placed with a frame is found by Windows' lookup of unwind data,
+/// over its code alone, and unwinds to its caller from anywhere in it:
+/// before its push, inside its frame and in its epilogue. It runs.
+#[test]
+fn placed_functions_unwind_to_their_callers() {
+    let site = placed_functions_unwind_to_their_callers as *const () as u64;
+    let at = place_function(site, 16, PUSHED, |_| Some(PUSHES.to_vec())).unwrap();
+    let mut base = 0_u64;
+    let entry = unsafe { RtlLookupFunctionEntry(at, &raw mut base, None) };
+    let found = unsafe { entry.read() };
+    assert_eq!((found.BeginAddress, found.EndAddress), (0, 4));
+    let past = unsafe { RtlLookupFunctionEntry(at + 4, &raw mut base, None) };
+    assert!(past.is_null());
+    let entered = [0x1111_2222, 0];
+    assert_eq!(unwound(at, 0, &entered), (0x1111_2222, 8));
+    let framed = [0x5555, 0x3333_4444, 0];
+    assert_eq!(unwound(at, 1, &framed), (0x3333_4444, 16));
+    assert_eq!(unwound(at, 2, &framed), (0x3333_4444, 16));
+    assert_eq!(unwound(at, 3, &entered), (0x1111_2222, 8));
+    let function: extern "system" fn() = unsafe { std::mem::transmute(at) };
+    function();
+}
+
+/// A frame unwind data cannot give in one code, or code longer than its
+/// room, is refused.
+#[test]
+fn refuses_frames_it_cannot_describe() {
+    let site = refuses_frames_it_cannot_describe as *const () as u64;
+    for bytes in [0, 4, 12, 136] {
+        let frame = Frame { prolog: 1, bytes };
+        assert_eq!(
+            place_function(site, 16, frame, |_| Some(PUSHES.to_vec())),
+            Err(PatchError::Unplaced)
+        );
+    }
+    assert_eq!(
+        place_function(site, 3, PUSHED, |_| Some(PUSHES.to_vec())),
+        Err(PatchError::Unplaced)
+    );
 }
 
 /// A stub is a jump through the address after it.
