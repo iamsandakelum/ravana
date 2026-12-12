@@ -26,6 +26,7 @@ pub mod log;
 pub mod read;
 pub mod request;
 pub mod scheduler;
+pub mod second;
 pub mod tables;
 
 #[cfg(test)]
