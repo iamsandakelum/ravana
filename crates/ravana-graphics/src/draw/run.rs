@@ -1613,6 +1613,15 @@ impl Heaps for CardHeaps<'_> {
             let elsewhere = made && self.list.listed.made_elsewhere(&key);
             list_counted((made, elsewhere, by_records), read.clone().count());
         }
+        if super::census::on() {
+            let listed = super::census::entries::Listed {
+                handle: table.handle,
+                slot: table.plan.slot,
+                slots: (first_title, inside),
+                reads: &|number| table.reads(number),
+            };
+            super::census::entries::table((pc, heap), &listed, (self.list.number(), made));
+        }
         laps.lap(FreshPart::Found as usize);
         if here {
             let made_slots = (0..inside)
