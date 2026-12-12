@@ -658,26 +658,54 @@ pub fn block_made(memory: u64, size: u64) {
     }
 }
 
+/// What the title's arena of bottom levels says of memory given back, asked
+/// at the give-back's call, before the memory goes back to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// A range the arena handed out: the structure there ends, never the
+    /// arena's whole block, though the first range lies at its address.
+    Range,
+    /// No range the arena handed out: a block of structure memory given
+    /// back goes whole, the arena's own block too.
+    Elsewhere,
+    /// Nothing, the arena not known: a give-back at a block's address is
+    /// judged its first range alone or the block by what stands in the
+    /// block ([`first_range`]).
+    Unknown,
+}
+
 /// Ends the structures in the title's structure memory given back at
-/// `memory`: every one in its block where it is a block given back, else
-/// the one built there. The build waiting there for a later frame is
-/// dropped at once; the rest waits for every structure call the title made
-/// before it to be sent and then ends only what those calls put
-/// (`ended_in_order`), unless `RAVANA_RT_GIVE_BACKS_IN_ORDER=0`, which
-/// ends it at once (`ended_at_call`).
+/// `memory`, the arena not asked ([`given_back_told`]).
 pub fn given_back(memory: u64) {
+    given_back_told(memory, Told::Unknown);
+}
+
+/// Ends the structures in the title's structure memory given back at
+/// `memory`, of which the title's arena of bottom levels said `told`:
+/// every one in its block where it is a block given back, else the one
+/// built there. The build waiting there for a later frame is dropped at
+/// once; the rest waits for every structure call the title made before it
+/// to be sent and then ends only what those calls put (`ended_in_order`),
+/// unless `RAVANA_RT_GIVE_BACKS_IN_ORDER=0`, which ends it at once
+/// (`ended_at_call`). A range the arena handed out at a block's address is
+/// counted as a first range given back alone.
+pub fn given_back_told(memory: u64, told: Told) {
     if record::on() {
         record::given_back(memory);
-    }
-    if !order::on() {
-        ended_at_call(memory);
-        return;
     }
     let block = BLOCKS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&memory)
         .copied();
+    if told == Told::Range && block.is_some() {
+        COUNTS[FIRST_RANGES_ALONE].fetch_add(1, Ordering::Relaxed);
+    }
+    if !order::on() {
+        ended_at_call(memory, told);
+        return;
+    }
+    let block = block.filter(|_| told != Told::Range);
     let there = (memory, memory.saturating_add(1));
     let waited = budget::waits_within(there.0, there.1);
     budget::forget(there.0, there.1);
@@ -685,7 +713,7 @@ pub fn given_back(memory: u64) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .contains_key(&memory);
-    order::give_back(memory, (block, waited, held));
+    order::give_back(memory, (block, waited, held), told != Told::Unknown);
 }
 
 /// Ends the structures put in the `bytes` of streamed memory at `start`
@@ -746,7 +774,8 @@ fn streamed_releases() -> bool {
 
 /// Ends what the memory `given` gave back holds, now that every structure
 /// call made before it was sent or let go: where it gave back a block that
-/// is not its first range alone ([`first_range`]), the block no longer
+/// is not its first range alone, as the arena told it or, untold,
+/// [`first_range`] judges it, the block no longer
 /// among the blocks unless one was made there since, the builds waiting in
 /// it dropped, and every structure in it a call before it put; else the
 /// structure at its address, where a call before it put it. A structure
@@ -761,7 +790,7 @@ fn ended_in_order(given: &order::Given) {
     }
     let whole = given
         .block
-        .filter(|&size| !(first_ranges() && first_range(memory, size, given.waited)));
+        .filter(|&size| given.told || !(first_ranges() && first_range(memory, size, given.waited)));
     if given.block.is_some() && whole.is_none() {
         COUNTS[FIRST_RANGES_ALONE].fetch_add(1, Ordering::Relaxed);
     }
@@ -795,11 +824,19 @@ fn ended_in_order(given: &order::Given) {
 }
 
 /// Ends at once the structures in the title's structure memory given back
-/// at `memory`, as `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` has it: every one in
-/// its block where it is a block given back (`given_block`), else the one
-/// built there.
-fn ended_at_call(memory: u64) {
-    let block = given_block(memory);
+/// at `memory`, of which the arena said `told`, as
+/// `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` has it: every one in its block where
+/// it is a block given back, as the arena told it or, untold,
+/// `given_block` judges it, else the one built there.
+fn ended_at_call(memory: u64, told: Told) {
+    let block = match told {
+        Told::Range => None,
+        Told::Elsewhere => BLOCKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&memory),
+        Told::Unknown => given_block(memory),
+    };
     budget::forget(memory, memory.saturating_add(block.unwrap_or(1)));
     let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let ended: Vec<u64> = match block {

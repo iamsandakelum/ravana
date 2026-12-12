@@ -978,6 +978,89 @@ fn a_blocks_first_range_ends_alone_on_the_card() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// On the card: memory given back at the address of the title's arena,
+/// where nothing stands while the arena holds other bottom levels, as when
+/// the build of its first range was refused or ended before, ends nothing
+/// and keeps the arena where the arena says the address is a range it
+/// handed out; untold, it is judged the whole block, every bottom level in
+/// it ending and the arena no longer among the blocks, as in a two-hour
+/// play log at its 27th minute. A block given back where the arena says it
+/// handed out no range there goes whole, a bottom level at its address and
+/// one past it too; untold, that one is judged a first range alone and the
+/// block stays.
+#[test]
+fn the_arenas_word_tells_a_first_range_from_its_block_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let built = |at: u64| job(at, 0, 0, Inputs::Bottom(vec![triangles]));
+    let empty_base = |arena: u64, told: super::Told| {
+        block_made(arena, 0x8000);
+        let mut list = HostList::fresh(host).unwrap();
+        recorded(
+            host,
+            &mut list,
+            &[built(arena + 0x1000), built(arena + 0x3000)],
+            false,
+        );
+        ran(host, list);
+        super::given_back_told(arena, told);
+        let standing = [arena + 0x1000, arena + 0x3000].map(|address| at(address).is_some());
+        (standing, a_block_at(arena))
+    };
+    let alone = COUNTS[super::FIRST_RANGES_ALONE].load(Ordering::Relaxed);
+    assert_eq!(
+        empty_base(0x7B20_0000_0000, super::Told::Range),
+        ([true, true], true)
+    );
+    assert_eq!(
+        COUNTS[super::FIRST_RANGES_ALONE].load(Ordering::Relaxed),
+        alone + 1
+    );
+    assert_eq!(
+        empty_base(0x7B20_0100_0000, super::Told::Unknown),
+        ([false, false], false)
+    );
+    let whole_block = |block: u64, told: super::Told| {
+        block_made(block, 0x8000);
+        let mut list = HostList::fresh(host).unwrap();
+        recorded(
+            host,
+            &mut list,
+            &[built(block), built(block + 0x2000)],
+            false,
+        );
+        ran(host, list);
+        super::given_back_told(block, told);
+        let standing = [block, block + 0x2000].map(|address| at(address).is_some());
+        (standing, a_block_at(block))
+    };
+    assert_eq!(
+        whole_block(0x7B20_0200_0000, super::Told::Elsewhere),
+        ([false, false], false)
+    );
+    assert_eq!(
+        whole_block(0x7B20_0300_0000, super::Told::Unknown),
+        ([false, true], true)
+    );
+    for block in [0x7B20_0000_0000_u64, 0x7B20_0300_0000] {
+        given_back(block + 0x1000);
+        given_back(block + 0x2000);
+        given_back(block + 0x3000);
+        given_back(block);
+    }
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// On the card: a copy the title calls before it gives back its source's
 /// memory, recorded and sent after the give-back, as the list threads and
 /// the submission line run behind the title, still copies the source,

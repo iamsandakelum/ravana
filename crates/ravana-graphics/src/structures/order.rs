@@ -77,6 +77,9 @@ pub(super) struct Given {
     /// The bytes of streamed memory released from that address, every
     /// structure put in them ending; none for memory given back.
     pub(super) released: Option<u64>,
+    /// Whether the title's arena told whether the memory is one of its
+    /// ranges, `block` then being whole or none as it said.
+    pub(super) told: bool,
 }
 
 /// The numbers taken, the calls open and the give-backs waiting.
@@ -186,10 +189,11 @@ pub(super) fn made_since(given: &Given) -> bool {
 
 /// The memory at `memory` given back now, with the bytes of the block of
 /// structure memory there, whether a build waited there and whether the
-/// book held a structure there, as the call found them: numbered after
-/// every call made so far, it waits for those still open, counted, then
-/// ends what it gives back with every other give-back ready ([`settle`]).
-pub(super) fn give_back(memory: u64, (block, waited, held): (Option<u64>, bool, bool)) {
+/// book held a structure there, as the call found them, and whether the
+/// title's arena `told` the block whole or none: numbered after every call
+/// made so far, it waits for those still open, counted, then ends what it
+/// gives back with every other give-back ready ([`settle`]).
+pub(super) fn give_back(memory: u64, (block, waited, held): (Option<u64>, bool, bool), told: bool) {
     queued(|number| Given {
         number,
         memory,
@@ -197,6 +201,7 @@ pub(super) fn give_back(memory: u64, (block, waited, held): (Option<u64>, bool, 
         waited,
         held,
         released: None,
+        told,
     });
 }
 
@@ -212,6 +217,7 @@ pub(super) fn release(memory: u64, bytes: u64) {
         waited: false,
         held: false,
         released: Some(bytes),
+        told: true,
     });
 }
 

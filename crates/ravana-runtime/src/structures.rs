@@ -3,13 +3,25 @@
 //! the function every block comes from tells the book of structures the
 //! block, and code put in the place of the one every structure's memory
 //! goes back through tells it the structure ended, each then running the
-//! function as it was. Neither changes what the game gets. Only with host
-//! structures asked for.
+//! function as it was. Before memory goes back, the game's arena of bottom
+//! levels is asked whether it is a range the arena handed out, the arena's
+//! own question there, so the first range, which lies at the arena's block
+//! address, is never taken for the block, nor the block for its first
+//! range, unless `RAVANA_RT_ARENA_TOLD=0`. Neither changes what the game
+//! gets. Only with host structures asked for.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ravana_graphics::structures;
-use ravana_title::hooks::StructureMemory;
+use ravana_core::switches::{Flag, Rule};
+use ravana_graphics::structures::{self, Told};
+use ravana_title::hooks::{ARENA_HANDED_OUT, ARENA_OWNS, StructureMemory};
+
+#[cfg(test)]
+mod tests;
+
+/// Whether memory given back is told apart by the game's arena of bottom
+/// levels: `RAVANA_RT_ARENA_TOLD`, on unless 0.
+static ARENA_TOLD: Flag = Flag::new("RAVANA_RT_ARENA_TOLD", Rule::OnUnlessZero);
 
 /// The functions as they were: the block's, then the giving back's.
 static ORIGINALS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
@@ -19,6 +31,10 @@ const BLOCK: usize = 0;
 
 /// Where it keeps the giving back's.
 const GIVEN_BACK: usize = 1;
+
+/// The address of the game's pointer to its arena object, once its load in
+/// the give-back function was found as the build has it; 0 for none.
+static ARENA: AtomicUsize = AtomicUsize::new(0);
 
 /// Calls the function as it was at `place` of [`ORIGINALS`] with `first`.
 fn call(place: usize, first: u64) -> u64 {
@@ -35,11 +51,60 @@ extern "system" fn block(size: u64) -> u64 {
     memory
 }
 
-/// In place of the giving back: the structures in `memory` ended, then
-/// the memory given back as the game asked.
+/// In place of the giving back: the structures in `memory` ended, with
+/// what the game's arena says of it, then the memory given back as the
+/// game asked.
 extern "system" fn given_back(memory: u64) -> u64 {
-    structures::given_back(memory);
+    structures::given_back_told(memory, told(ARENA.load(Ordering::Acquire), memory));
     call(GIVEN_BACK, memory)
+}
+
+/// The eight bytes of the game's at `at`; none where they cannot be read.
+fn read_u64(at: usize) -> Option<usize> {
+    let mut bytes = [0_u8; 8];
+    (at != 0 && ravana_sys::safe::read(at, &mut bytes))
+        .then(|| usize::try_from(u64::from_le_bytes(bytes)).ok())
+        .flatten()
+}
+
+/// What the arena object the pointer at `pointer` names says of `memory`,
+/// asked as the give-back function asks it: none of its ranges where no
+/// arena stands or its block does not hold the address, a range where it
+/// handed one out there, else none of its ranges, its own block given back
+/// with nothing handed out at its address; nothing with `pointer` 0 or its
+/// table not read. The second question takes a lock of the game's that its
+/// owner may take again, as the give-back's caller may hold it.
+fn told(pointer: usize, memory: u64) -> Told {
+    if pointer == 0 {
+        return Told::Unknown;
+    }
+    let Some(object) = read_u64(pointer) else {
+        return Told::Unknown;
+    };
+    if object == 0 {
+        return Told::Elsewhere;
+    }
+    let entries = read_u64(object).and_then(|table| {
+        Some((
+            read_u64(table.checked_add(ARENA_OWNS)?)?,
+            read_u64(table.checked_add(ARENA_HANDED_OUT)?)?,
+        ))
+    });
+    let Some((owns, handed_out)) = entries.filter(|&(owns, handed)| owns != 0 && handed != 0)
+    else {
+        return Told::Unknown;
+    };
+    let owns = unsafe { std::mem::transmute::<usize, extern "system" fn(usize, u64) -> u8>(owns) };
+    if owns(object, memory) == 0 {
+        return Told::Elsewhere;
+    }
+    let handed_out =
+        unsafe { std::mem::transmute::<usize, extern "system" fn(usize, u64) -> u64>(handed_out) };
+    if handed_out(object, memory) == 0 {
+        Told::Elsewhere
+    } else {
+        Told::Range
+    }
 }
 
 /// The code put in each function's place, with the place of
@@ -64,12 +129,28 @@ fn hooks_of(
     ]
 }
 
+/// Notes where the game keeps its arena of bottom levels in the image at
+/// `base`, as `table` says, once the give-back function's load of it reads
+/// as the build has it and `RAVANA_RT_ARENA_TOLD` is on; said either way.
+fn arena_at(base: usize, table: &StructureMemory) {
+    if !ARENA_TOLD.on() {
+        return;
+    }
+    if table.arena.verify(base, ravana_sys::patch::holds) {
+        ARENA.store(base + table.arena.pointer, Ordering::Release);
+        tracing::info!(target: "d3d12", "memory given back is told apart by the game's arena of bottom levels (RAVANA_RT_ARENA_TOLD)");
+    } else {
+        tracing::warn!(target: "d3d12", offset = format_args!("{:#x}", table.arena.load.0), "the give-back function does not load the arena of bottom levels as this build has it; a block's first range is told from the block by what stands in it");
+    }
+}
+
 /// Puts code in the place of the game's two structure memory functions,
 /// in the image at `base` whose executable hashes to `build`, when host
-/// structures are asked for and Ravana knows the build. Both starts are
+/// structures are asked for and Ravana knows the build: both starts are
 /// checked first, and neither is taken over when one differs; one that
 /// still cannot be placed leaves the other calling the game's function as
-/// it was and nothing more, said. Called before the game runs.
+/// it was and nothing more, said. The arena of bottom levels is noted
+/// first ([`arena_at`]). Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
     if !structures::wanted() {
         return;
@@ -88,6 +169,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         tracing::warn!(target: "d3d12", offset = format_args!("{offset:#x}"), "a structure memory function is not as this build has it; host structures end only when the game's memory is used again");
         return;
     }
+    arena_at(base, &table);
     for (name, function, hook, place) in hooks_of(&table) {
         let placed = unsafe {
             ravana_sys::patch::detour::detour(
