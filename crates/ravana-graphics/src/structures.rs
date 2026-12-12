@@ -41,7 +41,12 @@
 //! while the block holds more, as the title's arena hands out its first
 //! range there, unless `RAVANA_RT_FIRST_RANGES=0`; once every structure
 //! call the title made before the give-back is sent, and only what those
-//! calls put, unless `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` (`order`). What a
+//! calls put, unless `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` (`order`). A
+//! bottom level the title rehydrates from its prebuilt archives lies in
+//! the streamed memory its archive came in, which the title never gives
+//! back through the call structures go back through: it ends as that
+//! streamed memory is released, in the same order, unless
+//! `RAVANA_RT_STREAMED_RELEASES=0` ([`released`]). What a
 //! list does to the book is seen by other lists only once it is sent, in
 //! the order the card runs them (`book`), and every build or copy takes a
 //! range of its own, as the card may still read the one standing for a
@@ -177,6 +182,11 @@ static FIRST_RANGES: Flag = Flag::new("RAVANA_RT_FIRST_RANGES", Rule::OnUnlessZe
 /// on unless 0.
 static SOURCES_AGAIN: Flag = Flag::new("RAVANA_RT_COPY_SOURCES_AGAIN", Rule::OnUnlessZero);
 
+/// Whether streamed memory the title releases ends the structures put in
+/// it, its prebuilt bottom levels: `RAVANA_RT_STREAMED_RELEASES`, on unless
+/// 0.
+static STREAMED_RELEASES: Flag = Flag::new("RAVANA_RT_STREAMED_RELEASES", Rule::OnUnlessZero);
+
 /// The instances a top level's range and array take room for at least
 /// while top levels are built in place.
 const TOP_ROOM_LEAST: u32 = 64;
@@ -198,6 +208,10 @@ thread_local! {
     /// another list, as `RAVANA_RT_COPY_SOURCES_AGAIN=0` has it; off for
     /// every other test.
     static SOURCES_LEFT_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a test on this thread leaves structures standing as their
+    /// streamed memory is released, as `RAVANA_RT_STREAMED_RELEASES=0` has
+    /// it; off for every other test.
+    static STREAMED_KEPT_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The bytes host structures' memory is bound to for a test on this
     /// thread, in place of the card's; none for every other test.
     static BOUND_TESTED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -466,9 +480,10 @@ struct Structure {
 /// compactions of Ravana's own with the bytes they took from and to, the
 /// top levels built, updated, built over one alike and built for
 /// updates, with their instances, the levels recorded, the bottom levels
-/// given back alone at the address of a block holding more, and the
-/// sources copies built again, since the start.
-static COUNTS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+/// given back alone at the address of a block holding more, the sources
+/// copies built again, and the structures ended as the streamed memory
+/// they lay in was released, since the start.
+static COUNTS: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
 
 /// Where [`COUNTS`] counts builds.
 const BUILDS: usize = 0;
@@ -548,6 +563,10 @@ const FIRST_RANGES_ALONE: usize = 22;
 /// Where it counts the sources copies built again, as the frame's budget
 /// gave them on another list not sent yet (`RAVANA_RT_COPY_SOURCES_AGAIN`).
 const SOURCES_AGAIN_BUILT: usize = 23;
+
+/// Where it counts the structures ended as the streamed memory they lay in
+/// was released (`RAVANA_RT_STREAMED_RELEASES`).
+const ENDED_WITH_STREAMED: usize = 24;
 
 /// The blocks of structure memory the title was given, by address, with
 /// their bytes.
@@ -669,6 +688,62 @@ pub fn given_back(memory: u64) {
     order::give_back(memory, (block, waited, held));
 }
 
+/// Ends the structures put in the `bytes` of streamed memory at `start`
+/// the title releases: the bottom levels it rehydrated there from its
+/// prebuilt archives, which lie in their archive's streamed memory and go
+/// with it, as the title gives none of them back through [`given_back`].
+/// The builds waiting there for a later frame are dropped at once; the
+/// rest waits for every structure call the title made before it to be sent
+/// and then ends only what those calls put, as a give-back does, unless
+/// `RAVANA_RT_GIVE_BACKS_IN_ORDER=0`, which ends it at once. Nothing with
+/// `RAVANA_RT_STREAMED_RELEASES=0`. Called only with host structures on.
+pub fn released(start: u64, bytes: u64) {
+    if bytes == 0 || !streamed_releases() {
+        return;
+    }
+    if record::on() {
+        record::released(start, bytes);
+    }
+    let end = start.saturating_add(bytes);
+    budget::forget(start, end);
+    if order::on() {
+        order::release(start, bytes);
+    } else {
+        ended_released((start, end), u64::MAX);
+    }
+}
+
+/// Ends the structures in the title addresses `start` up to `end` of
+/// released streamed memory that calls numbered before `number` put,
+/// counted, each noted for the sort of instances naming none.
+fn ended_released((start, end): (u64, u64), number: u64) {
+    let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let ended: Vec<u64> = book
+        .range(start..end)
+        .filter(|(_, structure)| structure.born < number)
+        .map(|(&at, _)| at)
+        .collect();
+    for at in &ended {
+        if book.remove(at).is_some_and(|structure| !structure.top) {
+            instances::changed();
+        }
+    }
+    drop(book);
+    nameless::ended(&ended);
+    COUNTS[ENDED_WITH_STREAMED]
+        .fetch_add(u64::try_from(ended.len()).unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Whether streamed memory released ends the structures in it: the
+/// switch, and in a test unless its thread turned it off.
+fn streamed_releases() -> bool {
+    #[cfg(test)]
+    if STREAMED_KEPT_TESTED.get() {
+        return false;
+    }
+    STREAMED_RELEASES.on()
+}
+
 /// Ends what the memory `given` gave back holds, now that every structure
 /// call made before it was sent or let go: where it gave back a block that
 /// is not its first range alone ([`first_range`]), the block no longer
@@ -676,9 +751,14 @@ pub fn given_back(memory: u64) {
 /// it dropped, and every structure in it a call before it put; else the
 /// structure at its address, where a call before it put it. A structure
 /// ended that the book did not hold at the give-back's call is counted:
-/// ending at the call missed it.
+/// ending at the call missed it. Streamed memory released ends every
+/// structure such calls put in it ([`ended_released`]).
 fn ended_in_order(given: &order::Given) {
     let memory = given.memory;
+    if let Some(bytes) = given.released {
+        ended_released((memory, memory.saturating_add(bytes)), given.number);
+        return;
+    }
     let whole = given
         .block
         .filter(|&size| !(first_ranges() && first_range(memory, size, given.waited)));
@@ -3181,7 +3261,7 @@ pub fn overlapping<T>(
 /// levels built whole, updated, built over one alike and built for updates
 /// and their instances; and what the builds were given, the geometries
 /// passing their count, those widened and the copies made.
-fn speak_levels_and_given(counts: &[u64; 24]) {
+fn speak_levels_and_given(counts: &[u64; 25]) {
     let (waiting, held, [given_wanted, given_aged]) = budget::figures();
     let [held_for_memory, memory_stops, over_bound, named_past_target] = budget::memory_figures();
     let ([snapshots, went_past, dropped_unsent], ring_free) = frozen::figures();
@@ -3250,8 +3330,9 @@ fn speak_peak() {
 /// tables for want of room, the top levels whose instances the
 /// processor read, the calls on no list of Ravana's, the geometries whose
 /// indices or positions were unpacked, the structures ended as the title
-/// gave their memory back and the bottom levels given back alone at the
-/// address of a block holding more ([`first_range`]), the give-backs that
+/// gave their memory back, those ended as the streamed memory they lay in
+/// was released ([`released`]) and the bottom levels given back alone at
+/// the address of a block holding more ([`first_range`]), the give-backs that
 /// waited for calls before them, those that ended a structure the book did
 /// not hold at their call, those that went past a call left open, and the
 /// bottom levels dropped as put after a newer one (`order`), the bottom
@@ -3314,6 +3395,7 @@ fn speak(_frames: u64, long: bool) {
         unpacked_indices = counts[UNPACKED_INDICES],
         unpacked_positions = counts[UNPACKED_POSITIONS],
         given_back = counts[GIVEN_BACK],
+        ended_with_streamed = counts[ENDED_WITH_STREAMED],
         first_ranges = counts[FIRST_RANGES_ALONE],
         given_back_waited = waited,
         given_back_late = late,

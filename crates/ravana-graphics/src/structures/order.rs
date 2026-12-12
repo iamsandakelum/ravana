@@ -13,7 +13,9 @@
 //! give-back the next one: it ends structures only once every call
 //! numbered before it is closed, and then only those put by calls before
 //! it ([`settle`]). A call left open past [`STALE`] holds no give-back
-//! back, counted.
+//! back, counted. Streamed memory the game releases, where its prebuilt
+//! bottom levels lie, takes its number and waits its turn the same way
+//! ([`release`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,6 +74,9 @@ pub(super) struct Given {
     pub(super) waited: bool,
     /// Whether the book held a structure at that address at the call.
     pub(super) held: bool,
+    /// The bytes of streamed memory released from that address, every
+    /// structure put in them ending; none for memory given back.
+    pub(super) released: Option<u64>,
 }
 
 /// The numbers taken, the calls open and the give-backs waiting.
@@ -185,6 +190,35 @@ pub(super) fn made_since(given: &Given) -> bool {
 /// every call made so far, it waits for those still open, counted, then
 /// ends what it gives back with every other give-back ready ([`settle`]).
 pub(super) fn give_back(memory: u64, (block, waited, held): (Option<u64>, bool, bool)) {
+    queued(|number| Given {
+        number,
+        memory,
+        block,
+        waited,
+        held,
+        released: None,
+    });
+}
+
+/// The `bytes` of streamed memory at `memory` released now: numbered after
+/// every call made so far, it waits for those still open, counted, then
+/// ends every structure a call before it put in them, with every other
+/// give-back ready ([`settle`]).
+pub(super) fn release(memory: u64, bytes: u64) {
+    queued(|number| Given {
+        number,
+        memory,
+        block: None,
+        waited: false,
+        held: false,
+        released: Some(bytes),
+    });
+}
+
+/// Queues the give-back `made` makes of the next number, counted where a
+/// call before it is open, then ends what every give-back ready gives
+/// back ([`settle`]).
+fn queued(made: impl FnOnce(u64) -> Given) {
     {
         let mut order = order();
         let number = order.next;
@@ -192,13 +226,8 @@ pub(super) fn give_back(memory: u64, (block, waited, held): (Option<u64>, bool, 
         if !order.open.is_empty() {
             COUNTS[WAITED].fetch_add(1, Ordering::Relaxed);
         }
-        order.waiting.push_back(Given {
-            number,
-            memory,
-            block,
-            waited,
-            held,
-        });
+        let given = made(number);
+        order.waiting.push_back(given);
     }
     settle();
 }

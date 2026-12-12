@@ -789,6 +789,98 @@ fn structures_end_with_their_memory() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// A rehydrate of `triangles` at `destination`, given the least bytes, as
+/// the title's prebuilt bottom levels in streamed memory are.
+fn prebuilt(destination: u64, triangles: Triangles) -> Job {
+    Job {
+        span: crate::rays::ALIGNMENT,
+        ..job(destination, 0, 0, Inputs::Bottom(vec![triangles]))
+    }
+}
+
+/// On the card: bottom levels the title rehydrates into streamed memory
+/// end as that memory is released. One sent before the release ends, and
+/// its range goes once its list is let go; one whose call came before the
+/// release, its list sent after, ends once that list is sent; one
+/// rehydrated at a released address by a call after the release, its list
+/// sent before the release's turn, stands; one beside the range stands; a
+/// build held there for a later frame is dropped at the release. With
+/// `RAVANA_RT_STREAMED_RELEASES=0` every one stands, its range with it,
+/// and the held build still waits, as before: a session's worth of
+/// prebuilt bottom levels stood so for good.
+#[test]
+fn prebuilt_bottom_levels_end_with_their_streamed_memory_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let after = |base: u64| {
+        let (first, second, held, gone, beside) = (
+            base + 0x100,
+            base + 0x4100,
+            base + 0x8100,
+            base + 0xC100,
+            base + 0x10_0100,
+        );
+        let mut standing = HostList::fresh(host).unwrap();
+        let jobs = [first, gone, beside].map(|address| prebuilt(address, triangles));
+        recorded(host, &mut standing, &jobs, true);
+        ran(host, standing);
+        let range = {
+            let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::downgrade(&book.get(&gone).unwrap().range)
+        };
+        super::OVER_TARGET_TESTED.set(true);
+        crate::frame_begun();
+        let mut holding = HostList::fresh(host).unwrap();
+        super::called(host, &mut holding, vec![prebuilt(held, triangles)], true);
+        submitted(&mut holding);
+        ran(host, holding);
+        super::OVER_TARGET_TESTED.set(false);
+        let waited = super::budget::waits_within(held, held + 1);
+        let call = super::order::called();
+        let mut late = HostList::fresh(host).unwrap();
+        super::book::calling(&mut late, call);
+        record_jobs(host, &mut late, &[prebuilt(second, triangles)], true);
+        super::released(base, 0x1_0000);
+        let still = at(gone).is_some();
+        let again = super::order::called();
+        let mut anew = HostList::fresh(host).unwrap();
+        super::book::calling(&mut anew, again);
+        record_jobs(host, &mut anew, &[prebuilt(first, triangles)], true);
+        submitted(&mut anew);
+        submitted(&mut late);
+        ran(host, anew);
+        ran(host, late);
+        let found = [first, second, gone, beside].map(|address| at(address).is_some());
+        let waits = super::budget::waits_within(held, held + 1);
+        super::budget::forget(base, base + 0x20_0000);
+        ((waited, still), found, waits, range.upgrade().is_none())
+    };
+    let ended = COUNTS[super::ENDED_WITH_STREAMED].load(Ordering::Relaxed);
+    assert_eq!(
+        after(0x7B10_0000_0000),
+        ((true, true), [true, false, false, true], false, true)
+    );
+    assert_eq!(
+        COUNTS[super::ENDED_WITH_STREAMED].load(Ordering::Relaxed),
+        ended + 2
+    );
+    super::STREAMED_KEPT_TESTED.set(true);
+    let kept = after(0x7B10_1000_0000);
+    super::STREAMED_KEPT_TESTED.set(false);
+    assert_eq!(kept, ((true, true), [true, true, true, true], true, false));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// Whether a block of structure memory stands at title address `block`.
 fn a_block_at(block: u64) -> bool {
     BLOCKS
