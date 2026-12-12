@@ -13,7 +13,10 @@
 //! load of eight dwords at a computed byte through a picked descriptor
 //! reads the same with wide loads and with constant rows. What a
 //! translation reads of its tables is noted where it is collected. Read
-//! through lists, a table's entry is the heap slot its list's word names.
+//! through lists, a table's entry is the heap slot its list's word names;
+//! a constant buffer or a buffer read raw that the list gives by a raw
+//! view and byte offset is read there, zeros at and past its bytes, the
+//! entry named to the host, but for one also read through its format.
 
 use ravana_d3d::{BufferView, TexelFormat};
 
@@ -26,7 +29,7 @@ use super::card::{
 use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::reads::{IndexSource, PickedIndex, TableRead, ViewNeed, collected};
 use super::word_views::word_view;
-use crate::emit::binding::{HostWord, LISTS_SLOT, WordKind};
+use crate::emit::binding::{HostWord, LISTED_BY_ADDRESS, LISTS_SLOT, WordKind};
 use crate::emit::switches::lower_switches;
 use crate::encode::{LITERAL, int, mubuf, smem, smem_offset, sop1, sop2, vgpr, vop1, vop2};
 use crate::native::ResourceKind;
@@ -1402,4 +1405,198 @@ fn reports_keep_to_programs_that_may_write_views() {
     for (shape, reports) in shapes {
         assert_eq!(Program::new(shape, 0).reports_views(), reports, "{shape:?}");
     }
+}
+
+/// What a case expects a load of a listed constant buffer, whose four
+/// dwords start at the first byte, to read at a byte.
+type Expected<'a> = &'a dyn Fn((u32, u32)) -> u32;
+
+/// A constant buffer at a table's first entry read through its list as the
+/// host gives it with lists by address: scalar loads of four dwords at
+/// bytes 0x14 and 0x104 and a buffer load of two at the byte each lane
+/// computes, up to 260. Given as a raw view at slot 40 with the constants
+/// 0x20 bytes into it and 256 bytes long, they read the view there, four
+/// dwords whose first byte lies at or past the constants' bytes reading
+/// zeros, as a constant view's rows past its end do, and the load at 0x14
+/// with no test, lying in the first 256 bytes every constant buffer the
+/// host gives holds; given as a view of its own at slot 41, offset 0 and no
+/// bound of its own, they read that view. The program reads its list, no
+/// table word, and names the entry read so.
+#[test]
+fn constant_buffers_a_list_gives_by_offset_are_read_there() {
+    let window: Vec<u32> = (0..128).map(|dword| 0xC0B0_0000 | dword).collect();
+    let own: Vec<u32> = (0..128).map(|dword| 0xD1D0_0000 | dword).collect();
+    let views = [(40, &window), (41, &own)].map(|(slot, dwords)| HeapView {
+        slot,
+        writable: false,
+        held: Held::Buffer(BufferView::Raw, dwords),
+    });
+    let [head, tail] = at_byte("buffer_load_dwordx2", STORED + 8, Some(INDEX), 0, 8);
+    let scalar = |at: u32, block: u32| {
+        let loaded = LOADED_DESCRIPTORS + 4 + 4 * block;
+        [
+            smem("s_buffer_load_dwordx4", loaded, LOADED_DESCRIPTORS, at).to_vec(),
+            (0..4)
+                .map(|dword| vop1("v_mov_b32", STORED + 4 * block + dword, loaded + dword))
+                .collect(),
+        ]
+        .concat()
+    };
+    let body = [
+        loaded(1),
+        scalar(0x14, 0),
+        scalar(0x104, 1),
+        vec![
+            vop2("v_and_b32", INDEX, int(63), LOADED),
+            vop2("v_lshlrev_b32", INDEX, int(2), INDEX),
+            head,
+            tail,
+        ],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4, STORED + 8], None);
+    let native = table_program(&words, &[(ResourceKind::Cbv, 0, 0)], false);
+    let facts = HostFacts {
+        table_lists: true,
+        lists_by_address: true,
+        ..HostFacts::default()
+    };
+    let output = validated_with(&native, facts, LowerSwitches::default());
+    assert!(output.finished.root_srvs.contains(&LISTS_SLOT));
+    assert!(
+        !output
+            .user_data
+            .iter()
+            .any(|word| word.kind == WordKind::Table)
+    );
+    assert_eq!(output.listed, [(TABLE_SLOT, 0)]);
+    let list_word = output
+        .user_data
+        .iter()
+        .find(|word| word.kind == WordKind::Host(HostWord::TableList))
+        .map(|word| usize::try_from(word.index).unwrap())
+        .unwrap();
+    let mut user_data = vec![0; list_word + 1];
+    user_data[list_word] = 32;
+    let offset = [0, LISTED_BY_ADDRESS | 1, 40, 0x20, 256];
+    let alone = [0, LISTED_BY_ADDRESS | 1, 41, 0, u32::MAX];
+    let in_view = |(first, byte): (u32, u32)| {
+        if first < 256 {
+            window[usize::try_from((0x20 + byte) / 4).unwrap()]
+        } else {
+            0
+        }
+    };
+    let of_its_own = |(_, byte): (u32, u32)| own[usize::try_from(byte / 4).unwrap()];
+    let cases: [(&[u32], Expected<'_>); 2] = [(&offset, &in_view), (&alone, &of_its_own)];
+    let lanes = lanes();
+    for mut gpu in gpus() {
+        for &(lists, read) in &cases {
+            let ran = lanes_ran_listed(&mut gpu, &output, &user_data, (&lanes, 3), (&views, lists));
+            for (got, lane) in ran.iter().zip(&lanes) {
+                let byte = (lane[0] & 63) * 4 + 8;
+                let wanted = [
+                    read((0x14, 0x14)),
+                    read((0x14, 0x18)),
+                    read((0x14, 0x1C)),
+                    read((0x14, 0x20)),
+                    read((0x104, 0x104)),
+                    read((0x104, 0x108)),
+                    read((0x104, 0x10C)),
+                    read((0x104, 0x110)),
+                    read((byte, byte)),
+                    read((byte, byte + 4)),
+                    0,
+                    0,
+                ];
+                assert_eq!(
+                    got.as_slice(),
+                    wanted.as_slice(),
+                    "lists {lists:?}, lane {lane:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A view a table's list gives that the program reads raw is read through
+/// the view its list's word names, and named to the host as read by offset
+/// nowhere: lists give constant buffers alone by offset.
+#[test]
+fn buffers_read_raw_are_read_through_their_views() {
+    let [head, tail] = at_byte("buffer_load_dwordx2", STORED + 4, Some(INDEX), 0, 8);
+    let body = [
+        loaded(1),
+        smem(
+            "s_buffer_load_dwordx4",
+            LOADED_DESCRIPTORS + 4,
+            LOADED_DESCRIPTORS,
+            0x14,
+        )
+        .to_vec(),
+        (0..4)
+            .map(|dword| vop1("v_mov_b32", STORED + dword, LOADED_DESCRIPTORS + 4 + dword))
+            .collect(),
+        vec![vop2("v_and_b32", INDEX, int(15), LOADED), head, tail],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4], None);
+    let native = table_program(&words, &[(ResourceKind::Srv, 0, 0)], false);
+    let by_address = HostFacts {
+        table_lists: true,
+        lists_by_address: true,
+        ..HostFacts::default()
+    };
+    let output = validated_with(&native, by_address, LowerSwitches::default());
+    let plain = validated_with(
+        &native,
+        HostFacts {
+            table_lists: true,
+            ..HostFacts::default()
+        },
+        LowerSwitches::default(),
+    );
+    assert_eq!(output.listed, []);
+    assert_eq!(output.finished.container, plain.finished.container);
+}
+
+/// A constant buffer a table's list gives that the program reads in dwords
+/// and also through a format is read through the view its list's word
+/// names everywhere, and named to the host as read by offset nowhere.
+#[test]
+fn entries_also_read_through_a_format_are_read_as_views() {
+    let [head, tail] = indexed("buffer_load_format_x", STORED + 4, INDEX, 0);
+    let body = [
+        loaded(1),
+        smem(
+            "s_buffer_load_dwordx4",
+            LOADED_DESCRIPTORS + 4,
+            LOADED_DESCRIPTORS,
+            0x14,
+        )
+        .to_vec(),
+        (0..4)
+            .map(|dword| vop1("v_mov_b32", STORED + dword, LOADED_DESCRIPTORS + 4 + dword))
+            .collect(),
+        vec![vop2("v_and_b32", INDEX, int(15), LOADED), head, tail],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4], None);
+    let native = table_program(&words, &[(ResourceKind::Cbv, 0, 0)], false);
+    let facts = HostFacts {
+        table_lists: true,
+        lists_by_address: true,
+        ..HostFacts::default()
+    };
+    let output = validated_with(&native, facts, LowerSwitches::default());
+    let plain = validated_with(
+        &native,
+        HostFacts {
+            table_lists: true,
+            ..HostFacts::default()
+        },
+        LowerSwitches::default(),
+    );
+    assert_eq!(output.listed, [] as [(u8, u32); 0]);
+    assert_eq!(output.finished.container, plain.finished.container);
 }

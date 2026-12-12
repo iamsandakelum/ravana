@@ -31,7 +31,6 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ravana_programs::emit::binding::LISTED_BY_ADDRESS;
 use ravana_programs::native::{Binding, ResourceKind, RootKind};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
@@ -831,8 +830,7 @@ fn readied(
         .list
         .listed
         .taken(place.slot)
-        .and_then(|words| words.get(usize::try_from(number).ok()?).copied())
-        .filter(|&word| word & LISTED_BY_ADDRESS == 0);
+        .and_then(|words| crate::draw::lists::shown_at(words, usize::try_from(number).ok()?));
     if let Some(listed) = listed {
         readable(card.host, card.list, heap, slot, writes);
         heap_pass::table_slot(heap, slot, true);

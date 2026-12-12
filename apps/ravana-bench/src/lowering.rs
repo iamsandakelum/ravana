@@ -353,8 +353,9 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 /// `--reports` besides the first title slot whose reads are reported and
 /// with `--events` that programs report their events, tables read through
 /// lists unless `RAVANA_TABLE_LISTS` is `0`, as a
-/// game run reads them, and the lowering's and the ladder's switches as the
-/// environment sets them,
+/// game run reads them, their constant buffers by offset with
+/// `RAVANA_LISTS_BY_ADDRESS=1`, and the lowering's and the ladder's
+/// switches as the environment sets them,
 /// so a corpus can be taken in another order, with other forms or with a
 /// lowering switch on.
 pub(crate) fn card_options() -> Options {
@@ -385,6 +386,8 @@ pub(crate) fn card_options() -> Options {
                 0
             },
             table_lists: read("RAVANA_TABLE_LISTS").as_deref() != Some("0"),
+            lists_by_address: read("RAVANA_TABLE_LISTS").as_deref() != Some("0")
+                && read("RAVANA_LISTS_BY_ADDRESS").as_deref() == Some("1"),
             events,
             ..HostFacts::default()
         },
@@ -531,6 +534,14 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
     let mut all: Vec<u64> = lowered.sizes.values().flatten().copied().collect();
     all.sort_unstable();
     let _ = writeln!(out, "  every stage lowered {}: {}", all.len(), spread(&all));
+    let over = |least: u64| all.iter().filter(|&&size| size >= least).count();
+    let _ = writeln!(
+        out,
+        "  every stage lowered {} bytes in all, {} programs of 64 KiB or more, {} of 256 KiB or more",
+        all.iter().sum::<u64>(),
+        over(64 << 10),
+        over(256 << 10)
+    );
     if let Some(folder) = reference {
         let cached = cached_sizes(folder);
         let held: usize = cached.values().map(Vec::len).sum();

@@ -22,9 +22,11 @@
 //! standing on its own views; and a table two programs read readies the
 //! entries each reads, found by its records or at its place. With
 //! `RAVANA_LISTS_BY_ADDRESS`, a program translated for it is given the
-//! constant buffers of its tables by address in their lists, with no view
-//! staged for them, their memory handed to the call's readying, and its
-//! lists are kept apart from those of a program reading them through views.
+//! buffers of its tables it reads by address as a raw view, byte offset and
+//! bytes beside its list: those of the fed heap in one window staged once,
+//! constants elsewhere in raw views of their copies, others in their own
+//! views, and its lists are kept apart from those of a program reading
+//! them through views.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -38,7 +40,7 @@ use super::method;
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::pc::{PcHeap, Rests, SHADER_READ};
 use crate::descriptor::record::{self, VIEW_TAG};
-use crate::descriptor::write::{constant, shader_resource};
+use crate::descriptor::write::{constant, placed_resource, shader_resource};
 use crate::draw::binder::{Fresh, Heaps};
 use crate::draw::lists::{HADS, Had};
 use crate::draw::plan::{Entry, SlotPlan};
@@ -313,21 +315,98 @@ fn lists_name_where_each_view_lies() {
     assert_eq!(other % 16, 0);
 }
 
-/// A title heap as large as the card's view heap, its table over a buffer
-/// view past the mirrored slots, two constant views and a slot with
-/// nothing, read by a program translated to read its constant buffers by
-/// address, the constants taken as the fed heap's: the buffer's word names
-/// its staged view, each constant's word carries the by-address bit and
-/// names the three words after the list, the constants' address low and
-/// high and their bytes, and the null slot is named for the slot with
-/// nothing; only the buffer's view is staged, and both constants' memory is
-/// handed to the call's readying of title memory by address. The same table
-/// read by a program reading its constants through views has a list of its
-/// own on the same list, its constants named by staged or scratch slots;
-/// and on a list of its own, with the constants not the fed heap's, the
-/// program translated for constants by address is given their views too.
+/// Writes into `state`'s title slot `slot` a placed raw view of 16 dwords
+/// at title `address`.
+fn write_placed_raw(state: &DescriptorHeap, slot: u32, address: u64) {
+    let mut resource = [0_u32; 14];
+    resource[0] = 1;
+    resource[4] = 64;
+    let mut view = [0_u32; 16];
+    view[..10].copy_from_slice(&[39, 1, 0x1688, 0, 0, 0, 16, 0, 1, 0]);
+    view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap();
+    view[11] = u32::try_from(address >> 32).unwrap();
+    let handle = state.handle(slot).unwrap();
+    unsafe {
+        placed_resource(
+            std::ptr::null_mut(),
+            &raw const resource,
+            &raw const view,
+            handle,
+        );
+    }
+}
+
+/// The three words the list `words` gives its entry `number` read by
+/// address, its word carrying the flag.
+fn three_of(words: &[u32], number: usize) -> [u32; 3] {
+    let word = words[number];
+    assert_ne!(word & LISTED_BY_ADDRESS, 0);
+    let at = number + usize::try_from(word & !LISTED_BY_ADDRESS).unwrap();
+    words[at..at + 3].try_into().unwrap()
+}
+
+/// The lists of `table`, and on the first list of `viewed`, the same table
+/// read through views, that three lists of their own on `host` make in the
+/// title heap `views`, the first two with `fed` taken as the fed heap: the
+/// first list's two, the second's and the third's; and how many views the
+/// first list staged in `region`.
+fn given_lists(
+    host: &'static Host,
+    views: *mut c_void,
+    (table, viewed): (&Fresh<'_>, &Fresh<'_>),
+    (fed, region): (
+        &Arc<crate::memory::copy::Copy>,
+        &crate::descriptor::staged::Region,
+    ),
+) -> ([Arc<[u32]>; 4], usize) {
+    let title = [views.expose_provenance(), 0];
+    let before = region.standing();
+    let mut first = HostList::fresh(host).unwrap();
+    let mut card = CardHeaps {
+        host,
+        list: &mut first,
+        title,
+    };
+    crate::draw::run::FED_TESTED.set(Some(Arc::clone(fed)));
+    let named = card.list(table).unwrap();
+    let staged = region.standing() - before;
+    let other = card.list(viewed).unwrap();
+    let mut second = HostList::fresh(host).unwrap();
+    let mut card = CardHeaps {
+        host,
+        list: &mut second,
+        title,
+    };
+    let seconds = card.list(table).unwrap();
+    crate::draw::run::FED_TESTED.set(None);
+    let mut third = HostList::fresh(host).unwrap();
+    let mut card = CardHeaps {
+        host,
+        list: &mut third,
+        title,
+    };
+    let unfed = card.list(table).unwrap();
+    assert!(first.reset().is_ok());
+    assert!(second.reset().is_ok());
+    assert!(third.reset().is_ok());
+    ([named, other, seconds, unfed], staged)
+}
+
+/// A title heap as large as the card's view heap, its table past the
+/// mirrored slots over a typed view of a buffer, two constant views, a
+/// placed raw view and a slot with nothing, every entry read by a program
+/// translated to read them by address, the title memory taken as the fed
+/// heap's: each word carries the flag and names its three words after the
+/// list; the constants and the placed view are given in one window of the
+/// fed heap, staged once, at their bytes' place in it with their bytes;
+/// the typed view keeps its staged view whole; the constant buffer with no
+/// record is given the null slot with no bytes. A second list finds the
+/// same window. The same table read through views has a list of its own on
+/// the same list, naming no flag. With the memory not the fed heap's, a
+/// list gives the constants raw views of their copy in slots of its own,
+/// on 16 bytes with their bytes, and the placed view its staged view whole.
 #[test]
-fn constant_buffers_are_given_by_address_in_lists() {
+fn buffers_are_given_by_address_in_lists() {
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -339,26 +418,28 @@ fn constant_buffers_are_given_by_address_in_lists() {
     };
     let release: Count = unsafe { method(views, 0x10) };
     let state = unsafe { Object::<DescriptorHeap>::state(views) };
-    let past = pc.sizing().mirrored + 30;
+    let past = pc.sizing().mirrored + 40;
     let null = host.views().null_slot();
     let title = vec![0_u8; 8192 + 256];
     let start = on_256(&title);
     let object = buffer(start);
     write_views(state, (object, start), [5, 6, past], [past + 1, past + 2]);
+    write_placed_raw(state, past + 3, start + 512);
     let kinds = [
         ResourceKind::Srv,
         ResourceKind::Cbv,
         ResourceKind::Cbv,
         ResourceKind::Srv,
+        ResourceKind::Cbv,
     ];
     let by_address = SlotPlan {
-        given: vec![1, 2],
+        given: vec![0, 1, 2, 3, 4],
         ..plan_of(&kinds)
     };
     let through_views = plan_of(&kinds);
     let table = Fresh {
         handle: state.handle(past).unwrap() as u64,
-        count: 4,
+        count: 5,
         plan: &by_address,
         selected: &[],
         stores: false,
@@ -367,83 +448,48 @@ fn constant_buffers_are_given_by_address_in_lists() {
         plan: &through_views,
         ..table
     };
+    let fed = crate::memory::factory::make(host, crate::memory::factory::Kind::Unordered, 8192)
+        .map(|buffer| {
+            Arc::new_cyclic(|myself| {
+                crate::memory::copy::Copy::fed(start, 8192, buffer, myself.clone())
+            })
+        })
+        .unwrap();
+    let skew = u32::try_from(fed.shader_buffer().at % 16).unwrap();
     let region = pc.staged().unwrap();
-    let before = region.standing();
-    let mut list = HostList::fresh(host).unwrap();
-    let mut card = CardHeaps {
-        host,
-        list: &mut list,
-        title: [views.expose_provenance(), 0],
-    };
-    crate::draw::lists::FED_TESTED.set(true);
-    let named = card.list(&table).unwrap();
-    crate::draw::lists::FED_TESTED.set(false);
-    let staged = region.standing() - before;
-    let handed = card.list.listed.take_by_address();
-    let other = card.list(&viewed).unwrap();
-    assert!(list.reset().is_ok());
-    drop(list);
-    let (unfed, unhanded) = listed_alone(host, views, &table);
-    drop(pc);
+    let ([named, other, seconds, unfed], staged) =
+        given_lists(host, views, (&table, &viewed), (&fed, region));
+    let window = three_of(&named, 1)[0];
+    let held = region.holds(three_of(&named, 0)[0]) && region.holds(window);
+    let own = pc.is_scratch(three_of(&unfed, 1)[0]) && pc.is_scratch(three_of(&unfed, 2)[0]);
+    drop((fed, pc));
     let let_go: Count = unsafe { method(object, 0x10) };
     assert_eq!(unsafe { let_go(object) }, 0);
     assert_eq!(unsafe { release(views) }, 0);
     drop(title);
-    let low = |address: u64| u32::try_from(address & 0xFFFF_FFFF).unwrap();
-    let high = |address: u64| u32::try_from(address >> 32).unwrap();
-    assert_eq!(named.len(), 4 + 6);
+    let whole = crate::draw::lists::WHOLE;
+    assert_eq!(named.len(), 5 + 15);
+    assert!(named[..5].iter().all(|&word| word & LISTED_BY_ADDRESS != 0));
+    assert!(held && own);
+    assert_eq!(three_of(&named, 0)[1..], [0, whole]);
     assert_eq!(
-        (named[1], named[2], named[3]),
-        (LISTED_BY_ADDRESS | 3, LISTED_BY_ADDRESS | 5, null)
+        crate::draw::lists::shown_at(&named, 0),
+        Some(three_of(&named, 0)[0])
     );
-    assert_eq!(
-        named[4..],
-        [
-            low(start),
-            high(start),
-            256,
-            low(start + 16),
-            high(start + 16),
-            256
-        ]
-    );
-    assert_eq!(staged, 1);
-    assert_eq!(handed, [(start, 256), (start + 16, 256)]);
-    assert_eq!(other.len(), 4);
-    assert_eq!(other[0], named[0]);
-    assert!(
-        other[1..3]
-            .iter()
-            .all(|&word| word & LISTED_BY_ADDRESS == 0 && word != null)
-    );
-    let viewed_words = |words: &[u32]| {
-        words
-            .iter()
-            .all(|&word| word & LISTED_BY_ADDRESS == 0 && word != null)
-    };
-    assert_eq!(unfed.len(), 4);
-    assert!(viewed_words(&unfed[1..3]));
-    assert_eq!(unhanded, [] as [(u64, u64); 0]);
-}
-
-/// The list of `table` in the title heap `views` a list of its own on
-/// `host` makes, and the constant buffers it hands to the call's readying
-/// of title memory by address.
-fn listed_alone(
-    host: &'static Host,
-    views: *mut c_void,
-    table: &Fresh<'_>,
-) -> (Arc<[u32]>, Vec<(u64, u64)>) {
-    let mut list = HostList::fresh(host).unwrap();
-    let mut card = CardHeaps {
-        host,
-        list: &mut list,
-        title: [views.expose_provenance(), 0],
-    };
-    let words = card.list(table).unwrap();
-    let handed = card.list.listed.take_by_address();
-    assert!(list.reset().is_ok());
-    (words, handed)
+    assert_eq!(three_of(&named, 1), [window, skew, 256]);
+    assert_eq!(three_of(&named, 2), [window, skew + 16, 256]);
+    assert_eq!(three_of(&named, 3), [window, skew + 512, 64]);
+    assert_eq!(three_of(&named, 4), [null, 0, 0]);
+    assert_eq!(crate::draw::lists::shown_at(&named, 1), None);
+    assert_eq!(staged, 2);
+    assert_eq!(three_of(&seconds, 1)[0], window);
+    assert_eq!(other.len(), 5);
+    assert!(other.iter().all(|&word| word & LISTED_BY_ADDRESS == 0));
+    assert_eq!(unfed.len(), 5 + 15);
+    assert_eq!(three_of(&unfed, 1)[1..], [0, 256]);
+    assert_eq!(three_of(&unfed, 2)[1..], [0, 256]);
+    assert_eq!(three_of(&unfed, 3)[1..], [0, whole]);
+    assert_eq!(three_of(&unfed, 4), [null, 0, 0]);
 }
 
 /// With the check on, a list made over a staged view that stands finds it

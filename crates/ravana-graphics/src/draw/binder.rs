@@ -734,7 +734,6 @@ fn ready_memory(
         written: &written,
         constants: &constants,
         views: &views,
-        ranges: &[],
         used,
         group: stage.translation.group,
     })
@@ -1018,13 +1017,17 @@ fn list_of(
     {
         for entry in &slot.entries {
             let number = usize::try_from(entry.offset / DESCRIPTOR_DWORDS).unwrap_or(usize::MAX);
-            if words
-                .get(number)
-                .is_some_and(|&word| word & LISTED_BY_ADDRESS != 0)
-            {
+            let word = words.get(number).copied();
+            let given = word.is_some_and(|word| word & LISTED_BY_ADDRESS != 0);
+            let shown = if given {
+                super::lists::shown_at(words, number)
+            } else {
+                word
+            };
+            if given && shown.is_none() {
                 continue;
             }
-            let why = words.get(number).map_or(super::null_reads::PAST, |&word| {
+            let why = shown.map_or(super::null_reads::PAST, |word| {
                 heaps.null_read(handle, entry.offset, Some(word))
             });
             let at = handle.saturating_add(u64::from(entry.offset) * 4);

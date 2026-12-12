@@ -2227,6 +2227,36 @@ impl HostList {
         Some((buffer.resource.as_raw().addr(), writable, offset, rest))
     }
 
+    /// The shader buffer of the copy of title memory holding `address` on
+    /// `host`, made now if there is none, the byte of `address` in it and
+    /// the bytes from there to the copy's end, `length` bytes from
+    /// `address` asked to be brought up to date at submission as
+    /// [`HostList::find`] asks them; the copy the list keeps borrowed. None
+    /// when no copy holds it or can be made.
+    pub fn raw_part(
+        &mut self,
+        host: &Host,
+        address: u64,
+        length: u64,
+    ) -> Option<(ID3D12Resource, u64, u64)> {
+        let copy = self.found.answer(host, address, length)?;
+        let gpu = copy.gpu_at(address)?;
+        let (start, bytes) = copy.range();
+        let rest = (start + bytes).checked_sub(address)?;
+        refresh_in(
+            (
+                (&mut self.open_uses, &mut self.asked),
+                &mut self.refreshing,
+                &mut self.steps,
+            ),
+            &copy,
+            (address, length.max(1).min(rest)),
+        );
+        let buffer = copy.shader_buffer();
+        let offset = gpu.checked_sub(buffer.gpu)? + buffer.at;
+        Some((buffer.resource.clone(), offset, rest))
+    }
+
     /// The copy of title memory holding `length` bytes from `address` on
     /// `host`, as [`memory::table::find`] gives it, kept for this list's
     /// later binds with `RAVANA_FIND_MEMO=1` while the table's answers

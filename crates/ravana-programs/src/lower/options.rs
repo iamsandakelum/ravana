@@ -83,16 +83,20 @@ pub struct HostFacts {
     /// read at a place the program computes, sampler tables and views
     /// picked from the heap itself are read as before.
     pub table_lists: bool,
-    /// Whether a constant buffer, or a buffer read raw or as structures, a
-    /// table holds, read through the table's list where tables are read so,
-    /// may be given by address: where its list word carries
-    /// [`crate::emit::binding::LISTED_BY_ADDRESS`], the word names three
-    /// dwords beside it, the buffer's address and bytes, and the program
-    /// reads it from title memory through the memory directory, zeros past
-    /// its bytes; else through the view its word names. Only an entry whose
-    /// bindings all declare a constant buffer, or all a shader-resource
-    /// view, every read of it through its list able to, is read so: the
-    /// program tells the host which ([`crate::lower::LowerOutput::listed`]).
+    /// Whether a constant buffer a table holds, read through the table's
+    /// list, is read through a raw view and a byte offset the list gives
+    /// for it: its list word, with
+    /// [`crate::emit::binding::LISTED_BY_ADDRESS`], names three dwords beside
+    /// it, a heap slot of a raw view, the constants' byte offset in that
+    /// view and their bytes, at least
+    /// [`crate::emit::binding::LISTED_CONSTANTS`], and every four dwords
+    /// read are one raw load at the offset plus their byte, sent past any
+    /// view's end where that byte lies at or past the bytes, with no test
+    /// where the byte is known to lie in the first
+    /// [`crate::emit::binding::LISTED_CONSTANTS`]. Only an entry whose
+    /// bindings all declare a constant buffer and whose every read through
+    /// its list is such a load is read so; the program names them to the
+    /// host ([`crate::lower::LowerOutput::listed`]). Never with raw twins.
     pub lists_by_address: bool,
     /// Whether the host is an AMD card, whose driver's compiler is given
     /// its own forms of some of the console's code, as the switches keep
