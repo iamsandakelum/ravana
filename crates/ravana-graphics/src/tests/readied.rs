@@ -7,7 +7,8 @@
 //! table of a buffer view over one, readied again once a write lock opens
 //! on the object, so the open object goes up ahead of the list. Without
 //! the switch, any move of the answers or any such event readies every
-//! view again.
+//! view again. A table made afresh that two programs read readies the
+//! entries each reads.
 
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
@@ -24,6 +25,7 @@ use crate::descriptor::write::{constant, shader_resource};
 use crate::draw::binder::{Fresh, Heaps};
 use crate::draw::plan::{Entry, SlotPlan};
 use crate::draw::run::CardHeaps;
+use crate::draw::tables::{FreshKey, records_hash_at};
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::finals::{Buffer, Lock};
@@ -506,4 +508,117 @@ fn views_of_memory_with_no_copy_rest_as_before() {
         matches!(asked, Rested::Memory { span, opened: None, .. } if span == (address, 256)),
         "{asked:?}"
     );
+}
+
+/// The plan of a table of three descriptors whose program reads those
+/// `read` names, a shader resource each.
+fn plan_reading(read: &[u32]) -> SlotPlan {
+    SlotPlan {
+        slot: 1,
+        cbv: false,
+        uav: false,
+        highest: 16,
+        entries: read
+            .iter()
+            .map(|&number| Entry {
+                offset: 8 * number,
+                kind: ResourceKind::Srv,
+            })
+            .collect(),
+        views: Vec::new(),
+        descriptors: read.iter().copied().zip(0..).collect(),
+    }
+}
+
+/// Two programs read one table made afresh at one place, as one count, of
+/// two buffer views with a texture's view between them: the first the
+/// buffer views alone, then the second all three, or the first again with a
+/// root constant picking the texture's view too. The second bind readies
+/// the texture's view the first did not read, and the table's readying then
+/// covers the three, so the first program's bind after readies nothing more
+/// and leaves it as it was. Before, the second bind took the first's
+/// readying for its own, and the texture's view was never readied.
+#[test]
+fn tables_made_afresh_ready_the_entries_each_program_reads() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let views = view_heap(16);
+    let release: Count = unsafe { method(views, 0x10) };
+    let Some(host) = crate::host::host() else {
+        assert_eq!(unsafe { release(views) }, 0);
+        return;
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 8192];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = buffer(start);
+    let picture = texture(0x7747_0000_0000);
+    let typed: [u32; 10] = [41, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0];
+    let none = std::ptr::null_mut();
+    for slot in [4, 6] {
+        let handle = state.handle(slot).unwrap();
+        unsafe { shader_resource(none, object, &raw const typed, handle) };
+    }
+    let pictured_at = state.handle(5).unwrap();
+    unsafe { shader_resource(none, picture, std::ptr::null(), pictured_at) };
+    let (first, second) = (plan_reading(&[0, 2]), plan_reading(&[0, 1, 2]));
+    let handle = state.handle(4).unwrap();
+    let table = |plan, selected| Fresh {
+        handle: handle as u64,
+        count: 3,
+        plan,
+        selected,
+        stores: false,
+    };
+    let pictured = key_at(pictured_at);
+    let title_heaps = [views.expose_provenance(), 0];
+    binding(true, false);
+    let picked = [1];
+    let mut seen = Vec::new();
+    for (plan, selected) in [(&second, &[][..]), (&first, &picked[..])] {
+        let mut list = HostList::fresh(host).unwrap();
+        let mut card = CardHeaps {
+            host,
+            list: &mut list,
+            title: title_heaps,
+        };
+        let bound = card.fresh(&table(&first, &[])).is_some();
+        let before = card.list.readied(pictured, false);
+        let again = card.fresh(&table(plan, selected)).is_some();
+        let after = card.list.readied(pictured, false);
+        let key = FreshKey {
+            handle: handle as u64,
+            count: 3,
+            hash: unsafe { records_hash_at(handle, 3) },
+            written: card.list.scratch.written(),
+        };
+        let covered = card.list.tables.get(&key).and_then(|(.., ready)| ready);
+        let third = card.fresh(&table(&first, &[])).is_some();
+        let kept = card.list.tables.get(&key).and_then(|(.., ready)| ready);
+        drop(list);
+        seen.push((bound && again && third, (before, after), (covered, kept)));
+    }
+    binding(false, true);
+    for made in [object, picture] {
+        let let_go: Count = unsafe { method(made, 0x10) };
+        assert_eq!(unsafe { let_go(made) }, 0);
+    }
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    for (bound, (before, after), (covered, kept)) in seen {
+        assert!(bound);
+        assert_eq!(
+            before, None,
+            "the first program readied a view it does not read"
+        );
+        assert_eq!(
+            after,
+            Some(Rests::Textures),
+            "the second program's texture view was not readied"
+        );
+        let covered = covered.unwrap();
+        assert!((0..3).all(|number| covered.entries.covers(number)));
+        assert_eq!(kept, Some(covered));
+    }
 }

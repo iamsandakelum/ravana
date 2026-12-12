@@ -2,14 +2,15 @@
 //! vector held inline that spills to the heap, so a bind's handful of
 //! (slot, offset) pairs takes no allocation; the hash of a table's
 //! records, two multiplications a record, read where they lie; the
-//! readers a table was made ready for at a list's epoch, at most 16; and
-//! the tables a list made afresh, found again by their records, so draws
-//! that read the same table share its scratch slots, with those its
-//! latest bind took by root slot, where the fill light finds what a
-//! dispatch read. The title fills most tables anew for every call, in
-//! slots of a ring, so a table is found again by its place and records,
-//! or with `RAVANA_TABLES_BY_RECORDS=1` by its records alone, wherever the
-//! title filled them.
+//! readers a table was made ready for at a list's epoch, at most 16; the
+//! entries a list readied a table's views for, so a bind readies those its
+//! program reads that no readying standing covers; and the tables a list
+//! made afresh, found again by their records, so draws that read the same
+//! table share its scratch slots, with those its latest bind took by root
+//! slot, where the fill light finds what a dispatch read. The title fills
+//! most tables anew for every call, in slots of a ring, so a table is found
+//! again by its place and records, or with `RAVANA_TABLES_BY_RECORDS=1` by
+//! its records alone, wherever the title filled them.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -485,7 +486,8 @@ pub struct FreshKey {
     pub written: u64,
 }
 
-/// When a list readied a table's views and what they depend on.
+/// When a list readied a table's views, which of its entries, and what they
+/// depend on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadyAt {
     /// The stamp: the list's texture state changes and title memory
@@ -500,6 +502,8 @@ pub struct ReadyAt {
     /// Whether any of them was read through a buffer object the processor
     /// writes, so the write locks opened since count.
     pub objects: bool,
+    /// The entries readied, which alone the stamp stands for.
+    pub entries: Covered,
 }
 
 impl ReadyAt {
@@ -512,6 +516,116 @@ impl ReadyAt {
             stamp[4] = self.stamp[4];
         }
         self.stores == stores && stands(self.stamp, stamp, (self.textures, by_kind))
+    }
+}
+
+/// The words of a [`Covered`], a bit an entry: 256 entries.
+const COVERED_WORDS: usize = 4;
+
+/// The entries of a table a list readied at one stamp, a bit by entry
+/// number below 256. Readying is the reading program's work, for the
+/// entries it reads and no others, so a stamp stands for those alone, and a
+/// program reading the same table, at its place or found by its records
+/// elsewhere, readies the others it reads. An entry past the bits is never
+/// covered: it is readied at every read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Covered([u64; COVERED_WORDS]);
+
+impl Covered {
+    /// Whether entry `number` is covered.
+    pub fn covers(&self, number: u32) -> bool {
+        usize::try_from(number / 64)
+            .ok()
+            .and_then(|word| self.0.get(word))
+            .is_some_and(|bits| bits >> (number % 64) & 1 != 0)
+    }
+
+    /// Notes entry `number` covered, where it has a bit.
+    pub fn cover(&mut self, number: u32) {
+        if let Some(bits) = usize::try_from(number / 64)
+            .ok()
+            .and_then(|word| self.0.get_mut(word))
+        {
+            *bits |= 1 << (number % 64);
+        }
+    }
+}
+
+/// The readying a bind owes the entries of a table it reads, from what the
+/// table's views were last made readable at: none for the entries covered
+/// at a stamp that stands at the list's stamp now, each entry it reads
+/// else; with what the entries covered and those readied since depend on,
+/// and whether one was readied since.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Owing {
+    /// The entries covered: those of a readying that stands, and those
+    /// readied since.
+    covered: Covered,
+    /// Whether any of them depends on texture state.
+    textures: bool,
+    /// Whether any of them was read through a buffer object the processor
+    /// writes.
+    objects: bool,
+    /// Whether an entry was readied since.
+    readied: bool,
+}
+
+impl Owing {
+    /// The readying owed a table whose views were made readable at `ready`,
+    /// at the list's stamp `stamp`, for readers that store or not as
+    /// `stores` says, by kind when `by_kind`: every entry where there is no
+    /// stamp or no readying, or the readying stands no more, else those it
+    /// does not cover.
+    pub fn begin(
+        stamp: Option<[u64; 5]>,
+        ready: Option<ReadyAt>,
+        (stores, by_kind): (bool, bool),
+    ) -> Self {
+        stamp
+            .zip(ready)
+            .filter(|(stamp, ready)| ready.stands_at(*stamp, stores, by_kind))
+            .map_or_else(Self::default, |(_, ready)| Self {
+                covered: ready.entries,
+                textures: ready.textures,
+                objects: ready.objects,
+                readied: false,
+            })
+    }
+
+    /// Whether entry `number` is owed its readying.
+    pub fn owes(&self, number: u32) -> bool {
+        !self.covered.covers(number)
+    }
+
+    /// Notes entry `number` readied, its view depending on what `rests`
+    /// says.
+    pub fn readied(&mut self, number: u32, rests: Rests) {
+        self.covered.cover(number);
+        self.textures |= rests == Rests::Textures;
+        self.objects |= rests == Rests::Objects;
+        self.readied = true;
+    }
+
+    /// Whether an entry was readied since it began, so the table's views
+    /// are made readable at a new stamp.
+    pub const fn any(&self) -> bool {
+        self.readied
+    }
+
+    /// The table's views made readable at the list's stamp `stamp`, read
+    /// once the readying ended, for readers that store or not as `stores`
+    /// says: the entries covered when it began and those readied since. A
+    /// readying that stood at the stamp read before it began stands with
+    /// what was readied since at the stamp after, as the two differ only by
+    /// what that readying moved, as within one readying of every entry.
+    pub const fn ready_at(&self, stamp: [u64; 5], stores: bool) -> ReadyAt {
+        ReadyAt {
+            stamp,
+            stores,
+            textures: self.textures,
+            objects: self.objects,
+            entries: self.covered,
+        }
     }
 }
 
@@ -710,8 +824,8 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        FreshKey, FreshTables, Inline, Opened, RECORD_BYTES, Reader, Readied, Ready, ReadyAt,
-        Rested, records_hash, records_hash_at,
+        Covered, FreshKey, FreshTables, Inline, Opened, Owing, RECORD_BYTES, Reader, Readied,
+        Ready, ReadyAt, Rested, records_hash, records_hash_at,
     };
     use crate::descriptor::pc::Rests;
 
@@ -891,6 +1005,7 @@ mod tests {
             stores: true,
             textures: false,
             objects: false,
+            entries: Covered::default(),
         };
         let mut tables = FreshTables::default();
         tables.begin_bind();
@@ -920,6 +1035,7 @@ mod tests {
             stores: true,
             textures: false,
             objects: false,
+            entries: Covered::default(),
         };
         assert!(ready.stands_at([1, 2, 3, 4, 5], true, false));
         assert!(!ready.stands_at([1, 2, 3, 4, 5], false, false));
@@ -941,6 +1057,71 @@ mod tests {
             ..ready
         };
         assert!(!textures.stands_at([9, 2, 3, 4, 5], true, true));
+    }
+
+    /// A table's entries readied are covered by number, each apart, the
+    /// first and last of a word alike; an entry past the bits is never
+    /// covered, noted or not.
+    #[test]
+    fn readied_entries_are_covered_by_number() {
+        let mut covered = Covered::default();
+        for number in [0, 7, 63, 64, 255, 256, 9000] {
+            covered.cover(number);
+        }
+        let held: Vec<u32> = (0..300).filter(|&number| covered.covers(number)).collect();
+        assert_eq!(held, [0, 7, 63, 64, 255]);
+        assert!(!covered.covers(9000) && !covered.covers(u32::MAX));
+    }
+
+    /// A bind owes each entry it reads where the table's readying stands no
+    /// more or there is none, and only the entries it does not cover where
+    /// it stands: a program reading entries 0 and 7 readies them, a second
+    /// reading 0 to 7 then readies 1 to 6 alone, one a texture's view, and
+    /// the readying after stands for all eight at the stamp read after,
+    /// through a texture state change only while none of them depends on
+    /// texture state; what the covered entries depend on is kept with them.
+    /// A storing reader, or a list with no stamp, owes every entry again.
+    #[test]
+    fn binds_owe_the_entries_a_readying_does_not_cover() {
+        let stamp = [1, 2, 3, 4, 5];
+        let mut first = Owing::begin(Some(stamp), None, (false, true));
+        assert!((0..8).all(|number| first.owes(number)) && !first.any());
+        for number in [0, 7] {
+            first.readied(number, Rests::Memory);
+        }
+        assert!(first.any());
+        let ready = first.ready_at(stamp, false);
+        let mut second = Owing::begin(Some(stamp), Some(ready), (false, true));
+        let owed: Vec<u32> = (0..8).filter(|&number| second.owes(number)).collect();
+        assert_eq!(owed, [1, 2, 3, 4, 5, 6]);
+        assert!(!second.any());
+        for number in owed {
+            let rests = if number == 3 {
+                Rests::Textures
+            } else {
+                Rests::Memory
+            };
+            second.readied(number, rests);
+        }
+        let moved = [6, 2, 3, 4, 5];
+        let after = second.ready_at(moved, false);
+        assert_eq!((after.textures, after.objects), (true, false));
+        let standing = Owing::begin(Some(moved), Some(after), (false, true));
+        assert!((0..8).all(|number| !standing.owes(number)));
+        assert!(Owing::begin(Some([7, 2, 3, 4, 5]), Some(after), (false, true)).owes(0));
+        assert!(!Owing::begin(Some([7, 2, 3, 4, 5]), Some(ready), (false, true)).owes(0));
+        let objects = ReadyAt {
+            objects: true,
+            ..ready
+        };
+        let mut carried = Owing::begin(Some(stamp), Some(objects), (false, true));
+        carried.readied(1, Rests::Memory);
+        let kept = carried.ready_at(stamp, false);
+        assert!(kept.objects && !kept.textures);
+        assert!([0, 1, 7].iter().all(|&number| kept.entries.covers(number)));
+        assert!(!kept.entries.covers(2));
+        assert!(Owing::begin(Some(stamp), Some(ready), (true, true)).owes(0));
+        assert!(Owing::begin(None, Some(ready), (false, true)).owes(0));
     }
 
     /// With views standing alone, a readied view of no memory stands, one

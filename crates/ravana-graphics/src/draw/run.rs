@@ -55,7 +55,7 @@ use super::primitive::{Element, Expansion};
 use super::runs::{OpenRun, Way};
 use super::seen::Lasts;
 use super::stand_ins;
-use super::tables::{FreshKey, ReadyAt, records_hash_at};
+use super::tables::{FreshKey, Owing, ReadyAt, records_hash_at};
 use super::trail::{self, Note, What};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::DescriptorHeap;
@@ -163,29 +163,6 @@ impl HadList {
             by_records,
         }
     }
-}
-
-/// Whether `found`, a table's list found by its records, and `again`, the
-/// list made for the table from title slot `first_title` again, name the
-/// same views in `pc`, for `RAVANA_LISTS_BY_RECORDS_CHECK`: word for word
-/// the same, or two scratch slots of a list's own of the same stride word,
-/// as a constant view's is made in a slot of its own each time, or the
-/// staged view of a record found where the one made again names its title
-/// slot in place, of the same stride word, as the card's view there was
-/// made from that record since.
-fn same_words(pc: &PcHeap, first_title: u32, (found, again): (&[u32], &[u32])) -> bool {
-    found.len() == again.len()
-        && (0_u32..)
-            .zip(found.iter().zip(again))
-            .all(|(number, (&was, &now))| {
-                was == now
-                    || (pc.is_scratch(was)
-                        && pc.is_scratch(now)
-                        && pc.stride(was) == pc.stride(now))
-                    || (now == first_title + number
-                        && pc.staged().is_some_and(|region| region.holds(was))
-                        && pc.stride(was) == pc.stride(now))
-            })
 }
 
 /// Counts a dispatch flagged as counted in threads as groups at `0`.
@@ -791,13 +768,14 @@ impl CardHeaps<'_> {
     /// `inside` of them in the heap, readable by the list's commands as
     /// its list `words` names them, the list held as `key`, `null` the null
     /// slot: a slot the PC heap mirrors that the list names in place made
-    /// again for the draw; the views not readied again where the list
-    /// readied them at `ready` and nothing they rest on moved, else a
-    /// staged slot through what the list readied there,
+    /// again for the draw; the views of the entries the list readied at
+    /// `ready` not readied again where nothing they rest on moved, as the
+    /// readying of another program's entries stands for those alone, else
+    /// a staged slot through what the list readied there,
     /// `RAVANA_STAGED_SEEN`, the buffer objects such slots read noted open
     /// again first where a lock opened since, and any other entry as
     /// [`CardHeaps::ready_entry`] readies it, the table noted as readied at
-    /// the stamp read before.
+    /// the stamp read before for the entries readied then and now.
     fn ready_listed(
         &mut self,
         (pc, heap): (&PcHeap, &DescriptorHeap),
@@ -817,8 +795,8 @@ impl CardHeaps<'_> {
             None
         };
         let before = self.list.ready_stamp(None);
-        let readied = readied_at(before, ready, table.stores);
-        let mut rested = (false, false);
+        let by_kind = super::tables::ready_by_kind();
+        let mut owing = Owing::begin(before, ready, (table.stores, by_kind));
         for number in read {
             let slot = first_title + number;
             let Some(handle) = heap.handle(slot) else {
@@ -829,7 +807,7 @@ impl CardHeaps<'_> {
             if word == Some(slot) {
                 readied_by_list(|| rebuild_slot(self.host, pc, heap, slot, true));
             }
-            if !readied {
+            if owing.owes(number) {
                 let staged = word
                     .zip(seen_in)
                     .filter(|&(word, (region, _))| word != null && region.holds(word));
@@ -842,15 +820,16 @@ impl CardHeaps<'_> {
                     ),
                     None => self.ready_entry((pc, heap, slot), handle, table.stores),
                 };
-                rested.0 |= rests == Rests::Textures;
-                rested.1 |= rests == Rests::Objects;
+                owing.readied(number, rests);
             }
             unsafe { views::slot(self.list.number(), handle) };
         }
-        if !readied && let Some(stamp) = self.list.ready_stamp(before) {
+        if owing.any()
+            && let Some(stamp) = self.list.ready_stamp(before)
+        {
             self.list
                 .listed
-                .readied(key, ready_at(stamp, table.stores, rested));
+                .readied(key, owing.ready_at(stamp, table.stores));
         }
     }
 
@@ -986,6 +965,9 @@ impl CardHeaps<'_> {
                     let slot = self.list.take_from(pc, 1, || heap.made_card_side())?;
                     self.make_fresh_slot(pc, heap, (title_slot, slot), None);
                     anywhere &= constant.is_some();
+                    if super::lists::check_on() {
+                        self.list.listed.made_for(slot, constant);
+                    }
                     slot
                 }
             };
@@ -1064,14 +1046,18 @@ impl CardHeaps<'_> {
         Some(self.keep_list((pc, heap), first_title, (key, made.words), Some(stood)))
     }
 
-    /// Whether a staged view `words` name in `pc`'s region, which the list
-    /// named while live, shows a texture's copy taken out or a registry
-    /// texture that left since.
+    /// Whether a staged view `words` name in `pc`'s region shows a
+    /// texture's copy taken out or a registry texture that left since:
+    /// `words` are a list's the list made, which named their staged slots
+    /// while live, as it is still.
     fn went(&self, pc: &PcHeap, words: &[u32]) -> bool {
         pc.staged().is_some_and(|region| {
-            words
-                .iter()
-                .any(|&word| region.holds(word) && region.gone_in(word, &self.list.live))
+            words.iter().any(|&word| {
+                region.holds(word)
+                    && region
+                        .named(word, &self.list.live)
+                        .is_some_and(|named| unsafe { named.gone() })
+            })
         })
     }
 
@@ -1103,9 +1089,10 @@ impl CardHeaps<'_> {
     /// whose card side is `pc`, `inside` of its descriptors lying in the
     /// heap and `null` the null slot, held as `key`, counted; with
     /// `RAVANA_LISTS_BY_RECORDS_CHECK=1` the list is made again too and the
-    /// two compared, as [`same_words`] does, a difference counted, the first
-    /// said, and the one made kept at the table's place and used. None when
-    /// no scratch slot can be had for the one made again.
+    /// two compared, as [`CardHeaps::same_words`] does, a difference
+    /// counted, the first said, and the one made kept at the table's place
+    /// and used, standing on whether a staged view it names shows a
+    /// texture. None when no scratch slot can be had for the one made again.
     fn checked_list(
         &mut self,
         (pc, heap): (&PcHeap, &DescriptorHeap),
@@ -1113,29 +1100,71 @@ impl CardHeaps<'_> {
         ((first_title, inside), null): ((u32, u32), u32),
         (key, found, moves): (FreshKey, super::lists::FoundByRecords, Moves),
     ) -> Option<HadList> {
-        let (made_as, words, ready, textures) = found;
+        let (made_as, words, ready, _) = found;
         super::lists::count(Had::ByRecords);
         if !super::lists::check_on() {
             return Some(HadList::found(words, made_as, ready, true));
         }
         let shape = (first_title, inside);
-        let again = self
-            .list_words((pc, heap), table, shape, (null, false))?
-            .words;
+        let again = self.list_words((pc, heap), table, shape, (null, false))?;
         super::lists::count(Had::Checked);
-        if same_words(pc, first_title, (&words, &again)) {
+        if self.same_words(pc, first_title, (&words, &again.words)) {
             return Some(HadList::found(words, made_as, ready, true));
         }
         super::lists::count(Had::Differed);
         if !BY_RECORDS_DIFFERED_SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(target: "d3d12", first_title, found = ?&*words, made = ?&*again, "a table's list found by its records differs from the one made for it again: the one made is used (RAVANA_LISTS_BY_RECORDS_CHECK; the first is said)");
+            tracing::warn!(target: "d3d12", first_title, found = ?&*words, made = ?&*again.words, "a table's list found by its records differs from the one made for it again: the one made is used (RAVANA_LISTS_BY_RECORDS_CHECK; the first is said)");
         }
         let stood = Stood {
             at: moves,
-            textures,
+            textures: again.textures,
             records: None,
         };
-        Some(self.keep_list((pc, heap), first_title, (key, again), Some(stood)))
+        Some(self.keep_list((pc, heap), first_title, (key, again.words), Some(stood)))
+    }
+
+    /// Whether `found`, a table's list found by its records, and `again`,
+    /// the list made for the table from title slot `first_title` again,
+    /// name the same views in `pc`, for `RAVANA_LISTS_BY_RECORDS_CHECK`,
+    /// word by word: the same slot; two of the same stride word that are
+    /// slots of the list's own made for the same constant view, as one is
+    /// made in a slot of its own each time; a staged view and the title slot
+    /// in place, as the card's view there was made from its record since; or
+    /// two staged views made from the same record at the same card address,
+    /// as a view raced, or ended idle and made again, is. Both lists are
+    /// the list's own, which named their staged slots while live, as it is
+    /// still.
+    fn same_words(&self, pc: &PcHeap, first_title: u32, (found, again): (&[u32], &[u32])) -> bool {
+        let listed = &self.list.listed;
+        let live = &self.list.live;
+        let constants = |was: u32, now: u32| {
+            pc.is_scratch(was)
+                && pc.is_scratch(now)
+                && listed
+                    .constant_of(was)
+                    .is_some_and(|view| listed.constant_of(now) == Some(view))
+        };
+        let staged = |number: u32, was: u32, now: u32| {
+            pc.staged().is_some_and(|region| {
+                region.holds(was)
+                    && (now == first_title + number
+                        || region
+                            .named(was, live)
+                            .zip(region.named(now, live))
+                            .is_some_and(|(was, now)| {
+                                let made = unsafe { was.made_from() };
+                                made == unsafe { now.made_from() }
+                            }))
+            })
+        };
+        found.len() == again.len()
+            && (0_u32..)
+                .zip(found.iter().zip(again))
+                .all(|(number, (&was, &now))| {
+                    was == now
+                        || (pc.stride(was) == pc.stride(now)
+                            && (constants(was, now) || staged(number, was, now)))
+                })
     }
 
     /// Keeps `words`, the list just made for the table held as `key` from
@@ -1518,23 +1547,25 @@ impl Heaps for CardHeaps<'_> {
         }
         laps.lap(FreshPart::Mirrored as usize);
         let before = self.list.ready_stamp(None);
-        let readied = readied_at(before, ready, table.stores);
-        let mut rested = (false, false);
+        let by_kind = super::tables::ready_by_kind();
+        let mut owing = Owing::begin(before, ready, (table.stores, by_kind));
         for slot in read {
             let Some(handle) = heap.handle(slot) else {
                 continue;
             };
-            if !readied {
+            let number = slot - first_title;
+            if owing.owes(number) {
                 let rests = self.ready_entry((pc, heap, slot), handle, table.stores);
-                rested.0 |= rests == Rests::Textures;
-                rested.1 |= rests == Rests::Objects;
+                owing.readied(number, rests);
             }
             unsafe { views::slot(self.list.number(), handle) };
         }
-        if !readied && let Some(stamp) = self.list.ready_stamp(before) {
+        if owing.any()
+            && let Some(stamp) = self.list.ready_stamp(before)
+        {
             self.list
                 .tables
-                .readied(&key, ready_at(stamp, table.stores, rested));
+                .readied(&key, owing.ready_at(stamp, table.stores));
         }
         laps.lap(FreshPart::Readied as usize);
         first.checked_mul(DESCRIPTOR_BYTES)
@@ -1662,29 +1693,6 @@ impl Heaps for CardHeaps<'_> {
 
     fn pool(&mut self) -> Option<u64> {
         crate::structures::pool()
-    }
-}
-
-/// Whether a table readied at `ready` for the same `stores` is still ready
-/// at the list's stamp `stamp`, as [`ReadyAt::stands_at`] decides. Never
-/// without a stamp.
-fn readied_at(stamp: Option<[u64; 5]>, ready: Option<ReadyAt>, stores: bool) -> bool {
-    let (Some(stamp), Some(ready)) = (stamp, ready) else {
-        return false;
-    };
-    ready.stands_at(stamp, stores, super::tables::ready_by_kind())
-}
-
-/// When a table's views were readied: at `stamp`, for readers that store
-/// or not as `stores` says, with whether any of them depends on texture
-/// state and whether any was read through a buffer object the processor
-/// writes, as `(textures, objects)` say.
-const fn ready_at(stamp: [u64; 5], stores: bool, (textures, objects): (bool, bool)) -> ReadyAt {
-    ReadyAt {
-        stamp,
-        stores,
-        textures,
-        objects,
     }
 }
 

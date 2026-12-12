@@ -6,7 +6,8 @@
 //! of a heap's scratch slots; constant views found at their address alone;
 //! views of title memory standing through moves of the memory table's
 //! answers over other memory, by region, and keeping the answers they
-//! stood at; and records readied from the views staged for them.
+//! stood at; records readied from the views staged for them; and the idle
+//! sweep a share of the index at a time, as the sweeping thread runs it.
 
 use std::sync::Arc;
 
@@ -346,4 +347,40 @@ fn the_idle_sweep_ends_views_a_share_of_shards_at_a_time() {
         [1, 2, 4, 9].map(super::sweep_share),
         [16, 32, 64, 64].map(|shards| shards.min(super::SHARDS))
     );
+}
+
+/// The sweeping thread's look at the frame count: with the count where it
+/// looked last, nothing is asked or ended; one frame on, the idle views of a
+/// quarter of the index's shards end, judged at the frame looked at, a view
+/// asked for then standing; a count gone back ends nothing and is kept as
+/// the one looked at; four frames on, every idle view has ended.
+#[test]
+fn the_sweeping_thread_ends_a_share_for_each_frame_passed() {
+    let region = Arc::new(Region::new(0, 128));
+    let mut live = Live::default();
+    for key in 1..=64 {
+        let _ = region.take(key, (&mut live, 1, 0, 0), stands, made);
+    }
+    let _ = region.take(100, (&mut live, 10, 0, 0), stands, made);
+    let mut asked = 0;
+    let mut regions = || {
+        asked += 1;
+        vec![Arc::clone(&region)]
+    };
+    let unmoved = super::swept(&mut regions, 9, 9);
+    let all = region.standing();
+    let one_on = super::swept(&mut regions, 9, 10);
+    let quarter = region.standing();
+    let back = super::swept(&mut regions, 10, 7);
+    let after_back = region.standing();
+    let four_on = super::swept(&mut regions, 7, 11);
+    let whole = region.standing();
+    assert_eq!([unmoved, one_on, back, four_on], [9, 10, 7, 11]);
+    assert_eq!(asked, 3);
+    assert_eq!(all, 65);
+    assert!(
+        quarter > 1 && quarter < 65,
+        "{quarter} of 65 stood after a quarter of the shards"
+    );
+    assert_eq!((after_back, whole), (quarter, 1));
 }
