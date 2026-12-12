@@ -753,7 +753,9 @@ fn unsafe_geometries_are_built_safe_on_the_card() {
 
 /// On the card: a structure ends when the title gives its memory back,
 /// and every structure in a block of structure memory when the block goes
-/// back; one elsewhere stays.
+/// back; one elsewhere stays. The block lies at addresses of its own: a
+/// bottom level another test left standing at its address would make the
+/// block given back its first range alone (`RAVANA_RT_FIRST_RANGES`).
 #[test]
 fn structures_end_with_their_memory() {
     let _turn = crate::tests::host::CARD
@@ -768,7 +770,7 @@ fn structures_end_with_their_memory() {
     let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     let indices = [0_u16, 1, 2, 0];
     let triangles = triangle(&vertices, &indices);
-    let block = 0x7E00_0040_0000_u64;
+    let block = 0x7D60_0000_0000_u64;
     let (first, second, apart) = (block + 0x1000, block + 0x3000, block + 0x10_0000);
     block_made(block, 0x8000);
     let mut list = HostList::fresh(host).unwrap();
@@ -1137,8 +1139,9 @@ fn a_build_sent_after_its_memory_was_given_back_stands_no_more_on_the_card() {
 /// bottom levels, its first range, while the build there waits on a list
 /// not sent yet, ends that bottom level alone once the list is sent, the
 /// arena and the bottom levels standing in it kept, counted as ending one
-/// the book did not hold at the call; a list let go unsent lets the
-/// give-backs waiting for its calls end what they give back. With
+/// the book did not hold at the call; a list let go unsent closes the
+/// calls it held, and a give-back that waited for them alone ends what it
+/// gives back then, with no list sent after. With
 /// `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` the call finds nothing at the arena's
 /// address and takes the whole arena back, every bottom level standing in
 /// it with it, and the first range's build stands once sent.
@@ -1179,15 +1182,20 @@ fn an_arenas_first_range_given_back_before_its_build_is_sent_ends_alone_on_the_c
     assert_eq!(after(0x7D40_0000_0000), ([false, true, true], true));
     assert_eq!(super::order::figures()[1], late + 1);
     let unsent = 0x7D40_0100_0000_u64;
+    let mut sent = HostList::fresh(host).unwrap();
+    recorded(host, &mut sent, &[built(unsent)], false);
+    ran(host, sent);
     let call = super::order::called();
     let mut list = HostList::fresh(host).unwrap();
     super::book::calling(&mut list, call);
     record_jobs(host, &mut list, &[built(unsent)], false);
     given_back(unsent);
-    assert_eq!(super::order::waiting(), 1);
+    let waited = (super::order::waiting(), at(unsent).is_some());
     list.recycle();
-    super::order::settle();
-    assert_eq!((super::order::waiting(), at(unsent)), (0, None));
+    assert_eq!(
+        (waited, super::order::waiting(), at(unsent)),
+        ((1, true), 0, None)
+    );
     super::order::AT_CALL_TESTED.set(true);
     let at_call = after(0x7D40_1000_0000);
     super::order::AT_CALL_TESTED.set(false);
