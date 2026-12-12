@@ -5,7 +5,7 @@
 //! figure read from what the run counts. Each step takes a share of the
 //! bar, about the share of a recording's time it took in the runs
 //! measured: a step of a known length fills its share as its time passes,
-//! another wait fills half of it in [`PACE`] and never all of it, the
+//! another wait fills half of it in `PACE` and never all of it, the
 //! settling fills it as the quiet window runs down, and the last fills
 //! the bar, which no other step reaches. The run tells its progress in
 //! [`FILE`] beside the book, a line of `key=value` words, for the warm
@@ -302,7 +302,7 @@ impl Snapshot {
 
     /// The line [`FILE`] holds for it with `shown` thousandths of the bar
     /// shown: `key=value` words, times in milliseconds, a dash for none and
-    /// 1 for yes, then [`END`].
+    /// 1 for yes, then `END`.
     pub fn line(&self, shown: u16) -> String {
         let time = |value: Option<Duration>| {
             value.map_or_else(|| String::from("-"), |at| millis(at).to_string())

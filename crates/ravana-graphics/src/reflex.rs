@@ -9,7 +9,7 @@
 //! just before a frame's simulation reads its input, and markers that say
 //! where each frame's simulation, render submission and present start and
 //! end, each with the frame's number. The console's game has neither, so
-//! Ravana gives both from the game's own frame ([`book`]): the sleep and the
+//! Ravana gives both from the game's own frame (`book`): the sleep and the
 //! simulation's markers stand around the in-game tick on the update
 //! thread, the render submission starts at the origin event on the submit
 //! thread, and it ends with the present's start and end around Ravana's
