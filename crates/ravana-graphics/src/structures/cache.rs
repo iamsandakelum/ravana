@@ -448,7 +448,8 @@ fn key_of_name(name: &str) -> Option<Key> {
     Some(key)
 }
 
-/// Notes the files in `folder`, by when they were last used, oldest first.
+/// Notes the files in `folder`, by when they were last used, oldest first,
+/// and removes those a write left part done.
 fn found(folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
@@ -456,6 +457,14 @@ fn found(folder: &Path) {
     let mut files: Vec<(std::time::SystemTime, Key, u64)> = entries
         .flatten()
         .filter_map(|entry| {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "part")
+            {
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
             let key = key_of_name(&entry.file_name().to_string_lossy())?;
             let meta = entry.metadata().ok()?;
             Some((meta.modified().ok()?, key, meta.len()))
