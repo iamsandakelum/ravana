@@ -19,7 +19,12 @@
 //! only when the lists recorded before it are applied before it. A thread
 //! notes whether the chunk it applies is of a submitted recording, which
 //! the submission line waits for, or recorded ahead of any submission,
-//! whose takes of scratch slots leave the reserve free.
+//! whose takes of scratch slots leave the reserve free. The streams' line
+//! a second tells beside the time applying the processor time each thread
+//! had, so time a thread waited for a processor or a lock shows as the
+//! difference, and splits the time applying by the kind of core a
+//! stream's thread was on as it began, a performance or an efficiency
+//! core.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -177,6 +182,19 @@ const SPARE_WORDS: usize = 16 * CHUNK_WORDS;
 /// binds of a bake's pipeline from which a list was applied at its calls,
 /// and the microseconds the title waited before them.
 static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Since the streams' last line: the microseconds of the streams applied
+/// on a thread that was on a performance core as it began, on an
+/// efficiency core, and where the kind of core was not known; and how many
+/// streams were applied on each.
+static BY_CORE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The kinds of core [`BY_CORE`] tells apart.
+const CORE_KINDS: usize = 3;
+
+/// The threads' clocks, each with the processor time it read at the last
+/// line, in units of 100 nanoseconds.
+static CLOCKS: Mutex<Vec<(ravana_sys::cpu::ThreadClock, u64)>> = Mutex::new(Vec::new());
 
 /// One call in this many on each of the game's threads is timed, its time
 /// standing for all of them.
@@ -710,6 +728,7 @@ impl Stream {
     /// it.
     fn apply(&self) {
         let began = Instant::now();
+        let core = core_kind();
         let mut costs = COSTS_ON.on().then(Vec::new);
         let (mut calls, mut dropped, mut chunks) = (0, 0, 0);
         let mut pending = locked(&self.pending);
@@ -747,6 +766,8 @@ impl Stream {
         COUNTS[2].fetch_add(chunks, Ordering::Relaxed);
         COUNTS[3].fetch_add(1, Ordering::Relaxed);
         COUNTS[4].fetch_add(dropped, Ordering::Relaxed);
+        BY_CORE[core].fetch_add(micros_since(began), Ordering::Relaxed);
+        BY_CORE[CORE_KINDS + core].fetch_add(1, Ordering::Relaxed);
         crate::output::frame_records::add(
             crate::output::frame_records::Event::Apply,
             began.elapsed(),
@@ -779,6 +800,10 @@ impl Workers {
     /// run, as the streams it held would never be applied.
     fn serve(&self) {
         ravana_watch::place_list_thread();
+        if let Ok(clock) = ravana_sys::cpu::ThreadClock::current() {
+            let spent = clock.spent().unwrap_or(0);
+            locked(&CLOCKS).push((clock, spent));
+        }
         crate::queue::line::never_drain_here();
         if catch_unwind(AssertUnwindSafe(|| self.serve_for_ever())).is_err() {
             crate::failure::fail("a thread applying list calls panicked");
@@ -805,6 +830,36 @@ impl Workers {
     }
 }
 
+/// The kind of core the calling thread runs on now, as [`BY_CORE`] counts
+/// it: 0 a performance core, every core of a processor of one kind among
+/// them, 1 an efficiency core, 2 one Windows did not tell.
+fn core_kind() -> usize {
+    static FAST: OnceLock<Vec<((u16, u8), bool)>> = OnceLock::new();
+    let fast = FAST.get_or_init(|| ravana_sys::cpu::fast_processors().unwrap_or_default());
+    let here = ravana_sys::cpu::current_processor();
+    fast.iter()
+        .find(|(processor, _)| *processor == here)
+        .map_or(2, |&(_, fast)| usize::from(!fast))
+}
+
+/// The processor time the threads had since the last line, each, in
+/// milliseconds a frame of `frames`, in the order they started.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's processor time in units of 100 nanoseconds is far below 2^52"
+)]
+fn processor_ms(frames: u64) -> Vec<f64> {
+    locked(&CLOCKS)
+        .iter_mut()
+        .map(|(clock, last)| {
+            let spent = clock.spent().unwrap_or(*last);
+            let since = spent.saturating_sub(*last);
+            *last = spent;
+            since as f64 / 1e4 / frames.max(1) as f64
+        })
+        .collect()
+}
+
 /// The microseconds since `began`.
 fn micros_since(began: Instant) -> u64 {
     u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX)
@@ -814,14 +869,29 @@ fn micros_since(began: Instant) -> u64 {
 /// threads and their milliseconds on all of them, chunks applied, streams
 /// emptied, calls dropped unapplied, binds of a bake's pipeline from which
 /// a list was applied at its calls, and the milliseconds the title waited
-/// before them.
+/// before them; then the processor time the threads had, all of them and
+/// each, and the milliseconds of applying by the kind of core a stream's
+/// thread was on as it began, performance, efficiency or untold, with the
+/// share of the streams applied on efficiency cores.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts are far below 2^52"
+)]
 fn speak(frames: u64, _long: bool) {
     let [calls, micros, chunks, emptied, dropped, binds, waited] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
+    let by_core = BY_CORE
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    let each = processor_ms(frames);
     if calls + dropped + binds == 0 {
         return;
     }
+    let on_processor: f64 = each.iter().sum();
+    let threads: Vec<String> = each.iter().map(|ms| format!("{ms:.1}")).collect();
+    let streams: u64 = by_core[CORE_KINDS..].iter().sum();
+    let efficient_share = by_core[CORE_KINDS + 1] as f64 / streams.max(1) as f64;
     crate::output::overlay::lists_second(
         per_frame(calls, frames),
         per_frame(micros, frames) / 1000.0,
@@ -829,7 +899,7 @@ fn speak(frames: u64, _long: bool) {
     );
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
-    tracing::info!(target: "host", applied = per(calls), applying_ms = millis(micros), chunks = per(chunks), emptied = per(emptied), dropped = per(dropped), bake_binds = per(binds), bake_waited_ms = millis(waited), bake_order = bake_order(), "the game's list calls applied on Ravana's threads, a frame (RAVANA_THIN)");
+    tracing::info!(target: "host", applied = per(calls), applying_ms = millis(micros), chunks = per(chunks), emptied = per(emptied), dropped = per(dropped), bake_binds = per(binds), bake_waited_ms = millis(waited), bake_order = bake_order(), on_processor_ms = format_args!("{on_processor:.1}"), threads_ms = %threads.join(" "), performance_ms = millis(by_core[0]), efficiency_ms = millis(by_core[1]), untold_ms = millis(by_core[2]), efficiency_streams = format_args!("{efficient_share:.2}"), "the game's list calls applied on Ravana's threads, a frame (RAVANA_THIN), with the threads' processor time, all and each, and the time applying by the kind of core a stream's thread began on");
 }
 
 /// The costs line each meter second, with `RAVANA_THIN_COSTS=1`: the

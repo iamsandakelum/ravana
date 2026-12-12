@@ -5,13 +5,14 @@
 //! submission named keeps the calls of submitted recordings, catching up
 //! waits only for the chunks handed over before, a bake's bind waits for
 //! every list's calls before it, and closures of every size and alignment
-//! are applied and dropped once.
+//! are applied and dropped once; the kind of core a thread runs on is
+//! told.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use super::{Chunk, Cost, Stream, top, trimmed};
+use super::{Chunk, Cost, Stream, core_kind, top, trimmed};
 
 /// A stream and what its calls added as they were applied.
 type Written = (Arc<Stream>, Arc<Mutex<Vec<u32>>>);
@@ -379,4 +380,11 @@ fn applied_calls_are_counted_by_kind() {
     let mut none: Vec<Cost> = Vec::new();
     assert_eq!(chunk.apply(|| true, Some(&mut none)), (0, 1));
     assert!(none.is_empty());
+}
+
+/// The kind of core a thread runs on is told, a performance or an
+/// efficiency core, never left untold where Windows reports its CPU sets.
+#[test]
+fn the_kind_of_core_is_told() {
+    assert!(core_kind() < 2);
 }
