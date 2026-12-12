@@ -1120,6 +1120,24 @@ pub(super) fn lanes_ran_keeping(
     (stored, held)
 }
 
+/// As [`lanes_ran_reaching`], with the tables' lists of `lists` too, the
+/// fault list left out.
+pub(super) fn lanes_ran_listed_reaching(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    (lanes, blocks): (&[[u32; 4]], usize),
+    (views, lists, reached): (&[HeapView<'_>], &[u32], Reached<'_>),
+) -> Vec<Vec<u32>> {
+    let bound = Bound {
+        views,
+        lists: Some(lists),
+        reached: Some(reached),
+        ..Bound::default()
+    };
+    lanes_ran_all(gpu, output, user_data, (lanes, blocks), bound)
+}
+
 /// As [`lanes_ran_in_heap`], with the tables' lists of `lists`.
 pub(super) fn lanes_ran_listed(
     gpu: &mut Gpu,

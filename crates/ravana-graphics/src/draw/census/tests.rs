@@ -31,6 +31,7 @@ fn plan(entries: Vec<Entry>) -> SlotPlan {
         entries,
         views: Vec::new(),
         descriptors: Vec::new(),
+        by_address: false,
     }
 }
 

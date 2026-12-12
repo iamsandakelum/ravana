@@ -39,6 +39,10 @@ pub struct SlotPlan {
     pub views: Vec<View>,
     /// Each descriptor number read with its first entry, by number.
     pub descriptors: Vec<(u32, usize)>,
+    /// Whether its program reads the constant buffers its list gives by
+    /// address from title memory, as the translation was made to, so a
+    /// list made for it gives them so ([`SlotPlan::by_address`]).
+    pub by_address: bool,
 }
 
 impl SlotPlan {
@@ -49,6 +53,35 @@ impl SlotPlan {
             .binary_search_by_key(&number, |&(number, _)| number)
             .ok()?;
         self.entries.get(self.descriptors[found].1)
+    }
+
+    /// The descriptors its list gives by address ([`SlotPlan::by_address`])
+    /// among the first 64, a bit each, for the lists made for it to be
+    /// told apart from those of a program reading them through views.
+    pub fn by_address_mask(&self) -> u64 {
+        if !self.by_address {
+            return 0;
+        }
+        self.entries
+            .iter()
+            .map(|entry| entry.offset / DESCRIPTOR_DWORDS)
+            .filter(|&number| number < 64 && self.by_address(number))
+            .fold(0, |mask, number| mask | 1 << number)
+    }
+
+    /// Whether its list gives descriptor `number` by address: its program
+    /// reads constant buffers so, and every entry it declares there is a
+    /// constant buffer, as the translator reads the same bindings.
+    pub fn by_address(&self, number: u32) -> bool {
+        if !self.by_address {
+            return false;
+        }
+        let mut declared = self
+            .entries
+            .iter()
+            .filter(|entry| entry.offset / DESCRIPTOR_DWORDS == number)
+            .peekable();
+        declared.peek().is_some() && declared.all(|entry| entry.kind == ResourceKind::Cbv)
     }
 }
 
@@ -63,6 +96,17 @@ pub struct TablePlan {
 }
 
 impl TablePlan {
+    /// The plan with each slot's constant buffers given by address in
+    /// their lists where `by_address`, as its program was translated to
+    /// read them.
+    #[must_use]
+    pub fn by_address(mut self, by_address: bool) -> Self {
+        for slot in &mut self.slots {
+            slot.by_address = by_address;
+        }
+        self
+    }
+
     /// The plan of a program reading `resources` and picking `views`.
     pub fn of(resources: &[Binding], views: &[View]) -> Self {
         let mut plan = Self::default();
@@ -87,6 +131,7 @@ impl TablePlan {
                             .copied()
                             .collect(),
                         descriptors: Vec::new(),
+                        by_address: false,
                     });
                     plan.slots.len() - 1
                 });

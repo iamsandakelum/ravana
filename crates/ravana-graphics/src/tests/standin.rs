@@ -97,6 +97,7 @@ fn table_plan() -> SlotPlan {
         }],
         views: Vec::new(),
         descriptors: vec![(0, 0)],
+        by_address: false,
     }
 }
 

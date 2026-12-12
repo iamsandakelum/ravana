@@ -83,6 +83,10 @@ pub struct Translation {
     /// The descriptors its program reads: those of its first vertex,
     /// pixel, mesh or compute program.
     pub resources: Vec<Binding>,
+    /// Whether its program reads the constant buffers its tables' lists
+    /// give by address from title memory, as it was translated to
+    /// (`HostFacts::constants_by_address`).
+    pub constants_by_address: bool,
 }
 
 /// A translation, or why the container has none.
@@ -260,6 +264,7 @@ pub fn mask_stage(row: u32) -> Arc<Shader> {
         stores: Stores::default(),
         group: [0; 3],
         resources: Vec::new(),
+        constants_by_address: false,
     });
     let short = blake3::hash(&bytes).to_hex()[..16].to_string();
     let shader = Arc::new(Shader {
@@ -367,6 +372,21 @@ impl Translator {
         &self.options
     }
 
+    /// What the translation of the program whose short hash is `short` is
+    /// told: what every translation is, but that a program a built-in
+    /// replacement is written for reads its constant buffers through views,
+    /// as the replacements were written against, and as `ravana warm`
+    /// translates it.
+    fn options_of(&self, short: &str) -> Options {
+        let mut options = self.options;
+        if options.host.constants_by_address
+            && ravana_programs::replace::built_in_for(&self.options.host, short)
+        {
+            options.host.constants_by_address = false;
+        }
+        options
+    }
+
     /// The fingerprint of its translations.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
@@ -381,7 +401,8 @@ impl Translator {
     /// Returns why the container is refused, kept or found now.
     pub fn translate(&self, stage: &str, short: &str, data: &[u8]) -> Translated {
         let lift = lift_mode();
-        let (made, kept) = self.made_with(data, &self.options, lift);
+        let options = self.options_of(short);
+        let (made, kept) = self.made_with(data, &options, lift);
         if let Ok(program) = &made {
             tell_lift(short, program.lift.as_ref());
         }
@@ -396,7 +417,11 @@ impl Translator {
                 let bytes = program.finished.container.len() as u64;
                 PROGRAM_BYTES.fetch_add(bytes, Ordering::Relaxed);
                 tracing::info!(target: "pipelines", stage, hash = short, kept, user = program.finished.user_dwords, samplers = program.finished.samplers, "a shader is translated");
-                Ok(translation_of(data, program))
+                Ok(translation_of(
+                    data,
+                    program,
+                    options.host.constants_by_address,
+                ))
             }
             Err(reason) => {
                 REFUSED.fetch_add(1, Ordering::Relaxed);
@@ -422,7 +447,7 @@ impl Translator {
         if form.quad.is_some() && super::replace::replaced(stage, short, &self.options.host) {
             return Err(Arc::from(REPLACED_UNMASKED));
         }
-        let mut options = self.options;
+        let mut options = self.options_of(short);
         options.switches.quad_mask = form.quad;
         options.switches.colour_exports = form.exports;
         let (made, kept) = self.made_with(data, &options, lift_mode());
@@ -430,11 +455,19 @@ impl Translator {
         match (made, form.quad) {
             (Ok(program), Some(row)) => {
                 tracing::info!(target: "pipelines", stage, hash = short, kept, row, exports, user = program.finished.user_dwords, "a shader's quad-mask form is translated");
-                Ok(translation_of(data, program))
+                Ok(translation_of(
+                    data,
+                    program,
+                    options.host.constants_by_address,
+                ))
             }
             (Ok(program), None) => {
                 tracing::info!(target: "pipelines", stage, hash = short, kept, exports, user = program.finished.user_dwords, "a pixel shader is translated for its targets' formats");
-                Ok(translation_of(data, program))
+                Ok(translation_of(
+                    data,
+                    program,
+                    options.host.constants_by_address,
+                ))
             }
             (Err(reason), Some(row)) => {
                 tracing::warn!(target: "pipelines", stage, hash = short, kept, row, exports, %reason, "a shader has no quad-mask form: its draws under a quad sample mask are drawn whole");
@@ -469,8 +502,13 @@ impl Translator {
 }
 
 /// The translation of the container `data` as `program`, with what draws
-/// ask of it.
-fn translation_of(data: &[u8], program: HostProgram) -> Arc<Translation> {
+/// ask of it, its constant buffers read from title memory by address where
+/// `constants_by_address`.
+fn translation_of(
+    data: &[u8],
+    program: HostProgram,
+    constants_by_address: bool,
+) -> Arc<Translation> {
     let (group, resources) = native_facts(data);
     super::translation_kept(program.finished.container.len());
     Arc::new(Translation {
@@ -478,6 +516,7 @@ fn translation_of(data: &[u8], program: HostProgram) -> Arc<Translation> {
         group,
         resources,
         program,
+        constants_by_address,
     })
 }
 

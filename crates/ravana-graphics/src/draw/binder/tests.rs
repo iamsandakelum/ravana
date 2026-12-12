@@ -361,6 +361,7 @@ fn stage_storing(
             stores,
             group: [0; 3],
             resources,
+            constants_by_address: false,
         }),
         roots: StageRoots {
             user: Some((0, 4)),
@@ -652,6 +653,7 @@ fn slot_plan(offsets: &[u32], cbv: bool, views: Vec<View>) -> SlotPlan {
             .collect(),
         entries,
         views,
+        by_address: false,
     }
 }
 
@@ -1159,6 +1161,7 @@ fn binds_host_top_levels() {
         stores: base.stores,
         group: base.group,
         resources: base.resources.clone(),
+        constants_by_address: base.constants_by_address,
     });
     stage.roots.structures = vec![view(248, 3, false), view(249, 4, false)];
     let mut roots = roots();
@@ -1207,6 +1210,7 @@ fn binds_copies_of_the_triangles() {
         stores: base.stores,
         group: base.group,
         resources: base.resources.clone(),
+        constants_by_address: base.constants_by_address,
     });
     stage.roots.structures = vec![view(248, 3, false), view(249, 4, false)];
     stage.roots.copies = vec![

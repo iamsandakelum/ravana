@@ -16,7 +16,14 @@
 //! is made again and the two compared. With `RAVANA_THIN_COSTS=1` it also
 //! keeps the place each list was made for, by the table's records, so the
 //! parts line can count lists made again for the same records at another
-//! place.
+//! place. With `RAVANA_LISTS_BY_ADDRESS`, on unless 0, a program translated
+//! for it reads the constant buffers its tables hold whose bytes the fed
+//! heap holds from title memory by address: such an entry's word carries
+//! `ravana_programs::emit::binding::LISTED_BY_ADDRESS` and names three
+//! words after the table's, the buffer's address and bytes, no view is
+//! staged for it, and the memory of those made into lists is handed to the
+//! call's readying of title memory by address, which gives its pages their
+//! places; a constant buffer elsewhere keeps its view.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -54,6 +61,33 @@ static BY_RECORDS: Flag = Flag::new("RAVANA_LISTS_BY_RECORDS", Rule::OnUnlessZer
 )]
 static BY_RECORDS_CHECK: Flag = Flag::new("RAVANA_LISTS_BY_RECORDS_CHECK", Rule::OnlyIfOne);
 
+/// Whether programs read the constant buffers their tables' lists give
+/// from title memory by address: `RAVANA_LISTS_BY_ADDRESS`, on unless 0.
+static BY_ADDRESS: Flag = Flag::new("RAVANA_LISTS_BY_ADDRESS", Rule::OnUnlessZero);
+
+/// The most ranges of constant buffers given by address kept for a call's
+/// readying; past it the oldest are let go, as no stage read them.
+const BY_ADDRESS_KEPT: usize = 1024;
+
+/// Whether programs are translated to read the constant buffers their
+/// tables' lists give from title memory by address,
+/// `RAVANA_LISTS_BY_ADDRESS`, on unless 0.
+pub fn by_address() -> bool {
+    BY_ADDRESS.on()
+}
+
+/// Whether the fed heap holds the `bytes` of title memory at `address`, so
+/// a list gives a constant buffer there by address: the feed keeps it up to
+/// date on the card, in one copy the memory directory places once. In a
+/// test only as the test on the thread says.
+pub fn fed(address: u64, bytes: u64) -> bool {
+    #[cfg(test)]
+    if FED_TESTED.get() {
+        return true;
+    }
+    crate::memory::feed::on() && crate::memory::feed::holds(address, bytes.max(1))
+}
+
 #[cfg(test)]
 thread_local! {
     /// What [`by_records`] and [`check_on`] return on this test thread.
@@ -61,6 +95,9 @@ thread_local! {
     /// The tables read through lists on this test thread by how they were
     /// had, by [`Had`].
     pub(crate) static COUNTED_TESTED: Cell<[u64; HADS]> = const { Cell::new([0; HADS]) };
+    /// Whether [`fed`] takes every constant buffer as the fed heap's on
+    /// this test thread.
+    pub(crate) static FED_TESTED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether a table's list stands on the moves read before it was made and
@@ -241,6 +278,9 @@ pub struct Listed {
     /// and bytes, each slot of the list's own a table's list names was made
     /// for, by slot, for the check to tell two such slots apart by.
     constants: HashMap<u32, (u64, u32), BuildHasherDefault<Spread>>,
+    /// The title memory, address and bytes, of the constant buffers lists
+    /// made since the call's readying took them give by address.
+    by_address: Vec<(u64, u64)>,
 }
 
 impl Listed {
@@ -402,6 +442,21 @@ impl Listed {
     /// slot `slot`.
     pub fn took(&mut self, slot: u8, words: Arc<[u32]>) {
         self.latest.push((slot, words));
+    }
+
+    /// Notes the constant buffer of `bytes` at title `address` a list made
+    /// gives by address, for the call's readying of title memory.
+    pub fn note_by_address(&mut self, address: u64, bytes: u64) {
+        if self.by_address.len() >= BY_ADDRESS_KEPT {
+            self.by_address.clear();
+        }
+        self.by_address.push((address, bytes));
+    }
+
+    /// The constant buffers lists made gave by address since this was
+    /// last asked, taken.
+    pub fn take_by_address(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.by_address)
     }
 
     /// The list of the table of root slot `slot` the latest bind took, when

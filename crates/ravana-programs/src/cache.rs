@@ -173,6 +173,20 @@ impl Cache {
             .join(format!("{}{lifted}{quad}{exported}.bin", hex(&digest)))
     }
 
+    /// The file [`Cache::file_of`] gives the translation of the container
+    /// `data` with `lift` and `options`, one whose host reads tables
+    /// through lists but its constant buffers through views kept in one of
+    /// its own beside it, as a program a replacement may take is
+    /// translated so where the rest read them by address.
+    fn file_for(&self, data: &[u8], lift: Lift, options: &Options) -> PathBuf {
+        let path = self.file_of(data, lift, &options.switches);
+        if options.host.table_lists && !options.host.constants_by_address {
+            path.with_extension("views.bin")
+        } else {
+            path
+        }
+    }
+
     /// The kept translation of the container `data`, or its refusal; none
     /// when none is kept or the file does not read.
     pub fn load(&self, data: &[u8]) -> Option<Result<HostProgram, String>> {
@@ -225,7 +239,7 @@ impl Cache {
         options: &Options,
         lift: Lift,
     ) -> (Result<HostProgram, String>, bool) {
-        let path = self.file_of(data, lift, &options.switches);
+        let path = self.file_for(data, lift, options);
         if let Some(kept) = load_from(&path) {
             return (kept, true);
         }

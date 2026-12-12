@@ -153,6 +153,15 @@ pub fn takes(host: &HostFacts, short: &str) -> bool {
     fits(host) && !(host.amd && READ_ACROSS_BARRIERS.contains(&short))
 }
 
+/// Whether a built-in replacement a host of `host` takes is written for
+/// the program of short hash `short`, at any stage: such a program is
+/// translated to read its tables' constant buffers through views, as the
+/// replacements were written against, where the rest read them by address
+/// (`HostFacts::constants_by_address`).
+pub fn built_in_for(host: &HostFacts, short: &str) -> bool {
+    takes(host, short) && BUILT_IN.iter().any(|&(named, ..)| named == short)
+}
+
 /// The digest of the built-in replacements a host of `host` takes, 32 hex
 /// digits of the BLAKE3 hash of each one's short hash, stage, interface
 /// and container, each framed by its length; none when it takes none.

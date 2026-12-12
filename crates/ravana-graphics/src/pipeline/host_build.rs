@@ -616,7 +616,8 @@ fn assemble(
             .zip(layout.stages)
             .map(|((shader, translation), roots)| StageBinding {
                 shader: Arc::clone(shader),
-                plan: TablePlan::of(&translation.resources, &translation.program.views),
+                plan: TablePlan::of(&translation.resources, &translation.program.views)
+                    .by_address(translation.constants_by_address),
                 translation: Arc::clone(translation),
                 roots,
             })

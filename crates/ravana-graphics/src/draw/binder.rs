@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ravana_programs::emit::binding::{
-    COPIES_POOL, DIRECTORY_SLOT, FAULTS_SLOT, FIRST_ARRAY, FIRST_STRUCTURE, HostWord, LISTS_SLOT,
-    STRIDES_SLOT, TABLE_STRIDES_SLOT, WordKind,
+    COPIES_POOL, DIRECTORY_SLOT, FAULTS_SLOT, FIRST_ARRAY, FIRST_STRUCTURE, HostWord,
+    LISTED_BY_ADDRESS, LISTS_SLOT, STRIDES_SLOT, TABLE_STRIDES_SLOT, WordKind,
 };
 use ravana_programs::trace::View;
 use windows::Win32::Graphics::Direct3D12::{
@@ -734,6 +734,7 @@ fn ready_memory(
         written: &written,
         constants: &constants,
         views: &views,
+        ranges: &[],
         used,
         group: stage.translation.group,
     })
@@ -1017,6 +1018,12 @@ fn list_of(
     {
         for entry in &slot.entries {
             let number = usize::try_from(entry.offset / DESCRIPTOR_DWORDS).unwrap_or(usize::MAX);
+            if words
+                .get(number)
+                .is_some_and(|&word| word & LISTED_BY_ADDRESS != 0)
+            {
+                continue;
+            }
             let why = words.get(number).map_or(super::null_reads::PAST, |&word| {
                 heaps.null_read(handle, entry.offset, Some(word))
             });
