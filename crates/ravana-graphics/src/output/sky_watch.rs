@@ -2,7 +2,7 @@
 //! upscales has its sky read twice on the card, by one group of threads
 //! each, never waited for: in the picture the game drew, at its upscale
 //! call, from the depth, colour and motion vectors the upscaler reads
-//! ([`crate::upscale::sky_probe`]), and in the picture shown, at its
+//! (`crate::upscale::sky_probe`), and in the picture shown, at its
 //! present, by the frame watch's programs ([`super::frame_watch`]). The
 //! sky is the points whose depth is the far plane's. A sky that turns dark
 //! while it keeps its share of the view and the rest of the picture keeps
