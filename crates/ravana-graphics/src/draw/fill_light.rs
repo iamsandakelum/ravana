@@ -1,11 +1,26 @@
 //! The fill light for dark areas, spec 09 3.19 and spec 06 3.21: what the
 //! bounced light the title traces rays for would have been, put in where
 //! those rays found nothing. While the ray-tracing structure builder does
-//! not run, the program resolving the screen probes' diffuse light leaves
-//! the sky's light outdoors, black indoors wherever no lamp or sun reaches,
-//! and in blocks of tiles whatever the probes' memory held. Right after it
-//! the light is raised to an estimate taken from the frame, and what the
-//! program left is held under a few times that estimate.
+//! not run, the program gathering the screen probes' diffuse light at each
+//! pixel leaves the sky's light outdoors, black indoors wherever no lamp or
+//! sun reaches, and in blocks of tiles whatever the probes' memory held;
+//! the program resolving it then blends that with its own light of the
+//! frames before, found where each pixel's point lay, and keeps the blend
+//! for the next frame. With `RAVANA_AMBIENT_GATHER` the gather's light is
+//! raised to an estimate taken from the frame right after each of the
+//! gather's dispatches, before the resolve reads it, so the resolve carries
+//! the raised light from frame to frame as it carries traced light, its
+//! history its own; where the light a resolve reads was not raised so, it
+//! is raised right after the resolve, as before, where it is also the
+//! resolve's history. Raised after the resolve, each frame's estimate stood
+//! over a history that kept the brightest of the frames before, and pixels
+//! the resolve found no history for, along the edges of things the camera
+//! moved past, showed the bare estimate in bands that faded as their
+//! history grew. What the program left is held under a few times the
+//! estimate where a ceiling stands over the place, or everywhere with
+//! `RAVANA_AMBIENT_OPEN=0`: in the open the game's light is the sky's, and
+//! held under an estimate the ground's own light feeds, shaded ground and
+//! roads at night took blotches that moved as that light moved.
 //!
 //! The estimate begins from the light the visible surfaces send out, which
 //! the title keeps for its screen traces: the frame before is sampled in 64
@@ -20,12 +35,17 @@
 //! normal the depth gives, left to the game's final gather to shade in its
 //! own screen-space cones (`RAVANA_AMBIENT_GAME_CONES`; at 0 shaded in
 //! creases as before); each texel's interleaved gradient noise turns the
-//! creases' ring and moves where the grid is read, so neither leaves one
-//! pattern fixed on the screen. The sky, where nothing was
-//! drawn, is never raised and lends no light to what stands before it: a
-//! thin part or a far rim no point of the grid shows keeps the game's own
-//! light, and a tile of the sky lights a surface no more than it lights the
-//! eye. Depth is read with the near plane and field of view the game's
+//! creases' ring, and with `RAVANA_AMBIENT_SMOOTH=0` moves where the grid
+//! is read, which the upscaler's jitter turned into a shimmer at each point
+//! of the world. The grid's points are spread four threads a point, the
+//! tiles read into each group's memory (`RAVANA_AMBIENT_SPREAD_SPLIT`). The
+//! sky, where nothing was drawn, is never raised and lends no light to what
+//! stands before it: a thin part or a far rim none of the four points around
+//! shows takes the light of the 4 by 4 points around it that show its
+//! surface, or else of those within four times its distance
+//! (`RAVANA_AMBIENT_THIN`), and keeps the game's own light only before the
+//! sky or a wall far past it; a tile of the sky lights a surface no more
+//! than it lights the eye. Depth is read with the near plane and field of view the game's
 //! upscale dispatches name, or where none does, as on the game's own
 //! upscaler on a Series X, with the field of view of the camera's rows the
 //! reflections' program reads (`RAVANA_AMBIENT_LENS_ROWS`; at 0 a fixed
@@ -55,8 +75,9 @@
 //! awning, the cut took the light the open side before them brings, black
 //! patches like puddles.
 //!
-//! It follows six programs of the title's, known by the length and FNV-1a
-//! 64 of names their containers hold: the diffuse resolve; the keeper of the
+//! It follows seven programs of the title's, known by the length and FNV-1a
+//! 64 of names their containers hold: the diffuse gather, whose name its
+//! four variant digits follow, and the diffuse resolve; the keeper of the
 //! light visible surfaces send out, after which the frame's light is
 //! sampled; the last pass over the light the air scatters, which without
 //! rays fills a room's air with the sky's light too, a dull orange haze
@@ -153,8 +174,9 @@
 //! `RAVANA_AMBIENT_SPECULAR_ALPHA=0` leaves the alpha layer's reflections
 //! as the title made them. Every ten seconds a line tells the frames begun
 //! and the frames of the world, as the keeper's dispatches count them, and
-//! for each of the six programs the dispatches the fill light ran after
-//! and those it left as the title made them. It runs with ray
+//! for each of the seven programs the dispatches the fill light ran after
+//! and those it left as the title made them, and of the resolve's those it
+//! left to blend a gather it raised, fed. It runs with ray
 //! tracing off as well: the game still lights rooms and reflections
 //! through its traced passes then, which find nothing with no structures
 //! built. Where host structures are built (ray tracing `hardware`, or
@@ -274,6 +296,28 @@ static COVER: Flag = Flag::new("RAVANA_AMBIENT_COVER", Rule::OnlyIfOne);
 /// slowly: `RAVANA_AMBIENT_HOLD_SETTLE`, on unless 0.
 static HOLD_SETTLE: Flag = Flag::new("RAVANA_AMBIENT_HOLD_SETTLE", Rule::OnUnlessZero);
 
+/// Whether the light the gather leaves is lifted before the diffuse
+/// resolve takes it, the resolve left to blend it with its own history:
+/// `RAVANA_AMBIENT_GATHER`, on unless 0.
+static GATHER: Flag = Flag::new("RAVANA_AMBIENT_GATHER", Rule::OnUnlessZero);
+
+/// Whether the lift reads the grid at each texel's own place, moved by no
+/// noise: `RAVANA_AMBIENT_SMOOTH`, on unless 0.
+static SMOOTH: Flag = Flag::new("RAVANA_AMBIENT_SMOOTH", Rule::OnUnlessZero);
+
+/// Whether a texel no point around it shows the surface of takes the light
+/// of the points further around: `RAVANA_AMBIENT_THIN`, on unless 0.
+static THIN: Flag = Flag::new("RAVANA_AMBIENT_THIN", Rule::OnUnlessZero);
+
+/// Whether the game's own light is held under four times the estimate only
+/// where a ceiling stands over the place: `RAVANA_AMBIENT_OPEN`, on unless
+/// 0.
+static OPEN: Flag = Flag::new("RAVANA_AMBIENT_OPEN", Rule::OnUnlessZero);
+
+/// Whether the grid is spread by threads sharing the tiles of each point
+/// four ways: `RAVANA_AMBIENT_SPREAD_SPLIT`, on unless 0.
+static SPREAD_SPLIT: Flag = Flag::new("RAVANA_AMBIENT_SPREAD_SPLIT", Rule::OnUnlessZero);
+
 /// The reflections' shading where `RAVANA_AMBIENT_SPECULAR_SHADE` gives
 /// none: a held way keeps a fifth of the stand-in, and the ways reach 2
 /// metres.
@@ -337,9 +381,84 @@ const UNFOUND_TOLD_MOST: usize = 16;
 const TALLY_SECONDS: f32 = 10.0;
 
 /// Since the last line of what came after each program, a program each in
-/// [`Program::ALL`]'s order: the dispatches the fill light ran after and
-/// those it left as the title made them.
-static COUNTS: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+/// [`Program::ALL`]'s order: the dispatches the fill light ran after, those
+/// it left as the title made them, and of the diffuse resolve's those left
+/// to blend the light of a gather it lifted, as [`Came`] numbers them.
+static COUNTS: [[AtomicU64; 3]; 7] = [const { [const { AtomicU64::new(0) }; 3] }; 7];
+
+/// What came after a dispatch of a program the fill light follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Came {
+    /// The fill light ran after it.
+    Ran = 0,
+    /// It was left as the title made it.
+    Left = 1,
+    /// A diffuse resolve left as the title made it, as the light of the
+    /// gather it blends was lifted.
+    Fed = 2,
+}
+
+/// Values noted and forgotten, at most a number of them, the oldest let go
+/// first: the recordings whose grid was made after a gather, and the
+/// gathers' light lifted that no resolve has read since.
+#[derive(Debug)]
+pub struct Marks {
+    /// The values, oldest first.
+    kept: Vec<u64>,
+    /// The most kept.
+    most: usize,
+}
+
+impl Marks {
+    /// None noted, `most` kept at most.
+    pub const fn new(most: usize) -> Self {
+        Self {
+            kept: Vec::new(),
+            most,
+        }
+    }
+
+    /// Notes `value`, letting the oldest go past the most kept.
+    pub fn note(&mut self, value: u64) {
+        if self.kept.contains(&value) {
+            return;
+        }
+        if self.kept.len() >= self.most {
+            self.kept.remove(0);
+        }
+        self.kept.push(value);
+    }
+
+    /// Whether `value` is noted.
+    pub fn has(&self, value: u64) -> bool {
+        self.kept.contains(&value)
+    }
+
+    /// Whether `value` was noted, forgetting it.
+    pub fn take(&mut self, value: u64) -> bool {
+        let at = self.kept.iter().position(|&kept| kept == value);
+        if let Some(at) = at {
+            self.kept.remove(at);
+        }
+        at.is_some()
+    }
+}
+
+/// The list recordings, by [`HostList::recording`], whose estimate's grid
+/// was made after a gather: a frame's gathers run in parts over the
+/// picture, each lifted whole, the grid made after the first.
+static GRIDDED: Mutex<Marks> = Mutex::new(Marks::new(8));
+
+/// The title addresses of the gathers' light lifted that no diffuse resolve
+/// has read since.
+static FED: Mutex<Marks> = Mutex::new(Marks::new(8));
+
+/// Whether the lift after the diffuse resolve, for want of a lifted gather,
+/// was said.
+static FALLBACK_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether the gather's light lifted was said.
+static GATHER_SAID: AtomicBool = AtomicBool::new(false);
 
 /// The keeper's dispatches met so far, followed or left: one a frame the
 /// title draws the world in. The frames begun outnumber them while it
@@ -357,6 +476,9 @@ static COUNTS_TOLD: Mutex<Option<(Instant, u64, u64)>> = Mutex::new(None);
 /// A title program the fill light follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Program {
+    /// The gather of the screen probes' diffuse light at each pixel, which
+    /// the resolve then blends with its own light of the frames before.
+    Gather,
     /// The resolve of the screen probes' diffuse light.
     Diffuse,
     /// The keeper of the light visible surfaces send out.
@@ -378,8 +500,9 @@ pub enum Program {
 impl Program {
     /// Every program, in the order the line of what came after each tells
     /// them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Emitted,
+        Self::Gather,
         Self::Diffuse,
         Self::PrePass,
         Self::Reflections,
@@ -391,18 +514,27 @@ impl Program {
     pub const fn index(self) -> usize {
         match self {
             Self::Emitted => 0,
-            Self::Diffuse => 1,
-            Self::PrePass => 2,
-            Self::Reflections => 3,
-            Self::Haze => 4,
-            Self::Particles => 5,
+            Self::Gather => 1,
+            Self::Diffuse => 2,
+            Self::PrePass => 3,
+            Self::Reflections => 4,
+            Self::Haze => 5,
+            Self::Particles => 6,
         }
+    }
+
+    /// Whether the fill light lifts the diffuse light this program wrote.
+    pub const fn lifts(self) -> bool {
+        matches!(self, Self::Gather | Self::Diffuse)
     }
 }
 
 /// The names the fill light knows its programs by.
 #[derive(Debug, Clone, Copy)]
 pub struct Known {
+    /// The gather's, which its containers follow with its four variant
+    /// digits, each a digit and `_`.
+    pub gather: Named,
     /// The diffuse resolve's.
     pub diffuse: Named,
     /// The keeper's.
@@ -421,6 +553,10 @@ pub struct Known {
 
 /// The title's names.
 const TITLE: Known = Known {
+    gather: Named {
+        length: 15,
+        hash: 0xc55b_47c7_cbe0_48bc,
+    },
     diffuse: Named {
         length: 31,
         hash: 0x29db_9b1e_7101_035a,
@@ -455,8 +591,9 @@ pub fn program(container: &[u8]) -> Option<Program> {
 
 /// The program of `known` a container is: the first whose name it holds,
 /// in the order the diffuse resolve, the keeper, the haze pass, the opaque
-/// surfaces' reflection pre-pass, the particles' light's last pass, then
-/// the reflections' miss program followed by a variant.
+/// surfaces' reflection pre-pass, the particles' light's last pass, the
+/// reflections' miss program followed by a variant, then the gather
+/// followed by its four variant digits.
 pub fn program_among(container: &[u8], known: &Known) -> Option<Program> {
     if names(container, known.diffuse) {
         Some(Program::Diffuse)
@@ -470,9 +607,25 @@ pub fn program_among(container: &[u8], known: &Known) -> Option<Program> {
         Some(Program::Particles)
     } else if names_variant(container, known.reflections) {
         Some(Program::Reflections)
+    } else if names_digits(container, known.gather) {
+        Some(Program::Gather)
     } else {
         None
     }
+}
+
+/// Whether `container` holds the name of `named` followed by four digits,
+/// each with `_` after it.
+fn names_digits(container: &[u8], named: Named) -> bool {
+    places(container, named).any(|at| {
+        let from = at + named.length;
+        container.get(from..from + 8).is_some_and(|tail| {
+            tail.as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| pair[0].is_ascii_digit() && pair[1] == b'_')
+        })
+    })
 }
 
 /// Whether `container` holds the name of `named` followed by eight hex
@@ -690,6 +843,19 @@ pub struct Settings {
     /// follows a level each grid point keeps settled, rising fast and
     /// falling slowly.
     pub hold_settle: bool,
+    /// Whether the gather's light is lifted before the diffuse resolve
+    /// takes it, the resolve then left as the game made it.
+    pub gather: bool,
+    /// Whether the lift reads the grid at each texel's own place.
+    pub smooth: bool,
+    /// Whether a texel none of the four points around it shows the surface
+    /// of takes the light of those further around.
+    pub thin: bool,
+    /// Whether the game's own light is held under four times the estimate
+    /// only where a ceiling stands over the place.
+    pub open: bool,
+    /// Whether the grid is spread by threads sharing each point's tiles.
+    pub split: bool,
 }
 
 impl Settings {
@@ -719,6 +885,11 @@ impl Settings {
             sky_steady: SKY_STEADY.on(),
             cover: COVER.on(),
             hold_settle: HOLD_SETTLE.on(),
+            gather: GATHER.on(),
+            smooth: SMOOTH.on(),
+            thin: THIN.on(),
+            open: OPEN.on(),
+            split: SPREAD_SPLIT.on(),
         }
         .under(
             crate::structures::on()
@@ -759,6 +930,29 @@ impl Settings {
     pub fn follows_layer(&self, layer: u32) -> bool {
         layer == OPAQUE_LAYER || (self.alpha_too && layer == ALPHA_LAYER_RAYS)
     }
+
+    /// Whether the grid is spread split: asked for, and covered places not,
+    /// whose share of the sky only the spread a thread a point finds.
+    pub const fn splits(&self) -> bool {
+        self.split && !self.cover
+    }
+
+    /// These settings for the passes after `program`: after the gather, no
+    /// settled hold and no steady share, as the game's resolve blends what
+    /// the lift leaves with its own light of the frames before, carried to
+    /// where each place now is; a memory of the grid's, whose points stand
+    /// still on the screen, would hold what passed under them there.
+    #[must_use]
+    pub fn for_program(self, program: Program) -> Self {
+        if program != Program::Gather {
+            return self;
+        }
+        Self {
+            hold_settle: false,
+            sky_steady: false,
+            ..self
+        }
+    }
 }
 
 /// Whether the game's fallback light stands in for the fill light: the
@@ -790,15 +984,19 @@ pub enum Left {
 /// they are asked for, giving nothing, the particles' light is held under
 /// its ceiling as the share once a frame's light is sampled and only while
 /// light for dark areas or reflections is asked, the keeper samples even
-/// when only the reflections ask, and the rest take the amount; an
-/// estimate waits for a frame's light, and the haze for a ceiling and no
-/// even light. With a floor the resolve is lifted to it with no estimate
+/// when only the reflections ask, the gather is lifted only while its
+/// switch asks, and the rest take the amount; an estimate waits for a
+/// frame's light, and the haze for a ceiling and no even light. With a
+/// floor the gather and the resolve are lifted to it with no estimate
 /// while none is asked or no frame's light is sampled yet.
 ///
 /// # Errors
 ///
 /// Returns why the program's output is left as it is.
 pub fn plan(program: Program, settings: &Settings, sampled: bool) -> Result<(f32, f32), Left> {
+    if program == Program::Gather && !settings.gather {
+        return Err(Left::Unasked);
+    }
     let (share, even) = match (program, settings.amount, settings.reflected) {
         (Program::Reflections, _, reflected) => {
             let reflected = reflected.ok_or(Left::Unasked)?;
@@ -819,14 +1017,14 @@ pub fn plan(program: Program, settings: &Settings, sampled: bool) -> Result<(f32
             };
         }
         (Program::Emitted, Amount::Off, Some(_)) => (0.0, 0.0),
-        (Program::Diffuse, Amount::Off, _) if settings.floor > 0.0 => (0.0, 0.0),
+        (Program::Diffuse | Program::Gather, Amount::Off, _) if settings.floor > 0.0 => (0.0, 0.0),
         (_, Amount::Off, _) => return Err(Left::Unasked),
         (_, Amount::Estimate(share), _) => (share, 0.0),
         (_, Amount::Even(level), _) => (0.0, level),
     };
     let estimates = program == Program::Reflections || (even <= 0.0 && share > 0.0);
     if program != Program::Emitted && estimates && !sampled {
-        if program == Program::Diffuse && settings.floor > 0.0 {
+        if program.lifts() && settings.floor > 0.0 {
             return Ok((0.0, 0.0));
         }
         return Err(Left::Early);
@@ -896,15 +1094,19 @@ pub fn layer(roots: &[Root], resources: &[Binding]) -> u32 {
 
 /// After a dispatch of `made` recorded on `pc` of `host`, with the list's
 /// `state` and title `heaps`: the fill light's passes when the program is
-/// one it follows, an `indirect` dispatch only for the reflections and
-/// their pre-pass, while anything is asked of it and the structure builder
-/// does not run. A program nothing is asked of after it, or a haze left as
-/// it is, is left before its tables are looked in, so no depth is sought
-/// or said for it; else the image and depth are found in the program's
-/// tables and judged, the estimate waiting for a frame's light, and only
-/// then readied and bound; whatever is missing leaves the program's output
-/// as the title made it. After the pre-pass its depth is kept, while the
-/// reflections are asked for.
+/// one it follows, an `indirect` dispatch only for the gather, the
+/// reflections and their pre-pass, while anything is asked of it and the
+/// structure builder does not run. A program nothing is asked of after it,
+/// or a haze left as it is, is left before its tables are looked in, so no
+/// depth is sought or said for it; else the image and depth are found in
+/// the program's tables and judged, the estimate waiting for a frame's
+/// light, and only then readied and bound; whatever is missing leaves the
+/// program's output as the title made it. After the pre-pass its depth is
+/// kept, while the reflections are asked for. With the gather lifted, a
+/// diffuse resolve that reads the light of a gather lifted since is left as
+/// the title made it, counted as fed, and one that reads none is lifted
+/// after as before; the grid the gather's lift reads is made after the
+/// first gather a list recording follows.
 pub(crate) fn after_dispatch(
     host: &Host,
     pc: &mut HostList,
@@ -919,7 +1121,10 @@ pub(crate) fn after_dispatch(
         return;
     };
     let settings = settings();
-    let indirect_followed = matches!(program, Program::Reflections | Program::PrePass);
+    let indirect_followed = matches!(
+        program,
+        Program::Gather | Program::Reflections | Program::PrePass
+    );
     if (indirect && !indirect_followed) || !settings.asked() || builder_runs() {
         return;
     }
@@ -944,6 +1149,10 @@ pub(crate) fn after_dispatch(
     }
     let view_heap = unsafe { find::title_heap(heaps[0]) };
     let tables = find::Tables::new(roots, view_heap, resources);
+    if program == Program::Diffuse && settings.gather && planned.is_ok() && resolve_fed(&tables) {
+        counted_as(program, Came::Fed);
+        return;
+    }
     let (image, depth) = picture(&tables, program);
     let (Some(image), Some(depth)) = (image, depth) else {
         unfound(program, &tables, &made.name, settings);
@@ -989,26 +1198,98 @@ pub(crate) fn after_dispatch(
     if crate::output::card_times::on() {
         pc.time_work(host, crate::output::card_times::Program::Own("fill light"));
     }
+    let recording = pc.recording();
+    let gridded = program == Program::Gather && marked(&GRIDDED, recording);
     follow(
         pc.list(),
         passes,
         (program, layer),
         &targets,
         (share, even),
+        (settings, gridded),
+    );
+    after_follow(
+        program,
+        (&tables, &targets),
+        (recording, rays, camera.map(|(_, address)| address)),
         settings,
     );
-    if program == Program::Reflections {
-        if let Some((_, address)) = camera
-            && targets.camera.is_some()
-        {
-            TALLY.cameras.fetch_add(1, Ordering::Relaxed);
-            LAST_CAMERA.store(address, Ordering::Relaxed);
-        }
-        if targets.origin.is_some() {
-            TALLY.origins.fetch_add(1, Ordering::Relaxed);
-        }
-        tally(Outcome::Ran(rays), settings);
+}
+
+/// After the passes followed `program` over `targets`, found in `tables`,
+/// in the list recording `recording`: a gather's light noted as lifted and
+/// its grid as made; a reflections' dispatch for rays of `rays` counted,
+/// with the camera's rows it bound, read at title address `camera`, and the
+/// glass's depth.
+fn after_follow(
+    program: Program,
+    (tables, targets): (&find::Tables<'_>, &Targets),
+    (recording, rays, camera): (u64, u32, Option<u64>),
+    settings: &Settings,
+) {
+    if program == Program::Gather {
+        gathered(tables, recording, targets.size);
     }
+    if program != Program::Reflections {
+        return;
+    }
+    if let Some(address) = camera
+        && targets.camera.is_some()
+    {
+        TALLY.cameras.fetch_add(1, Ordering::Relaxed);
+        LAST_CAMERA.store(address, Ordering::Relaxed);
+    }
+    if targets.origin.is_some() {
+        TALLY.origins.fetch_add(1, Ordering::Relaxed);
+    }
+    tally(Outcome::Ran(rays), settings);
+}
+
+/// Whether `marks` holds `value`.
+fn marked(marks: &Mutex<Marks>, value: u64) -> bool {
+    marks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .has(value)
+}
+
+/// Notes `value` in `marks`.
+fn mark(marks: &Mutex<Marks>, value: u64) {
+    marks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .note(value);
+}
+
+/// After the gather's light, an image of `size` in its tables `tables`, is
+/// lifted in the list recording `recording`: the grid noted as made there,
+/// and the title address of the light noted as lifted for the resolve that
+/// reads it, said the first time.
+fn gathered(tables: &find::Tables<'_>, recording: u64, size: [u32; 2]) {
+    mark(&GRIDDED, recording);
+    let address = tables.address_at(find::GATHER_LIGHT);
+    if let Some(address) = address {
+        mark(&FED, address);
+    }
+    if !GATHER_SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(target: "d3d12", ?address, ?size, "the fill light lifts the light the gather leaves, before the diffuse resolve blends it with its own (RAVANA_AMBIENT_GATHER)");
+    }
+}
+
+/// Whether the diffuse resolve whose tables are `tables` reads the light of
+/// a gather lifted since a resolve last read it, which it then forgets;
+/// where not, said once, as the lift after it then runs.
+fn resolve_fed(tables: &find::Tables<'_>) -> bool {
+    let address = tables.address_at(find::GATHERED);
+    let fed = address.is_some_and(|address| {
+        FED.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(address)
+    });
+    if !fed && !FALLBACK_SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(target: "d3d12", gathered = ?address, "the fill light lifts after the diffuse resolve: the light it reads was not lifted after a gather");
+    }
+    fed
 }
 
 /// The image and the depth the passes after `program` take from `tables`:
@@ -1096,7 +1377,7 @@ fn keep_depth(
         (program, OPAQUE_LAYER),
         &targets,
         (0.0, 0.0),
-        settings,
+        (settings, false),
     );
     passes::kept_now(size, crate::frames_begun());
 }
@@ -1161,20 +1442,23 @@ pub fn filled_by(settings: &Settings, layer: u32) -> passes::Rays {
 
 /// Records on `list` the passes after `program` over `targets`, for rays of
 /// `layer` after the reflections, giving `share` of the estimate or an
-/// `even` level with `settings`' floor, counted; after the keeper, a
-/// frame's light is sampled.
+/// `even` level with `settings`' floor as they stand for the program, the
+/// grid left as it is where the list's recording made it after a gather,
+/// `gridded`, counted; after the keeper, a frame's light is sampled.
 fn follow(
     list: &ID3D12GraphicsCommandList,
     passes: &passes::Passes,
     (program, layer): (Program, u32),
     targets: &Targets,
     (share, even): (f32, f32),
-    settings: &Settings,
+    (settings, gridded): (&Settings, bool),
 ) {
+    let settings = settings.for_program(program);
     let lens = passes::lens(LENS_ROWS.on());
-    let constants = passes::constants((share, even), targets, settings, (lens, layer));
+    let constants = passes::constants((share, even), targets, &settings, (lens, layer));
     let alone = even > 0.0 || share <= 0.0;
-    let steps = passes::steps(program, targets, (alone, filled_by(settings, layer)));
+    let planned = passes::steps(program, targets, (alone, filled_by(&settings, layer)));
+    let steps = passes::trimmed(planned, (gridded, settings.splits()));
     passes::record(list, passes, targets, &constants, &steps);
     count(program, true);
     if program == Program::Emitted {
@@ -1341,18 +1625,27 @@ fn tally(outcome: Outcome, settings: &Settings) {
 }
 
 /// Counts a dispatch of `program` the fill light ran after, when
-/// `followed`, else one it left as the title made it, a keeper's among the
-/// frames of the world either way; once ten seconds have passed since the
-/// first count or the last line, an info line tells each program's
-/// dispatches the fill light ran after and those it left beside the
-/// frames begun and the frames of the world, so a run shows whether each
-/// is followed in every frame that draws the world: the keeper, the
-/// diffuse resolve and the haze pass once a frame, the reflections twice.
+/// `followed`, else one it left as the title made it, as [`counted_as`]
+/// does.
 fn count(program: Program, followed: bool) {
+    counted_as(program, if followed { Came::Ran } else { Came::Left });
+}
+
+/// Counts a dispatch of `program` as `came` says, a keeper's among the
+/// frames of the world whatever came; once ten seconds have passed since
+/// the first count or the last line, an info line tells each program's
+/// dispatches the fill light ran after and those it left, and the diffuse
+/// resolve's left to blend a lifted gather, beside the frames begun and the
+/// frames of the world, so a run shows whether each is followed in every
+/// frame that draws the world: the keeper, the diffuse resolve and the haze
+/// pass once a frame, the gather in each of its parts, the reflections
+/// twice, and with the gather lifted the resolve fed in every frame and
+/// lifted after only where its gather was not.
+fn counted_as(program: Program, came: Came) {
     if program == Program::Emitted {
         WORLD_FRAMES.fetch_add(1, Ordering::Relaxed);
     }
-    COUNTS[program.index()][usize::from(!followed)].fetch_add(1, Ordering::Relaxed);
+    COUNTS[program.index()][came as usize].fetch_add(1, Ordering::Relaxed);
     let frame = crate::frames_begun();
     let world = WORLD_FRAMES.load(Ordering::Relaxed);
     let now = Instant::now();
@@ -1374,7 +1667,7 @@ fn count(program: Program, followed: bool) {
     });
     tracing::info!(
         target: "d3d12",
-        "the fill light in {seconds:.0} s: {} frames begun and {} frames of the world, as the keeper's dispatches count them; each program's dispatches it ran after and those it left as the title made them: {}",
+        "the fill light in {seconds:.0} s: {} frames begun and {} frames of the world, as the keeper's dispatches count them; each program's dispatches it ran after and those it left as the title made them, and the diffuse resolve's fed a lifted gather: {}",
         frame.saturating_sub(from),
         world.saturating_sub(world_from),
         counted(&counts),
@@ -1382,16 +1675,26 @@ fn count(program: Program, followed: bool) {
 }
 
 /// Each program's counts `counts`, in [`Program::ALL`]'s order: the
-/// dispatches the fill light ran after and those it left, as the line of
+/// dispatches the fill light ran after and those it left, and for the
+/// diffuse resolve those it left to blend a lifted gather, as the line of
 /// what came after each program tells them.
-pub fn counted(counts: &[[u64; 2]; 6]) -> String {
+pub fn counted(counts: &[[u64; 3]; 7]) -> String {
     Program::ALL
         .iter()
         .zip(counts)
-        .map(|(program, [ran, left])| format!("{program:?} {ran}, {left}"))
+        .map(|(program, [ran, left, fed])| {
+            if *program == Program::Diffuse {
+                format!("{program:?} {ran}, {left}, {fed} fed")
+            } else {
+                format!("{program:?} {ran}, {left}")
+            }
+        })
         .collect::<Vec<_>>()
         .join("; ")
 }
+
+#[cfg(test)]
+mod motion;
 
 #[cfg(test)]
 mod rooms;
