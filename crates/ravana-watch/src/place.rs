@@ -18,7 +18,13 @@
 //! - the threads applying the game's list calls: one below the helpers'
 //!   priority and normal at most with `RAVANA_THIN_YIELDS`, so a helper
 //!   woken beside them runs first, and on any processor with
-//!   `RAVANA_THIN_ANYWHERE` (both on unless 0); else as the pools.
+//!   `RAVANA_THIN_ANYWHERE` (both on unless 0); else as the pools. With
+//!   `RAVANA_THIN_FAST_FIRST` (on unless 0) on a processor mixing core
+//!   kinds, each running anywhere asks for a fast core of its own as the
+//!   one it would run on when free and for its full speed, one below
+//!   normal at most, so the game's threads come first on the fast cores
+//!   and the list threads take what they leave free, an efficiency core
+//!   only when none is.
 //!
 //! The fast cores are group 0's fastest on a processor that mixes core
 //! kinds, those under the largest cache on one with a die of extra cache
@@ -54,6 +60,12 @@ static THIN_YIELDS: Flag = Flag::new("RAVANA_THIN_YIELDS", Rule::OnUnlessZero);
 /// with the pools.
 static THIN_ANYWHERE: Flag = Flag::new("RAVANA_THIN_ANYWHERE", Rule::OnUnlessZero);
 
+/// `0` leaves Windows to choose where the threads applying the game's list
+/// calls run anywhere; on, each asks for a fast core of its own as the one
+/// it would run on when free, and for its full speed, one below normal at
+/// most so the game's threads come first on the fast cores.
+static THIN_FAST_FIRST: Flag = Flag::new("RAVANA_THIN_FAST_FIRST", Rule::OnUnlessZero);
+
 /// The stage of `RAVANA_FAST_CORES` from which the threads a frame waits
 /// for keep to the fast cores.
 const FRAME_STAGE: i64 = 1;
@@ -69,6 +81,9 @@ const ABOVE_NORMAL: i32 = 1;
 
 /// Normal priority.
 const NORMAL: i32 = 0;
+
+/// Below normal priority.
+const BELOW_NORMAL: i32 = -1;
 
 /// The lowest priority a thread of Ravana's takes.
 const LOWEST: i32 = -2;
@@ -309,6 +324,8 @@ struct Switches {
     thin_yields: bool,
     /// `RAVANA_THIN_ANYWHERE`.
     thin_anywhere: bool,
+    /// `RAVANA_THIN_FAST_FIRST`, on a processor that mixes core kinds.
+    thin_fast_first: bool,
 }
 
 /// Where a thread runs and how eagerly.
@@ -339,10 +356,10 @@ fn chosen<'a>(role: Role, switches: Switches, kept: Kept<'a>, fast: &'a [u32]) -
         Role::Chain => (switches.helper, from(FRAME_STAGE)),
         Role::Pool => (switches.helper, from(POOL_STAGE)),
         Role::List => (
-            if switches.thin_yields {
-                (switches.helper - 1).clamp(LOWEST, NORMAL)
-            } else {
-                switches.helper
+            match (switches.thin_yields, fast_first(switches)) {
+                (_, true) => (switches.helper - 1).clamp(LOWEST, BELOW_NORMAL),
+                (true, false) => (switches.helper - 1).clamp(LOWEST, NORMAL),
+                (false, false) => switches.helper,
             },
             if switches.thin_anywhere {
                 &[]
@@ -367,6 +384,71 @@ fn switches() -> Switches {
             .unwrap_or(ABOVE_NORMAL),
         thin_yields: THIN_YIELDS.on(),
         thin_anywhere: THIN_ANYWHERE.on(),
+        thin_fast_first: THIN_FAST_FIRST.on() && hybrid(),
+    }
+}
+
+/// Whether the processor mixes core kinds, asked once.
+fn hybrid() -> bool {
+    static HYBRID: OnceLock<bool> = OnceLock::new();
+    *HYBRID.get_or_init(|| ravana_sys::cpu::core_layout().is_ok_and(|layout| layout.is_hybrid()))
+}
+
+/// Whether the threads applying list calls, by `switches`, run anywhere
+/// asking first for a fast core each, `RAVANA_THIN_FAST_FIRST` with
+/// `RAVANA_THIN_ANYWHERE`: then one below normal at most, so the game's
+/// threads at normal priority or above, which keep to the fast cores, run
+/// first there, and the list threads take what the fast cores leave free.
+const fn fast_first(switches: Switches) -> bool {
+    switches.thin_fast_first && switches.thin_anywhere
+}
+
+/// Of `processors`, every logical processor by group and number with
+/// whether it sits on a fast core, those a thread applying list calls may
+/// ask for as the one it would run on: the fast ones less the logical
+/// processors of group 0 in `kept`, the core kept for the line, the first
+/// of each core's two first, then the second, as the numbers of a core's
+/// two are side by side; none where every core is fast.
+fn fast_first_of(processors: &[((u16, u8), bool)], kept: u64) -> Vec<(u16, u8)> {
+    if processors.iter().all(|&(_, fast)| fast) {
+        return Vec::new();
+    }
+    let ours: Vec<(u16, u8)> = processors
+        .iter()
+        .filter(|&&((group, number), fast)| {
+            fast && !(group == 0 && number < 64 && kept >> number & 1 != 0)
+        })
+        .map(|&(processor, _)| processor)
+        .collect();
+    let firsts = ours.iter().filter(|&&(_, number)| number % 2 == 0);
+    let seconds = ours.iter().filter(|&&(_, number)| number % 2 != 0);
+    firsts.chain(seconds).copied().collect()
+}
+
+/// Asks, for the calling thread applying list calls, which runs anywhere,
+/// for the next fast core in turn as the one it would run on when free, as
+/// [`fast_first_of`] orders them with `kept` the core kept for the line,
+/// and for its full speed, which Windows would otherwise judge for itself
+/// and give efficiency cores; nothing on a processor of one core kind.
+fn ask_fast_first(kept: u64) {
+    static FIRST: OnceLock<Vec<(u16, u8)>> = OnceLock::new();
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let fast = FIRST.get_or_init(|| {
+        fast_first_of(
+            &ravana_sys::cpu::fast_processors().unwrap_or_default(),
+            kept,
+        )
+    });
+    if fast.is_empty() {
+        return;
+    }
+    let turn = NEXT.fetch_add(1, Ordering::Relaxed) % fast.len();
+    let (group, number) = fast[turn];
+    if let Err(error) = ravana_sys::cpu::set_current_thread_ideal(group, number) {
+        tracing::debug!(%error, "a list thread keeps the processor Windows prefers for it");
+    }
+    if let Err(error) = ravana_sys::cpu::set_current_thread_eco(false) {
+        tracing::debug!(%error, "a list thread keeps the speed Windows gives it");
     }
 }
 
@@ -374,7 +456,11 @@ fn switches() -> Switches {
 /// kept for it, said.
 pub(crate) fn place(role: Role) {
     let (kept, fast) = planned();
-    let placement = chosen(role, switches(), kept, fast);
+    let switches = switches();
+    let placement = chosen(role, switches, kept, fast);
+    if role == Role::List && fast_first(switches) {
+        ask_fast_first(kept.processors);
+    }
     if let Err(error) = ravana_sys::cpu::set_current_thread_level(placement.level) {
         tracing::debug!(%error, ?role, level = placement.level, "a thread's priority stays as it was");
     }
@@ -406,8 +492,8 @@ mod tests {
     use ravana_sys::cpu::CpuSet;
 
     use super::{
-        Kept, Placement, Role, Switches, Unkept, chosen, kept_for_line, mask_of, title_sets_of,
-        without,
+        Kept, Placement, Role, Switches, Unkept, chosen, fast_first_of, kept_for_line, mask_of,
+        title_sets_of, without,
     };
 
     /// The fast sets the tests place threads on.
@@ -423,6 +509,7 @@ mod tests {
         helper: 1,
         thin_yields: false,
         thin_anywhere: false,
+        thin_fast_first: false,
     };
 
     /// The placement each role had before roles placed threads, with the
@@ -524,6 +611,64 @@ mod tests {
                 hold: 0
             }
         );
+    }
+
+    /// Asking for fast cores first puts the list threads one below normal
+    /// at most, anywhere, at every helpers' priority, and only where they
+    /// run anywhere; the other roles keep their places.
+    #[test]
+    fn fast_first_list_threads_yield_to_normal() {
+        let first = Switches {
+            thin_yields: true,
+            thin_anywhere: true,
+            thin_fast_first: true,
+            ..OFF
+        };
+        for (helper, level) in [(2, -1), (1, -1), (0, -1), (-1, -2), (-2, -2)] {
+            let switches = Switches { helper, ..first };
+            assert_eq!(
+                chosen(Role::List, switches, Kept::default(), &FAST),
+                Placement {
+                    level,
+                    sets: &[],
+                    hold: 0
+                }
+            );
+        }
+        let kept_to_fast = Switches {
+            thin_anywhere: false,
+            ..first
+        };
+        assert_eq!(
+            chosen(Role::List, kept_to_fast, Kept::default(), &FAST),
+            Placement {
+                level: 0,
+                sets: &FAST,
+                hold: 0
+            }
+        );
+        for role in [Role::Line, Role::Round, Role::Chain, Role::Pool] {
+            assert_eq!(
+                chosen(role, first, Kept::default(), &FAST),
+                before(role, 2, 1),
+                "{role:?}"
+            );
+        }
+    }
+
+    /// The fast logical processors a list thread asks for are an
+    /// i9-14900HX's performance cores less the line's core 7, each core's
+    /// first logical processor first; none where every core is fast.
+    #[test]
+    fn fast_first_asks_each_core_once_before_its_second() {
+        let processors: Vec<((u16, u8), bool)> = (0_u8..32)
+            .map(|logical| ((0, logical), logical < 16))
+            .collect();
+        let order = fast_first_of(&processors, 0b1100_0000_0000_0000);
+        let numbers: Vec<u8> = order.iter().map(|&(_, number)| number).collect();
+        assert_eq!(numbers, [0, 2, 4, 6, 8, 10, 12, 1, 3, 5, 7, 9, 11, 13]);
+        let alike: Vec<((u16, u8), bool)> = (0_u8..8).map(|logical| ((0, logical), true)).collect();
+        assert_eq!(fast_first_of(&alike, 0), []);
     }
 
     /// An i9-14900HX's CPU sets: eight performance cores of two logical
@@ -636,12 +781,18 @@ mod tests {
     }
 
     /// A thread placed by its role takes the priority chosen and keeps to
-    /// the sets chosen, none for the list threads.
+    /// the sets chosen, none for the list threads, which run one below
+    /// normal on a processor mixing core kinds, asking for fast cores first.
     #[test]
     fn places_the_calling_thread() {
         std::thread::spawn(|| {
             super::place(Role::List);
-            assert_eq!(ravana_sys::cpu::current_thread().priority, 0);
+            let level = if super::switches().thin_fast_first {
+                -1
+            } else {
+                0
+            };
+            assert_eq!(ravana_sys::cpu::current_thread().priority, level);
             assert_eq!(
                 ravana_sys::cpu::current_thread_sets().unwrap(),
                 [] as [u32; 0]
