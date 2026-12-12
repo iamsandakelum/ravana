@@ -34,7 +34,7 @@ use crate::host::Host;
 use crate::queue::present::Placement;
 
 /// One drawing test at a time on a card.
-pub(super) static CARD: Mutex<()> = Mutex::new(());
+pub(crate) static CARD: Mutex<()> = Mutex::new(());
 
 /// Opaque black, as read back.
 const BLACK_READ: [u8; 4] = [0, 0, 0, 255];
@@ -182,7 +182,7 @@ fn release(mut location: D3D12_TEXTURE_COPY_LOCATION) {
 }
 
 /// An open direct list of `host`, with its allocator.
-pub(super) fn open_list(host: &Host) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+pub(crate) fn open_list(host: &Host) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
     let allocator: ID3D12CommandAllocator = unsafe {
         host.device()
             .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
@@ -197,7 +197,7 @@ pub(super) fn open_list(host: &Host) -> (ID3D12CommandAllocator, ID3D12GraphicsC
 }
 
 /// Closes `list`, runs it on `host` and waits.
-pub(super) fn run(host: &Host, list: &ID3D12GraphicsCommandList) {
+pub(crate) fn run(host: &Host, list: &ID3D12GraphicsCommandList) {
     unsafe { list.Close() }.unwrap();
     host.run_now(&[Some(list.cast().unwrap())]).unwrap();
 }

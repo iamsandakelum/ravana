@@ -33,6 +33,7 @@ pub mod present;
 pub mod route;
 pub mod scene;
 pub mod shapes;
+pub mod sky_watch;
 pub mod tally;
 pub mod vrr;
 
@@ -52,7 +53,7 @@ pub fn start_screen_seen() -> bool {
 mod tests;
 
 #[cfg(test)]
-mod draw_tests;
+pub(crate) mod draw_tests;
 
 #[cfg(test)]
 mod present_tests;

@@ -227,6 +227,11 @@ pub fn settled(handle: usize) {
     }
 }
 
+/// How many slots are noted blank now.
+pub fn blank_count() -> usize {
+    BLANK_NOW.load(Ordering::Acquire)
+}
+
 /// Whether the slot at title handle `handle` is noted blank.
 pub fn is_blank(handle: usize) -> bool {
     BLANK_NOW.load(Ordering::Acquire) != 0
