@@ -1053,7 +1053,10 @@ fn holder_buffer(host: &Host, size: u64, large: bool) -> Option<(Buffer, bool, b
 /// bytes are the `used` bytes of the arena at `system`, their copy queued
 /// to go up ahead of the next submission: its address; none where the
 /// range has no slot or the card no buffer for it, counted, the buffer
-/// then read from the arena as before. An allotment the object had before
+/// then read from the arena as before. A buffer made for it that found no
+/// run of free slots in the range is not made again: the making is
+/// refused, where it made and dropped buffers for ever while the range
+/// stayed full. An allotment the object had before
 /// is let go. Each round settles first; the heaps made for its tiles with
 /// the lock let go stay the making's own until, with the pool's free
 /// tiles, they hold every tile it wants (`State::hold_tiles`), so no
@@ -1072,9 +1075,11 @@ pub fn make(host: &Host, object: usize, system: usize, used: usize) -> Option<u6
         if object != 0 {
             state.unhold(object);
         }
-        let (slot, offset) = match state.room(length, made.take()) {
+        let offered = made.take();
+        let tried = offered.is_some();
+        let (slot, offset) = match state.room(length, offered) {
             Ok(room) => room,
-            Err((size, large)) if made.is_none() && size != 0 => {
+            Err((size, large)) if !tried && size != 0 => {
                 drop(held);
                 let Some((buffer, on_card, reserved)) = holder_buffer(host, size, large) else {
                     count(Counted::Refused, 1);

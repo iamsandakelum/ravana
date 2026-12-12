@@ -15,7 +15,9 @@
 //! reserved, only the tiles allotments reach have memory, mapped ahead of
 //! their bytes and mapped to no memory once no allotment reaches them; and
 //! a sender pass's send between submissions and a submission's after it
-//! send every copy once, in order, each tile mapped once.
+//! send every copy once, in order, each tile mapped once; and an allotment
+//! the range has no room for is refused once a buffer made for it found
+//! none.
 
 use super::{
     SLOT, TESTED, UNIT, UNITS, answer, ended, filled, fullest, give_units, holds, make, making,
@@ -768,6 +770,42 @@ fn an_allotment_wider_than_a_heap_is_made() {
         ends,
         Some((pattern[..64].to_vec(), pattern[last..].to_vec())),
         "the wide allotment's first and last bytes on the card"
+    );
+}
+
+/// An allotment wanting more slots than the range holds is refused once
+/// the buffer made for it finds no run of free slots there, where the
+/// making made and dropped buffers for ever.
+#[test]
+fn an_allotment_the_range_has_no_room_for_is_refused() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let used = usize::try_from(2 * SLOT).unwrap();
+    let (range, memory) = test_memory(0x7D_0000_0000, 0x1F_E000_0000, used);
+    TESTED.store(true, Ordering::Relaxed);
+    super::open(range, usize::try_from(2 * SLOT).unwrap());
+    let (told, heard) = std::sync::mpsc::channel();
+    let making = std::thread::spawn(move || {
+        let _ = told.send(make(host, 0xA110_0071, memory, used));
+    });
+    let made = heard.recv_timeout(std::time::Duration::from_secs(30));
+    super::close();
+    TESTED.store(false, Ordering::Relaxed);
+    if made.is_ok() {
+        let _ = making.join();
+    }
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+    let _ = unsafe { ravana_sys::vm::free(range, 0, 0x8000) };
+    assert_eq!(
+        made,
+        Ok(None),
+        "the making of an allotment wider than the range"
     );
 }
 
