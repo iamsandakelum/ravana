@@ -341,6 +341,7 @@ impl Snapshot {
 
 /// A held build's inputs as they were at its call: its snapshot, and the
 /// build made ready at its call, reading the snapshot.
+#[derive(Clone)]
 pub(super) struct Frozen {
     /// The bytes it reads.
     pub(super) snapshot: Arc<Snapshot>,

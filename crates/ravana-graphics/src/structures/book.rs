@@ -11,25 +11,36 @@
 //! with the list's own changes made before that top level, so a top level
 //! names no bottom level the card has not built yet in its order. Lists
 //! Ravana records and runs at once are sent so by [`submitted`] before
-//! they run. Where the title gives its memory back the book changes at
-//! once, as the title does so only once the card has run every list that
-//! used it. A top level put at an address makes its table what its range
-//! and its instance array hold, a copy of one the tables its source's
+//! they run. Where the title gives its memory back the book changes once
+//! every list holding work of a structure call made before it is sent or
+//! let go (`order`): a list holds its calls open until then, and each
+//! structure it puts keeps its call's number, so a bottom level put after
+//! a newer one at its address is dropped, none takes out a newer one over
+//! its bytes and a refusal takes out none newer; with
+//! `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` it changes at the give-back's call,
+//! numbers aside. A top level put at an address makes its table what its
+//! range and its instance array hold, a copy of one the tables its source's
 //! hold then, so each holds what the card finds named in it once it has
 //! run the lists sent; the list making the change keeps the tables they
 //! held before until its reset, as the lists sent before it, which the
 //! card runs first, may read what those name. A top level put on a list
 //! not sent yet is noted until the list is sent or let go, so a dispatch
-//! binding its address from the book meanwhile is counted. With
-//! `RAVANA_ORDERED_NAMES=0` the book changes as the work is recorded and a
-//! table is filled as its top level is, as before.
+//! binding its address from the book meanwhile is counted, and a bottom
+//! level the frame's budget gave on a list not sent yet is noted with its
+//! job until the list is sent or let go, so a copy recorded on another
+//! list meanwhile builds its source again (`RAVANA_RT_COPY_SOURCES_AGAIN`).
+//! With `RAVANA_ORDERED_NAMES=0` the book changes as the work is recorded
+//! and a table is filled as its top level is, as before.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 
+use super::budget::Held;
+use super::frozen::Usable;
 use super::instances::Fill;
+use super::order::{self, Called};
 use super::positions::Piece;
 use super::slabs::Range;
 use super::{Kept, Structure, frozen, instances, nameless, overlapping};
@@ -74,8 +85,9 @@ enum Change {
     /// range and instance array, whose tables it takes as the card finds
     /// them as it runs the copy.
     Copied(u64, Structure, Arc<Range>, Option<Arc<Piece>>),
-    /// What stood at a title address taken out.
-    Remove(u64),
+    /// What stood at a title address taken out, unless put by a call
+    /// numbered after the one given.
+    Remove(u64, u64),
     /// The bottom level at a title address, while it still lies in the
     /// first range, given the second with the stamp its slot takes.
     Swap(u64, Arc<Range>, Arc<Range>, u32),
@@ -103,6 +115,15 @@ pub(crate) struct Pending {
     chunk: Option<Arc<frozen::Chunk>>,
     /// The top levels it put, noted until it is sent or let go.
     unsent: Vec<Unsent>,
+    /// The title's structure calls whose work it recorded, open until it
+    /// is sent or let go (`order`).
+    calls: Vec<Called>,
+    /// The number of the call whose work it records now, which what it
+    /// puts keeps; 0 for none.
+    current: u64,
+    /// The bottom levels the frame's budget gave on it, noted until it is
+    /// sent or let go.
+    handed: Vec<Handing>,
 }
 
 impl Pending {
@@ -110,6 +131,67 @@ impl Pending {
     pub(crate) fn is_empty(&self) -> bool {
         self.changes.is_empty() && self.tables.is_empty() && self.witnesses.is_empty()
     }
+}
+
+/// The bottom levels the frame's budget gave on lists not sent yet, by
+/// title address, each with the number of the list it was given on.
+static HANDED: Mutex<BTreeMap<u64, (u64, Held)>> = Mutex::new(BTreeMap::new());
+
+/// A bottom level noted in [`HANDED`] for the list numbered `list`, let go
+/// of as that list is sent or let go.
+#[derive(Debug)]
+struct Handing {
+    /// Its title address.
+    at: u64,
+    /// The number of the list it was given on.
+    list: u64,
+}
+
+impl Drop for Handing {
+    fn drop(&mut self) {
+        let mut handed = HANDED.lock().unwrap_or_else(PoisonError::into_inner);
+        if handed
+            .get(&self.at)
+            .is_some_and(|(list, _)| *list == self.list)
+        {
+            handed.remove(&self.at);
+        }
+    }
+}
+
+/// Notes the bottom levels `given`, each a job, whether it is a rehydrate
+/// and its inputs as kept at its call, that the frame's budget gave on
+/// `list`, until the list is sent or let go: a copy recorded meanwhile on
+/// another list builds its source again from them ([`handed_elsewhere`]).
+pub(super) fn handed(list: &mut HostList, given: &[Held]) {
+    let number = list.number();
+    let noted: Vec<Handing> = {
+        let mut handed = HANDED.lock().unwrap_or_else(PoisonError::into_inner);
+        given
+            .iter()
+            .map(|held| {
+                let at = held.0.destination;
+                handed.insert(at, (number, held.clone()));
+                Handing { at, list: number }
+            })
+            .collect()
+    };
+    list.structures_mut().handed.extend(noted);
+}
+
+/// The bottom level the frame's budget gave at title address `at` on a
+/// list other than `list`, not sent yet: its job, whether it is a
+/// rehydrate, and its inputs as kept at its call where `list` may read
+/// them, else none of them.
+pub(super) fn handed_elsewhere(list: &HostList, at: u64) -> Option<Held> {
+    let number = list.number();
+    let handed = HANDED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_, (job, rehydrate, kept)) = handed.get(&at).filter(|(given, _)| *given != number)?;
+    let kept = kept
+        .as_ref()
+        .filter(|kept| kept.usable_on(number) == Usable::Yes)
+        .cloned();
+    Some((job.clone(), *rehydrate, kept))
 }
 
 /// The card addresses of the ranges of the top levels put at each title
@@ -183,13 +265,24 @@ pub(super) fn own(list: &HostList, at: u64) -> bool {
     list.structures().view.contains_key(&at)
 }
 
+/// Notes that the work recorded next on `list` is the title's structure
+/// call `call`, which the list holds open until it is sent or let go and
+/// whose number what it puts keeps; none, Ravana's own work or the switch
+/// of `order` at 0, numbers it 0.
+pub(super) fn calling(list: &mut HostList, call: Option<Called>) {
+    let pending = list.structures_mut();
+    pending.current = call.as_ref().map_or(0, Called::number);
+    pending.calls.extend(call);
+}
+
 /// Puts `structure` at title address `at` for the work recorded next on
 /// `list`, the structures whose bytes meet its own taken out there too,
 /// those at addresses the list's own work reached judged as that work
 /// left them; the book's once the list is sent, or at once with the
 /// switch at 0. A top level's range and instance array then hold its
-/// table ([`name`]).
-pub(super) fn put(list: &mut HostList, at: u64, structure: Structure) {
+/// table ([`name`]). It keeps the number of the call recorded.
+pub(super) fn put(list: &mut HostList, at: u64, mut structure: Structure) {
+    structure.born = list.structures().current;
     if !ordered() {
         let mut displaced = Vec::new();
         let held = structure.held.clone();
@@ -212,13 +305,15 @@ pub(super) fn put(list: &mut HostList, at: u64, structure: Structure) {
 /// `list` as [`put`] does, a copy of the structure lying in the range
 /// `range` with the instance array `array`: its range and its array then
 /// hold what the card finds named in those as it runs the copy, its own
-/// table that of the range ([`copy_named`]).
+/// table that of the range ([`copy_named`]). It keeps the number of the
+/// call recorded.
 pub(super) fn copied(
     list: &mut HostList,
     at: u64,
     mut structure: Structure,
     (range, array): (Arc<Range>, Option<Arc<Piece>>),
 ) {
+    structure.born = list.structures().current;
     if !ordered() {
         let mut displaced = Vec::new();
         let named = copy_named(&mut structure, (&range, array.as_deref()));
@@ -265,17 +360,18 @@ fn keep(list: &mut HostList, displaced: Vec<Arc<Fill>>) {
 }
 
 /// Takes out what stands at title address `at` for the work recorded next
-/// on `list`; out of the book once the list is sent, or at once with the
-/// switch at 0.
+/// on `list`, unless a call numbered after the one recorded put it; out of
+/// the book once the list is sent, or at once with the switch at 0.
 pub(super) fn remove(list: &mut HostList, at: u64) {
+    let current = list.structures().current;
     if !ordered() {
-        apply(&mut locked(), Change::Remove(at), &mut Vec::new());
+        apply(&mut locked(), Change::Remove(at, current), &mut Vec::new());
         return;
     }
     let pending = list.structures_mut();
     pending.view.insert(at, None);
     pending.spans.remove(&at);
-    pending.changes.push(Change::Remove(at));
+    pending.changes.push(Change::Remove(at, current));
 }
 
 /// Gives the bottom level the work recorded next on `list` finds at title
@@ -349,12 +445,20 @@ pub(super) fn reach(list: &HostList) -> usize {
 /// inputs good for the lists sent after it. The tables the ranges and
 /// instance arrays its changes reach held before are kept by the list
 /// until its reset ([`name`]), and its top levels are no longer noted as
-/// unsent.
+/// unsent. The title's calls it held close after, and the memory given
+/// back that waited for them ends what it gives back (`order`).
 pub(crate) fn submitted(list: &mut HostList) {
     let pending = std::mem::take(list.structures_mut());
     if pending.is_empty() {
-        return;
+        drop(pending);
+    } else {
+        sent(list, pending);
     }
+    order::settle();
+}
+
+/// [`submitted`]'s sending of `pending`, what `list` did, not empty.
+fn sent(list: &mut HostList, pending: Pending) {
     if super::record::on() {
         super::record::sent(list.number());
     }
@@ -376,10 +480,13 @@ pub(crate) fn submitted(list: &mut HostList) {
     drop(book);
     keep(list, displaced);
     drop(pending.unsent);
+    drop(pending.calls);
 }
 
 /// Makes `change` the book's, the tables the ranges and instance arrays
-/// it reaches held before put in `displaced` ([`name`]).
+/// it reaches held before put in `displaced` ([`name`]); a removal takes
+/// out nothing a call numbered after its own put, while calls are
+/// numbered (`order`).
 fn apply(book: &mut BTreeMap<u64, Structure>, change: Change, displaced: &mut Vec<Arc<Fill>>) {
     match change {
         Change::Put(at, structure) => {
@@ -392,8 +499,9 @@ fn apply(book: &mut BTreeMap<u64, Structure>, change: Change, displaced: &mut Ve
             name(&structure, named, displaced);
             put_in(book, at, structure);
         }
-        Change::Remove(at) => {
-            if book.remove(&at).is_some_and(|structure| !structure.top) {
+        Change::Remove(at, number) => {
+            let newer = order::on() && book.get(&at).is_some_and(|standing| standing.born > number);
+            if !newer && book.remove(&at).is_some_and(|structure| !structure.top) {
                 instances::changed();
             }
         }
@@ -463,11 +571,24 @@ fn swap_in(
 /// whose bytes from the title meet its own taken out, so those in the book
 /// lie apart; a bottom level made, ended or changed so noted for the
 /// instances' tables, and a bottom level put or taken out so noted for the
-/// sort of instances naming none (`nameless`).
+/// sort of instances naming none (`nameless`). While calls are numbered
+/// (`order`), a bottom level put by a call before the one whose structure
+/// stands at `at` is dropped, counted, and one takes out none put by a call
+/// after its own: the title gave the memory back between the two calls, so
+/// it stands for the lists the card runs before the give-back ends it.
 fn put_in(book: &mut BTreeMap<u64, Structure>, at: u64, structure: Structure) {
+    let numbered = order::on() && !structure.top;
+    let newer = |other: &Structure| numbered && other.born > structure.born;
+    if book.get(&at).is_some_and(newer) {
+        order::count(order::DROPPED);
+        return;
+    }
     let shown = instances::shown(&structure);
     let over = (at, structure.span, structure.top);
     for gone in overlapping(book, |other| other.span, (at, structure.span)) {
+        if book.get(&gone).is_some_and(newer) {
+            continue;
+        }
         let Some(other) = book.remove(&gone) else {
             continue;
         };

@@ -2,8 +2,9 @@
 //! host builds from, structures ended by others over their bytes, and, on
 //! the card, levels built, updated, copied and refused, built from the
 //! console's packed indices and quantised positions, ended as the title
-//! gives their memory back, a block's first range given back alone,
-//! compacted, the reasons an instance names
+//! gives their memory back, a block's first range given back alone, memory
+//! given back after calls not yet sent ending what it holds only once they
+//! are, compacted, the reasons an instance names
 //! none, instances named before the card built their bottom level, top
 //! levels built again in the range a dispatch bound before, what a
 //! dispatch's range holds as its top level moves on, a ray traced through
@@ -880,6 +881,317 @@ fn a_blocks_first_range_ends_alone_on_the_card() {
     let whole = found_after_first(0x7EF0_0100_0000);
     super::WHOLE_BLOCKS_TESTED.set(false);
     assert_eq!(whole, ([false, false, false], false, 2));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: a copy the title calls before it gives back its source's
+/// memory, recorded and sent after the give-back, as the list threads and
+/// the submission line run behind the title, still copies the source,
+/// which ends once the copy's list is sent; a top level built after names
+/// the copy and finds it. With `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` the source
+/// ends at the give-back's call, the copy is refused for want of a source
+/// and the top level finds nothing.
+#[test]
+fn a_copy_called_before_its_source_is_given_back_copies_it_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let copied_after = |base: u64| {
+        let (source, copy, top) = (base, base + 0x10_0000, base + 0x20_0000);
+        let mut builds = HostList::fresh(host).unwrap();
+        let built = job(source, 0, 0, Inputs::Bottom(vec![triangles]));
+        recorded(host, &mut builds, &[built], false);
+        ran(host, builds);
+        let call = super::order::called();
+        given_back(source);
+        let kept = at(source).is_some();
+        let mut copies = HostList::fresh(host).unwrap();
+        super::book::calling(&mut copies, call);
+        copied_now(host, &mut copies, (copy, source), false);
+        ran(host, copies);
+        let instances = [instance(copy)];
+        brought_up(
+            host,
+            instances.as_ptr().expose_provenance(),
+            size_of_val(&instances),
+        );
+        let missed = super::instances::missed().0;
+        let mut tops = HostList::fresh(host).unwrap();
+        recorded(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
+        ran(host, tops);
+        (
+            kept,
+            at(source).is_some(),
+            at(copy).is_some(),
+            super::instances::missed().0.wrapping_sub(missed),
+        )
+    };
+    assert_eq!(copied_after(0x7D10_0000_0000), (true, false, true, 0));
+    super::order::AT_CALL_TESTED.set(true);
+    let at_call = copied_after(0x7D10_1000_0000);
+    super::order::AT_CALL_TESTED.set(false);
+    assert_eq!(at_call, (false, false, false, 1));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: a copy whose source the frame's budget gave on another
+/// list not sent yet, recorded and sent before that list, builds the
+/// source again on its own list first, counted, and copies it; a top level
+/// built after names the copy and finds it, and once the other list is
+/// sent nothing is noted of it. With `RAVANA_RT_COPY_SOURCES_AGAIN=0` the
+/// copy is refused for want of a source and the top level finds nothing.
+#[test]
+fn a_copy_whose_source_waits_on_another_list_builds_it_again_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let copied = |base: u64| {
+        let (source, copy, top) = (base, base + 0x10_0000, base + 0x20_0000);
+        let held: super::budget::Held = (
+            job(source, 0, 0, Inputs::Bottom(vec![triangles])),
+            false,
+            None,
+        );
+        let mut given = HostList::fresh(host).unwrap();
+        record_given(host, &mut given, vec![(&held.0, None)], false);
+        super::book::handed(&mut given, std::slice::from_ref(&held));
+        let again = COUNTS[super::SOURCES_AGAIN_BUILT].load(Ordering::Relaxed);
+        let mut copies = HostList::fresh(host).unwrap();
+        copied_now(host, &mut copies, (copy, source), false);
+        let built_again = COUNTS[super::SOURCES_AGAIN_BUILT].load(Ordering::Relaxed) - again;
+        submitted(&mut given);
+        let noted = super::book::handed_elsewhere(&copies, source).is_some();
+        ran(host, copies);
+        ran(host, given);
+        let instances = [instance(copy)];
+        brought_up(
+            host,
+            instances.as_ptr().expose_provenance(),
+            size_of_val(&instances),
+        );
+        let missed = super::instances::missed().0;
+        let mut tops = HostList::fresh(host).unwrap();
+        recorded(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
+        ran(host, tops);
+        (
+            built_again,
+            noted,
+            at(copy).is_some(),
+            super::instances::missed().0.wrapping_sub(missed),
+        )
+    };
+    assert_eq!(copied(0x7D50_0000_0000), (1, false, true, 0));
+    super::SOURCES_LEFT_TESTED.set(true);
+    let left = copied(0x7D50_1000_0000);
+    super::SOURCES_LEFT_TESTED.set(false);
+    assert_eq!(left, (0, false, false, 1));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: a top level the title calls before it gives back the
+/// memory of the bottom level its instance names, its list sent after the
+/// give-back, finds that bottom level, which ends once the list is sent.
+/// With `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` the bottom level ends at the
+/// give-back's call and the top level finds nothing.
+#[test]
+fn a_top_level_called_before_its_bottom_level_is_given_back_finds_it_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let found_after = |base: u64| {
+        let (bottom, top) = (base, base + 0x10_0000);
+        let mut builds = HostList::fresh(host).unwrap();
+        let built = job(bottom, 0, 0, Inputs::Bottom(vec![triangles]));
+        recorded(host, &mut builds, &[built], false);
+        ran(host, builds);
+        let instances = [instance(bottom)];
+        brought_up(
+            host,
+            instances.as_ptr().expose_provenance(),
+            size_of_val(&instances),
+        );
+        let call = super::order::called();
+        let mut tops = HostList::fresh(host).unwrap();
+        super::book::calling(&mut tops, call);
+        record_jobs(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
+        given_back(bottom);
+        let missed = super::instances::missed().0;
+        submitted(&mut tops);
+        let ended = at(bottom).is_none();
+        ran(host, tops);
+        (ended, super::instances::missed().0.wrapping_sub(missed))
+    };
+    assert_eq!(found_after(0x7D20_0000_0000), (true, 0));
+    super::order::AT_CALL_TESTED.set(true);
+    let at_call = found_after(0x7D20_1000_0000);
+    super::order::AT_CALL_TESTED.set(false);
+    assert_eq!(at_call, (true, 1));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: a bottom level whose memory the title gives back before
+/// Ravana sends its build, and in whose memory it builds another sent
+/// first, stands no more once its list is sent, the give-back having
+/// waited for it, and takes out none put by a call after its own, so a top
+/// level naming the other finds it; one built again at the same address
+/// and sent first stands, the older build sent after it dropped, counted.
+/// With `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` the give-back finds nothing
+/// standing, the build sent last stands and takes out the other, and the
+/// top level finds nothing.
+#[test]
+fn a_build_sent_after_its_memory_was_given_back_stands_no_more_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let built = |at: u64| job(at, 0, 0, Inputs::Bottom(vec![triangles]));
+    let sent_late = |(old, new): (u64, u64)| {
+        let first = super::order::called();
+        let mut stale = HostList::fresh(host).unwrap();
+        super::book::calling(&mut stale, first);
+        record_jobs(host, &mut stale, &[built(old)], false);
+        given_back(old);
+        let second = super::order::called();
+        let mut fresh = HostList::fresh(host).unwrap();
+        super::book::calling(&mut fresh, second);
+        record_jobs(host, &mut fresh, &[built(new)], false);
+        submitted(&mut fresh);
+        let standing = at(new).map(|(gpu, _)| gpu);
+        submitted(&mut stale);
+        ran(host, fresh);
+        ran(host, stale);
+        standing
+    };
+    let stood = |base: u64| {
+        let (old, new, top) = (base, base + 0x800, base + 0x10_0000);
+        sent_late((old, new));
+        let instances = [instance(new)];
+        brought_up(
+            host,
+            instances.as_ptr().expose_provenance(),
+            size_of_val(&instances),
+        );
+        let missed = super::instances::missed().0;
+        let mut tops = HostList::fresh(host).unwrap();
+        recorded(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
+        ran(host, tops);
+        (
+            at(old).is_some(),
+            at(new).is_some(),
+            super::instances::missed().0.wrapping_sub(missed),
+        )
+    };
+    let [_, late, _, dropped] = super::order::figures();
+    assert_eq!(stood(0x7D30_0000_0000), (false, true, 0));
+    let again = 0x7D30_0200_0000_u64;
+    let fresh = sent_late((again, again));
+    assert_eq!(at(again).map(|(gpu, _)| gpu), fresh);
+    let [_, late_now, _, dropped_now] = super::order::figures();
+    assert_eq!((late_now, dropped_now), (late + 1, dropped + 1));
+    super::order::AT_CALL_TESTED.set(true);
+    let at_call = stood(0x7D30_1000_0000);
+    let again = 0x7D30_1200_0000_u64;
+    let fresh = sent_late((again, again));
+    let replaced = at(again).map(|(gpu, _)| gpu) != fresh;
+    super::order::AT_CALL_TESTED.set(false);
+    assert_eq!((at_call, replaced), ((true, false, 1), true));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: memory given back at the address of the title's arena of
+/// bottom levels, its first range, while the build there waits on a list
+/// not sent yet, ends that bottom level alone once the list is sent, the
+/// arena and the bottom levels standing in it kept, counted as ending one
+/// the book did not hold at the call; a list let go unsent lets the
+/// give-backs waiting for its calls end what they give back. With
+/// `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` the call finds nothing at the arena's
+/// address and takes the whole arena back, every bottom level standing in
+/// it with it, and the first range's build stands once sent.
+#[test]
+fn an_arenas_first_range_given_back_before_its_build_is_sent_ends_alone_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let built = |at: u64| job(at, 0, 0, Inputs::Bottom(vec![triangles]));
+    let after = |arena: u64| {
+        let (first, second, third) = (arena, arena + 0x1000, arena + 0x3000);
+        block_made(arena, 0x8000);
+        let mut standing = HostList::fresh(host).unwrap();
+        recorded(host, &mut standing, &[built(second), built(third)], false);
+        ran(host, standing);
+        let call = super::order::called();
+        let mut builds = HostList::fresh(host).unwrap();
+        super::book::calling(&mut builds, call);
+        record_jobs(host, &mut builds, &[built(first)], false);
+        given_back(first);
+        submitted(&mut builds);
+        ran(host, builds);
+        (
+            [first, second, third].map(|address| at(address).is_some()),
+            a_block_at(arena),
+        )
+    };
+    let [_, late, ..] = super::order::figures();
+    assert_eq!(after(0x7D40_0000_0000), ([false, true, true], true));
+    assert_eq!(super::order::figures()[1], late + 1);
+    let unsent = 0x7D40_0100_0000_u64;
+    let call = super::order::called();
+    let mut list = HostList::fresh(host).unwrap();
+    super::book::calling(&mut list, call);
+    record_jobs(host, &mut list, &[built(unsent)], false);
+    given_back(unsent);
+    assert_eq!(super::order::waiting(), 1);
+    list.recycle();
+    super::order::settle();
+    assert_eq!((super::order::waiting(), at(unsent)), (0, None));
+    super::order::AT_CALL_TESTED.set(true);
+    let at_call = after(0x7D40_1000_0000);
+    super::order::AT_CALL_TESTED.set(false);
+    assert_eq!(at_call, ([true, false, false], false));
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 

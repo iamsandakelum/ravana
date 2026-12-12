@@ -36,7 +36,9 @@
 //! over, and one whose list was let go unsent is dropped, counted. A build
 //! asked again for the same address replaces the one waiting there, memory
 //! the title gives back takes the builds waiting in it, and a copy of a
-//! bottom level that waits has it built at once. The title's copies and
+//! bottom level that waits has it built at once, as one of a bottom level
+//! given on another list not sent yet has it built again
+//! (`RAVANA_RT_COPY_SOURCES_AGAIN`). The title's copies and
 //! Ravana's own compactions always go, their bytes' estimate counted
 //! against the frame's share. Unless `RAVANA_RT_MEMORY_BOUND=0`, a bottom
 //! level whose memory, reckoned at 128 bytes a triangle and 64 KiB, would
