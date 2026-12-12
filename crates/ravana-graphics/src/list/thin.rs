@@ -1180,5 +1180,56 @@ pub unsafe fn settle(this: *mut c_void) {
     }
 }
 
+/// Runs `job` once on every thread applying list calls, for benches that
+/// give those threads what the test switches say on the bench's own: each
+/// thread takes a stream whose call runs `job` and waits until every
+/// thread has taken one. Returns once all have run it.
+#[cfg(test)]
+pub(crate) fn on_every_thread(job: impl Fn() + Send + Sync + 'static) {
+    let threads = thread_count();
+    let met = Arc::new(std::sync::Barrier::new(threads));
+    let job = Arc::new(job);
+    let streams: Vec<Arc<Stream>> = (0..threads).map(|_| Arc::new(Stream::default())).collect();
+    for stream in &streams {
+        let (met, job) = (Arc::clone(&met), Arc::clone(&job));
+        stream.defer(move || {
+            job();
+            met.wait();
+        });
+        stream.flush();
+    }
+    for stream in &streams {
+        stream.settle();
+    }
+}
+
+/// The processor time the threads had since the last ask, in
+/// milliseconds, all of them together, for benches.
+#[cfg(test)]
+pub(crate) fn take_processor_ms() -> f64 {
+    processor_ms(1).iter().sum()
+}
+
+/// The microseconds of the streams applied since the last ask on a thread
+/// that began on a performance core, an efficiency core and one untold,
+/// each counted from zero again, for benches.
+#[cfg(test)]
+pub(crate) fn take_by_core() -> [u64; CORE_KINDS] {
+    let taken = BY_CORE
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    [taken[0], taken[1], taken[2]]
+}
+
+/// The calls the threads applied since the last ask and the microseconds
+/// they spent applying them, each counted from zero again, for benches.
+#[cfg(test)]
+pub(crate) fn take_applied() -> (u64, u64) {
+    (
+        COUNTS[0].swap(0, Ordering::Relaxed),
+        COUNTS[1].swap(0, Ordering::Relaxed),
+    )
+}
+
 #[cfg(test)]
 mod tests;

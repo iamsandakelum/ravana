@@ -703,7 +703,7 @@ impl Ways {
     }
 
     /// What the ways are called on the bench's lines.
-    fn told(self) -> String {
+    pub(super) fn told(self) -> String {
         if self.lists {
             let mut told = String::from("as main binds");
             let apart = [

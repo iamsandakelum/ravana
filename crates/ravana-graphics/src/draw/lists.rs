@@ -288,6 +288,13 @@ impl Listed {
         same.then(|| (*key, Arc::clone(&made.words), made.ready, stands.textures))
     }
 
+    /// Whether a list was made for the records `records` names elsewhere,
+    /// which [`Listed::by_records`] may find: none, and the records' keys
+    /// need not be read.
+    pub fn has_records(&self, records: &RecordsKey) -> bool {
+        self.by_records.contains_key(records)
+    }
+
     /// Notes `words`, the list of the table `key` names, its views not made
     /// readable yet: with `RAVANA_LISTS_BY_RECORDS` standing on what `stood`
     /// says and, where it names no slot by its place, found again by the
@@ -481,6 +488,13 @@ pub fn count(had: Had) {
         }
         _ => crate::output::tally::add(&HELD, &HAD, had as usize),
     }
+}
+
+/// The tables read through lists on every thread since the last ask, by
+/// how they were had, each counted from zero again, for benches.
+#[cfg(test)]
+pub(crate) fn take_had() -> [u64; HADS] {
+    HAD.each_ref().map(|count| count.swap(0, Ordering::Relaxed))
 }
 
 /// Counts a table read through its list had as `had` on this test thread.

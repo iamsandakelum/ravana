@@ -11,13 +11,19 @@
 //! bench leaves out, the list's lock, the pipeline asked for, an indirect
 //! execution's records found and ordered and the call recorded. A second
 //! bench runs frames shaped as the game's busy streets are: 2,048
-//! materials over 1,024 buffers picked evenly, eight frames, and one entry
-//! of every call's tables a view the title makes anew at the call, as the
-//! game makes the views of its per-draw memory anew each frame. Both run
+//! materials over 1,024 buffers picked evenly, eight frames, each call
+//! reading two tables of its material's own where they lie for good, as
+//! the game binds them again, and a third filled anew whose one entry is a
+//! view the title makes anew at the call, as the game makes the views of
+//! its per-draw memory anew each frame. Both run
 //! draws too, direct and indirect, into one render target, their pixel
 //! program bound as the dispatches' program is, and the indirect draws
 //! again beside threads streaming through memory of their own, as the
-//! game's threads keep the processor's caches full.
+//! game's threads keep the processor's caches full. A third, run with
+//! `RAVANA_THIN` on, writes the game-shaped frames down for the threads
+//! applying list calls, as the game's lists are, and tells what those
+//! threads spent a call, their processor time, the share on efficiency
+//! cores and how the tables read through lists were had.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -36,6 +42,7 @@ use super::binds::{
     Named, PIECE, RECORDS, RING, Scene, Span, Ways, buffer_description, fill, heap_at, materials,
     object_at, pipeline, raw_words, ring_heap, scene_shaped, view_heap, write_material,
 };
+use crate::descriptor::copy::simple;
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::signature::{
     CommandDescription, CommandSignature, create_command_signature,
@@ -193,6 +200,48 @@ fn game_materials(part: usize) -> Vec<u32> {
     }
     picked.truncate(DISPATCHES);
     picked
+}
+
+/// The first title slot of the ring of the game-shaped scene where each
+/// material's first two tables lie for good, past the slots the calls'
+/// tables are filled into.
+const PERSISTENT: u32 = RING;
+
+/// The handles of the three tables call `numbered` of `material` reads, of
+/// part `part` of `parts` of the ring's slots `span`: in the binds bench's
+/// shape all three filled anew in the ring; in the game's, the first two
+/// where the material's lie for good, as the game binds a material's own
+/// tables again, and the third filled anew with its entry [`FRESH_ENTRY`]
+/// a view made anew.
+fn game_tables(
+    calls: Calls<'_>,
+    (part, parts, span): (usize, usize, Span),
+    numbered: usize,
+    material: u32,
+) -> [u64; 3] {
+    let mut tables = fill(calls.scene, (part, parts, span), numbered, material);
+    if calls.shape == Shape::Game {
+        made_anew(calls.scene, tables, numbered * 7 + part * 131);
+        let ring = heap_at(calls.scene.ring);
+        for (table, offset) in [(0, 0), (1, 8)] {
+            let slot = PERSISTENT + material * 16 + offset;
+            tables[table] = ring.handle(slot).map_or(0, |handle| handle as u64);
+        }
+    }
+    tables
+}
+
+/// Copies every material's first two tables, sixteen records, from the
+/// records of `scene` into the ring from [`PERSISTENT`] on, where the
+/// game-shaped calls read them for good.
+fn lay_persistent(scene: &Scene) {
+    let records = heap_at(scene.records);
+    let ring = heap_at(scene.ring);
+    for material in 0..GAME_MATERIALS {
+        let destination = ring.handle(PERSISTENT + material * 16).unwrap_or(0);
+        let source = records.handle(material * RECORDS).unwrap_or(0);
+        unsafe { simple(std::ptr::null_mut(), 16, destination, source, 0) };
+    }
 }
 
 /// Makes the view of entry [`FRESH_ENTRY`] of the tables `tables` filled
@@ -357,10 +406,7 @@ fn run_part(
                 start_list((allocator, list), calls, way);
             }
             let numbered = frame * DISPATCHES + call;
-            let tables = fill(calls.scene, (part, parts, span), numbered, material);
-            if calls.shape == Shape::Game {
-                made_anew(calls.scene, tables, numbered * 7 + part * 131);
-            }
+            let tables = game_tables(calls, (part, parts, span), numbered, material);
             let index = u32::try_from(call).unwrap_or(0);
             let began = Instant::now();
             bind_calls(list, calls, way, (index, material, tables));
@@ -383,6 +429,117 @@ fn run_part(
         .map_or(0, |(after, before)| after.saturating_sub(before));
     Ways::NONE.take();
     (frames, processor, whole.elapsed())
+}
+
+/// Writes down the frames of `calls`' shape, [`DISPATCHES`] dispatches
+/// called `way` each, on a list of this thread's own, part `part` of
+/// `parts` of the ring's slots `span`, for the threads applying list calls
+/// to apply: each list of [`PER_LIST`] closed and waited for before it
+/// starts again, as a reset drops what no submission named.
+fn write_part(calls: Calls<'_>, way: Way, (part, parts, span): (usize, usize, Span)) {
+    let (mut picked, count) = match calls.shape {
+        Shape::Bench => (materials(), FRAMES),
+        Shape::Game => (game_materials(part), GAME_FRAMES),
+    };
+    let turn = part * 97 % picked.len();
+    picked.rotate_left(turn);
+    picked.truncate(DISPATCHES);
+    let (allocator, list) = title_list();
+    for frame in 0..count {
+        for (call, &material) in picked.iter().enumerate() {
+            if call % PER_LIST == 0 {
+                if call > 0 {
+                    assert_eq!(unsafe { close(list) }, S_OK);
+                    unsafe { crate::list::thin::settle(list) };
+                }
+                start_list((allocator, list), calls, way);
+            }
+            let numbered = frame * DISPATCHES + call;
+            let tables = game_tables(calls, (part, parts, span), numbered, material);
+            let index = u32::try_from(call).unwrap_or(0);
+            bind_calls(list, calls, way, (index, material, tables));
+            run_call(list, calls, way);
+        }
+        assert_eq!(unsafe { close(list) }, S_OK);
+        unsafe { crate::list::thin::settle(list) };
+    }
+    assert_eq!(
+        unsafe { reset(list, allocator, std::ptr::null_mut()) },
+        S_OK
+    );
+    assert_eq!(unsafe { close(list) }, S_OK);
+    unsafe { crate::list::thin::settle(list) };
+    assert_eq!(unsafe { release::<List>(list) }, 0);
+    assert_eq!(unsafe { release::<Allocator>(allocator) }, 0);
+}
+
+/// `part` of `whole` in hundredths.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a bench's microseconds are far below 2^52"
+)]
+fn share(part: u64, whole: u64) -> f64 {
+    part as f64 * 100.0 / whole.max(1) as f64
+}
+
+/// Writes down `way` on [`THREADS`] threads at once, each over its own part
+/// of the ring, for the threads applying list calls to apply binding with
+/// `ways`, and tells the microseconds those threads spent applying a
+/// dispatch with its calls.
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn bench_written(calls: Calls<'_>, (way, ways): (Way, Ways)) {
+    crate::list::thin::on_every_thread(move || ways.take());
+    let _ = crate::list::thin::take_applied();
+    let _ = crate::list::thin::take_processor_ms();
+    let _ = crate::list::thin::take_by_core();
+    let _ = crate::draw::lists::take_had();
+    let _ = crate::draw::run::told_run_parts();
+    let span = (0, RING);
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        let writing: Vec<_> = (0..THREADS)
+            .map(|part| scope.spawn(move || write_part(calls, way, (part, THREADS, span))))
+            .collect();
+        for thread in writing {
+            thread.join().unwrap();
+        }
+    });
+    let wall = began.elapsed();
+    let (applied, micros) = crate::list::thin::take_applied();
+    let processor = crate::list::thin::take_processor_ms();
+    let [fast, slow, _] = crate::list::thin::take_by_core();
+    let had = crate::draw::lists::take_had();
+    crate::list::thin::on_every_thread(|| Ways::NONE.take());
+    let count = match calls.shape {
+        Shape::Bench => FRAMES,
+        Shape::Game => GAME_FRAMES,
+    };
+    let dispatches = u32::try_from(DISPATCHES * THREADS * count).unwrap_or(u32::MAX);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a bench's counts are far below 2^52"
+    )]
+    let (per, micros) = (micros as f64 / f64::from(dispatches), micros as f64);
+    println!(
+        "written down, {:?} frames, {way:?} from {THREADS} threads, {}: the list threads spent {per:.2} us a call with the calls binding it ({applied} calls applied), {:.0} ms applying, {processor:.0} ms on a processor, of the applying {:.0}% on efficiency cores, {:.0} ms in all",
+        calls.shape,
+        ways.told(),
+        micros / 1e3,
+        share(slow, fast + slow),
+        wall.as_secs_f64() * 1e3
+    );
+    println!(
+        "tables read through lists, written down: at their place {}, by their records {}, made {}",
+        had[crate::draw::lists::Had::AtPlace as usize],
+        had[crate::draw::lists::Had::ByRecords as usize],
+        had[crate::draw::lists::Had::Made as usize],
+    );
+    if crate::list::thin::costs_on() {
+        println!(
+            "parts, written down, {way:?}: {}",
+            crate::draw::run::told_run_parts()
+        );
+    }
 }
 
 /// The microseconds a dispatch took with the calls before it, each frame,
@@ -411,7 +568,7 @@ fn told(spent: &[Spent]) -> (Vec<f64>, f64) {
 /// ring, and tells what a dispatch took, with the parts of running it when
 /// `RAVANA_THIN_COSTS=1`.
 #[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
-fn bench(calls: Calls<'_>, way: Way, (threads, pressed): (usize, bool)) {
+fn bench(calls: Calls<'_>, (way, ways): (Way, Ways), (threads, pressed): (usize, bool)) {
     let _ = crate::draw::run::told_run_parts();
     let span = (0, RING);
     let stop = AtomicBool::new(false);
@@ -424,7 +581,7 @@ fn bench(calls: Calls<'_>, way: Way, (threads, pressed): (usize, bool)) {
             .map(|part| {
                 scope.spawn(move || {
                     ravana_watch::place_helper();
-                    run_part(calls, (way, Ways::MAIN), (part, threads, span))
+                    run_part(calls, (way, ways), (part, threads, span))
                 })
             })
             .collect();
@@ -443,13 +600,15 @@ fn bench(calls: Calls<'_>, way: Way, (threads, pressed): (usize, bool)) {
     let form = calls.shape;
     let beside = if pressed { ", memory pressed" } else { "" };
     println!(
-        "calls, {form:?} frames{beside}, {way:?} on {threads} threads: {} us a call with the calls binding it, frame by frame; the threads on a processor {:.0}% of their time",
+        "calls, {form:?} frames{beside}, {way:?} on {threads} threads, {}: {} us a call with the calls binding it, frame by frame; the threads on a processor {:.0}% of their time",
+        ways.told(),
         shown.join(" "),
         share * 100.0
     );
     if crate::list::thin::costs_on() {
         println!(
-            "parts, {form:?} frames{beside}, {way:?} on {threads} threads: {}",
+            "parts, {form:?} frames{beside}, {way:?} on {threads} threads, {}: {}",
+            ways.told(),
             crate::draw::run::told_run_parts()
         );
     }
@@ -531,14 +690,16 @@ fn game_scene(slots: u32) -> Scene {
         .into_iter()
         .map(<*mut c_void>::expose_provenance)
         .collect();
-    Scene {
+    let scene = Scene {
         _memory: memory,
         buffers,
         written,
         objects,
         records: records.expose_provenance(),
         ring: ring_heap(slots, true).expose_provenance(),
-    }
+    };
+    lay_persistent(&scene);
+    scene
 }
 
 /// The bench's compute pipeline on `host`, its three tables read through
@@ -612,7 +773,7 @@ fn target_texture() -> *mut c_void {
 /// Runs the benches of `shape` over `scene` on `host`'s card: direct and
 /// indirect dispatches, on one thread and on [`THREADS`] at once, then lets
 /// the scene go.
-fn bench_scene(host: &crate::host::Host, scene: &Scene, shape: Shape) {
+fn bench_scene(host: &crate::host::Host, scene: &Scene, (shape, written): (Shape, bool)) {
     let made = Arc::new(pipeline_of(host));
     let pipeline = made_for_bench(vec![intern("compute", &[0xC6; 32])], made);
     let painted = Arc::new(painter(host, pipeline_of(host)));
@@ -653,20 +814,51 @@ fn bench_scene(host: &crate::host::Host, scene: &Scene, shape: Shape) {
         draw_signature: draw_signature.expose_provenance(),
         target,
     };
+    if written {
+        for _ in 0..3 {
+            bench_written(calls, (Way::DrawIndirect, Ways::MAIN));
+        }
+        release_scene(
+            scene,
+            [signature, draw_signature],
+            [pipeline, drawing],
+            colour,
+        );
+        return;
+    }
     for threads in [1, THREADS] {
-        for way in [Way::Direct, Way::Indirect, Way::Draw, Way::DrawIndirect].repeat(2) {
-            bench(calls, way, (threads, false));
+        for way in [Way::Direct, Way::Indirect, Way::Draw, Way::DrawIndirect] {
+            bench(calls, (way, Ways::MAIN), (threads, false));
         }
     }
     for _ in 0..2 {
-        bench(calls, Way::DrawIndirect, (THREADS, false));
-        bench(calls, Way::DrawIndirect, (THREADS, true));
+        for pressed in [false, true] {
+            bench(calls, (Way::DrawIndirect, Ways::MAIN), (THREADS, pressed));
+        }
     }
+    release_scene(
+        scene,
+        [signature, draw_signature],
+        [pipeline, drawing],
+        colour,
+    );
+}
+
+/// Lets `scene` go with the command signatures, pipelines and target
+/// `colour` its benches ran with.
+fn release_scene(
+    scene: &Scene,
+    signatures: [*mut c_void; 2],
+    pipelines: [*mut c_void; 2],
+    colour: *mut c_void,
+) {
     let place = std::ptr::with_exposed_provenance_mut::<c_void>;
-    assert_eq!(unsafe { release::<CommandSignature>(signature) }, 0);
-    assert_eq!(unsafe { release::<CommandSignature>(draw_signature) }, 0);
-    assert_eq!(unsafe { release::<Pipeline>(pipeline) }, 0);
-    assert_eq!(unsafe { release::<Pipeline>(drawing) }, 0);
+    for signature in signatures {
+        assert_eq!(unsafe { release::<CommandSignature>(signature) }, 0);
+    }
+    for pipeline in pipelines {
+        assert_eq!(unsafe { release::<Pipeline>(pipeline) }, 0);
+    }
     assert_eq!(unsafe { release::<Resource>(colour) }, 0);
     forget_heap(heap_at(scene.ring));
     assert_eq!(unsafe { release::<DescriptorHeap>(place(scene.ring)) }, 0);
@@ -699,7 +891,7 @@ fn calls_through_title_lists() {
     };
     ravana_watch::place_helper();
     let scene = scene_shaped(host.views().views, true, true);
-    bench_scene(host, &scene, Shape::Bench);
+    bench_scene(host, &scene, (Shape::Bench, false));
 }
 
 /// The bench of frames shaped as the game's busy streets: dispatches direct
@@ -722,5 +914,27 @@ fn calls_through_title_lists_game_shaped() {
     };
     ravana_watch::place_helper();
     let scene = game_scene(host.views().views);
-    bench_scene(host, &scene, Shape::Game);
+    bench_scene(host, &scene, (Shape::Game, false));
+}
+
+/// The game-shaped frames written down for the threads applying list
+/// calls, as the game's own are: what those threads spend a call, three
+/// times.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release, with RAVANA_THIN on"]
+#[expect(clippy::print_stdout, reason = "a bench tells why it does not run")]
+fn calls_written_down_game_shaped() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !crate::list::thin::THIN.on() {
+        println!("calls written down: run with RAVANA_THIN on");
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    ravana_watch::place_helper();
+    let scene = game_scene(host.views().views);
+    bench_scene(host, &scene, (Shape::Game, true));
 }

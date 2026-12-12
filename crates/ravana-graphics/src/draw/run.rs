@@ -1063,13 +1063,17 @@ impl CardHeaps<'_> {
 
     /// The list the list made for the records `records` names elsewhere, as
     /// it stands at `moves`, the table's records read from title slot
-    /// `first_title` of `heap` on to compare with its keys whole.
+    /// `first_title` of `heap` on to compare with its keys whole, only where
+    /// a list was made for those records.
     fn by_records(
         &mut self,
         (heap, first_title): (&DescriptorHeap, u32),
         records: &RecordsKey,
         moves: Moves,
     ) -> Option<super::lists::FoundByRecords> {
+        if !self.list.listed.has_records(records) {
+            return None;
+        }
         let mut keys = LOOKED_KEYS.take();
         keys.clear();
         for number in 0..records.count {
