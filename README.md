@@ -64,7 +64,7 @@ Ravana runs the Xbox Series version of a supported game on Windows. The game's o
 You need your own legally obtained copy of the game. Ravana contains no game files and never will. It works offline and never writes to the game folder.
 
 > [!IMPORTANT]
-> Ravana is in early development. The story plays, but not smoothly everywhere yet: on the reference laptop (RTX 5070 Laptop GPU), light scenes hold 30 fps and the busiest fall to about 20. The current goal is a steady 30 fps without frame generation.
+> Ravana is in early development. The story plays, but not smoothly everywhere yet: on the reference laptop (RTX 5070 Laptop GPU), light scenes hold 30 fps and the busiest fall below 20. The current goal is a steady 30 fps without frame generation.
 
 ## Contents
 
@@ -815,11 +815,11 @@ Ravana is not affiliated with any of their makers. You are responsible for using
 
 | Reference laptop | Today | Goal |
 |---|---|---|
-| Frame rate in the story | 30 fps in light scenes, about 20 in the busiest | A steady 30 fps without frame generation |
-| RAM used by the game | About 14 GB | 12 GB |
+| Frame rate in the story | 30 fps in light scenes, a median of about 27, 17 to 19 in the busiest | A steady 30 fps without frame generation |
+| RAM used by the game | About 16 GB, up to 19 GB | 12 GB |
 | Pipeline stalls | Every pipeline is built before play | None |
 
-Today's figures are from 0.3.0-beta4: Series S profile, DLSS Performance, ray tracing off. In the busiest scenes, Ravana's own work on the CPU holds the frame back, not the GPU. The next release cuts that work; its effect in play is not measured yet.
+Today's figures are from 37 minutes of play with 0.4.0-beta1: Series S profile, DLSS Performance, ray tracing on the hardware, frame rate unlimited. In the busiest scenes, Ravana's own work on the threads that apply the game's command lists holds the frame back, not the GPU.
 
 Frames from frame generation do not count toward the 30 fps goal.
 
