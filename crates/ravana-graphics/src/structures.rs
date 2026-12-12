@@ -46,7 +46,11 @@
 //! the streamed memory its archive came in, which the title never gives
 //! back through the call structures go back through: it ends as that
 //! streamed memory is released, in the same order, unless
-//! `RAVANA_RT_STREAMED_RELEASES=0` ([`released`]). What a
+//! `RAVANA_RT_STREAMED_RELEASES=0` ([`released`]). A structure the title
+//! builds or copies in its arena of bottom levels spans the range the
+//! arena handed out there, as the arena tells it at the call, unless
+//! `RAVANA_RT_ARENA_SPANS=0` ([`spanned`]), so one put next to it never
+//! takes it out as one over its bytes. What a
 //! list does to the book is seen by other lists only once it is sent, in
 //! the order the card runs them (`book`), and every build or copy takes a
 //! range of its own, as the card may still read the one standing for a
@@ -191,6 +195,23 @@ static FIRST_RANGES: Flag = Flag::new("RAVANA_RT_FIRST_RANGES", Rule::OnUnlessZe
 /// on unless 0.
 static SOURCES_AGAIN: Flag = Flag::new("RAVANA_RT_COPY_SOURCES_AGAIN", Rule::OnUnlessZero);
 
+/// Whether a structure the title builds or copies in its arena of bottom
+/// levels spans the range the arena handed out there:
+/// `RAVANA_RT_ARENA_SPANS`, on unless 0.
+static ARENA_SPANS: Flag = Flag::new("RAVANA_RT_ARENA_SPANS", Rule::OnUnlessZero);
+
+/// What tells the bytes of the range the title's arena of bottom levels
+/// handed out at a title address, none where it handed out none there.
+type Teller = fn(u64) -> Option<u64>;
+
+/// The arena's [`Teller`], once the runtime knows the arena.
+static SPANS: std::sync::OnceLock<Teller> = std::sync::OnceLock::new();
+
+/// Of the structures the title built or copied in its arena since the
+/// start: those that span the range it handed out, and of them those whose
+/// range is smaller than the size told for their shape.
+static ARENA_SPANNED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Whether streamed memory the title releases ends the structures put in
 /// it, its prebuilt bottom levels: `RAVANA_RT_STREAMED_RELEASES`, on unless
 /// 0.
@@ -221,6 +242,10 @@ thread_local! {
     /// streamed memory is released, as `RAVANA_RT_STREAMED_RELEASES=0` has
     /// it; off for every other test.
     static STREAMED_KEPT_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What tells a test on this thread the ranges of the title's arena, in
+    /// place of the runtime's; none for every other test, whose arena tells
+    /// nothing.
+    static SPANS_TESTED: std::cell::Cell<Option<Teller>> = const { std::cell::Cell::new(None) };
     /// The bytes host structures' memory is bound to for a test on this
     /// thread, in place of the card's; none for every other test.
     static BOUND_TESTED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -947,6 +972,7 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     if !TELLING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
+    let jobs = spanned(jobs);
     let call = order::called();
     at_place(list, move |host, current| {
         book::calling(current, call);
@@ -1191,14 +1217,60 @@ pub fn copy(list: usize, to: u64, from: u64, mode: u32) {
     if to == 0 || from == 0 || to == from || !on() {
         return;
     }
+    let span = arena_span(to);
     let call = order::called();
     at_place(list, move |host, current| {
         book::calling(current, call);
         if record::on() {
             record::copy(current.number(), (to, from), mode == COMPACT);
         }
-        record_copy(host, current, (to, from), mode == COMPACT);
+        record_copy(host, current, (to, from), (mode == COMPACT, span));
     });
+}
+
+/// Has `teller` tell the bytes of the range the title's arena of bottom
+/// levels handed out at a title address, none where it handed out none
+/// there; the first one given stands.
+pub fn tell_spans(teller: Teller) {
+    let _ = SPANS.set(teller);
+}
+
+/// `jobs`, each spanning the range the title's arena handed out at its
+/// address where the arena tells one ([`arena_span`]), else as the size
+/// told for its shape gave it, the title's own allocation being what other
+/// structures may lie beside, counted where smaller than that size.
+fn spanned(jobs: Vec<Job>) -> Vec<Job> {
+    jobs.into_iter()
+        .map(|job| match arena_span(job.destination) {
+            Some(span) => {
+                if span < job.span {
+                    ARENA_SPANNED[1].fetch_add(1, Ordering::Relaxed);
+                }
+                Job { span, ..job }
+            }
+            None => job,
+        })
+        .collect()
+}
+
+/// The bytes of the range the title's arena of bottom levels handed out at
+/// `destination`, counted, asked at the title's call; none where it handed
+/// out none there, the arena is not known, or with
+/// `RAVANA_RT_ARENA_SPANS=0`.
+fn arena_span(destination: u64) -> Option<u64> {
+    #[cfg(test)]
+    let tested = SPANS_TESTED.get();
+    #[cfg(not(test))]
+    let tested: Option<Teller> = None;
+    if !ARENA_SPANS.on() {
+        return None;
+    }
+    let span = tested
+        .or_else(|| SPANS.get().copied())
+        .and_then(|teller| teller(destination))
+        .filter(|&span| span > 0)?;
+    ARENA_SPANNED[0].fetch_add(1, Ordering::Relaxed);
+    Some(span)
 }
 
 /// What the report of a loss found at `now` tells of host structures, with
@@ -3206,8 +3278,14 @@ fn compact_own(host: &Host, list: &mut HostList) {
 /// at its call where this list may read them (`budget::take`); one the
 /// budget gave on another list not sent yet, which the card may run after
 /// this one, is built again first the same way, counted, unless
-/// `RAVANA_RT_COPY_SOURCES_AGAIN=0`.
-fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact: bool) {
+/// `RAVANA_RT_COPY_SOURCES_AGAIN=0`. The copy spans `span`, the range the
+/// title's arena handed out at `to` where it told one, else its source's.
+fn record_copy(
+    host: &Host,
+    list: &mut HostList,
+    (to, from): (u64, u64),
+    (compact, span): (bool, Option<u64>),
+) {
     if let Some(held) = budget::take(from, list.number()) {
         record_given(host, list, vec![(&held.0, held.2.as_ref())], held.1);
         if sources_again() {
@@ -3291,6 +3369,7 @@ fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact
         list,
         to,
         Structure {
+            span: span.unwrap_or(source.span),
             range,
             copy,
             compacted: kept,
@@ -3389,6 +3468,23 @@ fn speak_levels_and_given(counts: &[u64; 25]) {
     }
 }
 
+/// Tells, of `counts` as [`COUNTS`] holds them, the structures ended since
+/// the start as the streamed memory they lay in was released
+/// ([`released`]), those built or copied in the title's arena spanning the
+/// range it handed out and of them those whose range was smaller than the
+/// size told for their shape ([`spanned`]), and the MiB the pool of
+/// triangle copies gave back (`positions`).
+fn speak_ends_and_spans(counts: &[u64; 25]) {
+    tracing::info!(
+        target: "d3d12",
+        ended_with_streamed = counts[ENDED_WITH_STREAMED],
+        arena_spans = ARENA_SPANNED[0].load(Ordering::Relaxed),
+        arena_spans_smaller = ARENA_SPANNED[1].load(Ordering::Relaxed),
+        copies_trimmed_mib = positions::trimmed() >> 20,
+        "host structures since the start: those ended with the streamed memory they lay in, those spanning the range the game's arena handed out and of them those whose range was smaller than the size told for their shape, and the MiB the pool of triangle copies gave back"
+    );
+}
+
 /// Tells, where host structures took card memory since the last line, the
 /// most they took, with the bottom levels held as their memory would pass
 /// its bound and those that went past it since the start (`budget`).
@@ -3417,8 +3513,7 @@ fn speak_peak() {
 /// tables for want of room, the top levels whose instances the
 /// processor read, the calls on no list of Ravana's, the geometries whose
 /// indices or positions were unpacked, the structures ended as the title
-/// gave their memory back, those ended as the streamed memory they lay in
-/// was released ([`released`]) and the bottom levels given back alone at
+/// gave their memory back and the bottom levels given back alone at
 /// the address of a block holding more ([`first_range`]), the give-backs that
 /// waited for calls before them, those that ended a structure the book did
 /// not hold at their call, those that went past a call left open, and the
@@ -3439,8 +3534,9 @@ fn speak_peak() {
 /// the empty one, those of either made while a top level put at their
 /// address waited on a list not sent yet and of those the binds of another
 /// range than one such lay in (`top`), the buffers they
-/// lie in, the pool of their triangle copies and what it gave back, the
-/// scratch made and kept and the title's blocks of structure memory;
+/// lie in, the pool of their triangle copies, the scratch made and kept and
+/// the title's blocks of structure memory; then where they end and lie
+/// ([`speak_ends_and_spans`]);
 /// then the levels recorded with the top levels' counts and what the
 /// builds were given ([`speak_levels_and_given`]); then the binds of the
 /// empty top level by why ([`top::speak_empty`]); then the card's sample
@@ -3482,7 +3578,6 @@ fn speak(_frames: u64, long: bool) {
         unpacked_indices = counts[UNPACKED_INDICES],
         unpacked_positions = counts[UNPACKED_POSITIONS],
         given_back = counts[GIVEN_BACK],
-        ended_with_streamed = counts[ENDED_WITH_STREAMED],
         first_ranges = counts[FIRST_RANGES_ALONE],
         given_back_waited = waited,
         given_back_late = late,
@@ -3538,12 +3633,12 @@ fn speak(_frames: u64, long: bool) {
         buffers_mib = bytes >> 20,
         copies_mib = copied >> 20,
         copies_pool_mib = pool >> 20,
-        copies_trimmed_mib = positions::trimmed() >> 20,
         scratch_mib = scratch >> 20,
         scratch_kept_mib = scratch_kept >> 20,
         title_blocks_mib = blocks_bytes >> 20,
         "ray-tracing structures built on the host since the start"
     );
+    speak_ends_and_spans(&counts);
     speak_levels_and_given(&counts);
     top::speak_empty();
     speak_whys();

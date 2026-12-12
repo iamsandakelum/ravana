@@ -7,8 +7,10 @@
 //! levels is asked whether it is a range the arena handed out, the arena's
 //! own question there, so the first range, which lies at the arena's block
 //! address, is never taken for the block, nor the block for its first
-//! range, unless `RAVANA_RT_ARENA_TOLD=0`. Neither changes what the game
-//! gets. Only with host structures asked for.
+//! range, unless `RAVANA_RT_ARENA_TOLD=0`; and the arena tells the host
+//! structures the range it handed out where the game builds or copies a
+//! structure (`ravana_graphics::structures::tell_spans`). Neither changes
+//! what the game gets. Only with host structures asked for.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -55,7 +57,12 @@ extern "system" fn block(size: u64) -> u64 {
 /// what the game's arena says of it, then the memory given back as the
 /// game asked.
 extern "system" fn given_back(memory: u64) -> u64 {
-    structures::given_back_told(memory, told(ARENA.load(Ordering::Acquire), memory));
+    let told = if ARENA_TOLD.on() {
+        told(ARENA.load(Ordering::Acquire), memory)
+    } else {
+        Told::Unknown
+    };
+    structures::given_back_told(memory, told);
     call(GIVEN_BACK, memory)
 }
 
@@ -68,12 +75,11 @@ fn read_u64(at: usize) -> Option<usize> {
 }
 
 /// What the arena object the pointer at `pointer` names says of `memory`,
-/// asked as the give-back function asks it: none of its ranges where no
-/// arena stands or its block does not hold the address, a range where it
-/// handed one out there, else none of its ranges, its own block given back
-/// with nothing handed out at its address; nothing with `pointer` 0 or its
-/// table not read. The second question takes a lock of the game's that its
-/// owner may take again, as the give-back's caller may hold it.
+/// asked as the give-back function asks it ([`asked`]): none of its ranges
+/// where no arena stands or its block does not hold the address, a range
+/// where it handed one out there, else none of its ranges, its own block
+/// given back with nothing handed out at its address; nothing with
+/// `pointer` 0 or its table not read.
 fn told(pointer: usize, memory: u64) -> Told {
     if pointer == 0 {
         return Told::Unknown;
@@ -84,27 +90,42 @@ fn told(pointer: usize, memory: u64) -> Told {
     if object == 0 {
         return Told::Elsewhere;
     }
-    let entries = read_u64(object).and_then(|table| {
-        Some((
-            read_u64(table.checked_add(ARENA_OWNS)?)?,
-            read_u64(table.checked_add(ARENA_HANDED_OUT)?)?,
-        ))
-    });
-    let Some((owns, handed_out)) = entries.filter(|&(owns, handed)| owns != 0 && handed != 0)
-    else {
-        return Told::Unknown;
-    };
+    match asked(object, memory) {
+        None => Told::Unknown,
+        Some(0) => Told::Elsewhere,
+        Some(_) => Told::Range,
+    }
+}
+
+/// The bytes of the range the game's arena handed out at `memory`, as it
+/// tells them at the game's call building or copying a structure there;
+/// none where it handed out none there, no arena stands or it is not known.
+fn handed_out_at(memory: u64) -> Option<u64> {
+    let object = read_u64(ARENA.load(Ordering::Acquire)).filter(|&object| object != 0)?;
+    asked(object, memory).filter(|&bytes| bytes > 0)
+}
+
+/// What the arena object at `object` says of `memory` through its table's
+/// two entries: the bytes of the range it handed out there, 0 where its
+/// block does not hold the address or it handed out none there; none where
+/// the table or its entries do not read. The second question takes a lock
+/// of the game's that its owner may take again, as the caller may hold it.
+fn asked(object: usize, memory: u64) -> Option<u64> {
+    let (owns, handed_out) = read_u64(object)
+        .and_then(|table| {
+            Some((
+                read_u64(table.checked_add(ARENA_OWNS)?)?,
+                read_u64(table.checked_add(ARENA_HANDED_OUT)?)?,
+            ))
+        })
+        .filter(|&(owns, handed)| owns != 0 && handed != 0)?;
     let owns = unsafe { std::mem::transmute::<usize, extern "system" fn(usize, u64) -> u8>(owns) };
     if owns(object, memory) == 0 {
-        return Told::Elsewhere;
+        return Some(0);
     }
     let handed_out =
         unsafe { std::mem::transmute::<usize, extern "system" fn(usize, u64) -> u64>(handed_out) };
-    if handed_out(object, memory) == 0 {
-        Told::Elsewhere
-    } else {
-        Told::Range
-    }
+    Some(handed_out(object, memory))
 }
 
 /// The code put in each function's place, with the place of
@@ -131,14 +152,13 @@ fn hooks_of(
 
 /// Notes where the game keeps its arena of bottom levels in the image at
 /// `base`, as `table` says, once the give-back function's load of it reads
-/// as the build has it and `RAVANA_RT_ARENA_TOLD` is on; said either way.
+/// as the build has it, and has it tell the host structures the ranges it
+/// handed out; said either way.
 fn arena_at(base: usize, table: &StructureMemory) {
-    if !ARENA_TOLD.on() {
-        return;
-    }
     if table.arena.verify(base, ravana_sys::patch::holds) {
         ARENA.store(base + table.arena.pointer, Ordering::Release);
-        tracing::info!(target: "d3d12", "memory given back is told apart by the game's arena of bottom levels (RAVANA_RT_ARENA_TOLD)");
+        structures::tell_spans(handed_out_at);
+        tracing::info!(target: "d3d12", "memory given back is told apart by the game's arena of bottom levels, and the structures built in it span the ranges it handed out (RAVANA_RT_ARENA_TOLD, RAVANA_RT_ARENA_SPANS)");
     } else {
         tracing::warn!(target: "d3d12", offset = format_args!("{:#x}", table.arena.load.0), "the give-back function does not load the arena of bottom levels as this build has it; a block's first range is told from the block by what stands in it");
     }

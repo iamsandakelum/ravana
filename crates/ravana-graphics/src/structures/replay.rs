@@ -923,7 +923,9 @@ impl<'a> Replay<'a> {
                     called(self.host, list, jobs, rehydrate);
                 }
             }
-            Call::Copy(to, from, compact) => record_copy(self.host, list, (to, from), compact),
+            Call::Copy(to, from, compact) => {
+                record_copy(self.host, list, (to, from), (compact, None));
+            }
             Call::GiveBack(block) => {
                 whole_block_back(block);
                 block_made(block, BLOCK_BYTES);

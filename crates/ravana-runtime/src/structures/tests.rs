@@ -4,7 +4,7 @@
 use ravana_graphics::structures::Told;
 use ravana_title::hooks::{ARENA_HANDED_OUT, ARENA_OWNS};
 
-use super::told;
+use super::{asked, told};
 
 /// The block the test's arena hands ranges out of: its address and bytes.
 const BLOCK: (u64, u64) = (0x7000_0000, 0x1_0000);
@@ -58,4 +58,22 @@ fn the_arena_tells_its_ranges_from_its_block_and_from_other_memory() {
         told(pointer.as_ptr().expose_provenance(), 0x7000_0000),
         Told::Unknown
     );
+}
+
+/// The arena object's ranges as it tells them where the game builds a
+/// structure: the bytes it handed out at each range's address, 0 inside its
+/// block where it handed out none and outside its block; nothing where its
+/// table holds no such entries.
+#[test]
+fn the_arena_tells_the_bytes_it_handed_out() {
+    let mut table = [0_usize; 32];
+    table[ARENA_OWNS / 8] = owns as *const () as usize;
+    table[ARENA_HANDED_OUT / 8] = handed_out as *const () as usize;
+    let object = [table.as_ptr().expose_provenance()];
+    let at = object.as_ptr().expose_provenance();
+    let said = [0x7000_0000, 0x7000_0400, 0x7000_0800, 0x8000_0000].map(|memory| asked(at, memory));
+    assert_eq!(said, [Some(0x100), Some(0x200), Some(0), Some(0)]);
+    let empty = [0_usize; 32];
+    let bare = [empty.as_ptr().expose_provenance()];
+    assert_eq!(asked(bare.as_ptr().expose_provenance(), 0x7000_0000), None);
 }

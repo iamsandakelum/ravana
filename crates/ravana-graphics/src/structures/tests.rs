@@ -415,7 +415,7 @@ fn copied_now(
     (to, from): (u64, u64),
     compact: bool,
 ) {
-    record_copy(host, list, (to, from), compact);
+    record_copy(host, list, (to, from), (compact, None));
     submitted(list);
 }
 
@@ -1058,6 +1058,96 @@ fn the_arenas_word_tells_a_first_range_from_its_block_on_the_card() {
         given_back(block + 0x3000);
         given_back(block);
     }
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// The ranges the title's arena handed out as a test tells them: 1 KiB at
+/// each address from `0x7B40_0000_0000` on, none elsewhere.
+fn kibibyte_ranges(at: u64) -> Option<u64> {
+    (0x7B40_0000_0000..0x7B40_0001_0000)
+        .contains(&at)
+        .then_some(0x400)
+}
+
+/// On the card: two bottom levels the title builds side by side in its
+/// arena, the size told for their shape past the ranges the arena handed
+/// out, both stand where each spans its range as the arena tells it, and
+/// so does a copy into the arena and a bottom level built beside it; a top
+/// level naming them all finds them all. Each spanning the size told for
+/// its shape, as before, the one put after takes out the one before it as
+/// put over its bytes, counted, the copy of one taken out is refused, and
+/// the top level finds those three nowhere: in play logs with hardware rays
+/// such bottom levels went on being named and stayed missing, a fifth of
+/// all instances naming nothing.
+#[test]
+fn bottom_levels_side_by_side_in_the_arena_stand_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let built = |at: u64| job(at, 0, 0, Inputs::Bottom(vec![triangles]));
+    let side_by_side = |base: u64, told: bool| {
+        super::SPANS_TESTED.set(told.then_some(kibibyte_ranges as fn(u64) -> Option<u64>));
+        let (first, second, copy, beside) = (base, base + 0x400, base + 0x800, base + 0xC00);
+        let mut list = HostList::fresh(host).unwrap();
+        recorded(host, &mut list, &super::spanned(vec![built(first)]), false);
+        recorded(host, &mut list, &super::spanned(vec![built(second)]), false);
+        let span = super::arena_span(copy);
+        record_copy(host, &mut list, (copy, first), (false, span));
+        submitted(&mut list);
+        recorded(host, &mut list, &super::spanned(vec![built(beside)]), false);
+        ran(host, list);
+        super::SPANS_TESTED.set(None);
+        let instances = [first, second, copy, beside].map(instance);
+        brought_up(
+            host,
+            instances.as_ptr().expose_provenance(),
+            size_of_val(&instances),
+        );
+        let missed = super::instances::missed().0;
+        let mut tops = HostList::fresh(host).unwrap();
+        recorded(
+            host,
+            &mut tops,
+            &[job(base + 0x10_0000, 0, 0, laid(&instances))],
+            false,
+        );
+        ran(host, tops);
+        let standing = [first, second, copy, beside].map(|address| at(address).is_some());
+        for address in [first, second, copy, beside, base + 0x10_0000] {
+            given_back(address);
+        }
+        (standing, super::instances::missed().0.wrapping_sub(missed))
+    };
+    let (spanned, smaller) = (
+        super::ARENA_SPANNED[0].load(Ordering::Relaxed),
+        super::ARENA_SPANNED[1].load(Ordering::Relaxed),
+    );
+    assert_eq!(
+        side_by_side(0x7B40_0000_0000, true),
+        ([true, true, true, true], 0)
+    );
+    assert_eq!(
+        [
+            super::ARENA_SPANNED[0].load(Ordering::Relaxed),
+            super::ARENA_SPANNED[1].load(Ordering::Relaxed),
+        ],
+        [spanned + 4, smaller + 3]
+    );
+    let evicted = super::nameless::evictions().0[0];
+    assert_eq!(
+        side_by_side(0x7B40_1000_0000, false),
+        ([false, false, false, true], 3)
+    );
+    assert_eq!(super::nameless::evictions().0[0], evicted + 2);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
@@ -2528,7 +2618,7 @@ fn copies_and_updates_of_top_levels_built_in_place_on_the_card() {
     let compacted = COUNTS[COMPACTED].load(Ordering::Relaxed);
     let uncompacted = COUNTS[UNCOMPACTED].load(Ordering::Relaxed);
     let mut copying = HostList::fresh(host).unwrap();
-    record_copy(host, &mut copying, (copy, top), true);
+    record_copy(host, &mut copying, (copy, top), (true, None));
     let mut again = HostList::fresh(host).unwrap();
     record_jobs(host, &mut again, &[tops(2, 0)], false);
     submitted(&mut again);
