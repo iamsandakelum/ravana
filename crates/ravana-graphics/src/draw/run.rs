@@ -2229,6 +2229,56 @@ fn speak_parts(frames: u64, _long: bool) {
     tracing::info!(target: "host", parts = %kinds.join("; "), binding_ms = %binding, binder_ms = %binder, fresh_ms = %fresh, lists = %lists, passes_ms = %passes, "the parts of running the game's draws and dispatches on Ravana's threads, a frame, with the tables read through lists (RAVANA_THIN_COSTS)");
 }
 
+/// The parts of running calls since the last ask, with
+/// `RAVANA_THIN_COSTS=1`, each kind's calls and the microseconds of each
+/// part a call, then binding's parts and the binder's a call of all kinds,
+/// each counted from zero again: for the benches.
+#[cfg(test)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a bench's counts and nanoseconds are far below 2^52"
+)]
+pub(crate) fn told_run_parts() -> String {
+    let mut all = 0_u64;
+    let mut kinds: Vec<String> = Vec::new();
+    for (spent, name) in PART_SPENT.iter().zip(RUN_KIND_NAMES) {
+        let counts = spent
+            .each_ref()
+            .map(|count| count.swap(0, Ordering::Relaxed));
+        let Some((&calls, parts)) = counts.split_first() else {
+            continue;
+        };
+        if calls == 0 {
+            continue;
+        }
+        all += calls;
+        let parts: Vec<String> = parts
+            .iter()
+            .zip(PART_NAMES)
+            .map(|(&nanos, part)| format!("{part} {:.2}", nanos as f64 / 1e3 / calls as f64))
+            .collect();
+        kinds.push(format!(
+            "{name} {calls} calls, us a call: {}",
+            parts.join(" ")
+        ));
+    }
+    let per = |names: &[&str], nanos: &[u64]| -> String {
+        names
+            .iter()
+            .zip(nanos)
+            .map(|(part, &nanos)| format!("{part} {:.2}", nanos as f64 / 1e3 / all.max(1) as f64))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let binding = per(&BIND_PART_NAMES, &take_laps(&BIND_SPENT));
+    let binder = per(&binder::PART_NAMES, &binder::take_parts());
+    let fresh = per(&FRESH_PART_NAMES, &take_fresh_parts());
+    format!(
+        "{}; binding {binding}; binder {binder}; lists {fresh}",
+        kinds.join("; ")
+    )
+}
+
 /// The host pipeline of `pipeline` for a call, and whether it is the
 /// ray-tracing structure builder's; none, the call dropped and counted,
 /// while the builder does not run or the pipeline has no host pipeline.

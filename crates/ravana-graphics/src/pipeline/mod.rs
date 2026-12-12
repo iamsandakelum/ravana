@@ -434,6 +434,27 @@ unsafe fn give(
     unsafe { object::give::<Pipeline>(Object::boxed(&TABLE, pipeline), iid, out) }
 }
 
+/// A title pipeline of `stages` whose record holds `made` as its result
+/// from the start, for benches that run the title's calls through a list:
+/// no build is asked for it, and binding it binds `made`. The caller
+/// releases it.
+#[cfg(test)]
+pub(crate) fn made_for_bench(
+    stages: Vec<Arc<Shader>>,
+    made: Arc<host_build::HostPipeline>,
+) -> *mut c_void {
+    let record = Arc::new(Record::new(stages.clone(), None));
+    record.publish(Ok(made));
+    let pipeline = Pipeline {
+        packet: [0; 4],
+        root: 0,
+        stages,
+        bound: AtomicBool::new(false),
+        record,
+    };
+    Object::boxed(&TABLE, pipeline)
+}
+
 /// A graphics description's root signature and its five containers:
 /// vertex, pixel, domain, hull, geometry.
 #[repr(C)]

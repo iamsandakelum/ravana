@@ -1,0 +1,726 @@
+//! A bench of the title's own calls run on its lists, with `--ignored
+//! --nocapture` in release and `RAVANA_THIN=0`, so each call is applied in
+//! the call on the bench's threads, which bind as main does: frames of
+//! 4,000 dispatches, direct or indirect, each after the title's calls that
+//! bind what it reads, constants, three tables filled anew in the ring by
+//! copies of a material's records and three root views, in lists of 200, on
+//! one thread and on eight at once, each with lists of its own. It tells
+//! the microseconds a dispatch took with the calls before it, the share of
+//! the threads' time they were on a processor, and with
+//! `RAVANA_THIN_COSTS=1` the parts of running it a call: what the binds
+//! bench leaves out, the list's lock, the pipeline asked for, an indirect
+//! execution's records found and ordered and the call recorded. A second
+//! bench runs frames shaped as the game's busy streets are: 2,048
+//! materials over 1,024 buffers picked evenly, eight frames, and one entry
+//! of every call's tables a view the title makes anew at the call, as the
+//! game makes the views of its per-draw memory anew each frame. Both run
+//! draws too, direct and indirect, into one render target, their pixel
+//! program bound as the dispatches' program is, and the indirect draws
+//! again beside threads streaming through memory of their own, as the
+//! game's threads keep the processor's caches full.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_CULL_MODE_NONE, D3D12_FILL_MODE_SOLID, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_SHADER_BYTECODE, ID3D12CommandAllocator,
+    ID3D12CommandSignature, ID3D12GraphicsCommandList, ID3D12RootSignature,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::core::Interface;
+
+use super::binds::{
+    Named, PIECE, RECORDS, RING, Scene, Span, Ways, buffer_description, fill, heap_at, materials,
+    object_at, pipeline, raw_words, ring_heap, scene_shaped, view_heap, write_material,
+};
+use crate::descriptor::heap::DescriptorHeap;
+use crate::descriptor::signature::{
+    CommandDescription, CommandSignature, create_command_signature,
+};
+use crate::descriptor::write::shader_resource;
+use crate::draw::heap_pass::forget_heap;
+use crate::list::object::{Allocator, List, close, create_allocator, create_list, reset};
+use crate::object::{Object, S_OK, release};
+use crate::pipeline::host_build::HostPipeline;
+use crate::pipeline::{Pipeline, intern, made_for_bench};
+use crate::resource::formats::ResourceDescription;
+use crate::resource::objects::Resource;
+
+/// Dispatches a frame on each thread.
+const DISPATCHES: usize = 4_000;
+
+/// Dispatches a list holds.
+const PER_LIST: usize = 200;
+
+/// Frames run, the first warming what binding keeps.
+const FRAMES: usize = 4;
+
+/// Frames run in the game-shaped bench, past the staged views' idle end.
+const GAME_FRAMES: usize = 8;
+
+/// Threads running lists at once in the crowded frames.
+const THREADS: usize = 8;
+
+/// Threads streaming through memory of their own beside the bench's in
+/// the pressed runs, as the game's own threads keep the processor's caches
+/// full of their memory.
+const PRESSING: usize = 4;
+
+/// The words each pressing thread streams through: 64 MiB.
+const PRESSED_WORDS: usize = 8 << 20;
+
+/// The materials of the game-shaped frames.
+const GAME_MATERIALS: u32 = 2_048;
+
+/// The buffers they read.
+const GAME_BUFFERS: u32 = 1_024;
+
+/// The buffers written by the game-shaped frames' unordered views.
+const GAME_WRITTEN: u32 = 8;
+
+/// The entry of a call's tables the title makes anew at each call in the
+/// game-shaped frames: the second of the third table.
+const FRESH_ENTRY: u32 = 17;
+
+/// The byte of the first buffer where the indirect dispatches' record lies.
+const RECORD_AT: u64 = 0x8000;
+
+/// The byte of the first buffer where the indirect draws' record lies.
+const DRAW_RECORD_AT: u64 = 0x8100;
+
+/// The argument of a command signature for a draw, as D3D12 numbers it.
+const DRAW_ARGUMENT: u32 = 0;
+
+/// The title address of the texture the draws draw into, past every
+/// other bench's and test's.
+const TARGET_ADDRESS: u64 = 0x7731_0000_0000;
+
+/// The draws' programs: a triangle over the target, the pixel program
+/// under the dispatches' root signature.
+const PAINT: &str = r#"
+#define BENCH_ROOT "RootConstants(num32BitConstants=8, b0), CBV(b1), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0))"
+[RootSignature(BENCH_ROOT)]
+float4 corner(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+[RootSignature(BENCH_ROOT)]
+float4 paint() : SV_Target { return float4(0, 1, 0, 1); }
+"#;
+
+/// The argument of a command signature for a dispatch, as D3D12 numbers it.
+const DISPATCH_ARGUMENT: u32 = 2;
+
+/// How a dispatch is called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// `Dispatch(1, 1, 1)`.
+    Direct,
+    /// `ExecuteIndirect` of one record of one group, with no count.
+    Indirect,
+    /// `DrawInstanced(3, 1, 0, 0)` into a render target.
+    Draw,
+    /// `ExecuteIndirect` of one draw record of three vertices, with no
+    /// count.
+    DrawIndirect,
+}
+
+impl Way {
+    /// Whether it draws, binding the graphics root arguments.
+    const fn draws(self) -> bool {
+        matches!(self, Self::Draw | Self::DrawIndirect)
+    }
+}
+
+/// The frames a bench runs: the binds bench's materials, or the game's
+/// shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// 64 materials, low ones picked more often, four frames.
+    Bench,
+    /// [`GAME_MATERIALS`] materials picked evenly, [`GAME_FRAMES`] frames,
+    /// the entry [`FRESH_ENTRY`] of each call made anew.
+    Game,
+}
+
+/// What each thread's dispatches run with: the title pipeline, the
+/// signature and buffer of the indirect ones, and the ring of `scene`.
+#[derive(Clone, Copy)]
+struct Calls<'a> {
+    /// The scene the tables are filled from and into.
+    scene: &'a Scene,
+    /// The title pipeline, by address.
+    pipeline: usize,
+    /// The command signature of one dispatch, by address.
+    signature: usize,
+    /// The buffer holding the record of one group, by address.
+    arguments: usize,
+    /// The frames' shape.
+    shape: Shape,
+    /// The title pipeline drawing into one target, by address.
+    painter: usize,
+    /// The command signature of one draw, by address.
+    draw_signature: usize,
+    /// The render target slot the draws draw into, by address.
+    target: usize,
+}
+
+/// What a thread's frames took: the time inside the title's calls, each
+/// frame, and the processor time the thread had over all of them, in
+/// units of 100 nanoseconds, beside their wall time.
+type Spent = (Vec<Duration>, u64, Duration);
+
+/// The materials of a game-shaped frame of part `part`: runs of one to six
+/// calls of one material, the materials picked evenly.
+fn game_materials(part: usize) -> Vec<u32> {
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15 ^ u64::try_from(part).unwrap_or(0);
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut picked = Vec::with_capacity(DISPATCHES);
+    while picked.len() < DISPATCHES {
+        let run = 1 + next() % 6;
+        let material = u32::try_from(next() % u64::from(GAME_MATERIALS)).unwrap_or(0);
+        for _ in 0..run {
+            picked.push(material);
+        }
+    }
+    picked.truncate(DISPATCHES);
+    picked
+}
+
+/// Makes the view of entry [`FRESH_ENTRY`] of the tables `tables` filled
+/// in `scene`'s ring anew, a raw view of one of its buffers picked by
+/// `turn`, as the title makes a view of a draw's own memory.
+fn made_anew(scene: &Scene, tables: [u64; 3], turn: usize) {
+    let ring = heap_at(scene.ring);
+    let Some(first) = usize::try_from(tables[2])
+        .ok()
+        .and_then(|handle| ring.slot(handle))
+    else {
+        return;
+    };
+    let Some(handle) = ring.handle(first + FRESH_ENTRY - 16) else {
+        return;
+    };
+    let object = scene.objects[turn % scene.buffers.len()];
+    let words = raw_words(false);
+    unsafe {
+        shader_resource(
+            std::ptr::null_mut(),
+            std::ptr::with_exposed_provenance_mut(object),
+            &raw const words,
+            handle,
+        );
+    }
+}
+
+/// A title allocator and a direct list made with it, by address.
+fn title_list() -> (*mut c_void, *mut c_void) {
+    let mut allocator = std::ptr::null_mut();
+    let id = ID3D12CommandAllocator::IID;
+    let made =
+        unsafe { create_allocator(std::ptr::null_mut(), 0, &raw const id, &raw mut allocator) };
+    assert_eq!(made, S_OK);
+    let mut list = std::ptr::null_mut();
+    let id = ID3D12GraphicsCommandList::IID;
+    let made = unsafe {
+        create_list(
+            std::ptr::null_mut(),
+            0,
+            0,
+            allocator,
+            std::ptr::null_mut(),
+            &raw const id,
+            &raw mut list,
+        )
+    };
+    assert_eq!(made, S_OK);
+    (allocator, list)
+}
+
+/// Starts `list` of `allocator` again for calls of `way`: the ring of
+/// `calls`' scene its view heap, and its pipeline, with the render target
+/// for draws.
+fn start_list((allocator, list): (*mut c_void, *mut c_void), calls: Calls<'_>, way: Way) {
+    let place = std::ptr::with_exposed_provenance_mut::<c_void>;
+    let ring = place(calls.scene.ring);
+    assert_eq!(
+        unsafe { reset(list, allocator, std::ptr::null_mut()) },
+        S_OK
+    );
+    unsafe { crate::list::record::set_heaps(list, 1, &raw const ring) };
+    if !way.draws() {
+        unsafe { crate::list::state::set_pipeline(list, place(calls.pipeline)) };
+        return;
+    }
+    let target = calls.target;
+    unsafe { crate::list::state::set_pipeline(list, place(calls.painter)) };
+    unsafe {
+        crate::list::state::set_render_targets(list, 1, &raw const target, 0, std::ptr::null());
+    }
+}
+
+/// The calls binding what a dispatch or draw of `material` reads on
+/// `list`, its constants holding `index`, the tables at `tables`: for a
+/// draw the graphics forms, else the compute forms.
+fn bind_calls(
+    list: *mut c_void,
+    calls: Calls<'_>,
+    way: Way,
+    (index, material, tables): (u32, u32, [u64; 3]),
+) {
+    let constants = [index, index ^ 0x55, material, 0];
+    let buffers = &calls.scene.buffers;
+    let buffer = |index: u32| buffers[usize::try_from(index).unwrap_or(0) % buffers.len()];
+    let written =
+        calls.scene.written[usize::try_from(material).unwrap_or(0) % calls.scene.written.len()];
+    let views = [buffer(material) + 512, buffer(material + 1), written];
+    let draws = way.draws();
+    if draws {
+        unsafe { crate::list::state::set_graphics_constants(list, 0, 4, constants.as_ptr(), 0) };
+    } else {
+        unsafe { crate::list::state::set_compute_constants(list, 0, 4, constants.as_ptr(), 0) };
+    }
+    for (slot, handle) in (2..).zip(tables) {
+        if draws {
+            unsafe { crate::list::state::set_graphics_table(list, slot, handle) };
+        } else {
+            unsafe { crate::list::state::set_compute_table(list, slot, handle) };
+        }
+    }
+    for (slot, address) in (5..).zip(views) {
+        if draws {
+            unsafe { crate::list::state::set_graphics_view(list, slot, address) };
+        } else {
+            unsafe { crate::list::state::set_compute_view(list, slot, address) };
+        }
+    }
+}
+
+/// The dispatch or draw itself on `list`, called `way`.
+fn run_call(list: *mut c_void, calls: Calls<'_>, way: Way) {
+    let place = std::ptr::with_exposed_provenance_mut::<c_void>;
+    let indirect = |signature: usize, at: u64| unsafe {
+        crate::draw::run::execute_indirect(
+            list,
+            place(signature),
+            1,
+            place(calls.arguments),
+            at,
+            std::ptr::null_mut(),
+            0,
+        );
+    };
+    match way {
+        Way::Direct => unsafe { crate::draw::run::dispatch(list, 1, 1, 1) },
+        Way::Indirect => indirect(calls.signature, RECORD_AT),
+        Way::Draw => unsafe { crate::draw::run::draw_instanced(list, 3, 1, 0, 0) },
+        Way::DrawIndirect => indirect(calls.draw_signature, DRAW_RECORD_AT),
+    }
+}
+
+/// Runs the frames of `calls`' shape, [`DISPATCHES`] dispatches called
+/// `way` each, on a list of this thread's own, part `part` of `parts` of
+/// the ring's slots `span`, binding with `ways`.
+fn run_part(
+    calls: Calls<'_>,
+    (way, ways): (Way, Ways),
+    (part, parts, span): (usize, usize, Span),
+) -> Spent {
+    ways.take();
+    let clock = ravana_sys::cpu::ThreadClock::current().ok();
+    let before = clock.as_ref().and_then(ravana_sys::cpu::ThreadClock::spent);
+    let whole = Instant::now();
+    let (mut picked, count) = match calls.shape {
+        Shape::Bench => (materials(), FRAMES),
+        Shape::Game => (game_materials(part), GAME_FRAMES),
+    };
+    let turn = part * 97 % picked.len();
+    picked.rotate_left(turn);
+    picked.truncate(DISPATCHES);
+    let (allocator, list) = title_list();
+    let mut frames = Vec::with_capacity(count);
+    for frame in 0..count {
+        let mut spent = Duration::ZERO;
+        for (call, &material) in picked.iter().enumerate() {
+            if call % PER_LIST == 0 {
+                if call > 0 {
+                    assert_eq!(unsafe { close(list) }, S_OK);
+                }
+                start_list((allocator, list), calls, way);
+            }
+            let numbered = frame * DISPATCHES + call;
+            let tables = fill(calls.scene, (part, parts, span), numbered, material);
+            if calls.shape == Shape::Game {
+                made_anew(calls.scene, tables, numbered * 7 + part * 131);
+            }
+            let index = u32::try_from(call).unwrap_or(0);
+            let began = Instant::now();
+            bind_calls(list, calls, way, (index, material, tables));
+            run_call(list, calls, way);
+            spent += began.elapsed();
+        }
+        assert_eq!(unsafe { close(list) }, S_OK);
+        frames.push(spent);
+    }
+    assert_eq!(
+        unsafe { reset(list, allocator, std::ptr::null_mut()) },
+        S_OK
+    );
+    assert_eq!(unsafe { close(list) }, S_OK);
+    assert_eq!(unsafe { release::<List>(list) }, 0);
+    assert_eq!(unsafe { release::<Allocator>(allocator) }, 0);
+    let after = clock.as_ref().and_then(ravana_sys::cpu::ThreadClock::spent);
+    let processor = after
+        .zip(before)
+        .map_or(0, |(after, before)| after.saturating_sub(before));
+    Ways::NONE.take();
+    (frames, processor, whole.elapsed())
+}
+
+/// The microseconds a dispatch took with the calls before it, each frame,
+/// over the threads' `spent`, and the share of the threads' wall time they
+/// had a processor.
+fn told(spent: &[Spent]) -> (Vec<f64>, f64) {
+    let dispatches = f64::from(u32::try_from(DISPATCHES * spent.len()).unwrap_or(u32::MAX));
+    let count = spent.first().map_or(0, |(frames, _, _)| frames.len());
+    let frames = (0..count)
+        .map(|frame| {
+            let took: Duration = spent.iter().map(|(frames, _, _)| frames[frame]).sum();
+            took.as_secs_f64() * 1e6 / dispatches
+        })
+        .collect();
+    let processor: u64 = spent.iter().map(|&(_, processor, _)| processor).sum();
+    let wall: Duration = spent.iter().map(|&(_, _, wall)| wall).sum();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a bench's processor time is far below 2^52"
+    )]
+    let share = processor as f64 * 1e-7 / wall.as_secs_f64().max(1e-9);
+    (frames, share)
+}
+
+/// Runs `way` on `threads` threads at once, each over its own part of the
+/// ring, and tells what a dispatch took, with the parts of running it when
+/// `RAVANA_THIN_COSTS=1`.
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn bench(calls: Calls<'_>, way: Way, (threads, pressed): (usize, bool)) {
+    let _ = crate::draw::run::told_run_parts();
+    let span = (0, RING);
+    let stop = AtomicBool::new(false);
+    let spent: Vec<Spent> = std::thread::scope(|scope| {
+        let stop = &stop;
+        let pressing: Vec<_> = (0..if pressed { PRESSING } else { 0 })
+            .map(|_| scope.spawn(move || press(stop)))
+            .collect();
+        let running: Vec<_> = (0..threads)
+            .map(|part| {
+                scope.spawn(move || {
+                    ravana_watch::place_helper();
+                    run_part(calls, (way, Ways::MAIN), (part, threads, span))
+                })
+            })
+            .collect();
+        let spent = running
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        stop.store(true, Ordering::Relaxed);
+        for thread in pressing {
+            thread.join().unwrap();
+        }
+        spent
+    });
+    let (frames, share) = told(&spent);
+    let shown: Vec<String> = frames.iter().map(|us| format!("{us:.2}")).collect();
+    let form = calls.shape;
+    let beside = if pressed { ", memory pressed" } else { "" };
+    println!(
+        "calls, {form:?} frames{beside}, {way:?} on {threads} threads: {} us a call with the calls binding it, frame by frame; the threads on a processor {:.0}% of their time",
+        shown.join(" "),
+        share * 100.0
+    );
+    if crate::list::thin::costs_on() {
+        println!(
+            "parts, {form:?} frames{beside}, {way:?} on {threads} threads: {}",
+            crate::draw::run::told_run_parts()
+        );
+    }
+}
+
+/// Streams through memory of its own, a write to every line, until `stop`.
+fn press(stop: &AtomicBool) {
+    let mut memory = vec![0_u64; PRESSED_WORDS];
+    let mut round = 0_u64;
+    while !stop.load(Ordering::Relaxed) {
+        for line in memory.chunks_mut(8) {
+            line[0] = line[0].wrapping_add(round);
+        }
+        round += 1;
+    }
+    std::hint::black_box(&memory);
+}
+
+/// A title command signature of one argument of `kind`, `stride` bytes
+/// apart.
+fn one_signature(kind: u32, stride: u32) -> *mut c_void {
+    let argument = [kind, 0, 0, 0];
+    let description = CommandDescription {
+        stride,
+        count: 1,
+        arguments: &raw const argument,
+        node_mask: 0,
+    };
+    let id = ID3D12CommandSignature::IID;
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_command_signature(
+            std::ptr::null_mut(),
+            &raw const description,
+            std::ptr::null_mut(),
+            &raw const id,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// The game-shaped scene: [`GAME_BUFFERS`] buffers to read and
+/// [`GAME_WRITTEN`] to write in fresh title memory, [`GAME_MATERIALS`]
+/// materials' records over them, and a ring of `slots` slots with a staged
+/// region.
+fn game_scene(slots: u32) -> Scene {
+    let pieces = u64::from(GAME_BUFFERS + GAME_WRITTEN) + 1;
+    let memory = vec![0_u8; usize::try_from(pieces * PIECE).unwrap_or(0)];
+    let first = (memory.as_ptr().expose_provenance() as u64).next_multiple_of(PIECE);
+    let at = |piece: u32| first + u64::from(piece) * PIECE;
+    let buffers: Vec<u64> = (0..GAME_BUFFERS).map(at).collect();
+    let written: Vec<u64> = (GAME_BUFFERS..GAME_BUFFERS + GAME_WRITTEN)
+        .map(at)
+        .collect();
+    let readable: Vec<*mut c_void> = buffers
+        .iter()
+        .map(|&address| object_at(address, &buffer_description(false)))
+        .collect();
+    let writable: Vec<*mut c_void> = written
+        .iter()
+        .map(|&address| object_at(address, &buffer_description(true)))
+        .collect();
+    let records = view_heap(GAME_MATERIALS * RECORDS, false);
+    let heap = unsafe { Object::<DescriptorHeap>::state(records) };
+    let named = Named {
+        readable: &readable,
+        buffers: &buffers,
+        writable: &writable,
+        textures: &[],
+        bindless: true,
+    };
+    for material in 0..GAME_MATERIALS {
+        write_material(heap, material, &named);
+    }
+    let objects = [readable, writable]
+        .concat()
+        .into_iter()
+        .map(<*mut c_void>::expose_provenance)
+        .collect();
+    Scene {
+        _memory: memory,
+        buffers,
+        written,
+        objects,
+        records: records.expose_provenance(),
+        ring: ring_heap(slots, true).expose_provenance(),
+    }
+}
+
+/// The bench's compute pipeline on `host`, its three tables read through
+/// lists.
+fn pipeline_of(host: &crate::host::Host) -> HostPipeline {
+    pipeline(host, [true; 3], true)
+}
+
+/// A graphics pipeline on `host` drawing [`PAINT`] into a target of
+/// eight-bit RGBA, its pixel stage bound as `made`'s one stage is.
+fn painter(host: &crate::host::Host, made: HostPipeline) -> HostPipeline {
+    let vertex = ravana_d3d::compile_hlsl(PAINT, "corner", "vs_5_1").unwrap();
+    let pixel = ravana_d3d::compile_hlsl(PAINT, "paint", "ps_5_1").unwrap();
+    let root: ID3D12RootSignature =
+        unsafe { host.device().CreateRootSignature(0, &vertex) }.unwrap();
+    let mut description = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+        VS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: vertex.as_ptr().cast(),
+            BytecodeLength: vertex.len(),
+        },
+        PS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: pixel.as_ptr().cast(),
+            BytecodeLength: pixel.len(),
+        },
+        SampleMask: u32::MAX,
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    description.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    description.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    description.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+    description.RTVFormats[0] = DXGI_FORMAT(28);
+    let state = unsafe {
+        host.device()
+            .CreateGraphicsPipelineState(&raw const description)
+    }
+    .unwrap();
+    HostPipeline {
+        compute: false,
+        pipeline: state,
+        root,
+        name: "bench painter".to_owned(),
+        key: "bench painter".to_owned(),
+        ..made
+    }
+}
+
+/// A title texture of 64 by 32 texels of eight-bit RGBA at
+/// [`TARGET_ADDRESS`], drawn into.
+fn target_texture() -> *mut c_void {
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 32,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        flags: crate::resource::copies::RENDER_TARGET,
+        ..ResourceDescription::default()
+    };
+    object_at(TARGET_ADDRESS, &description)
+}
+
+/// Runs the benches of `shape` over `scene` on `host`'s card: direct and
+/// indirect dispatches, on one thread and on [`THREADS`] at once, then lets
+/// the scene go.
+fn bench_scene(host: &crate::host::Host, scene: &Scene, shape: Shape) {
+    let made = Arc::new(pipeline_of(host));
+    let pipeline = made_for_bench(vec![intern("compute", &[0xC6; 32])], made);
+    let painted = Arc::new(painter(host, pipeline_of(host)));
+    let drawing = made_for_bench(
+        vec![intern("vertex", &[0xD1; 32]), intern("pixel", &[0xD2; 32])],
+        painted,
+    );
+    let signature = one_signature(DISPATCH_ARGUMENT, 12);
+    let draw_signature = one_signature(DRAW_ARGUMENT, 16);
+    let words = |at: u64, values: &[u32]| {
+        for (offset, &value) in (0_u64..).step_by(4).zip(values) {
+            let word = std::ptr::with_exposed_provenance_mut::<u32>(
+                usize::try_from(scene.buffers[0] + at + offset).unwrap_or(0),
+            );
+            unsafe { word.write(value) };
+        }
+    };
+    words(RECORD_AT, &[1, 1, 1]);
+    words(DRAW_RECORD_AT, &[3, 1, 0, 0]);
+    let colour = target_texture();
+    let mut slot = [0_u64; 5];
+    let target = slot.as_mut_ptr().expose_provenance();
+    unsafe {
+        crate::descriptor::write::render_target(
+            std::ptr::null_mut(),
+            colour,
+            std::ptr::null(),
+            target,
+        );
+    }
+    let calls = Calls {
+        scene,
+        pipeline: pipeline.expose_provenance(),
+        signature: signature.expose_provenance(),
+        arguments: scene.objects[0],
+        shape,
+        painter: drawing.expose_provenance(),
+        draw_signature: draw_signature.expose_provenance(),
+        target,
+    };
+    for threads in [1, THREADS] {
+        for way in [Way::Direct, Way::Indirect, Way::Draw, Way::DrawIndirect].repeat(2) {
+            bench(calls, way, (threads, false));
+        }
+    }
+    for _ in 0..2 {
+        bench(calls, Way::DrawIndirect, (THREADS, false));
+        bench(calls, Way::DrawIndirect, (THREADS, true));
+    }
+    let place = std::ptr::with_exposed_provenance_mut::<c_void>;
+    assert_eq!(unsafe { release::<CommandSignature>(signature) }, 0);
+    assert_eq!(unsafe { release::<CommandSignature>(draw_signature) }, 0);
+    assert_eq!(unsafe { release::<Pipeline>(pipeline) }, 0);
+    assert_eq!(unsafe { release::<Pipeline>(drawing) }, 0);
+    assert_eq!(unsafe { release::<Resource>(colour) }, 0);
+    forget_heap(heap_at(scene.ring));
+    assert_eq!(unsafe { release::<DescriptorHeap>(place(scene.ring)) }, 0);
+    assert_eq!(
+        unsafe { release::<DescriptorHeap>(place(scene.records)) },
+        0
+    );
+    for &object in &scene.objects {
+        assert_eq!(unsafe { release::<Resource>(place(object)) }, 0);
+    }
+}
+
+/// The bench of the binds bench's materials: dispatches direct and
+/// indirect, on one thread and on [`THREADS`] at once.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release, with RAVANA_THIN=0"]
+#[expect(clippy::print_stdout, reason = "a bench tells why it does not run")]
+fn calls_through_title_lists() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if crate::list::thin::THIN.on() {
+        println!(
+            "calls through title lists: run with RAVANA_THIN=0, so each call is applied on the bench's threads"
+        );
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    ravana_watch::place_helper();
+    let scene = scene_shaped(host.views().views, true, true);
+    bench_scene(host, &scene, Shape::Bench);
+}
+
+/// The bench of frames shaped as the game's busy streets: dispatches direct
+/// and indirect, on one thread and on [`THREADS`] at once.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release, with RAVANA_THIN=0"]
+#[expect(clippy::print_stdout, reason = "a bench tells why it does not run")]
+fn calls_through_title_lists_game_shaped() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if crate::list::thin::THIN.on() {
+        println!(
+            "calls through title lists: run with RAVANA_THIN=0, so each call is applied on the bench's threads"
+        );
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    ravana_watch::place_helper();
+    let scene = game_scene(host.views().views);
+    bench_scene(host, &scene, Shape::Game);
+}

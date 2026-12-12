@@ -90,14 +90,14 @@ const FRAMES: usize = 4;
 const THREADS: usize = 8;
 
 /// Materials the calls draw on.
-const MATERIALS: u32 = 64;
+pub(super) const MATERIALS: u32 = 64;
 
 /// The records of a material's three tables: a constant view and seven
 /// views, eight views, and a constant view with three views.
 const TABLES: [u32; 3] = [8, 8, 4];
 
 /// The records a material holds, its tables' together.
-const RECORDS: u32 = 20;
+pub(super) const RECORDS: u32 = 20;
 
 /// Title buffers to read.
 const BUFFERS: u32 = 96;
@@ -109,11 +109,11 @@ const WRITTEN: u32 = 8;
 const TEXTURES: u32 = 64;
 
 /// The bytes of a title buffer, and the room a texture takes.
-const PIECE: u64 = 64 << 10;
+pub(super) const PIECE: u64 = 64 << 10;
 
 /// Slots of the shader-visible view heap the calls' tables are filled
 /// into, as a ring.
-const RING: u32 = 1 << 16;
+pub(super) const RING: u32 = 1 << 16;
 
 /// The view heap's root parameters: user constants, a constant view, a
 /// table of one shader view and one of one unordered view.
@@ -127,28 +127,28 @@ void main(uint3 id : SV_DispatchThreadID) {}
 /// Title memory and the objects in it: buffers to read, buffers to
 /// write, textures, the materials' records in a heap the title copies
 /// from and the ring of slots its calls' tables are filled into.
-struct Scene {
+pub(super) struct Scene {
     /// The memory, kept alive while the objects lie in it.
-    _memory: Vec<u8>,
+    pub(super) _memory: Vec<u8>,
     /// Where the buffers to read start.
-    buffers: Vec<u64>,
+    pub(super) buffers: Vec<u64>,
     /// Where the buffers to write start.
-    written: Vec<u64>,
+    pub(super) written: Vec<u64>,
     /// Every object made, by address, to let go at the end.
-    objects: Vec<usize>,
+    pub(super) objects: Vec<usize>,
     /// The heap of the materials' records, by address.
-    records: usize,
+    pub(super) records: usize,
     /// The shader-visible heap the tables are filled into, by address.
-    ring: usize,
+    pub(super) ring: usize,
 }
 
 /// The title heap at `address`.
-fn heap_at<'a>(address: usize) -> &'a DescriptorHeap {
+pub(super) fn heap_at<'a>(address: usize) -> &'a DescriptorHeap {
     unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance_mut(address)) }
 }
 
 /// A title view heap of `count` slots, shader visible when `visible`.
-fn view_heap(count: u32, visible: bool) -> *mut c_void {
+pub(super) fn view_heap(count: u32, visible: bool) -> *mut c_void {
     ravana_sys::probe::install();
     let description = [u64::from(count) << 32, u64::from(visible), 0, 0];
     let mut out = std::ptr::null_mut();
@@ -166,7 +166,7 @@ fn view_heap(count: u32, visible: bool) -> *mut c_void {
 }
 
 /// A title object of `description` at `address`.
-fn object_at(address: u64, description: &ResourceDescription) -> *mut c_void {
+pub(super) fn object_at(address: u64, description: &ResourceDescription) -> *mut c_void {
     let mut out = std::ptr::null_mut();
     let made = unsafe {
         create_at(
@@ -184,7 +184,7 @@ fn object_at(address: u64, description: &ResourceDescription) -> *mut c_void {
 }
 
 /// A buffer of [`PIECE`] bytes, written by shaders when `unordered`.
-fn buffer_description(unordered: bool) -> ResourceDescription {
+pub(super) fn buffer_description(unordered: bool) -> ResourceDescription {
     ResourceDescription {
         dimension: 1,
         width: PIECE,
@@ -214,7 +214,7 @@ fn texture_description() -> ResourceDescription {
 
 /// The words of a raw view of a whole buffer of [`PIECE`] bytes, a shader
 /// view's or, `unordered`, an unordered view's.
-fn raw_words(unordered: bool) -> [u32; 10] {
+pub(super) fn raw_words(unordered: bool) -> [u32; 10] {
     let elements = u32::try_from(PIECE / 4).unwrap_or(0);
     if unordered {
         [39, 1, 0, 0, elements, 0, 0, 0, 1, 0]
@@ -228,17 +228,17 @@ fn raw_words(unordered: bool) -> [u32; 10] {
 /// tables name buffers where they would name textures, as tables of a
 /// program that takes its textures from the heap by index hold buffers and
 /// constants alone.
-struct Named<'a> {
+pub(super) struct Named<'a> {
     /// The buffers to read.
-    readable: &'a [*mut c_void],
+    pub(super) readable: &'a [*mut c_void],
     /// Where they start.
-    buffers: &'a [u64],
+    pub(super) buffers: &'a [u64],
     /// The buffers to write.
-    writable: &'a [*mut c_void],
+    pub(super) writable: &'a [*mut c_void],
     /// The textures.
-    textures: &'a [*mut c_void],
+    pub(super) textures: &'a [*mut c_void],
     /// Whether buffers stand where textures would.
-    bindless: bool,
+    pub(super) bindless: bool,
 }
 
 /// Writes the records of `material` into its twenty slots of `heap`, its
@@ -247,7 +247,7 @@ struct Named<'a> {
 /// and four textures; a constant view off 256 bytes, two buffers and a
 /// buffer written; buffers in the textures' places where `named` says the
 /// tables hold none.
-fn write_material(heap: &DescriptorHeap, material: u32, named: &Named<'_>) {
+pub(super) fn write_material(heap: &DescriptorHeap, material: u32, named: &Named<'_>) {
     let base = material * RECORDS;
     let slot = |offset: u32| heap.handle(base + offset).unwrap_or(0);
     let pick = |objects: &[*mut c_void], index: u32| {
@@ -326,7 +326,7 @@ fn scene_sized(slots: u32, staged: bool) -> Scene {
 
 /// [`scene_sized`], the materials' tables holding buffers in the textures'
 /// places when `bindless`.
-fn scene_shaped(slots: u32, staged: bool, bindless: bool) -> Scene {
+pub(super) fn scene_shaped(slots: u32, staged: bool, bindless: bool) -> Scene {
     let pieces = u64::from(BUFFERS + WRITTEN + TEXTURES) + 1;
     let memory = vec![0_u8; usize::try_from(pieces * PIECE).unwrap_or(0)];
     let first = (memory.as_ptr().expose_provenance() as u64).next_multiple_of(PIECE);
@@ -373,7 +373,7 @@ fn scene_shaped(slots: u32, staged: bool, bindless: bool) -> Scene {
 
 /// A shader-visible ring of `slots` slots, its card side made with a staged
 /// region when `staged`.
-fn ring_heap(slots: u32, staged: bool) -> *mut c_void {
+pub(super) fn ring_heap(slots: u32, staged: bool) -> *mut c_void {
     let ring = view_heap(slots, true);
     if staged {
         crate::descriptor::staged::TESTED.set(true);
@@ -433,7 +433,7 @@ fn program(host: &Host) -> (ID3D12RootSignature, ID3D12PipelineState) {
 /// with `lists` the places of their lists there, four constants from root
 /// slot 0, a root constant view from slot 5 and one shader and one
 /// unordered view, tabled, from slots 6 and 7.
-fn pipeline(host: &Host, read: [bool; 3], lists: bool) -> HostPipeline {
+pub(super) fn pipeline(host: &Host, read: [bool; 3], lists: bool) -> HostPipeline {
     let (root, made) = program(host);
     let mut resources = Vec::new();
     let mut user_words: Vec<UserWord> = (0..4)
@@ -534,7 +534,7 @@ fn pipeline(host: &Host, read: [bool; 3], lists: bool) -> HostPipeline {
 
 /// The materials of a frame's calls: runs of one to six calls of one
 /// material, low materials picked more often, the same for every frame.
-fn materials() -> Vec<u32> {
+pub(super) fn materials() -> Vec<u32> {
     let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
     let mut next = move || {
         seed ^= seed << 13;
@@ -557,12 +557,12 @@ fn materials() -> Vec<u32> {
 
 /// The slots of a ring a bench fills its calls' tables into: the first and
 /// how many.
-type Span = (u32, u32);
+pub(super) type Span = (u32, u32);
 
 /// Fills the tables of call `call` of `material` into part `part` of
 /// `parts` of the slots `span` of the ring of `scene` as the title does, by
 /// copies of the material's records: the handles of its three tables.
-fn fill(
+pub(super) fn fill(
     scene: &Scene,
     (part, parts, span): (usize, usize, Span),
     call: usize,
@@ -594,7 +594,7 @@ fn fill(
     clippy::struct_excessive_bools,
     reason = "each is a switch of its own the bench turns on for its thread"
 )]
-struct Ways {
+pub(super) struct Ways {
     /// Tables made afresh found again by their records alone,
     /// `RAVANA_TABLES_BY_RECORDS`.
     by_records: bool,
@@ -658,7 +658,7 @@ impl Ways {
     };
 
     /// No way on.
-    const NONE: Self = Self {
+    pub(super) const NONE: Self = Self {
         by_records: false,
         find_memo: false,
         kept_views: false,
@@ -676,13 +676,13 @@ impl Ways {
 
     /// Every way main binds with: every way on but the marks and kept
     /// tables, and main's newer ways.
-    const MAIN: Self = Self {
+    pub(super) const MAIN: Self = Self {
         lists: true,
         ..Self::ALL
     };
 
     /// Turns the ways on for this thread, or off.
-    fn take(self) {
+    pub(super) fn take(self) {
         crate::draw::tables::TESTED.set(self.by_records);
         crate::list::found::TESTED.set(self.find_memo);
         crate::descriptor::kept::TESTED.set(self.kept_views);
