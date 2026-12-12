@@ -209,6 +209,7 @@ fn settings_for(way: Way) -> Settings {
         open: true,
         split: true,
         roofs: true,
+        open_soft: true,
     };
     match way {
         Way::Gather => launcher,
@@ -219,6 +220,7 @@ fn settings_for(way: Way) -> Settings {
             open: false,
             split: false,
             roofs: false,
+            open_soft: false,
             ..launcher
         },
     }

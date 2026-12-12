@@ -17,9 +17,9 @@ use super::find::{
 use super::passes::{
     GAME_LENS, GRID_BYTES, KEPT_FRAMES, KeptDepths, Lens, MODE_ABOVE, MODE_ALPHA, MODE_CAMERA,
     MODE_CONES, MODE_COVER, MODE_FAR, MODE_HELD, MODE_HOLD_SETTLE, MODE_KEPT, MODE_OPEN,
-    MODE_ORIGIN, MODE_ROOFS, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, MODE_SMOOTH, MODE_STEADY,
-    MODE_THIN, Passes, Rays, Step, TILE_BYTES, constants, kept_bytes, lens_from, rows_half_height,
-    steps, trimmed,
+    MODE_ORIGIN, MODE_ROOFS, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, MODE_SMOOTH, MODE_SOFT,
+    MODE_STEADY, MODE_THIN, Passes, Rays, Step, TILE_BYTES, constants, kept_bytes, lens_from,
+    rows_half_height, steps, trimmed,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
@@ -79,6 +79,7 @@ fn asking(amount: Amount, reflected: Option<Reflected>) -> Settings {
         open: true,
         split: true,
         roofs: true,
+        open_soft: true,
     }
 }
 
@@ -1099,27 +1100,25 @@ fn constants_carry_the_reflections_words() {
         constants((1.0, 0.0), targets, settings, (GAME_LENS, layer))
     };
     let all = words(&bound, &asked, ALPHA_LAYER_RAYS);
+    let asked_bits = MODE_ROOM
+        | MODE_SKY
+        | MODE_SHADE
+        | MODE_SEEN
+        | MODE_HELD
+        | MODE_CONES
+        | MODE_FAR
+        | MODE_STEADY
+        | MODE_COVER
+        | MODE_HOLD_SETTLE
+        | MODE_ABOVE
+        | MODE_SMOOTH
+        | MODE_THIN
+        | MODE_OPEN
+        | MODE_ROOFS
+        | MODE_SOFT;
     assert_eq!(
         all[13],
-        MODE_ROOM
-            | MODE_ALPHA
-            | MODE_SKY
-            | MODE_SHADE
-            | MODE_ORIGIN
-            | MODE_CAMERA
-            | MODE_SEEN
-            | MODE_HELD
-            | MODE_CONES
-            | MODE_FAR
-            | MODE_STEADY
-            | MODE_COVER
-            | MODE_HOLD_SETTLE
-            | MODE_ABOVE
-            | MODE_KEPT
-            | MODE_SMOOTH
-            | MODE_THIN
-            | MODE_OPEN
-            | MODE_ROOFS
+        asked_bits | MODE_ALPHA | MODE_ORIGIN | MODE_CAMERA | MODE_KEPT
     );
     assert_eq!(
         all[14..]
@@ -1129,24 +1128,7 @@ fn constants_carry_the_reflections_words() {
         [0.2, 2.0]
     );
     let opaque = words(&plain, &asked, OPAQUE_LAYER);
-    assert_eq!(
-        opaque[13],
-        MODE_ROOM
-            | MODE_SKY
-            | MODE_SHADE
-            | MODE_SEEN
-            | MODE_HELD
-            | MODE_CONES
-            | MODE_FAR
-            | MODE_STEADY
-            | MODE_COVER
-            | MODE_HOLD_SETTLE
-            | MODE_ABOVE
-            | MODE_SMOOTH
-            | MODE_THIN
-            | MODE_OPEN
-            | MODE_ROOFS
-    );
+    assert_eq!(opaque[13], asked_bits);
     assert_eq!(opaque[..13], all[..13]);
     let off = Settings {
         gloss: Gloss {
@@ -1166,6 +1148,7 @@ fn constants_carry_the_reflections_words() {
         thin: false,
         open: false,
         roofs: false,
+        open_soft: false,
         ..asked
     };
     let none = words(&plain, &off, OPAQUE_LAYER);
@@ -1355,6 +1338,7 @@ fn host_structures_keep_the_fill_light_off() {
         open: true,
         split: true,
         roofs: true,
+        open_soft: true,
     };
     let built = asked.under(true);
     assert_eq!(built.amount, Amount::Off);

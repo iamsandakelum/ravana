@@ -24,7 +24,13 @@
 //! `RAVANA_AMBIENT_ROOFS` a ceiling counts from a tenth of a metre over the
 //! place, and so does a roof the picture shows from above that the way up
 //! comes out over, as a car's over the figures in it seen from behind the
-//! car, who otherwise kept the sky's whole light.
+//! car, who otherwise kept the sky's whole light. Where the way leaves the
+//! picture through its top, the memory of what the eye saw above decides;
+//! with `RAVANA_AMBIENT_OPEN_SOFT` it is read between its cells and by how
+//! sure they are, so the hold slopes smoothly across the screen where the
+//! first cell it was sure of, one for each column, cut the picture into
+//! light and dark bars from top to bottom, as under a bridge whose deck
+//! lies above the picture.
 //!
 //! The estimate begins from the light the visible surfaces send out, which
 //! the title keeps for its screen traces: the frame before is sampled in 64
@@ -326,6 +332,11 @@ static SPREAD_SPLIT: Flag = Flag::new("RAVANA_AMBIENT_SPREAD_SPLIT", Rule::OnUnl
 /// up and a roof the picture shows from above: `RAVANA_AMBIENT_ROOFS`, on
 /// unless 0.
 static ROOFS: Flag = Flag::new("RAVANA_AMBIENT_ROOFS", Rule::OnUnlessZero);
+
+/// Whether, where the way up from a place leaves the picture through its
+/// top, the memory's say on the sky that way is taken softly, between its
+/// cells and by how sure they are: `RAVANA_AMBIENT_OPEN_SOFT`, on unless 0.
+static OPEN_SOFT: Flag = Flag::new("RAVANA_AMBIENT_OPEN_SOFT", Rule::OnUnlessZero);
 
 /// The reflections' shading where `RAVANA_AMBIENT_SPECULAR_SHADE` gives
 /// none: a held way keeps a fifth of the stand-in, and the ways reach 2
@@ -869,6 +880,11 @@ pub struct Settings {
     /// metre up, and a roof the picture shows from above, as a car's over
     /// the figures in it.
     pub roofs: bool,
+    /// Whether, where the way up from a place leaves the picture through
+    /// its top, the memory's say on the sky that way is taken softly,
+    /// between its cells and by how sure they are, so the hold moves
+    /// smoothly across the screen and from frame to frame.
+    pub open_soft: bool,
 }
 
 impl Settings {
@@ -904,6 +920,7 @@ impl Settings {
             open: OPEN.on(),
             split: SPREAD_SPLIT.on(),
             roofs: ROOFS.on(),
+            open_soft: OPEN_SOFT.on(),
         }
         .under(
             crate::structures::on()

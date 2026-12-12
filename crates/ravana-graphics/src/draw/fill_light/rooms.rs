@@ -19,7 +19,10 @@
 //! room's light with no grain or blocks where that view read first left the
 //! floor the sky and the glass a mosaic, a floor with a window along the
 //! picture's top keeps no sky above, and wet ground keeps the sky it keeps
-//! from the depth's own view, whatever that view shows.
+//! from the depth's own view, whatever that view shows. The road under an
+//! overpass whose deck lies above the picture takes the memory's say on the
+//! sky above softly, with no bars from the top of the picture to its
+//! bottom.
 
 use std::ffi::c_void;
 use std::sync::PoisonError;
@@ -1079,6 +1082,7 @@ fn asking(gloss: Gloss) -> Settings {
         open: true,
         split: true,
         roofs: true,
+        open_soft: true,
     }
 }
 
@@ -2804,6 +2808,7 @@ fn the_passes_take_their_time_on_the_card() {
             open: false,
             split: false,
             roofs: false,
+            open_soft: false,
             ..asking(Gloss::UNSET)
         };
         let now = Settings {
@@ -3071,4 +3076,148 @@ fn a_flashing_light_leaves_the_wall_beside_it_steady() {
     println!("{told}");
     assert!(largest_step(&before) >= 1.0, "{told}");
     assert!(largest_step(&settled) <= 0.06, "{told}");
+}
+
+/// A road under an overpass in a city: sunlit ground sending out 1, a deck
+/// 6 to 6.6 metres up from 4 to 14 metres ahead and 30 metres either way on
+/// pillars 10 metres to each side, and 80 metres off a skyline of towers 40
+/// metres high and 8 wide with gaps of 8 between them, all sending out 0.1,
+/// under a sky of 2.
+fn overpass() -> Room {
+    let mut blocks = vec![
+        block([-80.0, -0.1, -40.0], [80.0, 0.0, 70.0], 1.0),
+        block([-30.0, 6.0, 4.0], [30.0, 6.6, 14.0], 0.1),
+        block([-10.4, 0.0, 8.6], [-9.6, 6.0, 9.4], 0.1),
+        block([9.6, 0.0, 8.6], [10.4, 6.0, 9.4], 0.1),
+    ];
+    for k in 0..10_u32 {
+        let x = 16.0f32.mul_add(whole(k), -76.0);
+        blocks.push(block([x, 0.0, 60.0], [x + 8.0, 40.0, 65.0], 0.1));
+    }
+    Room {
+        blocks,
+        sky: 2.0,
+        panes: Vec::new(),
+    }
+}
+
+/// The light the lift leaves on the road under the overpass's deck, over
+/// the sky's light the game's gather leaves there, in `light` seen by `eye`:
+/// at each fourth column, the grid's spacing, the mean of the rows that show
+/// the road from 12.3 to 13.7 metres ahead.
+fn road_row(light: &[[f32; 3]]) -> Vec<f32> {
+    let row = usize::try_from(PICTURE[0]).unwrap();
+    (0..row)
+        .step_by(4)
+        .map(|x| {
+            let total: f32 = (285..330_usize)
+                .map(|y| luminance(light[y * row + x]))
+                .sum();
+            total / 45.0 / 8.0
+        })
+        .collect()
+}
+
+/// The road under the overpass after a drive up to it, run with the soft
+/// memory or not as `soft` says: 16 frames in the open 20 metres before the
+/// bridge looking level at it and the skyline past it, so the memory learns
+/// the towers and the sky between them along the top of the picture; then a
+/// camera following 3 metres up under the deck, its deck above the
+/// picture's top, looking 10 degrees down, 2 frames, and the same turned
+/// half a degree for 1 more. The road's row in the first, as `road_row`
+/// gives it, and the light at points of the road 13 metres ahead, every 25
+/// centimetres from 3 metres left to 3 right, in both.
+fn under_the_deck(host: &Host, soft: bool) -> (Vec<f32>, [Vec<f32>; 2]) {
+    let room = overpass();
+    let passes = Passes::new(host).unwrap();
+    let settings = Settings {
+        open_soft: soft,
+        cover: false,
+        ..asking(Gloss::UNSET)
+    };
+    let before = Eye::new([0.0, 3.0, -20.0], 0.0, 0.0);
+    Seen::new(host, (&room, before), 1.0, 8.0).settle(host, &passes, &settings, 16);
+    let following = Eye::new([0.0, 3.0, 6.0], 0.0, 10.0);
+    let turned = Eye {
+        yaw: f32::to_radians(0.5),
+        ..following
+    };
+    let first = Seen::new(host, (&room, following), 1.0, 8.0).lifted(host, &passes, &settings, 2);
+    let second = Seen::new(host, (&room, turned), 1.0, 8.0).lifted(host, &passes, &settings, 1);
+    let points: Vec<[f32; 3]> = (0..25_u32)
+        .map(|k| [0.25f32.mul_add(whole(k), -3.0), 0.0, 13.0])
+        .collect();
+    let at = |light: &[[f32; 3]], eye: Eye| -> Vec<f32> {
+        points
+            .iter()
+            .map(|&point| around_point(light, (eye, PICTURE), point) / 8.0)
+            .collect()
+    };
+    (
+        road_row(&first),
+        [at(&first, following), at(&second, turned)],
+    )
+}
+
+/// The largest step between neighbours in `row`, and how many steps pass a
+/// tenth of the sky's light.
+fn steps_along(row: &[f32]) -> (f32, usize) {
+    let steps: Vec<f32> = row
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .collect();
+    (
+        steps.iter().copied().fold(0.0, f32::max),
+        steps.iter().filter(|&&step| step > 0.1).count(),
+    )
+}
+
+/// Under an overpass whose deck lies above the picture, the road takes no
+/// bars: where the way up from a place leaves the picture's top the memory
+/// of what the eye saw above decides, and the first cell it was sure of
+/// along each column, a tower or the sky between two along the skyline seen
+/// on the way in, decided the whole column, so the hold cut the road into
+/// bars from the top of the picture to its bottom, held at 0.35 of the sky's
+/// light under a tower's cell and left at all of it under a gap's, the
+/// light stepping by up to 0.216 between neighbouring columns of the grid
+/// and past a tenth at 18 steps on the card, and moving at points of the
+/// road by up to 0.233 as the camera turned half a degree. Read softly,
+/// between cells and over half the picture's width, the road's light slopes
+/// from 0.77 at the sides to 0.63 in the middle, stepping by at most 0.05
+/// between neighbouring columns (0.007) and moving by at most 0.05 with the
+/// turn (0.004).
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "the road's steps are the test's record"
+)]
+fn the_road_under_a_deck_takes_no_bars() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let (row, [still, turned]) = under_the_deck(host, true);
+    let (row_before, [still_before, turned_before]) = under_the_deck(host, false);
+    let moved = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max)
+    };
+    let least = |row: &[f32]| row.iter().copied().fold(f32::INFINITY, f32::min);
+    let most = |row: &[f32]| row.iter().copied().fold(0.0, f32::max);
+    let (step, past) = steps_along(&row);
+    let (step_before, past_before) = steps_along(&row_before);
+    let turn = moved(&still, &turned);
+    let turn_before = moved(&still_before, &turned_before);
+    let told = format!(
+        "over the sky's light, soft: largest step {step:.3}, {past} past a tenth, least {:.3}, most {:.3}, turn {turn:.3}; before: largest step {step_before:.3}, {past_before} past a tenth, least {:.3}, most {:.3}, turn {turn_before:.3}",
+        least(&row),
+        most(&row),
+        least(&row_before),
+        most(&row_before)
+    );
+    println!("{told}");
+    assert!(step <= 0.05 && past == 0, "{told}");
+    assert!(turn <= 0.05, "{told}");
+    assert!(past_before >= 4 && turn_before >= 0.1, "{told}");
 }
