@@ -145,6 +145,7 @@ fn output_of(made: &HostProgram) -> LowerOutput {
         user_data: made.user_words.clone(),
         samplers: made.sampler_words.clone(),
         structures: made.structures.clone(),
+        listed: Vec::new(),
     }
 }
 

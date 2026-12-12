@@ -113,6 +113,20 @@ pub(super) struct DataJoin {
     pub(super) bit: bool,
 }
 
+/// The descriptors of a program's tables, by root slot and number, read
+/// through their lists by address where the list's word says so, and
+/// those read through their list's word as a view elsewhere, which the
+/// host must then give as views.
+#[derive(Debug, Default)]
+pub(super) struct ListedReads {
+    /// Those read by address where the list's word says so.
+    pub(super) given: BTreeSet<(u8, u32)>,
+    /// Those read as a view other than beside a read by address.
+    pub(super) viewed: BTreeSet<(u8, u32)>,
+    /// Whether the view being made is the view arm of a read by address.
+    pub(super) arm: bool,
+}
+
 /// One attempt's state.
 #[derive(Debug)]
 pub(super) struct Attempt<'a> {
@@ -197,6 +211,9 @@ pub(super) struct Attempt<'a> {
     /// descriptor load and dword, and the resource properties or, for a
     /// stride word, the stride table's slot.
     pub(super) heap_handles: FastMap<(Block, Site, u32, [u32; 2]), dxil::Value>,
+    /// The descriptors of its tables read by address where their list's
+    /// word says so, and those read as views elsewhere.
+    pub(super) listed: ListedReads,
     /// The heap slots, handles and table limits made once in the entry
     /// block.
     pub(super) early: Early,
@@ -390,10 +407,9 @@ impl<'a> Attempt<'a> {
         let shape = shape(native, input).map_err(refused)?;
         let mesh = shape.mesh();
         let mut out = Builder::new(shape, input.host.null_slot).with_heaps(amd_heaps(input));
-        let prepared = input.prepared;
-        let ir = &prepared.program;
+        let ir = &input.prepared.program;
         let defs = ir.defs();
-        let host_mask_reads = host_mask_reads(native.stage, ir, &prepared.lanes, &defs);
+        let host_mask_reads = host_mask_reads(native.stage, ir, &input.prepared.lanes, &defs);
         let group = match &native.io {
             StageIo::Compute(dispatch) => Some(dispatch.threads),
             _ => mesh.map(|outputs| outputs.threads),
@@ -406,9 +422,9 @@ impl<'a> Attempt<'a> {
         Ok(Self {
             native,
             ir,
-            lanes: &prepared.lanes,
-            trace: &prepared.trace,
-            io: &prepared.io,
+            lanes: &input.prepared.lanes,
+            trace: &input.prepared.trace,
+            io: &input.prepared.io,
             switches: input.switches,
             host: input.host,
             program: input.program,
@@ -416,7 +432,7 @@ impl<'a> Attempt<'a> {
             kind: out.kind(),
             current: out.entry,
             site: Site { block: 0, op: 0 },
-            descriptors: descriptor_places(&prepared.trace),
+            descriptors: descriptor_places(&input.prepared.trace),
             out,
             spilled: user_table::has_table(native),
             console_lanes: laid.console_lanes,
@@ -435,7 +451,7 @@ impl<'a> Attempt<'a> {
             output_halves,
             primitive_halves,
             half_rows: half_rows(&native.io, input.signatures),
-            per_vertex: per_vertex_rows(&prepared.io),
+            per_vertex: per_vertex_rows(&input.prepared.io),
             coherent: Vec::new(),
             choices: Vec::new(),
             folded: None,
@@ -476,6 +492,7 @@ impl<'a> Attempt<'a> {
             abort: None,
             code_table: None,
             heap_handles: FastMap::default(),
+            listed: ListedReads::default(),
             early: Early::default(),
             ballots: FastMap::default(),
             some_lane_refusals: FastMap::default(),
@@ -538,10 +555,17 @@ impl<'a> Attempt<'a> {
             self.user_data
                 .retain(|index, word| word.kind != WordKind::Table || live.contains(index));
         }
+        let listed = self
+            .listed
+            .given
+            .difference(&self.listed.viewed)
+            .copied()
+            .collect();
         let output = LowerOutput {
             user_data: self.user_data.into_values().collect(),
             samplers: self.sampler_slots.iter().map(|&(words, _)| words).collect(),
             structures,
+            listed,
             finished: self.out.finish(self.switches.optimisation.passes()),
         };
         (Ok(output), self.needs)

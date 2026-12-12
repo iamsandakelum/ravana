@@ -108,6 +108,7 @@ pub fn mask_stage(row: u32) -> HostProgram {
         views: Vec::new(),
         structures: Vec::new(),
         lift: None,
+        listed: Vec::new(),
     }
 }
 

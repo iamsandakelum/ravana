@@ -17,13 +17,14 @@
 //! keeps the place each list was made for, by the table's records, so the
 //! parts line can count lists made again for the same records at another
 //! place. With `RAVANA_LISTS_BY_ADDRESS`, on unless 0, a program translated
-//! for it reads the constant buffers its tables hold whose bytes the fed
-//! heap holds from title memory by address: such an entry's word carries
-//! `ravana_programs::emit::binding::LISTED_BY_ADDRESS` and names three
-//! words after the table's, the buffer's address and bytes, no view is
-//! staged for it, and the memory of those made into lists is handed to the
-//! call's readying of title memory by address, which gives its pages their
-//! places; a constant buffer elsewhere keeps its view.
+//! for it reads the buffers its tables hold that its translation names,
+//! constant buffers and buffers read raw or as structures, from title
+//! memory by address where their bytes lie in the fed heap: such an entry's
+//! word carries `ravana_programs::emit::binding::LISTED_BY_ADDRESS` and
+//! names three words after the table's, the buffer's address and bytes, no
+//! view is staged for it, and the memory of those made into lists is handed
+//! to the call's readying of title memory by address until the directory
+//! has placed the fed heap; a buffer elsewhere keeps its view.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -61,23 +62,23 @@ static BY_RECORDS: Flag = Flag::new("RAVANA_LISTS_BY_RECORDS", Rule::OnUnlessZer
 )]
 static BY_RECORDS_CHECK: Flag = Flag::new("RAVANA_LISTS_BY_RECORDS_CHECK", Rule::OnlyIfOne);
 
-/// Whether programs read the constant buffers their tables' lists give
-/// from title memory by address: `RAVANA_LISTS_BY_ADDRESS`, on unless 0.
+/// Whether programs read the buffers their tables' lists give from title
+/// memory by address: `RAVANA_LISTS_BY_ADDRESS`, on unless 0.
 static BY_ADDRESS: Flag = Flag::new("RAVANA_LISTS_BY_ADDRESS", Rule::OnUnlessZero);
 
-/// The most ranges of constant buffers given by address kept for a call's
+/// The most ranges of buffers given by address kept for a call's
 /// readying; past it the oldest are let go, as no stage read them.
 const BY_ADDRESS_KEPT: usize = 1024;
 
-/// Whether programs are translated to read the constant buffers their
-/// tables' lists give from title memory by address,
+/// Whether programs are translated to read the buffers their tables'
+/// lists give from title memory by address,
 /// `RAVANA_LISTS_BY_ADDRESS`, on unless 0.
 pub fn by_address() -> bool {
     BY_ADDRESS.on()
 }
 
 /// Whether the fed heap holds the `bytes` of title memory at `address`, so
-/// a list gives a constant buffer there by address: the feed keeps it up to
+/// a list gives a buffer there by address: the feed keeps it up to
 /// date on the card, in one copy the memory directory places once. In a
 /// test only as the test on the thread says.
 pub fn fed(address: u64, bytes: u64) -> bool {
@@ -95,7 +96,7 @@ thread_local! {
     /// The tables read through lists on this test thread by how they were
     /// had, by [`Had`].
     pub(crate) static COUNTED_TESTED: Cell<[u64; HADS]> = const { Cell::new([0; HADS]) };
-    /// Whether [`fed`] takes every constant buffer as the fed heap's on
+    /// Whether [`fed`] takes every buffer as the fed heap's on
     /// this test thread.
     pub(crate) static FED_TESTED: Cell<bool> = const { Cell::new(false) };
 }
@@ -278,7 +279,7 @@ pub struct Listed {
     /// and bytes, each slot of the list's own a table's list names was made
     /// for, by slot, for the check to tell two such slots apart by.
     constants: HashMap<u32, (u64, u32), BuildHasherDefault<Spread>>,
-    /// The title memory, address and bytes, of the constant buffers lists
+    /// The title memory, address and bytes, of the buffers lists
     /// made since the call's readying took them give by address.
     by_address: Vec<(u64, u64)>,
 }

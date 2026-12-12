@@ -147,7 +147,7 @@ fn plan_of(kinds: &[ResourceKind]) -> SlotPlan {
             .collect(),
         views: Vec::new(),
         descriptors: numbers.zip(0..).collect(),
-        by_address: false,
+        given: Vec::new(),
     }
 }
 
@@ -352,7 +352,7 @@ fn constant_buffers_are_given_by_address_in_lists() {
         ResourceKind::Srv,
     ];
     let by_address = SlotPlan {
-        by_address: true,
+        given: vec![1, 2],
         ..plan_of(&kinds)
     };
     let through_views = plan_of(&kinds);
@@ -1101,7 +1101,7 @@ fn plan_reading(read: &[u32]) -> SlotPlan {
             .collect(),
         views: Vec::new(),
         descriptors: read.iter().copied().zip(0..).collect(),
-        by_address: false,
+        given: Vec::new(),
     }
 }
 

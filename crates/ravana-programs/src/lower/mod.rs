@@ -250,6 +250,11 @@ pub struct LowerOutput {
     pub samplers: Vec<[u32; 4]>,
     /// The structure views its ray queries trace, by register.
     pub structures: Vec<StructureView>,
+    /// The descriptors of its tables, by root slot and number, it reads
+    /// from title memory by address where their list's word says so
+    /// ([`HostFacts::lists_by_address`]), every read of each through its
+    /// list able to.
+    pub listed: Vec<(u8, u32)>,
 }
 
 /// Why a program cannot be lowered.

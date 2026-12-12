@@ -30,12 +30,12 @@ pub const TABLE_STRIDES_SLOT: u32 = 252;
 /// the place its [`HostWord::TableList`] word gives in steps of 32.
 pub const LISTS_SLOT: u32 = 247;
 
-/// The bit of a table list's word for a constant buffer the host gives by
-/// address (`HostFacts::constants_by_address`): the bits below it are the
-/// dwords from the word's own place to three dwords of the lists, the
-/// buffer's address, low then high, and its bytes, which the program reads
-/// from title memory through the memory directory. A constant buffer's
-/// word without it is the heap slot of its view, as any entry's is.
+/// The bit of a table list's word for a buffer the host gives by address
+/// (`HostFacts::lists_by_address`): the bits below it are the dwords from
+/// the word's own place to three dwords of the lists, the buffer's address,
+/// low then high, and its bytes, which the program reads from title memory
+/// through the memory directory. A word without it is the heap slot of the
+/// entry's view, as any entry's is.
 pub const LISTED_BY_ADDRESS: u32 = 1 << 31;
 
 /// The root SRV register, in the root views' space, of the host top level

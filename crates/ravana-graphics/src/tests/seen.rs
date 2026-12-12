@@ -120,7 +120,7 @@ fn plan() -> SlotPlan {
         }],
         views: Vec::new(),
         descriptors: vec![(0, 0)],
-        by_address: false,
+        given: Vec::new(),
     }
 }
 

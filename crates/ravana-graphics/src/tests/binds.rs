@@ -489,6 +489,7 @@ pub(super) fn pipeline(host: &Host, read: [bool; 3], lists: bool) -> HostPipelin
         views: Vec::new(),
         structures: Vec::new(),
         lift: None,
+        listed: Vec::new(),
     };
     let plan = TablePlan::of(&resources, &program.views);
     let stage = StageBinding {
@@ -502,7 +503,6 @@ pub(super) fn pipeline(host: &Host, read: [bool; 3], lists: bool) -> HostPipelin
             },
             group: [64, 1, 1],
             resources,
-            constants_by_address: false,
         }),
         roots: StageRoots {
             user: Some((0, 8)),

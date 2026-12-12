@@ -540,6 +540,7 @@ mod tests {
             views: Vec::new(),
             structures: Vec::new(),
             lift: None,
+            listed: Vec::new(),
         }
     }
 

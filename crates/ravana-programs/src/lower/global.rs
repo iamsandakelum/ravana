@@ -450,12 +450,11 @@ impl Attempt<'_> {
         self.dwords_at(address, 0, count)
     }
 
-    /// The `count` dwords from `byte` on of the constant buffer of title
-    /// memory at `[low, high]` of `bytes` bytes, as
-    /// [`Attempt::listed_constant`] gives it, through the memory directory,
-    /// each dword at or past its bytes 0, as the console reads past a
-    /// buffer's records.
-    pub(super) fn constant_by_address(
+    /// The `count` dwords from `byte` on of the buffer of title memory at
+    /// `[low, high]` of `bytes` bytes, as [`Attempt::listed_dwords`] gives
+    /// it, through the memory directory, each dword at or past its bytes 0,
+    /// as the console reads past a buffer's records.
+    pub(super) fn listed_by_address_dwords(
         &mut self,
         [low, high, bytes]: [dxil::Value; 3],
         byte: dxil::Value,

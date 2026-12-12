@@ -157,7 +157,7 @@ pub fn takes(host: &HostFacts, short: &str) -> bool {
 /// the program of short hash `short`, at any stage: such a program is
 /// translated to read its tables' constant buffers through views, as the
 /// replacements were written against, where the rest read them by address
-/// (`HostFacts::constants_by_address`).
+/// (`HostFacts::lists_by_address`).
 pub fn built_in_for(host: &HostFacts, short: &str) -> bool {
     takes(host, short) && BUILT_IN.iter().any(|&(named, ..)| named == short)
 }
@@ -236,13 +236,15 @@ pub fn other_interface(program: &HostProgram, replacement: &Replacement) -> Opti
 }
 
 /// The translation `program` with `replacement`'s code in place of its
-/// own, which no form of the translation's is then said of.
+/// own, which no form of the translation's is then said of, and no table
+/// entry read by address, as a replacement reads views.
 pub fn swapped(mut program: HostProgram, replacement: &Replacement) -> HostProgram {
     program
         .finished
         .container
         .clone_from(&replacement.container);
     program.finished.inexact.clear();
+    program.listed.clear();
     program
 }
 

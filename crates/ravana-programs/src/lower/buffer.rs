@@ -179,6 +179,9 @@ impl<'a> Attempt<'a> {
         if let Some(narrow) = narrow {
             return self.narrow_access(op, &memory, source, narrow, unordered);
         }
+        if !store && self.listed_load_words(op, &memory, source, count)? {
+            return Ok(());
+        }
         let (handle, at) = self.raw_place(op, &memory, source, unordered)?;
         let data = memory.data.ok_or(name)?;
         if store {
@@ -200,6 +203,54 @@ impl<'a> Attempt<'a> {
             self.write_vgpr(op, Register::vector(register), word, guard);
         }
         Ok(())
+    }
+
+    /// Lowers the raw load of `count` dwords `op`, whose memory fields are
+    /// `memory`, through a shader-resource view the table's list may give
+    /// by address ([`Attempt::listed_dwords`]), at the byte its offset and
+    /// any index, of elements of one byte or a whole number of dwords, give,
+    /// each written under the guard. Whether it was lowered so; not for any
+    /// other view, or an index into elements of another size.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the address, the view, the data or the guard cannot be
+    /// had.
+    fn listed_load_words(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        source: &'a Source,
+        count: u8,
+    ) -> Result<bool, &'static str> {
+        if !self.listed_of(source, ResourceKind::Srv) {
+            return Ok(false);
+        }
+        let stride = self.used(source).map_or(0, |binding| binding.stride);
+        let (index, offset) = self.address(op, memory)?;
+        let byte = match index {
+            None => offset,
+            Some(index) if stride == 1 => Some(self.plus(offset, index)),
+            Some(index) if stride >= 4 && stride.is_multiple_of(4) => {
+                let stride = self.int(stride);
+                let bytes = self.binary(Binary::Mul, index, stride);
+                Some(self.plus(offset, bytes))
+            }
+            Some(_) => return Ok(false),
+        };
+        let byte = byte.unwrap_or_else(|| self.int(0));
+        let name = op.machine.name();
+        let Some(Field::Vector { register, .. }) = memory.data else {
+            return Err(name);
+        };
+        let guard = self.guard()?;
+        let Some(words) = self.listed_dwords(source, ResourceKind::Srv, byte, count)? else {
+            return Ok(false);
+        };
+        for (register, word) in (u16::from(register)..).zip(words) {
+            self.write_vgpr(op, Register::vector(register), word, guard);
+        }
+        Ok(true)
     }
 
     /// The view and place a raw access `op`, whose memory fields are
@@ -612,7 +663,7 @@ impl<'a> Attempt<'a> {
     /// Lowers the buffer access `op`, whose memory fields are `memory`, as
     /// a load of `count` dwords from the rows of the constant buffer
     /// `source` names, at the byte the index in rows and offset `at` give,
-    /// each written under the guard: as [`Attempt::listed_constant_dwords`]
+    /// each written under the guard: as [`Attempt::listed_dwords`]
     /// reads it where the table's list may give the buffer by address; else
     /// through its view, with constant rows each row the dwords lie in read
     /// once.
@@ -629,7 +680,7 @@ impl<'a> Attempt<'a> {
         count: u8,
     ) -> Result<(), &'static str> {
         let name = op.machine.name();
-        let listed = self.listed_constant_entry(source);
+        let listed = self.listed_of(source, ResourceKind::Cbv);
         let resource = if listed {
             None
         } else {
@@ -649,7 +700,7 @@ impl<'a> Attempt<'a> {
             return Err(name);
         };
         let guard = self.guard()?;
-        if listed && let Some(words) = self.listed_constant_dwords(source, byte, count)? {
+        if listed && let Some(words) = self.listed_dwords(source, ResourceKind::Cbv, byte, count)? {
             for (word, register) in words.into_iter().zip(u16::from(register)..) {
                 self.write_vgpr(op, Register::vector(register), word, guard);
             }
