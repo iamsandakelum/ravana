@@ -430,6 +430,7 @@ fn after_passes(
         thin: true,
         open,
         split: true,
+        roofs: true,
     };
     let (_allocator, list) = open_list(host);
     unsafe { list.SetDescriptorHeaps(&[Some(heap.clone())]) };

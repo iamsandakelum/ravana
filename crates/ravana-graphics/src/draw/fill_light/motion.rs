@@ -11,8 +11,10 @@
 //! where the lift after the stand-in left bands; a still camera under the
 //! game's jitter keeps the light at each point of the room from frame to
 //! frame; a thin post before a far wall takes the light around it, where
-//! it kept the game's black; and under a canopy the game's light is held
-//! while the open street keeps it.
+//! it kept the game's black; under a canopy the game's light is held
+//! while the open street keeps it; and the figures in a car seen from
+//! behind it are held under its roof while the ground beside it keeps the
+//! sky's light.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -206,6 +208,7 @@ fn settings_for(way: Way) -> Settings {
         thin: true,
         open: true,
         split: true,
+        roofs: true,
     };
     match way {
         Way::Gather => launcher,
@@ -215,6 +218,7 @@ fn settings_for(way: Way) -> Settings {
             thin: false,
             open: false,
             split: false,
+            roofs: false,
             ..launcher
         },
     }
@@ -1118,4 +1122,114 @@ fn the_back_map_finds_each_point() {
         found[usize::from(!same)] += 1;
     }
     assert!(found[0] >= 99 * found[1], "{found:?}");
+}
+
+/// A car on open ground: a floor 0.3 to 0.4 metres up, doors to 0.95
+/// metres 1.7 apart, a bonnet and a boot, a roof 1.38 to 1.45 metres up
+/// from 1.05 metres behind the front seats' middle to 0.65 before it on
+/// three pillars a side, two seats, and in them a passenger and, as `driver`
+/// says, a driver, each a torso and a head whose top stands 8 centimetres
+/// under the roof; the ground sending out 1, the car 0.1, the figures 0.15
+/// and the sky 2.
+pub(super) fn car(driver: bool) -> Room {
+    let mut blocks = vec![
+        block([-40.0, -0.1, -20.0], [40.0, 0.0, 60.0], 1.0),
+        block([-0.85, 0.30, -2.2], [0.85, 0.40, 2.2], 0.1),
+        block([-0.85, 0.40, -1.2], [-0.78, 0.95, 1.0], 0.1),
+        block([0.78, 0.40, -1.2], [0.85, 0.95, 1.0], 0.1),
+        block([-0.85, 0.40, 1.0], [0.85, 0.95, 2.2], 0.1),
+        block([-0.85, 0.40, -2.2], [0.85, 0.95, -1.2], 0.1),
+        block([-0.85, 1.38, -1.05], [0.85, 1.45, 0.65], 0.1),
+    ];
+    for x in [-0.85_f32, 0.77] {
+        for (near, far) in [(0.6_f32, 0.72), (-0.45, -0.37), (-1.1, -0.98)] {
+            blocks.push(block([x, 0.95, near], [x + 0.08, 1.38, far], 0.1));
+        }
+    }
+    for side in [-1.0_f32, 1.0] {
+        let span = |a: f32, b: f32| ((side * a).min(side * b), (side * a).max(side * b));
+        let (seat_low, seat_high) = span(0.6, 0.15);
+        blocks.push(block([seat_low, 0.4, -0.35], [seat_high, 1.15, -0.2], 0.1));
+        if side < 0.0 && !driver {
+            continue;
+        }
+        let (torso_low, torso_high) = span(0.56, 0.20);
+        blocks.push(block(
+            [torso_low, 0.55, -0.2],
+            [torso_high, 1.02, 0.05],
+            0.15,
+        ));
+        let (head_low, head_high) = span(0.46, 0.30);
+        blocks.push(block(
+            [head_low, 1.05, -0.15],
+            [head_high, 1.30, 0.05],
+            0.15,
+        ));
+    }
+    Room {
+        blocks,
+        sky: 2.0,
+        panes: Vec::new(),
+    }
+}
+
+/// The light of the car's figures and of the open ground beside it, over
+/// the sky's light, after 20 frames under the game's jitter seen by a camera
+/// following 6 metres behind and 2.3 up, looking 10 degrees down through the
+/// rear window under the roof's edge, the game's gather leaving the sky's
+/// light, 8, everywhere as with ray tracing off, run with `roofs`: the back
+/// of the driver's head, the passenger's shoulders and the ground, each the
+/// mean of the 3 by 3 texels where the last frame shows it.
+fn figures_lit(host: &Host, roofs: bool) -> [f32; 3] {
+    let room = car(true);
+    let following = Eye::new([0.0, 2.3, -6.0], 0.0, 10.0);
+    let frames: Vec<Frame> = (0..WARM)
+        .map(|number| {
+            let eye = Eye {
+                jitter: jitter(number),
+                ..following
+            };
+            Frame::drawn(&room, eye)
+        })
+        .collect();
+    let settings = Settings {
+        roofs,
+        ..settings_for(Way::Gather)
+    };
+    let light = resolved(host, &frames, (Way::Gather, &settings), (8.0, 1));
+    let last = &frames[frames.len() - 1];
+    [[-0.38, 1.12, -0.15], [0.38, 0.98, -0.2], [1.5, 0.0, 0.0]]
+        .map(|point| around(&light[0], last, point) / 8.0)
+}
+
+/// The figures in a car take the light of a covered place with ray tracing
+/// off: seen by a camera following the car, the game's gather leaving the
+/// sky's light everywhere, the back of the driver's head and the
+/// passenger's shoulders keep at most half of it with roofs (0.283 and
+/// 0.276 on the card), held under the estimate as under any ceiling, where
+/// without them the roof, which the picture shows only from above, held
+/// nothing over them and they kept the sky's whole light (1.000), as bright
+/// as the open ground; the open ground beside the car keeps the sky's light
+/// either way.
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "the figures' light is the test's record"
+)]
+fn figures_in_a_car_are_held_under_its_roof() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let [head, shoulders, ground] = figures_lit(host, true);
+    let [head_before, shoulders_before, ground_before] = figures_lit(host, false);
+    println!(
+        "over the sky's light, head, shoulders and ground: roofs {head:.3}, {shoulders:.3}, {ground:.3}; before {head_before:.3}, {shoulders_before:.3}, {ground_before:.3}"
+    );
+    assert!(head <= 0.5 && shoulders <= 0.5, "{head} {shoulders}");
+    assert!(ground >= 0.95, "the ground: {ground}");
+    assert!(
+        head_before >= 0.95 && shoulders_before >= 0.95,
+        "{head_before} {shoulders_before}"
+    );
+    assert!(ground_before >= 0.95, "the ground before: {ground_before}");
 }

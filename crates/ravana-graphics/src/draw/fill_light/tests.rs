@@ -17,9 +17,9 @@ use super::find::{
 use super::passes::{
     GAME_LENS, GRID_BYTES, KEPT_FRAMES, KeptDepths, Lens, MODE_ABOVE, MODE_ALPHA, MODE_CAMERA,
     MODE_CONES, MODE_COVER, MODE_FAR, MODE_HELD, MODE_HOLD_SETTLE, MODE_KEPT, MODE_OPEN,
-    MODE_ORIGIN, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, MODE_SMOOTH, MODE_STEADY, MODE_THIN,
-    Passes, Rays, Step, TILE_BYTES, constants, kept_bytes, lens_from, rows_half_height, steps,
-    trimmed,
+    MODE_ORIGIN, MODE_ROOFS, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, MODE_SMOOTH, MODE_STEADY,
+    MODE_THIN, Passes, Rays, Step, TILE_BYTES, constants, kept_bytes, lens_from, rows_half_height,
+    steps, trimmed,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
@@ -78,6 +78,7 @@ fn asking(amount: Amount, reflected: Option<Reflected>) -> Settings {
         thin: true,
         open: true,
         split: true,
+        roofs: true,
     }
 }
 
@@ -1118,6 +1119,7 @@ fn constants_carry_the_reflections_words() {
             | MODE_SMOOTH
             | MODE_THIN
             | MODE_OPEN
+            | MODE_ROOFS
     );
     assert_eq!(
         all[14..]
@@ -1143,6 +1145,7 @@ fn constants_carry_the_reflections_words() {
             | MODE_SMOOTH
             | MODE_THIN
             | MODE_OPEN
+            | MODE_ROOFS
     );
     assert_eq!(opaque[..13], all[..13]);
     let off = Settings {
@@ -1162,6 +1165,7 @@ fn constants_carry_the_reflections_words() {
         smooth: false,
         thin: false,
         open: false,
+        roofs: false,
         ..asked
     };
     let none = words(&plain, &off, OPAQUE_LAYER);
@@ -1350,6 +1354,7 @@ fn host_structures_keep_the_fill_light_off() {
         thin: true,
         open: true,
         split: true,
+        roofs: true,
     };
     let built = asked.under(true);
     assert_eq!(built.amount, Amount::Off);
