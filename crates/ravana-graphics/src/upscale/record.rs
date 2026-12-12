@@ -431,8 +431,10 @@ unsafe fn record_at(this: *mut std::ffi::c_void, work: impl FnOnce(&Host, &mut H
 /// DLSS in place of the game's upscaling `request`, recorded at that place
 /// of its list, with `RAVANA_THIN` once the list's calls before it are, a
 /// failure to record said and counted then, the output keeping what it
-/// had and the list's own state set again once DLSS touched it;
-/// [`Outcome::Refused`] with the reason when the list does not take it.
+/// had and the list's own state set again once DLSS touched it; the frame
+/// being made is the one as the game asks, as a later present may have
+/// come by the time the list is recorded. [`Outcome::Refused`] with the
+/// reason when the list does not take it.
 pub fn take(request: &Request) -> Outcome {
     if library::dlss().is_none() {
         return Outcome::Refused("DLSS is not ready on the device");
@@ -441,8 +443,9 @@ pub fn take(request: &Request) -> Outcome {
         return Outcome::Refused(why);
     }
     let asked = *request;
+    let number = crate::queue::presents() + 1;
     let placed = at_place(request.list, move |host, list| {
-        let evaluated = evaluate(host, list, &asked);
+        let evaluated = evaluate(host, list, (&asked, number));
         list.hand_back();
         match evaluated {
             Ok(()) => {
@@ -559,14 +562,38 @@ fn made_finite(host: &Host, list: &mut HostList, textures: &Readied, view: &View
     super::finite::textures(host, list, inputs, far)
 }
 
+/// The colour, depth and motion vectors DLSS reads of `textures`, each the
+/// texture and the state it is told: Ravana's finite copy in `own` where it
+/// holds one, else the game's.
+fn read_by_upscaler<'a>(
+    textures: &'a Readied,
+    own: &'a Finite,
+) -> [super::sky_probe::Input<'a>; super::finite::INPUTS] {
+    std::array::from_fn(|place| {
+        own[place]
+            .as_ref()
+            .map(|(texture, state)| (texture, *state))
+            .or_else(|| {
+                textures[FINITE_INPUTS[place]]
+                    .as_ref()
+                    .map(|(copy, state)| (copy.texture(), *state))
+            })
+    })
+}
+
 /// Records DLSS for `request` into `list` on `host`, spec 09 3.24: its
 /// jitter, motion scale and exposure made finite, [`super::finite`], the
 /// textures readied in the order colour, depth, motion vectors, exposure,
 /// reactive mask, output, then the mode, options and constants, the
-/// colour, depth and motion vectors copied finite, the tags, and the
-/// evaluation, which NIS's sharpening follows when it is asked,
+/// colour, depth and motion vectors copied finite, their sky read for the
+/// sky watch for the game's frame `number`, [`super::sky_probe`], the tags,
+/// and the evaluation, which NIS's sharpening follows when it is asked,
 /// [`super::sharpen`].
-fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), Failure> {
+fn evaluate(
+    host: &Host,
+    list: &mut HostList,
+    (request, number): (&Request, u64),
+) -> Result<(), Failure> {
     let (Some(library), Some(dlss)) = (library::library(), library::dlss()) else {
         return Err("Streamline is not ready".into());
     };
@@ -617,6 +644,12 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
         list.time_work(host, crate::output::card_times::Program::Own("dlss"));
     }
     let own = made_finite(host, list, &textures, &view);
+    super::sky_probe::record(
+        host,
+        list.list(),
+        read_by_upscaler(&textures, &own),
+        (&view, number),
+    );
     run_tagged(library, list, token, &viewport, (&textures, &own), &view)?;
     if let Some((output, state)) = &textures[OUTPUT] {
         super::sharpen::after_dlss(host, list, output, *state, view.flags & plan::HDR != 0);

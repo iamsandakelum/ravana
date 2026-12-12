@@ -43,6 +43,7 @@ pub mod plan;
 pub mod record;
 pub mod scale;
 pub mod sharpen;
+pub(crate) mod sky_probe;
 
 #[cfg(test)]
 mod tests;

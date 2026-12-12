@@ -13,19 +13,19 @@
 //! The first such frame in a minute, at most three a session, has the
 //! frame after next kept whole, as `RAVANA_CAPTURE_TARGETS` keeps one:
 //! its picture, every texture it draws with the NaNs and infinities each
-//! holds, and its calls, in the logs folder. Where the game's upscale call
-//! names its depth, as it does while DLSS or FSR answers it, a second group
-//! reads the depth at the same 64 by 36 points: the sky is the points whose
-//! depth is exactly 0, the pixels the game's sky pass fills, and each frame
-//! keeps the sky's share of the points and its light on average. A frame
-//! whose sky keeps a fifth of its light or less while its share holds,
-//! after three frames that showed it lit, is told and kept whole as the
-//! sky's fall, whatever the light of the rest; each such fall within a
-//! minute of the one before raises the frames the session keeps for them,
-//! up to ten. Every warning names the calls dropped by why since the frame
-//! before. It is a tool for chasing such a frame, off by default: in play
-//! what it caught were the game's own black screens, and each frame it
-//! keeps stalls.
+//! holds, and its calls, in the logs folder. It is a tool for chasing such
+//! a frame, off by default: in play what it caught were the game's own
+//! black screens, and each frame it keeps stalls.
+//!
+//! The sky is watched apart, `RAVANA_SKY_WATCH`, on unless 0
+//! ([`super::sky_watch`]): where the game's upscale call names its depth,
+//! as it does while DLSS or FSR answers it, a second group reads the depth
+//! within the render's extent at the same 64 by 36 points, every present
+//! whatever `RAVANA_FRAME_WATCH` says: the sky is the points whose depth is
+//! exactly 0, the pixels the game's sky pass fills, and each band keeps
+//! its sky points, their light and the light of the others. With the
+//! frame watch off, a present whose depth was not named is not measured
+//! and the bands are left out.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -46,6 +46,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::draw::transition;
+use super::sky_watch::Side;
 use crate::host::Host;
 use crate::list::barrier::laid;
 use crate::list::barrier::scopes::TitleTexture;
@@ -53,10 +54,16 @@ use crate::memory::factory::{self, Buffer, Kind};
 use crate::resource::copies::{self, Ask, PcTexture};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Whether presented frames are watched: `RAVANA_FRAME_WATCH`, only with 1.
 static WATCH: Flag = Flag::new("RAVANA_FRAME_WATCH", Rule::OnlyIfOne);
+
+/// Whether presents are measured at all: for the frame watch, or for the
+/// sky watch.
+fn measuring() -> bool {
+    WATCH.on() || super::sky_watch::on()
+}
 
 /// Columns of pixels measured across the picture.
 pub(crate) const COLUMNS: u32 = 64;
@@ -84,8 +91,11 @@ const CEILING: f32 = 64.0;
 /// the sky's from [`SKY_AT`].
 const ENTRY_BYTES: u32 = 256;
 
-/// Where the sky's measures lie within a present's: eight bytes a band.
+/// Where the sky's measures lie within a present's: twelve bytes a band.
 const SKY_AT: u32 = 128;
+
+/// Words of the sky's measures of a present: three a band.
+const SKY_WORDS: usize = BANDS * 3;
 
 /// The calls dropped are told by these many whys.
 const DROPS: usize = crate::draw::drops::SPOKEN.len();
@@ -193,10 +203,11 @@ fn program() -> Result<&'static [u8], String> {
 
 /// The sky's program: each thread reads the depth at the same six points
 /// down one column of a band as the measuring program reads the picture,
-/// the depth's size given apart; a point whose depth is exactly 0 is the
-/// sky's, and its pixel's light, finite, is added to the sky's; the band's
-/// 64 threads add theirs up in shared memory and the first of each band
-/// stores the band's sky points and their light.
+/// within the depth's extent given apart; a point whose depth is exactly 0
+/// is the sky's, and its pixel's light, finite, is added to the sky's, any
+/// other's to the rest's; the band's 64 threads add theirs up in shared
+/// memory and the first of each band stores the band's sky points, their
+/// light and the rest's.
 const SKY_SOURCE: &str = r#"
 #define ROOT "RootConstants(num32BitConstants = 8, b0), DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), UAV(u0)"
 cbuffer Shape : register(b0) { uint width; uint height; uint at; uint depth_width; uint depth_height; uint unused0; uint unused1; uint unused2; };
@@ -204,12 +215,14 @@ Texture2D<float4> picture : register(t0);
 Texture2D<float> depth : register(t1);
 RWByteAddressBuffer measures : register(u0);
 groupshared float light[COLUMNS * BANDS];
+groupshared float rests[COLUMNS * BANDS];
 groupshared uint skies[COLUMNS * BANDS];
 [RootSignature(ROOT)]
 [numthreads(COLUMNS, BANDS, 1)]
 void main(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
 {
     float sum = 0.0f;
+    float rest = 0.0f;
     uint sky = 0u;
     uint x = min((2u * thread.x + 1u) * width / (2u * COLUMNS), width - 1u);
     uint dx = min((2u * thread.x + 1u) * depth_width / (2u * COLUMNS), depth_width - 1u);
@@ -218,18 +231,21 @@ void main(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
         uint down = thread.y * ROWS_PER_BAND + row;
         uint y = min((2u * down + 1u) * height / (2u * ROWS), height - 1u);
         uint dy = min((2u * down + 1u) * depth_height / (2u * ROWS), depth_height - 1u);
+        float3 colour = picture.Load(int3(x, y, 0)).rgb;
+        uint3 bits = asuint(colour) & 0x7fffffffu;
+        float seen = all(bits < 0x7f800000u) ? min(dot(max(colour, 0.0f), float3(0.2126f, 0.7152f, 0.0722f)), CEILING) : 0.0f;
         if (depth.Load(int3(dx, dy, 0)) == 0.0f)
         {
-            float3 colour = picture.Load(int3(x, y, 0)).rgb;
-            uint3 bits = asuint(colour) & 0x7fffffffu;
             sky += 1u;
-            if (all(bits < 0x7f800000u))
-            {
-                sum += min(dot(max(colour, 0.0f), float3(0.2126f, 0.7152f, 0.0722f)), CEILING);
-            }
+            sum += seen;
+        }
+        else
+        {
+            rest += seen;
         }
     }
     light[index] = sum;
+    rests[index] = rest;
     skies[index] = sky;
     GroupMemoryBarrierWithGroupSync();
     for (uint step = COLUMNS / 2u; step > 0u; step >>= 1)
@@ -237,13 +253,14 @@ void main(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
         if (thread.x < step)
         {
             light[index] += light[index + step];
+            rests[index] += rests[index + step];
             skies[index] += skies[index + step];
         }
         GroupMemoryBarrierWithGroupSync();
     }
     if (thread.x == 0u)
     {
-        measures.Store2(at + thread.y * 8u, uint2(skies[index], asuint(light[index])));
+        measures.Store3(at + thread.y * 12u, uint3(skies[index], asuint(light[index]), asuint(rests[index])));
     }
 }
 "#;
@@ -384,14 +401,16 @@ impl Measure {
     }
 }
 
-/// One band's sky: the points whose depth is exactly 0, and the light of
-/// their pixels summed.
+/// One band's sky: the points whose depth is exactly 0, the light of their
+/// pixels summed, and that of the others.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct SkyBand {
     /// The sky's points.
     pub(crate) points: u32,
     /// Their light, summed.
     pub(crate) light: f32,
+    /// The light of the band's other points, summed.
+    pub(crate) rest: f32,
 }
 
 /// A frame's sky, band by band from the top.
@@ -401,23 +420,15 @@ pub(crate) struct Sky {
     pub(crate) bands: [SkyBand; BANDS],
 }
 
-/// The least share of the points a sky holds to be one.
-const SKY_LEAST: f32 = 0.05;
-
-/// The least light a lit sky has on average.
-const SKY_LIT: f32 = 0.01;
-
-/// The share of its points before that a sky still holding them keeps.
-const SKY_HOLDS: f32 = 0.75;
-
 impl Sky {
-    /// The sky the program stored in `words`, two a band.
-    pub(crate) fn of_words(words: &[u32; BANDS * 2]) -> Self {
+    /// The sky the program stored in `words`, three a band.
+    pub(crate) fn of_words(words: &[u32; SKY_WORDS]) -> Self {
         let mut sky = Self::default();
-        for (band, at) in sky.bands.iter_mut().zip(words.as_chunks::<2>().0) {
+        for (band, at) in sky.bands.iter_mut().zip(words.as_chunks::<3>().0) {
             *band = SkyBand {
                 points: at[0],
                 light: f32::from_bits(at[1]),
+                rest: f32::from_bits(at[2]),
             };
         }
         sky
@@ -446,10 +457,25 @@ impl Sky {
         }
     }
 
-    /// Whether it shows a lit sky: at least [`SKY_LEAST`] of the points, at
-    /// least [`SKY_LIT`] of light on average.
-    fn lit(&self) -> bool {
-        self.share() >= SKY_LEAST && self.mean() >= SKY_LIT
+    /// The light of its other points on average; nothing without any.
+    #[expect(clippy::cast_precision_loss, reason = "counts are at most 2,304")]
+    pub(crate) fn rest_mean(&self) -> f32 {
+        let measured = COLUMNS * ROWS_PER_BAND * u32::try_from(BANDS).unwrap_or(1);
+        let others = measured.saturating_sub(self.points());
+        if others == 0 {
+            0.0
+        } else {
+            self.bands.iter().map(|band| band.rest).sum::<f32>() / others as f32
+        }
+    }
+
+    /// It as the sky watch takes it: its share, its light and the rest's.
+    pub(crate) fn side(&self) -> Side {
+        Side {
+            share: self.share(),
+            sky: self.mean(),
+            ground: self.rest_mean(),
+        }
     }
 }
 
@@ -470,6 +496,8 @@ pub(crate) struct Reading {
     pub(crate) sky: Option<Sky>,
     /// The calls dropped by why since the run began, as of its present.
     pub(crate) dropped: [u64; DROPS],
+    /// The texture slots showing nothing, as of its present.
+    pub(crate) blank: u64,
 }
 
 /// Draws a frame takes at least to be a frame of the world.
@@ -502,12 +530,6 @@ const CAPTURE_GAP: Duration = Duration::from_mins(1);
 /// The most frames kept whole in a session.
 const MOST_CAPTURES: u32 = 3;
 
-/// The most frames kept whole in a session while the sky's falls repeat.
-const MOST_SKY_CAPTURES: u32 = 10;
-
-/// A fall of the sky this soon after the one before repeats it.
-const REPEAT: Duration = Duration::from_mins(1);
-
 /// What fell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fell {
@@ -517,8 +539,6 @@ pub(crate) enum Fell {
     Upper,
     /// It holds NaN or infinity.
     NonFinite,
-    /// Its sky turned dark while it held its share.
-    Sky,
 }
 
 impl Fell {
@@ -528,7 +548,6 @@ impl Fell {
             Self::Whole => "the whole picture",
             Self::Upper => "the upper third",
             Self::NonFinite => "NaN or infinity",
-            Self::Sky => "the sky",
         }
     }
 
@@ -536,7 +555,7 @@ impl Fell {
     const fn bands(self) -> Range<usize> {
         match self {
             Self::Upper => UPPER,
-            Self::Whole | Self::NonFinite | Self::Sky => WHOLE,
+            Self::Whole | Self::NonFinite => WHOLE,
         }
     }
 }
@@ -572,17 +591,12 @@ pub(crate) struct Judge {
     captures: u32,
     /// When a frame was last kept whole.
     captured_at: Option<Instant>,
-    /// When the sky last fell.
-    sky_fell_at: Option<Instant>,
-    /// The sky's falls that came within [`REPEAT`] of the one before.
-    sky_repeats: u32,
 }
 
 impl Judge {
     /// What fell in `reading` at `now`, if anything: told at most once a
-    /// second, a capture at most once a minute and three times a session,
-    /// more for the sky while its falls repeat; a frame not of the world
-    /// starts the count of normal frames again.
+    /// second, a capture at most once a minute and three times a session;
+    /// a frame not of the world starts the count of normal frames again.
     #[expect(
         clippy::large_types_passed_by_value,
         reason = "one reading a frame, kept by value among the recent frames"
@@ -607,12 +621,7 @@ impl Judge {
             self.recent.pop_front();
         }
         let fell = fell?;
-        let most = if fell == Fell::Sky {
-            self.sky_most(now)
-        } else {
-            MOST_CAPTURES
-        };
-        let capture = self.captures < most
+        let capture = self.captures < MOST_CAPTURES
             && self
                 .captured_at
                 .is_none_or(|at| now.saturating_duration_since(at) >= CAPTURE_GAP);
@@ -644,7 +653,7 @@ impl Judge {
     /// What fell in `reading` after the normal frames held: NaN or
     /// infinity where they held none, else the whole picture or its upper
     /// third turned mostly black, keeping at most a fifth of their light,
-    /// where they were normal, else its sky.
+    /// where they were normal.
     fn fell(&self, reading: &Reading) -> Option<Fell> {
         let measure = &reading.measure;
         let clean = self
@@ -654,7 +663,7 @@ impl Judge {
         if clean && measure.region(WHOLE).non_finite > 0 {
             return Some(Fell::NonFinite);
         }
-        let black = [Fell::Whole, Fell::Upper].into_iter().find(|fell| {
+        [Fell::Whole, Fell::Upper].into_iter().find(|fell| {
             let now = measure.region(fell.bands());
             let normal = self
                 .recent
@@ -663,46 +672,7 @@ impl Judge {
             normal
                 && now.black_share() >= MOSTLY_BLACK
                 && now.mean() <= FALLEN * self.mean_before(fell.bands())
-        });
-        black.or_else(|| self.sky_fell(reading.sky).then_some(Fell::Sky))
-    }
-
-    /// Whether the sky fell in a frame whose sky is `now`, after the frames
-    /// held, each showing a lit sky: it holds at least [`SKY_HOLDS`] of
-    /// their share and [`SKY_LEAST`] of the points, and keeps at most a
-    /// fifth of their light, whatever the light of the rest.
-    #[expect(clippy::cast_precision_loss, reason = "at most three frames")]
-    fn sky_fell(&self, now: Option<Sky>) -> bool {
-        let Some(now) = now else {
-            return false;
-        };
-        let before: Option<Vec<Sky>> = self.recent.iter().map(|reading| reading.sky).collect();
-        let Some(before) = before.filter(|before| !before.is_empty()) else {
-            return false;
-        };
-        if !before.iter().all(Sky::lit) {
-            return false;
-        }
-        let count = before.len() as f32;
-        let share = before.iter().map(Sky::share).sum::<f32>() / count;
-        let light = before.iter().map(Sky::mean).sum::<f32>() / count;
-        now.share() >= SKY_HOLDS * share && now.share() >= SKY_LEAST && now.mean() <= FALLEN * light
-    }
-
-    /// The most frames the session keeps whole for a fall of the sky at
-    /// `now`: one more for each that came within [`REPEAT`] of the one
-    /// before, up to [`MOST_SKY_CAPTURES`].
-    fn sky_most(&mut self, now: Instant) -> u32 {
-        let repeats = self
-            .sky_fell_at
-            .is_some_and(|at| now.saturating_duration_since(at) < REPEAT);
-        if repeats {
-            self.sky_repeats = self.sky_repeats.saturating_add(1);
-        }
-        self.sky_fell_at = Some(now);
-        MOST_CAPTURES
-            .saturating_add(self.sky_repeats)
-            .min(MOST_SKY_CAPTURES)
+        })
     }
 
     /// The light of `bands` on average over the frames held.
@@ -767,7 +737,6 @@ fn tell(verdict: &Verdict, kept: Option<u64>) {
     let message = match verdict.fell {
         Fell::NonFinite => "a frame holds NaN or infinity right after frames that held none",
         Fell::Whole | Fell::Upper => "a frame turned black right after normal ones",
-        Fell::Sky => "a frame's sky turned dark right after frames that showed it lit",
     };
     let sky_before = verdict.before.last().and_then(|reading| reading.sky);
     let sky = verdict.now.sky;
@@ -844,6 +813,8 @@ struct Entry {
     sky: bool,
     /// The calls dropped by why since the run began, as of its present.
     dropped: [u64; DROPS],
+    /// The texture slots showing nothing, as of its present.
+    blank: u64,
 }
 
 /// What measuring takes on the card: the program, its root signature, a
@@ -926,8 +897,8 @@ impl Made {
     }
 
     /// The words of the sky's measures entry `entry` of the ring holds.
-    fn sky_words(&self, entry: usize) -> [u32; BANDS * 2] {
-        let mut words = [0_u32; BANDS * 2];
+    fn sky_words(&self, entry: usize) -> [u32; SKY_WORDS] {
+        let mut words = [0_u32; SKY_WORDS];
         let start = self.measures.cpu
             + entry * usize::try_from(ENTRY_BYTES).unwrap_or(0)
             + usize::try_from(SKY_AT).unwrap_or(0);
@@ -980,40 +951,46 @@ fn sky_made(device: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12Pipelin
 pub(crate) type Measured<'a> = (&'a ID3D12Resource, D3D12_RESOURCE_STATES, u32);
 
 /// The game's depth a present reads with its picture: its texture, which
-/// compute programs can read as it stands, and the format its depth is read
-/// in.
-pub(crate) type Depth<'a> = (&'a ID3D12Resource, u32);
+/// compute programs can read as it stands, the format its depth is read
+/// in, and the extent of it the game drew, its render's size.
+pub(crate) type Depth<'a> = (&'a ID3D12Resource, u32, [u32; 2]);
+
+/// A depth noted at an upscale call: the frame being made, the depth's
+/// copy and the render's size.
+type Noted = (u64, Arc<PcTexture>, [u32; 2]);
 
 /// The game's depth of the frame being made, as its upscale call named it,
-/// with that frame, until the frame's present takes it.
-static DEPTH: Mutex<Option<(u64, Arc<PcTexture>)>> = Mutex::new(None);
+/// with that frame and the render's size, until the frame's present takes
+/// it.
+static DEPTH: Mutex<Option<Noted>> = Mutex::new(None);
 
-/// The game's upscale call names `resource` as its depth: its copy on the
-/// card noted for the frame being made, while frames are watched.
+/// The game's upscale call names `resource` as its depth, drawn at
+/// `render`'s size: its copy on the card noted for the frame being made,
+/// while presents are measured.
 ///
 /// # Safety
 ///
 /// `resource` is 0 or a live object the game named.
-pub(crate) unsafe fn note_depth(resource: usize) {
-    if !WATCH.on() {
+pub(crate) unsafe fn note_depth(resource: usize, render: [u32; 2]) {
+    if !measuring() {
         return;
     }
     let Some((copy, _)) = (unsafe { copies::copy_of(resource, Ask::Peek) }) else {
         return;
     };
     let frame = crate::queue::presents() + 1;
-    *DEPTH.lock().unwrap_or_else(PoisonError::into_inner) = Some((frame, copy));
+    *DEPTH.lock().unwrap_or_else(PoisonError::into_inner) = Some((frame, copy, render));
 }
 
-/// The game's depth noted for frame `frame`, taken; none when its upscale
-/// call named none.
-fn depth_of(frame: u64) -> Option<Arc<PcTexture>> {
+/// The game's depth noted for frame `frame` and its render's size, taken;
+/// none when its upscale call named none.
+fn depth_of(frame: u64) -> Option<(Arc<PcTexture>, [u32; 2])> {
     let mut held = DEPTH.lock().unwrap_or_else(PoisonError::into_inner);
-    let (at, _) = held.as_ref()?;
+    let (at, _, _) = held.as_ref()?;
     if *at != frame {
         return None;
     }
-    held.take().map(|(_, copy)| copy)
+    held.take().map(|(_, copy, render)| (copy, render))
 }
 
 /// The format a texture of `format` is read in for its depth: its first
@@ -1072,6 +1049,8 @@ pub(crate) struct Watch {
     next: usize,
     /// The judge of what is read.
     judge: Judge,
+    /// The sky watch's judge.
+    sky: super::sky_watch::SkyJudge,
 }
 
 impl Watch {
@@ -1079,7 +1058,9 @@ impl Watch {
     /// measure of `picture`, the title's frame `frame` of `draws` draws,
     /// with its sky where the game's upscale call named the frame's depth,
     /// that depth made readable around the measure and left as it was; the
-    /// entry it goes into, as [`Watch::record_with`] gives it.
+    /// entry it goes into, as [`Watch::record_with`] gives it. With the
+    /// frame watch off, a present without the frame's depth is not
+    /// measured.
     pub(crate) fn record(
         &mut self,
         host: &Host,
@@ -1088,14 +1069,17 @@ impl Watch {
         (slot, frame, draws): (usize, u64, u64),
     ) -> Option<usize> {
         let site = crate::resource::shared::Refusal::FrameWatch;
-        let copy = depth_of(frame)
+        let noted = depth_of(frame)
             .filter(|_| self.open(slot))
-            .filter(|copy| !crate::resource::shared::refuses(copy, site));
-        let format = copy.as_deref().and_then(|copy| {
+            .filter(|(copy, _)| !crate::resource::shared::refuses(copy, site));
+        let format = noted.as_ref().and_then(|(copy, _)| {
             let shape = unsafe { copy.texture().GetDesc() };
             depth_view(copy.format()).filter(|_| shape.SampleDesc.Count == 1)
         });
-        let (Some(copy), Some(format)) = (copy, format) else {
+        let (Some((copy, render)), Some(format)) = (noted, format) else {
+            if !WATCH.on() {
+                return None;
+            }
             return self.record_with(host, list, (picture, None), (slot, frame, draws));
         };
         let (there, back_laid, states) = readable(&copy);
@@ -1106,7 +1090,7 @@ impl Watch {
         let entry = self.record_with(
             host,
             list,
-            (picture, Some((copy.texture(), format))),
+            (picture, Some((copy.texture(), format, render))),
             (slot, frame, draws),
         );
         if let Some([from, to]) = states {
@@ -1116,11 +1100,11 @@ impl Watch {
         entry
     }
 
-    /// Whether present slot `slot` may be measured now: the switch on, the
-    /// slot among those kept, measuring not refused and the next entry not
-    /// waiting to be read.
+    /// Whether present slot `slot` may be measured now: the frame watch or
+    /// the sky watch on, the slot among those kept, measuring not refused
+    /// and the next entry not waiting to be read.
     fn open(&self, slot: usize) -> bool {
-        WATCH.on()
+        measuring()
             && slot < SLOTS
             && !self.refused
             && self.ring.get(self.next).is_some_and(|held| !held.pending)
@@ -1129,9 +1113,10 @@ impl Watch {
     /// Records into `list` on `host`, the list of present slot `slot`, the
     /// measure of `picture`, with its sky where `depth`, readable by
     /// compute programs, is given, the title's frame `frame` of `draws`
-    /// draws; the entry it goes into. None while the switch is off, for a
-    /// slot past those kept, while that entry waits to be read, or when
-    /// what measuring takes cannot be made, which is said once.
+    /// draws; the entry it goes into, its bands measured with the frame
+    /// watch on. None while both watches are off, for a slot past those
+    /// kept, while that entry waits to be read, or when what measuring
+    /// takes cannot be made, which is said once.
     pub(crate) fn record_with(
         &mut self,
         host: &Host,
@@ -1139,13 +1124,18 @@ impl Watch {
         (picture, depth): (Measured<'_>, Option<Depth<'_>>),
         (slot, frame, draws): (usize, u64, u64),
     ) -> Option<usize> {
-        if !WATCH.on() || slot >= SLOTS || self.refused {
+        if !measuring() || slot >= SLOTS || self.refused {
             return None;
         }
         if self.made.is_none() {
             match Made::new(host) {
                 Ok(made) => {
-                    tracing::info!(target: "host", "each frame shown is measured for one that turns black or holds NaN or infinity right after normal ones (RAVANA_FRAME_WATCH=1)");
+                    if WATCH.on() {
+                        tracing::info!(target: "host", "each frame shown is measured for one that turns black or holds NaN or infinity right after normal ones (RAVANA_FRAME_WATCH=1)");
+                    }
+                    if super::sky_watch::on() {
+                        tracing::info!(target: "host", "the sky of each frame upscaled is read in the picture the game drew and in the one shown, for one turning dark (RAVANA_SKY_WATCH)");
+                    }
                     self.made = Some(made);
                 }
                 Err(error) => {
@@ -1160,7 +1150,7 @@ impl Watch {
             return None;
         }
         let made = self.made.as_ref()?;
-        let sky = measure_into(made, list, (picture, depth), (slot, entry))?;
+        let sky = measure_into(made, list, (picture, depth), (slot, entry, WATCH.on()))?;
         self.next = (entry + 1) % RING;
         if let Some(held) = self.ring.get_mut(entry) {
             *held = Entry {
@@ -1171,6 +1161,7 @@ impl Watch {
                 sent: Sent::Not,
                 sky,
                 dropped: crate::draw::drops::spoken(),
+                blank: u64::try_from(crate::descriptor::standin::blank_count()).unwrap_or(u64::MAX),
             };
         }
         Some(entry)
@@ -1216,6 +1207,7 @@ impl Watch {
                 exposure: held.exposure,
                 sky: held.sky.then(|| Sky::of_words(&made.sky_words(entry))),
                 dropped: held.dropped,
+                blank: held.blank,
             });
         }
         read.sort_by_key(|reading| reading.frame);
@@ -1223,38 +1215,67 @@ impl Watch {
     }
 
     /// Reads the frames the card is past, the submit fence having reached
-    /// `finished`, and judges each: a fall is told, and the frame after
-    /// next is kept whole when the judge allows it.
+    /// `finished`, and judges each: with the frame watch, a fall is told and
+    /// the frame after next kept whole when the judge allows it; with the
+    /// sky watch, its sky, with the picture the game drew for the frame as
+    /// the upscale call's probe read it, is judged and told, a fall keeping
+    /// the frame after next whole with the frame watch on, and what it read
+    /// is tallied in a line once a minute.
     pub(crate) fn poll(&mut self, finished: u64) {
         let now = Instant::now();
         for reading in self.read(finished) {
-            let Some(verdict) = self.judge.judge(reading, now) else {
-                continue;
-            };
-            let kept = verdict.capture.then(|| {
-                let frame = crate::queue::presents() + 2;
-                super::capture::keep_whole(frame);
-                frame
-            });
-            if verdict.say {
-                tell(&verdict, kept);
+            if WATCH.on()
+                && let Some(verdict) = self.judge.judge(reading, now)
+            {
+                let kept = verdict.capture.then(keep_after_next);
+                if verdict.say {
+                    tell(&verdict, kept);
+                }
             }
+            if !super::sky_watch::on() {
+                continue;
+            }
+            let seen = super::sky_watch::Seen {
+                frame: reading.frame,
+                shown: reading.sky.map(|sky| sky.side()),
+                drawn: crate::upscale::sky_probe::drawn(reading.frame),
+                exposure: reading.exposure,
+                dropped: reading.dropped,
+                blank: reading.blank,
+            };
+            if let Some(event) = self.sky.judge(seen, now, WATCH.on()) {
+                let kept = matches!(&event, super::sky_watch::Event::Fell(fall) if fall.capture)
+                    .then(keep_after_next);
+                super::sky_watch::tell(&event, kept);
+            }
+        }
+        if super::sky_watch::on()
+            && let Some(tally) = self.sky.tally(now)
+        {
+            super::sky_watch::tell_tally(&tally);
         }
     }
 }
 
+/// Keeps the frame after next whole; its number.
+fn keep_after_next() -> u64 {
+    let frame = crate::queue::presents() + 2;
+    super::capture::keep_whole(frame);
+    frame
+}
+
 /// Records into `list`, for present slot `slot`, the measure of `picture`
-/// into entry `entry` of the ring of `made`, with the sky's where `depth`
-/// is given and the sky's program was made: the picture taken to a state
-/// compute programs read and back around one group of the program, and of
-/// the sky's after it. Whether the sky was measured too; none when the
-/// picture was not, for a picture of many samples or past the sizes a view
-/// takes.
+/// into entry `entry` of the ring of `made`, its bands where `bands`, with
+/// the sky's where `depth` is given and the sky's program was made: the
+/// picture taken to a state compute programs read and back around one
+/// group of the program, and of the sky's after it. Whether the sky was
+/// measured too; none when the picture was not, for a picture of many
+/// samples or past the sizes a view takes.
 fn measure_into(
     made: &Made,
     list: &ID3D12GraphicsCommandList,
     ((texture, state, format), depth): (Measured<'_>, Option<Depth<'_>>),
-    (slot, entry): (usize, usize),
+    (slot, entry, bands): (usize, usize, bool),
 ) -> Option<bool> {
     let description = unsafe { texture.GetDesc() };
     let (Ok(width), Ok(format), Ok(place), Ok(offset)) = (
@@ -1303,12 +1324,14 @@ fn measure_into(
     }
     let shape = [width, description.Height, place, 0];
     unsafe { list.SetDescriptorHeaps(&[Some(made.views.clone())]) };
-    unsafe { list.SetComputeRootSignature(&made.root) };
-    unsafe { list.SetPipelineState(&made.pipeline) };
-    unsafe { list.SetComputeRoot32BitConstants(0, 4, shape.as_ptr().cast(), 0) };
-    unsafe { list.SetComputeRootDescriptorTable(1, table) };
-    unsafe { list.SetComputeRootUnorderedAccessView(2, made.measures.gpu) };
-    unsafe { list.Dispatch(1, 1, 1) };
+    if bands {
+        unsafe { list.SetComputeRootSignature(&made.root) };
+        unsafe { list.SetPipelineState(&made.pipeline) };
+        unsafe { list.SetComputeRoot32BitConstants(0, 4, shape.as_ptr().cast(), 0) };
+        unsafe { list.SetComputeRootDescriptorTable(1, table) };
+        unsafe { list.SetComputeRootUnorderedAccessView(2, made.measures.gpu) };
+        unsafe { list.Dispatch(1, 1, 1) };
+    }
     let sky = depth.is_some_and(|depth| {
         sky_into(
             made,
@@ -1330,13 +1353,14 @@ fn measure_into(
 
 /// Records into `list`, for present slot `slot`, one group of the sky's
 /// program of `made` reading the picture through the view table `picture`,
-/// of `size`, and the game's depth `depth`, storing at `at` of the
-/// measures; whether it was: not without the sky's program, for a depth of
-/// many samples or past the sizes a view takes.
+/// of `size`, and the game's depth `depth` within the extent it was drawn
+/// at, storing at `at` of the measures; whether it was: not without the
+/// sky's program, for a depth of many samples or past the sizes a view
+/// takes.
 fn sky_into(
     made: &Made,
     list: &ID3D12GraphicsCommandList,
-    (picture, (depth, format)): (D3D12_GPU_DESCRIPTOR_HANDLE, Depth<'_>),
+    (picture, (depth, format, render)): (D3D12_GPU_DESCRIPTOR_HANDLE, Depth<'_>),
     (slot, size, at): (usize, [u32; 2], u32),
 ) -> bool {
     let Some((root, pipeline)) = made.sky.as_ref() else {
@@ -1377,7 +1401,11 @@ fn sky_into(
     let table = D3D12_GPU_DESCRIPTOR_HANDLE {
         ptr: unsafe { made.views.GetGPUDescriptorHandleForHeapStart() }.ptr + offset,
     };
-    let shape = [size[0], size[1], at, width, description.Height, 0, 0, 0];
+    let drawn = [
+        width.min(render[0]).max(1),
+        description.Height.min(render[1]).max(1),
+    ];
+    let shape = [size[0], size[1], at, drawn[0], drawn[1], 0, 0, 0];
     unsafe { list.SetComputeRootSignature(root) };
     unsafe { list.SetPipelineState(pipeline) };
     unsafe { list.SetComputeRoot32BitConstants(0, 8, shape.as_ptr().cast(), 0) };

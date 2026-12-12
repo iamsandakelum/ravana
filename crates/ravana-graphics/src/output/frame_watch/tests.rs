@@ -72,6 +72,7 @@ const fn world(frame: u64, measure: Measure) -> Reading {
         exposure: Some(1.5),
         sky: None,
         dropped: [0; DROPS],
+        blank: 0,
     }
 }
 
@@ -84,19 +85,20 @@ const fn under(frame: u64, measure: Measure, sky: Sky) -> Reading {
 }
 
 /// A sky of `share` of the points, every band alike, at `light` on
-/// average.
+/// average, the other points at `rest`.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss,
     reason = "shares within [0, 1] of 384 points"
 )]
-fn sky(share: f32, light: f32) -> Sky {
+fn sky(share: f32, light: f32, rest: f32) -> Sky {
     let points = (share * BAND_SAMPLES as f32).round() as u32;
     Sky {
         bands: [SkyBand {
             points,
             light: light * points as f32,
+            rest: rest * (BAND_SAMPLES - points) as f32,
         }; BANDS],
     }
 }
@@ -211,29 +213,42 @@ fn a_fall_after_normal_frames_is_told_and_kept() {
     }
 }
 
-/// The words the sky's program stores read back as its bands, two a band,
-/// its points then their light; its share is of the 2,304 points measured,
-/// its light the average over its points, none without any; depth formats
-/// read as their first plane's float, colours not at all.
+/// The words the sky's program stores read back as its bands, three a
+/// band, its points, their light and the light of the others; its share is
+/// of the 2,304 points measured, its light the average over its points and
+/// the rest's over the others, none without any, and the sky watch takes
+/// all three; depth formats read as their first plane's float, colours not
+/// at all.
 #[test]
 fn skies_read_as_their_program_stores_them() {
-    let mut words = [0_u32; BANDS * 2];
+    let mut words = [0_u32; BANDS * 3];
     words[0] = 384;
     words[1] = 96.0_f32.to_bits();
-    words[2] = 192;
-    words[3] = 48.0_f32.to_bits();
+    words[2] = 0.0_f32.to_bits();
+    words[3] = 192;
+    words[4] = 48.0_f32.to_bits();
+    words[5] = 19.2_f32.to_bits();
+    for band in 2..BANDS {
+        words[band * 3 + 2] = 38.4_f32.to_bits();
+    }
     let read = Sky::of_words(&words);
     assert_eq!(
         read.bands[0],
         SkyBand {
             points: 384,
             light: 96.0,
+            rest: 0.0,
         }
     );
     assert_eq!(read.points(), 576);
     assert!((read.share() - 0.25).abs() < 1e-6);
     assert!((read.mean() - 0.25).abs() < 1e-6);
+    assert!((read.rest_mean() - (19.2 + 4.0 * 38.4) / 1728.0).abs() < 1e-6);
+    let side = read.side();
+    assert!((side.share - 0.25).abs() < 1e-6 && (side.sky - 0.25).abs() < 1e-6);
+    assert!((side.ground - read.rest_mean()).abs() < f32::EPSILON);
     assert!(Sky::default().mean().abs() < f32::EPSILON);
+    assert!(sky(1.0, 0.5, 0.2).rest_mean().abs() < f32::EPSILON);
     assert_eq!(
         [19, 20, 39, 40, 41, 44, 45, 53, 55].map(depth_view),
         [
@@ -251,82 +266,23 @@ fn skies_read_as_their_program_stores_them() {
     assert_eq!([10, 28, 54, 2].map(depth_view), [None; 4]);
 }
 
-/// The sky turning dark while it holds its share, after three frames that
-/// showed it lit, is told as its fall and kept, whatever the light of the
-/// rest, here a dusk skyline of dark buildings under a third of sky. Not
-/// falls: a sky keeping more than a fifth of its light; one that lost its
-/// share, as when the camera looks down; a sky never lit, or too small to
-/// count; and frames whose depth was not read.
+/// The frame watch's judge leaves the sky to the sky watch: a sky turning
+/// dark over a dusk skyline after three frames that showed it lit is no
+/// fall of its own, nor of the picture, whose bands hold their light.
 #[test]
-fn the_sky_falls_while_its_share_holds() {
+fn the_sky_is_left_to_the_sky_watch() {
     let now = Instant::now();
-    let lit_sky = sky(0.3, 0.2);
-    let fall = |judge: &mut Judge, before: Sky, after: Sky| {
-        for frame in 1..=3 {
-            assert_eq!(judge.judge(under(frame, dusk(), before), now), None);
-        }
-        judge
-            .judge(under(4, dusk(), after), now)
-            .map(|verdict| verdict.fell)
-    };
     let mut judge = Judge::default();
     for frame in 1..=3 {
-        assert_eq!(judge.judge(under(frame, dusk(), lit_sky), now), None);
+        assert_eq!(
+            judge.judge(under(frame, dusk(), sky(0.3, 0.2, 0.01)), now),
+            None
+        );
     }
-    let verdict = judge.judge(under(4, dusk(), sky(0.29, 0.03)), now).unwrap();
-    assert_eq!(verdict.fell, Fell::Sky);
-    assert!(verdict.say && verdict.capture);
-    assert_eq!(verdict.before.len(), 3);
-    assert_eq!(fall(&mut Judge::default(), lit_sky, sky(0.3, 0.05)), None);
-    assert_eq!(fall(&mut Judge::default(), lit_sky, sky(0.1, 0.0)), None);
     assert_eq!(
-        fall(&mut Judge::default(), sky(0.3, 0.005), sky(0.3, 0.0)),
+        judge.judge(under(4, dusk(), sky(0.29, 0.01, 0.01)), now),
         None
     );
-    assert_eq!(
-        fall(&mut Judge::default(), sky(0.02, 0.5), sky(0.02, 0.0)),
-        None
-    );
-    let mut judge = Judge::default();
-    assert_eq!(judged(&mut judge, 1, &[dusk(), dusk(), dusk()], now), None);
-    assert_eq!(judge.judge(under(4, dusk(), sky(0.3, 0.0)), now), None);
-}
-
-/// The sky's falls keep more frames whole while they repeat: falls every
-/// half minute keep a frame a minute, past the three of any other fall,
-/// one more for each fall within a minute of the one before, up to ten in
-/// all; sky falls a minute and a half apart keep three, as do the
-/// picture's own falls every half minute.
-#[test]
-fn repeated_sky_falls_keep_more_frames() {
-    let start = Instant::now();
-    let kept = |gap: u64, dark: Reading| {
-        let mut judge = Judge::default();
-        let mut kept = 0;
-        for fall in 0..40_u64 {
-            let at = start + Duration::from_secs(gap * fall);
-            let first = 10 * fall + 1;
-            for frame in first..first + 3 {
-                assert_eq!(judge.judge(under(frame, dusk(), sky(0.3, 0.2)), at), None);
-            }
-            let verdict = judge
-                .judge(
-                    Reading {
-                        frame: first + 3,
-                        ..dark
-                    },
-                    at,
-                )
-                .unwrap();
-            kept += u32::from(verdict.capture);
-        }
-        kept
-    };
-    let dark_sky = under(0, dusk(), sky(0.3, 0.01));
-    assert_eq!(kept(30, dark_sky), 10);
-    assert_eq!(kept(90, dark_sky), 3);
-    let black = under(0, measured([(0.0, 1.0); BANDS]), sky(0.3, 0.2));
-    assert_eq!(kept(30, black), 3);
 }
 
 /// The upper third alone turning mostly black is told as the upper third;
@@ -431,16 +387,36 @@ fn fades_nights_and_loading_screens_are_not_falls() {
     assert_eq!(judged(&mut judge, 1, &[held, held, held, held], now), None);
 }
 
-/// With the switch unset, its default, no present slot opens for a
-/// measure, so no frame is watched.
+/// With both switches unset, their defaults, the sky watch opens every
+/// present slot kept for the sky's measure and none past them; with
+/// `RAVANA_SKY_WATCH=0` and the frame watch unset none opens, so no frame
+/// is measured: [`unwatched_child`] in a process of its own.
 #[test]
-fn frames_are_not_watched_unless_asked() {
-    if std::env::var_os("RAVANA_FRAME_WATCH").is_some() {
+fn frames_are_measured_for_the_sky_unless_turned_off() {
+    let unset = |name: &str| std::env::var_os(name).is_none();
+    if unset("RAVANA_FRAME_WATCH") && unset("RAVANA_SKY_WATCH") {
+        let watch = Watch::default();
+        assert!((0..super::SLOTS).all(|slot| watch.open(slot)));
+        assert!(!watch.open(super::SLOTS));
+    }
+    crate::tests::in_own_process_with(UNWATCHED_CHILD, &[("RAVANA_SKY_WATCH", "0")]);
+}
+
+/// Run by [`frames_are_measured_for_the_sky_unless_turned_off`] alone; in
+/// any other run nothing runs.
+#[test]
+fn unwatched_child() {
+    if !crate::tests::own_process(UNWATCHED_CHILD)
+        || std::env::var_os("RAVANA_FRAME_WATCH").is_some()
+    {
         return;
     }
     let watch = Watch::default();
     assert!((0..super::SLOTS).all(|slot| !watch.open(slot)));
 }
+
+/// The name of [`unwatched_child`], which runs in a process of its own.
+const UNWATCHED_CHILD: &str = "output::frame_watch::tests::unwatched_child";
 
 /// The name of [`pictures_child`], which runs in a process of its own.
 const PICTURES_CHILD: &str = "output::frame_watch::tests::pictures_child";
@@ -453,7 +429,7 @@ const SKY_CHILD: &str = "output::frame_watch::tests::sky_child";
 const WATCHING: [(&str, &str); 1] = [("RAVANA_FRAME_WATCH", "1")];
 
 /// Windows' software adapter and the card, each a host of its own.
-fn hosts() -> Vec<(Host, bool)> {
+pub(crate) fn hosts() -> Vec<(Host, bool)> {
     let factory: Option<IDXGIFactory4> =
         unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok();
     let warp: Option<IDXGIAdapter1> =
@@ -494,7 +470,7 @@ fn committed(
 }
 
 /// A buffer of `bytes` in `heap`, in `state`.
-fn buffer(
+pub(crate) fn buffer(
     host: &Host,
     bytes: u64,
     heap: D3D12_HEAP_TYPE,
@@ -518,7 +494,11 @@ fn buffer(
 
 /// A picture of `size` in 16-bit floats whose texel at each column and row
 /// `texel` gives, in the pixel shader resource state.
-fn picture(host: &Host, size: (u32, u32), texel: impl Fn(u32, u32) -> [u16; 4]) -> ID3D12Resource {
+pub(crate) fn picture(
+    host: &Host,
+    size: (u32, u32),
+    texel: impl Fn(u32, u32) -> [u16; 4],
+) -> ID3D12Resource {
     let description = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size.0),
@@ -602,14 +582,18 @@ fn picture(host: &Host, size: (u32, u32), texel: impl Fn(u32, u32) -> [u16; 4]) 
 }
 
 /// One, as a 16-bit float.
-const ONE_HALF: u16 = 0x3800;
+pub(crate) const ONE_HALF: u16 = 0x3800;
 
 /// A quarter, as a 16-bit float.
-const QUARTER_HALF: u16 = 0x3400;
+pub(crate) const QUARTER_HALF: u16 = 0x3400;
 
 /// A depth of `size` in 32-bit floats whose value at each column and row
 /// `value` gives, in the state compute programs read it in.
-fn depth(host: &Host, size: (u32, u32), value: impl Fn(u32, u32) -> f32) -> ID3D12Resource {
+pub(crate) fn depth(
+    host: &Host,
+    size: (u32, u32),
+    value: impl Fn(u32, u32) -> f32,
+) -> ID3D12Resource {
     let description = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size.0),
@@ -690,7 +674,7 @@ fn depth(host: &Host, size: (u32, u32), value: impl Fn(u32, u32) -> f32) -> ID3D
 }
 
 /// A NaN, as a 16-bit float.
-const NAN_HALF: u16 = 0x7E00;
+pub(crate) const NAN_HALF: u16 = 0x7E00;
 
 /// Infinity, as a 16-bit float.
 const INFINITE_HALF: u16 = 0x7C00;
@@ -767,11 +751,13 @@ fn pictures_child() {
 
 /// On WARP and the card, a picture of 128 by 72 measured with a depth of
 /// 64 by 36 whose upper third is 0, the sky: the two upper bands read every
-/// point sky and the picture's light there, a half, the bands below none;
-/// read once its list is waited for, a third of the points at a half on
-/// average; the same picture measured with no depth reads no sky:
-/// [`sky_child`] in a process of its own with the watch on, the card held
-/// meanwhile.
+/// point sky and the picture's light there, a half, the bands below none
+/// and the rest's light, a quarter; read once its list is waited for, a
+/// third of the points at a half on average and the rest at a quarter; a
+/// depth of 128 by 72 drawn at 64 by 36 in its corner, the rest of it 0 as
+/// cleared, reads the same, only the drawn extent read; the same picture
+/// measured with no depth reads no sky: [`sky_child`] in a process of its
+/// own with the watch on, the card held meanwhile.
 #[test]
 fn measures_the_sky_on_the_card() {
     let _turn = CARD
@@ -796,29 +782,46 @@ fn sky_child() {
             }
         });
         let ground = depth(&host, (64, 36), |_, row| if row < 12 { 0.0 } else { 0.5 });
+        let wider = depth(&host, (128, 72), |column, row| {
+            if column < 64 && (12..36).contains(&row) {
+                0.5
+            } else {
+                0.0
+            }
+        });
         let mut watch = Watch::default();
-        let (_allocator, list) = open_list(&host);
         let shown = (&texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 10);
-        let entry = watch
-            .record_with(&host, &list, (shown, Some((&ground, 41))), (1, 78, 4321))
-            .unwrap();
-        run(&host, &list);
-        watch.sent(Some(entry), None);
-        let read = watch.read(0);
-        assert_eq!(read.len(), 1);
-        let seen = read[0].sky.unwrap();
-        for band in &seen.bands[..2] {
-            assert_eq!(band.points, BAND_SAMPLES);
-            assert!((band.light - 192.0).abs() < 0.5, "{band:?}");
+        for (frame, read_depth) in [(78, &ground), (80, &wider)] {
+            let (_allocator, list) = open_list(&host);
+            let entry = watch
+                .record_with(
+                    &host,
+                    &list,
+                    (shown, Some((read_depth, 41, [64, 36]))),
+                    (1, frame, 4321),
+                )
+                .unwrap();
+            run(&host, &list);
+            watch.sent(Some(entry), None);
+            let read = watch.read(0);
+            assert_eq!(read.len(), 1);
+            let seen = read[0].sky.unwrap();
+            for band in &seen.bands[..2] {
+                assert_eq!(band.points, BAND_SAMPLES, "{frame}");
+                assert!((band.light - 192.0).abs() < 0.5, "{band:?}");
+                assert!(band.rest.abs() < 1e-6, "{band:?}");
+            }
+            for band in &seen.bands[2..] {
+                assert_eq!(band.points, 0, "{frame}");
+                assert!(band.light.abs() < 1e-6);
+                assert!((band.rest - 96.0).abs() < 0.5, "{band:?}");
+            }
+            assert!((seen.share() - 1.0 / 3.0).abs() < 1e-6, "{frame}");
+            assert!((seen.mean() - 0.5).abs() < 1e-3);
+            assert!((seen.rest_mean() - 0.25).abs() < 1e-3);
         }
-        for band in &seen.bands[2..] {
-            assert_eq!(band.points, 0);
-            assert!(band.light.abs() < 1e-6);
-        }
-        assert!((seen.share() - 1.0 / 3.0).abs() < 1e-6);
-        assert!((seen.mean() - 0.5).abs() < 1e-3);
         let (_allocator, list) = open_list(&host);
-        let entry = watch.record(&host, &list, shown, (1, 79, 4321)).unwrap();
+        let entry = watch.record(&host, &list, shown, (1, 81, 4321)).unwrap();
         run(&host, &list);
         watch.sent(Some(entry), None);
         let read = watch.read(0);
@@ -874,7 +877,7 @@ fn measuring_costs_little_on_the_card() {
             unsafe { list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
             let shown = (&texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 10);
             assert_eq!(
-                measure_into(&made, &list, (shown, None), (0, 0)),
+                measure_into(&made, &list, (shown, None), (0, 0, true)),
                 Some(false)
             );
             unsafe { list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1) };

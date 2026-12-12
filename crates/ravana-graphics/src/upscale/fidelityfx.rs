@@ -401,8 +401,8 @@ unsafe extern "C" fn query(context: *mut *mut c_void, description: *mut u64) -> 
 /// own temporal upscaler, that upscaler's rule is kept: the history starts
 /// again when the field of view moved more than [`FOV_JUMP`] since the
 /// upscaler's last upscaling, for DLSS in its constants and for FSR in the
-/// copied dispatch's reset. The dispatch's depth is noted for the frame
-/// watch, which finds the sky in it.
+/// copied dispatch's reset. The dispatch's depth is noted with the
+/// render's size for the frame and sky watches, which find the sky in it.
 unsafe extern "C" fn dispatch(context: *mut *mut c_void, description: *mut u64) -> u32 {
     let Some(theirs) = theirs(4) else {
         return BAD_PARAMETER;
@@ -423,7 +423,12 @@ unsafe extern "C" fn dispatch(context: *mut *mut c_void, description: *mut u64) 
         return unsafe { theirs(context, description) };
     };
     let mut request = unsafe { request_at(description, upscaler) };
-    unsafe { crate::output::frame_watch::note_depth(request.textures[record::DEPTH].0) };
+    unsafe {
+        crate::output::frame_watch::note_depth(
+            request.textures[record::DEPTH].0,
+            request.view.render,
+        );
+    }
     let jumped = crate::console() == ravana_core::Console::SeriesX
         && !request.view.reset
         && fov_jumped(last_fov, fov);
