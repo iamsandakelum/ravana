@@ -753,7 +753,9 @@ fn unsafe_geometries_are_built_safe_on_the_card() {
 
 /// On the card: a structure ends when the title gives its memory back,
 /// and every structure in a block of structure memory when the block goes
-/// back; one elsewhere stays.
+/// back; one elsewhere stays. The block lies at addresses of its own: a
+/// bottom level another test left standing at its address would make the
+/// block given back its first range alone (`RAVANA_RT_FIRST_RANGES`).
 #[test]
 fn structures_end_with_their_memory() {
     let _turn = crate::tests::host::CARD
@@ -768,7 +770,7 @@ fn structures_end_with_their_memory() {
     let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     let indices = [0_u16, 1, 2, 0];
     let triangles = triangle(&vertices, &indices);
-    let block = 0x7E00_0040_0000_u64;
+    let block = 0x7D60_0000_0000_u64;
     let (first, second, apart) = (block + 0x1000, block + 0x3000, block + 0x10_0000);
     block_made(block, 0x8000);
     let mut list = HostList::fresh(host).unwrap();
@@ -1006,6 +1008,78 @@ fn a_copy_whose_source_waits_on_another_list_builds_it_again_on_the_card() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// On the card, with the card past its memory target and host structures'
+/// own memory with room, as after a load fills the card with textures: a
+/// bottom level held for memory, named by a top level that finds it
+/// unbuilt, goes at the next frame's call past the target, counted, and
+/// the top level that call builds finds it. With
+/// `RAVANA_RT_NAMED_PAST_TARGET=0` it stays waiting while the card stays
+/// past its target, and the top level finds nothing.
+#[test]
+fn a_held_bottom_level_top_levels_name_goes_past_the_cards_target_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let found = |base: u64| {
+        let (bottom, top) = (base, base + 0x10_0000);
+        super::OVER_TARGET_TESTED.set(true);
+        crate::frame_begun();
+        let mut held = HostList::fresh(host).unwrap();
+        let built = job(bottom, 0, 0, Inputs::Bottom(vec![triangles]));
+        super::called(host, &mut held, vec![built], false);
+        let waiting = super::budget::waits_within(bottom, bottom + 1);
+        submitted(&mut held);
+        ran(host, held);
+        let instances = [instance(bottom)];
+        brought_up(
+            host,
+            instances.as_ptr().expose_provenance(),
+            size_of_val(&instances),
+        );
+        let missed = super::instances::missed().0;
+        let mut tops = HostList::fresh(host).unwrap();
+        recorded(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
+        ran(host, tops);
+        let named = super::instances::missed().0.wrapping_sub(missed);
+        crate::frame_begun();
+        let past = super::budget::memory_figures()[3];
+        let missed = super::instances::missed().0;
+        let mut next = HostList::fresh(host).unwrap();
+        super::called(
+            host,
+            &mut next,
+            vec![job(top, 0, 0, laid(&instances))],
+            false,
+        );
+        submitted(&mut next);
+        ran(host, next);
+        super::OVER_TARGET_TESTED.set(false);
+        super::budget::forget(bottom, bottom + 1);
+        (
+            waiting,
+            named,
+            super::budget::memory_figures()[3] - past,
+            super::instances::missed().0.wrapping_sub(missed),
+            at(bottom).is_some(),
+        )
+    };
+    assert_eq!(found(0x7D70_0000_0000), (true, 1, 1, 0, true));
+    super::budget::NAMED_HELD_TESTED.set(true);
+    let held = found(0x7D70_1000_0000);
+    super::budget::NAMED_HELD_TESTED.set(false);
+    assert_eq!(held, (true, 1, 0, 1, false));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// On the card: a top level the title calls before it gives back the
 /// memory of the bottom level its instance names, its list sent after the
 /// give-back, finds that bottom level, which ends once the list is sent.
@@ -1137,8 +1211,9 @@ fn a_build_sent_after_its_memory_was_given_back_stands_no_more_on_the_card() {
 /// bottom levels, its first range, while the build there waits on a list
 /// not sent yet, ends that bottom level alone once the list is sent, the
 /// arena and the bottom levels standing in it kept, counted as ending one
-/// the book did not hold at the call; a list let go unsent lets the
-/// give-backs waiting for its calls end what they give back. With
+/// the book did not hold at the call; a list let go unsent closes the
+/// calls it held, and a give-back that waited for them alone ends what it
+/// gives back then, with no list sent after. With
 /// `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` the call finds nothing at the arena's
 /// address and takes the whole arena back, every bottom level standing in
 /// it with it, and the first range's build stands once sent.
@@ -1179,15 +1254,20 @@ fn an_arenas_first_range_given_back_before_its_build_is_sent_ends_alone_on_the_c
     assert_eq!(after(0x7D40_0000_0000), ([false, true, true], true));
     assert_eq!(super::order::figures()[1], late + 1);
     let unsent = 0x7D40_0100_0000_u64;
+    let mut sent = HostList::fresh(host).unwrap();
+    recorded(host, &mut sent, &[built(unsent)], false);
+    ran(host, sent);
     let call = super::order::called();
     let mut list = HostList::fresh(host).unwrap();
     super::book::calling(&mut list, call);
     record_jobs(host, &mut list, &[built(unsent)], false);
     given_back(unsent);
-    assert_eq!(super::order::waiting(), 1);
+    let waited = (super::order::waiting(), at(unsent).is_some());
     list.recycle();
-    super::order::settle();
-    assert_eq!((super::order::waiting(), at(unsent)), (0, None));
+    assert_eq!(
+        (waited, super::order::waiting(), at(unsent)),
+        ((1, true), 0, None)
+    );
     super::order::AT_CALL_TESTED.set(true);
     let at_call = after(0x7D40_1000_0000);
     super::order::AT_CALL_TESTED.set(false);

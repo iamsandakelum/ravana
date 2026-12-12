@@ -115,7 +115,9 @@ pub(super) fn on() -> bool {
     IN_ORDER.on()
 }
 
-/// A structure call of the title's, by its number, open while it lives.
+/// A structure call of the title's, by its number, open while it lives;
+/// closed, the give-backs that waited for it alone end what they give
+/// back at once ([`settle`]), whether its list was sent or let go.
 #[derive(Debug)]
 pub(crate) struct Called(u64);
 
@@ -128,7 +130,18 @@ impl Called {
 
 impl Drop for Called {
     fn drop(&mut self) {
-        order().open.remove(&self.0);
+        let ready = {
+            let mut order = order();
+            order.open.remove(&self.0);
+            let oldest = order.open.keys().next().copied().unwrap_or(u64::MAX);
+            order
+                .waiting
+                .front()
+                .is_some_and(|given| given.number < oldest)
+        };
+        if ready {
+            settle();
+        }
     }
 }
 

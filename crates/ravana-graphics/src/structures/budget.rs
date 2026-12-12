@@ -46,8 +46,12 @@
 //! waits for a later frame whatever the share, its inputs kept, and builds
 //! waiting stay while that holds, each counted, so structures never grow
 //! the card into paging long enough to pass the two seconds Windows
-//! allows; one whose inputs cannot be kept, the ring full or snapshots off,
-//! goes at its call past the bound, counted, as a build from inputs the
+//! allows; a waiting one that goes first, named or waiting long, stays
+//! only while host structures' own quarter would not take it, unless
+//! `RAVANA_RT_NAMED_PAST_TARGET=0`, as the game's textures alone can keep
+//! the card past its target for good; one whose inputs cannot be kept,
+//! the ring full or snapshots off, goes at its call past the bound,
+//! counted, as a build from inputs the
 //! game has since written again would stand wrong where a short overshoot
 //! is only paged through.
 
@@ -75,6 +79,19 @@ static WANTED_FIRST: Flag = Flag::new("RAVANA_RT_WANTED_FIRST", Rule::OnUnlessZe
 /// source goes at its call, never held: `RAVANA_RT_UPDATES_AT_CALL`, on
 /// unless 0.
 static UPDATES_AT_CALL: Flag = Flag::new("RAVANA_RT_UPDATES_AT_CALL", Rule::OnUnlessZero);
+
+/// Whether a waiting bottom level top levels named unbuilt, or one waiting
+/// long, goes once host structures' own memory takes it, whatever the
+/// card's use: `RAVANA_RT_NAMED_PAST_TARGET`, on unless 0.
+static NAMED_PAST_TARGET: Flag = Flag::new("RAVANA_RT_NAMED_PAST_TARGET", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread holds a waiting build that goes first
+    /// by the card's use too, as `RAVANA_RT_NAMED_PAST_TARGET=0` has it;
+    /// off for every other test.
+    pub(super) static NAMED_HELD_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// The frames a build waits before it goes with those wanted.
 const AGED: u64 = 30;
@@ -117,6 +134,10 @@ pub(super) struct Caps {
     /// Whether an update of a structure built for updates standing at its
     /// source goes at its call, never held.
     pub(super) updates: bool,
+    /// Whether a waiting build that goes first, as top levels named it
+    /// unbuilt or as it waited long, is bound by host structures' own
+    /// memory alone, not by the card's use.
+    pub(super) named: bool,
 }
 
 /// What a frame gives as the switches say: none where they ask for all.
@@ -138,7 +159,19 @@ pub(super) fn caps() -> Option<Caps> {
         }),
         wanted: WANTED_FIRST.on(),
         updates: UPDATES_AT_CALL.on(),
+        named: named_past_target(),
     })
+}
+
+/// Whether a waiting build that goes first is bound by host structures'
+/// own memory alone: the switch, and in a test unless its thread turned it
+/// off.
+fn named_past_target() -> bool {
+    #[cfg(test)]
+    if NAMED_HELD_TESTED.get() {
+        return false;
+    }
+    NAMED_PAST_TARGET.on()
 }
 
 /// Whether the frame's share is counted in estimated time, as
@@ -275,6 +308,10 @@ pub(super) trait Ways {
     /// Whether `bytes` more of host structures' memory stay within their
     /// bound.
     fn room(&self, bytes: u64) -> bool;
+
+    /// Whether `bytes` more of host structures' memory stay within their
+    /// own share of the card's target, whatever the card's use.
+    fn own_room(&self, bytes: u64) -> bool;
 }
 
 /// The builds waiting and what the frame gave.
@@ -296,9 +333,11 @@ pub(super) struct Queue {
     /// them, and as they had waited [`AGED`] frames.
     first: [u64; 2],
     /// Since the start: bottom levels held as their memory would pass its
-    /// bound, frames whose waiting builds stayed for it, and bottom levels
-    /// that went past it at their call, their inputs not to be kept.
-    memory: [u64; 3],
+    /// bound, frames whose waiting builds stayed for it, bottom levels
+    /// that went past it at their call, their inputs not to be kept, and
+    /// waiting ones given past the card's target as top levels named them
+    /// or as they waited long.
+    memory: [u64; 4],
 }
 
 impl Queue {
@@ -317,7 +356,7 @@ impl Queue {
             wanted: Vec::new(),
             seen: 0,
             first: [0; 2],
-            memory: [0; 3],
+            memory: [0; 4],
         }
     }
 
@@ -411,7 +450,11 @@ impl Queue {
     /// first ([`Queue::first_for`]), then the rest, oldest first; none past
     /// the first that does not fit. A waiting build whose inputs' list is
     /// not sent yet is passed over, unless the call records on that very
-    /// list, and one whose list was let go unsent is dropped, counted.
+    /// list, and one whose list was let go unsent is dropped, counted. One
+    /// that goes first is bound, where `caps` asks, by host structures' own
+    /// memory alone, counted where the card's use would have held it: the
+    /// card stays past its target for good once the game's textures fill
+    /// it, and the builds the game names then would never go.
     fn release(&mut self, frame: u64, caps: Caps, ways: &dyn Ways) -> Vec<Held> {
         let list = ways.list();
         let mut earlier = Vec::new();
@@ -438,12 +481,17 @@ impl Queue {
                     }
                     Usable::Yes => {}
                 }
-                if !ways.room(memory_of(job)) {
+                let bytes = memory_of(job);
+                let past = !ways.room(bytes);
+                if past && !(first && caps.named && ways.own_room(bytes)) {
                     self.memory[1] += 1;
                     return earlier;
                 }
                 if !self.given.admit(job, caps, ways.weigh(job)) {
                     return earlier;
+                }
+                if past {
+                    self.memory[3] += 1;
                 }
                 if let Some(why) = why {
                     self.first[why] += 1;
@@ -579,9 +627,11 @@ pub(super) fn waits_within(start: u64, end: u64) -> bool {
 }
 
 /// Since the start: bottom levels held as their memory would pass its
-/// bound, frames whose waiting builds stayed for it, and bottom levels that
-/// went past it at their call as their inputs could not be kept.
-pub(super) fn memory_figures() -> [u64; 3] {
+/// bound, frames whose waiting builds stayed for it, bottom levels that
+/// went past it at their call as their inputs could not be kept, and
+/// waiting ones given past the card's target as top levels named them or
+/// as they waited long.
+pub(super) fn memory_figures() -> [u64; 4] {
     QUEUE.lock().unwrap_or_else(PoisonError::into_inner).memory
 }
 
@@ -638,6 +688,9 @@ mod tests {
         named: Vec<u64>,
         /// Whether host structures' memory has room.
         room: bool,
+        /// Whether host structures' own share of the card's target has
+        /// room.
+        own: bool,
     }
 
     impl super::Ways for Calls<'_> {
@@ -661,6 +714,10 @@ mod tests {
         fn room(&self, _: u64) -> bool {
             self.room
         }
+
+        fn own_room(&self, _: u64) -> bool {
+            self.own
+        }
     }
 
     /// Ways weighing each job by `weigh` and keeping nothing, on list 1,
@@ -672,6 +729,7 @@ mod tests {
             list: 1,
             named: Vec::new(),
             room: true,
+            own: true,
         }
     }
 
@@ -692,6 +750,7 @@ mod tests {
             list,
             named: Vec::new(),
             room: true,
+            own: true,
         }
     }
 
@@ -746,6 +805,7 @@ mod tests {
         nanos: None,
         wanted: true,
         updates: false,
+        named: true,
     };
 
     /// The frame's estimate given in place of the counts.
@@ -1034,10 +1094,10 @@ mod tests {
         let jobs = vec![bottom(0x10, 3, false), top(0x20, 4), bottom(0x30, 3, false)];
         let (_, now, _) = queue.split(1, (jobs, false), CAPS, &mut full);
         assert_eq!(at(&now), [0x20]);
-        assert_eq!((queue.figures().0, queue.memory), (2, [2, 0, 0]));
+        assert_eq!((queue.figures().0, queue.memory), (2, [2, 0, 0, 0]));
         let (earlier, _, _) = queue.split(2, (Vec::new(), false), CAPS, &mut full);
         assert_eq!(earlier.len(), 0);
-        assert_eq!(queue.memory, [2, 1, 0]);
+        assert_eq!(queue.memory, [2, 1, 0, 0]);
         let (earlier, _, _) = queue.split(3, (Vec::new(), false), CAPS, &mut plainly(flagged));
         assert_eq!(kept(&earlier), [(0x10, true), (0x30, true)]);
         assert_eq!(queue.figures().0, 0);
@@ -1048,7 +1108,45 @@ mod tests {
         unkept.keep = Box::new(|_| Keeping::NoRoom);
         let (_, now, _) = queue.split(4, (vec![bottom(0x40, 3, false)], false), CAPS, &mut unkept);
         assert_eq!(at(&now), [0x40]);
-        assert_eq!(queue.memory, [2, 1, 1]);
+        assert_eq!(queue.memory, [2, 1, 1, 0]);
+    }
+
+    /// With the card past its target and host structures' own memory with
+    /// room, a waiting bottom level top levels named unbuilt goes, counted,
+    /// and so do those waiting 30 frames; the rest wait. With no room left
+    /// in that own memory, or with `RAVANA_RT_NAMED_PAST_TARGET=0`, all
+    /// wait, as before.
+    #[test]
+    fn builds_top_levels_name_go_past_the_cards_target() {
+        let given = |frame: u64, (own, named): (bool, Vec<u64>), caps: Caps| {
+            let mut queue = Queue::new();
+            let mut witnesses = Vec::new();
+            let mut over = Calls {
+                room: false,
+                own,
+                ..freezing(&mut witnesses, 1)
+            };
+            let jobs = vec![bottom(0x10, 3, false), bottom(0x30, 3, false)];
+            queue.split(1, (jobs, false), caps, &mut over);
+            over.named = named;
+            let (earlier, _, _) = queue.split(frame, (Vec::new(), false), caps, &mut over);
+            (kept(&earlier), queue.figures().0, queue.memory[3])
+        };
+        assert_eq!(
+            given(2, (true, vec![0x30]), CAPS),
+            (vec![(0x30, true)], 1, 1)
+        );
+        assert_eq!(
+            given(31, (true, Vec::new()), CAPS),
+            (vec![(0x10, true), (0x30, true)], 0, 2)
+        );
+        assert_eq!(given(2, (false, vec![0x30]), CAPS), (Vec::new(), 2, 0));
+        let held = Caps {
+            named: false,
+            ..CAPS
+        };
+        assert_eq!(given(2, (true, vec![0x30]), held), (Vec::new(), 2, 0));
+        assert_eq!(given(31, (true, Vec::new()), held), (Vec::new(), 2, 0));
     }
 
     /// Where the caps ask, an update of a structure built for updates goes

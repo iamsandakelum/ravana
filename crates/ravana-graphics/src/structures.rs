@@ -197,6 +197,9 @@ thread_local! {
     /// The bytes host structures' memory is bound to for a test on this
     /// thread, in place of the card's; none for every other test.
     static BOUND_TESTED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Whether a test on this thread has the card past its memory target,
+    /// host structures' own memory with room; off for every other test.
+    static OVER_TARGET_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The bottom levels Ravana compacts on its own once the card writes their
@@ -894,6 +897,10 @@ impl budget::Ways for Calling<'_> {
     fn room(&self, bytes: u64) -> bool {
         room_for(bytes)
     }
+
+    fn own_room(&self, bytes: u64) -> bool {
+        own_room_for(bytes)
+    }
 }
 
 /// Whether `bytes` more of host structures' memory stay within their bound
@@ -901,6 +908,10 @@ impl budget::Ways for Calling<'_> {
 /// target, and host structures' own memory with them within a quarter of
 /// it; always without the switch or a budget known.
 fn room_for(bytes: u64) -> bool {
+    #[cfg(test)]
+    if OVER_TARGET_TESTED.get() {
+        return false;
+    }
     #[cfg(test)]
     if let Some(bound) = BOUND_TESTED.get() {
         return card_bytes().saturating_add(bytes) <= bound;
@@ -912,6 +923,25 @@ fn room_for(bytes: u64) -> bool {
     target == 0
         || (crate::resource::room::stays_under_target(bytes)
             && card_bytes().saturating_add(bytes) <= target / 4)
+}
+
+/// Whether `bytes` more of host structures' memory stay within a quarter
+/// of the card's target with `RAVANA_RT_MEMORY_BOUND`, whatever the card's
+/// use; always without the switch or a budget known.
+fn own_room_for(bytes: u64) -> bool {
+    #[cfg(test)]
+    if OVER_TARGET_TESTED.get() {
+        return true;
+    }
+    #[cfg(test)]
+    if let Some(bound) = BOUND_TESTED.get() {
+        return card_bytes().saturating_add(bytes) <= bound;
+    }
+    if !MEMORY_BOUND.on() {
+        return true;
+    }
+    let target = crate::resource::room::target();
+    target == 0 || card_bytes().saturating_add(bytes) <= target / 4
 }
 
 /// What `job`, about to be held for a later frame, is kept as on `list`
@@ -2991,9 +3021,10 @@ pub fn overlapping<T>(
 /// [`COUNTS`] holds them: the levels recorded, each with its waits, the
 /// bottom levels waiting and held, those given first as top levels named
 /// them unbuilt and as they waited long, those held as their memory would
-/// pass its bound, the frames whose waiting builds stayed for it and those
-/// that went past it as their inputs could not be kept (`budget`), the
-/// snapshots of held
+/// pass its bound, the frames whose waiting builds stayed for it, those
+/// that went past it as their inputs could not be kept and the waiting
+/// ones given past the card's target as top levels named them or as they
+/// waited long (`budget`), the snapshots of held
 /// builds' inputs taken, the builds that went past the frame's share for
 /// want of room in the ring, the held builds dropped as their call's list
 /// was never sent and the ring's free bytes (`frozen`), with the top
@@ -3002,7 +3033,7 @@ pub fn overlapping<T>(
 /// passing their count, those widened and the copies made.
 fn speak_levels_and_given(counts: &[u64; 24]) {
     let (waiting, held, [given_wanted, given_aged]) = budget::figures();
-    let [held_for_memory, memory_stops, over_bound] = budget::memory_figures();
+    let [held_for_memory, memory_stops, over_bound, named_past_target] = budget::memory_figures();
     let ([snapshots, went_past, dropped_unsent], ring_free) = frozen::figures();
     if counts[LEVELS] > 0 {
         tracing::info!(
@@ -3015,6 +3046,7 @@ fn speak_levels_and_given(counts: &[u64; 24]) {
             held_for_memory,
             memory_stops,
             over_bound,
+            named_past_target,
             snapshots,
             went_past,
             dropped_unsent,
@@ -3024,7 +3056,7 @@ fn speak_levels_and_given(counts: &[u64; 24]) {
             tops_alike = counts[TOP_ALIKE],
             tops_for_updates = counts[TOP_UPDATABLE],
             top_instances = counts[TOP_INSTANCES],
-            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, those held as their memory would pass its bound, the frames whose waiting builds stayed for it and those that went past it as their inputs could not be kept, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
+            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, those held as their memory would pass its bound, the frames whose waiting builds stayed for it, those that went past it as their inputs could not be kept and the waiting ones given past the card's target as top levels named them or as they waited long, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
         );
     }
     let given = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));
@@ -3048,7 +3080,7 @@ fn speak_peak() {
     if peak == 0 {
         return;
     }
-    let [held_for_memory, _, over_bound] = budget::memory_figures();
+    let [held_for_memory, _, over_bound, _] = budget::memory_figures();
     tracing::info!(
         target: "d3d12",
         peak_mib = peak >> 20,

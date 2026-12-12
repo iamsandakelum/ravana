@@ -361,7 +361,7 @@ impl Ring {
     /// The card's state now.
     fn now() -> Self {
         let ([snapshots, no_room, _], free) = frozen::figures();
-        let [past, _, went] = budget::memory_figures();
+        let [past, _, went, _] = budget::memory_figures();
         Self {
             slabs: slabs::bytes(),
             pool: super::super::positions::figures().0,
@@ -424,7 +424,7 @@ fn builds_past_the_memory_bound_wait_after_scratch_left_on_the_card() {
 /// earlier work where given, held to what its tests say.
 fn bound_held(left: Option<u64>) {
     let meshes = meshes(23, 48, 0);
-    let [held_before, _, _] = budget::memory_figures();
+    let [held_before, _, _, _] = budget::memory_figures();
     let bound = std::cell::Cell::new(0_u64);
     let began = std::cell::Cell::new(None);
     let Some(outcome) = on_the_card(Mode::Ordered, |host| {
@@ -446,7 +446,7 @@ fn bound_held(left: Option<u64>) {
     let ended = Ring::now();
     let state = format!("began {:?}, ended {ended:?}", began.get());
     let found = outcome.unwrap_or_else(|why| panic!("the bound's replay failed: {why}; {state}"));
-    let [held_after, _, _] = budget::memory_figures();
+    let [held_after, _, _, _] = budget::memory_figures();
     assert!(
         held_after > held_before && found.held > 0,
         "{found:?}; {state}"
