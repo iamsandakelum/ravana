@@ -1243,6 +1243,7 @@ fn waves(
             shares,
             unordered: &order.unordered,
             pairs: input.modes.pairs,
+            lane_loops: input.switches.lane_loops,
             own_barriers: input.modes.local && input.modes.own_barriers.is_some(),
             last_resort: input.modes.last_resort,
             bounded: input.modes.bounded,

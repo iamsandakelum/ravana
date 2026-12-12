@@ -27,7 +27,7 @@ use super::{LowerInput, LowerOutput, lower};
 use crate::dxil::tests::signed;
 use crate::emit::console_signature::ConsoleSignatures;
 use crate::emit::ladder::{Ladder, Rung, WHOLE_WAVE, wide_skip_keys};
-use crate::emit::switches::{LadderSwitches, WaveForms, WaveLocal, WaveWide};
+use crate::emit::switches::{LadderSwitches, LoopsWave, WaveForms, WaveLocal, WaveWide};
 use crate::emit::translate::{HostProgram, Options};
 use crate::encode::{
     LITERAL, ds, int, sop1, sop2, sopc, sopk, sopp, vgpr, vop1, vop2, vop3, vop3_three, vopc,
@@ -1842,6 +1842,115 @@ fn pairs_update_and_place_the_groups_memory_as_the_console_does() {
                     assert_eq!(got, updated(thread, s0), "{form}, thread {thread}, s0 {s0}");
                 }
             }
+        }
+    }
+}
+
+/// The SGPR a lane-read waterfall reads its pass's lane into.
+const PASS_LANE: u32 = 16;
+
+/// The SGPR pair a lane-read waterfall keeps its lanes still to serve in.
+const UNSERVED: u32 = 6;
+
+/// The VGPR holding the console lane each lane reads.
+const WANTED: u32 = 17;
+
+/// The VGPR a lane-read waterfall leaves each lane's read in.
+const READ: u32 = 19;
+
+/// The short key of the shadow mask's Poisson-disc denoise, a program run
+/// two console lanes a host thread under the switch for more lane pairs.
+const DENOISE: u64 = 0xB1EB_5DB3_61C1_0621;
+
+/// The console lanes past its own a lane of a lane-read waterfall reads,
+/// in its console wave: its own, the next, the one in the other half and
+/// one past it.
+const TURNS: [u32; 4] = [0, 1, 32, 40];
+
+/// The console compiler's loop that reads a VGPR at a lane each lane
+/// names: each pass takes the first lane's wanted lane, reads `VALUE`
+/// there into the lanes that want it and takes them out, until no lane is
+/// left. Each lane wants the lane `turn` places past its own in its
+/// console wave.
+fn lane_read_waterfall(turn: u32) -> Vec<u32> {
+    let mut words = vec![
+        vop2("v_add_nc_u32", WANTED, int(turn), LANE),
+        vop2("v_and_b32", WANTED, int(63), WANTED),
+        sop1("s_mov_b64", LOOP_SAVED, EXEC_LOW),
+        sop1("s_mov_b64", UNSERVED, EXEC_LOW),
+        vop1("v_readfirstlane_b32", PASS_LANE, vgpr(WANTED)),
+        vopc("v_cmpx_eq_u32", PASS_LANE, WANTED),
+    ];
+    words.extend(vop3("v_readlane_b32", PASS_LANE, vgpr(VALUE), PASS_LANE));
+    words.extend([
+        vop1("v_mov_b32", READ, PASS_LANE),
+        sop1("s_andn2_wrexec_b64", UNSERVED, UNSERVED),
+        sopp("s_cbranch_execnz", -7),
+        sop1("s_mov_b64", EXEC_LOW, LOOP_SAVED),
+        vop1("v_mov_b32", RESULTS, vgpr(READ)),
+        vop1("v_mov_b32", RESULTS + 1, vgpr(WANTED)),
+        vop1("v_mov_b32", RESULTS + 2, int(0)),
+        vop1("v_mov_b32", RESULTS + 3, int(0)),
+    ]);
+    words
+}
+
+/// Holds what each thread of `made` stores to the console's lane-read
+/// waterfall of `turn`: the value of the lane it names and that lane.
+fn reads_each_lane(made: &HostProgram, turn: u32, rung: Rung) {
+    for found in stored_by(made, THREADS, 0) {
+        for (thread, got) in (0..THREADS).zip(found) {
+            let first = first_of(thread);
+            let wanted = (thread - first + turn) % WAVE;
+            assert_eq!(
+                got,
+                [3 * (first + wanted) + 1, wanted, 0, 0],
+                "turn {turn}, {rung:?}, thread {thread}"
+            );
+        }
+    }
+}
+
+/// A loop reading a VGPR at a lane each lane names, the console compiler's
+/// waterfall, reads other lanes in the block that closes it, which each
+/// lane leaves on its own: the two halves of a console wave serve their
+/// lanes at different rounds, so they cannot meet there, and every exact
+/// form that would is refused, needing every lane. Widened, the loop goes
+/// round with its whole console wave; in lane pairs, with the host wave
+/// that holds it; either way every lane reads the value of the lane it
+/// names, in its own half or the other, with the loops' branches taken by
+/// each host wave tried or not.
+#[test]
+fn lane_read_waterfalls_give_each_lane_its_lane() {
+    for turn in TURNS {
+        let native = program(&words(&lane_read_waterfall(turn)), THREADS, 0);
+        for loops in [LoopsWave::Never, LoopsWave::Halves] {
+            let exact_only = LadderSwitches {
+                loops,
+                local: WaveLocal::Off,
+                wide: WaveWide::Never,
+                ..LadderSwitches::default()
+            };
+            let (refused, _) = laddered(&native, exact_only);
+            assert!(
+                refused.is_err_and(|refusal| refusal.needs_every_lane()),
+                "turn {turn}"
+            );
+            let widening = LadderSwitches {
+                loops,
+                wide: WaveWide::Every,
+                ..LadderSwitches::default()
+            };
+            let (made, rung) = laddered(&native, widening);
+            assert_eq!(rung, Rung::Widened, "turn {turn}");
+            reads_each_lane(&made.unwrap(), turn, rung);
+            let paired = LadderSwitches {
+                loops,
+                ..LadderSwitches::default()
+            };
+            let (made, rung) = laddered_keyed(&native, paired, DENOISE);
+            assert_eq!(rung, Rung::LanePairs, "turn {turn}");
+            reads_each_lane(&made.unwrap(), turn, rung);
         }
     }
 }
