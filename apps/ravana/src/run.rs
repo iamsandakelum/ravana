@@ -550,9 +550,46 @@ fn prepare(original: &Path, target: &Path, module: &str) -> Result<PathBuf> {
     let (prepared, _) = prepare_executable(&bytes, module, Some(ICON))?;
     let partial = target.with_extension("partial");
     std::fs::write(&partial, prepared).with_context(|| format!("writing {}", partial.display()))?;
-    std::fs::rename(&partial, target)
-        .with_context(|| format!("publishing {}", target.display()))?;
+    publish(&partial, target).with_context(|| format!("publishing {}", target.display()))?;
     Ok(target.to_path_buf())
+}
+
+/// How many times [`publish`] tries to move a written file into place.
+const PUBLISH_TRIES: u32 = 40;
+
+/// How long [`publish`] waits between its tries.
+const PUBLISH_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Moves the file written at `partial` to `target`. A file just written is
+/// often held for a moment by a virus scanner reading it, and the move is
+/// refused as access denied until it lets go, so the move is tried again
+/// for up to ten seconds; then the bytes are copied to `target` and the
+/// written file removed. A `target` another start put there meanwhile is
+/// kept and the written file removed.
+///
+/// # Errors
+///
+/// Returns the last error when neither the move nor the copy succeeds.
+fn publish(partial: &Path, target: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for _ in 0..PUBLISH_TRIES {
+        match std::fs::rename(partial, target) {
+            Ok(()) => return Ok(()),
+            Err(_) if target.is_file() => {
+                let _ = std::fs::remove_file(partial);
+                return Ok(());
+            }
+            Err(error) => last = Some(error),
+        }
+        std::thread::sleep(PUBLISH_WAIT);
+    }
+    match std::fs::copy(partial, target) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(partial);
+            Ok(())
+        }
+        Err(error) => Err(last.unwrap_or(error)),
+    }
 }
 
 /// Name prefixes of the C++ runtime libraries a game ships, which the
@@ -586,7 +623,7 @@ fn prepare_libraries(game_dir: &Path, executable: &Path, images: &Path) -> Resul
             let partial = target.with_extension("partial");
             std::fs::write(&partial, copy)
                 .with_context(|| format!("writing {}", partial.display()))?;
-            std::fs::rename(&partial, &target)
+            publish(&partial, &target)
                 .with_context(|| format!("publishing {}", target.display()))?;
         }
         pending.extend(imported_names(&library)?);
@@ -673,7 +710,7 @@ pub(crate) mod tests {
 
     use super::{
         IMAGE_FORMAT, Start, aftermath_beside, game_settings, image_folder, monitor_environment,
-        settings_environment, sound, unset,
+        publish, settings_environment, sound, unset,
     };
     use crate::guard::WIDEST;
     use crate::launch::model::tests::{config, panel, studio};
@@ -1188,5 +1225,45 @@ pub(crate) mod tests {
         assert!(!current.exists());
         assert!(!older.exists());
         assert_eq!(image_folder(images.path(), hash), folder);
+    }
+
+    /// A written file is moved into place; where another start put the
+    /// prepared file there first, that one is kept and the written one
+    /// removed; while the written file is held open with no sharing, as a
+    /// scanner reading it holds it, the move waits and goes through once
+    /// it is let go.
+    #[test]
+    fn prepared_files_are_published_once_let_go() {
+        let folder = std::env::temp_dir().join(format!("ravana-publish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (partial, target) = (folder.join("game.partial"), folder.join("game.exe"));
+        std::fs::write(&partial, b"made").unwrap();
+        publish(&partial, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"made");
+        assert!(!partial.is_file());
+        std::fs::write(&partial, b"again").unwrap();
+        publish(&partial, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"made");
+        assert!(!partial.is_file());
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&partial, b"held").unwrap();
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&partial)
+                .unwrap()
+        };
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            drop(held);
+        });
+        publish(&partial, &target).unwrap();
+        letting_go.join().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"held");
+        assert!(!partial.is_file());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }
