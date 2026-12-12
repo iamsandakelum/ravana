@@ -3,7 +3,9 @@
 //! queue has passed their mapping to no memory, its empty heaps let go but
 //! one, and a buffer's tiles held, mapped at the next send, mapped to no
 //! memory once no allotment has reached them for the idle time, or given
-//! back at once when never mapped.
+//! back at once when never mapped; and the heaps made for an allotment
+//! wider than a heap kept for it until, with the pool's free tiles, they
+//! hold every tile it wants, so the rounds of its making end.
 
 use super::{HEAP_BYTES, HEAP_TILES, Pool, TILE, Tiles, reach};
 
@@ -91,4 +93,76 @@ fn tiles_are_mapped_where_reached_and_let_go_once_idle() {
         "unmapped tiles were not given back"
     );
     assert_eq!(tiles.due(300 + idle, idle), (Vec::new(), Vec::new()));
+}
+
+/// The rounds of a making as `make` runs them, each settling the pool
+/// first and then holding `reach` with the heaps made so far, numbered on
+/// from `next`, a round making as many heaps as the tiles lacking fill: the
+/// rounds taken until the tiles were held, none after ten.
+fn rounds_until_held(
+    pool: &mut Pool<u32>,
+    tiles: &mut Tiles,
+    reach: (u32, u32),
+    mut next: u32,
+) -> Option<u32> {
+    let mut made = Vec::new();
+    for round in 1..=10 {
+        let _ = pool.settle(u64::MAX);
+        match tiles.hold_with(reach, pool, &mut made) {
+            Ok(()) => return Some(round),
+            Err(short) => {
+                for _ in 0..short.div_ceil(HEAP_TILES) {
+                    made.push(next);
+                    next += 1;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// An allotment wanting more tiles than a heap holds past the pool's free
+/// ones, from an empty pool or one keeping an empty heap, holds its tiles
+/// in the round after its heaps are made, every tile it reaches given
+/// memory: the settle each round begins with, which lets go of every empty
+/// heap but one, never meets a heap made for it, as those go into the pool
+/// only once they suffice. A hold still short keeps the heaps made and
+/// leaves the pool as it was.
+#[test]
+fn heaps_made_for_a_wide_allotment_stay_until_it_holds() {
+    for (kept, wide) in [
+        (false, HEAP_TILES + 17),
+        (true, HEAP_TILES + 17),
+        (false, 3 * HEAP_TILES + 1),
+        (true, 1024),
+    ] {
+        let mut pool: Pool<u32> = Pool::default();
+        if kept {
+            pool.add(0);
+        }
+        let mut tiles = Tiles::new();
+        let reach = (0, wide - 1);
+        let rounds = rounds_until_held(&mut pool, &mut tiles, reach, 1);
+        assert_eq!(rounds, Some(2), "{wide} tiles, an empty heap kept: {kept}");
+        assert_eq!(tiles.wanting(reach), 0);
+        assert_eq!(tiles.figures().1, u64::from(wide));
+        assert_eq!(pool.heaps(), u64::from(wide.div_ceil(HEAP_TILES)));
+    }
+    let mut pool: Pool<u32> = Pool::default();
+    let mut tiles = Tiles::new();
+    let mut made = vec![1];
+    assert_eq!(
+        tiles.hold_with((0, HEAP_TILES + 5), &mut pool, &mut made),
+        Err(6)
+    );
+    assert_eq!(
+        (made.len(), pool.heaps(), tiles.figures()),
+        (1, 0, (0, 0, 0))
+    );
+    made.push(2);
+    assert_eq!(
+        tiles.hold_with((0, HEAP_TILES + 5), &mut pool, &mut made),
+        Ok(())
+    );
+    assert_eq!((made.len(), pool.free()), (0, HEAP_TILES - 6));
 }

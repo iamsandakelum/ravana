@@ -9,7 +9,8 @@
 //! request writes is asked of the streamed levels' tokens at its enqueue:
 //! a request into one of their buffers holds its memory to its end and
 //! says what it brought before any status after it is written, and one at
-//! a token or straddling a buffer is refused unrun.
+//! a token or straddling a buffer is refused unrun. Each command keeps when
+//! it came to where it stands, for the line a second ([`super::second`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -24,7 +25,7 @@ use windows::core::PCWSTR;
 use ravana_graphics::resource::tokens::{self, Destination};
 
 use super::request::Request;
-use super::{StatusArray, execute, log, read, tables};
+use super::{StatusArray, execute, log, read, second, tables};
 use crate::com::{self, E_INVALIDARG, S_OK, Shared};
 
 /// `RAVANA_DSTORAGE_WORKERS`: how many workers run requests.
@@ -94,6 +95,32 @@ pub enum Completion {
     Event(usize),
 }
 
+/// A submitted read waiting to start.
+#[derive(Debug)]
+struct Waiting {
+    /// Its place in submission order.
+    sequence: u64,
+    /// The request.
+    request: Request,
+    /// When it was enqueued, for the streaming log.
+    enqueued: u64,
+    /// When it was submitted, for the streaming log.
+    submitted: u64,
+    /// When it was submitted, for the line a second.
+    since: Instant,
+    /// Where its bytes go.
+    destination: Destination,
+}
+
+/// A read running.
+#[derive(Debug, Clone, Copy)]
+struct Running {
+    /// The range it writes when its destination is an address.
+    writes: Option<(usize, usize)>,
+    /// When it started.
+    since: Instant,
+}
+
 /// One queue's commands.
 #[derive(Debug)]
 struct Lane {
@@ -105,15 +132,15 @@ struct Lane {
     closed: bool,
     /// Enqueued, not submitted.
     unsubmitted: VecDeque<Command>,
-    /// Submitted reads waiting to start: sequence, request, when it was
-    /// enqueued and submitted, for the streaming log, and where its bytes
-    /// go.
-    reads: VecDeque<(u64, Request, u64, u64, Destination)>,
-    /// Submitted marks waiting to be due, by sequence.
-    marks: VecDeque<(u64, Mark)>,
-    /// Reads running, by sequence, with the range each writes when its
-    /// destination is an address.
-    running: BTreeMap<u64, Option<(usize, usize)>>,
+    /// When the first of the unsubmitted commands was enqueued.
+    unsubmitted_since: Option<Instant>,
+    /// Submitted reads waiting to start.
+    reads: VecDeque<Waiting>,
+    /// Submitted marks waiting to be due, by sequence, with when they were
+    /// submitted.
+    marks: VecDeque<(u64, Mark, Instant)>,
+    /// Reads running, by sequence.
+    running: BTreeMap<u64, Running>,
     /// Reads that failed, by sequence, not yet given to a status.
     failures: BTreeMap<u64, i32>,
     /// Bytes started, for picking among a class's lanes.
@@ -129,6 +156,42 @@ impl Lane {
     fn held(&self) -> usize {
         self.unsubmitted.len() + self.reads.len() + self.marks.len() + self.running.len()
     }
+}
+
+/// Where the scheduler's commands stand at a moment, for the line a second:
+/// how many wait in each place a load can wait in, and how long the oldest
+/// of each has waited there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Standing {
+    /// Commands enqueued and not submitted, reads and marks.
+    pub unsubmitted: usize,
+    /// Reads submitted and not started.
+    pub waiting: usize,
+    /// Reads running.
+    pub running: usize,
+    /// Status entries, fence signals and events submitted and not yet
+    /// written, an earlier read of their queue not done.
+    pub unwritten: usize,
+    /// The queues holding anything.
+    pub queues: usize,
+    /// The longest each place's oldest has stood there, in milliseconds:
+    /// unsubmitted since enqueued, waiting since submitted, running since
+    /// started, unwritten since submitted.
+    pub oldest_ms: [u64; 4],
+    /// Staging bytes the running reads hold.
+    pub staged: u64,
+}
+
+impl Standing {
+    /// Whether nothing stands anywhere.
+    pub fn idle(&self) -> bool {
+        self.unsubmitted + self.waiting + self.running + self.unwritten == 0
+    }
+}
+
+/// Milliseconds from `since` to `now`, none before.
+fn ms_since(since: Instant, now: Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(since).as_millis()).unwrap_or(u64::MAX)
 }
 
 /// A read a worker carries out.
@@ -210,6 +273,7 @@ impl State {
                 capacity: usize::from(capacity),
                 closed: false,
                 unsubmitted: VecDeque::new(),
+                unsubmitted_since: None,
                 reads: VecDeque::new(),
                 marks: VecDeque::new(),
                 running: BTreeMap::new(),
@@ -255,6 +319,7 @@ impl State {
         let Some(lane) = self.lanes.get_mut(&id) else {
             return Ok(false);
         };
+        lane.unsubmitted_since.get_or_insert_with(Instant::now);
         lane.unsubmitted.push_back(command);
         if HALF.on() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
             self.submit(id, out);
@@ -284,15 +349,23 @@ impl State {
             lane.clock = lane.clock.max(last);
         }
         let submitted = log::stamp();
+        let since = Instant::now();
+        lane.unsubmitted_since = None;
         while let Some(command) = lane.unsubmitted.pop_front() {
             let sequence = self.next_sequence;
             self.next_sequence += 1;
             match command {
                 Command::Read(request, enqueued, destination) => {
-                    lane.reads
-                        .push_back((sequence, request, enqueued, submitted, destination));
+                    lane.reads.push_back(Waiting {
+                        sequence,
+                        request,
+                        enqueued,
+                        submitted,
+                        since,
+                        destination,
+                    });
                 }
-                Command::Mark(mark) => lane.marks.push_back((sequence, mark)),
+                Command::Mark(mark) => lane.marks.push_back((sequence, mark, since)),
             }
         }
         write_due(id, lane, out);
@@ -314,19 +387,27 @@ impl State {
             .lanes
             .iter()
             .filter(|(_, lane)| lane.class == class && !lane.reads.is_empty())
-            .min_by_key(|&(&id, lane)| (lane.clock, lane.reads.front().map(|read| read.0), id))?;
+            .min_by_key(|&(&id, lane)| {
+                (lane.clock, lane.reads.front().map(|read| read.sequence), id)
+            })?;
         let lane = self.lanes.get_mut(&id)?;
-        let staging = lane.reads.front()?.1.staging();
+        let staging = lane.reads.front()?.request.staging();
         if self.staged > 0 && self.staged + staging > self.limit {
             self.starved = true;
             self.refusals += 1;
             return None;
         }
-        let (sequence, request, enqueued, submitted, destination) = lane.reads.pop_front()?;
-        lane.running.insert(sequence, writes_to(&request));
+        let read = lane.reads.pop_front()?;
+        lane.running.insert(
+            read.sequence,
+            Running {
+                writes: writes_to(&read.request),
+                since: Instant::now(),
+            },
+        );
         self.staged += staging;
-        let size = u64::from(request.destination_size)
-            .max(u64::from(request.source_size))
+        let size = u64::from(read.request.destination_size)
+            .max(u64::from(read.request.source_size))
             .max(1);
         self.now = self.class_clock[class];
         self.class_clock[class] += size * COSTS[class];
@@ -334,12 +415,12 @@ impl State {
         lane.clock += size;
         Some(Job {
             lane: id,
-            sequence,
-            request,
+            sequence: read.sequence,
+            request: read.request,
             staging,
-            enqueued,
-            submitted,
-            destination,
+            enqueued: read.enqueued,
+            submitted: read.submitted,
+            destination: read.destination,
         })
     }
 
@@ -378,11 +459,12 @@ impl State {
             return false;
         };
         lane.closed = true;
+        lane.unsubmitted_since = None;
         for command in lane.unsubmitted.drain(..) {
             drop_command(command, out);
         }
         lane.reads.clear();
-        for (_, mark) in lane.marks.drain(..) {
+        for (_, mark, _) in lane.marks.drain(..) {
             drop_command(Command::Mark(mark), out);
         }
         !lane.running.is_empty()
@@ -403,9 +485,48 @@ impl State {
         self.lanes.values().any(|lane| {
             lane.unsubmitted.iter().any(
                 |command| matches!(command, Command::Read(request, ..) if meets(writes_to(request))),
-            ) || lane.reads.iter().any(|read| meets(writes_to(&read.1)))
-                || lane.running.values().any(|&range| meets(range))
+            ) || lane.reads.iter().any(|read| meets(writes_to(&read.request)))
+                || lane.running.values().any(|running| meets(running.writes))
         })
+    }
+
+    /// Where the commands stand at `now`: how many are unsubmitted,
+    /// waiting, running and unwritten, in how many queues, the oldest of
+    /// each place's age, and the staging held.
+    pub fn standing(&self, now: Instant) -> Standing {
+        let mut standing = Standing {
+            staged: self.staged,
+            ..Standing::default()
+        };
+        let mut oldest: [Option<Instant>; 4] = [None; 4];
+        let mut older = |place: usize, since: Instant| {
+            let known = oldest[place].get_or_insert(since);
+            *known = (*known).min(since);
+        };
+        for lane in self.lanes.values() {
+            standing.unsubmitted += lane.unsubmitted.len();
+            standing.waiting += lane.reads.len();
+            standing.running += lane.running.len();
+            standing.unwritten += lane.marks.len();
+            standing.queues += usize::from(lane.held() > 0);
+            if let Some(since) = lane
+                .unsubmitted_since
+                .filter(|_| !lane.unsubmitted.is_empty())
+            {
+                older(0, since);
+            }
+            if let Some(read) = lane.reads.front() {
+                older(1, read.since);
+            }
+            for running in lane.running.values() {
+                older(2, running.since);
+            }
+            if let Some(&(_, _, since)) = lane.marks.front() {
+                older(3, since);
+            }
+        }
+        standing.oldest_ms = oldest.map(|since| since.map_or(0, |since| ms_since(since, now)));
+        standing
     }
 
     /// Queue `id`'s free command slots and the commands until it submits
@@ -462,8 +583,11 @@ fn drop_command(command: Command, out: &mut Vec<Completion>) {
 /// running read before them, each a status taking the first failure
 /// before it since the last.
 fn write_due(id: u64, lane: &mut Lane, out: &mut Vec<Completion>) {
-    while let Some(&(sequence, mark)) = lane.marks.front() {
-        let read_before = lane.reads.front().is_some_and(|read| read.0 < sequence)
+    while let Some(&(sequence, mark, _)) = lane.marks.front() {
+        let read_before = lane
+            .reads
+            .front()
+            .is_some_and(|read| read.sequence < sequence)
             || lane
                 .running
                 .first_key_value()
@@ -489,10 +613,17 @@ fn write_due(id: u64, lane: &mut Lane, out: &mut Vec<Completion>) {
                 };
                 status.set(index, result);
                 log::status_written(status, array, index, sequence, enqueued);
+                second::count(second::Counted::Statuses, 1);
                 out.push(Completion::ReleaseArray(array));
             }
-            Mark::Signal { fence, value } => out.push(Completion::Signal(fence, value)),
-            Mark::Event(event) => out.push(Completion::Event(event)),
+            Mark::Signal { fence, value } => {
+                second::count(second::Counted::Signals, 1);
+                out.push(Completion::Signal(fence, value));
+            }
+            Mark::Event(event) => {
+                second::count(second::Counted::Events, 1);
+                out.push(Completion::Event(event));
+            }
         }
         tracing::trace!(target: "dstorage", lane = id, sequence, result, "a mark is due");
     }
@@ -597,6 +728,7 @@ fn scheduler() -> &'static Scheduler {
             })
             .count();
         tracing::info!(target: "dstorage", workers = running, priority, "DirectStorage workers started");
+        second::start(running);
     }
     scheduler
 }
@@ -635,6 +767,7 @@ fn work() {
             execute::execute(&job.request, tables::tables)
         };
         log::read_done(&job, began, result);
+        second::read_done(&job.request, began.elapsed(), result.is_ok());
         tokens::layer().landed(destination, result.is_ok());
         let mut completions = Vec::new();
         let starved = {
@@ -647,6 +780,15 @@ fn work() {
         scheduler.finished.notify_all();
         complete(completions);
     }
+}
+
+/// Where the scheduler's commands stand now, and the starts refused for
+/// staging so far; none before the first queue.
+pub fn standing() -> Option<(Standing, u64)> {
+    SCHEDULER.get().map(|scheduler| {
+        let state = lock(scheduler);
+        (state.standing(Instant::now()), state.refusals)
+    })
 }
 
 /// Whether a storage read not finished writes any of `[at, at + len)` by
@@ -673,6 +815,7 @@ pub fn enqueue(id: u64, command: Command) {
             Ok(_) => break,
             Err(back) => {
                 command = back;
+                second::count(second::Counted::FullWaits, 1);
                 scheduler.work.notify_all();
                 state = scheduler
                     .finished

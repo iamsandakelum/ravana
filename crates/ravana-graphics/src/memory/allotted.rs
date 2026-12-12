@@ -716,27 +716,32 @@ impl State {
 
     /// The allotment of `length` bytes at `offset` of the buffer at `slot`
     /// holds the tiles it reaches, where that buffer is reserved, with
-    /// memory from the pool for those that have none.
+    /// memory from the pool and from `made`, the heaps made for it, for
+    /// those that have none ([`tiles::Tiles::hold_with`]); where it is not
+    /// reserved, `made` goes into the pool, which lets go of what it does
+    /// not need.
     ///
     /// # Errors
     ///
-    /// The tiles the pool lacks, nothing held.
-    fn hold_tiles(&mut self, slot: u32, offset: u64, length: u64) -> Result<(), u32> {
+    /// The tiles the pool and `made` lack, nothing held and `made` kept.
+    fn hold_tiles(
+        &mut self,
+        slot: u32,
+        offset: u64,
+        length: u64,
+        made: &mut Vec<ID3D12Heap>,
+    ) -> Result<(), u32> {
         let Some(reserved) = self
             .holders
             .get_mut(&slot)
             .and_then(|holder| holder.tiles.as_mut())
         else {
+            for heap in made.drain(..) {
+                self.pool.add(heap);
+            }
             return Ok(());
         };
-        let reach = tiles::reach(offset, length);
-        if reserved.hold(reach, &mut self.pool) {
-            return Ok(());
-        }
-        Err(reserved
-            .wanting(reach)
-            .saturating_sub(self.pool.free())
-            .max(1))
+        reserved.hold_with(tiles::reach(offset, length), &mut self.pool, made)
     }
 
     /// Gives back at once the units of `length` bytes at `offset` of the
@@ -1049,7 +1054,10 @@ fn holder_buffer(host: &Host, size: u64, large: bool) -> Option<(Buffer, bool, b
 /// to go up ahead of the next submission: its address; none where the
 /// range has no slot or the card no buffer for it, counted, the buffer
 /// then read from the arena as before. An allotment the object had before
-/// is let go.
+/// is let go. Each round settles first; the heaps made for its tiles with
+/// the lock let go stay the making's own until, with the pool's free
+/// tiles, they hold every tile it wants (`State::hold_tiles`), so no
+/// settle lets them go before they are held.
 pub fn make(host: &Host, object: usize, system: usize, used: usize) -> Option<u64> {
     if !wanted() || RANGE[1].load(Ordering::Acquire) == 0 || system == 0 {
         return None;
@@ -1060,9 +1068,6 @@ pub fn make(host: &Host, object: usize, system: usize, used: usize) -> Option<u6
     let allotment = loop {
         let mut held = state();
         let state = held.as_mut()?;
-        for heap in heaps.drain(..) {
-            state.pool.add(heap);
-        }
         state.settle();
         if object != 0 {
             state.unhold(object);
@@ -1092,7 +1097,7 @@ pub fn make(host: &Host, object: usize, system: usize, used: usize) -> Option<u6
                 return None;
             }
         };
-        if let Err(short) = state.hold_tiles(slot, offset, length) {
+        if let Err(short) = state.hold_tiles(slot, offset, length, &mut heaps) {
             state.untake(slot, offset, length);
             drop(held);
             for _ in 0..short.div_ceil(tiles::HEAP_TILES) {

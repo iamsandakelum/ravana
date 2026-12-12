@@ -694,6 +694,83 @@ fn reserved_buffers_map_tiles_only_where_allotments_lie() {
     assert_eq!(pool, Some((1, HEAP_TILES)));
 }
 
+/// On the card with large buffers reserved and no heap of tiles yet: the
+/// making of an allotment reaching more tiles than a heap holds returns,
+/// on a thread of its own and within half a minute, with every tile it
+/// reaches given memory from the heaps made for it, as many as its tiles
+/// fill, and none let go; its bytes then go up with them mapped.
+#[test]
+fn an_allotment_wider_than_a_heap_is_made() {
+    use super::tiles::{HEAP_TILES, TESTED as TILES_TESTED, TILE, on};
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    TILES_TESTED.store(true, Ordering::Relaxed);
+    if !on(host) {
+        TILES_TESTED.store(false, Ordering::Relaxed);
+        return;
+    }
+    let tiles = u64::from(HEAP_TILES) + 9;
+    let used = usize::try_from(tiles * TILE).unwrap();
+    let (range, memory) = test_memory(0x7D_0000_0000, 0x1F_E000_0000, used);
+    let pattern: Vec<u8> = (0..used)
+        .map(|at| u8::try_from(at % 253).unwrap())
+        .collect();
+    assert!(ravana_sys::safe::write(memory, &pattern));
+    TESTED.store(true, Ordering::Relaxed);
+    super::open(range, usize::try_from(2 * SLOT).unwrap());
+    let (told, heard) = std::sync::mpsc::channel();
+    let making = std::thread::spawn(move || {
+        let _ = told.send(make(host, 0xA110_0061, memory, used));
+    });
+    let made = heard
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .ok()
+        .flatten();
+    let figures = tile_figures();
+    let heaps = super::state().as_ref().map(|state| state.pool.heaps());
+    send(host);
+    let ends = made
+        .and_then(|at| answer(at, 16).map(|copy| (at, copy)))
+        .map(|(at, copy)| {
+            let last = u64::try_from(used).unwrap() - 64;
+            (
+                read_back(host, &copy, at, 64),
+                read_back(host, &copy, at + last, 64),
+            )
+        });
+    if made.is_some() {
+        let _ = making.join();
+        ended(0xA110_0061);
+    }
+    super::close();
+    TILES_TESTED.store(false, Ordering::Relaxed);
+    TESTED.store(false, Ordering::Relaxed);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+    let _ = unsafe { ravana_sys::vm::free(range, 0, 0x8000) };
+    assert!(
+        made.is_some(),
+        "the making of a wide allotment never returned"
+    );
+    assert_eq!(
+        figures,
+        (tiles, tiles, 0),
+        "tiles reached, with memory, mapped before the send"
+    );
+    assert_eq!(heaps, Some(tiles.div_ceil(u64::from(HEAP_TILES))));
+    let last = used - 64;
+    assert_eq!(
+        ends,
+        Some((pattern[..64].to_vec(), pattern[last..].to_vec())),
+        "the wide allotment's first and last bytes on the card"
+    );
+}
+
 /// Marks the copy queued numbered `number`, or the last queued where none
 /// is given, as taken or as still being taken, `taken`, as the thread
 /// taking its bytes would leave it, a send waiting for it told: its

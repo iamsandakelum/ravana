@@ -460,6 +460,41 @@ impl Tiles {
         true
     }
 
+    /// An allotment whose units reach the tiles `reach` names holds them
+    /// as [`Tiles::hold`] does, with `made`, the heaps made for it while
+    /// the allotments' lock was let go: they go into `pool` only once they
+    /// and its free tiles hold every tile wanting memory, and the allotment
+    /// holds its tiles at once. A settle of the pool lets go of every heap
+    /// whose tiles are all free but one, so a heap taken in before the
+    /// allotment could hold would go again at the next round's settle, and
+    /// an allotment wanting more than a heap's tiles past the free ones
+    /// would make heaps for ever.
+    ///
+    /// # Errors
+    ///
+    /// The tiles the pool and `made` lack, nothing held and `made` kept.
+    pub(super) fn hold_with<H: Clone>(
+        &mut self,
+        reach: (u32, u32),
+        pool: &mut Pool<H>,
+        made: &mut Vec<H>,
+    ) -> Result<(), u32> {
+        let wanting = self.wanting(reach);
+        let heaps = u32::try_from(made.len()).unwrap_or(u32::MAX);
+        let room = pool.free().saturating_add(heaps.saturating_mul(HEAP_TILES));
+        if room < wanting {
+            return Err(wanting - room);
+        }
+        for heap in made.drain(..) {
+            pool.add(heap);
+        }
+        if self.hold(reach, pool) {
+            Ok(())
+        } else {
+            Err(self.wanting(reach).saturating_sub(pool.free()).max(1))
+        }
+    }
+
     /// An allotment whose units reached the tiles `reach` names holds them
     /// no more, at `now`: a tile no allotment reaches gives its memory back
     /// to `pool` at once where its mapping was not sent, else stands idle

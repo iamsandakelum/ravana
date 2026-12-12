@@ -13,8 +13,8 @@ use ravana_formats::bcpack::{self, Packing, Tables};
 use zlib_rs::{Inflate, InflateFlush, Status};
 
 use super::FileState;
-use super::log;
 use super::request::{KNOWN_OPTIONS, Request};
+use super::{log, second};
 use crate::com::{E_INVALIDARG, E_NOTIMPL, Shared, from_win32};
 use crate::xmem::{PAGE, write};
 
@@ -162,6 +162,7 @@ fn read_file(file: &FileState, offset: u64, out: &mut [u8]) -> Result<(), i32> {
                 }
                 std::thread::sleep(Duration::from_millis(1 << tries));
                 tries += 1;
+                second::count(second::Counted::ReadRetries, 1);
                 let rest = &out[done..];
                 window = Some(ravana_watch::kernel::kernel_will_write(
                     rest.as_ptr().addr(),
@@ -305,13 +306,19 @@ fn page_numbers(list: *const u64, count: usize) -> Vec<u64> {
 }
 
 /// The page list, read again every millisecond for up to 1.5 s while it
-/// names a page the game does not own, then taken as it is.
+/// names a page the game does not own, then taken as it is; a list read
+/// again is counted for the line a second.
 fn settled_list(list: *const u64, count: usize, offset: usize, len: usize) -> Vec<u64> {
     let began = Instant::now();
+    let mut waited = false;
     loop {
         let numbers = page_numbers(list, count);
         if write::known(&numbers, offset, len) {
             return numbers;
+        }
+        if !waited {
+            waited = true;
+            second::count(second::Counted::ListWaits, 1);
         }
         if began.elapsed() >= LIST_WAIT {
             tracing::warn!(target: "dstorage", waited_ms = began.elapsed().as_millis(), "a page list still names a page the game does not own");
@@ -392,6 +399,7 @@ fn write_pages(
         }
         std::thread::sleep(Duration::from_millis((2_u64 << tries.min(6)).min(128)));
         tries += 1;
+        second::count(second::Counted::PageRetries, 1);
     }
     if tries > 0 {
         tracing::info!(target: "dstorage", tries, "pages written after retries");

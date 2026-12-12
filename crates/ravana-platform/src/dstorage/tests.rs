@@ -702,6 +702,107 @@ fn statuses_complete_in_queue_order() {
     let _ = unsafe { crate::com::release::<StatusArray>(array) };
 }
 
+/// The line a second's standing follows a command through every place a
+/// load waits in: enqueued and not submitted, submitted and not started,
+/// running, and a mark submitted behind a read not done, each place
+/// counted with its oldest's age, until nothing stands once the read
+/// finishes and the mark is written; a queue that holds nothing is not
+/// counted.
+#[test]
+fn standing_follows_commands_through_each_place() {
+    let mut state = State::new();
+    let lane = state.open(64, 0);
+    let _idle = state.open(64, 0);
+    let mut out = Vec::new();
+    let began = Instant::now();
+    assert!(state.standing(began).idle());
+    for command in [
+        Command::Read(job_request(ZLIB, 40, 4096), 0, Destination::Title),
+        Command::Mark(Mark::Event(0)),
+    ] {
+        state.add(lane, command, &mut out).unwrap();
+    }
+    let unsubmitted = state.standing(Instant::now() + Duration::from_millis(250));
+    assert_eq!(
+        (
+            unsubmitted.unsubmitted,
+            unsubmitted.waiting,
+            unsubmitted.queues
+        ),
+        (2, 0, 1)
+    );
+    assert!(unsubmitted.oldest_ms[0] >= 250);
+    assert_eq!(unsubmitted.oldest_ms[1..], [0, 0, 0]);
+    state.submit(lane, &mut out);
+    let submitted = state.standing(Instant::now() + Duration::from_millis(100));
+    assert_eq!(
+        (
+            submitted.unsubmitted,
+            submitted.waiting,
+            submitted.running,
+            submitted.unwritten
+        ),
+        (0, 1, 0, 1)
+    );
+    assert!(submitted.oldest_ms[1] >= 100 && submitted.oldest_ms[3] >= 100);
+    assert_eq!(submitted.oldest_ms[0], 0);
+    let job = state.pick().unwrap();
+    let running = state.standing(Instant::now() + Duration::from_millis(60));
+    assert_eq!(
+        (
+            running.waiting,
+            running.running,
+            running.unwritten,
+            running.staged
+        ),
+        (0, 1, 1, 40)
+    );
+    assert!(running.oldest_ms[2] >= 60);
+    state.finish(&job, Ok(()), &mut out);
+    let done = state.standing(Instant::now());
+    assert!(done.idle());
+    assert_eq!((done.queues, done.oldest_ms, done.staged), (0, [0; 4], 0));
+}
+
+/// The line a second says nothing for a second with nothing counted,
+/// refused or standing; says a second with only a command standing, or
+/// only starts refused; and gives the workers' busy share in percent of
+/// their time in the second, at most 100.
+#[test]
+fn the_line_a_second_speaks_only_with_work() {
+    use super::scheduler::Standing;
+    use super::second::{COUNTED, Counted, figures};
+    let second = Duration::from_secs(1);
+    let quiet = [0_u64; COUNTED];
+    assert_eq!(figures(quiet, Standing::default(), 0, 32, second), None);
+    let waiting = Standing {
+        waiting: 3,
+        oldest_ms: [0, 1500, 0, 0],
+        ..Standing::default()
+    };
+    let said = figures(quiet, waiting, 0, 32, second).expect("a read waiting said nothing");
+    assert_eq!((said.standing, said.busy_percent), (waiting, 0));
+    assert!(figures(quiet, Standing::default(), 2, 32, second).is_some());
+    let mut counts = quiet;
+    counts[Counted::Done as usize] = 10;
+    counts[Counted::BusyNs as usize] = 8_000_000_000;
+    let busy = figures(counts, Standing::default(), 0, 32, second).unwrap();
+    assert_eq!(busy.busy_percent, 25);
+    counts[Counted::BusyNs as usize] = 64_000_000_000;
+    assert_eq!(
+        figures(counts, Standing::default(), 0, 32, second)
+            .unwrap()
+            .busy_percent,
+        100
+    );
+    assert_eq!(
+        figures(counts, Standing::default(), 0, 0, Duration::ZERO)
+            .unwrap()
+            .busy_percent,
+        100
+    );
+}
+
 /// Case 8.10.18: inflating takes a stream that ends within the output,
 /// and nothing else.
 #[test]
