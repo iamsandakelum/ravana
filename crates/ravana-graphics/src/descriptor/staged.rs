@@ -508,6 +508,14 @@ impl End {
         matches!(self, Self::Stale | Self::Raced)
     }
 
+    /// Whether a view ended for this reason may have shown something else
+    /// from then on, which [`changes`] counts: one found standing no more,
+    /// one an event met and one whose holding gave way, not an idle one or
+    /// one raced, which a list that named it still finds right.
+    const fn changed(self) -> bool {
+        matches!(self, Self::Stale | Self::Event | Self::Holding)
+    }
+
     /// Where [`COUNTS`] counts views ended for this reason.
     const fn counted(self) -> usize {
         match self {
@@ -758,6 +766,27 @@ fn speaking() {
     }
 }
 
+/// The views of every region ended so far because what they show changed or
+/// may have: found standing no more, ended by an event on their record, or
+/// as what they held gave way; the idle and raced ones are not counted, as
+/// a list that named either still finds it right.
+static CHANGED: AtomicU64 = AtomicU64::new(0);
+
+/// The views of every region ended so far because what they show changed or
+/// may have, read with the ends before it: a list that read the count before
+/// it took a view and finds it unmoved now knows no such view ended since,
+/// as a view ends only after it left the index and the front.
+pub fn changes() -> u64 {
+    CHANGED.load(Ordering::Acquire)
+}
+
+/// Whether `held`, what a staged view shows, is a texture's copy or a
+/// registry texture, which can go with no move of the memory table's answers
+/// and no end counted by [`changes`].
+fn shows_texture(held: Option<&Held>) -> bool {
+    matches!(held, Some(Held::Texture(_) | Held::Registry(_)))
+}
+
 /// Where [`COUNTS`] counts a view made: by its card address `at` for a
 /// constant view, else by what it shows, `held`.
 fn made_kind(at: u64, held: Option<&Held>) -> usize {
@@ -919,6 +948,17 @@ impl Region {
         std::ptr::NonNull::new(seen).map(|entry| Named { entry })
     }
 
+    /// Whether the view made into heap slot `slot`, which the list whose
+    /// place in the order is `live` named while live, shows what went: a
+    /// texture's copy taken out or a registry texture that left, for which a
+    /// find would take the view as standing no more. False where the list is
+    /// not live in the order or no view is made into the slot.
+    pub fn gone_in(&self, slot: u32, live: &Live) -> bool {
+        self.named(slot, live).is_some_and(|named| {
+            super::kept::gone_from(unsafe { named.entry.as_ref() }.held.as_ref())
+        })
+    }
+
     /// Whether heap slot `slot` is one of its slots.
     pub fn holds(&self, slot: u32) -> bool {
         slot.checked_sub(self.first)
@@ -984,10 +1024,24 @@ impl Region {
     pub fn take(
         &self,
         key: u64,
-        (live, frame, answers, at): (&mut Live, u64, u64, u64),
+        place: (&mut Live, u64, u64, u64),
         stands: impl Fn(Option<&Held>, Option<u64>, (u64, u64)) -> bool,
         make: impl FnOnce(u32) -> Option<Made>,
     ) -> Option<u32> {
+        self.take_shown(key, place, stands, make)
+            .map(|(slot, _)| slot)
+    }
+
+    /// As [`Region::take`], with whether the view in the slot shows a
+    /// texture's copy or a registry texture, which may go with nothing a
+    /// list's stamp of moves sees.
+    pub fn take_shown(
+        &self,
+        key: u64,
+        (live, frame, answers, at): (&mut Live, u64, u64, u64),
+        stands: impl Fn(Option<&Held>, Option<u64>, (u64, u64)) -> bool,
+        make: impl FnOnce(u32) -> Option<Made>,
+    ) -> Option<(u32, bool)> {
         if key == 0 {
             return None;
         }
@@ -1004,7 +1058,7 @@ impl Region {
                     entry.stood_at(answers);
                     touch(&entry.used, frame);
                     count(FOUND);
-                    return Some(entry.slot);
+                    return Some((entry.slot, shows_texture(entry.held.as_ref())));
                 }
                 seen
             }
@@ -1024,7 +1078,7 @@ impl Region {
                         touch(&entry.used, frame);
                         count(FOUND);
                         place.store(Arc::as_ptr(entry).cast_mut(), Ordering::Release);
-                        return Some(entry.slot);
+                        return Some((entry.slot, shows_texture(entry.held.as_ref())));
                     }
                     if moved {
                         count(STALE_MOVED);
@@ -1048,6 +1102,7 @@ impl Region {
             return None;
         };
         let answers = (at != 0 || matches!(held, Some(Held::Memory(_)))).then_some(answers);
+        let texture = shows_texture(held.as_ref());
         count(made_kind(at, held.as_ref()));
         let entry = Arc::new(Entry {
             key,
@@ -1071,7 +1126,7 @@ impl Region {
         };
         count(MADE);
         self.end(raced, End::Raced);
-        Some(slot)
+        Some((slot, texture))
     }
 
     /// Ends `entries`, which left the index and their places in the front,
@@ -1084,6 +1139,9 @@ impl Region {
         let mut entries = entries.into_iter().peekable();
         if entries.peek().is_none() {
             return;
+        }
+        if why.changed() {
+            CHANGED.fetch_add(1, Ordering::AcqRel);
         }
         let ready = {
             let mut order = locked(&self.order);
