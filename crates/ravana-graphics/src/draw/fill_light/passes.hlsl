@@ -132,6 +132,8 @@
 #define PIERCE_HALVINGS 8
 #define PIERCE_LEAST 0.1
 #define PIERCE_SHARE 0.01
+#define ABOVE_SPREAD 5
+#define ABOVE_WIDTH 1.0
 
 #define MODE_ROOM 1
 #define MODE_ALPHA 2
@@ -152,6 +154,7 @@
 #define MODE_THIN 131072
 #define MODE_OPEN 262144
 #define MODE_ROOFS 524288
+#define MODE_SOFT 1048576
 
 #define SIGNATURE "RootConstants(num32BitConstants = 16, b0), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t1, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t2, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
@@ -642,6 +645,96 @@ int sky_remembered(float3 direction, float column)
         }
     }
     return -1;
+}
+
+// What the memory keeps of the sky toward the world's direction `world`,
+// read between the four cells around it by how near each lies rather than
+// from the one it falls in: the share of the sky weighted by how sure each
+// cell is, and how sure they are, so the read moves smoothly as the
+// direction moves from one cell to the next.
+float2 remembered_between(float3 world)
+{
+    float2 at = (folded(world) * 0.5 + 0.5) * MEMORY_SIDE - 0.5;
+    int2 corner = int2(floor(at));
+    float2 part = at - float2(corner);
+    float sky = 0.0;
+    float sure = 0.0;
+    for (int k = 0; k < 4; k++)
+    {
+        int2 offset = int2(k & 1, k >> 1);
+        int2 cell = clamp(corner + offset, int2(0, 0), int2(MEMORY_SIDE - 1, MEMORY_SIDE - 1));
+        float2 near_by = float2(offset.x == 1 ? part.x : 1.0 - part.x, offset.y == 1 ? part.y : 1.0 - part.y);
+        float2 kept = tiles[MEMORY + 2 * (cell.y * MEMORY_SIDE + cell.x) + 1].xy;
+        float weight = near_by.x * near_by.y * saturate(kept.y);
+        sky += weight * saturate(kept.x);
+        sure += weight;
+    }
+    return float2(sky, sure);
+}
+
+// How far the memory holds that no sky lies along the ways from `from` to
+// `edge`, in the camera's view, `right`, `up` and `ahead` turning them into
+// the world's: ABOVE_STEPS ways, both ends among them, read as
+// `remembered_between` reads them and taken in turn as `sky_remembered`
+// takes the first it is sure of, but softly: each takes, of what the ways
+// before it left, as much as twice its sureness, whole from half sure up,
+// and lends it the share of no sky it reads; what none takes counts as
+// open, as where the memory is sure of nothing.
+float covered_toward(float3 from, float3 edge, float3 right, float3 up, float3 ahead)
+{
+    float left_over = 1.0;
+    float covered = 0.0;
+    [loop]
+    for (int i = 0; i < ABOVE_STEPS; i++)
+    {
+        float3 way = lerp(from, edge, float(i) / float(ABOVE_STEPS - 1));
+        float3 world = way.x * right + way.y * up + way.z * ahead;
+        float2 kept = remembered_between(world);
+        float sky = kept.y > 1e-6 ? kept.x / kept.y : 0.0;
+        float taken = left_over * saturate(2.0 * kept.y);
+        covered += taken * (1.0 - sky);
+        left_over -= taken;
+    }
+    return covered;
+}
+
+// How far the memory holds that no sky lies above the picture's top along
+// `direction`, whose way leaves the picture through it in column `column`,
+// 0 to 1: the mean over ABOVE_SPREAD columns spread over ABOVE_WIDTH of the
+// picture's width around it, past its sides too, of what `covered_toward`
+// finds from the direction to the top edge in each. A step of a cell sure
+// of the sky beside one sure of none, as tall buildings and the gaps
+// between them leave along the skyline, decided whole columns from the top
+// of the picture to its bottom where the first cell the memory was sure of
+// decided alone; read between cells and over a stretch of columns the
+// answer slopes smoothly across the screen and moves smoothly from frame to
+// frame as the memory and the camera move. 0 where the camera was never
+// taken or the memory is not asked for.
+float covered_above(float3 direction, float column)
+{
+    if ((mode & MODE_SEEN) == 0)
+    {
+        return 0.0;
+    }
+    float4 right = tiles[CAMERA_KEPT];
+    if (right.w <= 0.0)
+    {
+        return 0.0;
+    }
+    float3 up = tiles[CAMERA_KEPT + 1].xyz;
+    float3 ahead = tiles[CAMERA_KEPT + 2].xyz;
+    float2 picture = float2(depth_size);
+    float across = clamp((column + 0.5) / picture.x * 2.0 - 1.0, -1.0, 1.0);
+    float3 from = normalize(direction);
+    float covered = 0.0;
+    [loop]
+    for (int s = 0; s < ABOVE_SPREAD; s++)
+    {
+        float spread = across + (float(s) / float(ABOVE_SPREAD - 1) - 0.5) * ABOVE_WIDTH;
+        float3 edge = normalize(float3(spread * half_height * picture.x / picture.y, half_height, 1.0));
+        covered += covered_toward(from, edge, right.xyz, up, ahead);
+    }
+    return saturate(covered / float(ABOVE_SPREAD));
 }
 
 // Whether the way from `start` along `direction` reaches the sky inside
@@ -1342,9 +1435,12 @@ float4 lent(float4 place, float4 turned, float3 here, bool here_sky, float soft)
 }
 
 // Whether a ceiling stands over the surface a grid point shows at `here`,
-// through `shown`, for the open places' hold, 1 or 0: the picture shows one
-// over it, or the way straight up leaves the picture through its top where
-// the memory is sure it saw no sky that way.
+// through `shown`, for the open places' hold, 0 to 1: 1 where the picture
+// shows one over it; where the way straight up leaves the picture through
+// its top, with the soft memory asked for, how far the memory holds that no
+// sky lies that way, as `covered_above` gives it, else 1 where the memory is
+// sure it saw no sky that way, the first cell it is sure of deciding for the
+// whole column; 0 otherwise.
 float covered_over(int2 shown, float3 here)
 {
     float3 start = here + facing_normal(shown, here) * (0.05 + 0.002 * here.z);
@@ -1352,6 +1448,10 @@ float covered_over(int2 shown, float3 here)
     int end = way_up(start, exit);
     if (end == 2)
     {
+        if ((mode & MODE_SOFT) != 0)
+        {
+            return covered_above(float3(0.0, 1.0, 0.0), exit.x);
+        }
         return sky_remembered(float3(0.0, 1.0, 0.0), exit.x) == 0 ? 1.0 : 0.0;
     }
     return end == 1 ? 1.0 : 0.0;

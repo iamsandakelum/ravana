@@ -125,6 +125,7 @@ fn settings(share: f32, reflected: Option<Reflected>) -> Settings {
         open: true,
         split: true,
         roofs: true,
+        open_soft: true,
     }
 }
 

@@ -255,6 +255,11 @@ pub const MODE_OPEN: u32 = 262_144;
 /// picture shows from above that the way comes out over.
 pub const MODE_ROOFS: u32 = 524_288;
 
+/// The mode's bit for the open places' hold above the picture's top taken
+/// softly from the memory, read between its cells and weighed by how sure
+/// they are, in place of the first cell it is sure of.
+pub const MODE_SOFT: u32 = 1_048_576;
+
 /// What a reflections' dispatch is filled with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rays {
@@ -685,9 +690,9 @@ pub const SPLIT_GROUPS: [u32; 3] = [GRID[0] / 16, GRID[1], 1];
 /// kept inside the picture and above it, the shading, the share of the
 /// sky taken from the memory, the holders' light, the game's cones, the
 /// far sky, the steady share, the covered places, the settled hold, the
-/// smooth read, the thin parts, the open places and the roofs as the
-/// settings ask, and the glass's depth, the camera's rows and the kept
-/// depth as `targets` bind them.
+/// smooth read, the thin parts, the open places, the roofs and the soft
+/// memory above the picture as the settings ask, and the glass's depth,
+/// the camera's rows and the kept depth as `targets` bind them.
 pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
     [
         (settings.gloss.room, MODE_ROOM),
@@ -709,6 +714,7 @@ pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
         (settings.thin, MODE_THIN),
         (settings.open, MODE_OPEN),
         (settings.roofs, MODE_ROOFS),
+        (settings.open_soft, MODE_SOFT),
     ]
     .into_iter()
     .filter(|(on, _)| *on)
