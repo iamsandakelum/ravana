@@ -572,10 +572,10 @@ fn swap_in(
 /// lie apart; a bottom level made, ended or changed so noted for the
 /// instances' tables, and a bottom level put or taken out so noted for the
 /// sort of instances naming none (`nameless`). While calls are numbered
-/// (`order`), a bottom level put by a call before the one whose structure
-/// stands at `at` is dropped, counted, and one takes out none put by a call
-/// after its own: the title gave the memory back between the two calls, so
-/// it stands for the lists the card runs before the give-back ends it.
+/// (`order`), a bottom level put by a call before the one that put what
+/// stands at `at` is dropped, counted, and none put by a call after its own
+/// is taken out: the title gave that memory back between the two calls,
+/// and the older one stands only until that give-back ends it.
 fn put_in(book: &mut BTreeMap<u64, Structure>, at: u64, structure: Structure) {
     let numbered = order::on() && !structure.top;
     let newer = |other: &Structure| numbered && other.born > structure.born;
