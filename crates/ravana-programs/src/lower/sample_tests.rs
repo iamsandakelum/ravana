@@ -14,7 +14,9 @@
 //! branch chose and through the immediate sampler a branch chose; and a
 //! volume sampled at level 0 through a sampler that
 //! filters linearly, by the host and by hand where the switch asks. What
-//! is refused gives its reason.
+//! is refused gives its reason. With the game's archive, the title's
+//! programs that choose between two immediate samplers by a branch on a
+//! constant take both.
 
 use ravana_d3d::{SamplerState, TexelFormat, TextureView};
 
@@ -25,8 +27,58 @@ use super::card::{
 };
 use super::options::{HostFacts, LowerSwitches};
 use crate::container::{Container, Tag};
+use crate::emit::translate::translate;
 use crate::encode::{LITERAL, int, mimg, smem, sop1, sopc, sopp, vgpr, vop1, vop2, vopc};
 use crate::native::{self, Dispatch, ResourceKind, RootKind, StageIo};
+use crate::replace::card::{card_options, console};
+
+/// The title's programs whose sampler a branch on a constant picks, by
+/// short key: the deferred textured pixels, ten; the lit ones, seven; the
+/// reflection-mapped ones, seven; the mirror-reflected ones, seven; the
+/// puddles' detection, six; the terrain's tessellation, two; the cascade
+/// shadows' tessellation, one.
+const CHOOSING_SAMPLERS: [u64; 40] = [
+    0x0062_6745_1F43_E7DE,
+    0x103E_E468_BB36_E9F7,
+    0x45FA_7619_1E66_C3CE,
+    0x481A_B63A_1473_061D,
+    0x54FA_C5D3_E86F_9AA3,
+    0x70B1_E733_C912_C8E9,
+    0x7DA1_402A_BC1D_4AF4,
+    0x9132_1F99_4843_5001,
+    0xCE86_CDEE_A9F1_B2C7,
+    0xF70D_4E2A_8EB3_54A6,
+    0x17CB_5F10_75A0_0EF9,
+    0x5FF5_FD06_11B0_44D1,
+    0x70CB_520E_F827_5799,
+    0x71F3_18DE_CC12_33B0,
+    0xBB23_EAAC_564F_1D86,
+    0xC8BF_259E_9873_6FAF,
+    0xD7F8_7775_F42F_AB9F,
+    0x36FC_FA1F_850B_DCF1,
+    0x4336_A359_92D1_FA4B,
+    0x5889_9977_D59E_95C9,
+    0x676C_77FE_81C7_3CE6,
+    0x8F08_7112_9B4F_3061,
+    0xCBF2_F85A_3C0E_5043,
+    0xE2F9_5452_ECAE_B5E6,
+    0x0281_9821_9DB4_3888,
+    0x3867_7130_6A52_6F9E,
+    0x433F_B2AE_EC8A_63F2,
+    0x4909_CCD6_9EF2_9DED,
+    0x6C3A_24AB_3406_C760,
+    0x95D1_4FAC_2A5B_5840,
+    0xCBFE_BA8F_CE1D_D1AE,
+    0x023E_53B0_8CE0_1357,
+    0x5A94_C88F_2EE4_0BC8,
+    0x86C2_1440_5BF2_2736,
+    0xA7DC_32BF_2185_E215,
+    0xBC78_A82B_A238_2A71,
+    0xD54B_A0FF_001D_ABDD,
+    0xEFCE_39EC_51C4_43C0,
+    0xF4FD_42DC_10EB_D74D,
+    0x925D_917C_E786_62EB,
+];
 
 /// The heap slot the table starts at.
 const TABLE: u32 = 2;
@@ -1382,6 +1434,35 @@ fn samples_through_an_immediate_sampler_a_branch_chose() {
                     "choice {choice} at {x}, {y}"
                 );
             }
+        }
+    }
+}
+
+/// The title's programs whose sampler a branch on a constant picks: where
+/// the constant is 1.0 a sampler clamping every axis to the last texel,
+/// else one wrapping, its other three words alike, chosen before each of
+/// 101 samples in all, some with the texture's descriptor loaded in each
+/// arm too: the deferred, lit and reflection-mapped textured pixels, the
+/// mirror-reflected ones, the puddles' detection, the terrain's and the
+/// cascade shadows' tessellation. Each translates with both samplers among
+/// its static samplers, as a choice among immediate samplers samples
+/// through each in its arm. Skipped without `RAVANA_GAME_DIR`.
+#[test]
+fn title_programs_choosing_their_sampler_by_a_branch_take_both() {
+    let clamped = [0x92, 0x00C0_0000, 0x1850_0000, 0];
+    let wrapped = [0, 0x00C0_0000, 0x1850_0000, 0];
+    for key in CHOOSING_SAMPLERS {
+        let Some(container) = console(&format!("{key:016x}")) else {
+            return;
+        };
+        let program = translate(&container, &card_options())
+            .unwrap_or_else(|error| panic!("{key:016x} does not translate: {error}"));
+        for words in [clamped, wrapped] {
+            assert!(
+                program.sampler_words.contains(&words),
+                "{key:016x}: {:x?}",
+                program.sampler_words
+            );
         }
     }
 }
