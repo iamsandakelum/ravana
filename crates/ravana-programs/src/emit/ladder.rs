@@ -40,6 +40,7 @@ use crate::native::{self, Stage, StageIo};
 use crate::prepare::{Prepared, prepare_form};
 use ruled::{
     Ruled, fetch_widened, lane_paired, lds_counter, marked, more_paired, own_barriers, ruled,
+    water_first,
 };
 
 mod ruled;
@@ -346,7 +347,7 @@ impl Ladder<'_> {
     fn further(&self) -> bool {
         self.options.ladder.forms.idiom
             || own_barriers(self.key).is_some()
-            || ruled(self.key) == Some(Ruled::LocalFirst)
+            || self.rule() == Some(Ruled::LocalFirst)
     }
 
     /// The modes of local waves: each host wave of a console wave acting
@@ -606,7 +607,7 @@ impl Ladder<'_> {
     /// host. None for another program, with local waves switched off, or
     /// where the idiom does not hold or the local waves do not lower.
     fn local_first(&self, prepared: &Prepared) -> Option<(Emitted, Rung)> {
-        let local_rule = ruled(self.key).filter(|_| !self.taken_out()) == Some(Ruled::LocalFirst);
+        let local_rule = self.rule().filter(|_| !self.taken_out()) == Some(Ruled::LocalFirst);
         if !local_rule
             || self.native.stage != Stage::Cs
             || !self.halves()
@@ -783,7 +784,7 @@ impl Ladder<'_> {
         let widest = self.options.host.widest_wave;
         let usable =
             |emitted: Emitted, rung: Rung| emitted.usable(widest).then_some((emitted, rung));
-        let rule = ruled(self.key).filter(|_| !self.taken_out());
+        let rule = self.rule().filter(|_| !self.taken_out());
         let local_modes = self.local_modes();
         if rule == Some(Ruled::WaveFirst)
             && let Some(found) = usable(self.widen(&prepared.program, false, true), Rung::Widened)
@@ -996,10 +997,19 @@ impl Ladder<'_> {
     fn whole_wave(&self) -> bool {
         let listed = match self.options.ladder.wide {
             WaveWide::Never => false,
-            WaveWide::Ruled => ruled(self.key) == Some(Ruled::WaveFirst),
+            WaveWide::Ruled => self.rule() == Some(Ruled::WaveFirst),
             _ => WHOLE_WAVE.contains(&self.digest),
         };
         listed && !self.taken_out()
+    }
+
+    /// How the default order takes the program: as its short key is ruled,
+    /// and widened as built first for one of the water's volumetrics while
+    /// their switch is on.
+    fn rule(&self) -> Option<Ruled> {
+        ruled(self.key).or_else(|| {
+            (self.options.ladder.water_first && water_first(self.key)).then_some(Ruled::WaveFirst)
+        })
     }
 
     /// Whether `RAVANA_WAVE_WIDE_SKIP` names the program's short key: it
