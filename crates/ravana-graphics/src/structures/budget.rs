@@ -500,6 +500,13 @@ impl Queue {
         before - self.waiting.len()
     }
 
+    /// Whether a build waits at an address from `start` up to `end`.
+    pub(super) fn waits_within(&self, start: u64, end: u64) -> bool {
+        self.waiting
+            .iter()
+            .any(|((job, _, _), _)| (start..end).contains(&job.destination))
+    }
+
     /// The builds waiting now, those held since the start, and those given
     /// first since the start as top levels wanted them and as they waited
     /// long.
@@ -559,6 +566,14 @@ pub(super) fn forget(start: u64, end: u64) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .forget(start, end);
+}
+
+/// Whether a build waits in memory from `start` up to `end`.
+pub(super) fn waits_within(start: u64, end: u64) -> bool {
+    QUEUE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .waits_within(start, end)
 }
 
 /// Since the start: bottom levels held as their memory would pass its
@@ -859,7 +874,8 @@ mod tests {
 
     /// A build asked again for an address replaces the one waiting there;
     /// a copy takes out the one it copies; memory given back takes those
-    /// in it.
+    /// in it; the builds left are found waiting in the memory they lie in
+    /// and none elsewhere.
     #[test]
     fn waiting_builds_are_replaced_taken_and_forgotten() {
         let mut queue = Queue::new();
@@ -876,6 +892,9 @@ mod tests {
         assert!(queue.take(0x40, 1).is_none());
         assert_eq!(queue.forget(0x50, 0x60), 1);
         assert_eq!(queue.figures().0, 2);
+        let found = [(0x30, 0x31), (0x31, 0x60), (0x60, 0x61), (0x40, 0x60)]
+            .map(|(start, end)| queue.waits_within(start, end));
+        assert_eq!(found, [true, false, true, false]);
     }
 
     /// A build held keeps its inputs where they are kept: it waits until

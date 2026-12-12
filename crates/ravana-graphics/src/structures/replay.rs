@@ -345,7 +345,7 @@ enum Call {
     /// flag says so.
     Copy(u64, u64, bool),
     /// The block of structure memory at the address given back, and made
-    /// again.
+    /// again ([`whole_block_back`]).
     GiveBack(u64),
     /// A top level whose instances name the bottom levels given in turn, as
     /// a trace recorded them.
@@ -921,7 +921,7 @@ impl<'a> Replay<'a> {
             }
             Call::Copy(to, from, compact) => record_copy(self.host, list, (to, from), compact),
             Call::GiveBack(block) => {
-                given_back(block);
+                whole_block_back(block);
                 block_made(block, BLOCK_BYTES);
             }
             Call::Named(job, names) => {
@@ -1316,9 +1316,20 @@ fn afresh() {
     for block in 0..BLOCKS {
         let at = FIRST_BLOCK + block * BLOCK_BYTES;
         block_made(at, BLOCK_BYTES);
-        given_back(at);
+        whole_block_back(at);
         block_made(at, BLOCK_BYTES);
     }
+}
+
+/// Gives back the block of structure memory at `block` with every
+/// structure in it, as the title's arena does: the range standing at the
+/// block's own address first, where one stands while the block holds
+/// more, then the block, so the replay's blocks end whole as before
+/// `RAVANA_RT_FIRST_RANGES` took the first apart; a block with nothing
+/// there goes at the first, and the second then gives back nothing.
+fn whole_block_back(block: u64) {
+    given_back(block);
+    given_back(block);
 }
 
 /// Tells the card's failure `text` on the tests' error output, the loss
