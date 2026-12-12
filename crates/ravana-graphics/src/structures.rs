@@ -39,11 +39,14 @@
 //! memory the title gives back ends with it, every one in a block given
 //! back too, but the bottom level standing at a block's own address alone
 //! while the block holds more, as the title's arena hands out its first
-//! range there, unless `RAVANA_RT_FIRST_RANGES=0`. What a list does to the
-//! book is seen by other lists only once it is sent, in the order the card
-//! runs them (`book`), and every build or copy takes a range of its own, as
-//! the card may still read the one standing for a list sent before; only
-//! an update in place writes where its source lies, and, unless
+//! range there, unless `RAVANA_RT_FIRST_RANGES=0`; once every structure
+//! call the title made before the give-back is sent, and only what those
+//! calls put, unless `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` (`order`). What a
+//! list does to the book is seen by other lists only once it is sent, in
+//! the order the card runs them (`book`), and every build or copy takes a
+//! range of its own, as the card may still read the one standing for a
+//! list sent before; only an update in place writes where its source
+//! lies, and, unless
 //! `RAVANA_RT_TOPS_IN_PLACE=0` or `RAVANA_ORDERED_NAMES=0`, a top level
 //! built whole where the one built whole last recorded at its address lies
 //! when that range takes it (`homes`). A dispatch binds a top level's
@@ -83,6 +86,7 @@ mod frozen;
 mod homes;
 mod instances;
 mod nameless;
+mod order;
 mod positions;
 mod posted;
 mod record;
@@ -434,6 +438,8 @@ struct Structure {
     /// The stamp its range's slot holds once the card has built it
     /// (`stamps`).
     stamp: u32,
+    /// The number of the title's call that put it (`order`); 0 for none.
+    born: u64,
 }
 
 /// Builds, updates, rehydrates, copies, top levels whose instances the
@@ -609,16 +615,90 @@ pub fn block_made(memory: u64, size: u64) {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(memory, size);
+        order::block_made(memory);
     }
 }
 
 /// Ends the structures in the title's structure memory given back at
-/// `memory`: every one in its block where it is a block given back
-/// (`given_block`), else the one built there.
+/// `memory`: every one in its block where it is a block given back, else
+/// the one built there. The build waiting there for a later frame is
+/// dropped at once; the rest waits for every structure call the title made
+/// before it to be sent and then ends only what those calls put
+/// (`ended_in_order`), unless `RAVANA_RT_GIVE_BACKS_IN_ORDER=0`, which
+/// ends it at once (`ended_at_call`).
 pub fn given_back(memory: u64) {
     if record::on() {
         record::given_back(memory);
     }
+    if !order::on() {
+        ended_at_call(memory);
+        return;
+    }
+    let block = BLOCKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&memory)
+        .copied();
+    let there = (memory, memory.saturating_add(1));
+    let waited = budget::waits_within(there.0, there.1);
+    budget::forget(there.0, there.1);
+    let held = BOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&memory);
+    order::give_back(memory, (block, waited, held));
+}
+
+/// Ends what the memory `given` gave back holds, now that every structure
+/// call made before it was sent or let go: where it gave back a block that
+/// is not its first range alone ([`first_range`]), the block no longer
+/// among the blocks unless one was made there since, the builds waiting in
+/// it dropped, and every structure in it a call before it put; else the
+/// structure at its address, where a call before it put it. A structure
+/// ended that the book did not hold at the give-back's call is counted:
+/// ending at the call missed it.
+fn ended_in_order(given: &order::Given) {
+    let memory = given.memory;
+    let whole = given
+        .block
+        .filter(|&size| !(first_ranges() && first_range(memory, size, given.waited)));
+    if given.block.is_some() && whole.is_none() {
+        COUNTS[FIRST_RANGES_ALONE].fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(size) = whole
+        && !order::made_since(given)
+    {
+        BLOCKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&memory);
+        budget::forget(memory.saturating_add(1), memory.saturating_add(size));
+    }
+    let end = memory.saturating_add(whole.unwrap_or(1));
+    let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let ended: Vec<u64> = book
+        .range(memory..end)
+        .filter(|(_, structure)| structure.born < given.number)
+        .map(|(&at, _)| at)
+        .collect();
+    for at in &ended {
+        if book.remove(at).is_some_and(|structure| !structure.top) {
+            instances::changed();
+        }
+    }
+    drop(book);
+    if !given.held && ended.first() == Some(&memory) {
+        order::count(order::LATE);
+    }
+    nameless::ended(&ended);
+    COUNTS[GIVEN_BACK].fetch_add(u64::try_from(ended.len()).unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Ends at once the structures in the title's structure memory given back
+/// at `memory`, as `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` has it: every one in
+/// its block where it is a block given back (`given_block`), else the one
+/// built there.
+fn ended_at_call(memory: u64) {
     let block = given_block(memory);
     budget::forget(memory, memory.saturating_add(block.unwrap_or(1)));
     let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -653,7 +733,8 @@ fn given_block(memory: u64) -> Option<u64> {
         .unwrap_or_else(PoisonError::into_inner)
         .get(&memory)
         .copied()?;
-    if first_ranges() && first_range(memory, size) {
+    let waited = budget::waits_within(memory, memory.saturating_add(1));
+    if first_ranges() && first_range(memory, size, waited) {
         COUNTS[FIRST_RANGES_ALONE].fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -665,19 +746,18 @@ fn given_block(memory: u64) -> Option<u64> {
 
 /// Whether memory given back at `memory`, the address of a block of `size`
 /// bytes, is the bottom level there rather than the block: one stands there
-/// or its build waits for a later frame, and the block holds another bottom
-/// level or a build waits for it past that address. The title's arena of
-/// bottom levels hands out its first range at its block's address and gives
-/// each range back through the same call as a block, and it gives its block
-/// back only once nothing it handed out stands, so a top level's or a
-/// single structure's block, holding one structure at its address, goes
-/// whole.
-fn first_range(memory: u64, size: u64) -> bool {
+/// or its build waited for a later frame at the give-back's call,
+/// `waited`, and the block holds another bottom level or a build waits for
+/// it past that address. The title's arena of bottom levels hands out its
+/// first range at its block's address and gives each range back through
+/// the same call as a block, and it gives its block back only once nothing
+/// it handed out stands, so a top level's or a single structure's block,
+/// holding one structure at its address, goes whole.
+fn first_range(memory: u64, size: u64, waited: bool) -> bool {
     let (past, end) = (memory.saturating_add(1), memory.saturating_add(size));
-    let waiting_there = budget::waits_within(memory, past);
     let waiting_past = budget::waits_within(past, end);
     let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
-    let there = waiting_there || book.get(&memory).is_some_and(|structure| !structure.top);
+    let there = waited || book.get(&memory).is_some_and(|structure| !structure.top);
     there && (waiting_past || book.range(past..end).any(|(_, structure)| !structure.top))
 }
 
@@ -698,7 +778,7 @@ fn first_ranges() -> bool {
 /// first, then this call's that fit, the rest waiting for a later frame,
 /// and those estimated past what the card may run at once refused; nothing
 /// without host structures, and nothing but a count on a list that is not
-/// Ravana's or has no PC list.
+/// Ravana's or has no PC list. The call takes its number now (`order`).
 pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     if jobs.is_empty() || !on() {
         return;
@@ -706,7 +786,9 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     if !TELLING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
+    let call = order::called();
     at_place(list, move |host, current| {
+        book::calling(current, call);
         called(host, current, jobs, rehydrate);
     });
 }
@@ -866,12 +948,15 @@ fn refuse_costly(list: &mut HostList, job: &Job) {
 /// Records at this place of the title's `list` a copy of the structure at
 /// title address `from` to `to` in the console's copy `mode`: a
 /// compaction where it asks one and the structure's compacted size was
-/// written, else a clone; nothing without host structures.
+/// written, else a clone; nothing without host structures. The call takes
+/// its number now (`order`).
 pub fn copy(list: usize, to: u64, from: u64, mode: u32) {
     if to == 0 || from == 0 || to == from || !on() {
         return;
     }
+    let call = order::called();
     at_place(list, move |host, current| {
+        book::calling(current, call);
         if record::on() {
             record::copy(current.number(), (to, from), mode == COMPACT);
         }
@@ -1823,6 +1908,7 @@ impl Placed {
             copy: self.copy.clone(),
             compacted: self.compacted.clone(),
             stamp: self.stamp.0,
+            born: 0,
         }
     }
 }
@@ -2943,9 +3029,12 @@ fn speak_peak() {
 /// processor read, the calls on no list of Ravana's, the geometries whose
 /// indices or positions were unpacked, the structures ended as the title
 /// gave their memory back and the bottom levels given back alone at the
-/// address of a block holding more ([`first_range`]), the compactions with
-/// the bytes they took the ranges from and to and those made as clones for
-/// want of a compacted
+/// address of a block holding more ([`first_range`]), the give-backs that
+/// waited for calls before them, those that ended a structure the book did
+/// not hold at their call, those that went past a call left open, and the
+/// bottom levels dropped as put after a newer one (`order`), the
+/// compactions with the bytes they took the ranges from and to and those
+/// made as clones for want of a compacted
 /// size, the compactions of Ravana's own with their bytes, those not
 /// built by why, with the cost budget the ratio in thousandths the card's
 /// measured time taught, the chunks it measured past 100 ms, the
@@ -2983,6 +3072,7 @@ fn speak(_frames: u64, long: bool) {
     let (buffers, bytes) = slabs::figures();
     let (pool, copied) = positions::figures();
     let [bound_built, bound_empty, bound_behind, bound_stale] = binds();
+    let [waited, late, forced, dropped] = order::figures();
     tracing::info!(
         target: "d3d12",
         builds = counts[BUILDS],
@@ -3000,6 +3090,10 @@ fn speak(_frames: u64, long: bool) {
         unpacked_positions = counts[UNPACKED_POSITIONS],
         given_back = counts[GIVEN_BACK],
         first_ranges = counts[FIRST_RANGES_ALONE],
+        given_back_waited = waited,
+        given_back_late = late,
+        given_back_forced = forced,
+        puts_dropped = dropped,
         compacted = counts[COMPACTED],
         compacted_from_mib = counts[COMPACTED_FROM] >> 20,
         compacted_to_mib = counts[COMPACTED_TO] >> 20,
