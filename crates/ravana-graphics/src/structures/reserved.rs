@@ -7,7 +7,9 @@
 //! the submissions. It always grows to a sixteenth of the line texture
 //! copies are kept under, however full the card, the copies giving way to
 //! it, and past that while the card's use stays under the line; a heap is
-//! made zeroed, as the card makes every heap.
+//! made zeroed, as the card makes every heap. Chunks past what lies in it
+//! are given back from its end ([`Reserved::shrink`]): mapped to nothing on
+//! the host's queue, their heaps let go once the card has run that far.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -17,8 +19,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
     D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NONE,
-    D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE, ID3D12Heap, ID3D12Pageable,
-    ID3D12Resource,
+    D3D12_TILE_RANGE_FLAG_NULL, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
+    ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -201,6 +203,82 @@ impl Reserved {
         chunks.extend(made);
         self.mapped.store(mapped + bytes, Ordering::Release);
         Some((mapped, bytes))
+    }
+}
+
+/// Heaps of chunks given back, let go together once the card has run past
+/// their unmapping.
+struct Unmapped(
+    #[expect(
+        dead_code,
+        reason = "held so that the heaps are let go only once the card has run past their unmapping"
+    )]
+    Vec<ID3D12Heap>,
+);
+
+// SAFETY: D3D12 objects are free-threaded; nothing reads these heaps once
+// their chunks are mapped to nothing.
+unsafe impl Send for Unmapped {}
+
+impl Reserved {
+    /// Gives back on `host` the chunks mapped past the bytes `keep` leaves:
+    /// `keep` is given the bytes mapped and gives those to keep, under the
+    /// lock that grows the buffer, the caller taking every byte past them
+    /// out of use there; they are kept to the next chunk, one chunk at
+    /// least. The chunks past them are mapped to nothing on the host's
+    /// queue, behind every list sent before, which alone could name bytes
+    /// the caller took out of use, and their heaps let go once the card has
+    /// run the next submission. The bytes given back.
+    pub(super) fn shrink(&self, host: &Host, keep: impl FnOnce(u64) -> u64) -> u64 {
+        let mut chunks = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
+        let mapped = self.mapped.load(Ordering::Acquire);
+        let kept = keep(mapped).max(CHUNK).next_multiple_of(CHUNK).min(mapped);
+        let Ok(first) = usize::try_from(kept / CHUNK) else {
+            return 0;
+        };
+        if kept >= mapped || first >= chunks.len() {
+            return 0;
+        }
+        let tiles = u32::try_from((mapped - kept) / TILE).unwrap_or(0);
+        let coordinate = D3D12_TILED_RESOURCE_COORDINATE {
+            X: u32::try_from(kept / TILE).unwrap_or(u32::MAX),
+            Y: 0,
+            Z: 0,
+            Subresource: 0,
+        };
+        let size = D3D12_TILE_REGION_SIZE {
+            NumTiles: tiles,
+            UseBox: false.into(),
+            Width: tiles,
+            Height: 1,
+            Depth: 1,
+        };
+        let flags = D3D12_TILE_RANGE_FLAG_NULL;
+        let (offset, count) = (0_u32, tiles);
+        unsafe {
+            host.queue().UpdateTileMappings(
+                &self.resource,
+                1,
+                Some(&raw const coordinate),
+                Some(&raw const size),
+                None,
+                1,
+                Some(&raw const flags),
+                Some(&raw const offset),
+                Some(&raw const count),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        };
+        let gone = Unmapped(chunks.drain(first..).collect());
+        self.mapped.store(kept, Ordering::Release);
+        drop(chunks);
+        let number = if crate::resource::release::in_air() {
+            crate::host::numbered() + 1
+        } else {
+            0
+        };
+        crate::resource::release::after(number, gone);
+        mapped - kept
     }
 }
 

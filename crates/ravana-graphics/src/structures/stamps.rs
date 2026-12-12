@@ -10,6 +10,10 @@
 //! card has not built that structure yet in its order, and the instance
 //! names none, counted as named before built (`instances`). A range takes
 //! a slot while it lives; past [`SLOTS`] one has none and is not checked.
+//! Past the stamps the buffer holds each slot's mark: the frame an
+//! instance pass last found the bottom level of that slot in its table, a
+//! top level naming it, which the slot takes as it is taken, so a
+//! structure just made counts as named (`evict`).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -96,7 +100,7 @@ fn made(host: &Host) -> Result<Stamps, String> {
         .map_err(|error| format!("write_stamps: {error}"))?;
     let root: ID3D12RootSignature =
         unsafe { device.CreateRootSignature(0, &code) }.map_err(|error| error.message())?;
-    let bytes = 4 * u64::from(SLOTS);
+    let bytes = 8 * u64::from(SLOTS);
     let buffer = factory::make(host, Kind::Shared, bytes)
         .filter(|buffer| buffer.cpu != 0)
         .ok_or_else(|| String::from("no buffer of slots in memory the processor reads"))?;
@@ -137,8 +141,8 @@ impl Drop for Slot {
     }
 }
 
-/// A slot of the buffer on `host`; none past [`SLOTS`] or without the
-/// buffer.
+/// A slot of the buffer on `host`, its mark the frame now; none past
+/// [`SLOTS`] or without the buffer.
 pub(super) fn take(host: &Host) -> Option<Slot> {
     let stamps = stamps(host)?;
     let mut free = stamps.free.lock().unwrap_or_else(PoisonError::into_inner);
@@ -150,7 +154,32 @@ pub(super) fn take(host: &Host) -> Option<Slot> {
         }
         None => return None,
     };
+    drop(free);
+    let at = stamps.buffer.cpu + 4 * usize::try_from(SLOTS + place).unwrap_or(0);
+    unsafe { std::ptr::with_exposed_provenance_mut::<u32>(at).write_volatile(mark_now()) };
     Some(Slot { place })
+}
+
+/// The mark the frame now gives: its number's low 32 bits, never 0, which
+/// tells the instance pass to mark nothing.
+pub(super) fn mark_now() -> u32 {
+    u32::try_from(crate::frames_begun() & u64::from(u32::MAX))
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// The mark of the slot at `place`: the frame an instance pass last found
+/// its bottom level, or the frame it was taken, read without a lock; none
+/// past the slots or without the buffer.
+pub(super) fn marked(place: u32) -> Option<u32> {
+    STAMPS
+        .get()
+        .and_then(Option::as_ref)
+        .filter(|_| place < SLOTS)
+        .map(|stamps| {
+            let at = stamps.buffer.cpu + 4 * usize::try_from(SLOTS + place).unwrap_or(0);
+            unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_volatile() }
+        })
 }
 
 /// The card address of the buffer, which the instance pass reads; none

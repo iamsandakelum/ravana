@@ -79,7 +79,7 @@ pub use settings::{
 pub use shape::ShapeGlobals;
 pub use slots::SlotFree;
 pub use streamed::VertexCopyFills;
-pub use structures::StructureMemory;
+pub use structures::{ARENA_HANDED_OUT, ARENA_OWNS, Arena as StructureArena, StructureMemory};
 pub use subscriptions::{Unsubscribe, Unsubscribes};
 pub use tables::{TableFills, TableLayout};
 pub use unbuilt::UnbuiltWork;
@@ -813,6 +813,27 @@ mod tests {
             memory.verify(base, |address, _| address != given_back),
             Some(memory.given_back.offset)
         );
+    }
+
+    /// The arena's pointer lies in the data, its load inside the give-back
+    /// function, whose displacement reaches the pointer; another pointer or
+    /// other bytes fail the check.
+    #[test]
+    fn the_structure_arena_is_loaded_where_it_lies() {
+        let memory = &HOOKS_1_0_2_1.structure_memory;
+        let arena = memory.arena;
+        assert!(arena.pointer >= DATA_START);
+        let (load, bytes) = arena.load;
+        assert!(load > memory.given_back.offset && load < memory.given_back.offset + 0x40);
+        assert_eq!(bytes.len(), 7);
+        let base = 0x1_4000_0000;
+        assert!(arena.verify(base, |_, _| true));
+        assert!(!arena.verify(base, |_, _| false));
+        let elsewhere = super::StructureArena {
+            pointer: arena.pointer + 8,
+            ..arena
+        };
+        assert!(!elsewhere.verify(base, |_, _| true));
     }
 
     /// The loaded textures' functions and call sites lie in the code with

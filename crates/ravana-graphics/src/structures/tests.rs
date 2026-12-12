@@ -415,7 +415,7 @@ fn copied_now(
     (to, from): (u64, u64),
     compact: bool,
 ) {
-    record_copy(host, list, (to, from), compact);
+    record_copy(host, list, (to, from), (compact, None));
     submitted(list);
 }
 
@@ -789,6 +789,98 @@ fn structures_end_with_their_memory() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// A rehydrate of `triangles` at `destination`, given the least bytes, as
+/// the title's prebuilt bottom levels in streamed memory are.
+fn prebuilt(destination: u64, triangles: Triangles) -> Job {
+    Job {
+        span: crate::rays::ALIGNMENT,
+        ..job(destination, 0, 0, Inputs::Bottom(vec![triangles]))
+    }
+}
+
+/// On the card: bottom levels the title rehydrates into streamed memory
+/// end as that memory is released. One sent before the release ends, and
+/// its range goes once its list is let go; one whose call came before the
+/// release, its list sent after, ends once that list is sent; one
+/// rehydrated at a released address by a call after the release, its list
+/// sent before the release's turn, stands; one beside the range stands; a
+/// build held there for a later frame is dropped at the release. With
+/// `RAVANA_RT_STREAMED_RELEASES=0` every one stands, its range with it,
+/// and the held build still waits, as before: a session's worth of
+/// prebuilt bottom levels stood so for good.
+#[test]
+fn prebuilt_bottom_levels_end_with_their_streamed_memory_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let after = |base: u64| {
+        let (first, second, held, gone, beside) = (
+            base + 0x100,
+            base + 0x4100,
+            base + 0x8100,
+            base + 0xC100,
+            base + 0x10_0100,
+        );
+        let mut standing = HostList::fresh(host).unwrap();
+        let jobs = [first, gone, beside].map(|address| prebuilt(address, triangles));
+        recorded(host, &mut standing, &jobs, true);
+        ran(host, standing);
+        let range = {
+            let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::downgrade(&book.get(&gone).unwrap().range)
+        };
+        super::OVER_TARGET_TESTED.set(true);
+        crate::frame_begun();
+        let mut holding = HostList::fresh(host).unwrap();
+        super::called(host, &mut holding, vec![prebuilt(held, triangles)], true);
+        submitted(&mut holding);
+        ran(host, holding);
+        super::OVER_TARGET_TESTED.set(false);
+        let waited = super::budget::waits_within(held, held + 1);
+        let call = super::order::called();
+        let mut late = HostList::fresh(host).unwrap();
+        super::book::calling(&mut late, call);
+        record_jobs(host, &mut late, &[prebuilt(second, triangles)], true);
+        super::released(base, 0x1_0000);
+        let still = at(gone).is_some();
+        let again = super::order::called();
+        let mut anew = HostList::fresh(host).unwrap();
+        super::book::calling(&mut anew, again);
+        record_jobs(host, &mut anew, &[prebuilt(first, triangles)], true);
+        submitted(&mut anew);
+        submitted(&mut late);
+        ran(host, anew);
+        ran(host, late);
+        let found = [first, second, gone, beside].map(|address| at(address).is_some());
+        let waits = super::budget::waits_within(held, held + 1);
+        super::budget::forget(base, base + 0x20_0000);
+        ((waited, still), found, waits, range.upgrade().is_none())
+    };
+    let ended = COUNTS[super::ENDED_WITH_STREAMED].load(Ordering::Relaxed);
+    assert_eq!(
+        after(0x7B10_0000_0000),
+        ((true, true), [true, false, false, true], false, true)
+    );
+    assert_eq!(
+        COUNTS[super::ENDED_WITH_STREAMED].load(Ordering::Relaxed),
+        ended + 2
+    );
+    super::STREAMED_KEPT_TESTED.set(true);
+    let kept = after(0x7B10_1000_0000);
+    super::STREAMED_KEPT_TESTED.set(false);
+    assert_eq!(kept, ((true, true), [true, true, true, true], true, false));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// Whether a block of structure memory stands at title address `block`.
 fn a_block_at(block: u64) -> bool {
     BLOCKS
@@ -883,6 +975,302 @@ fn a_blocks_first_range_ends_alone_on_the_card() {
     let whole = found_after_first(0x7EF0_0100_0000);
     super::WHOLE_BLOCKS_TESTED.set(false);
     assert_eq!(whole, ([false, false, false], false, 2));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: memory given back at the address of the title's arena,
+/// where nothing stands while the arena holds other bottom levels, as when
+/// the build of its first range was refused or ended before, ends nothing
+/// and keeps the arena where the arena says the address is a range it
+/// handed out; untold, it is judged the whole block, every bottom level in
+/// it ending and the arena no longer among the blocks, as in a two-hour
+/// play log at its 27th minute. A block given back where the arena says it
+/// handed out no range there goes whole, a bottom level at its address and
+/// one past it too; untold, that one is judged a first range alone and the
+/// block stays.
+#[test]
+fn the_arenas_word_tells_a_first_range_from_its_block_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let built = |at: u64| job(at, 0, 0, Inputs::Bottom(vec![triangles]));
+    let empty_base = |arena: u64, told: super::Told| {
+        block_made(arena, 0x8000);
+        let mut list = HostList::fresh(host).unwrap();
+        recorded(
+            host,
+            &mut list,
+            &[built(arena + 0x1000), built(arena + 0x3000)],
+            false,
+        );
+        ran(host, list);
+        super::given_back_told(arena, told);
+        let standing = [arena + 0x1000, arena + 0x3000].map(|address| at(address).is_some());
+        (standing, a_block_at(arena))
+    };
+    let alone = COUNTS[super::FIRST_RANGES_ALONE].load(Ordering::Relaxed);
+    assert_eq!(
+        empty_base(0x7B20_0000_0000, super::Told::Range),
+        ([true, true], true)
+    );
+    assert_eq!(
+        COUNTS[super::FIRST_RANGES_ALONE].load(Ordering::Relaxed),
+        alone + 1
+    );
+    assert_eq!(
+        empty_base(0x7B20_0100_0000, super::Told::Unknown),
+        ([false, false], false)
+    );
+    let whole_block = |block: u64, told: super::Told| {
+        block_made(block, 0x8000);
+        let mut list = HostList::fresh(host).unwrap();
+        recorded(
+            host,
+            &mut list,
+            &[built(block), built(block + 0x2000)],
+            false,
+        );
+        ran(host, list);
+        super::given_back_told(block, told);
+        let standing = [block, block + 0x2000].map(|address| at(address).is_some());
+        (standing, a_block_at(block))
+    };
+    assert_eq!(
+        whole_block(0x7B20_0200_0000, super::Told::Elsewhere),
+        ([false, false], false)
+    );
+    assert_eq!(
+        whole_block(0x7B20_0300_0000, super::Told::Unknown),
+        ([false, true], true)
+    );
+    for block in [0x7B20_0000_0000_u64, 0x7B20_0300_0000] {
+        given_back(block + 0x1000);
+        given_back(block + 0x2000);
+        given_back(block + 0x3000);
+        given_back(block);
+    }
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// The ranges the title's arena handed out as a test tells them: 1 KiB at
+/// each address from `0x7B40_0000_0000` on, none elsewhere.
+fn kibibyte_ranges(at: u64) -> Option<u64> {
+    (0x7B40_0000_0000..0x7B40_0001_0000)
+        .contains(&at)
+        .then_some(0x400)
+}
+
+/// On the card: two bottom levels the title builds side by side in its
+/// arena, the size told for their shape past the ranges the arena handed
+/// out, both stand where each spans its range as the arena tells it, and
+/// so does a copy into the arena and a bottom level built beside it; a top
+/// level naming them all finds them all. Each spanning the size told for
+/// its shape, as before, the one put after takes out the one before it as
+/// put over its bytes, counted, the copy of one taken out is refused, and
+/// the top level finds those three nowhere: in play logs with hardware rays
+/// such bottom levels went on being named and stayed missing, a fifth of
+/// all instances naming nothing.
+#[test]
+fn bottom_levels_side_by_side_in_the_arena_stand_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let built = |at: u64| job(at, 0, 0, Inputs::Bottom(vec![triangles]));
+    let side_by_side = |base: u64, told: bool| {
+        super::SPANS_TESTED.set(told.then_some(kibibyte_ranges as fn(u64) -> Option<u64>));
+        let (first, second, copy, beside) = (base, base + 0x400, base + 0x800, base + 0xC00);
+        let mut list = HostList::fresh(host).unwrap();
+        recorded(host, &mut list, &super::spanned(vec![built(first)]), false);
+        recorded(host, &mut list, &super::spanned(vec![built(second)]), false);
+        let span = super::arena_span(copy);
+        record_copy(host, &mut list, (copy, first), (false, span));
+        submitted(&mut list);
+        recorded(host, &mut list, &super::spanned(vec![built(beside)]), false);
+        ran(host, list);
+        super::SPANS_TESTED.set(None);
+        let instances = [first, second, copy, beside].map(instance);
+        brought_up(
+            host,
+            instances.as_ptr().expose_provenance(),
+            size_of_val(&instances),
+        );
+        let missed = super::instances::missed().0;
+        let mut tops = HostList::fresh(host).unwrap();
+        recorded(
+            host,
+            &mut tops,
+            &[job(base + 0x10_0000, 0, 0, laid(&instances))],
+            false,
+        );
+        ran(host, tops);
+        let standing = [first, second, copy, beside].map(|address| at(address).is_some());
+        for address in [first, second, copy, beside, base + 0x10_0000] {
+            given_back(address);
+        }
+        (standing, super::instances::missed().0.wrapping_sub(missed))
+    };
+    let (spanned, smaller) = (
+        super::ARENA_SPANNED[0].load(Ordering::Relaxed),
+        super::ARENA_SPANNED[1].load(Ordering::Relaxed),
+    );
+    assert_eq!(
+        side_by_side(0x7B40_0000_0000, true),
+        ([true, true, true, true], 0)
+    );
+    assert_eq!(
+        [
+            super::ARENA_SPANNED[0].load(Ordering::Relaxed),
+            super::ARENA_SPANNED[1].load(Ordering::Relaxed),
+        ],
+        [spanned + 4, smaller + 3]
+    );
+    let evicted = super::nameless::evictions().0[0];
+    assert_eq!(
+        side_by_side(0x7B40_1000_0000, false),
+        ([false, false, false, true], 3)
+    );
+    assert_eq!(super::nameless::evictions().0[0], evicted + 2);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// The mark of the slot of the range the bottom level at title address
+/// `at` lies in: the frame a top level last named it, or that it was made.
+fn mark_of(at: u64) -> Option<u32> {
+    let slot = BOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&at)?
+        .range
+        .slot();
+    super::stamps::marked(slot)
+}
+
+/// Records and runs on `host` a top level at title address `top` whose one
+/// instance names the bottom level at `bottom`.
+fn named_by(host: &crate::host::Host, top: u64, bottom: u64) {
+    let instances = [instance(bottom)];
+    brought_up(
+        host,
+        instances.as_ptr().expose_provenance(),
+        size_of_val(&instances),
+    );
+    let mut tops = HostList::fresh(host).unwrap();
+    recorded(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
+    ran(host, tops);
+}
+
+/// On the card: a bottom level's mark is the frame it was made at until a
+/// top level names it, then the frame that top level was recorded at; one
+/// no top level names keeps the frame it was made at.
+#[test]
+fn instances_mark_the_bottom_levels_they_name_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let (named, unnamed, top) = (0x7B50_0000_0000_u64, 0x7B50_0000_1000, 0x7B50_0010_0000);
+    crate::frame_begun();
+    let made = super::stamps::mark_now();
+    let mut list = HostList::fresh(host).unwrap();
+    let jobs = [named, unnamed].map(|at| job(at, 0, 0, Inputs::Bottom(vec![triangles])));
+    recorded(host, &mut list, &jobs, false);
+    ran(host, list);
+    for _ in 0..5 {
+        crate::frame_begun();
+    }
+    let recording = super::stamps::mark_now();
+    named_by(host, top, named);
+    assert_eq!(
+        (mark_of(named), mark_of(unnamed)),
+        (Some(recording), Some(made))
+    );
+    assert_ne!(made, recording);
+    for address in [named, unnamed, top] {
+        given_back(address);
+    }
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: asked to let go of room, a bottom level no top level named
+/// for the frames asked goes and one named lately stays, counted; a top
+/// level naming the one let go names nothing, and at the next frame's call
+/// it is built again first, counted, and found. Not asked, as with
+/// `RAVANA_RT_EVICT_UNNAMED=0`, every one stays.
+#[test]
+fn unnamed_bottom_levels_go_for_room_and_come_back_named_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let (kept, gone) = (0x7B50_0100_0000_u64, 0x7B50_0100_1000);
+    let (first_top, second_top) = (0x7B50_0110_0000_u64, 0x7B50_0120_0000);
+    super::budget::forget(0, u64::MAX);
+    crate::frame_begun();
+    let mut list = HostList::fresh(host).unwrap();
+    let jobs = [kept, gone].map(|at| job(at, 0, 0, Inputs::Bottom(vec![triangles])));
+    recorded(host, &mut list, &jobs, false);
+    ran(host, list);
+    for _ in 0..5 {
+        crate::frame_begun();
+    }
+    named_by(host, first_top, kept);
+    crate::frame_begun();
+    super::evict::run();
+    assert!(at(kept).is_some() && at(gone).is_some());
+    let ([let_go, _, again], _) = super::evict::figures();
+    super::evict::TESTED.set(Some((u64::MAX, 3)));
+    super::evict::run();
+    super::evict::TESTED.set(None);
+    assert_eq!((at(kept).is_some(), at(gone).is_some()), (true, false));
+    assert!(super::evict::figures().0[0] > let_go);
+    let missed = super::instances::missed().0;
+    named_by(host, second_top, gone);
+    assert_eq!(super::instances::missed().0.wrapping_sub(missed), 1);
+    crate::frame_begun();
+    let mut call = HostList::fresh(host).unwrap();
+    super::called(host, &mut call, Vec::new(), false);
+    submitted(&mut call);
+    ran(host, call);
+    assert!(at(gone).is_some());
+    assert!(super::evict::figures().0[2] > again);
+    for address in [kept, gone, first_top, second_top] {
+        given_back(address);
+    }
+    super::budget::forget(0, u64::MAX);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
@@ -1077,6 +1465,67 @@ fn a_held_bottom_level_top_levels_name_goes_past_the_cards_target_on_the_card() 
     let held = found(0x7D70_1000_0000);
     super::budget::NAMED_HELD_TESTED.set(false);
     assert_eq!(held, (true, 1, 0, 1, false));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card, host structures' memory bound at what they take now: the
+/// bytes their buffers hold free rise by a range let go and fall by one
+/// taken; a bottom level asked with a buffer's worth and more free in
+/// their buffers and a chunk's worth and more free in the pool of copies
+/// adds no memory, so it goes at its call, built; weighed by all the
+/// memory it is reckoned to take (`RAVANA_RT_FREE_ROOM=0`) it waits for a
+/// later frame, as before, though it would have added none.
+#[test]
+fn a_build_into_free_room_goes_at_its_bound_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    super::budget::forget(0, u64::MAX);
+    super::positions::UNTRIMMED_TESTED.set(true);
+    let made = super::slabs::bytes();
+    let mut taken = Vec::new();
+    while super::slabs::bytes() < made + 2 * super::slabs::SLAB {
+        taken.push(super::slabs::take(host, 16 << 20).unwrap());
+    }
+    let spare = super::slabs::spare();
+    let len = taken.pop().map(|one| one.len()).unwrap();
+    assert_eq!(super::slabs::spare(), spare + len);
+    let holding = taken.pop().unwrap();
+    drop(taken);
+    drop(super::positions::take(host, 3 * super::reserved::CHUNK));
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let asked = |address: u64| {
+        let built = job(address, 0, 0, Inputs::Bottom(vec![triangles]));
+        super::BOUND_TESTED.set(Some(super::card_bytes()));
+        crate::frame_begun();
+        let mut list = HostList::fresh(host).unwrap();
+        super::called(host, &mut list, vec![built], false);
+        submitted(&mut list);
+        ran(host, list);
+        super::BOUND_TESTED.set(None);
+        let found = (
+            at(address).is_some(),
+            super::budget::waits_within(address, address + 1),
+        );
+        super::budget::forget(address, address + 1);
+        found
+    };
+    assert_eq!(asked(0x7B30_0000_0000), (true, false));
+    super::FREE_ROOM_LEFT_TESTED.set(true);
+    let whole = asked(0x7B30_0100_0000);
+    super::FREE_ROOM_LEFT_TESTED.set(false);
+    assert_eq!(whole, (false, true));
+    drop(holding);
+    given_back(0x7B30_0000_0000);
+    super::positions::UNTRIMMED_TESTED.set(false);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
@@ -2292,7 +2741,7 @@ fn copies_and_updates_of_top_levels_built_in_place_on_the_card() {
     let compacted = COUNTS[COMPACTED].load(Ordering::Relaxed);
     let uncompacted = COUNTS[UNCOMPACTED].load(Ordering::Relaxed);
     let mut copying = HostList::fresh(host).unwrap();
-    record_copy(host, &mut copying, (copy, top), true);
+    record_copy(host, &mut copying, (copy, top), (true, None));
     let mut again = HostList::fresh(host).unwrap();
     record_jobs(host, &mut again, &[tops(2, 0)], false);
     submitted(&mut again);

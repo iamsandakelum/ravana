@@ -24,7 +24,9 @@
 // Found but not built yet, it names no
 // structure either, its mask 0, counted in dword 2. One whose transform
 // holds a word not finite or past 1e10 names none, its transform zeros,
-// counted in dword 3. Of the flags only the host's four stay. The instance
+// counted in dword 3. Found, built or not, and FRAME not 0, the mark of
+// its slot, past the SLOTS stamps of u3, takes FRAME: the frame a top level
+// last named it. Of the flags only the host's four stay. The instance
 // goes to u0, 64 bytes each; when ARRAYED, the array at u1 takes the count
 // in dword 0, then 13 dwords an instance: the offset and the transform's
 // twelve floats.
@@ -33,7 +35,7 @@
 // lie outside its buffer sits in a branch of its own, its place clamped:
 // the views here are bare addresses the card does not bound.
 
-#define SIGNATURE "RootConstants(num32BitConstants = 4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+#define SIGNATURE "RootConstants(num32BitConstants = 5, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
 
 cbuffer Asked : register(b0)
 {
@@ -41,6 +43,7 @@ cbuffer Asked : register(b0)
     uint CAPACITY;
     uint SOURCE_BIAS;
     uint ARRAYED;
+    uint FRAME;
 };
 
 ByteAddressBuffer written : register(t0);
@@ -113,6 +116,15 @@ uint entry_of(uint2 name, uint entries)
     return found;
 }
 
+void mark_named(uint entry)
+{
+    uint slot = table.Load(expect_at() + 8u * within(entry));
+    [branch] if (slot < SLOTS && FRAME != 0u)
+    {
+        stamps.Store(4u * (SLOTS + min(slot, SLOTS - 1u)), FRAME);
+    }
+}
+
 bool built(uint entry)
 {
     uint2 slot = table.Load2(expect_at() + 8u * within(entry));
@@ -170,6 +182,7 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
         [branch] if (entry < entries)
         {
             early = !built(entry);
+            mark_named(entry);
         }
         [branch] if (entry < entries && !early)
         {

@@ -30,7 +30,7 @@ use super::book::{UNORDERED_TESTED, submitted};
 use super::decode::{self, Read, Unpack};
 use super::{
     ALLOW_COMPACTION, ALLOW_UPDATE, Inputs, Instances, Job, OWN_TESTED, Triangles, UPDATE,
-    block_made, budget, called, given_back, instances, ledger, record_copy, timing,
+    block_made, budget, called, given_back, instances, ledger, record_copy, released, timing,
 };
 use crate::host::{Host, HostQueue};
 use crate::list::beside::{Reach, placed};
@@ -355,6 +355,9 @@ enum Call {
     /// A block of structure memory made at the address, of the bytes, as a
     /// trace recorded it.
     Made(u64, u64),
+    /// Streamed memory released at the address, of the bytes, as a trace
+    /// recorded it.
+    Released(u64, u64),
 }
 
 /// The blocks of the title's structure memory the replay builds in.
@@ -593,6 +596,7 @@ impl<'a> Replay<'a> {
                 }
                 Record::GivenBack(_, memory) => (0, vec![Call::Freed(*memory)]),
                 Record::Block(_, memory, size) => (0, vec![Call::Made(*memory, *size)]),
+                Record::Released(_, start, bytes) => (0, vec![Call::Released(*start, *bytes)]),
                 Record::Sent(_, list, _) => {
                     sent.push(*list);
                     continue;
@@ -919,7 +923,9 @@ impl<'a> Replay<'a> {
                     called(self.host, list, jobs, rehydrate);
                 }
             }
-            Call::Copy(to, from, compact) => record_copy(self.host, list, (to, from), compact),
+            Call::Copy(to, from, compact) => {
+                record_copy(self.host, list, (to, from), (compact, None));
+            }
             Call::GiveBack(block) => {
                 whole_block_back(block);
                 block_made(block, BLOCK_BYTES);
@@ -930,6 +936,7 @@ impl<'a> Replay<'a> {
             }
             Call::Freed(memory) => given_back(memory),
             Call::Made(memory, size) => block_made(memory, size),
+            Call::Released(start, bytes) => released(start, bytes),
         }
     }
 
@@ -1237,7 +1244,8 @@ fn frame_of_record(record: &super::record::Record) -> u64 {
         | Record::Copy(frame, ..)
         | Record::Block(frame, ..)
         | Record::GivenBack(frame, ..)
-        | Record::Sent(frame, ..) => *frame,
+        | Record::Sent(frame, ..)
+        | Record::Released(frame, ..) => *frame,
     }
 }
 

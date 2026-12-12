@@ -1,14 +1,16 @@
 //! The streaming pager's statements that memory is given back, heard for
-//! the texture registry (`ravana_graphics::resource::events::placing`):
+//! the texture registry (`ravana_graphics::resource::events::placing`) and
+//! the host ray-tracing structures (`ravana_graphics::structures`), whose
+//! prebuilt bottom levels lie in streamed memory and end with it:
 //! code put in the place of the function that frees a chunk alone and of
 //! the one that releases a resource map's chunks tells the registry each
 //! range, moved from the pager's processor window to its card window
 //! where placed views name memory, before the function runs as it was, as
 //! the range may be handed out again the moment it returns. Neither
-//! changes what the game does. Only with the registry taking events;
-//! where Ravana's arena takes the pager's place whole, it tells the
-//! registry its own releases instead, each map's chunks and each block of
-//! texture levels given back.
+//! changes what the game does. Only with the registry taking events,
+//! streamed chunks final or host structures asked for; where Ravana's
+//! arena takes the pager's place whole, it tells its own releases instead,
+//! each map's chunks and each block of texture levels given back.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -119,11 +121,15 @@ fn hooks_of(
 }
 
 /// Tells the registry, when it takes events, the streamed chunks' finals
-/// (`crate::streamed`) and the streamed buffers' allotments the range of
-/// `size` bytes at `start` given back.
+/// (`crate::streamed`), the streamed buffers' allotments and, when they
+/// are on, the host structures the range of `size` bytes at `start` given
+/// back.
 fn release(start: u64, size: u64) {
     if placing::on() {
         placing::released(start, size.max(1));
+    }
+    if ravana_graphics::structures::on() {
+        ravana_graphics::structures::released(start, size);
     }
     crate::streamed::released(start, size);
     if let (Ok(start), Ok(size)) = (usize::try_from(start), usize::try_from(size)) {
@@ -142,22 +148,26 @@ pub(crate) fn heard() -> bool {
 
 /// Puts code in the place of the pager's two release statements in the
 /// image at `base`, whose executable hashes to `build`, when the registry
-/// takes events or streamed chunks are final and Ravana knows the build: both starts checked first,
+/// takes events, streamed chunks are final or host structures are asked
+/// for, and Ravana knows the build: both starts checked first,
 /// neither taken over when one differs, said; with Ravana's arena in the
 /// pager's place, the arena tells its releases instead. Called before the
 /// game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    if !placing::on() && !ravana_graphics::memory::streamed::wanted() {
+    if !placing::on()
+        && !ravana_graphics::memory::streamed::wanted()
+        && !ravana_graphics::structures::wanted()
+    {
         return;
     }
     if crate::pager::arena_placed() {
         ravana_platform::xmem::pager::tell_releases(release);
         HEARD.store(true, Ordering::Release);
-        tracing::info!(target: "d3d12", "the arena's releases are told to the texture registry and the streamed chunks' finals");
+        tracing::info!(target: "d3d12", "the arena's releases are told to the texture registry, the streamed chunks' finals and the host structures");
         return;
     }
     let Some(hooks) = build.and_then(ravana_title::hooks::hooks) else {
-        tracing::info!(target: "d3d12", "the pager's releases are unknown for this build; the texture registry lets idle entries go instead");
+        tracing::info!(target: "d3d12", "the pager's releases are unknown for this build; the texture registry lets idle entries go instead, and prebuilt structures stand until their address is built again");
         return;
     };
     let table = hooks.pager_releases;
@@ -187,7 +197,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         }
     }
     HEARD.store(true, Ordering::Release);
-    tracing::info!(target: "d3d12", "the pager's releases are heard by the texture registry and the streamed chunks' finals");
+    tracing::info!(target: "d3d12", "the pager's releases are heard by the texture registry, the streamed chunks' finals and the host structures");
 }
 
 #[cfg(test)]
