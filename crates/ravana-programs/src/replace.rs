@@ -50,6 +50,8 @@ pub(crate) mod card;
 mod exact;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod volumetrics;
 
 /// A built-in replacement: the program's short hash, its stage, the
 /// interface line of the translation it was written against and its

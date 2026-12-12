@@ -907,15 +907,19 @@ pub(super) fn groups_ran_reaching(
     run(gpu, &program, user_data, &[0; 4], bound).2
 }
 
-/// The resource `view` sees, made on `gpu` and filled.
+/// The resource `view` sees, made on `gpu` and filled: a volume for a
+/// view of slices, a one-dimensional texture for a view of rows, else a
+/// two-dimensional one.
 pub(crate) fn resource(gpu: &mut Gpu, view: &HeapView<'_>) -> Resource {
     match view.held {
         Held::Buffer(_, dwords) => Resource::Buffer(filled(gpu, dwords, VIEW_BYTES)),
         Held::Texture(format, size, seen, texels) => {
-            let texture = if seen == TextureView::Volume {
-                Texture::volume(gpu, format, size, view.writable).unwrap()
-            } else {
-                Texture::new(gpu, format, size, view.writable).unwrap()
+            let texture = match seen {
+                TextureView::Volume => Texture::volume(gpu, format, size, view.writable).unwrap(),
+                TextureView::Row | TextureView::Rows => {
+                    Texture::rows(gpu, format, size[0], size[2], view.writable).unwrap()
+                }
+                _ => Texture::new(gpu, format, size, view.writable).unwrap(),
             };
             texture.upload(gpu, texels).unwrap();
             Resource::Texture(texture)

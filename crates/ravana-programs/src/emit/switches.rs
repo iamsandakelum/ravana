@@ -258,7 +258,8 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
 /// with scalars followed tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`, the
 /// exact forms in place of an inexact first emission unless
 /// `RAVANA_EXACT_FIRST` is `0`, lane pairs unless `RAVANA_LANE_PAIRS` is
-/// `0`, and more lane pairs unless `RAVANA_LANE_PAIRS_MORE` is `0`.
+/// `0`, more lane pairs unless `RAVANA_LANE_PAIRS_MORE` is `0`, and the
+/// water's volumetrics widened first unless `RAVANA_WATER_WIDE` is `0`.
 pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches {
     LadderSwitches {
         local: WaveLocal::parse(read("RAVANA_WAVE_LOCAL").as_deref()),
@@ -269,6 +270,7 @@ pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches 
         forms: WaveForms::parse(read("RAVANA_WAVE_FORMS").as_deref()),
         lane_pairs: read("RAVANA_LANE_PAIRS").as_deref() != Some("0"),
         more_pairs: read("RAVANA_LANE_PAIRS_MORE").as_deref() != Some("0"),
+        water_first: read("RAVANA_WATER_WIDE").as_deref() != Some("0"),
     }
 }
 
@@ -508,6 +510,9 @@ pub struct LadderSwitches {
     /// lane pairs, run two console lanes a host thread before any other
     /// form.
     pub more_pairs: bool,
+    /// Whether the water's transmission volumetrics are widened as built
+    /// before any other form, their skips taken by the whole console wave.
+    pub water_first: bool,
 }
 
 impl Default for LadderSwitches {
@@ -521,6 +526,7 @@ impl Default for LadderSwitches {
             forms: WaveForms::DEFAULT,
             lane_pairs: true,
             more_pairs: true,
+            water_first: true,
         }
     }
 }
@@ -758,6 +764,7 @@ mod tests {
             forms: WaveForms::NONE,
             lane_pairs: false,
             more_pairs: false,
+            water_first: false,
         };
         assert_eq!(set, expected);
         let other = ladder_switches(|_| Some(String::from("1")));
@@ -766,6 +773,7 @@ mod tests {
         assert_eq!(other.forms, WaveForms::ALL);
         assert!(other.lane_pairs);
         assert!(other.more_pairs);
+        assert!(other.water_first);
     }
 
     /// The spec's forms: the marks alone unset; none at `0`, `none` or for
@@ -828,6 +836,18 @@ mod tests {
             ladder_switches(|name| (name == "RAVANA_LANE_PAIRS_MORE").then(|| String::from("0")));
         assert!(!off.more_pairs);
         assert!(off.lane_pairs);
+    }
+
+    /// The water's volumetrics are widened first unless `RAVANA_WATER_WIDE`
+    /// is `0`, apart from the other forms.
+    #[test]
+    fn water_widening_is_on_unless_switched_off() {
+        assert!(LadderSwitches::default().water_first);
+        assert!(ladder_switches(|_| None).water_first);
+        let off = ladder_switches(|name| (name == "RAVANA_WATER_WIDE").then(|| String::from("0")));
+        assert!(!off.water_first);
+        assert!(off.more_pairs);
+        assert!(off.deep_skips);
     }
 
     /// The host float forms: NVIDIA's all four exact bits by default, masked

@@ -10,9 +10,10 @@
 //! its halves' exchange of the reservation through shared memory was seen
 //! to lose tiles on the host. A program in waves of 32 ruled so would be
 //! widened where its quad reads fetch the lanes its early-outs left; none
-//! is ruled so now. Every other program reaches widening last of all,
-//! after the approximate local forms, as widening puts group barriers
-//! inside branches and loops.
+//! is ruled so now. The water's transmission volumetrics are widened as
+//! built first under a switch of their own. Every other program reaches
+//! widening last of all, after the approximate local forms, as widening
+//! puts group barriers inside branches and loops.
 
 /// How the default order takes a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +110,24 @@ const WAVE_FIRST: [u64; 56] = [
     0x6D0D_87C9_4738_9C8D,
     0xA90B_4F95_3443_A7F4,
     0xEC19_B58C_520A_DD6C,
+];
+
+/// The water's transmission volumetrics, widened as built before any
+/// other form while their switch is on: the water seen from above, through
+/// its volumes' portals only and from under it. A console wave of each
+/// runs its pixels in two or four copies, and a copy's lane holding the
+/// greatest key in the group's shared memory stores the copy's averages
+/// into the slices of the volumes the in-scatter feeds; a copy whose
+/// lanes hold no such key, as an earlier copy's lane held a greater one,
+/// skips those stores. Their forms without skips ran the stores with no
+/// lane left, over a slice count read from the first lane of values no
+/// lane had computed, until the round limit ended every lane before the
+/// copy's outputs: whole blocks of 8 by 8 pixels kept the in-scatter and
+/// transmittance their targets held, blocks of stale light under water.
+const WATER_FIRST: [u64; 3] = [
+    0x6871_D6E4_B3AC_9A10,
+    0xA101_79AB_7EDA_0DC3,
+    0x926C_46BA_B3B8_6BD6,
 ];
 
 /// The programs widened after their exact forms: the two decal resolves,
@@ -333,6 +352,12 @@ pub(super) fn more_paired(key: u64) -> bool {
     LANE_PAIRS_MORE.contains(&key)
 }
 
+/// Whether the program of short key `key` is one of the water's
+/// volumetrics, widened as built first while their switch is on.
+pub(super) fn water_first(key: u64) -> bool {
+    WATER_FIRST.contains(&key)
+}
+
 /// Whether the program of short key `key` may reserve on a counter in its
 /// group's LDS.
 pub(super) fn lds_counter(key: u64) -> bool {
@@ -366,6 +391,7 @@ pub(super) fn ruled(key: u64) -> Option<Ruled> {
 mod tests {
     use super::{
         Ruled, fetch_widened, lane_paired, lds_counter, marked, more_paired, own_barriers, ruled,
+        water_first,
     };
 
     /// Neither distant-shadow upsample is widened for its fetch, and both
@@ -518,6 +544,29 @@ mod tests {
         }
         assert!(!more_paired(0xB8F3_F797_9D6B_BC50));
         assert!(!more_paired(0x191E_CAED_66EE_A3B1));
+    }
+
+    /// The water's three transmission volumetrics are found by their short
+    /// keys, ruled by no table of their own, and neither their tiled twins
+    /// nor their temporal passes are.
+    #[test]
+    fn water_volumetrics_are_found_by_short_key() {
+        for key in [
+            0x6871_D6E4_B3AC_9A10,
+            0xA101_79AB_7EDA_0DC3,
+            0x926C_46BA_B3B8_6BD6,
+        ] {
+            assert!(water_first(key), "{key:016x}");
+            assert_eq!(ruled(key), None, "{key:016x}");
+        }
+        for key in [
+            0x5DC3_B259_8662_2949,
+            0x6F22_5B64_1C5B_0708,
+            0x9E27_BDED_35FE_7C33,
+            0x5C79_138E_77A3_3090,
+        ] {
+            assert!(!water_first(key), "{key:016x}");
+        }
     }
 
     /// The programs keeping marks are found by their short keys, and no
