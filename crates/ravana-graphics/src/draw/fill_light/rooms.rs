@@ -1078,6 +1078,7 @@ fn asking(gloss: Gloss) -> Settings {
         thin: true,
         open: true,
         split: true,
+        roofs: true,
     }
 }
 
@@ -2802,6 +2803,7 @@ fn the_passes_take_their_time_on_the_card() {
             thin: false,
             open: false,
             split: false,
+            roofs: false,
             ..asking(Gloss::UNSET)
         };
         let now = Settings {

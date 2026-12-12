@@ -125,6 +125,13 @@
 #define THIN_REACH_LOG 2.0
 #define SPLIT_POINTS 16
 #define SPLIT_THREADS 64
+#define ROOF_FIRST 0.0625
+#define ROOF_STEPS 38
+#define ROOF_LEAST 0.1
+#define ROOF_FACING 0.5
+#define PIERCE_HALVINGS 8
+#define PIERCE_LEAST 0.1
+#define PIERCE_SHARE 0.01
 
 #define MODE_ROOM 1
 #define MODE_ALPHA 2
@@ -144,6 +151,7 @@
 #define MODE_SMOOTH 65536
 #define MODE_THIN 131072
 #define MODE_OPEN 262144
+#define MODE_ROOFS 524288
 
 #define SIGNATURE "RootConstants(num32BitConstants = 16, b0), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t1, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t2, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
@@ -716,25 +724,43 @@ bool hidden_at(float3 ahead)
     return !on_sky(stored) && ahead.z > near_plane / max(stored, 1e-7);
 }
 
-// Whether the surface facing down the picture shows at `there` spans
+// Whether the surface the picture shows at `there` is a roof seen from
+// above: its side the picture shows faces up.
+bool roof_at(int2 texel, float3 there)
+{
+    return facing_normal(texel, there).y > ROOF_FACING;
+}
+
+// Whether the surface the picture shows at `there`, facing down or, as a
+// roof seen from above, `roof`, facing up along `normal`, spans
 // CEILING_SPAN metres across, as a deck, a roof or a canopy does and a
-// shoe, a knee, a mirror or a gutter does not: along each of the picture's
-// sideways and depthways axes at its height, the point that far off it on
-// one side or the other lies on a surface the picture shows facing down,
-// within SPAN_DEPTH_LEAST metres or SPAN_DEPTH_SHARE of its distance, the
-// more of the two, or lies off the picture or behind the eye, where nothing
-// tells otherwise.
-bool ceiling_spans(float3 there)
+// shoe, a knee, a head, a mirror or a gutter does not: along each of two
+// axes, the point that far off it on one side or the other lies on a
+// surface the picture shows facing the same way, within SPAN_DEPTH_LEAST
+// metres or SPAN_DEPTH_SHARE of its distance, the more of the two, or lies
+// off the picture or behind the eye, where nothing tells otherwise. A
+// ceiling's axes are the picture's sideways and depthways ones at its
+// height; a roof's lie in its own plane, sideways and away from the eye,
+// as a roof seen from above under a camera looking down leaves the
+// picture's depthways axis at once.
+bool spans_as(float3 there, bool roof, float3 normal)
 {
     float2 picture = float2(depth_size);
     float tolerance = max(SPAN_DEPTH_LEAST, SPAN_DEPTH_SHARE * there.z);
+    float3 across = float3(1.0, 0.0, 0.0);
+    float3 deep = float3(0.0, 0.0, 1.0);
+    if (roof)
+    {
+        across = normalize(cross(normal, float3(0.0, 0.0, 1.0)) + float3(1e-6, 0.0, 0.0));
+        deep = cross(across, normal);
+    }
     for (int axis = 0; axis < 2; axis++)
     {
         bool spans = false;
         for (int side = 0; side < 2; side++)
         {
             float reach = side == 0 ? CEILING_SPAN : -CEILING_SPAN;
-            float3 off = there + (axis == 0 ? float3(reach, 0.0, 0.0) : float3(0.0, 0.0, reach));
+            float3 off = there + (axis == 0 ? across : deep) * reach;
             if (off.z <= near_plane)
             {
                 spans = true;
@@ -753,7 +779,8 @@ bool ceiling_spans(float3 there)
                 continue;
             }
             float3 shown = point_at(texel, near_plane / max(stored, 1e-7));
-            spans = spans || (length(shown - off) <= tolerance && ceiling_at(texel, shown));
+            bool facing = roof ? roof_at(texel, shown) : ceiling_at(texel, shown);
+            spans = spans || (length(shown - off) <= tolerance && facing);
         }
         if (!spans)
         {
@@ -761,6 +788,13 @@ bool ceiling_spans(float3 there)
         }
     }
     return true;
+}
+
+// Whether the surface facing down the picture shows at `there` spans
+// CEILING_SPAN metres across, as `spans_as` has it for a ceiling.
+bool ceiling_spans(float3 there)
+{
+    return spans_as(there, false, float3(0.0, -1.0, 0.0));
 }
 
 // Whether the way from `start` along `direction` passes under a ceiling
@@ -790,6 +824,45 @@ bool crossed_ceiling(float3 start, float3 direction, float low, float high, floa
     float3 there = point_at(texel, near_plane / max(stored_at(texel), 1e-7));
     return length(there - crossing) <= allowed_at(crossing.z) && length(there - start) >= least
         && ceiling_at(texel, there) && ceiling_spans(there);
+}
+
+// Whether the way from `start` along `direction` comes out over a roof the
+// picture shows from above between `low` metres along it, where the picture
+// shows it behind a surface, and `high`, where it shows it: that span
+// halved PIERCE_HALVINGS times to where the way last lies behind the
+// surface, the way there no further behind it than PIERCE_LEAST metres or
+// PIERCE_SHARE of its distance, the more of the two, as a way rising
+// through a roof's top lies just under it and a way rising behind a car or
+// a figure seen past it lies far behind; and that surface a roof facing up
+// that spans as `spans_as` has it, at least `least` metres from `start`. So
+// a seat or a figure in a car seen from above through its windows has the
+// car's roof over it, which the picture shows only from above.
+bool left_roof(float3 start, float3 direction, float low, float high, float least)
+{
+    for (int k = 0; k < PIERCE_HALVINGS; k++)
+    {
+        float middle = 0.5 * (low + high);
+        if (hidden_at(start + direction * middle))
+        {
+            low = middle;
+        }
+        else
+        {
+            high = middle;
+        }
+    }
+    float3 under = start + direction * low;
+    int2 texel = int2(seen_at(under));
+    float stored = stored_at(texel);
+    if (on_sky(stored))
+    {
+        return false;
+    }
+    float surface = near_plane / max(stored, 1e-7);
+    float3 there = point_at(texel, surface);
+    float3 normal = facing_normal(texel, there);
+    return under.z - surface <= max(PIERCE_LEAST, PIERCE_SHARE * surface) && length(there - start) >= least
+        && normal.y > ROOF_FACING && spans_as(there, true, normal);
 }
 
 // How a way from `start` along `direction` ends where covered places are
@@ -881,17 +954,26 @@ bool reaches_sky_under(float3 start, float3 direction)
 // MARCH_FIRST metres each WAY_GROWTH times the last: 1 where it passes
 // under a ceiling at least COVER_LEAST metres above `start`, 2 where it
 // leaves the picture through its top, at `exit`, and 0 where it leaves it
-// through a side or the bottom or runs its steps out.
+// through a side or the bottom or runs its steps out. With roofs asked for
+// it starts at ROOF_FIRST metres and takes ROOF_STEPS heights, reaching
+// about as high, and a ceiling counts from ROOF_LEAST metres up, as does a
+// roof the picture shows from above that the way comes out over, as
+// `left_roof` has it: a car's roof 20 centimetres over a head, which the old
+// first height already passed, and a roof seen from behind or above the
+// car, whose underside the picture never shows.
 int way_up(float3 start, out float2 exit)
 {
     float2 picture = float2(depth_size);
     float3 up = float3(0.0, 1.0, 0.0);
+    bool roofs = (mode & MODE_ROOFS) != 0;
+    float least = roofs ? ROOF_LEAST : COVER_LEAST;
+    int steps = roofs ? ROOF_STEPS : WAY_STEPS;
     float below = 0.0;
-    float rise = MARCH_FIRST;
+    float rise = roofs ? ROOF_FIRST : MARCH_FIRST;
     bool was_hidden = false;
     exit = float2(0.0, 0.0);
     [loop]
-    for (int i = 0; i < WAY_STEPS; i++)
+    for (int i = 0; i < steps; i++)
     {
         float3 ahead = start + up * rise;
         float2 at = seen_at(ahead);
@@ -905,7 +987,11 @@ int way_up(float3 start, out float2 exit)
             return 0;
         }
         bool hidden = hidden_at(ahead);
-        if (hidden && !was_hidden && rise >= COVER_LEAST && crossed_ceiling(start, up, below, rise, COVER_LEAST))
+        if (hidden && !was_hidden && rise >= least && crossed_ceiling(start, up, below, rise, least))
+        {
+            return 1;
+        }
+        if (roofs && !hidden && was_hidden && rise >= least && left_roof(start, up, below, rise, least))
         {
             return 1;
         }

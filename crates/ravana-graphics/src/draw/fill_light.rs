@@ -20,7 +20,11 @@
 //! estimate where a ceiling stands over the place, or everywhere with
 //! `RAVANA_AMBIENT_OPEN=0`: in the open the game's light is the sky's, and
 //! held under an estimate the ground's own light feeds, shaded ground and
-//! roads at night took blotches that moved as that light moved.
+//! roads at night took blotches that moved as that light moved. With
+//! `RAVANA_AMBIENT_ROOFS` a ceiling counts from a tenth of a metre over the
+//! place, and so does a roof the picture shows from above that the way up
+//! comes out over, as a car's over the figures in it seen from behind the
+//! car, who otherwise kept the sky's whole light.
 //!
 //! The estimate begins from the light the visible surfaces send out, which
 //! the title keeps for its screen traces: the frame before is sampled in 64
@@ -317,6 +321,11 @@ static OPEN: Flag = Flag::new("RAVANA_AMBIENT_OPEN", Rule::OnUnlessZero);
 /// Whether the grid is spread by threads sharing the tiles of each point
 /// four ways: `RAVANA_AMBIENT_SPREAD_SPLIT`, on unless 0.
 static SPREAD_SPLIT: Flag = Flag::new("RAVANA_AMBIENT_SPREAD_SPLIT", Rule::OnUnlessZero);
+
+/// Whether the way up from a place finds a ceiling from a tenth of a metre
+/// up and a roof the picture shows from above: `RAVANA_AMBIENT_ROOFS`, on
+/// unless 0.
+static ROOFS: Flag = Flag::new("RAVANA_AMBIENT_ROOFS", Rule::OnUnlessZero);
 
 /// The reflections' shading where `RAVANA_AMBIENT_SPECULAR_SHADE` gives
 /// none: a held way keeps a fifth of the stand-in, and the ways reach 2
@@ -856,6 +865,10 @@ pub struct Settings {
     pub open: bool,
     /// Whether the grid is spread by threads sharing each point's tiles.
     pub split: bool,
+    /// Whether the way up from a place finds a ceiling from a tenth of a
+    /// metre up, and a roof the picture shows from above, as a car's over
+    /// the figures in it.
+    pub roofs: bool,
 }
 
 impl Settings {
@@ -890,6 +903,7 @@ impl Settings {
             thin: THIN.on(),
             open: OPEN.on(),
             split: SPREAD_SPLIT.on(),
+            roofs: ROOFS.on(),
         }
         .under(
             crate::structures::on()

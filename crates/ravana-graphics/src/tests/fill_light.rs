@@ -124,6 +124,7 @@ fn settings(share: f32, reflected: Option<Reflected>) -> Settings {
         thin: true,
         open: true,
         split: true,
+        roofs: true,
     }
 }
 
