@@ -10,7 +10,8 @@
 //! call: the tables bound made afresh, mirrored and read where they lie
 //! for want of room, the slots of those made afresh, and the descriptors
 //! the programs read from tables and pick from them by a root constant,
-//! each a load a list would add one more to.
+//! each a load a list would add one more to. The entries of the tables
+//! read through lists are told on a line of their own (`entries`).
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -411,6 +412,8 @@ fn speak(frames: u64, _long: bool) {
         "the tables the binds met, a frame (RAVANA_TABLE_CENSUS)"
     );
 }
+
+pub mod entries;
 
 #[cfg(test)]
 mod tests;

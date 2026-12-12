@@ -104,6 +104,74 @@ impl TitleView {
             .filter(|&resource| resource != 0)
             .collect()
     }
+
+    /// What it shows, as the tables' census sorts views.
+    pub fn shown(&self) -> Shown {
+        match self {
+            Self::Constant { .. } => Shown::Constant,
+            Self::Unordered { .. }
+            | Self::Placed {
+                unordered: true, ..
+            } => Shown::Written,
+            Self::PcSampler(_) | Self::ConsoleSampler(_) => Shown::Sampler,
+            Self::Resource {
+                description: Some(description),
+                ..
+            } if description[1] == BUFFER => {
+                if raw_or_structured(description) {
+                    Shown::RawBuffer
+                } else {
+                    Shown::TypedBuffer
+                }
+            }
+            Self::Resource { .. } => Shown::Texture,
+            Self::Placed { resource, view, .. } if resource[0] == BUFFER && view[1] == BUFFER => {
+                if raw_or_structured(view) {
+                    Shown::PlacedRaw
+                } else {
+                    Shown::PlacedTyped
+                }
+            }
+            Self::Placed { view, .. }
+                if crate::resource::tokens::is_token(placed_address(view)) =>
+            {
+                Shown::Token
+            }
+            Self::Placed { .. } => Shown::PlacedTexture,
+        }
+    }
+}
+
+/// What a view shows, as the tables' census sorts views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// A texture of a resource object.
+    Texture,
+    /// A buffer of a resource object read through a format.
+    TypedBuffer,
+    /// A buffer of a resource object read raw or as structures.
+    RawBuffer,
+    /// Constants by address.
+    Constant,
+    /// A texture in placed memory.
+    PlacedTexture,
+    /// A buffer in placed memory read through a format.
+    PlacedTyped,
+    /// A buffer in placed memory read raw or as structures.
+    PlacedRaw,
+    /// A token's texture.
+    Token,
+    /// A view shaders write through.
+    Written,
+    /// A sampler.
+    Sampler,
+}
+
+/// Whether the shader-resource view description `view`, of a buffer, reads
+/// it raw or as structures of a stride.
+fn raw_or_structured(view: &[u32]) -> bool {
+    let word = |at: usize| view.get(at).copied().unwrap_or(0);
+    word(RESOURCE_UNION + 3) != 0 || word(RESOURCE_UNION + 4) & RAW != 0
 }
 
 /// The address at words 10 and 11 of a placed view's description.

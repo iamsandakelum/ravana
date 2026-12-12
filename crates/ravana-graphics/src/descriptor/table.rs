@@ -383,3 +383,10 @@ pub fn sizes() -> (usize, usize) {
     let table = shared();
     (table.entries.len(), table.patterns.len())
 }
+
+/// How many entries the table ever held, how many of them stand free now,
+/// and how many patterns it holds, for the tables' census.
+pub fn standing() -> (usize, usize, usize) {
+    let table = shared();
+    (table.entries.len(), table.free.len(), table.patterns.len())
+}
