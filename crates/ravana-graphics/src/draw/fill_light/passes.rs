@@ -237,19 +237,6 @@ pub const MODE_ABOVE: u32 = 16384;
 /// reflections' pre-pass read, kept, in place of the depth's view.
 pub const MODE_KEPT: u32 = 32768;
 
-/// The mode's bit for the lift reading the grid at each texel's own place,
-/// moved by no noise.
-pub const MODE_SMOOTH: u32 = 65536;
-
-/// The mode's bit for a texel none of the four points around it shows the
-/// surface of taking the light of those further around.
-pub const MODE_THIN: u32 = 131_072;
-
-/// The mode's bit for the game's own light held under four times the
-/// estimate only where a ceiling stands over the place, each point of the
-/// grid marching up for one.
-pub const MODE_OPEN: u32 = 262_144;
-
 /// What a reflections' dispatch is filled with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rays {
@@ -275,13 +262,6 @@ pub enum Step {
     Locate,
     /// Spreads the tiles' light over the grid.
     Spread,
-    /// Spreads the tiles' light over the grid as [`Step::Spread`] does,
-    /// four threads sharing each point's tiles, which a group keeps in its
-    /// own memory.
-    Split,
-    /// Finds the share of the sky and the cover of each point of the grid
-    /// that [`Step::Split`] leaves.
-    Cover,
     /// Keeps the steady share of the sky at each point of the grid.
     Steady,
     /// Raises the diffuse light to the estimate.
@@ -303,13 +283,11 @@ pub enum Step {
 
 impl Step {
     /// Every pass, in the order the pipelines are kept.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 12] = [
         Self::Sample,
         Self::Settle,
         Self::Locate,
         Self::Spread,
-        Self::Split,
-        Self::Cover,
         Self::Steady,
         Self::Lift,
         Self::Haze,
@@ -327,8 +305,6 @@ impl Step {
             Self::Settle => ("SETTLE_PASS", "settle_mean"),
             Self::Locate => ("LOCATE_PASS", "locate_tiles"),
             Self::Spread => ("SPREAD_PASS", "spread_grid"),
-            Self::Split => ("SPLIT_PASS", "spread_split"),
-            Self::Cover => ("COVER_PASS", "cover_grid"),
             Self::Steady => ("STEADY_PASS", "steady_sky"),
             Self::Lift => ("LIFT_PASS", "lift_diffuse"),
             Self::Haze => ("HAZE_PASS", "cap_haze"),
@@ -399,9 +375,7 @@ impl Passes {
             let Some(signature) = root.as_ref() else {
                 return Err(String::from("no pass declared a root signature"));
             };
-            pipelines.push(
-                pipeline(device, signature, &code).map_err(|error| format!("{entry}: {error}"))?,
-            );
+            pipelines.push(pipeline(device, signature, &code)?);
         }
         let root = root.ok_or_else(|| String::from("no pass declared a root signature"))?;
         let buffer = |bytes| {
@@ -582,8 +556,7 @@ pub fn kept(frame: u64) -> Option<(u64, [u32; 2])> {
 /// ceiling over the volume; after the diffuse resolve, the lift over the
 /// image, behind the grid's making and its steady share of the sky unless
 /// it lifts with no estimate,
-/// `alone`, to an even light or a floor; after the gather the same with no
-/// steady share, which its lift does not read; after the reflections, as `rays`
+/// `alone`, to an even light or a floor; after the reflections, as `rays`
 /// says, the grid's making and the reflections over their image, the
 /// room's level, its memory and its lobe before the opaque layer's, or the
 /// alpha layer's reflections alone, which take what the opaque layer's
@@ -609,16 +582,11 @@ pub fn steps(
                 targets.layers.div_ceil(2),
             ],
         )],
-        Program::Diffuse | Program::Gather if alone => vec![(Step::Lift, over_image)],
+        Program::Diffuse if alone => vec![(Step::Lift, over_image)],
         Program::Diffuse => vec![
             (Step::Locate, tiles),
             (Step::Spread, grid),
             (Step::Steady, grid),
-            (Step::Lift, over_image),
-        ],
-        Program::Gather => vec![
-            (Step::Locate, tiles),
-            (Step::Spread, grid),
             (Step::Lift, over_image),
         ],
         Program::Reflections => match rays {
@@ -650,39 +618,13 @@ pub fn steps(
     }
 }
 
-/// `planned` steps for a list recording whose grid a gather's passes made
-/// already, `gridded`, and whose grid is spread split four ways, `split`:
-/// the tiles' points, the grid and its steady share left as they are where
-/// made, and the grid spread by [`Step::Split`] in its own groups where
-/// split, then its points' cover found by [`Step::Cover`] in the spread's.
-pub fn trimmed(
-    planned: Vec<(Step, [u32; 3])>,
-    (gridded, split): (bool, bool),
-) -> Vec<(Step, [u32; 3])> {
-    planned
-        .into_iter()
-        .filter(|(step, _)| {
-            !(gridded && matches!(step, Step::Locate | Step::Spread | Step::Steady))
-        })
-        .flat_map(|(step, groups)| match step {
-            Step::Spread if split => vec![(Step::Split, SPLIT_GROUPS), (Step::Cover, groups)],
-            _ => vec![(step, groups)],
-        })
-        .collect()
-}
-
-/// The groups the split spread runs in: one of 64 threads for each 16
-/// points of a row of the grid, four threads a point.
-pub const SPLIT_GROUPS: [u32; 3] = [GRID[0] / 16, GRID[1], 1];
-
 /// The mode the passes run in over `targets` with `settings`, for
 /// reflection rays of `layer`: the room's light, the alpha layer, the sky
 /// kept inside the picture and above it, the shading, the share of the
 /// sky taken from the memory, the holders' light, the game's cones, the
-/// far sky, the steady share, the covered places, the settled hold, the
-/// smooth read, the thin parts and the open places as the settings ask,
-/// and the glass's depth, the camera's rows and the kept depth as
-/// `targets` bind them.
+/// far sky, the steady share, the covered places and the settled hold as
+/// the settings ask, and the glass's depth, the camera's rows and the kept
+/// depth as `targets` bind them.
 pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
     [
         (settings.gloss.room, MODE_ROOM),
@@ -700,9 +642,6 @@ pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
         (settings.hold_settle, MODE_HOLD_SETTLE),
         (settings.gloss.sky_above, MODE_ABOVE),
         (targets.kept.is_some(), MODE_KEPT),
-        (settings.smooth, MODE_SMOOTH),
-        (settings.thin, MODE_THIN),
-        (settings.open, MODE_OPEN),
     ]
     .into_iter()
     .filter(|(on, _)| *on)

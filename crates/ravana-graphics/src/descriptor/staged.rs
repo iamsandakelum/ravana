@@ -8,15 +8,11 @@
 //! stand: until its copy of title memory answers no more for its memory,
 //! its texture's copy is taken out of its slot or its registry texture
 //! leaves, an event makes its record's slot again or null, or no list asked
-//! for it for eight frames: with `RAVANA_STAGED_SWEEPS`, only with 1, a
-//! thread of its own ends such views within four frames more, looking at a
-//! share of each region's index every frame, where the meter ended them once
-//! a second, so a busy frame's views no longer fill the region for a second
-//! and leave the views asked for after no slot. A view found again is found
-//! with no lock: a front of places, each the address of one standing view
-//! picked by a hash of its record, is read with one atomic load, and only a
-//! miss takes the record's shard. With `RAVANA_STAGED_BY_REGION`, on unless
-//! 0, a view of title memory or constants stands while no move of the memory
+//! for it for eight frames. A view found again is found with no lock: a
+//! front of places, each the address of one standing view picked by a hash
+//! of its record, is read with one atomic load, and only a miss takes the
+//! record's shard. With `RAVANA_STAGED_BY_REGION`, on unless 0, a
+//! view of title memory or constants stands while no move of the memory
 //! table's answers came over its own memory; without it, any move of the
 //! answers ends it. With `RAVANA_STAGED_STOOD`, on unless 0, such a view
 //! found standing by its regions keeps the answers it stood at, and a find
@@ -159,8 +155,6 @@ thread_local! {
     pub(crate) static FRONT_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// What the tests take [`ready_kept`] to say on their thread.
     pub(crate) static READY_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-    /// What the tests take [`sweeps_on`] to say on their thread.
-    pub(crate) static SWEEPS_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether views are looked up through a region's front first: always, but
@@ -358,48 +352,6 @@ fn touch(used: &AtomicU64, frame: u64) {
 /// The frames a staged view no list asked for stands before it ends.
 const IDLE_FRAMES: u64 = 8;
 
-/// Whether a thread of its own ends the idle staged views every frame, a
-/// share of each region's index at a time: `RAVANA_STAGED_SWEEPS`, only with
-/// 1; else the meter ends them once a second.
-#[cfg_attr(
-    test,
-    expect(
-        dead_code,
-        reason = "tests sweep staged views every frame only as each test says"
-    )
-)]
-static SWEEPS: Flag = Flag::new("RAVANA_STAGED_SWEEPS", Rule::OnlyIfOne);
-
-/// The frames in which the sweeping thread looks at every shard of a
-/// region's index once.
-const SWEEP_FRAMES: u64 = 4;
-
-/// How long the sweeping thread rests between its looks at the frame count.
-const SWEEP_REST: std::time::Duration = std::time::Duration::from_millis(2);
-
-/// Whether the sweeping thread could not start, so the meter ends idle
-/// views once a second as before.
-static SWEEPS_FAILED: AtomicBool = AtomicBool::new(false);
-
-/// Whether a thread of its own ends the idle staged views every frame:
-/// `RAVANA_STAGED_SWEEPS`, only with 1. In tests, the test thread decides.
-fn sweeps_on() -> bool {
-    #[cfg(test)]
-    {
-        SWEEPS_TESTED.get()
-    }
-    #[cfg(not(test))]
-    {
-        SWEEPS.on()
-    }
-}
-
-/// Whether the sweeping thread ends the idle staged views: the switch on
-/// and the thread started.
-fn sweeping() -> bool {
-    sweeps_on() && !SWEEPS_FAILED.load(Ordering::Relaxed)
-}
-
 /// What a region's maker made of a record: what its view shows, whether it
 /// may be kept (made whole, none held back and no levels in waiting), the
 /// title memory it reads as address and bytes, 0 bytes for none, and the
@@ -554,14 +506,6 @@ impl End {
     /// at once.
     const fn batched(self) -> bool {
         matches!(self, Self::Stale | Self::Raced)
-    }
-
-    /// Whether a view ended for this reason may have shown something else
-    /// from then on, which [`changes`] counts: one found standing no more,
-    /// one an event met and one whose holding gave way, not an idle one or
-    /// one raced, which a list that named it still finds right.
-    const fn changed(self) -> bool {
-        matches!(self, Self::Stale | Self::Event | Self::Holding)
     }
 
     /// Where [`COUNTS`] counts views ended for this reason.
@@ -814,27 +758,6 @@ fn speaking() {
     }
 }
 
-/// The views of every region ended so far because what they show changed or
-/// may have: found standing no more, ended by an event on their record, or
-/// as what they held gave way; the idle and raced ones are not counted, as
-/// a list that named either still finds it right.
-static CHANGED: AtomicU64 = AtomicU64::new(0);
-
-/// The views of every region ended so far because what they show changed or
-/// may have, read with the ends before it: a list that read the count before
-/// it took a view and finds it unmoved now knows no such view ended since,
-/// as a view ends only after it left the index and the front.
-pub fn changes() -> u64 {
-    CHANGED.load(Ordering::Acquire)
-}
-
-/// Whether `held`, what a staged view shows, is a texture's copy or a
-/// registry texture, which can go with no move of the memory table's answers
-/// and no end counted by [`changes`].
-fn shows_texture(held: Option<&Held>) -> bool {
-    matches!(held, Some(Held::Texture(_) | Held::Registry(_)))
-}
-
 /// Where [`COUNTS`] counts a view made: by its card address `at` for a
 /// constant view, else by what it shows, `held`.
 fn made_kind(at: u64, held: Option<&Held>) -> usize {
@@ -936,9 +859,6 @@ pub struct Region {
     order: Arc<Mutex<Order>>,
     /// Its number among the regions ever made, none shared.
     id: u64,
-    /// The shards of its index looked at for idle views so far, the next
-    /// in turn the count's place among them.
-    turn: AtomicU64,
 }
 
 /// The regions made so far.
@@ -965,7 +885,6 @@ impl Region {
             }),
             order: Arc::new(Mutex::new(Order::default())),
             id: REGIONS_MADE.fetch_add(1, Ordering::Relaxed) + 1,
-            turn: AtomicU64::new(0),
         }
     }
 
@@ -998,17 +917,6 @@ impl Region {
         }
         let seen = self.slots.view_of(slot)?.load(Ordering::Acquire);
         std::ptr::NonNull::new(seen).map(|entry| Named { entry })
-    }
-
-    /// Whether the view made into heap slot `slot`, which the list whose
-    /// place in the order is `live` named while live, shows what went: a
-    /// texture's copy taken out or a registry texture that left, for which a
-    /// find would take the view as standing no more. False where the list is
-    /// not live in the order or no view is made into the slot.
-    pub fn gone_in(&self, slot: u32, live: &Live) -> bool {
-        self.named(slot, live).is_some_and(|named| {
-            super::kept::gone_from(unsafe { named.entry.as_ref() }.held.as_ref())
-        })
     }
 
     /// Whether heap slot `slot` is one of its slots.
@@ -1076,24 +984,10 @@ impl Region {
     pub fn take(
         &self,
         key: u64,
-        place: (&mut Live, u64, u64, u64),
-        stands: impl Fn(Option<&Held>, Option<u64>, (u64, u64)) -> bool,
-        make: impl FnOnce(u32) -> Option<Made>,
-    ) -> Option<u32> {
-        self.take_shown(key, place, stands, make)
-            .map(|(slot, _)| slot)
-    }
-
-    /// As [`Region::take`], with whether the view in the slot shows a
-    /// texture's copy or a registry texture, which may go with nothing a
-    /// list's stamp of moves sees.
-    pub fn take_shown(
-        &self,
-        key: u64,
         (live, frame, answers, at): (&mut Live, u64, u64, u64),
         stands: impl Fn(Option<&Held>, Option<u64>, (u64, u64)) -> bool,
         make: impl FnOnce(u32) -> Option<Made>,
-    ) -> Option<(u32, bool)> {
+    ) -> Option<u32> {
         if key == 0 {
             return None;
         }
@@ -1110,7 +1004,7 @@ impl Region {
                     entry.stood_at(answers);
                     touch(&entry.used, frame);
                     count(FOUND);
-                    return Some((entry.slot, shows_texture(entry.held.as_ref())));
+                    return Some(entry.slot);
                 }
                 seen
             }
@@ -1130,7 +1024,7 @@ impl Region {
                         touch(&entry.used, frame);
                         count(FOUND);
                         place.store(Arc::as_ptr(entry).cast_mut(), Ordering::Release);
-                        return Some((entry.slot, shows_texture(entry.held.as_ref())));
+                        return Some(entry.slot);
                     }
                     if moved {
                         count(STALE_MOVED);
@@ -1154,7 +1048,6 @@ impl Region {
             return None;
         };
         let answers = (at != 0 || matches!(held, Some(Held::Memory(_)))).then_some(answers);
-        let texture = shows_texture(held.as_ref());
         count(made_kind(at, held.as_ref()));
         let entry = Arc::new(Entry {
             key,
@@ -1178,7 +1071,7 @@ impl Region {
         };
         count(MADE);
         self.end(raced, End::Raced);
-        Some((slot, texture))
+        Some(slot)
     }
 
     /// Ends `entries`, which left the index and their places in the front,
@@ -1191,9 +1084,6 @@ impl Region {
         let mut entries = entries.into_iter().peekable();
         if entries.peek().is_none() {
             return;
-        }
-        if why.changed() {
-            CHANGED.fetch_add(1, Ordering::AcqRel);
         }
         let ready = {
             let mut order = locked(&self.order);
@@ -1303,40 +1193,24 @@ impl Region {
     /// Ends the views no list asked for in the eight frames before `frame`.
     pub fn sweep_idle(&self, frame: u64) {
         for shard in &self.shards {
-            self.sweep_shard(shard, frame);
+            let gone: Vec<Arc<Entry>> = {
+                let mut shard = locked(shard);
+                let keys: Vec<u64> = shard
+                    .iter()
+                    .filter(|(_, entry)| {
+                        frame.saturating_sub(entry.used.load(Ordering::Relaxed)) > IDLE_FRAMES
+                    })
+                    .map(|(&key, _)| key)
+                    .collect();
+                let gone: Vec<Arc<Entry>> =
+                    keys.iter().filter_map(|key| shard.remove(key)).collect();
+                for entry in &gone {
+                    self.unplace(entry);
+                }
+                gone
+            };
+            self.end(gone, End::Idle);
         }
-    }
-
-    /// Ends the views no list asked for in the eight frames before `frame`
-    /// in `shards` shards of its index, the next in turn after those looked
-    /// at last, so calls in a row look at each shard in turn.
-    pub fn sweep_some(&self, frame: u64, shards: usize) {
-        for _ in 0..shards.min(SHARDS) {
-            let turn = self.turn.fetch_add(1, Ordering::Relaxed);
-            let at = usize::try_from(turn % SHARDS as u64).unwrap_or(0);
-            self.sweep_shard(&self.shards[at], frame);
-        }
-    }
-
-    /// Ends the views no list asked for in the eight frames before `frame`
-    /// in `shard` of its index.
-    fn sweep_shard(&self, shard: &Shard, frame: u64) {
-        let gone: Vec<Arc<Entry>> = {
-            let mut shard = locked(shard);
-            let keys: Vec<u64> = shard
-                .iter()
-                .filter(|(_, entry)| {
-                    frame.saturating_sub(entry.used.load(Ordering::Relaxed)) > IDLE_FRAMES
-                })
-                .map(|(&key, _)| key)
-                .collect();
-            let gone: Vec<Arc<Entry>> = keys.iter().filter_map(|key| shard.remove(key)).collect();
-            for entry in &gone {
-                self.unplace(entry);
-            }
-            gone
-        };
-        self.end(gone, End::Idle);
     }
 
     /// Its views standing now.
@@ -1351,60 +1225,9 @@ static REGIONS: Mutex<Vec<Weak<Region>>> = Mutex::new(Vec::new());
 
 /// Notes `region` among those the events and the idle sweep reach.
 pub fn register(region: &Arc<Region>) {
-    {
-        let mut regions = locked(&REGIONS);
-        regions.retain(|known| known.strong_count() > 0);
-        regions.push(Arc::downgrade(region));
-    }
-    if sweeps_on() {
-        start_sweeping();
-    }
-}
-
-/// The share of a region's index's shards the sweeping thread looks at
-/// once `frames` frames passed since it last looked: as many as end a whole
-/// pass of the index in [`SWEEP_FRAMES`] frames, every shard at most.
-pub fn sweep_share(frames: u64) -> usize {
-    let shards = u64::try_from(SHARDS).unwrap_or(u64::MAX);
-    let share = shards
-        .saturating_mul(frames)
-        .div_ceil(SWEEP_FRAMES)
-        .min(shards);
-    usize::try_from(share).unwrap_or(SHARDS)
-}
-
-/// Starts the thread that ends idle staged views every frame, once,
-/// `RAVANA_STAGED_SWEEPS`: placed as a pool's, it looks at the frame count
-/// every [`SWEEP_REST`], and for each frame passed since its last look ends
-/// the idle views of a share of every region's shards, as [`sweep_share`]
-/// gives it, so a view no list asked for in eight frames ends within
-/// [`SWEEP_FRAMES`] frames more.
-fn start_sweeping() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let started = std::thread::Builder::new()
-            .name("ravana-staged-sweep".to_owned())
-            .spawn(|| {
-                ravana_watch::place_pool();
-                let mut looked = crate::queue::presents();
-                loop {
-                    std::thread::sleep(SWEEP_REST);
-                    let frame = crate::queue::presents();
-                    if frame == looked {
-                        continue;
-                    }
-                    let share = sweep_share(frame.saturating_sub(looked));
-                    for region in regions() {
-                        region.sweep_some(frame, share);
-                    }
-                    looked = frame;
-                }
-            });
-        if let Err(error) = started {
-            tracing::warn!(target: "d3d12", %error, "the thread ending idle staged views could not start: they end once a second");
-            SWEEPS_FAILED.store(true, Ordering::Relaxed);
-        }
-    });
+    let mut regions = locked(&REGIONS);
+    regions.retain(|known| known.strong_count() > 0);
+    regions.push(Arc::downgrade(region));
 }
 
 /// The regions alive now.
@@ -1427,8 +1250,7 @@ pub fn end_holding_everywhere(picked: impl Fn(&Held) -> bool) {
     }
 }
 
-/// The line each meter second, after the idle views of every region ended,
-/// here where no thread ends them every frame:
+/// The line each meter second, after the idle views of every region ended:
 /// staged views made, found and ended a frame, those found standing no
 /// more, those waiting for lists now, and with checks on those checked and
 /// found to differ in the second; then the views made by kind, the views
@@ -1443,10 +1265,8 @@ pub fn end_holding_everywhere(picked: impl Fn(&Held) -> bool) {
 )]
 fn speak(frames: u64, _long: bool) {
     let frame = crate::queue::presents();
-    if !sweeping() {
-        for region in regions() {
-            region.sweep_idle(frame);
-        }
+    for region in regions() {
+        region.sweep_idle(frame);
     }
     let counts = COUNTS
         .each_ref()

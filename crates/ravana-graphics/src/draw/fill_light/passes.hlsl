@@ -32,10 +32,10 @@
 // The grid, 160 by 90 points: five float4 a point, red, green and blue,
 // each the light around the point by direction less its mean's part, then
 // the mean, the share of the sky the surface the point shows sees with,
-// where covered places are asked for, and 1 where a ceiling stands over it,
-// where covered or open places are, and the steady share the point keeps
-// from frame to frame with the depth it showed when it was kept, its
-// steady cover and the level of the light around it kept settled.
+// where covered places are asked for, 1 where a ceiling stands over it,
+// and the steady share the point keeps from frame to frame with the depth
+// it showed when it was kept, its steady cover and the level of the light
+// around it kept settled.
 //
 // Depth is reversed and infinite: a point's distance is the near plane
 // over its depth, no further than FAR_AWAY metres; the sky, where nothing
@@ -122,9 +122,6 @@
 #define CEILING_SPAN 0.75
 #define SPAN_DEPTH_LEAST 0.3
 #define SPAN_DEPTH_SHARE 0.02
-#define THIN_REACH_LOG 2.0
-#define SPLIT_POINTS 16
-#define SPLIT_THREADS 64
 
 #define MODE_ROOM 1
 #define MODE_ALPHA 2
@@ -141,9 +138,6 @@
 #define MODE_HOLD_SETTLE 8192
 #define MODE_ABOVE 16384
 #define MODE_KEPT 32768
-#define MODE_SMOOTH 65536
-#define MODE_THIN 131072
-#define MODE_OPEN 262144
 
 #define SIGNATURE "RootConstants(num32BitConstants = 16, b0), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t1, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t2, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
@@ -282,21 +276,6 @@ struct Around
     float weight;
 };
 
-// Adds the grid's point `node` to `sum` by `weight`: its float4 of each
-// colour, its shares of the sky and its cover, the steady ones where those
-// are asked for, and its settled level.
-void add_point(inout Around sum, int2 node, float weight)
-{
-    uint first = (node.y * GRID_X + node.x) * GRID_STRIDE;
-    sum.red += weight * grid[first];
-    sum.green += weight * grid[first + 1];
-    sum.blue += weight * grid[first + 2];
-    sum.sky += weight * ((mode & MODE_STEADY) != 0 ? grid[first + 4].x : grid[first + 3].x);
-    sum.cover += weight * ((mode & MODE_STEADY) != 0 ? grid[first + 4].z : grid[first + 3].y);
-    sum.settled += weight * grid[first + 4].w;
-    sum.weight += weight;
-}
-
 Around around(float2 at, float3 centre, float3 normal)
 {
     Around sum = (Around)0;
@@ -316,48 +295,17 @@ Around around(float2 at, float3 centre, float3 normal)
         float off = abs(dot(view_point(shown) - centre, normal));
         float same = saturate(1.0 - off / allowed);
         float2 closeness = float2(offset.x == 1 ? part.x : 1 - part.x, offset.y == 1 ? part.y : 1 - part.y);
-        add_point(sum, node, (closeness.x * closeness.y + 1e-3) * same * same);
+        float weight = (closeness.x * closeness.y + 1e-3) * same * same;
+        uint first = (node.y * GRID_X + node.x) * GRID_STRIDE;
+        sum.red += weight * grid[first];
+        sum.green += weight * grid[first + 1];
+        sum.blue += weight * grid[first + 2];
+        sum.sky += weight * ((mode & MODE_STEADY) != 0 ? grid[first + 4].x : grid[first + 3].x);
+        sum.cover += weight * ((mode & MODE_STEADY) != 0 ? grid[first + 4].z : grid[first + 3].y);
+        sum.settled += weight * grid[first + 4].w;
+        sum.weight += weight;
     }
     return sum;
-}
-
-// For a texel at `centre` facing `normal` none of whose four points around
-// `at`, in grid units, shows its surface: of the 4 by 4 points around it,
-// those that show its surface, weighted as `around` weighs its four and by
-// how near each lies; where none does, those not on the sky whose distance
-// lies within two to the power THIN_REACH_LOG times the texel's or under,
-// weighted by how near each lies and how near its distance is. So a thin
-// part or an edge no point of its own surface shows takes the light of the
-// surfaces around it, and one before the sky, or a wall far past it, keeps
-// the game's own light.
-Around around_far(float2 at, float3 centre, float3 normal)
-{
-    Around same = (Around)0;
-    Around near_by = (Around)0;
-    int2 corner = int2(floor(at)) - 1;
-    float2 picture = float2(depth_size);
-    float allowed = allowed_at(centre.z);
-    for (int k = 0; k < 16; k++)
-    {
-        int2 node = clamp(corner + int2(k & 3, k >> 2), int2(0, 0), int2(GRID_X, GRID_Y) - 1);
-        int2 shown = int2((float2(node) + 0.5) * picture / float2(GRID_X, GRID_Y));
-        if (on_sky(stored_at(shown)))
-        {
-            continue;
-        }
-        float3 there = view_point(shown);
-        float2 apart = float2(node) - at;
-        float closeness = 1.0 / (1.0 + dot(apart, apart));
-        float on_surface = saturate(1.0 - abs(dot(there - centre, normal)) / allowed);
-        float alike = saturate(1.0 - abs(log2(there.z / centre.z)) / THIN_REACH_LOG);
-        add_point(same, node, closeness * on_surface * on_surface);
-        add_point(near_by, node, closeness * alike);
-    }
-    if (same.weight > 0.0)
-    {
-        return same;
-    }
-    return near_by;
 }
 
 // The weight `around` gives the grid's four points around `at` for the
@@ -877,52 +825,35 @@ bool reaches_sky_under(float3 start, float3 direction)
     return true;
 }
 
-// How the way straight up from `start` ends, at WAY_STEPS heights from
-// MARCH_FIRST metres each WAY_GROWTH times the last: 1 where it passes
-// under a ceiling at least COVER_LEAST metres above `start`, 2 where it
-// leaves the picture through its top, at `exit`, and 0 where it leaves it
-// through a side or the bottom or runs its steps out.
-int way_up(float3 start, out float2 exit)
+// Whether a ceiling stands over `start`: going straight up from it, at
+// WAY_STEPS heights from MARCH_FIRST metres each WAY_GROWTH times the
+// last, until the way leaves the picture, it passes under a ceiling at
+// least COVER_LEAST metres above `start`.
+bool ceiling_over(float3 start)
 {
     float2 picture = float2(depth_size);
     float3 up = float3(0.0, 1.0, 0.0);
     float below = 0.0;
     float rise = MARCH_FIRST;
     bool was_hidden = false;
-    exit = float2(0.0, 0.0);
-    [loop]
     for (int i = 0; i < WAY_STEPS; i++)
     {
         float3 ahead = start + up * rise;
         float2 at = seen_at(ahead);
-        if (at.y < 0.0)
-        {
-            exit = at;
-            return 2;
-        }
         if (any(at < 0.0) || any(at >= picture))
         {
-            return 0;
+            return false;
         }
         bool hidden = hidden_at(ahead);
         if (hidden && !was_hidden && rise >= COVER_LEAST && crossed_ceiling(start, up, below, rise, COVER_LEAST))
         {
-            return 1;
+            return true;
         }
         was_hidden = hidden;
         below = rise;
         rise *= WAY_GROWTH;
     }
-    return 0;
-}
-
-// Whether a ceiling stands over `start`: going straight up from it, until
-// the way leaves the picture, it passes under a ceiling at least
-// COVER_LEAST metres above `start`.
-bool ceiling_over(float3 start)
-{
-    float2 exit;
-    return way_up(start, exit) == 1;
+    return false;
 }
 
 // The share of the sky the surface at `centre` facing `normal` sees from
@@ -1215,6 +1146,7 @@ void locate_tiles(uint3 tile : SV_DispatchThreadID)
 }
 #endif
 
+#ifdef SPREAD_PASS
 // How much more or less of a point's surroundings a tile covers seen from
 // the point than seen from the eye, from `turned`, the tile's normal over
 // how far its surface faces the eye with the inverse of that, and
@@ -1228,78 +1160,17 @@ float facing(float4 turned, float3 toward)
     return clamp(min(-dot(turned.xyz, toward), turned.w), FACING_LEAST, FACING_MOST);
 }
 
-// The softened way from a grid point at `here`, on the sky or not as
-// `here_sky` says, its reach softened by `soft`, to a tile whose point is
-// `place`, turned as `turned` says, and the weight the tile's light takes
-// there: its squared distance from the eye over its squared distance from
-// the point, and for a point on a surface how much more or less of its
-// surroundings the tile covers seen from it. A tile of the sky lights a
-// point on a surface from its direction, no more than it lights the eye:
-// near the far clamp the sky's tiles and a far surface's points would
-// otherwise lie side by side.
-float4 lent(float4 place, float4 turned, float3 here, bool here_sky, float soft)
-{
-    float3 apart = place.xyz - here;
-    float squared = dot(apart, apart);
-    float weight = abs(place.w) / (squared + soft);
-    float3 toward = apart / sqrt(squared + 0.25 * soft);
-    if (place.w < 0.0 && !here_sky)
-    {
-        weight = min(weight, 1.0);
-        toward = normalize(place.xyz + float3(0, 0, 1e-6));
-    }
-    else if (!here_sky)
-    {
-        weight *= facing(turned, toward);
-    }
-    return float4(toward, weight);
-}
-
-// Whether a ceiling stands over the surface a grid point shows at `here`,
-// through `shown`, for the open places' hold, 1 or 0: the picture shows one
-// over it, or the way straight up leaves the picture through its top where
-// the memory is sure it saw no sky that way.
-float covered_over(int2 shown, float3 here)
-{
-    float3 start = here + facing_normal(shown, here) * (0.05 + 0.002 * here.z);
-    float2 exit;
-    int end = way_up(start, exit);
-    if (end == 2)
-    {
-        return sky_remembered(float3(0.0, 1.0, 0.0), exit.x) == 0 ? 1.0 : 0.0;
-    }
-    return end == 1 ? 1.0 : 0.0;
-}
-
-// The share of the sky the surface a grid point shows, at `here` through
-// `shown`, sees from under a ceiling, and whether a ceiling stands over it,
-// as the grid keeps them: with covered places asked for, the share of
-// SKY_WAYS ways and 1 where a ceiling stands over it, both 0 in the open;
-// with open places asked for alone, 0 and whether a ceiling stands over it
-// as `covered_over` finds it; both 0 on the sky or with neither asked for,
-// where nothing is marched.
-float2 covered_at(int2 shown, float3 here, bool here_sky)
-{
-    if (here_sky)
-    {
-        return float2(0.0, 0.0);
-    }
-    if ((mode & MODE_COVER) != 0)
-    {
-        return sky_under_ceiling(here, facing_normal(shown, here), SKY_WAYS);
-    }
-    if ((mode & MODE_OPEN) != 0)
-    {
-        return float2(0.0, covered_over(shown, here));
-    }
-    return float2(0.0, 0.0);
-}
-
-#ifdef SPREAD_PASS
-// One thread a grid point: every tile's light, weighted and turned as
-// `lent` has it, softened by a reach that grows with depth. Then the share
-// of the sky the point's surface sees from under a ceiling and whether one
-// stands over it, as `covered_at` finds them.
+// One thread a grid point: every tile's light, weighted by its squared
+// distance from the eye over its squared distance from the point,
+// softened by a reach that grows with depth, and for a point on a surface
+// by how much more or less of its surroundings the tile covers seen from
+// it. A tile of the sky lights a point on a surface from its direction, no
+// more than it lights the eye: near the far clamp the sky's tiles and a
+// far surface's points would otherwise lie side by side. Then, where
+// covered places are asked for, whether a ceiling stands over the surface
+// the point shows and the share of the sky it sees from under it, of
+// SKY_WAYS ways; both 0 in the open and on the sky, where nothing is
+// marched.
 [RootSignature(SIGNATURE)]
 [numthreads(32, 2, 1)]
 void spread_grid(uint3 node : SV_DispatchThreadID)
@@ -1312,10 +1183,21 @@ void spread_grid(uint3 node : SV_DispatchThreadID)
     float3 heading = 0, light = 0, red = 0, green = 0, blue = 0;
     for (uint index = 0; index < TILE_COUNT; index++)
     {
+        float4 tile = tiles[PLACES + index];
         float3 sent = tiles[index].rgb;
-        float4 given = lent(tiles[PLACES + index], tiles[TURNED + index], here, here_sky, soft);
-        float weight = given.w;
-        float3 toward = given.xyz;
+        float3 apart = tile.xyz - here;
+        float squared = dot(apart, apart);
+        float weight = abs(tile.w) / (squared + soft);
+        float3 toward = apart / sqrt(squared + 0.25 * soft);
+        if (tile.w < 0.0 && !here_sky)
+        {
+            weight = min(weight, 1.0);
+            toward = normalize(tile.xyz + float3(0, 0, 1e-6));
+        }
+        else if (!here_sky)
+        {
+            weight *= facing(tiles[TURNED + index], toward);
+        }
         weights += weight;
         heading += weight * toward;
         light += weight * sent;
@@ -1330,100 +1212,12 @@ void spread_grid(uint3 node : SV_DispatchThreadID)
     grid[first] = float4(red / weights - light.r * heading, light.r);
     grid[first + 1] = float4(green / weights - light.g * heading, light.g);
     grid[first + 2] = float4(blue / weights - light.b * heading, light.b);
-    grid[first + 3] = float4(covered_at(shown, here, here_sky), 0.0, 0.0);
-}
-#endif
-
-#ifdef SPLIT_PASS
-groupshared float4 split_places[SPLIT_THREADS];
-groupshared float4 split_sent[SPLIT_THREADS];
-groupshared float4 split_turned[SPLIT_THREADS];
-groupshared float4 split_sums[4 * SPLIT_THREADS];
-
-// One group of SPLIT_THREADS threads for SPLIT_POINTS points of a row of
-// the grid, four threads a point: each takes every fourth tile as
-// `spread_grid` takes them all, the group reading the tiles into its own
-// memory SPLIT_THREADS at a time; then each point's four sums are added in
-// the order of its threads and the point's light written as `spread_grid`
-// writes it, the same but for the order of the sums. Its share of the sky
-// and its cover are left to `cover_grid`.
-[RootSignature(SIGNATURE)]
-[numthreads(SPLIT_THREADS, 1, 1)]
-void spread_split(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
-{
-    uint lane = thread.x;
-    uint quarter = lane & 3;
-    uint2 node = uint2(group.x * SPLIT_POINTS + (lane >> 2), group.y);
-    int2 shown = int2((float2(node) + 0.5) * float2(depth_size) / float2(GRID_X, GRID_Y));
-    float3 here = view_point(shown);
-    bool here_sky = on_sky(stored_at(shown));
-    float soft = 0.25 + 0.0025 * here.z * here.z;
-    float weights = 0;
-    float3 heading = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint chunk = 0; chunk < TILE_COUNT; chunk += SPLIT_THREADS)
+    float2 sky = float2(0.0, 0.0);
+    if (!here_sky && (mode & MODE_COVER) != 0)
     {
-        GroupMemoryBarrierWithGroupSync();
-        split_places[lane] = tiles[PLACES + chunk + lane];
-        split_sent[lane] = tiles[chunk + lane];
-        split_turned[lane] = tiles[TURNED + chunk + lane];
-        GroupMemoryBarrierWithGroupSync();
-        for (uint k = quarter; k < SPLIT_THREADS; k += 4)
-        {
-            float3 sent = split_sent[k].rgb;
-            float4 given = lent(split_places[k], split_turned[k], here, here_sky, soft);
-            float weight = given.w;
-            float3 toward = given.xyz;
-            weights += weight;
-            heading += weight * toward;
-            light += weight * sent;
-            red += weight * sent.r * toward;
-            green += weight * sent.g * toward;
-            blue += weight * sent.b * toward;
-        }
+        sky = sky_under_ceiling(here, facing_normal(shown, here), SKY_WAYS);
     }
-    split_sums[lane * 4] = float4(weights, heading);
-    split_sums[lane * 4 + 1] = float4(light, red.x);
-    split_sums[lane * 4 + 2] = float4(red.yz, green.xy);
-    split_sums[lane * 4 + 3] = float4(green.z, blue);
-    GroupMemoryBarrierWithGroupSync();
-    if (quarter != 0 || node.x >= GRID_X)
-    {
-        return;
-    }
-    uint base = lane * 4;
-    float4 weighed = split_sums[base] + split_sums[base + 4] + split_sums[base + 8] + split_sums[base + 12];
-    float4 sent_red = split_sums[base + 1] + split_sums[base + 5] + split_sums[base + 9] + split_sums[base + 13];
-    float4 red_green = split_sums[base + 2] + split_sums[base + 6] + split_sums[base + 10] + split_sums[base + 14];
-    float4 green_blue = split_sums[base + 3] + split_sums[base + 7] + split_sums[base + 11] + split_sums[base + 15];
-    weights = max(weighed.x, 1e-6);
-    heading = weighed.yzw / weights;
-    light = sent_red.xyz / weights;
-    red = float3(sent_red.w, red_green.xy);
-    green = float3(red_green.zw, green_blue.x);
-    blue = green_blue.yzw;
-    uint first = (node.y * GRID_X + node.x) * GRID_STRIDE;
-    grid[first] = float4(red / weights - light.r * heading, light.r);
-    grid[first + 1] = float4(green / weights - light.g * heading, light.g);
-    grid[first + 2] = float4(blue / weights - light.b * heading, light.b);
-}
-#endif
-
-#ifdef COVER_PASS
-// One thread a grid point, beside the light `spread_split` wrote: with open
-// places asked for, whether a ceiling stands over its surface as
-// `covered_over` finds it, else 0, and no share of the sky, as the split
-// spread runs only without covered places.
-[RootSignature(SIGNATURE)]
-[numthreads(32, 2, 1)]
-void cover_grid(uint3 node : SV_DispatchThreadID)
-{
-    int2 shown = int2((float2(node.xy) + 0.5) * float2(depth_size) / float2(GRID_X, GRID_Y));
-    float covered = 0.0;
-    if ((mode & MODE_OPEN) != 0 && !on_sky(stored_at(shown)))
-    {
-        covered = covered_over(shown, view_point(shown));
-    }
-    grid[(node.y * GRID_X + node.x) * GRID_STRIDE + 3] = float4(0.0, covered, 0.0, 0.0);
+    grid[first + 3] = float4(sky, 0.0, 0.0);
 }
 #endif
 
@@ -2152,18 +1946,12 @@ void mark_own(int2 texel, float3 left, float3 now)
 // share the floor alone lifts what the program left, and nothing is held.
 // A texel of the sky is left as it is, and one no point of the grid shows
 // the surface of, a thin part or a far rim before the sky or a far wall,
-// gets no light of others and keeps what the program left, held by nothing;
-// with thin parts asked for, such a texel takes the points further around
-// it as `around_far` finds them, and keeps what the program left only
-// before the sky or a wall far past it. With open places asked for, what
-// the program left is held under the estimate only in the share of the
-// texel's points a ceiling stands over, and stands whole in the open, where
-// the game's own light is the sky's and no rays would meet a roof.
-// The texel's noise turns the creases' spiral and, unless the smooth read
-// is asked for, moves where the grid is read by up to a quarter of a point
-// each way, so neither leaves one pattern fixed on the screen. With the
-// game's cones asked for there are no creases: the game's final gather
-// shades the lifted light in its own screen-space cones after this pass.
+// gets no light of others and keeps what the program left, held by nothing.
+// The texel's noise turns the creases' spiral and moves where the grid is
+// read by up to a quarter of a point each way, so neither leaves one
+// pattern fixed on the screen. With the game's cones asked for there are
+// no creases: the game's final gather shades the lifted light in its own
+// screen-space cones after this pass.
 [RootSignature(SIGNATURE)]
 [numthreads(8, 8, 1)]
 void lift_diffuse(uint3 texel : SV_DispatchThreadID)
@@ -2192,13 +1980,8 @@ void lift_diffuse(uint3 texel : SV_DispatchThreadID)
     if (share > 0.0)
     {
         float2 picture = float2(depth_size);
-        float2 place = (float2(at) + 0.5) / picture * float2(GRID_X, GRID_Y) - 0.5;
-        float2 shifted = (mode & MODE_SMOOTH) != 0 ? place : place + (turn - 0.5) * 0.5;
+        float2 shifted = (float2(at) + 0.5) / picture * float2(GRID_X, GRID_Y) - 0.5 + (turn - 0.5) * 0.5;
         Around sum = around(shifted, centre, normal);
-        if (sum.weight <= 0.0 && (mode & MODE_THIN) != 0)
-        {
-            sum = around_far(place, centre, normal);
-        }
         if (sum.weight > 0.0)
         {
             float scale = 1.0;
@@ -2213,9 +1996,12 @@ void lift_diffuse(uint3 texel : SV_DispatchThreadID)
             }
             float top = max(dot(found, LUMINANCE) * ceiling, 1e-6);
             float held = min(1.0, top / max(dot(left, LUMINANCE), 1e-6));
-            float open_keep = (mode & MODE_OPEN) != 0 ? 1.0 : held;
-            float covered_keep = (mode & MODE_COVER) != 0 && sum.cover > 0.0 ? saturate(sum.sky / sum.cover) : held;
-            left *= lerp(open_keep, covered_keep, saturate(sum.cover / sum.weight));
+            float keep = held;
+            if ((mode & MODE_COVER) != 0 && sum.cover > 0.0)
+            {
+                keep = lerp(held, saturate(sum.sky / sum.cover), saturate(sum.cover / sum.weight));
+            }
+            left *= keep;
         }
     }
     float3 now = max(left, found + below);

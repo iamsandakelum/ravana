@@ -11,22 +11,21 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::find::{
-    Depth, GATHERED, Hit, Place, Shape, depth_32, depth_like, kept_shape, largest_depth,
-    light_place, raw_bytes, reflections_depth, shown_address, stencil_plane, suits, twice,
+    Depth, Hit, Place, Shape, depth_32, depth_like, kept_shape, largest_depth, light_place,
+    raw_bytes, reflections_depth, stencil_plane, suits, twice,
 };
 use super::passes::{
     GAME_LENS, GRID_BYTES, KEPT_FRAMES, KeptDepths, Lens, MODE_ABOVE, MODE_ALPHA, MODE_CAMERA,
-    MODE_CONES, MODE_COVER, MODE_FAR, MODE_HELD, MODE_HOLD_SETTLE, MODE_KEPT, MODE_OPEN,
-    MODE_ORIGIN, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, MODE_SMOOTH, MODE_STEADY, MODE_THIN,
-    Passes, Rays, Step, TILE_BYTES, constants, kept_bytes, lens_from, rows_half_height, steps,
-    trimmed,
+    MODE_CONES, MODE_COVER, MODE_FAR, MODE_HELD, MODE_HOLD_SETTLE, MODE_KEPT, MODE_ORIGIN,
+    MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, MODE_STEADY, Passes, Rays, Step, TILE_BYTES,
+    constants, kept_bytes, lens_from, rows_half_height, steps,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
-    Amount, FLOOR_MOST, Gloss, Known, Left, Marks, OPAQUE_LAYER, PARTICLES_UNSET, Program,
-    Reflected, Settings, Targets, counted, haze_ceiling, layer, layer_names, looks,
-    particles_ceiling, plan, program_among, read_amount, read_creases, read_floor, read_haze,
-    read_reflected, under_fallback,
+    Amount, FLOOR_MOST, Gloss, Known, Left, OPAQUE_LAYER, PARTICLES_UNSET, Program, Reflected,
+    Settings, Targets, counted, haze_ceiling, layer, layer_names, looks, particles_ceiling, plan,
+    program_among, read_amount, read_creases, read_floor, read_haze, read_reflected,
+    under_fallback,
 };
 use crate::descriptor::view::TitleView;
 use crate::list::state::Root;
@@ -43,7 +42,6 @@ fn named(name: &[u8]) -> Named {
 /// Names of test programs standing for the title's.
 fn known() -> Known {
     Known {
-        gather: named(b"CS_Probe_Gather_"),
         diffuse: named(b"CS_Probe_Diffuse_Mix"),
         emitted: named(b"CS_Surface_Glow"),
         haze: named(b"CS_Fog_Light_Add"),
@@ -73,11 +71,6 @@ fn asking(amount: Amount, reflected: Option<Reflected>) -> Settings {
         sky_steady: true,
         cover: true,
         hold_settle: true,
-        gather: true,
-        smooth: true,
-        thin: true,
-        open: true,
-        split: true,
     }
 }
 
@@ -202,34 +195,6 @@ fn knows_programs_by_name() {
     assert_eq!(of(b"..CS_RayMiss_9f8e7d6c"), None);
     assert_eq!(of(b"..CS_RayMiss_9f8e7d6x_.."), None);
     assert_eq!(of(b"CS_Probe_Diffuse"), None);
-    assert_eq!(
-        of(b"..CS_Probe_Gather_0_1_1_0_a1d0fa7d_Main.."),
-        Some(Program::Gather)
-    );
-    assert_eq!(of(b"..CS_Probe_Gather_1_1_1_1_.."), Some(Program::Gather));
-    assert_eq!(of(b"..CS_Probe_Gather_Alpha_0_1_1_0_.."), None);
-    assert_eq!(of(b"..CS_Probe_Gather_0_1_1x0_.."), None);
-    assert_eq!(of(b"..CS_Probe_Gather_0_1_1_0"), None);
-    assert_eq!(
-        of(b"CS_Probe_Gather_0_0_0_0_\0CS_Probe_Diffuse_Mix"),
-        Some(Program::Diffuse)
-    );
-}
-
-/// The gather's name as the title's containers hold it is known by its
-/// length and hash, and a gather's containers are told from the resolve's.
-#[test]
-fn knows_the_gather() {
-    assert_eq!(super::TITLE.gather, named(b"CS_FinalGather_"));
-    assert_eq!(
-        super::program(b"..CS_FinalGather_0_1_1_0_a1d0fa7d_Wrapped.."),
-        Some(Program::Gather)
-    );
-    assert_eq!(
-        super::program(b"..CS_ScreenProbes_TemporalResolve_ReflectiveCaustics_a911b49c.."),
-        Some(Program::Diffuse)
-    );
-    assert_eq!(super::program(b"..CS_FinalGather_Debug.."), None);
 }
 
 /// Spec 09 case 32: names hash by FNV-1a 64 from its offset basis.
@@ -465,69 +430,17 @@ fn reflections_by_layer() {
 
 /// Each program has its own place in the counts, and the line of what
 /// came after each tells every program's dispatches followed and
-/// dispatches left, in that order, and of the diffuse resolve's those fed
-/// a lifted gather.
+/// dispatches left, in that order.
 #[test]
 fn counts_each_program() {
     for (at, program) in Program::ALL.into_iter().enumerate() {
         assert_eq!(program.index(), at);
     }
-    let counts = [
-        [64, 0, 0],
-        [128, 0, 0],
-        [1, 1, 62],
-        [63, 2, 0],
-        [126, 0, 0],
-        [0, 5, 0],
-        [64, 0, 0],
-    ];
+    let counts = [[64, 0], [64, 1], [63, 2], [126, 0], [0, 5], [64, 0]];
     assert_eq!(
         counted(&counts),
-        "Emitted 64, 0; Gather 128, 0; Diffuse 1, 1, 62 fed; PrePass 63, 2; Reflections 126, 0; Haze 0, 5; Particles 64, 0"
+        "Emitted 64, 0; Diffuse 64, 1; PrePass 63, 2; Reflections 126, 0; Haze 0, 5; Particles 64, 0"
     );
-}
-
-/// Marks keep at most their number, the oldest let go first; a value
-/// noted twice is kept once, and one taken is forgotten.
-#[test]
-fn marks_keep_the_newest() {
-    let mut marks = Marks::new(3);
-    for value in [1, 2, 2, 3, 4] {
-        marks.note(value);
-    }
-    assert!(!marks.has(1) && marks.has(2) && marks.has(4));
-    assert!(marks.take(3));
-    assert!(!marks.take(3));
-    marks.note(5);
-    marks.note(6);
-    assert!(!marks.has(2) && marks.has(4) && marks.has(5) && marks.has(6));
-}
-
-/// The gather is lifted as the resolve is while its switch asks, its
-/// settings losing the settled hold and the steady share, which the
-/// resolve's own history stands for; unasked with the switch off, and the
-/// resolve's settings as they are.
-#[test]
-fn the_gather_is_lifted_while_asked() {
-    let estimate = asking(Amount::Estimate(0.8), None);
-    assert_eq!(plan(Program::Gather, &estimate, true), Ok((0.8, 0.0)));
-    assert_eq!(plan(Program::Gather, &estimate, false), Err(Left::Early));
-    let off = Settings {
-        gather: false,
-        ..estimate
-    };
-    assert_eq!(plan(Program::Gather, &off, true), Err(Left::Unasked));
-    assert_eq!(plan(Program::Diffuse, &off, true), Ok((0.8, 0.0)));
-    let floored = Settings {
-        floor: 0.2,
-        ..asking(Amount::Off, None)
-    };
-    assert_eq!(plan(Program::Gather, &floored, false), Ok((0.0, 0.0)));
-    let gathered = estimate.for_program(Program::Gather);
-    assert!(!gathered.hold_settle && !gathered.sky_steady);
-    assert_eq!(gathered.amount, estimate.amount);
-    assert_eq!(estimate.for_program(Program::Diffuse), estimate);
-    assert!(Program::Gather.lifts() && Program::Diffuse.lifts() && !Program::Emitted.lifts());
 }
 
 /// Images sit at each program's place; a depth is 2D of 32 bits or 24
@@ -538,11 +451,6 @@ fn places_and_depths() {
         light_place(Program::Diffuse).map(|place| (place.slot, place.dword)),
         Some((1, 176))
     );
-    assert_eq!(
-        light_place(Program::Gather).map(|place| (place.slot, place.dword)),
-        Some((1, 120))
-    );
-    assert_eq!((GATHERED.slot, GATHERED.dword), (1, 120));
     assert_eq!(
         light_place(Program::Reflections).map(|place| place.dword),
         Some(104)
@@ -838,34 +746,6 @@ fn knows_stencil_planes() {
     assert!(!stencil_plane(&placed(1)));
 }
 
-/// A placed view shows the texture at the title address its words 10 and
-/// 11 hold, as the resolve's view of the gather's light does, and none at
-/// no address; a constant view shows no texture.
-#[test]
-fn placed_views_show_their_address() {
-    let placed = |low: u32, high: u32| {
-        let mut view = [0_u32; 16];
-        view[0] = 67;
-        view[10] = low;
-        view[11] = high;
-        TitleView::Placed {
-            unordered: false,
-            resource: [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            view,
-        }
-    };
-    assert_eq!(
-        shown_address(&placed(0x7cbd_0000, 0x19)),
-        Some(0x19_7cbd_0000)
-    );
-    assert_eq!(shown_address(&placed(0, 0)), None);
-    let constant = TitleView::Constant {
-        address: 0x1000,
-        size: 256,
-    };
-    assert_eq!(shown_address(&constant), None);
-}
-
 /// The keeper samples and settles; the haze is capped over its volume two
 /// slices a group; the resolve lifts behind the grid, at once under an
 /// even light; the reflections fill behind the grid; tiles and grid take
@@ -901,33 +781,6 @@ fn passes_and_groups() {
     );
     assert_eq!(
         steps(Program::Diffuse, &targets, (true, Rays::Estimate)),
-        [(Step::Lift, [161, 90, 1])]
-    );
-    let gather = steps(Program::Gather, &targets, (false, Rays::Estimate));
-    assert_eq!(
-        gather,
-        [
-            (Step::Locate, [8, 9, 1]),
-            (Step::Spread, [5, 45, 1]),
-            (Step::Lift, [161, 90, 1])
-        ]
-    );
-    assert_eq!(
-        trimmed(gather.clone(), (false, true)),
-        [
-            (Step::Locate, [8, 9, 1]),
-            (Step::Split, [10, 90, 1]),
-            (Step::Cover, [5, 45, 1]),
-            (Step::Lift, [161, 90, 1])
-        ]
-    );
-    assert_eq!(
-        trimmed(gather.clone(), (true, true)),
-        [(Step::Lift, [161, 90, 1])]
-    );
-    assert_eq!(trimmed(gather.clone(), (false, false)), gather);
-    assert_eq!(
-        steps(Program::Gather, &targets, (true, Rays::Estimate)),
         [(Step::Lift, [161, 90, 1])]
     );
     assert_eq!(
@@ -1115,9 +968,6 @@ fn constants_carry_the_reflections_words() {
             | MODE_HOLD_SETTLE
             | MODE_ABOVE
             | MODE_KEPT
-            | MODE_SMOOTH
-            | MODE_THIN
-            | MODE_OPEN
     );
     assert_eq!(
         all[14..]
@@ -1140,9 +990,6 @@ fn constants_carry_the_reflections_words() {
             | MODE_COVER
             | MODE_HOLD_SETTLE
             | MODE_ABOVE
-            | MODE_SMOOTH
-            | MODE_THIN
-            | MODE_OPEN
     );
     assert_eq!(opaque[..13], all[..13]);
     let off = Settings {
@@ -1159,9 +1006,6 @@ fn constants_carry_the_reflections_words() {
         sky_steady: false,
         cover: false,
         hold_settle: false,
-        smooth: false,
-        thin: false,
-        open: false,
         ..asked
     };
     let none = words(&plain, &off, OPAQUE_LAYER);
@@ -1231,7 +1075,7 @@ fn steps_by_layer() {
         steps(Program::Diffuse, &targets, (false, Rays::OpaqueRoom)),
         steps(Program::Diffuse, &targets, (false, Rays::Estimate))
     );
-    assert_eq!(Step::ALL.len(), 14);
+    assert_eq!(Step::ALL.len(), 12);
 }
 
 /// The camera's rows are told by their columns, the rays for the right
@@ -1345,11 +1189,6 @@ fn host_structures_keep_the_fill_light_off() {
         sky_steady: true,
         cover: true,
         hold_settle: true,
-        gather: true,
-        smooth: true,
-        thin: true,
-        open: true,
-        split: true,
     };
     let built = asked.under(true);
     assert_eq!(built.amount, Amount::Off);

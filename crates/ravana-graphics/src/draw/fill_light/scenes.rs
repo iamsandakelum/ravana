@@ -1,9 +1,7 @@
 //! The fill light's passes on the card over pictures of a floor, the tiles
-//! and the grid made from nothing so that the estimate is dark: with the
-//! game's light held everywhere the floor's diffuse light is held down to
-//! the estimate under the open sky as under a roof, no share of the sky
-//! flooring it; held only under a ceiling, the floor keeps the game's
-//! light wherever no ceiling over it is seen.
+//! and the grid made from nothing so that the estimate is dark: the
+//! floor's diffuse light is held down to the estimate under the open sky as
+//! under a roof, no share of the sky flooring it.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -373,14 +371,13 @@ fn views(
 /// Runs the fill light's passes after `program` on `host` over `image`, of
 /// `format` and `size`, its words `texel` dwords a texel, with the
 /// picture of a floor with `above` over it as their depth, giving `share`
-/// and an `even` level, the game's light held only under a ceiling as
-/// `open` says: the image's words after them.
+/// and an `even` level: the image's words after them.
 fn after_passes(
     host: &Host,
     program: Program,
     (format, size, texel): (DXGI_FORMAT, [u32; 2], usize),
     (words, above): (&[u32], Above),
-    (share, even, open): (f32, f32, bool),
+    (share, even): (f32, f32),
 ) -> Vec<u32> {
     let passes = Passes::new(host).unwrap();
     let ground: Vec<u32> = (0..PICTURE[1])
@@ -425,11 +422,6 @@ fn after_passes(
         sky_steady: true,
         cover: true,
         hold_settle: true,
-        gather: true,
-        smooth: true,
-        thin: true,
-        open,
-        split: true,
     };
     let (_allocator, list) = open_list(host);
     unsafe { list.SetDescriptorHeaps(&[Some(heap.clone())]) };
@@ -474,10 +466,6 @@ fn grey(level: f32) -> u32 {
     mantissa | (mantissa << 9) | (mantissa << 18) | (exponent << 27)
 }
 
-/// The first row of the floor within 6 metres of the eye in the picture,
-/// the roof over it 4 metres up lying above the picture's top.
-const NEAR_ROW: u32 = 57;
-
 /// The floor's texels of an image `size` across and down, rows below the
 /// picture's lower quarter, where the floor lies near the eye, short of the
 /// last two, whose depth has no row below to give their normal.
@@ -487,17 +475,12 @@ fn floor_texels(size: [u32; 2]) -> impl Iterator<Item = usize> {
         .flat_map(move |row| (width / 4..width * 3 / 4).map(move |column| row * width + column))
 }
 
-/// On the card, with the estimate dark and the game's light held under it
-/// everywhere (`RAVANA_AMBIENT_OPEN=0`), the floor's diffuse light under
-/// the open sky is held down to the estimate as under a roof: the share of
-/// the sky its ways reach floors none of it, so open ground keeps no more
-/// of the game's own light than the ceiling over the estimate lets stand.
-/// Held only under a ceiling, the floor keeps the game's 0.5 under the open
-/// sky, and under a roof 2.4 metres up on its rows within 6 metres of the
-/// eye, over which the picture shows none of the roof, as nothing there
-/// tells a ceiling.
+/// On the card, with the estimate dark, the floor's diffuse light under the
+/// open sky is held down to the estimate as under a roof: the share of the
+/// sky its ways reach floors none of it, so open ground keeps no more of the
+/// game's own light than the ceiling over the estimate lets stand.
 #[test]
-fn open_ground_keeps_the_games_light_where_no_ceiling_is_seen() {
+fn open_ground_is_held_down_as_any_place() {
     let _turn = crate::tests::host::CARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -507,34 +490,23 @@ fn open_ground_keeps_the_games_light_where_no_ceiling_is_seen() {
     };
     let left: Vec<u32> = (0..PICTURE[0] * PICTURE[1]).map(|_| grey(0.5)).collect();
     let image = (DXGI_FORMAT_R32_UINT, PICTURE, 1);
-    for open in [false, true] {
-        let under_sky = after_passes(
-            host,
-            Program::Diffuse,
-            image,
-            (&left, Above::Sky),
-            (0.8, 0.0, open),
-        );
-        let roofed = after_passes(
-            host,
-            Program::Diffuse,
-            image,
-            (&left, Above::Roof),
-            (0.8, 0.0, open),
-        );
-        let near_rows = usize::try_from(PICTURE[0] * NEAR_ROW).unwrap();
-        for at in floor_texels(PICTURE) {
-            let (under_sky, roofed) = (grey_of(under_sky[at]), grey_of(roofed[at]));
-            if open {
-                assert!(under_sky > 0.45, "open sky at {at}: {under_sky}");
-                assert!(
-                    at < near_rows || roofed > 0.45,
-                    "roof unseen at {at}: {roofed}"
-                );
-            } else {
-                assert!(under_sky < 0.05, "open sky at {at}: {under_sky}");
-                assert!(roofed < 0.05, "roofed at {at}: {roofed}");
-            }
-        }
+    let open = after_passes(
+        host,
+        Program::Diffuse,
+        image,
+        (&left, Above::Sky),
+        (0.8, 0.0),
+    );
+    let roofed = after_passes(
+        host,
+        Program::Diffuse,
+        image,
+        (&left, Above::Roof),
+        (0.8, 0.0),
+    );
+    for at in floor_texels(PICTURE) {
+        let (open, roofed) = (grey_of(open[at]), grey_of(roofed[at]));
+        assert!(open < 0.05, "open at {at}: {open}");
+        assert!(roofed < 0.05, "roofed at {at}: {roofed}");
     }
 }

@@ -119,11 +119,6 @@ fn settings(share: f32, reflected: Option<Reflected>) -> Settings {
         sky_steady: true,
         cover: true,
         hold_settle: true,
-        gather: true,
-        smooth: true,
-        thin: true,
-        open: true,
-        split: true,
     }
 }
 
@@ -605,88 +600,75 @@ fn passes_build() {
 
 /// The resolve's light after the lift, quarter by quarter: black and the
 /// probes' magenta take 0.8 of the room's 0.5, a lit 0.9 stays, and a
-/// stale 10 is held at four times the estimate with the game's light held
-/// everywhere (`RAVANA_AMBIENT_OPEN=0`); with it held only under a
-/// ceiling, the open wall, which none stands over, keeps the 10.
+/// stale 10 is held at four times the estimate.
 #[test]
 fn lifts_dark_texels() {
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for host in hosts() {
-        for (open, stale) in [(false, 1.6), (true, 10.0)] {
-            lifted_in_quarters(&host, open, stale);
-        }
-    }
-}
-
-/// [`lifts_dark_texels`] on `host`, the game's light held only under a
-/// ceiling as `open` says, a stale 10 to come out as `stale`.
-fn lifted_in_quarters(host: &Host, open: bool, stale: f32) {
     let quarters = [
         ([0.0, 0.0, 0.0], 0.4),
         ([1.0, 0.0, 1.0], 0.4),
-        ([10.0, 10.0, 10.0], stale),
+        ([10.0, 10.0, 10.0], 1.6),
         ([0.9, 0.9, 0.9], 0.9),
     ];
-    let room = Room::new(host);
-    let device = host.device();
-    let light = texture(host, DXGI_FORMAT_R32_UINT, PICTURE, 1);
-    room.views.unordered(device, &light, IMAGE);
-    let settings = Settings {
-        open,
-        ..settings(0.8, None)
-    };
-    let mut list = HostList::make(host).unwrap();
-    let pc = list.list().clone();
-    room.light(&pc, &settings);
-    let [width, height] = PICTURE;
-    for (index, (left, _)) in quarters.iter().enumerate() {
-        let column = i32::try_from(index % 2).unwrap();
-        let row = i32::try_from(index / 2).unwrap();
-        let half = [
-            i32::try_from(width / 2).unwrap(),
-            i32::try_from(height / 2).unwrap(),
-        ];
-        let rect = RECT {
-            left: column * half[0],
-            top: row * half[1],
-            right: (column + 1) * half[0],
-            bottom: (row + 1) * half[1],
+    for host in hosts() {
+        let room = Room::new(&host);
+        let device = host.device();
+        let light = texture(&host, DXGI_FORMAT_R32_UINT, PICTURE, 1);
+        room.views.unordered(device, &light, IMAGE);
+        let settings = settings(0.8, None);
+        let mut list = HostList::make(&host).unwrap();
+        let pc = list.list().clone();
+        room.light(&pc, &settings);
+        let [width, height] = PICTURE;
+        for (index, (left, _)) in quarters.iter().enumerate() {
+            let column = i32::try_from(index % 2).unwrap();
+            let row = i32::try_from(index / 2).unwrap();
+            let half = [
+                i32::try_from(width / 2).unwrap(),
+                i32::try_from(height / 2).unwrap(),
+            ];
+            let rect = RECT {
+                left: column * half[0],
+                top: row * half[1],
+                right: (column + 1) * half[0],
+                bottom: (row + 1) * half[1],
+            };
+            let word = shared_exponent(*left);
+            room.views
+                .clear(&pc, (&light, IMAGE), [word; 4], Some(rect));
+        }
+        unsafe { pc.ResourceBarrier(&[written()]) };
+        let lifted = Targets {
+            image: room.views.gpu(IMAGE),
+            depth: room.views.gpu(DEPTH_READ),
+            size: PICTURE,
+            layers: 1,
+            depth_size: PICTURE,
+            origin: None,
+            camera: None,
+            kept: None,
         };
-        let word = shared_exponent(*left);
-        room.views
-            .clear(&pc, (&light, IMAGE), [word; 4], Some(rect));
-    }
-    unsafe { pc.ResourceBarrier(&[written()]) };
-    let lifted = Targets {
-        image: room.views.gpu(IMAGE),
-        depth: room.views.gpu(DEPTH_READ),
-        size: PICTURE,
-        layers: 1,
-        depth_size: PICTURE,
-        origin: None,
-        camera: None,
-        kept: None,
-    };
-    room.follow(&pc, Program::Diffuse, &lifted, &settings);
-    let back = factory::make(host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
-    let barrier = [moved(
-        &light,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_COPY_SOURCE,
-    )];
-    unsafe { pc.ResourceBarrier(&barrier) };
-    copy_out(&pc, (&light, DXGI_FORMAT_R32_UINT), (PICTURE, 1), &back);
-    ran(host, &mut list);
-    for (index, (_, wanted)) in quarters.iter().enumerate() {
-        let x = (u32::try_from(index % 2).unwrap() * 2 + 1) * width / 4;
-        let y = (u32::try_from(index / 2).unwrap() * 2 + 1) * height / 4;
-        let now = light_of(word_at(&back, (x, y, 0), height));
-        assert!(
-            near(now, *wanted, SHARED_MARGIN),
-            "quarter {index}, open {open}: {now:?}"
-        );
+        room.follow(&pc, Program::Diffuse, &lifted, &settings);
+        let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
+        let barrier = [moved(
+            &light,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        unsafe { pc.ResourceBarrier(&barrier) };
+        copy_out(&pc, (&light, DXGI_FORMAT_R32_UINT), (PICTURE, 1), &back);
+        ran(&host, &mut list);
+        for (index, (_, wanted)) in quarters.iter().enumerate() {
+            let x = (u32::try_from(index % 2).unwrap() * 2 + 1) * width / 4;
+            let y = (u32::try_from(index / 2).unwrap() * 2 + 1) * height / 4;
+            let now = light_of(word_at(&back, (x, y, 0), height));
+            assert!(
+                near(now, *wanted, SHARED_MARGIN),
+                "quarter {index}: {now:?}"
+            );
+        }
     }
 }
 
@@ -768,9 +750,8 @@ fn near_each(light: [f32; 3], wanted: [f32; 3], margin: f32) -> bool {
 /// With a floor of 0.25 the black and the probes' magenta take the floor's
 /// warm white, shaded as a flat wall is, not at all; alone it lifts and
 /// holds nothing else, the stale 10 kept; under an estimate of 0.8 of the
-/// room's 0.5 the floor is added to the estimate's 0.4 and, with the game's
-/// light held everywhere (`RAVANA_AMBIENT_OPEN=0`), the stale 10 is held at
-/// four times the estimate; the lit 0.9 stays either way.
+/// room's 0.5 the floor is added to the estimate's 0.4 and the stale 10 is
+/// held at four times the estimate; the lit 0.9 stays either way.
 #[test]
 fn floors_dark_texels() {
     let _turn = super::host::CARD
@@ -784,7 +765,6 @@ fn floors_dark_texels() {
     };
     let under = Settings {
         floor: 0.25,
-        open: false,
         ..settings(0.8, None)
     };
     for host in hosts() {

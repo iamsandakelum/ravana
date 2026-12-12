@@ -2981,12 +2981,6 @@ impl HostList {
         self.number
     }
 
-    /// Its recording's number among every list's: the epoch it was given
-    /// when made or last reset, which no other recording shares.
-    pub const fn recording(&self) -> u64 {
-        self.epoch
-    }
-
     /// What its work did to the book of ray-tracing structures and has not
     /// been sent yet.
     pub(crate) const fn structures(&self) -> &crate::structures::book::Pending {

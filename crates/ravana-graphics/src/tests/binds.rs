@@ -25,15 +25,9 @@
 //! while a move of the memory table's answers over other memory and an
 //! event making slots again come every ten calls, as play brings such
 //! moves, with views readied once standing on what they rest on alone,
-//! `RAVANA_READY_STANDS`, staged slots readied once a list from the views
-//! made into them, `RAVANA_STAGED_SEEN`, and a table's list found by its
-//! records wherever the calls' tables were filled while the moves it stands
-//! on stand, `RAVANA_LISTS_BY_RECORDS`; then without the last, without the
-//! last two and with none of the three. The second bench binds main's way
-//! with lists found by their records and with lists found at their place
-//! alone too, and a fourth binds main's way over tables of buffers and
-//! constants alone, as the game's tables hold, with lists found by their
-//! records and with lists found at their place alone, three times each.
+//! `RAVANA_READY_STANDS`, and staged slots readied once a list from the
+//! views made into them, `RAVANA_STAGED_SEEN`, with the first alone and
+//! with neither.
 
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
@@ -224,10 +218,7 @@ fn raw_words(unordered: bool) -> [u32; 10] {
 }
 
 /// The title objects a material's records name: the buffers to read,
-/// their addresses, the buffers to write and the textures; and whether its
-/// tables name buffers where they would name textures, as tables of a
-/// program that takes its textures from the heap by index hold buffers and
-/// constants alone.
+/// their addresses, the buffers to write and the textures.
 struct Named<'a> {
     /// The buffers to read.
     readable: &'a [*mut c_void],
@@ -237,16 +228,13 @@ struct Named<'a> {
     writable: &'a [*mut c_void],
     /// The textures.
     textures: &'a [*mut c_void],
-    /// Whether buffers stand where textures would.
-    bindless: bool,
 }
 
 /// Writes the records of `material` into its twenty slots of `heap`, its
 /// three tables in order, naming objects of `named`: a constant view on
 /// 256 bytes, three textures, two buffers and two textures; four buffers
 /// and four textures; a constant view off 256 bytes, two buffers and a
-/// buffer written; buffers in the textures' places where `named` says the
-/// tables hold none.
+/// buffer written.
 fn write_material(heap: &DescriptorHeap, material: u32, named: &Named<'_>) {
     let base = material * RECORDS;
     let slot = |offset: u32| heap.handle(base + offset).unwrap_or(0);
@@ -262,13 +250,13 @@ fn write_material(heap: &DescriptorHeap, material: u32, named: &Named<'_>) {
             slot(offset),
         );
     };
-    let read_texture = |offset: u32, index: u32| {
-        let (object, words) = if named.bindless {
-            (pick(named.readable, index + 40), &raw const reading)
-        } else {
-            (pick(named.textures, index), std::ptr::null())
-        };
-        unsafe { shader_resource(std::ptr::null_mut(), object, words, slot(offset)) };
+    let read_texture = |offset: u32, index: u32| unsafe {
+        shader_resource(
+            std::ptr::null_mut(),
+            pick(named.textures, index),
+            std::ptr::null(),
+            slot(offset),
+        );
     };
     let constant_at = |offset: u32, address: u64, size: u32| {
         let words = [
@@ -321,12 +309,6 @@ fn scene() -> Scene {
 /// [`scene`] with a ring of `slots` slots, its card side made with a staged
 /// region for views read through lists when `staged`.
 fn scene_sized(slots: u32, staged: bool) -> Scene {
-    scene_shaped(slots, staged, false)
-}
-
-/// [`scene_sized`], the materials' tables holding buffers in the textures'
-/// places when `bindless`.
-fn scene_shaped(slots: u32, staged: bool, bindless: bool) -> Scene {
     let pieces = u64::from(BUFFERS + WRITTEN + TEXTURES) + 1;
     let memory = vec![0_u8; usize::try_from(pieces * PIECE).unwrap_or(0)];
     let first = (memory.as_ptr().expose_provenance() as u64).next_multiple_of(PIECE);
@@ -351,7 +333,6 @@ fn scene_shaped(slots: u32, staged: bool, bindless: bool) -> Scene {
         buffers: &buffers,
         writable: &writable,
         textures: &textures,
-        bindless,
     };
     for material in 0..MATERIALS {
         write_material(heap, material, &named);
@@ -629,10 +610,6 @@ struct Ways {
     /// With main's newer ways, staged slots readied once a list from the
     /// views made into them, `RAVANA_STAGED_SEEN`.
     seen: bool,
-    /// With main's newer ways, a table's list standing on the moves read
-    /// before it was made and found by its records wherever the calls'
-    /// tables were filled, `RAVANA_LISTS_BY_RECORDS`.
-    lists_by_records: bool,
     /// A move of the memory table's answers over other memory and an event
     /// making slots again every [`CHURN`] calls, outside the time binding
     /// takes.
@@ -653,7 +630,6 @@ impl Ways {
         front: true,
         stands: true,
         seen: true,
-        lists_by_records: true,
         churn: false,
     };
 
@@ -670,7 +646,6 @@ impl Ways {
         front: true,
         stands: false,
         seen: false,
-        lists_by_records: false,
         churn: false,
     };
 
@@ -699,27 +674,32 @@ impl Ways {
         crate::descriptor::staged::FRONT_TESTED.set(self.front);
         crate::draw::tables::STANDS_TESTED.set(self.lists && self.stands);
         crate::draw::seen::TESTED.set((self.lists && self.seen, false));
-        crate::draw::lists::TESTED.set((self.lists && self.lists_by_records, false));
     }
 
     /// What the ways are called on the bench's lines.
-    fn told(self) -> String {
+    fn told(self) -> &'static str {
         if self.lists {
-            let mut told = String::from("as main binds");
-            let apart = [
-                (!self.front, ", views looked up under their shards' locks"),
-                (self.churn, ", memory and slots moving"),
-                (!self.stands, ", readied views not standing alone"),
-                (!self.seen, ", staged slots readied as their records"),
-                (
-                    !self.lists_by_records,
-                    ", lists found again at their place alone",
-                ),
-            ];
-            for (_, words) in apart.iter().filter(|(apart, _)| *apart) {
-                told.push_str(words);
-            }
-            return told;
+            return match (self.front, self.stands, self.seen, self.churn) {
+                (false, ..) => "as main binds, views looked up under their shards' locks",
+                (true, true, true, false) => "as main binds",
+                (true, true, false, false) => {
+                    "as main binds, staged slots readied as their records"
+                }
+                (true, false, true, false) => "as main binds, readied views not standing alone",
+                (true, false, false, false) => {
+                    "as main binds, readied views not standing alone, staged slots readied as their records"
+                }
+                (true, true, true, true) => "as main binds, memory and slots moving",
+                (true, true, false, true) => {
+                    "as main binds, memory and slots moving, staged slots readied as their records"
+                }
+                (true, false, true, true) => {
+                    "as main binds, memory and slots moving, readied views not standing alone"
+                }
+                (true, false, false, true) => {
+                    "as main binds, memory and slots moving, readied views not standing alone, staged slots readied as their records"
+                }
+            };
         }
         match (
             self.unlocked,
@@ -740,7 +720,6 @@ impl Ways {
             (true, true, true, true, true, true, true) => "and tables kept",
             _ => "some ways on",
         }
-        .to_owned()
     }
 }
 
@@ -995,9 +974,7 @@ fn binds_frames_of_dispatches() {
 /// The bench of main's way: microseconds a call takes to bind its three
 /// tables through lists, frame by frame, over a ring as large as the card's
 /// view heap, the tables filled in its mirrored slots and then past them,
-/// with lists found by their records, with lists found at their place
-/// alone and with views looked up under their shards' locks, each twice, on
-/// one thread and then on [`THREADS`] threads at once.
+/// on one thread and then on [`THREADS`] threads at once.
 #[test]
 #[ignore = "a bench: run with --ignored --nocapture, in release"]
 fn binds_frames_through_lists() {
@@ -1025,17 +1002,11 @@ fn binds_frames_through_lists() {
         front: false,
         ..Ways::MAIN
     };
-    let placed = Ways {
-        lists_by_records: false,
-        ..Ways::MAIN
-    };
     for (crowded, ways) in [false, true].into_iter().flat_map(|crowded| {
         [
             (crowded, Ways::MAIN),
-            (crowded, placed),
             (crowded, unfronted),
             (crowded, Ways::MAIN),
-            (crowded, placed),
             (crowded, unfronted),
         ]
     }) {
@@ -1075,87 +1046,14 @@ fn binds_frames_through_lists() {
     }
 }
 
-/// The bench of main's way over tables of buffers and constants alone, as
-/// the game's tables hold, its programs taking textures from the heap by
-/// index: microseconds a call takes to bind its three tables through lists,
-/// frame by frame, over a ring as large as the card's view heap, the tables
-/// filled in its mirrored slots and then past them, with lists found by
-/// their records and with lists found at their place alone, each three
-/// times, on one thread and then on [`THREADS`] threads at once.
-#[test]
-#[ignore = "a bench: run with --ignored --nocapture, in release"]
-fn binds_buffer_tables_through_lists() {
-    let _turn = super::host::CARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    ravana_watch::place_helper();
-    let slots = host.views().views;
-    let scene = scene_shaped(slots, true, true);
-    let mirrored = heap_at(scene.ring)
-        .card_ref()
-        .map_or(slots, |pc| pc.sizing().mirrored);
-    let made = pipeline(host, [true; 3], true);
-    let spans = [
-        ("in the mirrored slots", (0, RING.min(mirrored))),
-        (
-            "past the mirrored slots",
-            (mirrored, RING.min(slots - mirrored)),
-        ),
-    ];
-    let placed = Ways {
-        lists_by_records: false,
-        ..Ways::MAIN
-    };
-    for crowded in [false, true] {
-        for ways in [Ways::MAIN, placed].repeat(3) {
-            for (name, span) in spans {
-                if span.1 < RECORDS * u32::try_from(THREADS).unwrap_or(1) {
-                    continue;
-                }
-                let _ = crate::draw::binder::take_parts();
-                let _ = crate::draw::run::take_fresh_parts();
-                let told = format!("buffer tables {name}, {}", ways.told());
-                if crowded {
-                    tell(
-                        &format!("{told} on {THREADS} threads"),
-                        &bind_crowded(host, &scene, (&made, ways), span),
-                        CALLS * FRAMES * THREADS,
-                    );
-                } else {
-                    tell(
-                        &told,
-                        &bind_frames(host, &scene, (&made, ways), span),
-                        CALLS * FRAMES,
-                    );
-                }
-            }
-        }
-    }
-    forget_heap(heap_at(scene.ring));
-    let pointer = std::ptr::with_exposed_provenance_mut::<c_void>;
-    assert_eq!(unsafe { release::<DescriptorHeap>(pointer(scene.ring)) }, 0);
-    assert_eq!(
-        unsafe { release::<DescriptorHeap>(pointer(scene.records)) },
-        0
-    );
-    for &made in &scene.objects {
-        assert_eq!(unsafe { release::<Resource>(pointer(made)) }, 0);
-    }
-}
-
 /// The bench of main's way while memory and slots move: microseconds a call
 /// takes to bind its three tables through lists, frame by frame, over a
 /// ring as large as the card's view heap, the tables filled past its
 /// mirrored slots, while a move of the memory table's answers over other
 /// memory and an event making slots again come every [`CHURN`] calls, with
-/// views readied once standing on what they rest on alone, staged slots
-/// readied once a list from their views and lists found by their records
-/// while the moves they stand on stand; then without the last, without the
-/// last two and with none of the three, on one thread and then on
-/// [`THREADS`] threads at once.
+/// views readied once standing on what they rest on alone and staged slots
+/// readied once a list from their views, with the first alone and with
+/// neither, on one thread and then on [`THREADS`] threads at once.
 #[test]
 #[ignore = "a bench: run with --ignored --nocapture, in release"]
 fn binds_through_lists_while_memory_and_slots_move() {
@@ -1180,16 +1078,10 @@ fn binds_through_lists_while_memory_and_slots_move() {
     let alone = [
         moving,
         Ways {
-            lists_by_records: false,
-            ..moving
-        },
-        Ways {
-            lists_by_records: false,
             seen: false,
             ..moving
         },
         Ways {
-            lists_by_records: false,
             stands: false,
             seen: false,
             ..moving

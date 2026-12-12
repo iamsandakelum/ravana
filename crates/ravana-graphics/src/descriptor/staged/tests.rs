@@ -314,36 +314,3 @@ fn records_are_readied_from_their_staged_views() {
     region.end_key(5);
     assert!(region.kept(5, &live, 0).is_none());
 }
-
-/// The idle sweep a share at a time, `RAVANA_STAGED_SWEEPS`: of views asked
-/// for at frame 1, none ends at frame 9, eight frames on; at frame 10 half
-/// the index's shards end the idle views they hold and the other half's
-/// stand until the next call looks at those shards, after which none stands;
-/// a view asked for at frame 10 stands through both. Each frame passed takes
-/// a quarter of the shards, at most all of them.
-#[test]
-fn the_idle_sweep_ends_views_a_share_of_shards_at_a_time() {
-    let region = Region::new(0, 128);
-    let mut live = Live::default();
-    for key in 1..=64 {
-        let _ = region.take(key, (&mut live, 1, 0, 0), stands, made);
-    }
-    let _ = region.take(100, (&mut live, 10, 0, 0), stands, made);
-    let all = region.standing();
-    region.sweep_some(9, super::SHARDS);
-    let at_nine = region.standing();
-    region.sweep_some(10, super::SHARDS / 2);
-    let half = region.standing();
-    region.sweep_some(10, super::SHARDS / 2);
-    let whole = region.standing();
-    assert_eq!((all, at_nine), (65, 65));
-    assert!(
-        half > 1 && half < 65,
-        "{half} of 65 stood after half the shards"
-    );
-    assert_eq!(whole, 1);
-    assert_eq!(
-        [1, 2, 4, 9].map(super::sweep_share),
-        [16, 32, 64, 64].map(|shards| shards.min(super::SHARDS))
-    );
-}

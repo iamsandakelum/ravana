@@ -1699,7 +1699,7 @@ fn top_levels_recorded_before_the_one_before_is_sent_share_its_range() {
     submitted(&mut grown);
     submitted(&mut after);
     assert_eq!(top_at(top).0, moved);
-    for list in vec![first, next, grown, after, binding].into_boxed_slice() {
+    for list in [first, next, grown, after, binding] {
         ran(host, list);
     }
     super::TOPS_MOVED_TESTED.set(true);
