@@ -11,16 +11,19 @@
 //! machine.
 //!
 //! Each list's unsubscribe now starts with a jump to a check of Ravana's,
-//! placed near it with unwind data of its own. The check takes the lock
-//! word as the game does, then compares the name the entry holds with the
-//! registry: under the lock the two agree exactly while the entry is
-//! listed, and the destructor frees the arrays only after its own turn
-//! under that lock, so they stay whole while the check holds it. When they
-//! agree the game's walk goes on with the lock taken and the stack as the
-//! game's push of `rax` left it; when the destructor has cleared the name,
-//! the check gives the lock back and returns, the entry already out of the
-//! list, and counts it. A line each second tells the count when it moves.
-//! `0` leaves the game's code as it is.
+//! placed near it with unwind data of its own. An entry names a registry
+//! from before it is listed until it is out of the list, so the check first
+//! compares the name the entry holds with the registry, and an entry whose
+//! name is already cleared returns without touching the registry at all,
+//! which may by then be freed. Otherwise the check takes the lock word as
+//! the game does and compares again: under the lock the two agree exactly
+//! while the entry is listed, and the destructor frees the arrays only
+//! after its own turn under that lock, so they stay whole while the check
+//! holds it. When they agree the game's walk goes on with the lock taken
+//! and the stack as the game's push of `rax` left it; when the destructor
+//! has cleared the name meanwhile, the check gives the lock back and
+//! returns. Either way out is counted, and a line each second tells the
+//! count when it moves. `0` leaves the game's code as it is.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,7 +36,7 @@ use ravana_title::hooks::Unsubscribe;
 static SUBSCRIPTION_CHECK: Flag = Flag::new("RAVANA_SUBSCRIPTION_CHECK", Rule::OnUnlessZero);
 
 /// The late unsubscribes that found their registry's destructor had taken
-/// their entry out, since the start.
+/// their entry out, before the lock or under it, since the start.
 static GONE: AtomicU64 = AtomicU64::new(0);
 
 /// The count the line last told.
@@ -46,7 +49,7 @@ const FRAME: Frame = Frame {
 };
 
 /// The bytes of a check's code.
-const CHECK_BYTES: u64 = 0x48;
+const CHECK_BYTES: u64 = 0x4E;
 
 /// The code of the check in front of an unsubscribe whose list's lock word
 /// lies `lock_at` bytes into a registry, an entry naming its registry
@@ -55,6 +58,8 @@ const CHECK_BYTES: u64 = 0x48;
 ///
 /// ```text
 ///        push rax                      ; the slot the game's walk pops
+///        cmp [rdx+registry], rcx
+///        jne early
 ///        mov r8d, 1
 /// take:  xor eax, eax
 ///        lock cmpxchg [rcx+lock], r8d
@@ -69,7 +74,7 @@ const CHECK_BYTES: u64 = 0x48;
 ///        mov r8, join
 ///        jmp r8
 /// gone:  mov dword [rcx+lock], 0
-///        mov r8, count
+/// early: mov r8, count
 ///        lock inc qword [r8]
 ///        pop rax
 ///        ret
@@ -87,7 +92,8 @@ pub(crate) fn check_code(
 ) -> Option<Vec<u8>> {
     let lock = u8::try_from(lock_at).ok().filter(|&at| at < 0x80)?;
     let registry = u8::try_from(registry_at).ok().filter(|&at| at < 0x80)?;
-    let mut code = vec![0x50, 0x41, 0xB8, 0x01, 0x00, 0x00, 0x00];
+    let mut code = vec![0x50, 0x48, 0x39, 0x4A, registry, 0x75, 0x37];
+    code.extend([0x41, 0xB8, 0x01, 0x00, 0x00, 0x00]);
     code.extend([0x31, 0xC0, 0xF0, 0x44, 0x0F, 0xB1, 0x41, lock]);
     code.extend([0x83, 0xF8, 0x01, 0x75, 0x0A]);
     code.extend([0xF3, 0x90, 0x83, 0x79, lock, 0x01, 0x74, 0xF8, 0xEB, 0xE9]);
