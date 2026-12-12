@@ -14,11 +14,12 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetProcessTimes, GetSystemTimes,
     GetThreadGroupAffinity, GetThreadId, GetThreadPriority, GetThreadPriorityBoost,
     GetThreadSelectedCpuSets, GetThreadTimes, OpenThread, SetThreadGroupAffinity,
-    SetThreadInformation, SetThreadPriority, SetThreadPriorityBoost, SetThreadSelectedCpuSets,
-    THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-    THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
-    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
-    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION, ThreadPowerThrottling,
+    SetThreadIdealProcessorEx, SetThreadInformation, SetThreadPriority, SetThreadPriorityBoost,
+    SetThreadSelectedCpuSets, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY,
+    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE,
+    THREAD_PRIORITY_NORMAL, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    ThreadPowerThrottling,
 };
 use windows::core::BOOL;
 
@@ -612,6 +613,24 @@ pub fn set_current_thread_eco(eco: bool) -> SysResult<()> {
         )
     }
     .map_err(|source| SysError::new("SetThreadInformation", source))
+}
+
+/// Has Windows prefer logical processor `number` of group `group` for the
+/// calling thread, running it there when that processor is free and
+/// anywhere it may otherwise.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses it.
+pub fn set_current_thread_ideal(group: u16, number: u8) -> SysResult<()> {
+    let ideal = windows::Win32::System::Kernel::PROCESSOR_NUMBER {
+        Group: group,
+        Number: number,
+        Reserved: 0,
+    };
+    let thread = unsafe { GetCurrentThread() };
+    unsafe { SetThreadIdealProcessorEx(thread, &raw const ideal, None) }
+        .map_err(|source| SysError::new("SetThreadIdealProcessorEx", source))
 }
 
 /// Processor time so far, in units of 100 nanoseconds: this process's,
