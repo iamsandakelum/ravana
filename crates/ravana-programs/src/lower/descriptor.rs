@@ -863,6 +863,9 @@ impl<'a> Attempt<'a> {
         first: u32,
         pick: Pick,
     ) -> Result<HeapSlot, &'static str> {
+        if pick != Pick::Sampler {
+            self.note_listed_view(load, first);
+        }
         if self.switches.handles_once {
             return self.slot_once(load, first, pick);
         }
@@ -995,52 +998,73 @@ impl<'a> Attempt<'a> {
         self.load_raw(lists, [byte, undefined], count)
     }
 
-    /// The table slot and byte of the constant buffer the descriptor
-    /// `source` names where the host may give it by address in its table's
-    /// list ([`HostFacts::constants_by_address`]): a descriptor loaded from
-    /// a table at a place the program names outright, read through the
-    /// table's list, every binding at that entry a constant buffer. None
-    /// for any other descriptor.
-    fn listed_constant(&self, source: &Source) -> Option<(u8, u32)> {
-        if !self.host.constants_by_address {
+    /// The table slot and byte of the buffer the descriptor `source` names
+    /// where the host may give it by address in its table's list
+    /// ([`HostFacts::lists_by_address`]): a descriptor loaded from a table
+    /// at a place the program names outright, read through the table's
+    /// list, every binding at that entry of `kind`. None for any other.
+    fn listed_by_address(&self, source: &Source, kind: ResourceKind) -> Option<(u8, u32)> {
+        if !self.host.lists_by_address {
             return None;
         }
         let Source::Loaded { load, first } = *source else {
             return None;
         };
+        self.listed_load(load, first)
+            .filter(|&entry| self.declared_all(entry, kind))
+    }
+
+    /// The table slot and byte of the entry the descriptor load at `load`
+    /// reads from its dword `first` through its table's list, where it is
+    /// read so ([`Attempt::listed_entry`]).
+    fn listed_load(&self, load: Site, first: u32) -> Option<(u8, u32)> {
         let address = *self.trace.accesses.get(&load)?;
         let (place, kind) = self.heap_parameter(&address).ok()?;
-        let entry = self.listed_entry((kind, place), address, first, false)?;
-        self.constant_entry(entry).then_some(entry)
+        self.listed_entry((kind, place), address, first, false)
     }
 
-    /// Whether the host may give the constant buffer the descriptor
-    /// `source` names by address in its table's list
-    /// ([`Attempt::listed_constant`]).
-    pub(super) fn listed_constant_entry(&self, source: &Source) -> bool {
-        self.listed_constant(source).is_some()
+    /// Whether the host may give the buffer of `kind`, a constant buffer or
+    /// a shader-resource view, the descriptor `source` names by address in
+    /// its table's list ([`Attempt::listed_by_address`]).
+    pub(super) fn listed_of(&self, source: &Source, kind: ResourceKind) -> bool {
+        self.listed_by_address(source, kind).is_some()
     }
 
-    /// The `count` dwords from `byte` on of the constant buffer the
-    /// descriptor `source` names where the host may give it by address in
-    /// its table's list ([`Attempt::listed_constant`]): where its word
-    /// carries [`LISTED_BY_ADDRESS`], from title memory at the address the
-    /// three dwords it names give, through the memory directory, zeros past
-    /// their bytes; else through the view its word names; joined in a block
-    /// after both. None for any other descriptor.
+    /// Notes the entry the descriptor load at `load` reads from its dword
+    /// `first` through its table's list read as a view outside the view arm
+    /// of a read by address, so the host gives it as one.
+    pub(super) fn note_listed_view(&mut self, load: Site, first: u32) {
+        if !self.host.lists_by_address || self.listed.arm {
+            return;
+        }
+        if let Some((slot, byte)) = self.listed_load(load, first) {
+            self.listed.viewed.insert((slot, byte >> VIEW_SHIFT));
+        }
+    }
+
+    /// The `count` dwords from `byte` on of the buffer of `kind`, a
+    /// constant buffer or a shader-resource view read raw, the descriptor
+    /// `source` names, where the host may give it by address in its table's
+    /// list ([`Attempt::listed_by_address`]): where its word carries
+    /// [`LISTED_BY_ADDRESS`], from title memory at the address the three
+    /// dwords it names give, through the memory directory, zeros past their
+    /// bytes; else through the view its word names; joined in a block after
+    /// both. The entry is noted read so. None for any other descriptor.
     ///
     /// # Errors
     ///
     /// Returns why the view cannot be had.
-    pub(super) fn listed_constant_dwords(
+    pub(super) fn listed_dwords(
         &mut self,
         source: &'a Source,
+        kind: ResourceKind,
         byte: dxil::Value,
         count: u8,
     ) -> Result<Option<Vec<dxil::Value>>, &'static str> {
-        let Some(entry) = self.listed_constant(source) else {
+        let Some(entry) = self.listed_by_address(source, kind) else {
             return Ok(None);
         };
+        self.listed.given.insert((entry.0, entry.1 >> VIEW_SHIFT));
         let place = self.list_place(entry);
         let word = self.lists_dwords(place, 1)[0];
         let flag = self.int(LISTED_BY_ADDRESS);
@@ -1058,12 +1082,24 @@ impl<'a> Attempt<'a> {
         let beside = self.binary(Binary::Add, place, reach);
         let given = self.lists_dwords(beside, 3);
         let mut arms = Vec::with_capacity(2);
-        let read = self.constant_by_address([given[0], given[1], given[2]], byte, count);
+        let read = self.listed_by_address_dwords([given[0], given[1], given[2]], byte, count);
         self.out.module.jump(self.current, joined);
         arms.push((read, self.current));
         self.current = viewed;
-        let resource = self.resource(source, Need::Constant)?;
-        let read = self.constant_dwords(resource.handle, byte, count);
+        let need = if kind == ResourceKind::Cbv {
+            Need::Constant
+        } else {
+            Need::Raw { unordered: false }
+        };
+        self.listed.arm = true;
+        let resource = self.resource(source, need);
+        self.listed.arm = false;
+        let handle = resource?.handle;
+        let read = if kind == ResourceKind::Cbv {
+            self.constant_dwords(handle, byte, count)
+        } else {
+            self.raw_words(handle, byte, count)
+        };
         self.out.module.jump(self.current, joined);
         arms.push((read, self.current));
         self.current = joined;
@@ -1082,10 +1118,10 @@ impl<'a> Attempt<'a> {
     }
 
     /// Whether every binding the program declares at the descriptor at byte
-    /// `byte` of the table of root parameter slot `slot` is a constant
-    /// buffer, and there is one: the entries the host gives by address in
-    /// their lists, as it reads the same bindings.
-    pub(super) fn constant_entry(&self, (slot, byte): (u8, u32)) -> bool {
+    /// `byte` of the table of root parameter slot `slot` is of `kind`, and
+    /// there is one: the entries the host may give by address in their
+    /// lists, as it reads the same bindings.
+    fn declared_all(&self, (slot, byte): (u8, u32), kind: ResourceKind) -> bool {
         let number = byte >> VIEW_SHIFT;
         let mut declared = self
             .native
@@ -1097,7 +1133,7 @@ impl<'a> Attempt<'a> {
                     && binding.table_offset.saturating_mul(4) >> VIEW_SHIFT == number
             })
             .peekable();
-        declared.peek().is_some() && declared.all(|binding| binding.kind == ResourceKind::Cbv)
+        declared.peek().is_some() && declared.all(|binding| binding.kind == kind)
     }
 
     /// Whether the view heap index `index`, of a parameter of `kind` whose

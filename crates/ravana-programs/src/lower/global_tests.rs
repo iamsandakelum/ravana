@@ -16,14 +16,16 @@
 //! as the console orders them, alone or with every lane on one dword. A
 //! constant buffer a table's list gives by address is read through the
 //! directory, scalar and per lane, zeros past its bytes, and one its list
-//! gives by its view's slot through that view.
+//! gives by its view's slot through that view; so is a buffer read raw,
+//! and the entries so read are told to the host, but for one also read
+//! through its format.
 
 use ravana_d3d::BufferView;
 
 use super::card::{
-    DESCRIPTOR, HeapView, Held, LANES, LOADED, Reached, STORED, UAV_VIEW, gpus, group_ran_reaching,
-    lane_program, lanes_ran_listed_reaching, lanes_ran_reaching, parameter, table_program,
-    validated_with, viewing,
+    DESCRIPTOR, HeapView, Held, LANES, LOADED, Reached, STORED, TABLE_SLOT, UAV_VIEW, gpus,
+    group_ran_reaching, lane_program, lanes_ran_listed_reaching, lanes_ran_reaching, parameter,
+    table_program, validated_with, viewing,
 };
 use super::options::{HostFacts, LowerSwitches};
 use crate::emit::binding::{HostWord, LISTED_BY_ADDRESS, LISTS_SLOT, WordKind};
@@ -669,19 +671,19 @@ fn descriptor_dwords_read_from_the_titles_heap() {
     }
 }
 
-/// A constant buffer at a table's first entry, as the host lists it with
-/// constants by address. Given by address, its word names the three dwords
-/// after it, the buffer at page 1's byte 0x20 of 48 bytes: a scalar load of
-/// four dwords at byte 0x14 and a buffer load of two at the byte each lane
-/// computes read the title memory there through the directory, as page 1's
-/// copy holds it from its byte 0x100, the dwords at or past the buffer's
-/// 48 bytes zeros. Given by its view's slot instead, the same loads read
-/// that view. The program reads the lists and the directory and no table
-/// word.
-#[test]
-fn constants_a_list_gives_are_read_by_address_or_through_their_view() {
+/// A buffer at a table's first entry, a constant buffer or a view read
+/// raw as `kind` says, as the host lists it with buffers by address.
+/// Given by address, its word names the three dwords after it, the buffer
+/// at page 1's byte 0x20 of 48 bytes: a scalar load of four dwords at byte
+/// 0x14 and a buffer load of two at the byte each lane computes read the
+/// title memory there through the directory, as page 1's copy holds it
+/// from its byte 0x100, the dwords at or past the buffer's 48 bytes zeros.
+/// Given by its view's slot instead, the same loads read that view, `view`
+/// of the same dwords. The program reads the lists and the directory and
+/// no table word, and tells the entry read by address.
+fn buffers_a_list_gives(kind: ResourceKind, view: BufferView) {
     let [null, first, second] = copies();
-    let constants: Vec<u32> = (0..64).map(|dword| 0xC0B0_0000 | dword).collect();
+    let dwords: Vec<u32> = (0..64).map(|dword| 0xC0B0_0000 | dword).collect();
     let mut views: Vec<HeapView<'_>> = [(BASE, &null), (BASE + 1, &first), (BASE + 2, &second)]
         .map(|(slot, dwords)| HeapView {
             slot,
@@ -692,11 +694,10 @@ fn constants_a_list_gives_are_read_by_address_or_through_their_view() {
     views.push(HeapView {
         slot: 40,
         writable: false,
-        held: Held::Buffer(BufferView::Constant, &constants),
+        held: Held::Buffer(view, &dwords),
     });
     let directory = directory();
-    let loads = 16;
-    let index = 22;
+    let (loads, index) = (16, 22);
     let [head, tail] = mubuf("buffer_load_dwordx2", STORED + 4, index, loads, int(0), 8);
     let body = [
         vec![sop1("s_mov_b32", 12, 6), sop1("s_mov_b32", 13, int(0))],
@@ -714,10 +715,10 @@ fn constants_a_list_gives_are_read_by_address_or_through_their_view() {
     ]
     .concat();
     let words = lane_program(&body, &[STORED, STORED + 4], None);
-    let native = table_program(&words, &[(ResourceKind::Cbv, 0, 0)], false);
+    let native = table_program(&words, &[(kind, 0, 0)], false);
     let facts = HostFacts {
         table_lists: true,
-        constants_by_address: true,
+        lists_by_address: true,
         ..HostFacts::default()
     };
     let output = validated_with(&native, facts, LowerSwitches::default());
@@ -728,6 +729,7 @@ fn constants_a_list_gives_are_read_by_address_or_through_their_view() {
             .iter()
             .any(|word| word.kind == WordKind::Table)
     );
+    assert_eq!(output.listed, [(TABLE_SLOT, 0)]);
     let mut user_data = vec![0; 16];
     user_data[host_index(&output, HostWord::CopiesBase)] = BASE;
     user_data[host_index(&output, HostWord::TableList)] = 32;
@@ -741,7 +743,7 @@ fn constants_a_list_gives_are_read_by_address_or_through_their_view() {
             0
         }
     };
-    let through_view = |byte: u32| constants[usize::try_from(byte / 4).unwrap()];
+    let through_view = |byte: u32| dwords[usize::try_from(byte / 4).unwrap()];
     let cases: [(&[u32], Expected<'_>); 2] = [(&given, &by_address), (&viewed, &through_view)];
     for mut gpu in gpus() {
         for &(lists, read) in &cases {
@@ -771,9 +773,55 @@ fn constants_a_list_gives_are_read_by_address_or_through_their_view() {
                 assert_eq!(
                     got.as_slice(),
                     wanted.as_slice(),
-                    "lists {lists:?}, lane {lane:?}"
+                    "{kind:?}, lists {lists:?}, lane {lane:?}"
                 );
             }
         }
     }
+}
+
+/// A constant buffer a table's list gives is read by address or through
+/// its view, as [`buffers_a_list_gives`] says.
+#[test]
+fn constants_a_list_gives_are_read_by_address_or_through_their_view() {
+    buffers_a_list_gives(ResourceKind::Cbv, BufferView::Constant);
+}
+
+/// A buffer read raw that a table's list gives is read by address or
+/// through its view, as [`buffers_a_list_gives`] says.
+#[test]
+fn raw_buffers_a_list_gives_are_read_by_address_or_through_their_view() {
+    buffers_a_list_gives(ResourceKind::Srv, BufferView::Raw);
+}
+
+/// A view a table's list gives that the program reads raw and also through
+/// its format is told to the host as read by no address, so the host gives
+/// it as a view.
+#[test]
+fn entries_also_read_through_a_format_are_given_as_views() {
+    let (loads, index) = (16, 22);
+    let [head, tail] = mubuf("buffer_load_format_x", STORED + 4, index, loads, int(0), 0);
+    let body = [
+        vec![sop1("s_mov_b32", 12, 6), sop1("s_mov_b32", 13, int(0))],
+        smem("s_load_dwordx4", loads, 12, 0).to_vec(),
+        smem("s_buffer_load_dwordx4", loads + 4, loads, 0x14).to_vec(),
+        (0..4)
+            .map(|dword| vop1("v_mov_b32", STORED + dword, loads + 4 + dword))
+            .collect(),
+        vec![
+            vop2("v_and_b32", index, int(15), LOADED),
+            (head & !(1 << 12)) | 1 << 13,
+            tail,
+        ],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4], None);
+    let native = table_program(&words, &[(ResourceKind::Srv, 0, 0)], false);
+    let facts = HostFacts {
+        table_lists: true,
+        lists_by_address: true,
+        ..HostFacts::default()
+    };
+    let output = validated_with(&native, facts, LowerSwitches::default());
+    assert_eq!(output.listed, [] as [(u8, u32); 0]);
 }

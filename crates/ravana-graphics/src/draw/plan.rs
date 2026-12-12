@@ -39,10 +39,11 @@ pub struct SlotPlan {
     pub views: Vec<View>,
     /// Each descriptor number read with its first entry, by number.
     pub descriptors: Vec<(u32, usize)>,
-    /// Whether its program reads the constant buffers its list gives by
-    /// address from title memory, as the translation was made to, so a
-    /// list made for it gives them so ([`SlotPlan::by_address`]).
-    pub by_address: bool,
+    /// The descriptors, by number, sorted, its program reads from title
+    /// memory by address where its list's word says so, as the translation
+    /// tells them, which a list made for it may give so
+    /// ([`SlotPlan::by_address`]).
+    pub given: Vec<u32>,
 }
 
 impl SlotPlan {
@@ -55,33 +56,21 @@ impl SlotPlan {
         self.entries.get(self.descriptors[found].1)
     }
 
-    /// The descriptors its list gives by address ([`SlotPlan::by_address`])
-    /// among the first 64, a bit each, for the lists made for it to be
-    /// told apart from those of a program reading them through views.
+    /// The descriptors its list may give by address
+    /// ([`SlotPlan::by_address`]) among the first 64, a bit each, for the
+    /// lists made for it to be told apart from those of a program reading
+    /// them through views.
     pub fn by_address_mask(&self) -> u64 {
-        if !self.by_address {
-            return 0;
-        }
-        self.entries
+        self.given
             .iter()
-            .map(|entry| entry.offset / DESCRIPTOR_DWORDS)
-            .filter(|&number| number < 64 && self.by_address(number))
-            .fold(0, |mask, number| mask | 1 << number)
+            .filter(|&&number| number < 64)
+            .fold(0, |mask, &number| mask | 1 << number)
     }
 
-    /// Whether its list gives descriptor `number` by address: its program
-    /// reads constant buffers so, and every entry it declares there is a
-    /// constant buffer, as the translator reads the same bindings.
+    /// Whether its list may give descriptor `number` by address: its
+    /// program reads it so where the list's word says so.
     pub fn by_address(&self, number: u32) -> bool {
-        if !self.by_address {
-            return false;
-        }
-        let mut declared = self
-            .entries
-            .iter()
-            .filter(|entry| entry.offset / DESCRIPTOR_DWORDS == number)
-            .peekable();
-        declared.peek().is_some() && declared.all(|entry| entry.kind == ResourceKind::Cbv)
+        self.given.binary_search(&number).is_ok()
     }
 }
 
@@ -96,13 +85,19 @@ pub struct TablePlan {
 }
 
 impl TablePlan {
-    /// The plan with each slot's constant buffers given by address in
-    /// their lists where `by_address`, as its program was translated to
-    /// read them.
+    /// The plan with each slot's descriptors its program reads by address
+    /// where the list's word says so, `listed` by root slot and number, as
+    /// the translation tells them.
     #[must_use]
-    pub fn by_address(mut self, by_address: bool) -> Self {
+    pub fn given(mut self, listed: &[(u8, u32)]) -> Self {
         for slot in &mut self.slots {
-            slot.by_address = by_address;
+            slot.given = listed
+                .iter()
+                .filter(|&&(root, _)| root == slot.slot)
+                .map(|&(_, number)| number)
+                .collect();
+            slot.given.sort_unstable();
+            slot.given.dedup();
         }
         self
     }
@@ -131,7 +126,7 @@ impl TablePlan {
                             .copied()
                             .collect(),
                         descriptors: Vec::new(),
-                        by_address: false,
+                        given: Vec::new(),
                     });
                     plan.slots.len() - 1
                 });

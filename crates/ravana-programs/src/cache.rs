@@ -56,7 +56,7 @@ use crate::trace::View;
 const MAGIC: [u8; 4] = *b"RVPG";
 
 /// The layout version of the files.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// The folder of the kept translations, under the cache.
 pub const FOLDER: &str = "shaders";
@@ -180,7 +180,7 @@ impl Cache {
     /// translated so where the rest read them by address.
     fn file_for(&self, data: &[u8], lift: Lift, options: &Options) -> PathBuf {
         let path = self.file_of(data, lift, &options.switches);
-        if options.host.table_lists && !options.host.constants_by_address {
+        if options.host.table_lists && !options.host.lists_by_address {
             path.with_extension("views.bin")
         } else {
             path
@@ -582,6 +582,11 @@ pub fn encode(result: &Result<HostProgram, String>) -> Vec<u8> {
                 }
             }
             out.words(&finished.copies);
+            out.length(program.listed.len());
+            for &(slot, number) in &program.listed {
+                out.word(u32::from(slot));
+                out.word(number);
+            }
         }
     }
     out.0
@@ -741,6 +746,9 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
         .collect::<Option<Vec<_>>>()?;
     let (structures, traced, lift) = traced_structures(reader)?;
     let copies = reader.words()?;
+    let listed = (0..reader.count(8)?)
+        .map(|_| Some((u8::try_from(reader.word()?).ok()?, reader.word()?)))
+        .collect::<Option<Vec<_>>>()?;
     let static_samplers = (0_u32..)
         .zip(&sampler_words)
         .map(|(slot, &words)| {
@@ -772,6 +780,7 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
         views,
         structures: traced,
         lift,
+        listed,
     })
 }
 
@@ -859,6 +868,7 @@ mod tests {
                 },
             ],
             lift: Some(Lifted::Kept(String::from("a reason"))),
+            listed: Vec::new(),
         }
     }
 

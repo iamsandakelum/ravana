@@ -140,6 +140,29 @@ impl TitleView {
             Self::Placed { .. } => Shown::PlacedTexture,
         }
     }
+
+    /// The title memory, address and bytes, a shader-resource view of a
+    /// buffer in placed memory read raw or as structures shows: from its
+    /// first element, its elements of their stride, or of four bytes read
+    /// raw; none for another view.
+    pub fn placed_buffer(&self) -> Option<(u64, u64)> {
+        let Self::Placed {
+            unordered: false,
+            resource,
+            view,
+        } = self
+        else {
+            return None;
+        };
+        if resource[0] != BUFFER || view[1] != BUFFER || !raw_or_structured(view) {
+            return None;
+        }
+        let stride = u64::from(view[RESOURCE_UNION + 3]);
+        let element = if stride == 0 { 4 } else { stride };
+        let first = wide(view, RESOURCE_UNION).checked_mul(element)?;
+        let bytes = u64::from(view[RESOURCE_UNION + 2]).checked_mul(element)?;
+        Some((placed_address(view).checked_add(first)?, bytes))
+    }
 }
 
 /// What a view shows, as the tables' census sorts views.
@@ -274,4 +297,54 @@ pub fn normalized(
         }
     }
     (resource, view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BUFFER, RAW, RESOURCE_UNION, Shown, TitleView};
+
+    /// A placed shader-resource view of a buffer at `address`, its first
+    /// element `first`, `count` elements of `stride` bytes, raw where
+    /// `raw`.
+    fn placed(address: u64, (first, count, stride): (u64, u32, u32), raw: bool) -> TitleView {
+        let mut view = [0_u32; 16];
+        view[1] = BUFFER;
+        view[RESOURCE_UNION] = u32::try_from(first).unwrap();
+        view[RESOURCE_UNION + 2] = count;
+        view[RESOURCE_UNION + 3] = stride;
+        view[RESOURCE_UNION + 4] = if raw { RAW } else { 0 };
+        view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap();
+        view[11] = u32::try_from(address >> 32).unwrap();
+        let mut resource = [0_u32; 14];
+        resource[0] = BUFFER;
+        TitleView::Placed {
+            unordered: false,
+            resource,
+            view,
+        }
+    }
+
+    /// A placed view of a buffer read raw shows its elements of four bytes
+    /// from its first, one of structures its elements of their stride, and
+    /// one read through a format, or one for writing, none.
+    #[test]
+    fn placed_buffers_show_their_bytes() {
+        let raw = placed(0x10_0000, (2, 16, 0), true);
+        assert_eq!(raw.shown(), Shown::PlacedRaw);
+        assert_eq!(raw.placed_buffer(), Some((0x10_0008, 64)));
+        let structures = placed(0x10_0000, (1, 4, 24), false);
+        assert_eq!(structures.placed_buffer(), Some((0x10_0018, 96)));
+        let typed = placed(0x10_0000, (0, 4, 0), false);
+        assert_eq!(typed.shown(), Shown::PlacedTyped);
+        assert_eq!(typed.placed_buffer(), None);
+        let TitleView::Placed { resource, view, .. } = raw else {
+            unreachable!("a placed view");
+        };
+        let written = TitleView::Placed {
+            unordered: true,
+            resource,
+            view,
+        };
+        assert_eq!(written.placed_buffer(), None);
+    }
 }

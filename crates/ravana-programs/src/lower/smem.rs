@@ -123,8 +123,8 @@ impl Attempt<'_> {
 
     /// The `count` dwords a scalar buffer load whose memory fields are
     /// `memory` reads: from the constant table for a descriptor built
-    /// around the code; for a constant buffer the table's list may give by
-    /// address, as [`Attempt::listed_constant_dwords`] reads it; else
+    /// around the code; for a buffer the table's list may give by address,
+    /// as [`Attempt::listed_dwords`] reads it; else
     /// through the descriptor's buffer, raw where the buffer used is a view
     /// for reading or writing, else a constant buffer.
     ///
@@ -147,13 +147,15 @@ impl Attempt<'_> {
             let byte = self.scalar_offsets(op, memory, Some(built))?;
             return self.table_dwords(byte, count);
         }
-        if self.listed_constant_entry(source) {
+        let kind = self.used(source).map(|binding| binding.kind);
+        if let Some(kind @ (ResourceKind::Cbv | ResourceKind::Srv)) = kind
+            && self.listed_of(source, kind)
+        {
             let byte = self.scalar_offsets(op, memory, None)?;
-            if let Some(words) = self.listed_constant_dwords(source, byte, count)? {
+            if let Some(words) = self.listed_dwords(source, kind, byte, count)? {
                 return Ok(words);
             }
         }
-        let kind = self.used(source).map(|binding| binding.kind);
         if let Source::Loaded { load, first } = source
             && kind.is_none()
             && self.heap_loaded(*load)
@@ -274,7 +276,12 @@ impl Attempt<'_> {
 
     /// The `count` dwords from `byte` on of the raw buffer `handle`: one
     /// load a dword, or one a four dwords with wide loads.
-    fn raw_words(&mut self, handle: dxil::Value, byte: dxil::Value, count: u8) -> Vec<dxil::Value> {
+    pub(super) fn raw_words(
+        &mut self,
+        handle: dxil::Value,
+        byte: dxil::Value,
+        count: u8,
+    ) -> Vec<dxil::Value> {
         let step: u8 = if self.switches.optimisation.wide_loads() {
             4
         } else {

@@ -126,11 +126,11 @@ fn translation(kind: Kind, container: Vec<u8>, samplers: usize) -> Arc<Translati
             views: Vec::new(),
             structures: Vec::new(),
             lift: None,
+            listed: Vec::new(),
         },
         stores: Stores::default(),
         group: [0; 3],
         resources: Vec::new(),
-        constants_by_address: false,
     })
 }
 

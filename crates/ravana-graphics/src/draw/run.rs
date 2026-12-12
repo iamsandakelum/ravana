@@ -115,12 +115,13 @@ thread_local! {
 /// made for it again was said.
 static BY_RECORDS_DIFFERED_SAID: AtomicBool = AtomicBool::new(false);
 
-/// The key of the record at title handle `found` and the constant buffer,
-/// address and bytes, a list gives by address for it: a constant view's
-/// whose bytes the fed heap holds ([`super::lists::fed`]), which the feed
-/// keeps up to date on the card; none for another view, constants
-/// elsewhere, no record or a slot past the heap.
-fn constant_given(found: Option<usize>) -> Option<(u64, (u64, u64))> {
+/// The key of the record at title handle `found` and the buffer, address
+/// and bytes, a list gives by address for it: a constant view's, or a
+/// placed view's of a buffer read raw or as structures, whose bytes the fed
+/// heap holds ([`super::lists::fed`]), which the feed keeps up to date on
+/// the card; none for another view, memory elsewhere, no record or a slot
+/// past the heap.
+fn memory_given(found: Option<usize>) -> Option<(u64, (u64, u64))> {
     let handle = found?;
     let read = unsafe { record::read(handle, VIEW_TAG) };
     let constant = if super::tables::records_once() {
@@ -128,8 +129,12 @@ fn constant_given(found: Option<usize>) -> Option<(u64, (u64, u64))> {
     } else {
         unsafe { constant_view(handle) }
     };
-    let (address, size) = constant?;
-    let bytes = u64::from(size);
+    let (address, bytes) = match constant {
+        Some((address, size)) => (address, u64::from(size)),
+        None => read
+            .and_then(|(i, g)| crate::descriptor::table::decode(i, g))
+            .and_then(|view| view.placed_buffer())?,
+    };
     super::lists::fed(address, bytes).then(|| {
         let key = read.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
         (key, (address, bytes))
@@ -137,8 +142,8 @@ fn constant_given(found: Option<usize>) -> Option<(u64, (u64, u64))> {
 }
 
 /// The key of the record at title handle `found` where `plan`'s list gives
-/// its descriptor `number` by address, the constant buffer put in `given`
-/// by number ([`constant_given`]); none where it is given another way.
+/// its descriptor `number` by address, the buffer put in `given` by number
+/// ([`memory_given`]); none where it is given another way.
 fn given_entry(
     (plan, number): (&SlotPlan, u32),
     found: Option<usize>,
@@ -147,13 +152,13 @@ fn given_entry(
     if !plan.by_address(number) {
         return None;
     }
-    let (key, constant) = constant_given(found)?;
-    given.push((number, constant));
+    let (key, memory) = memory_given(found)?;
+    given.push((number, memory));
     Some(key)
 }
 
-/// Puts after a list's `words` the three words of each constant buffer
-/// `given` by entry number, its address low and high and its bytes, and
+/// Puts after a list's `words` the three words of each buffer `given` by
+/// entry number, its address low and high and its bytes, and
 /// makes the entry's word name them from its own place with
 /// [`LISTED_BY_ADDRESS`], each buffer of title memory noted in `listed` for
 /// the call's readying. None where the words would pass what a word names.

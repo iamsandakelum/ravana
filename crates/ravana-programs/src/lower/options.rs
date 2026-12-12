@@ -83,15 +83,17 @@ pub struct HostFacts {
     /// read at a place the program computes, sampler tables and views
     /// picked from the heap itself are read as before.
     pub table_lists: bool,
-    /// Whether a constant buffer a table holds, read through the table's
-    /// list where tables are read so, may be given by address: where its
-    /// list word carries [`crate::emit::binding::LISTED_BY_ADDRESS`], the
-    /// word names three dwords beside it, the buffer's address and bytes,
-    /// and its rows are read from title memory through the memory
-    /// directory, zeros past its bytes; else through the view its word
-    /// names. Only an entry whose bindings all declare a constant buffer is
-    /// read so.
-    pub constants_by_address: bool,
+    /// Whether a constant buffer, or a buffer read raw or as structures, a
+    /// table holds, read through the table's list where tables are read so,
+    /// may be given by address: where its list word carries
+    /// [`crate::emit::binding::LISTED_BY_ADDRESS`], the word names three
+    /// dwords beside it, the buffer's address and bytes, and the program
+    /// reads it from title memory through the memory directory, zeros past
+    /// its bytes; else through the view its word names. Only an entry whose
+    /// bindings all declare a constant buffer, or all a shader-resource
+    /// view, every read of it through its list able to, is read so: the
+    /// program tells the host which ([`crate::lower::LowerOutput::listed`]).
+    pub lists_by_address: bool,
     /// Whether the host is an AMD card, whose driver's compiler is given
     /// its own forms of some of the console's code, as the switches keep
     /// them.

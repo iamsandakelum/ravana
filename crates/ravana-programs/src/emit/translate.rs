@@ -74,6 +74,10 @@ pub struct HostProgram {
     pub structures: Vec<StructureView>,
     /// What the lift did to it, where it is listed and the lift was on.
     pub lift: Option<Lifted>,
+    /// The descriptors of its tables, by root slot and number, it reads
+    /// from title memory by address where their list's word says so,
+    /// which the host's lists may give so.
+    pub listed: Vec<(u8, u32)>,
 }
 
 impl HostProgram {
@@ -407,6 +411,7 @@ fn host_program(
         views: prepared.trace.views.clone(),
         structures: lowered.structures,
         lift: None,
+        listed: lowered.listed,
     }
 }
 
