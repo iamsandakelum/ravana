@@ -32,7 +32,7 @@ use ravana_core::switches::{Flag, Rule};
 use super::instances::Fill;
 use super::positions::Piece;
 use super::slabs::Range;
-use super::{Kept, Structure, frozen, instances, overlapping};
+use super::{Kept, Structure, frozen, instances, nameless, overlapping};
 use crate::list::host::HostList;
 
 /// The book as the card will find it once it has run the lists sent so far.
@@ -462,13 +462,22 @@ fn swap_in(
 /// Puts `structure` in `book` under title address `at`, the structures
 /// whose bytes from the title meet its own taken out, so those in the book
 /// lie apart; a bottom level made, ended or changed so noted for the
-/// instances' tables.
+/// instances' tables, and a bottom level put or taken out so noted for the
+/// sort of instances naming none (`nameless`).
 fn put_in(book: &mut BTreeMap<u64, Structure>, at: u64, structure: Structure) {
     let shown = instances::shown(&structure);
+    let over = (at, structure.span, structure.top);
     for gone in overlapping(book, |other| other.span, (at, structure.span)) {
-        if book.remove(&gone).is_some_and(|other| !other.top) {
+        let Some(other) = book.remove(&gone) else {
+            continue;
+        };
+        if !other.top {
             instances::changed();
+            nameless::evicted((gone, other.span), over);
         }
+    }
+    if !structure.top {
+        nameless::put(at);
     }
     let replaced = book.insert(at, structure);
     if replaced.as_ref().and_then(instances::shown) != shown {

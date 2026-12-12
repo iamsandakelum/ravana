@@ -2,7 +2,8 @@
 //! host builds from, structures ended by others over their bytes, and, on
 //! the card, levels built, updated, copied and refused, built from the
 //! console's packed indices and quantised positions, ended as the title
-//! gives their memory back, compacted, the reasons an instance names
+//! gives their memory back, a block's first range given back alone,
+//! compacted, the reasons an instance names
 //! none, instances named before the card built their bottom level, top
 //! levels built again in the range a dispatch bound before, what a
 //! dispatch's range holds as its top level moves on, a ray traced through
@@ -785,6 +786,103 @@ fn structures_end_with_their_memory() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// Whether a block of structure memory stands at title address `block`.
+fn a_block_at(block: u64) -> bool {
+    BLOCKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&block)
+}
+
+/// On the card: memory given back at the address of a block where a bottom
+/// level stands while the block holds others ends that bottom level alone
+/// and the block stays, as the title's arena gives back the first range it
+/// hands out, which lies at its block's address; a top level built after
+/// names the others and finds them, and the block given back once nothing
+/// stands at its address ends them with it. A block holding a top level or
+/// a bottom level at its address and nothing more goes whole with it. With
+/// `RAVANA_RT_FIRST_RANGES=0` the first range given back ends the whole
+/// block, as before, and the top level built after finds nothing.
+#[test]
+fn a_blocks_first_range_ends_alone_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let found_after_first = |arena: u64| {
+        let (first, second, third) = (arena, arena + 0x1000, arena + 0x3000);
+        block_made(arena, 0x8000);
+        let mut builds = HostList::fresh(host).unwrap();
+        let jobs = [first, second, third]
+            .map(|address| job(address, 0, 0, Inputs::Bottom(vec![triangles])));
+        recorded(host, &mut builds, &jobs, false);
+        ran(host, builds);
+        given_back(first);
+        let instances = [instance(second), instance(third)];
+        brought_up(
+            host,
+            instances.as_ptr().expose_provenance(),
+            size_of_val(&instances),
+        );
+        let missed = super::instances::missed().0;
+        let mut tops = HostList::fresh(host).unwrap();
+        recorded(
+            host,
+            &mut tops,
+            &[job(arena + 0x20_0000, 0, 0, laid(&instances))],
+            false,
+        );
+        ran(host, tops);
+        let standing = [first, second, third].map(|address| at(address).is_some());
+        (
+            standing,
+            a_block_at(arena),
+            super::instances::missed().0.wrapping_sub(missed),
+        )
+    };
+    let arena = 0x7EF0_0000_0000_u64;
+    let alone = COUNTS[super::FIRST_RANGES_ALONE].load(Ordering::Relaxed);
+    assert_eq!(found_after_first(arena), ([false, true, true], true, 0));
+    assert_eq!(
+        COUNTS[super::FIRST_RANGES_ALONE].load(Ordering::Relaxed),
+        alone + 1
+    );
+    given_back(arena + 0x1000);
+    given_back(arena);
+    assert_eq!((at(arena + 0x3000), a_block_at(arena)), (None, false));
+    let (top_block, single) = (0x7EF0_0200_0000_u64, 0x7EF0_0300_0000_u64);
+    block_made(top_block, 0x4000);
+    block_made(single, 0x2000);
+    let mut lone = HostList::fresh(host).unwrap();
+    let jobs = [
+        job(top_block, 0, 0, Inputs::Top(Instances::default())),
+        job(single, 0, 0, Inputs::Bottom(vec![triangles])),
+    ];
+    recorded(host, &mut lone, &jobs, false);
+    ran(host, lone);
+    given_back(top_block);
+    given_back(single);
+    assert_eq!(
+        (at(top_block), at(single)),
+        (None, None),
+        "a block holding one structure at its address goes with it"
+    );
+    assert!(!a_block_at(top_block) && !a_block_at(single));
+    super::WHOLE_BLOCKS_TESTED.set(true);
+    let whole = found_after_first(0x7EF0_0100_0000);
+    super::WHOLE_BLOCKS_TESTED.set(false);
+    assert_eq!(whole, ([false, false, false], false, 2));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// On the card: a lifted program's structure view binds the host top
 /// level built at its title address, which the binding list keeps alive,
 /// and an address with no top level, or none, binds the empty top level,
@@ -1042,8 +1140,10 @@ fn held_builds_read_their_inputs_as_at_their_call_on_the_card() {
 /// On the card: an address an instance names with no structure there is
 /// sorted by why: 0, a top level's, a bottom level's standing there by then,
 /// inside a bottom level past its start, a structure's ended as its memory
-/// went back, in a block of structure memory with nothing built there, and
-/// none of these.
+/// went back, a bottom level's taken out as another was put over part of
+/// its bytes, one where a copy was refused, in a block of structure memory
+/// with nothing built there, and where no bottom level was ever put; the
+/// eviction is told with both structures' addresses and spans.
 #[test]
 fn nameless_instances_are_sorted_by_why() {
     let _turn = crate::tests::host::CARD
@@ -1060,15 +1160,30 @@ fn nameless_instances_are_sorted_by_why() {
     let triangles = triangle(&vertices, &indices);
     let block = 0x7E20_0000_0000_u64;
     let (bottom, top, ended) = (block + 0x1000, block + 0x3000, block + 0x5000);
+    let (evicted, over, refused) = (
+        0x7E20_0010_0000_u64,
+        0x7E20_0010_0800_u64,
+        0x7E20_0020_0000_u64,
+    );
     block_made(block, 0x8000);
     let mut list = HostList::fresh(host).unwrap();
     let jobs = [
         job(bottom, 0, 0, Inputs::Bottom(vec![triangles])),
         job(ended, 0, 0, Inputs::Bottom(vec![triangles])),
         job(top, 0, 0, Inputs::Top(Instances::default())),
+        job(evicted, 0, 0, Inputs::Bottom(vec![triangles])),
     ];
     recorded(host, &mut list, &jobs, false);
+    let over_it = [job(over, 0, 0, Inputs::Bottom(vec![triangles]))];
+    recorded(host, &mut list, &over_it, false);
+    copied_now(host, &mut list, (refused, 0x7E20_0030_0000), false);
     given_back(ended);
+    let (_, latest) = super::nameless::evictions();
+    assert_eq!(
+        super::nameless::eviction_of(evicted).map(|one| (one.evicted, one.by)),
+        Some(((evicted, 4096), (over, 4096, false)))
+    );
+    assert!(latest.is_some());
     let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let blocks = BLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
     let why = |address| super::nameless::why(&book, &blocks, address);
@@ -1077,8 +1192,10 @@ fn nameless_instances_are_sorted_by_why() {
     assert_eq!(why(bottom), Why::Late);
     assert_eq!(why(bottom + 0x10), Why::Inside);
     assert_eq!(why(ended), Why::Ended);
+    assert_eq!(why(evicted), Why::Evicted);
+    assert_eq!(why(refused), Why::Refused);
     assert_eq!(why(block + 0x7000), Why::Unbuilt);
-    assert_eq!(why(0x7D00_0000), Why::Other);
+    assert_eq!(why(0x7D00_0000), Why::Unput);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 

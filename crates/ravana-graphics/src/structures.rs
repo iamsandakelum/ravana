@@ -37,14 +37,17 @@
 //! title gave it there: a structure built over part of another's ends the
 //! other, as the title's memory there was given again, and one whose
 //! memory the title gives back ends with it, every one in a block given
-//! back too. What a list does to the book is seen by other lists only once
-//! it is sent, in the order the card runs them (`book`), and every build
-//! or copy takes a range of its own, as the card may still read the one
-//! standing for a list sent before; only an update in place writes where
-//! its source lies, and, unless `RAVANA_RT_TOPS_IN_PLACE=0` or
-//! `RAVANA_ORDERED_NAMES=0`, a top level built whole where the one built
-//! whole last recorded at its address lies when that range takes it
-//! (`homes`). A dispatch binds a top level's range as it is recorded,
+//! back too, but the bottom level standing at a block's own address alone
+//! while the block holds more, as the title's arena hands out its first
+//! range there, unless `RAVANA_RT_FIRST_RANGES=0`. What a list does to the
+//! book is seen by other lists only once it is sent, in the order the card
+//! runs them (`book`), and every build or copy takes a range of its own, as
+//! the card may still read the one standing for a list sent before; only
+//! an update in place writes where its source lies, and, unless
+//! `RAVANA_RT_TOPS_IN_PLACE=0` or `RAVANA_ORDERED_NAMES=0`, a top level
+//! built whole where the one built whole last recorded at its address lies
+//! when that range takes it (`homes`). A dispatch binds a top level's
+//! range as it is recorded,
 //! often before the list building that top level again is sent, and the
 //! card runs it after that build: the title builds its top levels every
 //! frame around where the camera stands, so one bound from the frame
@@ -154,6 +157,13 @@ static MEMORY_BOUND: Flag = Flag::new("RAVANA_RT_MEMORY_BOUND", Rule::OnUnlessZe
 /// be sent: `RAVANA_RT_TOPS_IN_PLACE`, on unless 0.
 static TOPS_IN_PLACE: Flag = Flag::new("RAVANA_RT_TOPS_IN_PLACE", Rule::OnUnlessZero);
 
+/// Whether memory the title gives back at the address of one of its blocks
+/// of structure memory ends the bottom level standing or waiting to be
+/// built there alone while the block holds other bottom levels or builds
+/// waiting for it, as the first range the title's arena hands out lies at
+/// its block's address: `RAVANA_RT_FIRST_RANGES`, on unless 0.
+static FIRST_RANGES: Flag = Flag::new("RAVANA_RT_FIRST_RANGES", Rule::OnUnlessZero);
+
 /// The instances a top level's range and array take room for at least
 /// while top levels are built in place.
 const TOP_ROOM_LEAST: u32 = 64;
@@ -164,6 +174,10 @@ thread_local! {
     /// its own, as `RAVANA_RT_TOPS_IN_PLACE=0` has it; off for every other
     /// test.
     static TOPS_MOVED_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a test on this thread gives back a block with every
+    /// structure in it wherever memory goes back at its address, as
+    /// `RAVANA_RT_FIRST_RANGES=0` has it; off for every other test.
+    static WHOLE_BLOCKS_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether a test on this thread compacts on Ravana's own, as the
     /// switch says; off for every other test.
     static OWN_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -429,9 +443,10 @@ struct Structure {
 /// compactions asked of structures with no compacted size written, and
 /// compactions of Ravana's own with the bytes they took from and to, the
 /// top levels built, updated, built over one alike and built for
-/// updates, with their instances, and the levels recorded, since the
-/// start.
-static COUNTS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+/// updates, with their instances, the levels recorded, and the bottom
+/// levels given back alone at the address of a block holding more, since
+/// the start.
+static COUNTS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
 
 /// Where [`COUNTS`] counts builds.
 const BUILDS: usize = 0;
@@ -503,6 +518,10 @@ const TOP_INSTANCES: usize = 20;
 /// Where it counts the levels recorded: one call's structures of one
 /// level, with the waits for every unordered access around them.
 const LEVELS: usize = 21;
+
+/// Where it counts the bottom levels given back alone at the address of a
+/// block of structure memory that held more (`RAVANA_RT_FIRST_RANGES`).
+const FIRST_RANGES_ALONE: usize = 22;
 
 /// The blocks of structure memory the title was given, by address, with
 /// their bytes.
@@ -594,16 +613,13 @@ pub fn block_made(memory: u64, size: u64) {
 }
 
 /// Ends the structures in the title's structure memory given back at
-/// `memory`: every one in its block where it is a block, else the one
-/// built there.
+/// `memory`: every one in its block where it is a block given back
+/// (`given_block`), else the one built there.
 pub fn given_back(memory: u64) {
     if record::on() {
         record::given_back(memory);
     }
-    let block = BLOCKS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&memory);
+    let block = given_block(memory);
     budget::forget(memory, memory.saturating_add(block.unwrap_or(1)));
     let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let ended: Vec<u64> = match block {
@@ -625,6 +641,54 @@ pub fn given_back(memory: u64) {
     drop(book);
     nameless::ended(&ended);
     COUNTS[GIVEN_BACK].fetch_add(u64::try_from(ended.len()).unwrap_or(0), Ordering::Relaxed);
+}
+
+/// The bytes of the block of structure memory given back at `memory`, no
+/// longer among the blocks; none where `memory` is no block's address, or
+/// where it is the address of its block's first range rather than the
+/// block, which then stays ([`first_range`]), counted.
+fn given_block(memory: u64) -> Option<u64> {
+    let size = BLOCKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&memory)
+        .copied()?;
+    if first_ranges() && first_range(memory, size) {
+        COUNTS[FIRST_RANGES_ALONE].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    BLOCKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&memory)
+}
+
+/// Whether memory given back at `memory`, the address of a block of `size`
+/// bytes, is the bottom level there rather than the block: one stands there
+/// or its build waits for a later frame, and the block holds another bottom
+/// level or a build waits for it past that address. The title's arena of
+/// bottom levels hands out its first range at its block's address and gives
+/// each range back through the same call as a block, and it gives its block
+/// back only once nothing it handed out stands, so a top level's or a
+/// single structure's block, holding one structure at its address, goes
+/// whole.
+fn first_range(memory: u64, size: u64) -> bool {
+    let (past, end) = (memory.saturating_add(1), memory.saturating_add(size));
+    let waiting_there = budget::waits_within(memory, past);
+    let waiting_past = budget::waits_within(past, end);
+    let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let there = waiting_there || book.get(&memory).is_some_and(|structure| !structure.top);
+    there && (waiting_past || book.range(past..end).any(|(_, structure)| !structure.top))
+}
+
+/// Whether memory given back at a block's address may be its first range
+/// alone: the switch, and in a test unless its thread turned it off.
+fn first_ranges() -> bool {
+    #[cfg(test)]
+    if WHOLE_BLOCKS_TESTED.get() {
+        return false;
+    }
+    FIRST_RANGES.on()
 }
 
 /// Records `jobs` at this place of the title's `list`, rehydrates when
@@ -2765,12 +2829,14 @@ fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact
 }
 
 /// Counts `why` a structure at title address `destination` was not
-/// built, and takes what stood there out of the book as `list` finds it:
-/// the title's memory there no longer holds it.
+/// built, noted for the sort of instances naming none (`nameless`), and
+/// takes what stood there out of the book as `list` finds it: the title's
+/// memory there no longer holds it.
 fn refuse(list: &mut HostList, destination: u64, why: Refusal) {
     if let Some(place) = REFUSALS.iter().position(|refusal| *refusal == why) {
         REFUSED[place].fetch_add(1, Ordering::Relaxed);
     }
+    nameless::refused(destination);
     book::remove(list, destination);
 }
 
@@ -2808,7 +2874,7 @@ pub fn overlapping<T>(
 /// levels built whole, updated, built over one alike and built for updates
 /// and their instances; and what the builds were given, the geometries
 /// passing their count, those widened and the copies made.
-fn speak_levels_and_given(counts: &[u64; 22]) {
+fn speak_levels_and_given(counts: &[u64; 23]) {
     let (waiting, held, [given_wanted, given_aged]) = budget::figures();
     let [held_for_memory, memory_stops, over_bound] = budget::memory_figures();
     let ([snapshots, went_past, dropped_unsent], ring_free) = frozen::figures();
@@ -2876,8 +2942,10 @@ fn speak_peak() {
 /// tables for want of room, the top levels whose instances the
 /// processor read, the calls on no list of Ravana's, the geometries whose
 /// indices or positions were unpacked, the structures ended as the title
-/// gave their memory back, the compactions with the bytes they took the
-/// ranges from and to and those made as clones for want of a compacted
+/// gave their memory back and the bottom levels given back alone at the
+/// address of a block holding more ([`first_range`]), the compactions with
+/// the bytes they took the ranges from and to and those made as clones for
+/// want of a compacted
 /// size, the compactions of Ravana's own with their bytes, those not
 /// built by why, with the cost budget the ratio in thousandths the card's
 /// measured time taught, the chunks it measured past 100 ms, the
@@ -2891,7 +2959,9 @@ fn speak_peak() {
 /// memory;
 /// then the levels recorded with the top levels' counts and what the
 /// builds were given ([`speak_levels_and_given`]); then the card's sample
-/// of the addresses instances naming none named, sorted by why.
+/// of the addresses instances naming none named, sorted by why, and the
+/// bottom levels taken out as others were put over their bytes
+/// ([`speak_evictions`]).
 fn speak(_frames: u64, long: bool) {
     speak_peak();
     if !long {
@@ -2929,6 +2999,7 @@ fn speak(_frames: u64, long: bool) {
         unpacked_indices = counts[UNPACKED_INDICES],
         unpacked_positions = counts[UNPACKED_POSITIONS],
         given_back = counts[GIVEN_BACK],
+        first_ranges = counts[FIRST_RANGES_ALONE],
         compacted = counts[COMPACTED],
         compacted_from_mib = counts[COMPACTED_FROM] >> 20,
         compacted_to_mib = counts[COMPACTED_TO] >> 20,
@@ -2971,6 +3042,14 @@ fn speak(_frames: u64, long: bool) {
         "ray-tracing structures built on the host since the start"
     );
     speak_levels_and_given(&counts);
+    speak_whys();
+    speak_evictions();
+}
+
+/// Tells, once any was sorted, the card's sample of the addresses
+/// instances naming none named, sorted by why since the start, with the
+/// last address of each reason (`nameless`).
+fn speak_whys() {
     let (whys, last) = nameless::figures();
     if whys.iter().any(|&count| count > 0) {
         tracing::info!(
@@ -2980,15 +3059,45 @@ fn speak(_frames: u64, long: bool) {
             late = whys[2],
             inside = whys[3],
             ended = whys[4],
-            unbuilt = whys[5],
-            other = whys[6],
+            evicted = whys[5],
+            refused = whys[6],
+            unbuilt = whys[7],
+            unput = whys[8],
+            other = whys[9],
             last_top = format_args!("{:#x}", last[1]),
             last_late = format_args!("{:#x}", last[2]),
             last_inside = format_args!("{:#x}", last[3]),
             last_ended = format_args!("{:#x}", last[4]),
-            last_unbuilt = format_args!("{:#x}", last[5]),
-            last_other = format_args!("{:#x}", last[6]),
-            "instances naming no host structure in the card's sample since the start, by why: an address of 0, a top level's, a bottom level's built since, inside a structure past its start, of a structure ended lately, in a block of structure memory with nothing built there, or none of these"
+            last_evicted = format_args!("{:#x}", last[5]),
+            last_refused = format_args!("{:#x}", last[6]),
+            last_unbuilt = format_args!("{:#x}", last[7]),
+            last_unput = format_args!("{:#x}", last[8]),
+            last_other = format_args!("{:#x}", last[9]),
+            "instances naming no host structure in the card's sample since the start, by why: an address of 0, a top level's, a bottom level's built since, inside a structure past its start, of a structure ended lately, of a bottom level taken out as another was put over part of its bytes, refused there, in a block of structure memory with nothing built there, where no bottom level was put since the start, or none of these"
         );
     }
+}
+
+/// Tells, once any happened, the bottom levels taken out since the start
+/// as another structure was put over part of their bytes, by the level of
+/// the one put over, and the last: the address and span of the one taken
+/// out and of the one put over.
+fn speak_evictions() {
+    let ([by_bottoms, by_tops], last) = nameless::evictions();
+    let Some(last) = last else {
+        return;
+    };
+    let (evicted, evicted_span) = last.evicted;
+    let (by, by_span, top) = last.by;
+    tracing::info!(
+        target: "d3d12",
+        by_bottoms,
+        by_tops,
+        last_evicted = format_args!("{evicted:#x}"),
+        last_evicted_span = evicted_span,
+        last_by = format_args!("{by:#x}"),
+        last_by_span = by_span,
+        last_by_top = top,
+        "bottom levels taken out of the book since the start as another structure was put over part of their bytes, by the level put over, and the last one with its span and the one put over with its span"
+    );
 }
