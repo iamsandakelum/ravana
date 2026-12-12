@@ -4,8 +4,10 @@
 //! what its samples give: through immediate samplers and heap samplers, at
 //! level 0, at a level operand and at a bias, at the corners where a linear
 //! filter blends four texels, with an offset, at 16-bit coordinates and as
-//! halves; comparisons, gathers at level 0 and at a level by hand, a cube's
-//! faces, samples along gradients, samples at the level a quad of four
+//! halves; comparisons, gathers at level 0 and at a level by hand, the
+//! latter past the level's edges too, through samplers that take the
+//! border, wrap and mirror, a cube's faces, samples along gradients,
+//! samples at the level a quad of four
 //! lanes gives, with and without a bias, and alike where the coordinates are
 //! made of thread ids, as a screen pass makes them, and where they are read
 //! from lanes, samples through the heap sampler a
@@ -177,20 +179,43 @@ fn blended(x: u32, y: u32, channel: u32) -> f32 {
         * 0.25
 }
 
-/// Channel `channel` of the four texels a gather of level `level` gives at
-/// the corner before texel (x, y) of level 0: those at the lower and upper
-/// texel on each axis, as (lower x, upper y), (upper x, upper y), (upper
-/// x, lower y) and (lower x, lower y), clamped to the level.
-fn gathered(level: u32, x: u32, y: u32, channel: u32) -> [f32; 4] {
+/// Channel `channel` of the texel of level `level` at (x, y), or the
+/// border's 0 of transparent black past the level.
+fn bordered(level: u32, x: i64, y: i64, channel: u32) -> f32 {
+    let side = i64::from(SIDE >> level);
+    match (u32::try_from(x), u32::try_from(y)) {
+        (Ok(column), Ok(row)) if x < side && y < side => texel(level, column, row, channel),
+        _ => 0.0,
+    }
+}
+
+/// The four texels a gather of level `level` takes at the corner before
+/// texel (x, y) of level 0, moved `offset` texels of the level: the lower
+/// and upper texel on each axis, as (lower x, upper y), (upper x, upper
+/// y), (upper x, lower y) and (lower x, lower y), each as `read` gives it.
+fn footprint(
+    level: u32,
+    [x, y]: [u32; 2],
+    [across, down]: [i64; 2],
+    read: impl Fn(i64, i64) -> f32,
+) -> [f32; 4] {
     let lower = |at: u32| (2 * i64::from(at) - (1 << level)).div_euclid(2 << level);
-    let (left, top) = (lower(x), lower(y));
+    let (left, top) = (lower(x) + across, lower(y) + down);
     [
         (left, top + 1),
         (left + 1, top + 1),
         (left + 1, top),
         (left, top),
     ]
-    .map(|(column, row)| clamped(level, column, row, channel))
+    .map(|(column, row)| read(column, row))
+}
+
+/// Channel `channel` of the four texels a gather of level `level` gives at
+/// the corner before texel (x, y) of level 0, clamped to the level.
+fn gathered(level: u32, x: u32, y: u32, channel: u32) -> [f32; 4] {
+    footprint(level, [x, y], [0, 0], |column, row| {
+        clamped(level, column, row, channel)
+    })
 }
 
 /// The value of texel (x, y) of face `face` of level `level` of the cube:
@@ -901,6 +926,202 @@ fn compares_and_gathers() {
     );
     assert_eq!(output.samplers, [POINT, POINT]);
     assert_eq!(output.finished.comparisons, 1);
+}
+
+/// The words of the immediate sampler the title's meshlet culling
+/// (`CS_BatchCullMeshlets` and its kin) gathers its depth pyramid through:
+/// linear filters and levels, levels 0 to 12, the border on every axis,
+/// transparent black.
+const CULLING: [u32; 4] = [0x1B6, 0x00C0_0000, 0x1850_0000, 0];
+
+/// The words of an immediate sampler that wraps across, mirrors down and
+/// clamps in depth.
+const WRAPPED: [u32; 4] = [0x3088, 0x00F0_0000, 0x0450_0000, 0];
+
+/// The words of an immediate sampler that mirrors once across, takes the
+/// border down, clamps in depth, and whose border is opaque white.
+const ONCE: [u32; 4] = [0x30B3, 0x00F0_0000, 0x0450_0000, 0x8000_0000];
+
+/// The texel a wrap gives of texel `at` of a level `side` wide.
+fn wrap(at: i64, side: i64) -> i64 {
+    at.rem_euclid(side)
+}
+
+/// The texel a mirror gives of texel `at` of a level `side` wide.
+fn mirror(at: i64, side: i64) -> i64 {
+    let turn = at.rem_euclid(2 * side);
+    if turn < side {
+        turn
+    } else {
+        2 * side - 1 - turn
+    }
+}
+
+/// The texel a mirror once gives of texel `at` of a level `side` wide.
+fn mirror_once(at: i64, side: i64) -> i64 {
+    let turned = if at < 0 { -at - 1 } else { at };
+    turned.min(side - 1)
+}
+
+/// The words of a program gathering, at the corners before each lane's
+/// texel of level 0, channel 0 at level 1 into the stored block and
+/// channel 1 at level `moved_level`, moved by the offset word `offset`,
+/// into the second block, both through `first`; and with `second`,
+/// channel 2 at level 1 into the third block through it.
+fn edge_gathers(
+    first: [u32; 4],
+    (offset, moved_level): (u32, u32),
+    second: Option<[u32; 4]>,
+) -> Vec<u32> {
+    let mut body = [
+        loaded(1),
+        immediate(FIRST_SAMPLER, first),
+        corner(AT + 4, X, SIDE),
+        corner(AT + 5, Y, SIDE),
+        vec![vop1("v_mov_b32", AT + 6, INLINE_ONE)],
+        set(AT + 8, offset),
+        vec![
+            vop1("v_mov_b32", AT + 9, vgpr(AT + 4)),
+            vop1("v_mov_b32", AT + 10, vgpr(AT + 5)),
+        ],
+        set(AT + 11, small(moved_level).to_bits()),
+        sample(
+            "image_gather4_l",
+            [STORED, AT + 4, 0, FIRST_SAMPLER],
+            [FLAT, 0x1],
+            (false, false),
+        ),
+        sample(
+            "image_gather4_l_o",
+            [SECOND, AT + 8, 0, FIRST_SAMPLER],
+            [FLAT, 0x2],
+            (false, false),
+        ),
+    ]
+    .concat();
+    if let Some(words) = second {
+        body.extend(immediate(SECOND_SAMPLER, words));
+        body.extend(sample(
+            "image_gather4_l",
+            [THIRD, AT + 4, 0, SECOND_SAMPLER],
+            [FLAT, 0x4],
+            (false, false),
+        ));
+    }
+    body
+}
+
+/// Gathers at a level by hand through the immediate sampler of the
+/// title's meshlet culling: at the corners before the texels of level 0,
+/// at level 1 and, moved two texels on each axis, at level 0, each texel
+/// past the level's edge gives the border's 0 as the console's sampler
+/// gives it, every other its texel, on WARP and on the card. The culling
+/// keeps a meshlet whose block of the pyramid runs past the screen's edge
+/// so; clamped into the level, the block read the edge's depths there, as
+/// it still does with `RAVANA_GATHER_EDGES` at 0.
+#[test]
+fn level_gathers_read_the_border_past_the_edges() {
+    let levels = levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::Rgba32Float,
+        [SIDE, 1],
+        TextureView::Single,
+        &levels,
+    )];
+    let body = edge_gathers(CULLING, (0x202, 0), None);
+    let output = check(
+        &body,
+        (&[(ResourceKind::Srv, 0, 0)], &views),
+        &[],
+        (&flat_lanes(), &[STORED, SECOND]),
+        |[_, x, y, _]| {
+            let mut stored = bits(footprint(1, [x, y], [0, 0], |column, row| {
+                bordered(1, column, row, 0)
+            }));
+            stored.extend(bits(footprint(0, [x, y], [2, 2], |column, row| {
+                bordered(0, column, row, 1)
+            })));
+            stored
+        },
+    );
+    assert_eq!(output.samplers, [CULLING]);
+    let stored = [STORED, SECOND];
+    let native = sampling_program(
+        &lane_program(&body, &stored, None),
+        &[(ResourceKind::Srv, 0, 0)],
+    );
+    let clamping = validated_with(
+        &native,
+        HostFacts::default(),
+        LowerSwitches {
+            gather_edges: false,
+            ..LowerSwitches::default()
+        },
+    );
+    let lanes = flat_lanes();
+    for mut gpu in gpus() {
+        let ran = lanes_ran_sampling(
+            &mut gpu,
+            &clamping,
+            &USER_DATA,
+            (&lanes, stored.len()),
+            (&views, &[]),
+        );
+        for (got, &[_, x, y, _]) in ran.iter().zip(&lanes) {
+            let mut kept = bits(gathered(1, x, y, 0));
+            kept.extend(bits(footprint(0, [x, y], [2, 2], |column, row| {
+                clamped(0, column, row, 1)
+            })));
+            assert_eq!(got.as_slice(), kept.as_slice(), "clamped at ({x}, {y})");
+        }
+    }
+}
+
+/// Gathers at a level by hand past the level's edges through immediate
+/// samplers that wrap across and mirror down, at level 1 and moved two
+/// texels on each axis, and that mirror once across and take an opaque
+/// white border down, on WARP and on the card.
+#[test]
+fn level_gathers_address_past_the_edges() {
+    let levels = levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::Rgba32Float,
+        [SIDE, 1],
+        TextureView::Single,
+        &levels,
+    )];
+    let side = i64::from(SIDE >> 1);
+    let at = |column: i64, row: i64, channel: u32| {
+        texel(
+            1,
+            u32::try_from(column).unwrap(),
+            u32::try_from(row).unwrap(),
+            channel,
+        )
+    };
+    let body = edge_gathers(WRAPPED, (0x202, 1), Some(ONCE));
+    check(
+        &body,
+        (&[(ResourceKind::Srv, 0, 0)], &views),
+        &[],
+        (&flat_lanes(), &[STORED, SECOND, THIRD]),
+        |[_, x, y, _]| {
+            let wrapped =
+                |channel| move |column, row| at(wrap(column, side), mirror(row, side), channel);
+            let mut stored = bits(footprint(1, [x, y], [0, 0], wrapped(0)));
+            stored.extend(bits(footprint(1, [x, y], [2, 2], wrapped(1))));
+            stored.extend(bits(footprint(1, [x, y], [0, 0], |column, row| {
+                if (0..side).contains(&row) {
+                    at(mirror_once(column, side), row, 2)
+                } else {
+                    1.0
+                }
+            })));
+            stored
+        },
+    );
 }
 
 /// Samples of a cube at a texel of each face, at level 0 and along face

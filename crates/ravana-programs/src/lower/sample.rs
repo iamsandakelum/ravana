@@ -73,8 +73,29 @@ const VOLUME: u32 = 4;
 /// magnification linear, the levels' either way.
 const LINEAR_FILTERS: [u32; 2] = [0x14, 0x15];
 
+/// The host's address mode that wraps.
+const WRAP: u32 = 1;
+
+/// The host's address mode that mirrors.
+const MIRROR: u32 = 2;
+
 /// The host's address mode that clamps to the edge.
 const CLAMP: u32 = 3;
+
+/// The host's address mode that reads the border colour past the edge.
+const BORDER: u32 = 4;
+
+/// The host's address mode that mirrors once, then clamps.
+const MIRROR_ONCE: u32 = 5;
+
+/// The host's border colour that is opaque black.
+const OPAQUE_BLACK: u32 = 1;
+
+/// The host's border colour that is opaque white.
+const OPAQUE_WHITE: u32 = 2;
+
+/// The channel of alpha.
+const ALPHA: u32 = 3;
 
 /// The texture kind codes of 1D and 2D arrays.
 const ARRAYS: [u32; 2] = [6, 7];
@@ -621,17 +642,22 @@ impl Attempt<'_> {
         if !self.switches.filter_3d || shape.kind != VOLUME {
             return false;
         }
+        self.immediate_static().is_some_and(|sampler| {
+            LINEAR_FILTERS.contains(&sampler.filter) && sampler.address == [CLAMP; 3]
+        })
+    }
+
+    /// The static sampler of the one immediate sampler the instruction
+    /// being lowered samples through; none for a sampler from a heap or
+    /// immediate samplers flow chooses among.
+    fn immediate_static(&self) -> Option<StaticSampler> {
         let Some(Source::Constant(words)) = self.descriptor(Role::Sampler) else {
-            return false;
+            return None;
         };
-        let Some(words) = words
+        let words = words
             .get(..4)
-            .and_then(|words| <[u32; 4]>::try_from(words).ok())
-        else {
-            return false;
-        };
-        let sampler = StaticSampler::decode(words, false);
-        LINEAR_FILTERS.contains(&sampler.filter) && sampler.address == [CLAMP; 3]
+            .and_then(|words| <[u32; 4]>::try_from(words).ok())?;
+        Some(StaticSampler::decode(words, false))
     }
 
     /// The four channels of the volume `texture` at `coordinates` filtered
@@ -996,9 +1022,15 @@ impl Attempt<'_> {
     /// Channel `channel` of the four texels of the 2D texture of `inputs` a
     /// bilinear filter would blend at level `level`, at least 0 and rounded
     /// to the nearest even, loaded from that level: the lower and upper
-    /// texel on each axis, offset and clamped to the level, in the order
-    /// (lower x, upper y), (upper x, upper y), (upper x, lower y) and
-    /// (lower x, lower y). The edges clamp whatever the sampler says.
+    /// texel on each axis, offset, in the order (lower x, upper y), (upper
+    /// x, upper y), (upper x, lower y) and (lower x, lower y). Each axis
+    /// takes the texels past the level's edges as the address mode of the
+    /// immediate sampler the gather goes through says, as the console's
+    /// sampler takes them: wrapped, mirrored, mirrored once or clamped, a
+    /// texel past an edge of an axis that takes the border giving the
+    /// border colour's channel. With `RAVANA_GATHER_EDGES` at 0, or
+    /// through a sampler from a heap or one flow chooses, every axis
+    /// clamps to the edge.
     fn gathered_by_hand(
         &mut self,
         inputs: Inputs,
@@ -1013,12 +1045,20 @@ impl Attempt<'_> {
             .out
             .module
             .cast(self.current, Cast::FpToUi, level, types.int);
+        let sampler = if self.switches.gather_edges {
+            self.immediate_static()
+        } else {
+            None
+        };
+        let modes = sampler.map_or([CLAMP; 2], |sampler| {
+            [sampler.address[0], sampler.address[1]]
+        });
         let [texture, _] = inputs.handles;
         let size = self.size_of(texture, level);
         let half = self.float_constant(HALF);
         let one = self.int(1);
-        let mut bounds = [[one; 2]; 2];
-        for (axis, bound) in (0..2).zip(bounds.iter_mut()) {
+        let mut bounds = [[(one, None); 2]; 2];
+        for ((axis, bound), mode) in (0..2).zip(bounds.iter_mut()).zip(modes) {
             let extent = self.out.module.extract(self.current, size, axis);
             let scale = self
                 .out
@@ -1037,10 +1077,12 @@ impl Attempt<'_> {
                 lower = self.binary(Binary::Add, lower, offset);
             }
             let upper = self.binary(Binary::Add, lower, one);
-            let last = self.binary(Binary::Sub, extent, one);
-            *bound = [lower, upper].map(|texel| self.within(texel, last));
+            *bound = [lower, upper].map(|texel| self.addressed(texel, extent, mode));
         }
         let [[lower_x, upper_x], [lower_y, upper_y]] = bounds;
+        let border = sampler.map_or(nothing, |sampler| {
+            self.border_channel(sampler.border, channel)
+        });
         let undefined = self.out.module.undef(types.int);
         [
             (lower_x, upper_y),
@@ -1048,11 +1090,77 @@ impl Attempt<'_> {
             (upper_x, lower_y),
             (lower_x, lower_y),
         ]
-        .map(|(x, y)| {
+        .map(|((x, past_x), (y, past_y))| {
             let texel = self.texture_load(texture, level, [x, y, undefined]);
-            self.out.module.extract(self.current, texel, channel)
+            let value = self.out.module.extract(self.current, texel, channel);
+            let past = match (past_x, past_y) {
+                (Some(across), Some(down)) => Some(self.binary(Binary::Or, across, down)),
+                (Some(past), None) | (None, Some(past)) => Some(past),
+                (None, None) => None,
+            };
+            past.map_or(value, |past| self.select(past, border, value))
         })
         .to_vec()
+    }
+
+    /// The texel an axis of the host's address mode `mode` reads for the
+    /// signed `texel` of a level `extent` texels long, and, for the mode
+    /// that takes the border, whether `texel` lies past the level's edges:
+    /// wrapped or mirrored into the level, a level of no texels taken as
+    /// one long; mirrored once about the level's start and kept within it;
+    /// or kept within it.
+    fn addressed(
+        &mut self,
+        texel: dxil::Value,
+        extent: dxil::Value,
+        mode: u32,
+    ) -> (dxil::Value, Option<dxil::Value>) {
+        let zero = self.int(0);
+        let one = self.int(1);
+        let last = self.binary(Binary::Sub, extent, one);
+        match mode {
+            WRAP | MIRROR => {
+                let empty = self.compare(Predicate::Eq, extent, zero);
+                let side = self.select(empty, one, extent);
+                let period = if mode == WRAP {
+                    side
+                } else {
+                    self.binary(Binary::Add, side, side)
+                };
+                let rest = self.binary(Binary::SRem, texel, period);
+                let below = self.compare(Predicate::SLt, rest, zero);
+                let raised = self.binary(Binary::Add, rest, period);
+                let turn = self.select(below, raised, rest);
+                if mode == WRAP {
+                    return (turn, None);
+                }
+                let back = self.compare(Predicate::SGe, turn, side);
+                let end = self.binary(Binary::Sub, period, one);
+                let mirrored = self.binary(Binary::Sub, end, turn);
+                (self.select(back, mirrored, turn), None)
+            }
+            MIRROR_ONCE => {
+                let below = self.compare(Predicate::SLt, texel, zero);
+                let every = self.int(u32::MAX);
+                let turned = self.binary(Binary::Xor, texel, every);
+                let turned = self.select(below, turned, texel);
+                (self.within(turned, last), None)
+            }
+            BORDER => {
+                let below = self.compare(Predicate::SLt, texel, zero);
+                let above = self.compare(Predicate::SGt, texel, last);
+                let past = self.binary(Binary::Or, below, above);
+                (self.within(texel, last), Some(past))
+            }
+            _ => (self.within(texel, last), None),
+        }
+    }
+
+    /// Channel `channel` of the host's border colour `colour`: 1 in every
+    /// channel of opaque white and in alpha of opaque black, else 0.
+    fn border_channel(&mut self, colour: u32, channel: u32) -> dxil::Value {
+        let lit = colour == OPAQUE_WHITE || (colour == OPAQUE_BLACK && channel == ALPHA);
+        self.float_constant(if lit { ONE } else { 0 })
     }
 
     /// The signed `texel` kept within 0 and `last`.
