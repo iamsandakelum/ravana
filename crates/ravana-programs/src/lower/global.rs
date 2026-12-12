@@ -450,6 +450,29 @@ impl Attempt<'_> {
         self.dwords_at(address, 0, count)
     }
 
+    /// The `count` dwords from `byte` on of the constant buffer of title
+    /// memory at `[low, high]` of `bytes` bytes, as
+    /// [`Attempt::listed_constant`] gives it, through the memory directory,
+    /// each dword at or past its bytes 0, as the console reads past a
+    /// buffer's records.
+    pub(super) fn constant_by_address(
+        &mut self,
+        [low, high, bytes]: [dxil::Value; 3],
+        byte: dxil::Value,
+        count: u8,
+    ) -> Vec<dxil::Value> {
+        let words = self.title_dwords([low, high], byte, count);
+        let zero = self.int(0);
+        let mut bounded = Vec::with_capacity(words.len());
+        for (word, dword) in words.into_iter().zip(0_u32..) {
+            let skip = self.int(4 * dword);
+            let at = self.binary(Binary::Add, byte, skip);
+            let inside = self.compare(Predicate::ULt, at, bytes);
+            bounded.push(self.select(inside, word, zero));
+        }
+        bounded
+    }
+
     /// The 64-bit address `[low, high]` plus the dword `added`, unsigned.
     fn address_plus(
         &mut self,

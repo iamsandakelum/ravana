@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use ravana_core::switches::Flag;
 use ravana_core::switches::Rule;
+use ravana_programs::emit::binding::LISTED_BY_ADDRESS;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW,
     D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -50,7 +51,7 @@ use super::fold;
 use super::heap_pass;
 use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::lists::{Had, Moves, RecordsKey, Stood};
-use super::plan::DESCRIPTOR_DWORDS;
+use super::plan::{DESCRIPTOR_DWORDS, SlotPlan};
 use super::primitive::{Element, Expansion};
 use super::runs::{OpenRun, Way};
 use super::seen::Lasts;
@@ -100,6 +101,10 @@ thread_local! {
     /// The keys of the records of the table list being made on this thread,
     /// kept for the next.
     static LIST_KEYS: std::cell::Cell<Vec<u64>> = const { std::cell::Cell::new(Vec::new()) };
+    /// The constant buffers, address and bytes, by entry number, the list
+    /// a list on this thread makes gives by address, kept for the next.
+    static BY_ADDRESS_GIVEN: std::cell::Cell<Vec<(u32, (u64, u64))>> =
+        const { std::cell::Cell::new(Vec::new()) };
 
     /// The keys of the records of a table looked up by them on this thread,
     /// kept for the next.
@@ -109,6 +114,72 @@ thread_local! {
 /// Whether a table's list found by its records that differed from the one
 /// made for it again was said.
 static BY_RECORDS_DIFFERED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The key of the record at title handle `found` and the constant buffer,
+/// address and bytes, a list gives by address for it: a constant view's
+/// whose bytes the fed heap holds ([`super::lists::fed`]), which the feed
+/// keeps up to date on the card; none for another view, constants
+/// elsewhere, no record or a slot past the heap.
+fn constant_given(found: Option<usize>) -> Option<(u64, (u64, u64))> {
+    let handle = found?;
+    let read = unsafe { record::read(handle, VIEW_TAG) };
+    let constant = if super::tables::records_once() {
+        read.and_then(|(i, g)| record::named_constant(i, g))
+    } else {
+        unsafe { constant_view(handle) }
+    };
+    let (address, size) = constant?;
+    let bytes = u64::from(size);
+    super::lists::fed(address, bytes).then(|| {
+        let key = read.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+        (key, (address, bytes))
+    })
+}
+
+/// The key of the record at title handle `found` where `plan`'s list gives
+/// its descriptor `number` by address, the constant buffer put in `given`
+/// by number ([`constant_given`]); none where it is given another way.
+fn given_entry(
+    (plan, number): (&SlotPlan, u32),
+    found: Option<usize>,
+    given: &mut Vec<(u32, (u64, u64))>,
+) -> Option<u64> {
+    if !plan.by_address(number) {
+        return None;
+    }
+    let (key, constant) = constant_given(found)?;
+    given.push((number, constant));
+    Some(key)
+}
+
+/// Puts after a list's `words` the three words of each constant buffer
+/// `given` by entry number, its address low and high and its bytes, and
+/// makes the entry's word name them from its own place with
+/// [`LISTED_BY_ADDRESS`], each buffer of title memory noted in `listed` for
+/// the call's readying. None where the words would pass what a word names.
+fn given_by_address(
+    words: &mut Vec<u32>,
+    given: &[(u32, (u64, u64))],
+    listed: &mut super::lists::Listed,
+) -> Option<()> {
+    for &(number, (address, bytes)) in given {
+        if !address::fed_placed(address, bytes) {
+            listed.note_by_address(address, bytes);
+        }
+        let beside = u32::try_from(words.len()).ok()?;
+        let reach = beside.checked_sub(number)?;
+        if reach & LISTED_BY_ADDRESS != 0 {
+            return None;
+        }
+        *words.get_mut(usize::try_from(number).ok()?)? = LISTED_BY_ADDRESS | reach;
+        words.extend([
+            u32::try_from(address & 0xFFFF_FFFF).ok()?,
+            u32::try_from(address >> 32).ok()?,
+            u32::try_from(bytes).unwrap_or(u32::MAX),
+        ]);
+    }
+    Some(())
+}
 
 /// A table's list just made: its words, the keys of its records where a
 /// table of the same records elsewhere may name them, and whether a staged
@@ -804,6 +875,10 @@ impl CardHeaps<'_> {
             };
             let place = usize::try_from(number).unwrap_or(usize::MAX);
             let word = words.get(place).copied();
+            if word.is_some_and(|word| word & LISTED_BY_ADDRESS != 0) {
+                unsafe { views::slot(self.list.number(), handle) };
+                continue;
+            }
             if word == Some(slot) {
                 readied_by_list(|| rebuild_slot(self.host, pc, heap, slot, true));
             }
@@ -887,7 +962,6 @@ impl CardHeaps<'_> {
         let region = pc.staged();
         let answers = table::answers();
         let frame = crate::queue::presents();
-        let host = self.host;
         let mut words = LIST_WORDS.take();
         words.clear();
         words.reserve(usize::try_from(table.count).ok()?);
@@ -895,9 +969,17 @@ impl CardHeaps<'_> {
         keys.clear();
         let mut anywhere = keep && inside == table.count;
         let mut textures = false;
+        let mut given = BY_ADDRESS_GIVEN.take();
+        given.clear();
         for number in 0..table.count {
             let title_slot = first_title + number;
-            let Some(handle) = heap.handle(title_slot).filter(|_| number < inside) else {
+            let found = heap.handle(title_slot).filter(|_| number < inside);
+            if let Some(key) = given_entry((table.plan, number), found, &mut given) {
+                keys.push(key);
+                words.push(LISTED_BY_ADDRESS);
+                continue;
+            }
+            let Some(handle) = found else {
                 words.push(null);
                 continue;
             };
@@ -934,18 +1016,10 @@ impl CardHeaps<'_> {
                     .map(|slot| (slot, false))
             } else {
                 region.and_then(|region| {
-                    region.take_shown(
-                        key,
-                        (&mut self.list.live, frame, answers, 0),
-                        |held, made_at, span| staged::stands(held, made_at, answers, span),
-                        |slot| {
-                            let (kept, shown) =
-                                make_slot_staged(host, pc, heap, (title_slot, slot));
-                            let view =
-                                read.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
-                            let span = memory_span(view.as_ref());
-                            Some((shown, kept, span, view))
-                        },
+                    self.staged_shown(
+                        (pc, heap, region),
+                        (key, frame, answers),
+                        (title_slot, read),
                     )
                 })
             };
@@ -973,6 +1047,7 @@ impl CardHeaps<'_> {
             };
             words.push(slot);
         }
+        given_by_address(&mut words, &given, &mut self.list.listed)?;
         let made = MadeList {
             words: Arc::from(words.as_slice()),
             keys: anywhere.then(|| Box::from(keys.as_slice())),
@@ -980,6 +1055,7 @@ impl CardHeaps<'_> {
         };
         LIST_WORDS.set(words);
         LIST_KEYS.set(keys);
+        BY_ADDRESS_GIVEN.set(given);
         Some(made)
     }
 
@@ -1194,6 +1270,31 @@ impl CardHeaps<'_> {
             made: true,
             by_records: false,
         }
+    }
+
+    /// The staged slot of `region` of `pc` for the record `read` of key
+    /// `key` at title slot `title_slot` of `heap`, made there from the slot
+    /// where none stands at `frame` with the answers at `answers`, and
+    /// whether it shows a texture's copy or a registry texture; none where
+    /// no slot of the region is free or the view cannot be kept.
+    fn staged_shown(
+        &mut self,
+        (pc, heap, region): (&PcHeap, &DescriptorHeap, &staged::Region),
+        (key, frame, answers): (u64, u64, u64),
+        (title_slot, read): (u32, Option<(u32, u32)>),
+    ) -> Option<(u32, bool)> {
+        let host = self.host;
+        region.take_shown(
+            key,
+            (&mut self.list.live, frame, answers, 0),
+            |held, made_at, span| staged::stands(held, made_at, answers, span),
+            |slot| {
+                let (kept, shown) = make_slot_staged(host, pc, heap, (title_slot, slot));
+                let view = read.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
+                let span = memory_span(view.as_ref());
+                Some((shown, kept, span, view))
+            },
+        )
     }
 
     /// The staged slot for the constant view `view` (address and size) of
@@ -1597,10 +1698,14 @@ impl Heaps for CardHeaps<'_> {
             };
             return Some((0..table.count).map(in_place).collect());
         }
+        let given = table
+            .plan
+            .by_address_mask()
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let key = FreshKey {
             handle: table.handle,
             count: table.count,
-            hash: unsafe { records_hash_at(start, inside) },
+            hash: unsafe { records_hash_at(start, inside) } ^ given,
             written: self.list.scratch.written(),
         };
         let had = self.had_list((pc, heap), table, (first_title, inside, null), key)?;
@@ -1689,7 +1794,12 @@ impl Heaps for CardHeaps<'_> {
 
     fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready> {
         let pc = self.view_heap()?.0.made_card_side()?;
-        address::ready(self.host, self.list, &pc, inputs)
+        let ranges = self.list.listed.take_by_address();
+        let inputs = ReadyInputs {
+            ranges: &ranges,
+            ..*inputs
+        };
+        address::ready(self.host, self.list, &pc, &inputs)
     }
 
     fn zeros(&mut self) -> Option<u64> {

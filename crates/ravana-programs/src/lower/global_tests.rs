@@ -13,16 +13,20 @@
 //! table entry picked at run time holds, read only as numbers, reads the
 //! title's own dwords at the table's title address. A float maximum
 //! or minimum puts in what the console's pick gives, NaNs and signed zeros
-//! as the console orders them, alone or with every lane on one dword.
+//! as the console orders them, alone or with every lane on one dword. A
+//! constant buffer a table's list gives by address is read through the
+//! directory, scalar and per lane, zeros past its bytes, and one its list
+//! gives by its view's slot through that view.
 
 use ravana_d3d::BufferView;
 
 use super::card::{
     DESCRIPTOR, HeapView, Held, LANES, LOADED, Reached, STORED, UAV_VIEW, gpus, group_ran_reaching,
-    lane_program, lanes_ran_reaching, parameter, table_program, validated_with, viewing,
+    lane_program, lanes_ran_listed_reaching, lanes_ran_reaching, parameter, table_program,
+    validated_with, viewing,
 };
 use super::options::{HostFacts, LowerSwitches};
-use crate::emit::binding::{HostWord, WordKind};
+use crate::emit::binding::{HostWord, LISTED_BY_ADDRESS, LISTS_SLOT, WordKind};
 use crate::encode::{
     LITERAL, code, int, mubuf, smem, smem_offset, sop1, sop2, sopp, vgpr, vop1, vop2,
 };
@@ -49,6 +53,9 @@ const NULL: u32 = 125;
 
 /// The fault list's dwords.
 const FAULTS: usize = 4096;
+
+/// What a case expects a load to read at a byte.
+type Expected<'a> = &'a dyn Fn(u32) -> u32;
 
 /// The global instruction `name` at the address in VGPRs `address` and the
 /// next, writing `vdst`, storing `data`, returning the old value where
@@ -656,6 +663,115 @@ fn descriptor_dwords_read_from_the_titles_heap() {
                     got.as_slice(),
                     expected.as_slice(),
                     "lane {lane}, byte {skip}"
+                );
+            }
+        }
+    }
+}
+
+/// A constant buffer at a table's first entry, as the host lists it with
+/// constants by address. Given by address, its word names the three dwords
+/// after it, the buffer at page 1's byte 0x20 of 48 bytes: a scalar load of
+/// four dwords at byte 0x14 and a buffer load of two at the byte each lane
+/// computes read the title memory there through the directory, as page 1's
+/// copy holds it from its byte 0x100, the dwords at or past the buffer's
+/// 48 bytes zeros. Given by its view's slot instead, the same loads read
+/// that view. The program reads the lists and the directory and no table
+/// word.
+#[test]
+fn constants_a_list_gives_are_read_by_address_or_through_their_view() {
+    let [null, first, second] = copies();
+    let constants: Vec<u32> = (0..64).map(|dword| 0xC0B0_0000 | dword).collect();
+    let mut views: Vec<HeapView<'_>> = [(BASE, &null), (BASE + 1, &first), (BASE + 2, &second)]
+        .map(|(slot, dwords)| HeapView {
+            slot,
+            writable: true,
+            held: Held::Buffer(BufferView::Raw, dwords),
+        })
+        .to_vec();
+    views.push(HeapView {
+        slot: 40,
+        writable: false,
+        held: Held::Buffer(BufferView::Constant, &constants),
+    });
+    let directory = directory();
+    let loads = 16;
+    let index = 22;
+    let [head, tail] = mubuf("buffer_load_dwordx2", STORED + 4, index, loads, int(0), 8);
+    let body = [
+        vec![sop1("s_mov_b32", 12, 6), sop1("s_mov_b32", 13, int(0))],
+        smem("s_load_dwordx4", loads, 12, 0).to_vec(),
+        smem("s_buffer_load_dwordx4", loads + 4, loads, 0x14).to_vec(),
+        (0..4)
+            .map(|dword| vop1("v_mov_b32", STORED + dword, loads + 4 + dword))
+            .collect(),
+        vec![
+            vop2("v_and_b32", index, int(15), LOADED),
+            vop2("v_lshlrev_b32", index, int(2), index),
+            head,
+            tail,
+        ],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4], None);
+    let native = table_program(&words, &[(ResourceKind::Cbv, 0, 0)], false);
+    let facts = HostFacts {
+        table_lists: true,
+        constants_by_address: true,
+        ..HostFacts::default()
+    };
+    let output = validated_with(&native, facts, LowerSwitches::default());
+    assert!(output.finished.root_srvs.contains(&LISTS_SLOT));
+    assert!(
+        !output
+            .user_data
+            .iter()
+            .any(|word| word.kind == WordKind::Table)
+    );
+    let mut user_data = vec![0; 16];
+    user_data[host_index(&output, HostWord::CopiesBase)] = BASE;
+    user_data[host_index(&output, HostWord::TableList)] = 32;
+    let given = [0, LISTED_BY_ADDRESS | 1, 0x0001_0020, 0, 48];
+    let viewed = [0, 40];
+    let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [lane * 5 + 1, lane, 0, 0]).collect();
+    let by_address = |byte: u32| {
+        if byte < 48 {
+            first[usize::try_from((0x120 + byte) / 4).unwrap()]
+        } else {
+            0
+        }
+    };
+    let through_view = |byte: u32| constants[usize::try_from(byte / 4).unwrap()];
+    let cases: [(&[u32], Expected<'_>); 2] = [(&given, &by_address), (&viewed, &through_view)];
+    for mut gpu in gpus() {
+        for &(lists, read) in &cases {
+            let reached = Reached {
+                directory: &directory,
+                faults: FAULTS,
+            };
+            let ran = lanes_ran_listed_reaching(
+                &mut gpu,
+                &output,
+                &user_data,
+                (&lanes, 2),
+                (&views, lists, reached),
+            );
+            for (got, lane) in ran.iter().zip(&lanes) {
+                let byte = (lane[0] & 15) * 4 + 8;
+                let wanted = [
+                    read(0x14),
+                    read(0x18),
+                    read(0x1C),
+                    read(0x20),
+                    read(byte),
+                    read(byte + 4),
+                    0,
+                    0,
+                ];
+                assert_eq!(
+                    got.as_slice(),
+                    wanted.as_slice(),
+                    "lists {lists:?}, lane {lane:?}"
                 );
             }
         }

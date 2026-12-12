@@ -17,10 +17,15 @@
 //! `RAVANA_DIRECTORY_ON_CARD=0`, and the processor reads a copy of its
 //! own, as reading the card's memory back crosses the bus too; otherwise
 //! it lives in upload memory, the PC's, which every read of a program
-//! crosses the bus for.
+//! crosses the bus for. A call whose readying asks nothing new of the
+//! directory binds what the last readying on its thread bound for the same
+//! view heap in the same frame, while no copy was numbered since, with no
+//! lock; the fed heap's whole pages, which the directory places all at once,
+//! are known placed with no lock.
 
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
@@ -110,6 +115,9 @@ pub struct ReadyInputs<'a> {
     pub constants: &'a [&'a [u32]],
     /// The title addresses of the buffer views its user words name.
     pub views: &'a [u64],
+    /// The title memory, address and bytes, of the constant buffers its
+    /// tables' lists give by address, of the lists made for the call.
+    pub ranges: &'a [(u64, u64)],
     /// How it uses title memory.
     pub used: Use,
     /// A dispatch's thread-group size; zeros for draws.
@@ -262,6 +270,19 @@ static STATE: LazyLock<Mutex<Standing>> = LazyLock::new(|| Mutex::new(Standing::
 /// Whether a state that could not be made was said.
 static REFUSED_SAID: AtomicBool = AtomicBool::new(false);
 
+/// The copies numbered so far, read with no lock.
+static NUMBERED: AtomicUsize = AtomicUsize::new(0);
+
+/// The whole pages of the fed heap's copy the directory gives places,
+/// the first and the one past the last; 0 and 0 before any.
+static FED_PAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+thread_local! {
+    /// The last readying this thread made under the lock: the view heap's
+    /// address, what it bound, the copies numbered then and the frame.
+    static QUIET: Cell<Option<(usize, Ready, usize, u64)>> = const { Cell::new(None) };
+}
+
 /// Whether a run a view heap had no room for was said.
 static NO_RUN_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -338,6 +359,7 @@ fn number(state: &mut State, copy: &Arc<Copy>) -> Option<u32> {
     let number = u32::try_from(state.numbered.len()).ok()?;
     state.numbered.push(Arc::clone(copy));
     state.numbers.insert(copy.serial(), number);
+    NUMBERED.store(state.numbered.len(), Ordering::Release);
     Some(number)
 }
 
@@ -376,6 +398,10 @@ fn map(state: &mut State, host: &Host, page: u64) -> Option<Arc<Copy>> {
             let offset = u32::try_from(whole * PAGE - start).unwrap_or(0);
             write_entry(state, whole, value, offset);
         }
+    }
+    if super::feed::is_fed(&copy) {
+        FED_PAGES[0].store(first.max(LOWEST_PAGE), Ordering::Release);
+        FED_PAGES[1].store(end.min(LAST_PAGE), Ordering::Release);
     }
     if entry(state, page) == 0
         && let Some(offset) = address
@@ -634,7 +660,8 @@ pub const fn reach_of(used: Use) -> (u64, bool) {
 /// root views and the views of user words name given places and brought
 /// up to date at submission (a constant's own page, 64 KiB from each view
 /// and as [`reach_of`] says from root views, 4 MiB from a view a program
-/// that stores by address stores to outside buffer objects), and the run
+/// that stores by address stores to outside buffer objects, and the bytes
+/// of each constant buffer the tables' lists give by address), and the run
 /// of copy views in `heap` written. What to bind; none when the state or
 /// the run cannot be had, and the call is then dropped.
 pub fn ready(
@@ -643,6 +670,14 @@ pub fn ready(
     heap: &Arc<PcHeap>,
     inputs: &ReadyInputs<'_>,
 ) -> Option<Ready> {
+    let frame = crate::queue::presents();
+    let at = Arc::as_ptr(heap).addr();
+    if quiet(inputs)
+        && let Some((seen_at, ready, numbered, seen)) = QUIET.get()
+        && (seen_at, seen, numbered) == (at, frame, NUMBERED.load(Ordering::Acquire))
+    {
+        return Some(ready);
+    }
     let mut held = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     if matches!(*held, Standing::Unmade) {
         *held = make(host).map_or(Standing::Refused, |state| Standing::Made(Box::new(state)));
@@ -677,12 +712,52 @@ pub fn ready(
             prepare(state, host, list, address, READ_REACH);
         }
     }
+    for &(address, bytes) in inputs.ranges {
+        if address >= LOWEST_PAGE * PAGE {
+            prepare(state, host, list, address, bytes);
+        }
+    }
     let slot_base = run(state, host, heap)?;
-    Some(Ready {
+    let ready = Ready {
         directory: state.directory.buffer.gpu,
         faults: state.faults.gpu,
         slot_base,
-    })
+    };
+    QUIET.set(Some((at, ready, state.numbered.len(), frame)));
+    Some(ready)
+}
+
+/// Whether readying `inputs` asks nothing of the directory: no constant
+/// buffer of the tables' lists, no view of user words, no root view of
+/// title memory, no root view to store to and no address among the root
+/// constants. Such a call binds what the last readying on its thread bound
+/// for the same view heap in the same frame, while no copy was numbered
+/// since, with no lock.
+fn quiet(inputs: &ReadyInputs<'_>) -> bool {
+    let (_, builds) = reach_of(inputs.used);
+    inputs.ranges.is_empty()
+        && inputs.views.is_empty()
+        && inputs.written.is_empty()
+        && inputs
+            .roots
+            .iter()
+            .all(|&address| address < LOWEST_PAGE * PAGE)
+        && inputs
+            .constants
+            .iter()
+            .all(|constants| constant_addresses(constants, builds).is_empty())
+}
+
+/// Whether the directory gives the `bytes` of title memory at `address`
+/// their places as whole pages of the fed heap's copy, which it places all
+/// at once, with no lock.
+pub fn fed_placed(address: u64, bytes: u64) -> bool {
+    let (first, end) = (
+        FED_PAGES[0].load(Ordering::Acquire),
+        FED_PAGES[1].load(Ordering::Acquire),
+    );
+    let last = address.saturating_add(bytes.max(1) - 1) / PAGE;
+    first <= address / PAGE && last < end
 }
 
 /// The copies numbered so far.

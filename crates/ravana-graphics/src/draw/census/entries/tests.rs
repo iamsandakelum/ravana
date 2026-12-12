@@ -126,6 +126,7 @@ fn entries_read_through_lists_are_told_by_kind() {
         entries,
         views: Vec::new(),
         descriptors: vec![(0, 0), (1, 1)],
+        by_address: false,
     };
     let table = Fresh {
         handle: first as u64,

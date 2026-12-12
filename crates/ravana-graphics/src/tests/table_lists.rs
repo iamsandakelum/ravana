@@ -20,11 +20,16 @@
 //! and compared, a difference counted and the one made again used, staged
 //! views made again for the same records alike and the list made again
 //! standing on its own views; and a table two programs read readies the
-//! entries each reads, found by its records or at its place.
+//! entries each reads, found by its records or at its place. With
+//! `RAVANA_LISTS_BY_ADDRESS`, a program translated for it is given the
+//! constant buffers of its tables by address in their lists, with no view
+//! staged for them, their memory handed to the call's readying, and its
+//! lists are kept apart from those of a program reading them through views.
 
 use std::ffi::c_void;
 use std::sync::Arc;
 
+use ravana_programs::emit::binding::LISTED_BY_ADDRESS;
 use ravana_programs::native::ResourceKind;
 use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Resource};
 use windows::core::Interface;
@@ -142,6 +147,7 @@ fn plan_of(kinds: &[ResourceKind]) -> SlotPlan {
             .collect(),
         views: Vec::new(),
         descriptors: numbers.zip(0..).collect(),
+        by_address: false,
     }
 }
 
@@ -305,6 +311,139 @@ fn lists_name_where_each_view_lies() {
     assert_eq!(same, placed);
     assert_ne!(other, placed);
     assert_eq!(other % 16, 0);
+}
+
+/// A title heap as large as the card's view heap, its table over a buffer
+/// view past the mirrored slots, two constant views and a slot with
+/// nothing, read by a program translated to read its constant buffers by
+/// address, the constants taken as the fed heap's: the buffer's word names
+/// its staged view, each constant's word carries the by-address bit and
+/// names the three words after the list, the constants' address low and
+/// high and their bytes, and the null slot is named for the slot with
+/// nothing; only the buffer's view is staged, and both constants' memory is
+/// handed to the call's readying of title memory by address. The same table
+/// read by a program reading its constants through views has a list of its
+/// own on the same list, its constants named by staged or scratch slots;
+/// and on a list of its own, with the constants not the fed heap's, the
+/// program translated for constants by address is given their views too.
+#[test]
+fn constant_buffers_are_given_by_address_in_lists() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let past = pc.sizing().mirrored + 30;
+    let null = host.views().null_slot();
+    let title = vec![0_u8; 8192 + 256];
+    let start = on_256(&title);
+    let object = buffer(start);
+    write_views(state, (object, start), [5, 6, past], [past + 1, past + 2]);
+    let kinds = [
+        ResourceKind::Srv,
+        ResourceKind::Cbv,
+        ResourceKind::Cbv,
+        ResourceKind::Srv,
+    ];
+    let by_address = SlotPlan {
+        by_address: true,
+        ..plan_of(&kinds)
+    };
+    let through_views = plan_of(&kinds);
+    let table = Fresh {
+        handle: state.handle(past).unwrap() as u64,
+        count: 4,
+        plan: &by_address,
+        selected: &[],
+        stores: false,
+    };
+    let viewed = Fresh {
+        plan: &through_views,
+        ..table
+    };
+    let region = pc.staged().unwrap();
+    let before = region.standing();
+    let mut list = HostList::fresh(host).unwrap();
+    let mut card = CardHeaps {
+        host,
+        list: &mut list,
+        title: [views.expose_provenance(), 0],
+    };
+    crate::draw::lists::FED_TESTED.set(true);
+    let named = card.list(&table).unwrap();
+    crate::draw::lists::FED_TESTED.set(false);
+    let staged = region.standing() - before;
+    let handed = card.list.listed.take_by_address();
+    let other = card.list(&viewed).unwrap();
+    assert!(list.reset().is_ok());
+    drop(list);
+    let (unfed, unhanded) = listed_alone(host, views, &table);
+    drop(pc);
+    let let_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    let low = |address: u64| u32::try_from(address & 0xFFFF_FFFF).unwrap();
+    let high = |address: u64| u32::try_from(address >> 32).unwrap();
+    assert_eq!(named.len(), 4 + 6);
+    assert_eq!(
+        (named[1], named[2], named[3]),
+        (LISTED_BY_ADDRESS | 3, LISTED_BY_ADDRESS | 5, null)
+    );
+    assert_eq!(
+        named[4..],
+        [
+            low(start),
+            high(start),
+            256,
+            low(start + 16),
+            high(start + 16),
+            256
+        ]
+    );
+    assert_eq!(staged, 1);
+    assert_eq!(handed, [(start, 256), (start + 16, 256)]);
+    assert_eq!(other.len(), 4);
+    assert_eq!(other[0], named[0]);
+    assert!(
+        other[1..3]
+            .iter()
+            .all(|&word| word & LISTED_BY_ADDRESS == 0 && word != null)
+    );
+    let viewed_words = |words: &[u32]| {
+        words
+            .iter()
+            .all(|&word| word & LISTED_BY_ADDRESS == 0 && word != null)
+    };
+    assert_eq!(unfed.len(), 4);
+    assert!(viewed_words(&unfed[1..3]));
+    assert_eq!(unhanded, [] as [(u64, u64); 0]);
+}
+
+/// The list of `table` in the title heap `views` a list of its own on
+/// `host` makes, and the constant buffers it hands to the call's readying
+/// of title memory by address.
+fn listed_alone(
+    host: &'static Host,
+    views: *mut c_void,
+    table: &Fresh<'_>,
+) -> (Arc<[u32]>, Vec<(u64, u64)>) {
+    let mut list = HostList::fresh(host).unwrap();
+    let mut card = CardHeaps {
+        host,
+        list: &mut list,
+        title: [views.expose_provenance(), 0],
+    };
+    let words = card.list(table).unwrap();
+    let handed = card.list.listed.take_by_address();
+    assert!(list.reset().is_ok());
+    (words, handed)
 }
 
 /// With the check on, a list made over a staged view that stands finds it
@@ -962,6 +1101,7 @@ fn plan_reading(read: &[u32]) -> SlotPlan {
             .collect(),
         views: Vec::new(),
         descriptors: read.iter().copied().zip(0..).collect(),
+        by_address: false,
     }
 }
 

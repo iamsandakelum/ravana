@@ -86,6 +86,7 @@ fn title_memory_by_address() {
         written: &[],
         constants: &[],
         views: &[],
+        ranges: &[],
         used: Use::Reads,
         group: [0; 3],
     };
@@ -131,6 +132,68 @@ fn title_memory_by_address() {
     assert_eq!(unsafe { release(views) }, 0);
 }
 
+/// On the card: a constant buffer a table's list gives by address, 256
+/// bytes of the upload arena, is readied as a call hands it over, its page
+/// given a place and its bytes asked to be brought up to date; a call after
+/// it on the same thread in the same frame asking nothing new binds the
+/// same and asks nothing of the list.
+#[test]
+fn constant_buffers_of_lists_are_readied_and_quiet_calls_ask_nothing() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let views = view_heap(16);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(views, 0x10) };
+        assert_eq!(unsafe { release(views) }, 0);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let blocks = upload::take(BLOCK).unwrap();
+    let start = blocks.start as u64 + 0x200;
+    let mut list = HostList::fresh(host).unwrap();
+    let ranges = [(start, 256)];
+    let handed = ReadyInputs {
+        roots: &[],
+        written: &[],
+        constants: &[],
+        views: &[],
+        ranges: &ranges,
+        used: Use::Reads,
+        group: [0; 3],
+    };
+    let given = ready(host, &mut list, &card, &handed);
+    let placed = entry_at(start / PAGE).is_some_and(|(value, _)| value & !READ_ONLY != 0);
+    let refreshes = |list: &HostList| -> Vec<u64> {
+        list.steps()
+            .iter()
+            .filter_map(|step| match *step {
+                Step::Refresh { from, .. } => Some(from),
+                _ => None,
+            })
+            .collect()
+    };
+    let asked = refreshes(&list);
+    let steps = list.steps().len();
+    let quiet = ReadyInputs {
+        ranges: &[],
+        ..handed
+    };
+    let again = ready(host, &mut list, &card, &quiet);
+    let after = list.steps().len();
+    drop(list);
+    upload::give_back(blocks);
+    drop(card);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(views, 0x10) };
+    assert_eq!(unsafe { release(views) }, 0);
+    assert!(given.is_some() && placed);
+    assert!(asked.contains(&start), "{asked:x?}");
+    assert_eq!(again, given);
+    assert_eq!(after, steps);
+}
+
 /// On the card, spec 02 3.7.10: a program that stores by address, given a
 /// small title buffer as a written root view, opens it: its page's entry
 /// loses the read-only bit, and the buffer is asked to be brought up to
@@ -171,6 +234,7 @@ fn stores_open_small_buffers() {
         written: &roots,
         constants: &[],
         views: &[],
+        ranges: &[],
         used: Use::Builds,
         group: [64, 1, 1],
     };
@@ -245,6 +309,7 @@ fn the_last_page_and_unwatched_memory_have_no_place() {
         written: &[],
         constants: &[],
         views: &[],
+        ranges: &[],
         used: Use::Reads,
         group: [0; 3],
     };

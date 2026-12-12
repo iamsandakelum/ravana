@@ -233,6 +233,11 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The heap's copy once made, held for the run.
 static FED: OnceLock<Arc<Copy>> = OnceLock::new();
 
+/// Whether `copy` is the heap's copy.
+pub fn is_fed(copy: &Copy) -> bool {
+    FED.get().is_some_and(|fed| fed.serial() == copy.serial())
+}
+
 /// Whether copies wait for a submission.
 static QUEUED: AtomicBool = AtomicBool::new(false);
 

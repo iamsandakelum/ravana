@@ -89,12 +89,19 @@ impl Translator {
     }
 
     /// The translation of the container `data`, or why it is refused, and
-    /// whether it was kept before.
+    /// whether it was kept before: a program a built-in replacement is
+    /// written for reads its tables' constant buffers through views, as
+    /// the runtime translates it.
     pub(crate) fn translate(&self, data: &[u8]) -> (Result<HostProgram, String>, bool) {
+        let mut options = self.options;
+        let short = blake3::hash(data).to_hex()[..16].to_string();
+        if options.host.constants_by_address && replace::built_in_for(&options.host, &short) {
+            options.host.constants_by_address = false;
+        }
         match &self.cache {
-            Some(cache) => cache.translate(data, &self.options),
+            Some(cache) => cache.translate(data, &options),
             None => (
-                translate(data, &self.options).map_err(|error| error.to_string()),
+                translate(data, &options).map_err(|error| error.to_string()),
                 false,
             ),
         }
@@ -180,6 +187,8 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
         raw_twins,
         widest_wave: host_wave(lanes, switch("RAVANA_HOST_WAVE").as_deref()),
         table_lists: switch("RAVANA_TABLE_LISTS").as_deref() != Some("0"),
+        constants_by_address: switch("RAVANA_TABLE_LISTS").as_deref() != Some("0")
+            && switch("RAVANA_LISTS_BY_ADDRESS").as_deref() != Some("0"),
         amd,
         events: SHADER_EVENTS.on(),
     }
