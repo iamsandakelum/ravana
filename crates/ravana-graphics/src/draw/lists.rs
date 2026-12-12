@@ -16,7 +16,7 @@
 //! is made again and the two compared. With `RAVANA_THIN_COSTS=1` it also
 //! keeps the place each list was made for, by the table's records, so the
 //! parts line can count lists made again for the same records at another
-//! place. With `RAVANA_LISTS_BY_ADDRESS`, on unless 0, a program translated
+//! place. With `RAVANA_LISTS_BY_ADDRESS=1` a program translated
 //! for it reads the buffers its tables hold that its translation names,
 //! constant buffers and buffers read raw or as structures, from title
 //! memory by address where their bytes lie in the fed heap: such an entry's
@@ -63,8 +63,11 @@ static BY_RECORDS: Flag = Flag::new("RAVANA_LISTS_BY_RECORDS", Rule::OnUnlessZer
 static BY_RECORDS_CHECK: Flag = Flag::new("RAVANA_LISTS_BY_RECORDS_CHECK", Rule::OnlyIfOne);
 
 /// Whether programs read the buffers their tables' lists give from title
-/// memory by address: `RAVANA_LISTS_BY_ADDRESS`, on unless 0.
-static BY_ADDRESS: Flag = Flag::new("RAVANA_LISTS_BY_ADDRESS", Rule::OnUnlessZero);
+/// memory by address: `RAVANA_LISTS_BY_ADDRESS`, only with 1. Off by
+/// default: each buffer read so translated carries both ways of reading,
+/// and the translated programs came to nearly twice their size, so the
+/// driver built every pipeline again, slowly.
+static BY_ADDRESS: Flag = Flag::new("RAVANA_LISTS_BY_ADDRESS", Rule::OnlyIfOne);
 
 /// The most ranges of buffers given by address kept for a call's
 /// readying; past it the oldest are let go, as no stage read them.
@@ -72,7 +75,7 @@ const BY_ADDRESS_KEPT: usize = 1024;
 
 /// Whether programs are translated to read the buffers their tables'
 /// lists give from title memory by address,
-/// `RAVANA_LISTS_BY_ADDRESS`, on unless 0.
+/// `RAVANA_LISTS_BY_ADDRESS`, only with 1.
 pub fn by_address() -> bool {
     BY_ADDRESS.on()
 }
