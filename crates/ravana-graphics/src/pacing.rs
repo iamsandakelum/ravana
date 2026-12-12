@@ -190,7 +190,10 @@ fn next_tick(kind: u32) -> (u64, Duration) {
 /// before, unless `RAVANA_LATE_WAITS` is 1. A frame-origin wait that ended,
 /// or timed out with the token-on-timeout flag, begins a frame and writes
 /// its number to the token; while frame generation runs, that ends the
-/// simulation its latency markers await (`crate::upscale::markers`).
+/// simulation its latency markers await (`crate::upscale::markers`), and
+/// otherwise starts the frame's render submission for NVIDIA Reflex
+/// (`crate::reflex`). The wait itself stays the frame's pacing: Reflex's
+/// sleep, before the game's tick, never paces frames.
 ///
 /// # Safety
 ///
@@ -225,6 +228,7 @@ pub unsafe extern "system" fn wait(
             unsafe { token.write_unaligned(frame) };
         }
         crate::upscale::markers::game_submits();
+        crate::reflex::submit_begins();
     }
     result
 }

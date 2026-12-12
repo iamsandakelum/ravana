@@ -557,6 +557,9 @@ pub const GENERATION_KEEPS_WHEN_OFF: u32 = 1 << 3;
 /// `sl::ReflexMode::eLowLatency`.
 pub const REFLEX_LOW_LATENCY: u32 = 1;
 
+/// `sl::ReflexMode::eLowLatencyWithBoost`: the card's clocks held up too.
+pub const REFLEX_LOW_LATENCY_BOOST: u32 = 2;
+
 /// `sl::PCLMarker::eSimulationStart`.
 pub const SIMULATION_START: u32 = 0;
 
@@ -705,11 +708,12 @@ pub struct ReflexOptions {
 }
 
 impl ReflexOptions {
-    /// Low latency on, nothing else.
-    pub const fn low_latency() -> Self {
+    /// `mode`, [`REFLEX_LOW_LATENCY`] or [`REFLEX_LOW_LATENCY_BOOST`],
+    /// nothing else.
+    pub const fn of(mode: u32) -> Self {
         Self {
             head: Head::of(KIND_REFLEX_OPTIONS, 1),
-            mode: REFLEX_LOW_LATENCY,
+            mode,
             limit_us: 0,
             tune_by_markers: false,
             key: 0,

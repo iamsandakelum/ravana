@@ -337,6 +337,15 @@ pub(super) const fn card_state() -> Reading {
     }
 }
 
+/// NVIDIA Reflex at low latency with the boost, its sleep 0.4 ms on
+/// average over the last second.
+pub(super) const fn reflex() -> crate::reflex::Shown {
+    crate::reflex::Shown {
+        standing: crate::reflex::Standing::LowLatency,
+        sleep_ms: Some(0.4),
+    }
+}
+
 /// The display the reference laptop's frames go to: its own panel, frames
 /// straight out to it.
 pub(super) fn screen() -> Screen {
@@ -391,7 +400,8 @@ pub(super) fn full(output: Output) -> Panel {
 
 /// What a run applied: a DualSense over Bluetooth, ray tracing off with
 /// the structures and reflections lowered and the global illumination
-/// kept, and the fill light at Ravana's default share.
+/// kept, the fill light at Ravana's default share, and NVIDIA Reflex at
+/// low latency with the boost.
 pub(super) const fn applied() -> Applied {
     Applied {
         pad: Some((Pad::DualSense, true)),
@@ -401,6 +411,7 @@ pub(super) const fn applied() -> Applied {
             reflections: true,
         }),
         fill: Amount::Estimate(0.8),
+        reflex: Some(crate::reflex::Standing::LowLatency),
     }
 }
 
@@ -482,6 +493,7 @@ pub(super) fn more_beside(beside: &[String]) -> Panel {
         screen: Some(screen()),
         output: Some((2_560, 1_600)),
         card_state: Some(card_state()),
+        reflex: Some(reflex()),
     };
     extended::panel(&figures, beside)
 }

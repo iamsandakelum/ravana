@@ -27,6 +27,7 @@ game's own code on your PC.
 <img alt="DLSS 4.5 Super Resolution and DLAA" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DLSS Frame Generation, 2x on RTX 40 and up to 6x on RTX 50" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="NVIDIA Image Scaling" src="https://img.shields.io/badge/NVIDIA%20Image%20Scaling-sharpening-2EA043?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="NVIDIA Reflex, low latency with boost" src="https://img.shields.io/badge/NVIDIA%20Reflex-low%20latency%20%2B%20boost-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DXR ray tracing on the RT cores" src="https://img.shields.io/badge/DXR%20ray%20tracing-RT%20cores-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-2EA043?style=flat-square">
 <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-2EA043?style=flat-square&logo=xbox&logoColor=white">
@@ -42,7 +43,6 @@ game's own code on your PC.
 <img alt="AMD FSR upscaling and frame generation, in testing" src="https://img.shields.io/badge/AMD%20FSR-in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
 <img alt="AMD Radeon Anti-Lag 2, in testing" src="https://img.shields.io/badge/AMD%20Radeon%20Anti--Lag%202-in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
 <img alt="AMD Ryzen X3D, fast-core threads on the cache die, in testing" src="https://img.shields.io/badge/Ryzen%20X3D-cache%20die%20threads%20%C2%B7%20in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
-<img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="Native DualSense, DualSense Edge and DualShock 4 over USB and Bluetooth, in testing" src="https://img.shields.io/badge/DualSense%20%C2%B7%20DualSense%20Edge%20%C2%B7%20DualShock%204-native%20HID%20%C2%B7%20USB%20%26%20Bluetooth%20%C2%B7%20in%20testing-0070D1?style=flat-square&logo=playstation&logoColor=white">
 <img alt="DualSense rumble, lightbar and adaptive triggers, in testing" src="https://img.shields.io/badge/DualSense-rumble%20%C2%B7%20lightbar%20%C2%B7%20adaptive%20triggers%20%C2%B7%20in%20testing-0070D1?style=flat-square&logo=playstation&logoColor=white">
 
@@ -367,7 +367,7 @@ The run panel shows the frame rate, memory, pipelines, streaming and start-up ev
 |---|---|
 | <kbd>F1</kbd> | Frame counter. While frame generation runs, it also shows the displayed frame rate. |
 | <kbd>F2</kbd> | Full panel: frame rate and what limits it, picture settings, GPU, memory, CPU and history graphs |
-| <kbd>F3</kbd> | Extended figures: frame-time breakdown, GPU clock, temperature and power (NVIDIA only), VRAM use, submission thread, uploads, draws and ray-tracing work |
+| <kbd>F3</kbd> | Extended figures: frame-time breakdown, GPU clock, NVIDIA Reflex, temperature and power (NVIDIA only), VRAM use, submission thread, uploads, draws and ray-tracing work |
 | <kbd>F4</kbd> | Settings menu. On a controller, press View and Menu together. |
 | <kbd>F7</kbd> | First-person view on or off, with `set RAVANA_FIRST_PERSON=1` (in testing) |
 | <kbd>F9</kbd> | Release or capture the mouse |
@@ -820,6 +820,8 @@ Ravana is not affiliated with any of their makers. You are responsible for using
 | Pipeline stalls | Every pipeline is built before play | None |
 
 Today's figures are from 37 minutes of play with 0.4.0-beta1: Series S profile, DLSS Performance, ray tracing on the hardware, frame rate unlimited. In the busiest scenes, Ravana's own work on the threads that apply the game's command lists holds the frame back, not the GPU.
+
+On NVIDIA GPUs, NVIDIA Reflex is on by default, in low latency mode with boost. Boost keeps the GPU's clocks up while the CPU holds the frame back, so the GPU's share of each frame stays short. The game's 30 fps pacing is unchanged. With DLSS Frame Generation, Reflex runs through Streamline. The full panel (<kbd>F2</kbd>) shows the Reflex mode. `set RAVANA_REFLEX=0` turns it off; see [the switches](FLAGS.md#frames-and-pacing).
 
 Frames from frame generation do not count toward the 30 fps goal.
 

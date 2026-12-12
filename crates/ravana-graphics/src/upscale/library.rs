@@ -9,9 +9,10 @@
 //! for its programs to read it by address; the free gaps there are held
 //! meanwhile, the game's own requests waiting, so the driver's land
 //! above. With frame generation asked, DLSS Frame Generation, Reflex and
-//! the latency markers are loaded too, Reflex's low latency is turned on
-//! and the direct queue is made through Streamline's proxy of the device,
-//! which frame generation watches.
+//! the latency markers are loaded too, Reflex's low latency is turned on,
+//! with its boost unless `RAVANA_REFLEX=0` (`crate::reflex`), and the
+//! direct queue is made through Streamline's proxy of the device, which
+//! frame generation watches.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
@@ -538,9 +539,11 @@ pub fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         reflex: unsafe { function(reflex) },
         marker: unsafe { function(marker) },
     };
-    let low = abi::ReflexOptions::low_latency();
+    let mode = crate::reflex::streamline_mode();
+    let low = abi::ReflexOptions::of(mode);
     let code = unsafe { (generation.reflex)(&raw const low) };
-    tracing::info!(target: "d3d12", result = abi::result(code), "Reflex's low latency is on, as frame generation needs");
+    let boost = mode == abi::REFLEX_LOW_LATENCY_BOOST;
+    tracing::info!(target: "d3d12", result = abi::result(code), boost, "Reflex's low latency is on, as frame generation needs, with the boost unless RAVANA_REFLEX=0");
     let native = proxied_queue(library, device)?;
     let _ = GENERATION.set(generation);
     Some(native)

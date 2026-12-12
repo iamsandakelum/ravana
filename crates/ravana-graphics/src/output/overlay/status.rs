@@ -466,7 +466,8 @@ const fn tracing_name(setting: RayTracing) -> &'static str {
 /// and the fill light, as `applied` has them, one fact a row; then the
 /// shapes the game makes it in, `shapes`: the view's width
 /// over its height, the HUD's stage and where the scene and interface
-/// planes go; last, on an AMD card, what AMD Radeon Anti-Lag 2 comes to.
+/// planes go; last, on an AMD card, what AMD Radeon Anti-Lag 2 comes to,
+/// and on an NVIDIA card what NVIDIA Reflex does, as `applied` has it.
 fn picture(
     panel: &mut Panel,
     (output, screen): (Option<Output>, Option<&Screen>),
@@ -515,6 +516,9 @@ fn picture(
             "ANTI-LAG 2",
             value(anti_lag_name(crate::antilag::standing()), VALUE, ""),
         );
+    }
+    if let Some(reflex) = applied.reflex {
+        panel.row("REFLEX", value(reflex.shown(), VALUE, ""));
     }
 }
 
@@ -749,6 +753,8 @@ pub(super) struct Applied {
     pub lowered: Option<Lowered>,
     /// The fill light's amount.
     pub fill: Amount,
+    /// What NVIDIA Reflex comes to, on an NVIDIA card.
+    pub reflex: Option<crate::reflex::Standing>,
 }
 
 impl Applied {
@@ -758,6 +764,7 @@ impl Applied {
             pad: super::told::pad(),
             lowered: super::told::rays_lowered(),
             fill: crate::draw::fill_light::settings().amount,
+            reflex: crate::reflex::shown().map(|shown| shown.standing),
         }
     }
 }
@@ -825,6 +832,7 @@ mod tests {
         pad: None,
         lowered: None,
         fill: Amount::Off,
+        reflex: None,
     };
 
     /// The pad's row names the keyboard and mouse, or the pad and how it is

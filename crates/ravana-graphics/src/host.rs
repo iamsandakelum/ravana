@@ -366,6 +366,11 @@ impl Host {
         self.maker == Vendor::Amd
     }
 
+    /// Whether the card is an NVIDIA card.
+    pub fn nvidia(&self) -> bool {
+        self.maker == Vendor::Nvidia
+    }
+
     /// What the translator is told of the card: its widest wave as
     /// `RAVANA_HOST_WAVE` picks it, the float forms its vendor's own
     /// operations stand for as the switches set them, the null slot, the
@@ -1121,6 +1126,24 @@ pub fn amd_card() -> bool {
             .is_some_and(|description| {
                 Vendor::of_adapter(description.VendorId, &wide(&description.Description))
                     == Vendor::Amd
+            })
+    })
+}
+
+/// Whether the run's card is an NVIDIA card: the host's, once it is made;
+/// before then the card the host will be made on, as its adapter's
+/// description says, found once. Never makes the host.
+pub fn nvidia_card() -> bool {
+    static CHOSEN: OnceLock<bool> = OnceLock::new();
+    if let Some(host) = made() {
+        return host.nvidia();
+    }
+    *CHOSEN.get_or_init(|| {
+        adapter::chosen()
+            .and_then(|card| unsafe { card.adapter.GetDesc1() }.ok())
+            .is_some_and(|description| {
+                Vendor::of_adapter(description.VendorId, &wide(&description.Description))
+                    == Vendor::Nvidia
             })
     })
 }

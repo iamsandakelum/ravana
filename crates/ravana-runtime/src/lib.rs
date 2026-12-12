@@ -27,6 +27,7 @@ mod cpu;
 mod crash;
 mod exit;
 mod first_person;
+mod frame_loop;
 mod graph;
 mod heap;
 mod image;
@@ -435,6 +436,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     shape::install(base, BUILD.get());
     interface_movies::install(base, BUILD.get());
     subscriptions::install(base, BUILD.get());
+    frame_loop::install(base, BUILD.get());
     Ok(())
 }
 

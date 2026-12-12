@@ -282,10 +282,13 @@ extern "system" fn written_back(address: usize, length: usize) -> u64 {
     call2(original(Hook::WriteBack), (address, length))
 }
 
-/// In place of the frame heaps' flip: before it, the ranges of heaps 1 to
-/// 3 the write-back left, from its mark or the base to the bottom cursor,
-/// and the buffers of the card's heap told as the card's own.
+/// In place of the frame heaps' flip: the in-game tick's frame is built
+/// for the render thread, for NVIDIA Reflex's frame numbers
+/// (`ravana_graphics::reflex`); then, before the flip, the ranges of heaps
+/// 1 to 3 the write-back left, from its mark or the base to the bottom
+/// cursor, and the buffers of the card's heap told as the card's own.
 extern "system" fn flipping() -> u64 {
+    ravana_graphics::reflex::frame_built();
     if feed::on()
         && let Some((table, image)) = TABLE.get()
     {
