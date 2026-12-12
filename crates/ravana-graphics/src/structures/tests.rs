@@ -943,6 +943,69 @@ fn a_copy_called_before_its_source_is_given_back_copies_it_on_the_card() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// On the card: a copy whose source the frame's budget gave on another
+/// list not sent yet, recorded and sent before that list, builds the
+/// source again on its own list first, counted, and copies it; a top level
+/// built after names the copy and finds it, and once the other list is
+/// sent nothing is noted of it. With `RAVANA_RT_COPY_SOURCES_AGAIN=0` the
+/// copy is refused for want of a source and the top level finds nothing.
+#[test]
+fn a_copy_whose_source_waits_on_another_list_builds_it_again_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let copied = |base: u64| {
+        let (source, copy, top) = (base, base + 0x10_0000, base + 0x20_0000);
+        let held: super::budget::Held = (
+            job(source, 0, 0, Inputs::Bottom(vec![triangles])),
+            false,
+            None,
+        );
+        let mut given = HostList::fresh(host).unwrap();
+        record_given(host, &mut given, vec![(&held.0, None)], false);
+        super::book::handed(&mut given, std::slice::from_ref(&held));
+        let again = COUNTS[super::SOURCES_AGAIN_BUILT].load(Ordering::Relaxed);
+        let mut copies = HostList::fresh(host).unwrap();
+        copied_now(host, &mut copies, (copy, source), false);
+        let built_again = COUNTS[super::SOURCES_AGAIN_BUILT].load(Ordering::Relaxed) - again;
+        submitted(&mut given);
+        let noted = super::book::handed_elsewhere(&copies, source).is_some();
+        ran(host, copies);
+        ran(host, given);
+        let instances = [instance(copy)];
+        brought_up(
+            host,
+            instances.as_ptr().expose_provenance(),
+            size_of_val(&instances),
+        );
+        let missed = super::instances::missed().0;
+        let mut tops = HostList::fresh(host).unwrap();
+        recorded(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
+        ran(host, tops);
+        (
+            built_again,
+            noted,
+            at(copy).is_some(),
+            super::instances::missed().0.wrapping_sub(missed),
+        )
+    };
+    assert_eq!(copied(0x7D50_0000_0000), (1, false, true, 0));
+    super::SOURCES_LEFT_TESTED.set(true);
+    let left = copied(0x7D50_1000_0000);
+    super::SOURCES_LEFT_TESTED.set(false);
+    assert_eq!(left, (0, false, false, 1));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// On the card: a top level the title calls before it gives back the
 /// memory of the bottom level its instance names, its list sent after the
 /// give-back, finds that bottom level, which ends once the list is sent.

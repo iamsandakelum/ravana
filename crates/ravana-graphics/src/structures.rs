@@ -168,6 +168,11 @@ static TOPS_IN_PLACE: Flag = Flag::new("RAVANA_RT_TOPS_IN_PLACE", Rule::OnUnless
 /// its block's address: `RAVANA_RT_FIRST_RANGES`, on unless 0.
 static FIRST_RANGES: Flag = Flag::new("RAVANA_RT_FIRST_RANGES", Rule::OnUnlessZero);
 
+/// Whether a copy whose source the frame's budget gave on another list not
+/// sent yet builds that source again first: `RAVANA_RT_COPY_SOURCES_AGAIN`,
+/// on unless 0.
+static SOURCES_AGAIN: Flag = Flag::new("RAVANA_RT_COPY_SOURCES_AGAIN", Rule::OnUnlessZero);
+
 /// The instances a top level's range and array take room for at least
 /// while top levels are built in place.
 const TOP_ROOM_LEAST: u32 = 64;
@@ -185,6 +190,10 @@ thread_local! {
     /// Whether a test on this thread compacts on Ravana's own, as the
     /// switch says; off for every other test.
     static OWN_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a test on this thread refuses a copy whose source waits on
+    /// another list, as `RAVANA_RT_COPY_SOURCES_AGAIN=0` has it; off for
+    /// every other test.
+    static SOURCES_LEFT_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The bytes host structures' memory is bound to for a test on this
     /// thread, in place of the card's; none for every other test.
     static BOUND_TESTED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -449,10 +458,10 @@ struct Structure {
 /// compactions asked of structures with no compacted size written, and
 /// compactions of Ravana's own with the bytes they took from and to, the
 /// top levels built, updated, built over one alike and built for
-/// updates, with their instances, the levels recorded, and the bottom
-/// levels given back alone at the address of a block holding more, since
-/// the start.
-static COUNTS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+/// updates, with their instances, the levels recorded, the bottom levels
+/// given back alone at the address of a block holding more, and the
+/// sources copies built again, since the start.
+static COUNTS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
 
 /// Where [`COUNTS`] counts builds.
 const BUILDS: usize = 0;
@@ -528,6 +537,10 @@ const LEVELS: usize = 21;
 /// Where it counts the bottom levels given back alone at the address of a
 /// block of structure memory that held more (`RAVANA_RT_FIRST_RANGES`).
 const FIRST_RANGES_ALONE: usize = 22;
+
+/// Where it counts the sources copies built again, as the frame's budget
+/// gave them on another list not sent yet (`RAVANA_RT_COPY_SOURCES_AGAIN`).
+const SOURCES_AGAIN_BUILT: usize = 23;
 
 /// The blocks of structure memory the title was given, by address, with
 /// their bytes.
@@ -771,6 +784,17 @@ fn first_ranges() -> bool {
     FIRST_RANGES.on()
 }
 
+/// Whether a copy whose source the frame's budget gave on another list not
+/// sent yet builds that source again first: the switch, and in a test
+/// unless its thread turned it off.
+fn sources_again() -> bool {
+    #[cfg(test)]
+    if SOURCES_LEFT_TESTED.get() {
+        return false;
+    }
+    SOURCES_AGAIN.on()
+}
+
 /// Records `jobs` at this place of the title's `list`, rehydrates when
 /// `rehydrate`, as the frame's budget gives them (`budget`), an update
 /// counted as one where the list finds a structure built for updates at
@@ -795,7 +819,8 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
 
 /// Records on `current` of `host` what a call asking `jobs`, rehydrates
 /// when `rehydrate`, gives the card, as [`build`] tells: the quarantined
-/// refused, the rest split by the frame's budget.
+/// refused, the rest split by the frame's budget, the bottom levels it
+/// gave from those waiting noted until the list is sent (`book`).
 fn called(host: &Host, current: &mut HostList, jobs: Vec<Job>, rehydrate: bool) {
     if record::on() {
         record::builds(current.number(), &jobs, rehydrate);
@@ -826,6 +851,9 @@ fn called(host: &Host, current: &mut HostList, jobs: Vec<Job>, rehydrate: bool) 
                 .map(|(job, _, frozen)| (job, frozen.as_ref()))
                 .collect();
             record_given(host, current, given, rehydrated);
+            if sources_again() {
+                book::handed(current, &waited);
+            }
         }
     }
     if !now.is_empty() {
@@ -2828,10 +2856,22 @@ fn compact_own(host: &Host, list: &mut HostList) {
 /// span, and a top level's range and array hold what the card finds named
 /// in its source's as it runs the copy (`book`). A source still waiting
 /// for the frame's budget is built first, past it, from its inputs as kept
-/// at its call where this list may read them (`budget::take`).
+/// at its call where this list may read them (`budget::take`); one the
+/// budget gave on another list not sent yet, which the card may run after
+/// this one, is built again first the same way, counted, unless
+/// `RAVANA_RT_COPY_SOURCES_AGAIN=0`.
 fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact: bool) {
-    if let Some((job, rehydrate, frozen)) = budget::take(from, list.number()) {
+    if let Some(held) = budget::take(from, list.number()) {
+        record_given(host, list, vec![(&held.0, held.2.as_ref())], held.1);
+        if sources_again() {
+            book::handed(list, std::slice::from_ref(&held));
+        }
+    } else if sources_again()
+        && book::get(list, from).is_none()
+        && let Some((job, rehydrate, frozen)) = book::handed_elsewhere(list, from)
+    {
         record_given(host, list, vec![(&job, frozen.as_ref())], rehydrate);
+        COUNTS[SOURCES_AGAIN_BUILT].fetch_add(1, Ordering::Relaxed);
     }
     let Some(newest) = list.newest().cloned() else {
         return;
@@ -2960,7 +3000,7 @@ pub fn overlapping<T>(
 /// levels built whole, updated, built over one alike and built for updates
 /// and their instances; and what the builds were given, the geometries
 /// passing their count, those widened and the copies made.
-fn speak_levels_and_given(counts: &[u64; 23]) {
+fn speak_levels_and_given(counts: &[u64; 24]) {
     let (waiting, held, [given_wanted, given_aged]) = budget::figures();
     let [held_for_memory, memory_stops, over_bound] = budget::memory_figures();
     let ([snapshots, went_past, dropped_unsent], ring_free) = frozen::figures();
@@ -3036,8 +3076,10 @@ fn speak_peak() {
 /// compactions with the bytes they took the ranges from and to and those
 /// made as clones for want of a compacted
 /// size, the compactions of Ravana's own with their bytes, those not
-/// built by why, with the cost budget the ratio in thousandths the card's
-/// measured time taught, the chunks it measured past 100 ms, the
+/// built by why and the sources copies built again as the budget gave them
+/// on another list not sent yet, with the cost budget the ratio in
+/// thousandths the card's measured time taught, the chunks it measured
+/// past 100 ms, the
 /// addresses quarantined and the first strikes towards that, the chunks
 /// past 250 ms and the longest chunk
 /// (`timing`), those in the book, the binds of a host top level and of
@@ -3111,6 +3153,7 @@ fn speak(_frames: u64, long: bool) {
         refused_no_copy = refused[6],
         refused_alignment = refused[7],
         refused_no_source = refused[8],
+        sources_built_again = counts[SOURCES_AGAIN_BUILT],
         refused_no_room = refused[9],
         refused_no_memory = refused[10],
         refused_costly = refused[11],

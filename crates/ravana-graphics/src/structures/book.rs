@@ -25,15 +25,20 @@
 //! held before until its reset, as the lists sent before it, which the
 //! card runs first, may read what those name. A top level put on a list
 //! not sent yet is noted until the list is sent or let go, so a dispatch
-//! binding its address from the book meanwhile is counted. With
-//! `RAVANA_ORDERED_NAMES=0` the book changes as the work is recorded and a
-//! table is filled as its top level is, as before.
+//! binding its address from the book meanwhile is counted, and a bottom
+//! level the frame's budget gave on a list not sent yet is noted with its
+//! job until the list is sent or let go, so a copy recorded on another
+//! list meanwhile builds its source again (`RAVANA_RT_COPY_SOURCES_AGAIN`).
+//! With `RAVANA_ORDERED_NAMES=0` the book changes as the work is recorded
+//! and a table is filled as its top level is, as before.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 
+use super::budget::Held;
+use super::frozen::Usable;
 use super::instances::Fill;
 use super::order::{self, Called};
 use super::positions::Piece;
@@ -116,6 +121,9 @@ pub(crate) struct Pending {
     /// The number of the call whose work it records now, which what it
     /// puts keeps; 0 for none.
     current: u64,
+    /// The bottom levels the frame's budget gave on it, noted until it is
+    /// sent or let go.
+    handed: Vec<Handing>,
 }
 
 impl Pending {
@@ -123,6 +131,67 @@ impl Pending {
     pub(crate) fn is_empty(&self) -> bool {
         self.changes.is_empty() && self.tables.is_empty() && self.witnesses.is_empty()
     }
+}
+
+/// The bottom levels the frame's budget gave on lists not sent yet, by
+/// title address, each with the number of the list it was given on.
+static HANDED: Mutex<BTreeMap<u64, (u64, Held)>> = Mutex::new(BTreeMap::new());
+
+/// A bottom level noted in [`HANDED`] for the list numbered `list`, let go
+/// of as that list is sent or let go.
+#[derive(Debug)]
+struct Handing {
+    /// Its title address.
+    at: u64,
+    /// The number of the list it was given on.
+    list: u64,
+}
+
+impl Drop for Handing {
+    fn drop(&mut self) {
+        let mut handed = HANDED.lock().unwrap_or_else(PoisonError::into_inner);
+        if handed
+            .get(&self.at)
+            .is_some_and(|(list, _)| *list == self.list)
+        {
+            handed.remove(&self.at);
+        }
+    }
+}
+
+/// Notes the bottom levels `given`, each a job, whether it is a rehydrate
+/// and its inputs as kept at its call, that the frame's budget gave on
+/// `list`, until the list is sent or let go: a copy recorded meanwhile on
+/// another list builds its source again from them ([`handed_elsewhere`]).
+pub(super) fn handed(list: &mut HostList, given: &[Held]) {
+    let number = list.number();
+    let noted: Vec<Handing> = {
+        let mut handed = HANDED.lock().unwrap_or_else(PoisonError::into_inner);
+        given
+            .iter()
+            .map(|held| {
+                let at = held.0.destination;
+                handed.insert(at, (number, held.clone()));
+                Handing { at, list: number }
+            })
+            .collect()
+    };
+    list.structures_mut().handed.extend(noted);
+}
+
+/// The bottom level the frame's budget gave at title address `at` on a
+/// list other than `list`, not sent yet: its job, whether it is a
+/// rehydrate, and its inputs as kept at its call where `list` may read
+/// them, else none of them.
+pub(super) fn handed_elsewhere(list: &HostList, at: u64) -> Option<Held> {
+    let number = list.number();
+    let handed = HANDED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_, (job, rehydrate, kept)) = handed.get(&at).filter(|(given, _)| *given != number)?;
+    let kept = kept
+        .as_ref()
+        .filter(|kept| kept.usable_on(number) == Usable::Yes)
+        .cloned();
+    Some((job.clone(), *rehydrate, kept))
 }
 
 /// The card addresses of the ranges of the top levels put at each title
