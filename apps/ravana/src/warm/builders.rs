@@ -922,6 +922,7 @@ fn told(pass: &Pass<'_, '_>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::process::Child;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -931,8 +932,9 @@ mod tests {
     use ravana_sys::power::PowerSource;
 
     use super::{
-        BELOW_NORMAL_PRIORITY_CLASS, Flight, IDLE_PRIORITY_CLASS, Item, Pass, Sizing, Slot, admits,
-        expected, long_slots, order, recent_peaks, run, sizing, slots_of, write_left,
+        BELOW_NORMAL_PRIORITY_CLASS, Flight, HEAVY_MIB, IDLE_PRIORITY_CLASS, Item, Pass, Sizing,
+        Slot, admits, expected, long_slots, next_place, order, recent_peaks, run, sizing,
+        slots_of, write_left,
     };
     use crate::warm::during::Quiet;
     use crate::warm::tests::silent_server;
