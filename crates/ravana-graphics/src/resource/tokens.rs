@@ -1171,6 +1171,27 @@ impl Layer {
         made
     }
 
+    /// Whether the tokens `shown` and `written` stand for one streamed
+    /// texture at two residencies: the same token, or two live tokens of one
+    /// texinfo the title streams whole or in place, as a swap's old and new
+    /// ranges are. A loaded token's texture is its own, and a released
+    /// token's is no other's: the slot its view showed may have gone to
+    /// another texture since.
+    pub fn same_texture(&self, shown: u64, written: u64) -> bool {
+        if shown == written {
+            return true;
+        }
+        let mut state = self.state();
+        let mut streamed = |token| {
+            record_in(&mut state.slots, token)
+                .ok()
+                .filter(|record| record.range.kind != Kind::Loaded)
+                .map(|record| record.range.texinfo)
+        };
+        let was = streamed(shown);
+        was.is_some() && was == streamed(written)
+    }
+
     /// The tokens whose slots are to be made again now, the card having
     /// finished every submission to `finished`, each with the textures shown
     /// before the one it shows now, which their slots may still show.

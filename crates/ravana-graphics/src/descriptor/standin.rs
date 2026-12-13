@@ -27,9 +27,12 @@
 //! each submission goes to the card, as its lists may read them. Slots of
 //! streamed textures whose first texture is not made yet are counted apart,
 //! not as misses: the console reads unloaded memory there too. One whose
-//! heap went or that shows something by then is let go. A line a second tells the views made over
-//! copies not on the card where other lists may read them, which holds
-//! keep at none, the slots made again and the blank slots a submission met;
+//! heap went or that shows something by then is let go. A line a second
+//! tells the views made over copies not on the card where other lists may
+//! read them, which holds keep at none, the slots made again, the blank
+//! slots a submission met and the slots the game gave to another streamed
+//! texture while one alike showed there, which show the new texture at
+//! once unless `RAVANA_KEEP_SAME_TEXTURE=0` keeps the other's picture;
 //! another the holds.
 
 use std::cell::{Cell, RefCell};
@@ -57,6 +60,14 @@ static COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// What [`COUNTS`] held when the line last told them.
 static TOLD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Slots the game rewrote with a streamed texture's view not ahead of its
+/// readers while they showed another texture alike enough to stand in for
+/// it, so far.
+static OTHERS: AtomicU64 = AtomicU64::new(0);
+
+/// What [`OTHERS`] held when the line last told it.
+static OTHERS_TOLD: AtomicU64 = AtomicU64::new(0);
 
 /// The slots showing nothing for want of their texture's copy, by title
 /// handle, with the frame each was first left so and whether it is a view
@@ -178,6 +189,19 @@ pub fn count_shown(copy: &PcTexture, readied: bool) {
     if copy.asked_within(crate::queue::presents()) {
         COUNTS[0].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Counts a slot the game rewrote with a streamed texture's view not ahead
+/// of its readers while it showed another texture alike enough to stand in
+/// for it: shown the new texture at once, or kept on the other's picture
+/// with `RAVANA_KEEP_SAME_TEXTURE=0`.
+pub fn note_other() {
+    OTHERS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Slots counted by [`note_other`] so far.
+pub fn others() -> u64 {
+    OTHERS.load(Ordering::Relaxed)
 }
 
 /// Notes the slot at title handle `handle` left showing nothing for want
@@ -386,10 +410,11 @@ fn speak_holds() {
 
 /// Logs the second's figures and hands them to the panels while one shows.
 /// Per frame: views made over copies not yet on the GPU where other lists
-/// may read them, and held slots made again. Per submission: missed slots
-/// on average and at most, and blank slots of streamed textures on
-/// average. Also logs the holds. Writes no line in a second with nothing
-/// to tell.
+/// may read them, held slots made again, and slots the game gave to
+/// another streamed texture while an alike one showed there. Per
+/// submission: missed slots on average and at most, and blank slots of
+/// streamed textures on average. Also logs the holds. Writes no line in a
+/// second with nothing to tell.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's views are far below 2^52"
@@ -399,15 +424,18 @@ fn speak(frames: u64, _long: bool) {
     let (shown, remade) = counts();
     let shown = shown.saturating_sub(TOLD[0].swap(shown, Ordering::Relaxed));
     let remade = remade.saturating_sub(TOLD[1].swap(remade, Ordering::Relaxed));
+    let others = others();
+    let others = others.saturating_sub(OTHERS_TOLD.swap(others, Ordering::Relaxed));
     let [sends, met, most, tokens] = SENDS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let frames = frames.max(1) as f64;
     let (shown, remade) = (shown as f64 / frames, remade as f64 / frames);
+    let others = others as f64 / frames;
     let sends = sends.max(1) as f64;
     let (blank, tokens) = (met as f64 / sends, tokens as f64 / sends);
-    crate::output::overlay::standing_second(shown, remade, (blank, most as f64, tokens));
-    if shown + remade + blank == 0.0 {
+    crate::output::overlay::standing_second((shown, remade, others), (blank, most as f64, tokens));
+    if shown + remade + blank + others == 0.0 {
         return;
     }
     tracing::info!(
@@ -417,6 +445,8 @@ fn speak(frames: u64, _long: bool) {
         blank_at_sends = format_args!("{blank:.2}"),
         blank_most = most,
         blank_tokens = format_args!("{tokens:.2}"),
+        other_textures = format_args!("{others:.2}"),
+        same_only = super::kin::same_texture_only(),
         "texture views standing in for uploads to come, a frame"
     );
 }

@@ -1164,3 +1164,34 @@ fn loaded_and_streamed_kinds_are_not_mixed() {
     layer.set_levels(token, 2);
     assert_eq!(layer.broken(Premise::KindsMixed), 2);
 }
+
+/// Two tokens stand for one streamed texture while both live and the title
+/// streams them, whole or in place, for one texinfo, as a swap's old and new
+/// ranges do; a token is its own texture; another texinfo's token of the
+/// same description is another texture, as is any other loaded token, and a
+/// released token stands for none.
+#[test]
+fn tokens_of_one_texinfo_are_one_texture() {
+    let layer = Layer::new(false);
+    let key = description(64, 64, 1, 7);
+    let size = 1 << 16;
+    let coarse = layer.hand_out(&range(Kind::Whole, key, 2, size));
+    let fine = layer.hand_out(&range(Kind::Whole, key, 0, size));
+    let in_place = layer.hand_out(&range(Kind::InPlace, key, 0, size));
+    let other = layer.hand_out(&Range {
+        texinfo: 0x2000,
+        ..range(Kind::Whole, key, 0, size)
+    });
+    assert!(layer.same_texture(coarse, coarse));
+    assert!(layer.same_texture(coarse, fine) && layer.same_texture(fine, in_place));
+    assert!(!layer.same_texture(coarse, other) && !layer.same_texture(other, fine));
+    let shape = shape(&description(64, 32, 1, 7), 0).unwrap();
+    let bytes = image(shape.layout(), 0);
+    let first = loaded(&layer, &bytes);
+    let second = loaded(&layer, &bytes);
+    take_placed();
+    assert!(layer.same_texture(first, first));
+    assert!(!layer.same_texture(first, second) && !layer.same_texture(first, coarse));
+    layer.release(coarse);
+    assert!(!layer.same_texture(coarse, fine) && !layer.same_texture(fine, coarse));
+}

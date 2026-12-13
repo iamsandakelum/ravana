@@ -1499,11 +1499,13 @@ enum Slot {
 /// copy cannot be shown yet ([`events_wait`]); one that showed a view no
 /// shader reads alike shows the null until then. A slot the title heap
 /// mirrors, `pc_slot` its own, of a token whose texture is not ahead of
-/// its readers yet, showing nothing alike before, shows the token's newest
-/// texture rather than nothing, [`newest_for_blank`]. One so left showing
-/// nothing, or made null for a texture with no copy or a token with no
-/// texture at all, is noted blank until a making shows something there,
-/// [`standin::blank`].
+/// its readers yet, showing nothing alike before, or another texture than
+/// the token's where the game gave the slot to a new one
+/// ([`keeps_streamed`]), shows the token's newest texture rather than
+/// nothing or the other's picture, [`newest_for_blank`]. One so left
+/// showing nothing, or made null for a texture with no copy or a token
+/// with no texture at all, is noted blank until a making shows something
+/// there, [`standin::blank`].
 fn make_slot_in(
     host: &Host,
     pc: &PcHeap,
@@ -1563,6 +1565,7 @@ fn make_slot_in(
                 || held_for(shows.as_ref(), old, new, handle)
                 || token_waits(shows.as_ref(), new))
                 && super::kin::keeps(old, new)
+                && keeps_streamed(old, new)
         };
         if kept {
             note_blank((pc_slot == title_slot, handle), false, None);
@@ -1680,11 +1683,12 @@ fn note_blank((mirrored, handle): (bool, usize), nothing: bool, wanted: Option<&
 
 /// What a slot the title heap mirrors, `mirrored`, shows of `view`, a
 /// token's view whose token has no texture ahead of its readers yet, the
-/// slot showing nothing alike before and not waiting for a copy, `waits`:
-/// the token's newest texture, made into `at` on `host` as a draw's own
-/// slot is, its copies queued for or sent by the drain ahead of every list
-/// sent from now on, as no list sent before the title wrote the slot names
-/// it, rather than nothing; none for any other view or slot.
+/// slot showing nothing alike before, or another texture than the token's,
+/// and not waiting for a copy, `waits`: the token's newest texture, made
+/// into `at` on `host` as a draw's own slot is, its copies queued for or
+/// sent by the drain ahead of every list sent from now on, as no list sent
+/// before the title wrote the slot names it, rather than nothing; none for
+/// any other view or slot.
 fn newest_for_blank(
     host: &Host,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -1736,6 +1740,32 @@ fn uncopied(view: &TitleView) -> bool {
 /// made again once the token's texture is ahead of its readers.
 fn token_waits(shows: Option<&Shows>, new: &TitleView) -> bool {
     shows.is_none() && is_token_view(new)
+}
+
+/// Whether a slot showing `old`, rewritten with `new` and alike enough to
+/// keep showing it, keeps it as far as streamed textures go: always for a
+/// view that is no token's; for a token's only where `old` is a view of the
+/// same streamed texture at another residency, as
+/// [`tokens::Layer::same_texture`] says, while `RAVANA_KEEP_SAME_TEXTURE`
+/// is on. The game's pool of single views hands the slot it freed last to
+/// the next texture it makes, often one of the same description, and that
+/// one is shown at once rather than the other's picture; such a slot is
+/// counted, [`standin::note_other`], whether it is kept or not.
+fn keeps_streamed(old: &TitleView, new: &TitleView) -> bool {
+    let (TitleView::Placed { view: written, .. }, true) = (new, is_token_view(new)) else {
+        return true;
+    };
+    let same = match old {
+        TitleView::Placed { view: shown, .. } if is_token_view(old) => {
+            tokens::layer().same_texture(placed_address(shown), placed_address(written))
+        }
+        _ => false,
+    };
+    if same {
+        return true;
+    }
+    standin::note_other();
+    !super::kin::same_texture_only()
 }
 
 /// Whether `view` is a shader view of a token's texture.

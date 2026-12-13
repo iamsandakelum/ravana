@@ -856,15 +856,15 @@ fn queues(panel: &mut Panel, queues: &Queues) {
 /// Adds what goes up to the card and comes back a frame, each its size and
 /// its time, the fed heap's copies per frame after and before merging,
 /// `fed`, where told, the texture views standing in for uploads to come a
-/// frame,
-/// ember with any, with the held slots made again once their copies were
-/// on the card, the missed slots a submission met, on average and at most,
-/// ember once one met any, and the blank streamed-texture slots counted
-/// apart, `standing`, where told; the game's reading from disk, the
-/// card's waited-for time, and the sends set aside, `sends`, where told:
-/// the sender's passes promised to submissions and the milliseconds the
-/// submitting thread still spent on the buffer objects' sweep and the
-/// promise.
+/// frame, ember with any, with the held slots made again once their copies
+/// were on the card, the missed slots a submission met, on average and at
+/// most, ember once one met any, the blank streamed-texture slots counted
+/// apart, and the slots the game gave to another streamed texture a frame
+/// while one alike showed there, `standing`, where told; the game's
+/// reading from disk, the card's waited-for time, and the sends set aside,
+/// `sends`, where told: the sender's passes promised to submissions and
+/// the milliseconds the submitting thread still spent on the buffer
+/// objects' sweep and the promise.
 fn traffic(
     panel: &mut Panel,
     second: &Second,
@@ -925,6 +925,10 @@ fn traffic(
         )
     });
     panel.row("BLANK TOKENS", tokens);
+    let others = standing.map_or_else(dash, |standing| {
+        value(&format!("{:.1}", standing.others), VALUE, " A FRAME")
+    });
+    panel.row("OTHER TEXTURES", others);
     panel.row("BROUGHT BACK", traffic_value(second.back.1, second.back.0));
     if let Some(read) = read {
         panel.row(
@@ -1547,6 +1551,7 @@ mod tests {
             "STANDING IN",
             "LEFT BLANK",
             "BLANK TOKENS",
+            "OTHER TEXTURES",
             "OLD PICTURES",
             "SCRATCH REFUSED",
         ] {
@@ -1974,10 +1979,11 @@ mod tests {
     }
 
     /// The texture views standing in for uploads to come, plain at none and
-    /// ember with any, beside the held slots made again; and the slots blank
+    /// ember with any, beside the held slots made again; the slots blank
     /// for want of a copy that submissions met, on average and at most,
     /// plain at none and ember once one met any, with the tokens' among
-    /// them.
+    /// them; and the slots the game gave to another streamed texture a
+    /// frame while one alike showed there.
     #[test]
     fn tells_what_stood_in_and_what_was_blank() {
         let told = told_figures();
@@ -1997,6 +2003,7 @@ mod tests {
             (String::from("0.0 A SUBMISSION · 0 MOST"), VALUE)
         );
         assert_eq!(joined(right_of(&panel, "BLANK TOKENS")), "0.0 A SUBMISSION");
+        assert_eq!(joined(right_of(&panel, "OTHER TEXTURES")), "0.0 A FRAME");
         let mut standing = told;
         standing.told.standing = Some(super::Standing {
             shown: 2.1,
@@ -2004,6 +2011,7 @@ mod tests {
             blank: 0.3,
             blank_most: 2.0,
             blank_tokens: 0.2,
+            others: 0.4,
         });
         let standing = super::panel(&standing, &[]);
         assert_eq!(
@@ -2024,6 +2032,7 @@ mod tests {
             joined(right_of(&standing, "BLANK TOKENS")),
             "0.2 A SUBMISSION"
         );
+        assert_eq!(joined(right_of(&standing, "OTHER TEXTURES")), "0.4 A FRAME");
     }
 
     /// The audio workers' row closes the work off the line: busy

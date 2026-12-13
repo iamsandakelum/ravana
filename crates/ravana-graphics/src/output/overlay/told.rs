@@ -69,8 +69,9 @@ static HOLDS: Whole<1> = Whole::new();
 
 /// Per frame: texture views standing in for uploads and held slots made
 /// again. Per submission: missed slots on average and at most, and blank
-/// slots of streamed textures on average.
-static STANDING: Whole<5> = Whole::new();
+/// slots of streamed textures on average. Per frame again: slots the game
+/// gave to another streamed texture while one alike showed there.
+static STANDING: Whole<6> = Whole::new();
 
 /// The staged views made, found and ended, those ended idle and those ended
 /// as the memory table's answers moved, a frame.
@@ -314,12 +315,13 @@ pub fn holds_second(held: f64) {
 /// Takes the texture views made a frame over copies not on the card where
 /// other lists may read them, `shown`, which the slots waiting for their
 /// copies keep at none, the held slots made again a frame once their
-/// copies were on the card, `made_again`, and `blank`: the missed slots a
-/// submission met, on average and at most, and the blank slots of
-/// streamed textures it met, on average.
-pub fn standing_second(shown: f64, made_again: f64, blank: (f64, f64, f64)) {
+/// copies were on the card, `made_again`, the slots the game gave a frame
+/// to another streamed texture while one alike showed there, `others`,
+/// and `blank`: the missed slots a submission met, on average and at
+/// most, and the blank slots of streamed textures it met, on average.
+pub fn standing_second((shown, made_again, others): (f64, f64, f64), blank: (f64, f64, f64)) {
     if super::figures_shown() {
-        STANDING.write(&[shown, made_again, blank.0, blank.1, blank.2]);
+        STANDING.write(&[shown, made_again, blank.0, blank.1, blank.2, others]);
     }
 }
 
@@ -781,6 +783,9 @@ pub(super) struct Standing {
     /// Slots of streamed textures with no texture made yet that a
     /// submission met, on average, counted apart from the misses.
     pub blank_tokens: f64,
+    /// Slots the game gave to another streamed texture a frame while one
+    /// alike showed there, before the new one was ahead of every reader.
+    pub others: f64,
 }
 
 /// The levels streamed textures are asked below the game's choice, while
@@ -1110,17 +1115,16 @@ pub(super) fn gather() -> Told {
             made: MADE.read().map(|[behind, alone]| Made { behind, alone }),
         }),
         holds: HOLDS.read().map(|[held]| Holds { held }),
-        standing: STANDING
-            .read()
-            .map(
-                |[shown, made_again, blank, blank_most, blank_tokens]| Standing {
-                    shown,
-                    made_again,
-                    blank,
-                    blank_most,
-                    blank_tokens,
-                },
-            ),
+        standing: STANDING.read().map(
+            |[shown, made_again, blank, blank_most, blank_tokens, others]| Standing {
+                shown,
+                made_again,
+                blank,
+                blank_most,
+                blank_tokens,
+                others,
+            },
+        ),
         staged: read_staged(),
         scratch: SCRATCH
             .read()
