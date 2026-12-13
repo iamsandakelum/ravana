@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Whether this build counts the paths its code runs.
-pub const INSTRUMENTED: bool = cfg!(ravana_instrumented);
+const INSTRUMENTED: bool = cfg!(ravana_instrumented);
 
 /// The version as Ravana states it: the package's, marked on a build that
 /// counts its paths, so that one is never taken for a release.
@@ -59,7 +59,8 @@ fn folder_in(environment: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> 
 
 /// The file in `folder` the counts of `module` go to, for process
 /// `process` started `seconds` after 1970.
-pub fn file_in(folder: &Path, module: &str, process: u32, seconds: u64) -> PathBuf {
+#[cfg(any(ravana_instrumented, test))]
+fn file_in(folder: &Path, module: &str, process: u32, seconds: u64) -> PathBuf {
     folder.join(format!("{module}-{process}-{seconds}.{ENDING}"))
 }
 
@@ -73,13 +74,13 @@ pub fn start(module: &str) -> Option<PathBuf> {
 
 /// [`start`], in `folder`.
 #[cfg(ravana_instrumented)]
-pub fn start_in(folder: &Path, module: &str) -> Option<PathBuf> {
+fn start_in(folder: &Path, module: &str) -> Option<PathBuf> {
     counts::start(folder, module)
 }
 
 /// [`start`], in `folder`: a build that counts nothing starts nothing.
 #[cfg(not(ravana_instrumented))]
-pub fn start_in(_folder: &Path, _module: &str) -> Option<PathBuf> {
+fn start_in(_folder: &Path, _module: &str) -> Option<PathBuf> {
     None
 }
 
