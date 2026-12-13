@@ -3,23 +3,27 @@
 
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
-    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
+    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SHADER_BYTECODE, D3D12_SUBRESOURCE_FOOTPRINT,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use super::descriptor::heap;
+use crate::descriptor::freed;
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
-use crate::descriptor::pc::{Held, make_slot_at, rebuild_slot};
+use crate::descriptor::pc::{Held, PcHeap, make_slot_at, rebuild_slot};
 use crate::descriptor::record::{self, Named, VIEW_TAG};
 use crate::descriptor::write::{placed_resource, shader_resource};
 use crate::host::Host;
 use crate::list::host::HostList;
-use crate::memory::factory::{Kind, make};
+use crate::memory::factory::{Buffer, Kind, make};
 use crate::object::{Object, S_OK};
 use crate::resource::copies::{Ask, PcTexture, copy_of, transition};
 use crate::resource::objects::{create_at, token_of};
@@ -597,17 +601,23 @@ fn write_view(heap: &DescriptorHeap, slot: u32, token: u64) {
 /// test description, streamed whole from level 0, its levels read and its
 /// change issued: exchanged, its copies sent by no drain yet.
 fn streamed(tokens: &Layer, texinfo: usize) -> u64 {
+    streamed_from(tokens, texinfo, &image())
+}
+
+/// A token as [`streamed`] makes one, its levels read from `whole`, an
+/// image of the test description.
+fn streamed_from(tokens: &Layer, texinfo: usize, whole: &[u8]) -> u64 {
     let token = tokens.hand_out(&Range {
         texinfo,
         ..range(tokens::Kind::Whole, 0)
     });
-    read(tokens, token, 0, &image());
+    read(tokens, token, 0, whole);
     tokens.issued(token);
     token
 }
 
 /// Whether slot `slot` of `card` shows `texture`.
-fn shows(card: &crate::descriptor::pc::PcHeap, slot: u32, texture: &Arc<PcTexture>) -> bool {
+fn shows(card: &PcHeap, slot: u32, texture: &Arc<PcTexture>) -> bool {
     card.held_texture(slot)
         .is_some_and(|held| Arc::ptr_eq(&held, texture))
 }
@@ -688,6 +698,144 @@ fn slots_given_to_another_texture_show_it_at_once() {
 fn slots_given_to_another_texture_keep_the_old_picture_at_0() {
     if let Some(found) = give_slot_to_another_texture(false) {
         assert_eq!(found, (false, true));
+    }
+}
+
+/// The program of a list in flight: texel (0, 0) of the texture the one
+/// shader view of its table shows, as four bytes in the first dword of a
+/// buffer, as the game's programs read a texture they pick by index.
+const READ_TEXEL: &str = r#"
+#define ROOT "DescriptorTable(SRV(t0)), UAV(u0)"
+Texture2D<float4> shown : register(t0);
+RWByteAddressBuffer read : register(u0);
+[RootSignature(ROOT)]
+[numthreads(1, 1, 1)]
+void main()
+{
+    uint4 texel = uint4(round(saturate(shown.Load(int3(0, 0, 0))) * 255.0));
+    read.Store(0, texel.x | texel.y << 8 | texel.z << 16 | texel.w << 24);
+}
+"#;
+
+/// Texel (0, 0) of the test image's first level, as a dword.
+const FIRST_TEXEL: u32 = u32::from_le_bytes([0, 3, 6, 9]);
+
+/// Texel (0, 0) of the first level of the test image with every byte
+/// flipped, as a dword.
+const FLIPPED_TEXEL: u32 = u32::from_le_bytes([255, 252, 249, 246]);
+
+/// A list on `host`, closed and not run, reading with [`READ_TEXEL`] the
+/// texel slot `slot` of `card` shows into the first dword of `into`, and
+/// the program it runs.
+fn texel_reader(
+    host: &Host,
+    card: &PcHeap,
+    slot: u32,
+    into: &Buffer,
+) -> (HostList, (ID3D12RootSignature, ID3D12PipelineState)) {
+    let code = ravana_d3d::compile_hlsl(READ_TEXEL, "main", "cs_5_1").unwrap();
+    let device = host.device();
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code) }.unwrap();
+    let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: code.as_ptr().cast(),
+            BytecodeLength: code.len(),
+        },
+        ..Default::default()
+    };
+    let pipeline: ID3D12PipelineState =
+        unsafe { device.CreateComputePipelineState(&raw const description) }.unwrap();
+    drop(ManuallyDrop::into_inner(description.pRootSignature));
+    let mut list = HostList::fresh(host).unwrap();
+    let table = D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: card.gpu(slot),
+    };
+    let recording = list.list();
+    unsafe { recording.SetDescriptorHeaps(&[Some(card.heap().clone())]) };
+    unsafe { recording.SetComputeRootSignature(&root) };
+    unsafe { recording.SetPipelineState(&pipeline) };
+    unsafe { recording.SetComputeRootDescriptorTable(0, table) };
+    unsafe { recording.SetComputeRootUnorderedAccessView(1, into.gpu) };
+    unsafe { recording.Dispatch(1, 1, 1) };
+    list.close().unwrap();
+    (list, (root, pipeline))
+}
+
+/// On the card, with freed view slots held back as `waits` has it: a list
+/// picking slot 1 by index is recorded while the slot shows one streamed
+/// texture, the game frees the slot, its pool, holding a slot given back
+/// long before, hands out the slot given back last to the next streamed
+/// texture the game makes, of the same description and other texels, a
+/// drain sends that texture's copies and the list runs. The texel it read
+/// as a dword; the slots held back let go of, the tokens released and the
+/// heap let go.
+fn read_by_a_list_in_flight(waits: bool) -> Option<u32> {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let (made, views) = heap(0, 4, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let card = unsafe { heap_of(views.expose_provenance()) }?;
+    let host = crate::host::host()?;
+    let into = make(host, Kind::Shared, 256)?;
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let (shown, spare) = (state.handle(1).unwrap(), state.handle(2).unwrap());
+    crate::descriptor::kin::SAME_TESTED.set(Some(true));
+    freed::WAIT_TESTED.set(Some(waits));
+    freed::FRAMES_TESTED.store(100, Ordering::Relaxed);
+    freed::tests::cleared();
+    let tokens = tokens::layer();
+    let first = streamed(tokens, 0x3000);
+    drain(tokens, host);
+    write_view(state, 1, first);
+    freed::tests::pooled(spare);
+    let (list, program) = texel_reader(host, &card, 1, &into);
+    freed::freeing(shown);
+    let given = freed::tests::handed_out()
+        .and_then(|handle| state.slot(handle))
+        .unwrap();
+    let flipped: Vec<u8> = image().iter().map(|byte| !byte).collect();
+    let other = streamed_from(tokens, 0x4000, &flipped);
+    write_view(state, given, other);
+    drain(tokens, host);
+    tokens::settle(host);
+    host.run_now(&[list.command_list()]).unwrap();
+    let texel = unsafe { std::ptr::with_exposed_provenance::<u32>(into.cpu).read_volatile() };
+    freed::tests::cleared();
+    freed::FRAMES_TESTED.store(0, Ordering::Relaxed);
+    freed::WAIT_TESTED.set(None);
+    crate::descriptor::kin::SAME_TESTED.set(None);
+    for token in [first, other] {
+        tokens.release(token);
+    }
+    drop((list, program, card, into));
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        unsafe { super::method(views, 0x10) };
+    assert_eq!(unsafe { release(views) }, 0);
+    Some(texel)
+}
+
+/// On the card: a list recorded while a slot showed one streamed texture,
+/// picking it by index, still reads that texture when it runs after the
+/// game freed the slot and wrote its next texture's view, as the freed
+/// slot is held back from the game's pool until no list in flight can
+/// name it and the next texture takes a slot given back long before.
+#[test]
+fn lists_in_flight_read_what_a_freed_slot_showed() {
+    if let Some(texel) = read_by_a_list_in_flight(true) {
+        assert_eq!(texel, FIRST_TEXEL);
+    }
+}
+
+/// On the card, with `RAVANA_FREED_SLOTS_WAIT=0`: the game's pool hands
+/// the freed slot straight to the next texture, and the list recorded
+/// before the free reads that texture, another object's, as before.
+#[test]
+fn lists_in_flight_read_the_next_texture_at_0() {
+    if let Some(texel) = read_by_a_list_in_flight(false) {
+        assert_eq!(texel, FLIPPED_TEXEL);
     }
 }
 

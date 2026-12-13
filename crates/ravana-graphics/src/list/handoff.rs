@@ -1804,8 +1804,10 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 /// whose newest texture is ahead of every reader now, those kept on what
 /// they showed whose copies are on the card now and those made on the
 /// copies of buffer objects and of buffers taken as the card's that left
-/// their class.
+/// their class; first gives the game's pool back the view slots it freed
+/// that no list in flight can name any more (`freed`).
 pub(super) fn remake_slots(host: &Host) {
+    crate::descriptor::freed::give_back();
     crate::resource::tokens::settle(host);
     crate::descriptor::waits::release();
     crate::descriptor::standin::swap(host);
