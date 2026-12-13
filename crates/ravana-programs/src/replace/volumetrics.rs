@@ -169,8 +169,9 @@ fn left(bytes: &[u8], counted: impl Fn(u32, u32) -> bool) -> Vec<(u32, u32)> {
 /// What the translation of the program of short key `short` writes on
 /// the card over `views`, its two tables' lists `words` starting at
 /// `starts`, output by output, translated with the water's own rule where
-/// `water_rule`, else with every program's forms alone; none without the
-/// game's archive or a card whose waves have 32 lanes.
+/// `water_rule`, else with every program's forms alone keeping the
+/// branches they leave out, as `RAVANA_SKIPS_KEPT=1` has them; none
+/// without the game's archive or a card whose waves have 32 lanes.
 fn written(
     short: &str,
     views: &[HeapView<'_>],
@@ -181,6 +182,7 @@ fn written(
     let mut gpu = gpus_of_wave(32).into_iter().last()?;
     let mut options = card_options();
     options.ladder.water_first = water_rule;
+    options.ladder.skips_kept = !water_rule;
     let translation = translate(&container, &options)
         .unwrap_or_else(|error| panic!("{short} does not translate: {error}"));
     let user = [0, 0, 0, 0, 0, 0, 0, 0, starts[1], starts[0]];
@@ -325,9 +327,10 @@ fn submerged_lanes_write_their_outputs() {
     submerged_lanes(true);
 }
 
-/// The same with the water's own rule off: the branches the console skips
-/// for a wave with no lane left are kept by every program's forms alone,
-/// the skips widened as built.
+/// The same with the water's own rule off and the skips kept
+/// (`RAVANA_SKIPS_KEPT=1`): the branches the console skips for a wave with
+/// no lane left are kept by every program's forms alone, the skips widened
+/// as built.
 #[test]
 fn submerged_lanes_write_their_outputs_with_skips_kept() {
     submerged_lanes(false);
@@ -438,7 +441,7 @@ fn submerged_lanes(water_rule: bool) {
 /// distance; of the program through the portals, `portals`, only the
 /// lanes whose front depth is no greater than their back one, as the
 /// others leave. Translated with the water's own rule where `water_rule`,
-/// else with every program's forms alone.
+/// else with every program's forms alone, the skips kept.
 fn from_above_lanes_write_their_outputs(short: &str, portals: bool, water_rule: bool) {
     let mut numbers = Numbers(12);
     let lists = lists(&[TABLE_A, TABLE_B]);
@@ -571,7 +574,7 @@ fn greatest(texels: &[u8], x: u32, y: u32) -> f32 {
 
 /// The water's volumetrics seen from above, 6871d6e4b3ac9a10, write
 /// every lane's outputs, with the water's own rule and with every
-/// program's forms alone.
+/// program's forms alone, the skips kept.
 #[test]
 fn from_above_lanes_write_their_outputs_plain() {
     from_above_lanes_write_their_outputs("6871d6e4b3ac9a10", false, true);

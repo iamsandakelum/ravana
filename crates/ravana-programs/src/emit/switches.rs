@@ -260,8 +260,8 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
 /// `RAVANA_EXACT_FIRST` is `0`, lane pairs unless `RAVANA_LANE_PAIRS` is
 /// `0`, more lane pairs unless `RAVANA_LANE_PAIRS_MORE` is `0`, the
 /// water's volumetrics widened first unless `RAVANA_WATER_WIDE` is `0`,
-/// and the branches every stripped form leaves out kept unless
-/// `RAVANA_SKIPS_KEPT` is `0`.
+/// and the branches every stripped form leaves out kept only where
+/// `RAVANA_SKIPS_KEPT` is `1`.
 pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches {
     LadderSwitches {
         local: WaveLocal::parse(read("RAVANA_WAVE_LOCAL").as_deref()),
@@ -273,7 +273,7 @@ pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches 
         lane_pairs: read("RAVANA_LANE_PAIRS").as_deref() != Some("0"),
         more_pairs: read("RAVANA_LANE_PAIRS_MORE").as_deref() != Some("0"),
         water_first: read("RAVANA_WATER_WIDE").as_deref() != Some("0"),
-        skips_kept: read("RAVANA_SKIPS_KEPT").as_deref() != Some("0"),
+        skips_kept: read("RAVANA_SKIPS_KEPT").as_deref() == Some("1"),
     }
 }
 
@@ -544,7 +544,7 @@ impl Default for LadderSwitches {
             lane_pairs: true,
             more_pairs: true,
             water_first: true,
-            skips_kept: true,
+            skips_kept: false,
         }
     }
 }
@@ -870,16 +870,20 @@ mod tests {
         assert!(off.deep_skips);
     }
 
-    /// The skips are kept unless `RAVANA_SKIPS_KEPT` is `0`, apart from
-    /// the spec's forms.
+    /// The skips are kept only where `RAVANA_SKIPS_KEPT` is `1`, apart
+    /// from the spec's forms: unset or `0` gives the forms without them.
     #[test]
-    fn skips_are_kept_unless_switched_off() {
-        assert!(LadderSwitches::default().skips_kept);
-        assert!(ladder_switches(|_| None).skips_kept);
-        let off = ladder_switches(|name| (name == "RAVANA_SKIPS_KEPT").then(|| String::from("0")));
-        assert!(!off.skips_kept);
-        assert_eq!(off.forms, WaveForms::DEFAULT);
-        assert!(off.water_first);
+    fn skips_are_kept_only_with_1() {
+        assert!(!LadderSwitches::default().skips_kept);
+        assert!(!ladder_switches(|_| None).skips_kept);
+        let set = |value: &'static str| {
+            ladder_switches(move |name| (name == "RAVANA_SKIPS_KEPT").then(|| String::from(value)))
+        };
+        assert!(!set("0").skips_kept);
+        let kept = set("1");
+        assert!(kept.skips_kept);
+        assert_eq!(kept.forms, WaveForms::DEFAULT);
+        assert!(kept.water_first);
     }
 
     /// The host float forms: NVIDIA's all four exact bits by default, masked
