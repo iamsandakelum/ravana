@@ -285,6 +285,14 @@ fn figures(frames: u64) -> ravana_graphics::output::meter::Figures {
     }
 }
 
+/// What runs just before the process ends once the title is suspended:
+/// the session's frame time lows are said, then the pipeline library is
+/// saved.
+fn end_of_run() {
+    ravana_graphics::output::meter::say_lows();
+    ravana_graphics::pipeline::build_queue::save_now();
+}
+
 /// Tells the logo on the start screen of each press of A the title takes,
 /// which leaves that screen.
 fn left_start_screen(buttons: u32) {
@@ -488,7 +496,7 @@ fn bootstrap() -> Result<u32, String> {
     mount(&game, &home)?;
     install_handlers(&home);
     lifecycle::watch_console();
-    lifecycle::on_end(ravana_graphics::pipeline::build_queue::save_now);
+    lifecycle::on_end(end_of_run);
     window::on_window(window_made);
     window::on_window_message(ravana_input::window_message);
     wire_panels();

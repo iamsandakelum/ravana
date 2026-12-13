@@ -131,6 +131,42 @@ fn meters_a_second_of_presents() {
     assert!(meter.present(at).is_none());
 }
 
+/// Every sixtieth second carries the lows of play of its minute and since
+/// the start; frames presented while `play` is off are left out of them.
+#[test]
+fn meters_the_lows_each_minute() {
+    let start = Instant::now();
+    let mut meter = Meter::new(start);
+    let mut at = start;
+    assert!(meter.present(at).is_none());
+    let mut seconds = Vec::new();
+    for frame in 0..(60 * 30 + 5) {
+        meter.play = frame >= 30;
+        at += Duration::from_micros(if frame % 50 == 49 { 80_000 } else { 33_000 });
+        if let Some(second) = meter.present(at) {
+            seconds.push(second);
+        }
+    }
+    let minute = seconds
+        .iter()
+        .find_map(|second| second.lows.map(|lows| (second.number, lows)));
+    let (number, lows) = minute.unwrap();
+    assert_eq!(number, 60);
+    assert_eq!(
+        seconds
+            .iter()
+            .filter(|second| second.lows.is_some())
+            .count(),
+        1
+    );
+    assert_eq!(lows.left_out, 30);
+    let told = lows.last.unwrap();
+    assert_eq!(told, lows.session.unwrap());
+    assert!(told.frames > 1500);
+    assert!((told.low_1 - 1e6 / 80_000.0).abs() < 1e-9, "{}", told.low_1);
+    assert!(told.fps > 28.0 && told.fps < 30.3, "{}", told.fps);
+}
+
 /// What the test's caption setter was given.
 static SET: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
@@ -213,6 +249,7 @@ fn second(number: u64) -> Second {
         presents: 30,
         length: Duration::from_secs(1),
         number,
+        lows: None,
     }
 }
 

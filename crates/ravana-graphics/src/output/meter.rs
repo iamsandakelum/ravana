@@ -10,11 +10,13 @@
 //! title makes is counted, whether a picture shows or not, so the frame
 //! rate is the title's own. The meter speaks on a thread of its own unless
 //! `RAVANA_METER_ASIDE=0`, so the present that ends a second waits for
-//! none of its lines.
+//! none of its lines. Once a minute it says the frame time lows of play,
+//! the last minute's and the session's ([`super::lows`]), and the
+//! session's again at its end ([`say_lows`]).
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -23,6 +25,7 @@ use ravana_sys::cpu::Priority;
 
 use super::caption;
 use super::costs::{PARTS, Part};
+use super::lows::{self, Lows, Minute, Told, WORLD_DRAWS};
 
 /// Room kept for a second's intervals.
 const ROOM: usize = 512;
@@ -32,6 +35,13 @@ const SECOND: Duration = Duration::from_secs(1);
 
 /// How many of its seconds pass between the longer lines.
 const LONG_EVERY: u64 = 5;
+
+/// How many of its seconds pass between the lines of the lows.
+const LOWS_EVERY: u64 = 60;
+
+/// Whether the second the meter last spoke drew the world, so the frames
+/// presented now are of play: [`WORLD_DRAWS`] draws a frame or more.
+static PLAY: AtomicBool = AtomicBool::new(false);
 
 /// Milliseconds above which a frame is counted as slow.
 const SLOW: f64 = 50.0;
@@ -116,8 +126,7 @@ static COUNTED: Mutex<Option<Counted>> = Mutex::new(None);
 /// speaks, so a test presenting beside another that reads counts it made
 /// would take them from under it.
 #[cfg(test)]
-pub(crate) static SPEAKS_TESTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(crate) static SPEAKS_TESTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the meter speaks on a thread of its own, so the present that
 /// ends a second waits for none of its lines: `RAVANA_METER_ASIDE`, on
@@ -281,6 +290,7 @@ pub fn count(now: Instant, window: usize) {
             u32::try_from(now.saturating_duration_since(last).as_micros()).unwrap_or(u32::MAX)
         });
         ravana_core::vitals::presented(gap);
+        counted.meter.play = PLAY.load(Ordering::Relaxed);
         let spoken = counted.meter.present(now);
         if let Some(second) = &spoken {
             counted.rate = second.fps();
@@ -307,6 +317,33 @@ pub fn rate() -> f64 {
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
         .map_or(FIRST_RATE, |counted| counted.rate)
+}
+
+/// The frame time lows of play since the start; none before a frame of
+/// play.
+pub fn session_lows() -> Option<Told> {
+    COUNTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|counted| counted.meter.lows.session())
+}
+
+/// Says the frame time lows of play over the whole session, for its end,
+/// once whichever way the process ends.
+pub fn say_lows() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if SAID.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (session, left_out) = COUNTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map_or((None, 0), |counted| {
+            (counted.meter.lows.session(), counted.meter.lows.left_out())
+        });
+    lows::say_session(session, left_out);
 }
 
 /// Sets what gives the frame-rate line's figures.
@@ -345,7 +382,7 @@ pub struct Times {
 }
 
 /// A meter second: its frame times, the presents counted and how long it
-/// lasted.
+/// lasted, and at each minute's end the lows of play.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Second {
     /// The frame times.
@@ -356,6 +393,9 @@ pub struct Second {
     pub length: Duration,
     /// Its place among the meter's seconds, the first 1.
     pub number: u64,
+    /// The lows of play of the minute it ends and since the start, at
+    /// every sixtieth second.
+    pub lows: Option<Minute>,
 }
 
 impl Second {
@@ -405,6 +445,10 @@ pub struct Meter {
     presents: u64,
     /// Seconds spoken so far.
     seconds: u64,
+    /// The frame times of play, the last minute's and the session's.
+    lows: Lows,
+    /// Whether the frames presented now are of play.
+    pub play: bool,
 }
 
 impl Meter {
@@ -416,15 +460,23 @@ impl Meter {
             began: now,
             presents: 0,
             seconds: 0,
+            lows: Lows::default(),
+            play: false,
         }
     }
 
-    /// Counts a present made at `now`; once a second has passed since the
-    /// second began, the second, and the next one begins.
+    /// Counts a present made at `now`, its interval among the lows as of
+    /// play or left out as `play` says; once a second has passed since the
+    /// second began, the second, with the lows at every sixtieth, and the
+    /// next one begins.
     pub fn present(&mut self, now: Instant) -> Option<Second> {
         if let Some(previous) = self.previous {
-            self.intervals
-                .push(now.saturating_duration_since(previous).as_secs_f64() * 1000.0);
+            let interval = now.saturating_duration_since(previous);
+            self.intervals.push(interval.as_secs_f64() * 1000.0);
+            self.lows.add(
+                u64::try_from(interval.as_micros()).unwrap_or(u64::MAX),
+                self.play,
+            );
         }
         self.previous = Some(now);
         self.presents += 1;
@@ -438,6 +490,10 @@ impl Meter {
             presents: self.presents,
             length,
             number: self.seconds,
+            lows: self
+                .seconds
+                .is_multiple_of(LOWS_EVERY)
+                .then(|| self.lows.take_minute()),
         };
         self.intervals.clear();
         self.presents = 0;
@@ -520,6 +576,16 @@ fn present_age() -> (f64, f64) {
     (mean_ms, most_ms)
 }
 
+/// Notes whether `second`, of `draws` draws a frame, drew the world, so
+/// the frames presented from now on count as of play or are left out, and
+/// says the lows it carries at a minute's end.
+fn lows_after(second: &Second, draws: f64) {
+    PLAY.store(draws >= WORLD_DRAWS, Ordering::Relaxed);
+    if let Some(minute) = &second.lows {
+        lows::say_minute(minute);
+    }
+}
+
 /// Speaks `second`: its frame times and frame rate with the card's last
 /// reading, what its submissions cost a frame and their preparing in
 /// parts, handed to Ravana's panels too while one shows, then every other
@@ -563,6 +629,7 @@ pub fn speak(second: &Second, window: usize) {
         reflex = crate::reflex::standing().name(),
         "frames presented"
     );
+    lows_after(second, figures.draws);
     tracing::info!(
         target: "host",
         ms_per_frame = format_args!("{milliseconds:.1}"),
