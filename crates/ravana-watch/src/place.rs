@@ -38,7 +38,10 @@
 //! The plan also reads where the game's threads may go: on a processor
 //! that mixes core kinds with ten or more fast logical processors left
 //! beside the line's core, those; elsewhere none, as the game's threads
-//! held to one die of two lost more than they gained.
+//! held to one die of two lost more than they gained. Where it places
+//! them, the logical processors left beside theirs and the line's core
+//! are the room the threads applying the game's list calls are counted
+//! by: the efficiency cores, sixteen on an i9-14900HX.
 
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
@@ -113,6 +116,10 @@ struct Plan {
     /// The sets the game's threads at normal priority or above keep to;
     /// empty where they are not placed.
     title: Vec<u32>,
+    /// The logical processors left beside the game's fast cores and the
+    /// line's core, for the threads applying the game's list calls; none
+    /// where the game's threads are not placed.
+    room: Option<usize>,
 }
 
 /// A core kept for one thread.
@@ -193,6 +200,22 @@ fn title_sets_of(sets: &[CpuSet], fast: &[u32]) -> Vec<u32> {
     }
 }
 
+/// The logical processors of the processor's `sets` left to the threads
+/// applying the game's list calls: every one but those of the sets the
+/// game's threads keep to, `title`, and of the line's core, `kept`; none
+/// where the game's threads are not placed, or the process may not run on
+/// every processor (`whole` false), as what is left is then not known.
+fn list_room_of(sets: &[CpuSet], title: &[u32], kept: &[u32], whole: bool) -> Option<usize> {
+    if title.is_empty() || !whole {
+        return None;
+    }
+    Some(
+        sets.iter()
+            .filter(|set| !title.contains(&set.id) && !kept.contains(&set.id))
+            .count(),
+    )
+}
+
 /// The ids of `sets` that are not in `left`.
 fn without(sets: &[u32], left: &[u32]) -> Vec<u32> {
     sets.iter()
@@ -245,8 +268,10 @@ fn made() -> Plan {
         }
     };
     let fast = without(&fast, &kept);
+    let title = title_sets_of(&sets, &fast);
     Plan {
-        title: title_sets_of(&sets, &fast),
+        room: list_room_of(&sets, &title, &kept, whole),
+        title,
         fast,
         processors: mask_of(&sets, &kept),
         kept,
@@ -277,6 +302,13 @@ fn keep(sets: &[CpuSet], kept: Vec<u32>) -> Vec<u32> {
 /// plan's, none before it is made or where they are not placed.
 pub(crate) fn title_sets() -> &'static [u32] {
     PLAN.get().map_or(&[], |plan| &plan.title)
+}
+
+/// The logical processors the plan leaves beside the game's fast cores and
+/// the line's core: none before it is made or where it places none of the
+/// game's threads.
+pub(crate) fn list_room() -> Option<usize> {
+    PLAN.get().and_then(|plan| plan.room)
 }
 
 /// The core kept for the line and the fast sets less its own: the plan's,
@@ -492,8 +524,8 @@ mod tests {
     use ravana_sys::cpu::CpuSet;
 
     use super::{
-        Kept, Placement, Role, Switches, Unkept, chosen, fast_first_of, kept_for_line, mask_of,
-        title_sets_of, without,
+        Kept, Placement, Role, Switches, Unkept, chosen, fast_first_of, kept_for_line,
+        list_room_of, mask_of, title_sets_of, without,
     };
 
     /// The fast sets the tests place threads on.
@@ -778,6 +810,52 @@ mod tests {
         assert_eq!(title_sets_of(&hx, &fast[..9]), [] as [u32; 0]);
         let uniform: Vec<CpuSet> = hx.iter().map(|set| CpuSet { class: 0, ..*set }).collect();
         assert_eq!(title_sets_of(&uniform, &fast), [] as [u32; 0]);
+    }
+
+    /// An i7-12700H's CPU sets: six performance cores of two logical
+    /// processors (0 to 11, class 1) and eight efficiency cores.
+    fn alder_lake_h() -> Vec<CpuSet> {
+        (0_u8..20)
+            .map(|logical| CpuSet {
+                id: 256 + u32::from(logical),
+                group: 0,
+                core: if logical < 12 { logical & !1 } else { logical },
+                logical,
+                cache: 0,
+                class: u8::from(logical < 12),
+                flags: 0,
+            })
+            .collect()
+    }
+
+    /// The room of the processor `sets` with fast sets `fast` as the plan
+    /// reads it, the line's core kept and the process free to run on every
+    /// processor.
+    fn room_of(sets: &[CpuSet], fast: &[u32]) -> Option<usize> {
+        let kept = kept_for_line(true, sets, fast, true, false).unwrap_or_default();
+        let title = title_sets_of(sets, &without(fast, &kept));
+        list_room_of(sets, &title, &kept, true)
+    }
+
+    /// The list threads' room is every logical processor the game's fast
+    /// ones and the line's core leave: an i9-14900HX's sixteen efficiency
+    /// cores, twelve where it has twelve, an i7-12700H's eight; none on a
+    /// processor of one core kind, where the game's threads are not placed,
+    /// or where the process may not run on every processor.
+    #[test]
+    fn the_list_threads_room_is_what_the_games_threads_and_the_line_leave() {
+        let hx = raptor_lake_hx();
+        let fast: Vec<u32> = (256..272).collect();
+        assert_eq!(room_of(&hx, &fast), Some(16));
+        assert_eq!(room_of(&hx[..28], &fast), Some(12));
+        assert_eq!(room_of(&alder_lake_h(), &fast[..12]), Some(8));
+        let uniform: Vec<CpuSet> = hx.iter().map(|set| CpuSet { class: 0, ..*set }).collect();
+        assert_eq!(room_of(&uniform, &fast), None);
+        let kept = [270, 271];
+        let title = title_sets_of(&hx, &without(&fast, &kept));
+        assert_eq!(title.len(), 14);
+        assert_eq!(list_room_of(&hx, &title, &kept, false), None);
+        assert_eq!(list_room_of(&hx, &[], &kept, true), None);
     }
 
     /// A thread placed by its role takes the priority chosen and keeps to

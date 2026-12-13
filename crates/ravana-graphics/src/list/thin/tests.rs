@@ -6,13 +6,14 @@
 //! waits only for the chunks handed over before, a bake's bind waits for
 //! every list's calls before it, and closures of every size and alignment
 //! are applied and dropped once; the kind of core a thread runs on is
-//! told.
+//! told; the threads are counted by the switch where set, else by the
+//! room the run's placement leaves them, eight at least.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use super::{Chunk, Cost, Stream, core_kind, top, trimmed};
+use super::{Chunk, Cost, Stream, core_kind, count_of, top, trimmed};
 
 /// A stream and what its calls added as they were applied.
 type Written = (Arc<Stream>, Arc<Mutex<Vec<u32>>>);
@@ -387,4 +388,20 @@ fn applied_calls_are_counted_by_kind() {
 #[test]
 fn the_kind_of_core_is_told() {
     assert!(core_kind() < 2);
+}
+
+/// `RAVANA_THIN_THREADS` counts the threads where it is a count, from 1 to
+/// 32; unset or not a count, the room the placement leaves them does, from
+/// 8 to 32, sixteen on an i9-14900HX; with no room, 8.
+#[test]
+fn the_threads_are_counted_by_the_switch_or_the_room_left() {
+    assert_eq!(count_of(Some(12), Some(16)), 12);
+    assert_eq!(count_of(Some(0), Some(16)), 1);
+    assert_eq!(count_of(Some(99), None), 32);
+    assert_eq!(count_of(Some(-3), Some(16)), 16);
+    assert_eq!(count_of(None, Some(16)), 16);
+    assert_eq!(count_of(None, Some(12)), 12);
+    assert_eq!(count_of(None, Some(4)), 8);
+    assert_eq!(count_of(None, Some(60)), 32);
+    assert_eq!(count_of(None, None), 8);
 }

@@ -7,7 +7,11 @@
 //! closure and all, into its list's chunk of words behind the calls before
 //! it, with no allocation and no lock but the list's own; a chunk goes to
 //! the threads once it holds 1,024 words, or at the list's close, and a
-//! thread applies a list's chunks in order, several lists at once. A
+//! thread applies a list's chunks in order, several lists at once. There
+//! are as many threads as logical processors the run's placement leaves
+//! beside the game's fast cores and the submission line's core, eight at
+//! least, as the game's busiest frames hold far more lists than threads
+//! (`RAVANA_THIN_THREADS` sets the count). A
 //! submission writes its own last call into each list's stream, which takes
 //! the list's PC side out once the calls before it are applied, and the
 //! submission waits in the line until every one has; on a queue off the
@@ -44,11 +48,13 @@ use crate::pipeline::Pipeline;
 /// on unless `RAVANA_THIN=0`, which applies each inside the title's call.
 pub static THIN: Flag = Flag::new("RAVANA_THIN", Rule::OnUnlessZero);
 
-/// How many threads apply the streams: `RAVANA_THIN_THREADS`, 8 unless set,
-/// from 1 to 32.
+/// How many threads apply the streams where set: `RAVANA_THIN_THREADS`,
+/// from 1 to 32; unset, as [`count_of`] counts them from the processors
+/// the run's placement leaves them.
 static THREADS: Number = Number::new("RAVANA_THIN_THREADS");
 
-/// The threads by default.
+/// The threads where the run's placement leaves them no room of their
+/// own, and the fewest it gives them where it does.
 const THREADS_DEFAULT: usize = 8;
 
 /// Whether the threads time each call they apply and count it by its
@@ -952,18 +958,30 @@ fn per_frame(count: u64, frames: u64) -> f64 {
     count as f64 / frames.max(1) as f64
 }
 
-/// How many threads apply the streams: `RAVANA_THIN_THREADS`, 8 unless
-/// set, from 1 to 32.
+/// How many threads apply the streams, as [`count_of`] counts them from
+/// `RAVANA_THIN_THREADS` and the room the run's placement leaves them,
+/// fixed at the first ask so every ask after agrees with the threads
+/// started.
 fn thread_count() -> usize {
-    THREADS
-        .get()
-        .and_then(|set| usize::try_from(set).ok())
-        .unwrap_or(THREADS_DEFAULT)
-        .clamp(1, MOST_THREADS)
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| count_of(THREADS.get(), ravana_watch::list_room()))
 }
 
-/// The threads, started the first time a stream needs them, and the
-/// streams' line.
+/// The threads for `set`, `RAVANA_THIN_THREADS` as set, and `room`, the
+/// logical processors the run's placement leaves beside the game's fast
+/// cores and the line's core: `set` from 1 to 32 where it is a count, else
+/// `room` from [`THREADS_DEFAULT`] to 32, else [`THREADS_DEFAULT`].
+fn count_of(set: Option<i64>, room: Option<usize>) -> usize {
+    match set.and_then(|set| usize::try_from(set).ok()) {
+        Some(set) => set.clamp(1, MOST_THREADS),
+        None => room.map_or(THREADS_DEFAULT, |room| {
+            room.clamp(THREADS_DEFAULT, MOST_THREADS)
+        }),
+    }
+}
+
+/// The threads, started the first time a stream needs them, said with
+/// what counted them, and the streams' line.
 fn workers() -> &'static Workers {
     static WORKERS: OnceLock<&'static Workers> = OnceLock::new();
     WORKERS.get_or_init(|| {
@@ -971,8 +989,10 @@ fn workers() -> &'static Workers {
         if COSTS_ON.on() {
             crate::output::meter::add_speaker(speak_costs);
         }
+        let threads = thread_count();
+        tracing::info!(target: "host", threads, set = ?THREADS.get(), room = ?ravana_watch::list_room(), "threads applying the game's list calls: RAVANA_THIN_THREADS where set, else the logical processors the placement leaves beside the game's fast cores and the line's core, 8 at least, or 8 where it leaves none");
         let workers: &'static Workers = Box::leak(Box::default());
-        for index in 0..thread_count() {
+        for index in 0..threads {
             let started = std::thread::Builder::new()
                 .name(format!("ravana-list-{index}"))
                 .spawn(move || workers.serve());
@@ -1201,6 +1221,84 @@ pub(crate) fn on_every_thread(job: impl Fn() + Send + Sync + 'static) {
     for stream in &streams {
         stream.settle();
     }
+}
+
+/// Every thread applying list calls held in a call of a stream of its own
+/// until let go, for benches that hand the threads whole frames of lists
+/// before any is applied.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct Hold {
+    /// Whether the threads may go on, and their wake.
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    /// The streams the threads are held in.
+    streams: Vec<Arc<Stream>>,
+    /// The microseconds the holds' calls took, by the kind of core each
+    /// began on, as [`BY_CORE`] tells them.
+    held: Arc<[AtomicU64; CORE_KINDS]>,
+}
+
+#[cfg(test)]
+impl Hold {
+    /// Lets the threads go on and waits until each has left its hold.
+    pub(crate) fn release(&self) {
+        let (open, wake) = &*self.gate;
+        *locked(open) = true;
+        wake.notify_all();
+        for stream in &self.streams {
+            stream.settle();
+        }
+    }
+
+    /// The microseconds the holds' calls took once let go, by the kind of
+    /// core each began on, which the streams' counts hold among the time
+    /// applying, for benches to take out.
+    pub(crate) fn spent(&self) -> [u64; CORE_KINDS] {
+        self.held
+            .each_ref()
+            .map(|micros| micros.load(Ordering::Relaxed))
+    }
+}
+
+/// Holds every thread applying list calls, each in a call of a stream of
+/// its own, until [`Hold::release`]. Returns once every thread is held, so
+/// the streams handed over meanwhile wait in line, none applied.
+#[cfg(test)]
+pub(crate) fn hold_every_thread() -> Hold {
+    let threads = thread_count();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let met = Arc::new(std::sync::Barrier::new(threads + 1));
+    let held: Arc<[AtomicU64; CORE_KINDS]> = Arc::new([const { AtomicU64::new(0) }; CORE_KINDS]);
+    let streams = (0..threads)
+        .map(|_| {
+            let stream = Arc::new(Stream::default());
+            let (gate, met, held) = (Arc::clone(&gate), Arc::clone(&met), Arc::clone(&held));
+            stream.defer(move || {
+                let (core, began) = (core_kind(), Instant::now());
+                met.wait();
+                let (open, wake) = &*gate;
+                let mut open = locked(open);
+                while !*open {
+                    open = wake.wait(open).unwrap_or_else(PoisonError::into_inner);
+                }
+                held[core].fetch_add(micros_since(began), Ordering::Relaxed);
+            });
+            stream.flush();
+            stream
+        })
+        .collect();
+    met.wait();
+    Hold {
+        gate,
+        streams,
+        held,
+    }
+}
+
+/// How many threads apply the streams, for benches.
+#[cfg(test)]
+pub(crate) fn threads() -> usize {
+    thread_count()
 }
 
 /// The processor time the threads had since the last ask, in
