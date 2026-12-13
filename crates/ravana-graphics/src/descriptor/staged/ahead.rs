@@ -102,8 +102,8 @@ pub fn written(handle: usize) {
 /// filled with the layout at `layout`: with the switch on, the staged view
 /// of each placed buffer record of the table made now in the staged region
 /// of the heap holding it, but for one in a slot the card side mirrors and
-/// shows that record in, which lists name in place; [`MOST_ENTRIES`]
-/// entries at most.
+/// shows that record in, which lists name in place; 64 entries at
+/// most.
 pub fn table_bound(first: u64, layout: u64) {
     if !on() {
         return;
