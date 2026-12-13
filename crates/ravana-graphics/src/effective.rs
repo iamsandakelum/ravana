@@ -158,7 +158,7 @@ static ASKED: OnceLock<(RayTracing, Upscaling, FrameGeneration)> = OnceLock::new
 pub fn asked() -> (RayTracing, Upscaling, FrameGeneration) {
     *ASKED.get_or_init(|| {
         (
-            read(RAY_TRACING.name(), RAY_TRACING.get()),
+            rays_asked(RAY_TRACING.get()),
             read(UPSCALING.name(), UPSCALING.get()),
             read(FRAME_GENERATION.name(), FRAME_GENERATION.get()),
         )
@@ -178,6 +178,20 @@ pub fn effective() -> &'static Effective {
             crate::upscale::generating(),
         )
         .answered(crate::upscale::answered())
+    })
+}
+
+/// The ray tracing the variable holding `text` asks for: off when it is
+/// unset or does not read, which is said, as only the launcher, which always
+/// sets it, picks the card's ray-tracing hardware by default.
+fn rays_asked(text: Option<&str>) -> RayTracing {
+    let Some(text) = text else {
+        return RayTracing::Off;
+    };
+    text.parse().unwrap_or_else(|why| {
+        let name = RAY_TRACING.name();
+        tracing::warn!(target: "d3d12", "{name} does not read, so off is asked for: {why}");
+        RayTracing::Off
     })
 }
 
@@ -326,7 +340,7 @@ pub fn start() {
 mod tests {
     use ravana_core::graphics::{DlssMode, FrameGeneration, FsrMode, RayTracing, Upscaling};
 
-    use super::{DYNAMIC_NOT_BUILT, Effective, Line, Outcome, lines, read};
+    use super::{DYNAMIC_NOT_BUILT, Effective, Line, Outcome, lines, rays_asked, read};
 
     /// Why DLSS did not start in these tests.
     const NOT_FETCHED: &str = "its files are not fetched (ravana get dlss)";
@@ -405,12 +419,12 @@ mod tests {
         assert_eq!(told[2].reason, Some(crate::upscale::NEEDS_UPSCALER));
     }
 
-    /// The defaults run as asked for: ray tracing off, then the game's own
-    /// upscaler, each told without a warning.
+    /// The defaults run as asked for: ray tracing off where nothing asks
+    /// for it, then the game's own upscaler, each told without a warning.
     #[test]
     fn defaults_run_as_asked() {
         let effective = Effective::of(
-            RayTracing::default(),
+            rays_asked(None),
             Upscaling::default(),
             FrameGeneration::default(),
             Err(NOT_FETCHED),
@@ -597,10 +611,9 @@ mod tests {
             read::<FrameGeneration>("RAVANA_FRAME_GENERATION", Some("3")),
             FrameGeneration::Dlss3x
         );
-        assert_eq!(
-            read::<RayTracing>("RAVANA_RAY_TRACING", None),
-            RayTracing::Hardware
-        );
+        assert_eq!(rays_asked(None), RayTracing::Off);
+        assert_eq!(rays_asked(Some("hardware")), RayTracing::Hardware);
+        assert_eq!(rays_asked(Some("on")), RayTracing::Off);
         assert_eq!(
             read::<Upscaling>("RAVANA_UPSCALING", Some("sharper")),
             Upscaling::Game
