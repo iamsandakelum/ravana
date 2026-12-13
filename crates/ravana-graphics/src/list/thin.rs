@@ -227,6 +227,10 @@ thread_local! {
     /// not been given.
     static INSIDE: Cell<(u64, u64, u32, u64)> = const { Cell::new((0, 0, 0, 0)) };
 
+    /// The nanoseconds under a whole microsecond of this thread's calls
+    /// applied at the call that what can hold a frame has not been given.
+    static AT_CALL_UNDER: Cell<u64> = const { Cell::new(0) };
+
     /// Whether this thread applies a chunk of calls recorded ahead of any
     /// submission of them, which no submission in the line waits for yet.
     static AHEAD: Cell<bool> = const { Cell::new(false) };
@@ -1136,10 +1140,22 @@ unsafe fn written_now<C: FnOnce(*mut c_void) + Send + 'static>(
 /// Counts a call applied at the call, begun at `began`, for the calls'
 /// line and as what can hold a frame.
 fn applied_at_call(began: Instant) {
-    let nanos = nanos_since(began);
+    hold_at_call(nanos_since(began));
+}
+
+/// Counts a call applied at the call that took `nanos`: for the calls'
+/// line, and as what can hold a frame in whole microseconds, the rest
+/// kept for this thread's next, so calls under a microsecond each still
+/// add up.
+fn hold_at_call(nanos: u64) {
     CALLS[2].fetch_add(1, Ordering::Relaxed);
     CALLS[3].fetch_add(nanos, Ordering::Relaxed);
-    ravana_core::held::add(ravana_core::held::Held::AtCall, nanos / 1000);
+    let all = AT_CALL_UNDER.with(|under| {
+        let all = under.get() + nanos;
+        under.set(all % 1000);
+        all
+    });
+    ravana_core::held::add(ravana_core::held::Held::AtCall, all / 1000);
 }
 
 /// Hands the calls the list at `this` wrote down to the threads, as its

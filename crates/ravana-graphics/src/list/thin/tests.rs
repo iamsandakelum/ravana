@@ -376,6 +376,34 @@ fn time_inside_reaches_the_totals_in_batches() {
     assert!(added[2] >= 10, "{added:?}");
 }
 
+/// A thread's calls applied at the call reach the calls' totals at once
+/// and what can hold a frame in whole microseconds, the time under one
+/// kept for its next: two calls of 600 nanoseconds give one.
+#[test]
+fn time_at_the_call_keeps_what_is_under_a_microsecond() {
+    use ravana_core::held::{Held, read};
+
+    let added = std::thread::spawn(|| {
+        let before = [
+            super::CALLS[2].load(Ordering::Relaxed),
+            super::CALLS[3].load(Ordering::Relaxed),
+            read()[Held::AtCall as usize],
+        ];
+        super::hold_at_call(600);
+        super::hold_at_call(600);
+        [
+            super::CALLS[2].load(Ordering::Relaxed) - before[0],
+            super::CALLS[3].load(Ordering::Relaxed) - before[1],
+            read()[Held::AtCall as usize] - before[2],
+        ]
+    })
+    .join()
+    .unwrap();
+    assert!(added[0] >= 2, "{added:?}");
+    assert!(added[1] >= 1_200, "{added:?}");
+    assert!(added[2] >= 1, "{added:?}");
+}
+
 /// A kind of call the costs test writes down.
 fn kind_one() -> &'static str {
     "ravana_graphics::list::methods::draw::{{closure}}"
