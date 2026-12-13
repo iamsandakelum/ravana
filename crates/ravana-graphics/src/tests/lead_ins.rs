@@ -14,7 +14,9 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::copy_slots::{pattern, title_texture};
 use super::method;
-use crate::list::handoff::{Run, Side, WHOLE_TESTED, last_again, last_lead_ins, last_state_only};
+use crate::list::handoff::{
+    Run, STATE_LEAD_INS_TESTED, Side, WHOLE_TESTED, last_again, last_lead_ins, last_state_only,
+};
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
 use crate::resource::copies::{Ask, PcTexture, ask_upload, copy_of};
@@ -349,6 +351,199 @@ fn a_lead_in_that_cannot_join_begins_one_the_next_may_join() {
     drop((one, two, three));
     for (memory, texture) in titles {
         assert_eq!(release(texture), 0);
+        drop(memory);
+    }
+}
+
+/// What a submission's lead-ins came to: the lead-in lists made, the lists
+/// that might have had one and those joined, those that started a new
+/// shared list, the lists of state left out of the queue call, the state
+/// the texture they name is known in after, and the rows each read-back
+/// holds.
+type Came = ((usize, usize, usize), usize, usize, u32, [Vec<u8>; 2]);
+
+/// The lead-ins of a submission of three lists on `host`, the lead-ins of
+/// lists of state alone left out with them as `out` says: the first and the
+/// third read a texture of `rows` of their own into a read-back each, and
+/// the second, given nothing but state, takes it as a copy's destination:
+/// what they came to.
+fn state_between(host: &crate::host::Host, rows: &[u8], out: bool) -> Came {
+    let (memory, title) = title_texture(rows);
+    let bytes = u64::from(PITCH * ROWS);
+    let backs = [0; 2].map(|_| make(host, Kind::ReadBack, bytes).unwrap());
+    let mut lists: Vec<HostList> = (0..3).map(|_| HostList::fresh(host).unwrap()).collect();
+    assert!(unsafe { ask_upload(&mut lists[0], title.expose_provenance()) });
+    let copy = unsafe { copy_of(title.expose_provenance(), Ask::Peek) }
+        .map(|(copy, _)| copy)
+        .unwrap();
+    copy_out(&mut lists[0], &copy, &backs[0].resource);
+    lists[1].want(&copy, COPY_DEST);
+    copy_out(&mut lists[2], &copy, &backs[1].resource);
+    let sides = lists
+        .into_iter()
+        .map(|mut list| {
+            assert!(list.close().is_ok());
+            Side {
+                host: list,
+                uploads: Vec::new(),
+            }
+        })
+        .collect();
+    STATE_LEAD_INS_TESTED.set(Some(out));
+    Run {
+        sides,
+        order: vec![0, 1, 2],
+    }
+    .run(host);
+    STATE_LEAD_INS_TESTED.set(None);
+    let read = backs.each_ref().map(|back| {
+        let from = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+        unsafe { std::slice::from_raw_parts(from, usize::try_from(bytes).unwrap()) }.to_vec()
+    });
+    let state = copy.state();
+    drop(copy);
+    assert_eq!(release(title), 0);
+    drop(memory);
+    (
+        last_lead_ins(),
+        last_again(),
+        last_state_only(),
+        state,
+        read,
+    )
+}
+
+/// On WARP or the card, a submission of three lists, the second given
+/// nothing but state that takes the texture the others read as a copy's
+/// destination: with lists of state alone left out with their lead-ins
+/// (`RAVANA_STATE_LEAD_INS_OUT`), the first list's lead-in alone goes in a
+/// lead-in list, as the list of state never runs and the texture stays in
+/// copy-source; without, its lead-in moves the texture to copy-dest and
+/// the third list's moves it back, each in a new shared list, as a list
+/// before each names the texture: three lead-in lists. Either way the list
+/// of state is left out of the queue call, both read-backs hold the
+/// texture's rows and the texture is known in copy-source at the end.
+#[test]
+fn lists_of_state_alone_move_no_copy() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::list::flights::force(false);
+    let rows = pattern(19);
+    let (made, again, left_out, state, read) = state_between(host, &rows, true);
+    assert_eq!((made, again, left_out), ((1, 3, 1), 0, 1));
+    assert_eq!(state, COPY_SOURCE);
+    assert_eq!(read, [rows.clone(), rows.clone()]);
+    let (made, again, left_out, state, read) = state_between(host, &rows, false);
+    assert_eq!((made, again, left_out), ((3, 3, 1), 2, 1));
+    assert_eq!(state, COPY_SOURCE);
+    assert_eq!(read, [rows.clone(), rows]);
+}
+
+/// The textures of the lead-ins bench.
+const BENCH_TEXTURES: u8 = 32;
+
+/// The copies each list of the lead-ins bench names.
+const BENCH_NAMED: usize = 8;
+
+/// Bench, on the card, of a submission's lead-ins on the submitting thread
+/// with lists of state alone among its lists: thirteen lists, each naming
+/// eight textures of 32 the lists before it name too, every fifth given
+/// nothing but state that takes them as a copy's destination and the rest
+/// reading them as a copy's source; rounds with the lead-ins of lists of
+/// state alone left out (`RAVANA_STATE_LEAD_INS_OUT`) taking turns with
+/// rounds without. Prints the lead-ins' time at the half and the 90th
+/// percentile and the lead-in lists made, each way.
+#[test]
+#[ignore = "bench: cargo test --release -p ravana-graphics state_lead_ins_cost -- --ignored --nocapture"]
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn state_lead_ins_cost() {
+    use crate::output::costs::{Part, take_own};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::list::flights::force(false);
+    let titles: Vec<(Vec<u8>, *mut c_void)> = (0..BENCH_TEXTURES)
+        .map(|seed| title_texture(&pattern(seed)))
+        .collect();
+    let mut first = HostList::fresh(host).unwrap();
+    for (_, title) in &titles {
+        assert!(unsafe { ask_upload(&mut first, title.expose_provenance()) });
+    }
+    let copies: Vec<Arc<PcTexture>> = titles
+        .iter()
+        .map(|(_, title)| {
+            unsafe { copy_of(title.expose_provenance(), Ask::Peek) }
+                .map(|(copy, _)| copy)
+                .unwrap()
+        })
+        .collect();
+    let _ = first.list();
+    assert!(first.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: first,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    let mut micros: [Vec<u64>; 2] = Default::default();
+    let mut made = [0; 2];
+    for round in 0..200 {
+        let out = round % 2 == 1;
+        let sides = (0..13)
+            .map(|index| {
+                let mut list = HostList::fresh(host).unwrap();
+                let state = if index % 5 == 2 {
+                    COPY_DEST
+                } else {
+                    COPY_SOURCE
+                };
+                for named in 0..BENCH_NAMED {
+                    list.want(&copies[(2 * index + named) % copies.len()], state);
+                }
+                if state == COPY_SOURCE {
+                    let _ = list.list();
+                }
+                assert!(list.close().is_ok());
+                Side {
+                    host: list,
+                    uploads: Vec::new(),
+                }
+            })
+            .collect();
+        STATE_LEAD_INS_TESTED.set(Some(out));
+        let _ = take_own();
+        Run {
+            sides,
+            order: (0..13).collect(),
+        }
+        .run(host);
+        micros[usize::from(out)].push(take_own().parts[Part::LeadIns as usize]);
+        made[usize::from(out)] = last_lead_ins().0;
+    }
+    STATE_LEAD_INS_TESTED.set(None);
+    for (way, (times, made)) in ["kept", "left out"].iter().zip(micros.iter_mut().zip(made)) {
+        times.sort_unstable();
+        let at = |share: usize| times[(times.len() - 1) * share / 100];
+        println!(
+            "lead-ins of lists of state alone {way}: {} us at the half, {} at the 90th, {made} lead-in lists",
+            at(50),
+            at(90)
+        );
+    }
+    drop(copies);
+    for (memory, title) in titles {
+        assert_eq!(release(title), 0);
         drop(memory);
     }
 }

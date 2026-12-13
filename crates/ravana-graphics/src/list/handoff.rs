@@ -136,8 +136,9 @@ fn speak_clearing(frames: u64, _long: bool) {
 /// started a new shared list, then staging: microseconds asking the write
 /// log in one batch, microseconds of the wide round, checks on the wide
 /// helpers, their summed microseconds, the longest check, and microseconds
-/// staging the uploads that may wait.
-static LEAD_INS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+/// staging the uploads that may wait; last, the state-only lists whose
+/// lead-ins were left out with them.
+static LEAD_INS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 
 /// Whether the lead-ins' line was given to the meter.
 static LEAD_INS_SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -190,9 +191,10 @@ pub(crate) fn last_again() -> usize {
 }
 
 /// Adds `count` lists a submission left out of its queue call as they
-/// recorded nothing but state.
-fn state_only_left_out(count: usize) {
+/// recorded nothing but state, `unled` of them with their lead-ins.
+fn state_only_left_out(count: usize, unled: usize) {
     LEAD_INS[7].fetch_add(u64::try_from(count).unwrap_or(0), Ordering::Relaxed);
+    LEAD_INS[17].fetch_add(u64::try_from(unled).unwrap_or(0), Ordering::Relaxed);
     #[cfg(test)]
     LAST_STATE_ONLY.with(|last| last.set(count));
 }
@@ -249,7 +251,7 @@ fn queue_call_counted(lists: usize) {
     reason = "a second's counts are far below 2^52"
 )]
 fn speak_lead_ins(frames: u64, _long: bool) {
-    let counts: [u64; 17] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
+    let counts: [u64; 18] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
     if counts[3] == 0 {
         return;
     }
@@ -260,7 +262,7 @@ fn speak_lead_ins(frames: u64, _long: bool) {
     crate::output::overlay::staging_second(each(0) / 1000.0, each(13), longest);
     let ms = |at: usize| format!("{:.1}", each(at) / 1000.0);
     let per = |at: usize| format!("{:.1}", each(at));
-    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), joined = per(6), state_only = per(7), queued = per(8), queue_calls = per(9), again = per(10), batch_ms = ms(11), wide_ms = ms(12), checks = per(13), check_ms = ms(14), longest_check_ms = format!("{longest:.1}"), waiting_ms = ms(16), "lead-ins per frame: staging and recording time, lead-in lists made, lists that could have had one, uploads, uploads answered by one batched write-log query, lead-ins joined into a shared list, state-only lists left out, lists queued (title lists, lead-ins and Ravana's own lists), queue calls, lead-ins that started a new shared list (RAVANA_LEAD_INS_AGAIN), and staging: the batched write-log query, the wide round, its checks with their summed and longest time (longest in the second), and the uploads that may wait");
+    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), joined = per(6), state_only = per(7), state_unled = per(17), queued = per(8), queue_calls = per(9), again = per(10), batch_ms = ms(11), wide_ms = ms(12), checks = per(13), check_ms = ms(14), longest_check_ms = format!("{longest:.1}"), waiting_ms = ms(16), "lead-ins per frame: staging and recording time, lead-in lists made, lists that could have had one, uploads, uploads answered by one batched write-log query, lead-ins joined into a shared list, state-only lists left out and of them those whose lead-ins were left out too (RAVANA_STATE_LEAD_INS_OUT), lists queued (title lists, lead-ins and Ravana's own lists), queue calls, lead-ins that started a new shared list (RAVANA_LEAD_INS_AGAIN), and staging: the batched write-log query, the wide round, its checks with their summed and longest time (longest in the second), and the uploads that may wait");
 }
 
 /// Queues `lists` on `host`'s queue `which` after `after`, like
@@ -584,6 +586,34 @@ static STATE_LISTS_OUT: ravana_core::switches::Flag = ravana_core::switches::Fla
     "RAVANA_STATE_LISTS_OUT",
     ravana_core::switches::Rule::OnUnlessZero,
 );
+
+/// Whether such a list's lead-in stays out with it where it would only
+/// move copies, `RAVANA_STATE_LEAD_INS_OUT`, on unless 0: the list never
+/// runs, and it leaves every copy it names in the state it takes it in, as
+/// a change of state within a list records a barrier, which is work; so
+/// the copies stay as the lists before left them, and the lead-ins of the
+/// lists after it join the shared lead-in as though it named none.
+static STATE_LEAD_INS_OUT: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_STATE_LEAD_INS_OUT",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's word, for its own thread alone, on leaving out the lead-ins
+    /// of lists of state alone: none as `RAVANA_STATE_LEAD_INS_OUT` says.
+    pub(crate) static STATE_LEAD_INS_TESTED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether the lead-in of a list of state alone left out of its queue call
+/// stays out with it: `RAVANA_STATE_LEAD_INS_OUT`, a test's word first.
+fn state_lead_ins_out() -> bool {
+    #[cfg(test)]
+    if let Some(out) = STATE_LEAD_INS_TESTED.with(Cell::get) {
+        return out;
+    }
+    STATE_LEAD_INS_OUT.on()
+}
 
 /// A list's PC side taken out for a submission: the PC list and the
 /// upload memory its commands read.
@@ -1122,8 +1152,10 @@ impl Run {
     /// whatever part it is in, each part still beginning a queue call of
     /// its own behind it; any other stays in front of its own list. The
     /// lead-ins are noted as sent on its lists' queue. A list that
-    /// recorded nothing but state is left out, its lead-in kept, unless
-    /// `RAVANA_STATE_LISTS_OUT=0`.
+    /// recorded nothing but state is left out, unless
+    /// `RAVANA_STATE_LISTS_OUT=0`, and with `RAVANA_STATE_LEAD_INS_OUT` its
+    /// lead-in too where it would only move copies, [`Needs::moves_only`]:
+    /// nothing is named, moved or settled for it.
     fn lead_ins(&self, host: &Host, parts: &[usize]) -> LeadIns {
         let mut made = LeadIns::default();
         let placed: Vec<(usize, &HostList)> = self
@@ -1140,8 +1172,10 @@ impl Run {
         let whole = joining && lead_ins_whole();
         let again = joining && LEAD_INS_AGAIN.on();
         let leaving = STATE_LISTS_OUT.on();
+        let unleading = leaving && state_lead_ins_out();
         let mut shared = Shared::at(0);
         let (mut leads, mut joined, mut began, mut state_only) = (0, 0, 0, 0);
+        let mut unled = 0;
         for (&(position, side), staged) in placed.iter().zip(staged) {
             if parts.contains(&position) {
                 if !whole {
@@ -1152,6 +1186,11 @@ impl Run {
                 made.cuts.push(made.lists.len());
             }
             let needs = Needs::of(side, staged);
+            if unleading && !side.card_work() && needs.moves_only() && side.laid().is_empty() {
+                state_only += 1;
+                unled += 1;
+                continue;
+            }
             let mut joins = joining && shared.takes(side, &needs);
             let anew = again && !joins && !needs.is_empty();
             if anew {
@@ -1185,7 +1224,7 @@ impl Run {
             }
             made.lists.push(side.command_list());
         }
-        state_only_left_out(state_only);
+        state_only_left_out(state_only, unled);
         leads += shared.finish(&mut made);
         lead_ins_spent(
             (recording - staging, recording.elapsed()),
@@ -2538,6 +2577,12 @@ impl Needs {
     /// Whether it does nothing.
     fn is_empty(&self) -> bool {
         self.staged.is_empty() && self.brought.is_empty() && !self.moving
+    }
+
+    /// Whether it at most moves copies: it uploads nothing and brings no
+    /// depth copy's sides up.
+    fn moves_only(&self) -> bool {
+        self.staged.is_empty() && self.brought.is_empty()
     }
 
     /// The families of the copies it uploads, brings up or moves for the
