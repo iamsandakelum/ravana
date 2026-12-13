@@ -51,14 +51,15 @@ pub(crate) fn register() {
     });
 }
 
-/// Ravana's handler for the process's end: the pipeline library and play
-/// history are saved while every thread still runs, as one ended may hold
-/// their locks, and the log's lines given a short while to reach its file,
-/// then the images are told as `ExitProcess` would tell them, once every
-/// other thread is ended.
+/// Ravana's handler for the process's end: the session's frame time lows
+/// are said, the pipeline library and play history are saved while every
+/// thread still runs, as one ended may hold their locks, and the log's
+/// lines given a short while to reach its file, then the images are told
+/// as `ExitProcess` would tell them, once every other thread is ended.
 extern "C" fn at_exit() {
     let images = notices::take_all_for_exit();
     start_watchdog();
+    ravana_graphics::output::meter::say_lows();
     ravana_graphics::pipeline::build_queue::save_now();
     ravana_graphics::upscale::shut_down();
     ravana_core::logging::flush(ravana_core::logging::LAST_LINES);

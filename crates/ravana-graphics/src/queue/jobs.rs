@@ -1102,6 +1102,7 @@ pub(crate) fn present(queue: usize, given: Present) {
     let began = Instant::now();
     line.wait_for_presents(most_presents());
     tally_since(Count::AtPresents, began);
+    ravana_core::held::since(ravana_core::held::Held::PresentWaits, began);
 }
 
 /// Has the line looked at again, when its thread runs: a fence or a value

@@ -183,6 +183,18 @@ impl Doing {
         }
     }
 
+    /// What holding a frame its time counts as: nothing in the line,
+    /// lists still gathering, working, or waits of any other kind.
+    pub const fn held(self) -> ravana_core::held::Held {
+        use ravana_core::held::Held;
+        match self {
+            Self::Working | Self::Looking | Self::Woken => Held::LineWorking,
+            Self::Parked(Park::Empty) => Held::LineEmpty,
+            Self::Parked(Park::Gathering) => Held::LineGathering,
+            Self::Parked(_) => Held::LineWaiting,
+        }
+    }
+
     /// The word of the bin `slot`, a park's by its reason.
     pub fn word(slot: usize) -> &'static str {
         match slot {
@@ -236,8 +248,10 @@ impl Clock {
             let spent = micros(now.saturating_duration_since(last));
             let slot = self.doing.slot();
             self.line[slot] = self.line[slot].saturating_add(spent);
+            ravana_core::held::add(self.doing.held(), spent);
             if self.opened.is_some() {
                 self.card[slot] = self.card[slot].saturating_add(spent);
+                ravana_core::held::add(ravana_core::held::Held::CardIdle, spent);
             }
         }
         self.last = Some(now);

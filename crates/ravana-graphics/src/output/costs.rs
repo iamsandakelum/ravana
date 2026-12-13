@@ -134,6 +134,9 @@ pub fn add(cost: Cost, elapsed: Duration, bytes: u64) {
     let spent = micros(elapsed);
     if spent != 0 {
         MICROS[at].fetch_add(spent, Ordering::Relaxed);
+        if cost == Cost::PipelineHold {
+            ravana_core::held::add(ravana_core::held::Held::Pipelines, spent);
+        }
     }
     if bytes != 0 {
         BYTES[at].fetch_add(bytes, Ordering::Relaxed);

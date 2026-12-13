@@ -24,7 +24,12 @@
 //!   one it would run on when free and for its full speed, one below
 //!   normal at most, so the game's threads come first on the fast cores
 //!   and the list threads take what they leave free, an efficiency core
-//!   only when none is.
+//!   only when none is;
+//! - the threads doing streaming work, DirectStorage's workers: one below
+//!   the list threads' priority, the lowest at least, and on the cores
+//!   outside the fast ones where the processor has such cores, the
+//!   efficiency cores of one that mixes core kinds, so a burst of reads,
+//!   inflating and detiling takes no processor a frame's work wants.
 //!
 //! The fast cores are group 0's fastest on a processor that mixes core
 //! kinds, those under the largest cache on one with a die of extra cache
@@ -484,6 +489,37 @@ fn ask_fast_first(kept: u64) {
     }
 }
 
+/// The sets outside the fast cores, asked once: the efficiency cores of a
+/// processor that mixes core kinds; empty where every core is fast.
+static OTHER: OnceLock<Vec<u32>> = OnceLock::new();
+
+/// The placement of a thread doing streaming work, by `switches`, with
+/// `other` the sets outside the fast cores: one below the list threads'
+/// priority, the lowest at least, on `other`, anywhere when it is empty.
+fn streaming(switches: Switches, other: &[u32]) -> Placement<'_> {
+    let list = chosen(Role::List, switches, Kept::default(), &[]).level;
+    Placement {
+        level: (list - 1).clamp(LOWEST, BELOW_NORMAL),
+        sets: other,
+        hold: 0,
+    }
+}
+
+/// Places the calling thread as one doing streaming work, [`streaming`];
+/// one that cannot keep to its cores runs anywhere, said.
+pub(crate) fn place_streaming() {
+    let other = OTHER.get_or_init(|| ravana_sys::cpu::other_sets().unwrap_or_default());
+    let placement = streaming(switches(), other);
+    if let Err(error) = ravana_sys::cpu::set_current_thread_level(placement.level) {
+        tracing::debug!(%error, level = placement.level, "a streaming thread's priority stays as it was");
+    }
+    if !placement.sets.is_empty()
+        && let Err(error) = ravana_sys::cpu::keep_current_thread_on(placement.sets)
+    {
+        tracing::warn!(%error, "a streaming thread could not keep to the cores outside the fast ones");
+    }
+}
+
 /// Places the calling thread, which does `role`; one held to the core
 /// kept for it, said.
 pub(crate) fn place(role: Role) {
@@ -525,7 +561,7 @@ mod tests {
 
     use super::{
         Kept, Placement, Role, Switches, Unkept, chosen, fast_first_of, kept_for_line,
-        list_room_of, mask_of, title_sets_of, without,
+        list_room_of, mask_of, streaming, title_sets_of, without,
     };
 
     /// The fast sets the tests place threads on.
@@ -856,6 +892,34 @@ mod tests {
         assert_eq!(title.len(), 14);
         assert_eq!(list_room_of(&hx, &title, &kept, false), None);
         assert_eq!(list_room_of(&hx, &[], &kept, true), None);
+    }
+
+    /// A streaming thread runs one below the list threads, the lowest at
+    /// least, on the cores outside the fast ones: by default the lowest, as
+    /// the list threads run below normal; with the helpers lowered to
+    /// below normal the list threads too are at the lowest, and it stays
+    /// there.
+    #[test]
+    fn streaming_runs_below_the_list_threads() {
+        let other = [264, 265];
+        let on = Switches {
+            thin_yields: true,
+            thin_anywhere: true,
+            thin_fast_first: true,
+            ..OFF
+        };
+        assert_eq!(chosen(Role::List, on, Kept::default(), &FAST).level, -1);
+        assert_eq!(
+            streaming(on, &other),
+            Placement {
+                level: -2,
+                sets: &other,
+                hold: 0
+            }
+        );
+        assert_eq!(streaming(OFF, &[]).level, -1);
+        let lowered = Switches { helper: -1, ..on };
+        assert_eq!(streaming(lowered, &other).level, -2);
     }
 
     /// A thread placed by its role takes the priority chosen and keeps to

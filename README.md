@@ -366,7 +366,7 @@ The run panel shows the frame rate, memory, pipelines, streaming and start-up ev
 | Key | Function |
 |---|---|
 | <kbd>F1</kbd> | Frame counter. While frame generation runs, it also shows the displayed frame rate. |
-| <kbd>F2</kbd> | Full panel: frame rate and what limits it, picture settings, GPU, memory, CPU and history graphs |
+| <kbd>F2</kbd> | Full panel: frame rate, the session's 1% and 0.2% lows and what limits the frame rate, picture settings, GPU, memory, CPU and history graphs |
 | <kbd>F3</kbd> | Extended figures: frame-time breakdown, GPU clock, NVIDIA Reflex, temperature and power (NVIDIA only), VRAM use, submission thread, uploads, draws and ray-tracing work |
 | <kbd>F4</kbd> | Settings menu. On a controller, press View and Menu together. |
 | <kbd>F7</kbd> | First-person view on or off |

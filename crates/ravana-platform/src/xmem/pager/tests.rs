@@ -10,8 +10,8 @@ use ravana_sys::vm::{self, Placement};
 use super::arena::{Arena, Calls, first_fit, longest_free, slot_bits};
 use super::budget::{CATEGORIES, asked, from_card, gpu_memory, lower_to};
 use super::{
-    BREACHES, Count, GAME, Locked, ResourceMap, SECOND, Title, block_back, block_out, estimate,
-    map_chunks, unmap_chunks,
+    BREACHES, Count, Fit, GAME, Locked, ResourceMap, SECOND, Title, block_back, block_out,
+    charge_in, estimate, fit, map_chunks, unmap_chunks,
 };
 
 /// One test at a time: the counts are the process's.
@@ -74,10 +74,21 @@ impl Setup {
         }
     }
 
-    /// Hands out `map`'s memory.
+    /// Hands out `map`'s memory, nothing allowed past the budget.
     fn map(&mut self, map: &mut Map) -> bool {
+        self.map_past(map, 0)
+    }
+
+    /// Hands out `map`'s memory with `past` bytes allowed past the budget.
+    fn map_past(&mut self, map: &mut Map, past: u64) -> bool {
         let locked = Locked::take(self.title);
-        map_chunks(&mut self.arena, &locked, map.view())
+        map_chunks(&mut self.arena, &locked, map.view(), past)
+    }
+
+    /// Charges `bytes` to the pool with `past` bytes allowed past the
+    /// budget.
+    fn charge(&self, bytes: u64, past: u64) -> bool {
+        charge_in(&Locked::take(self.title), bytes, past)
     }
 
     /// Gives `map`'s memory back.
@@ -199,6 +210,63 @@ fn refused_maps_hand_out_nothing() {
     assert_eq!(word(setup.title.used), 0);
     assert_eq!(setup.arena.held(), (0, 0));
     assert_eq!(setup.arena.free_pages(), 4);
+}
+
+/// With room allowed past the budget a map that passes it is handed out,
+/// counted as past it and the starved byte left clear; one that passes
+/// the room too is refused as at the budget. Charges for texture levels
+/// stand the same way, and the use past the budget comes back under it as
+/// maps and charges go back.
+#[test]
+fn maps_and_charges_pass_the_budget_within_the_room() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut setup = Setup::new(64, 256 << 10);
+    let past_before = SECOND[Count::PastBudget as usize].load(Ordering::Relaxed);
+    let mut first = Map::new(&[], &[192 << 10], 0);
+    assert!(setup.map_past(&mut first, 1 << 20));
+    let mut second = Map::new(&[192 << 10], &[], 0);
+    assert!(setup.map_past(&mut second, 1 << 20));
+    assert_eq!(word(setup.title.used), 384 << 10);
+    assert_eq!(word(setup.title.starved) & 0xFF, 0);
+    assert!(SECOND[Count::PastBudget as usize].load(Ordering::Relaxed) > past_before);
+    let mut third = Map::new(&[], &[1 << 20], 0);
+    assert!(!setup.map_past(&mut third, 1 << 20));
+    assert_eq!(word(setup.title.starved) & 0xFF, 1);
+    assert_eq!(word(setup.title.used), 384 << 10);
+    assert!(setup.charge(256 << 10, 1 << 20));
+    assert_eq!(word(setup.title.used), 640 << 10);
+    assert_eq!(word(setup.title.peak), 640 << 10);
+    assert!(!setup.charge(1 << 20, 1 << 20));
+    assert!(!setup.charge(64 << 10, 0));
+    assert_eq!(word(setup.title.used), 640 << 10);
+    setup.unmap(&mut first);
+    setup.unmap(&mut second);
+    assert_eq!(word(setup.title.used), 256 << 10);
+    assert!(setup.charge(0, 0));
+}
+
+/// A small page past the budget comes with room allowed past it, and none
+/// at the budget without.
+#[test]
+fn small_pages_pass_the_budget_within_the_room() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut setup = Setup::new(16, 128 << 10);
+    let mut big = Map::new(&[], &[128 << 10], 0);
+    assert!(setup.map(&mut big));
+    let mut small = Map::new(&[8 << 10], &[], 0);
+    assert!(!setup.map(&mut small));
+    assert!(setup.map_past(&mut small, 1 << 20));
+    assert_eq!(word(setup.title.used), 192 << 10);
+}
+
+/// The use stands under the budget, past it within the room, or refused.
+#[test]
+fn fits_stand_against_the_budget() {
+    assert_eq!(fit(100, 100, 0), Fit::Under);
+    assert_eq!(fit(101, 100, 0), Fit::Refused);
+    assert_eq!(fit(101, 100, 1), Fit::Past);
+    assert_eq!(fit(102, 100, 1), Fit::Refused);
+    assert_eq!(fit(u64::MAX, u64::MAX - 1, u64::MAX), Fit::Past);
 }
 
 /// A release of memory not handed out is refused and counted, and changes

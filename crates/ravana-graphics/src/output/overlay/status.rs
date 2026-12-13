@@ -249,7 +249,8 @@ pub(super) fn counter(
 }
 
 /// Adds the frames: the rate in gold, the mean frame time and the
-/// longest frame of the last second.
+/// longest frame of the last second, and the session's 1% and 0.2% lows
+/// of play.
 fn frames(panel: &mut Panel, summary: &Summary) {
     let rate = summary
         .rate
@@ -263,6 +264,10 @@ fn frames(panel: &mut Panel, summary: &Summary) {
         .longest
         .map_or_else(dash, |ms| value(&format!("{ms:.0}"), VALUE, " MS"));
     panel.row("LONGEST FRAME", longest);
+    let lows = summary.lows.map_or_else(dash, |(one, fifth)| {
+        value(&format!("{one:.1}"), VALUE, &format!(" / {fifth:.1} FPS"))
+    });
+    panel.row("LOWS 1% / 0.2%", lows);
 }
 
 /// The console's name as the panel gives it: without the family's name.
@@ -927,6 +932,7 @@ mod tests {
         Summary {
             rate: Some((31.6, 31.6)),
             longest: Some(96.4),
+            lows: Some((24.3, 21.0)),
         }
     }
 
@@ -1069,6 +1075,7 @@ mod tests {
                 "FPS",
                 "FRAME TIME",
                 "LONGEST FRAME",
+                "LOWS 1% / 0.2%",
                 "LIMIT",
                 "CUT FIRST",
                 "CONSOLE",
@@ -1136,6 +1143,7 @@ mod tests {
         assert_eq!(row("FRAME TIME"), "31.6 MS");
         assert_eq!(right_of(&panel, "FRAME TIME")[1].colour, DIM);
         assert_eq!(row("LONGEST FRAME"), "96 MS");
+        assert_eq!(row("LOWS 1% / 0.2%"), "24.3 / 21.0 FPS");
         assert_eq!((row("LIMIT"), tone("LIMIT")), (String::from("NONE"), VALUE));
         assert_eq!(
             (row("CUT FIRST"), tone("CUT FIRST")),
@@ -1324,6 +1332,7 @@ mod tests {
                 "FPS",
                 "FRAME TIME",
                 "LONGEST FRAME",
+                "LOWS 1% / 0.2%",
                 "LIMIT",
                 "CUT FIRST",
                 ravana_core::panel::BRAND
@@ -1368,6 +1377,7 @@ mod tests {
         let at = |rate: f64| Summary {
             rate: Some((rate, 1_000.0 / rate)),
             longest: None,
+            lows: None,
         };
         history.add(&at(38.5), &figures);
         assert_eq!(history.rate_levels(), (30.0, vec![255]));
