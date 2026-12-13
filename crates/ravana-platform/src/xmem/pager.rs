@@ -37,6 +37,16 @@
 //! small page is refused while the count stands at the budget. The peak is
 //! kept.
 //!
+//! The game answers a refusal by shrinking what its world streams until
+//! the starved byte stays clear: ground and trees go for a second and
+//! come back. With the pool's charge for texture levels taken over too
+//! ([`charge`]), maps and charges go past the budget, up to
+//! `RAVANA_STREAM_HEADROOM_MB` (1,024) more, while the PC is not short of
+//! memory: the budget the game reads stays the console's, so its own fit
+//! drops texture levels until its use is back under it, and the arena,
+//! plain memory, holds the rest. `0` refuses at the budget, as the
+//! console does.
+//!
 //! The pool's budget is lowered when the card has less memory than the GPU
 //! memory of a console that keeps it apart, the Series X (`budget`).
 //!
@@ -48,6 +58,8 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use ravana_core::switches::Number;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use arena::{Arena, Calls, SLOT, SLOTS, Side};
@@ -80,6 +92,77 @@ const ARENA_FLAGS: u64 = 0x21;
 
 /// The broken invariants told before only their count is.
 const TOLD_BREACHES: u64 = 64;
+
+/// `RAVANA_STREAM_HEADROOM_MB`: the MiB past the game's pool budget that
+/// maps and charges may take while the PC is not short of memory; unset
+/// [`HEADROOM_DEFAULT_MB`], `0` none.
+static HEADROOM_MB: Number = Number::new("RAVANA_STREAM_HEADROOM_MB");
+
+/// [`HEADROOM_MB`] when unset.
+const HEADROOM_DEFAULT_MB: u64 = 1_024;
+
+/// The bytes past the budget the pool may take, from [`take_charges`]:
+/// none until the pool's charge is Ravana's, as the game's own would
+/// refuse every texture level while the use stands past the budget.
+static HEADROOM: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes past the budget asked for: `RAVANA_STREAM_HEADROOM_MB`, else
+/// [`HEADROOM_DEFAULT_MB`].
+fn headroom_asked() -> u64 {
+    let mib = HEADROOM_MB
+        .get()
+        .map_or(HEADROOM_DEFAULT_MB, |mib| u64::try_from(mib).unwrap_or(0));
+    mib.saturating_mul(1 << 20)
+}
+
+/// Whether any bytes past the budget are asked for, so the pool's charge
+/// is worth taking over.
+pub fn headroom_wanted() -> bool {
+    headroom_asked() > 0
+}
+
+/// The pool's charge is Ravana's from now on: the bytes past the budget
+/// asked for are allowed, said once. Called before the game hands
+/// anything out.
+pub fn take_charges() {
+    let bytes = headroom_asked();
+    HEADROOM.store(bytes, Ordering::Relaxed);
+    tracing::info!(target: "xmem", headroom_mib = bytes >> 20, "streamed memory may pass the game's pool budget by this much while the PC has memory, so the game is not refused where the console's would grant (RAVANA_STREAM_HEADROOM_MB)");
+}
+
+/// The bytes past the budget the pool may take now: none while the PC is
+/// short of memory.
+fn headroom_now() -> u64 {
+    if ravana_graphics::resource::room::short() {
+        0
+    } else {
+        HEADROOM.load(Ordering::Relaxed)
+    }
+}
+
+/// How `wanted` bytes in use stand against `budget` with `past` bytes
+/// allowed past it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// At or under the budget.
+    Under,
+    /// Past the budget, within what is allowed past it.
+    Past,
+    /// Past that too: refused.
+    Refused,
+}
+
+/// How `wanted` bytes in use stand against `budget` with `past` more
+/// allowed.
+const fn fit(wanted: u64, budget: u64, past: u64) -> Fit {
+    if wanted <= budget {
+        Fit::Under
+    } else if wanted <= budget.saturating_add(past) {
+        Fit::Past
+    } else {
+        Fit::Refused
+    }
+}
 
 /// Where the game keeps the pager's lock and counters, as addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,10 +276,16 @@ enum Count {
     GivenLevelBlocks,
     /// Blocks for texture levels handed out past the capacity.
     PastCapacity,
+    /// Maps handed out past the budget, within the headroom.
+    PastBudget,
+    /// Charges taken past the budget, within the headroom.
+    ChargesPast,
+    /// Charges refused for the budget.
+    ChargesRefused,
 }
 
 /// How many counts there are.
-const COUNTS: usize = 24;
+const COUNTS: usize = 27;
 
 /// The counts of the second.
 static SECOND: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
@@ -412,7 +501,8 @@ pub fn open(base: usize, len: usize, pool: u64) {
             (0, 0) => u64::MAX,
             (0, budget) | (budget, 0) => budget,
             (pool, budget) => pool.min(budget),
-        };
+        }
+        .saturating_add(HEADROOM.load(Ordering::Relaxed));
         arena_now.cap(capacity);
         tracing::info!(target: "xmem", pool_mib = pool >> 20, capacity_mib = capacity >> 20, "the arena hands out no more than the pool the game asked for");
     }
@@ -486,7 +576,46 @@ pub unsafe fn map(map: *mut u8) -> bool {
         ));
         return false;
     };
-    map_chunks(arena, &locked, unsafe { ResourceMap::new(map) })
+    map_chunks(
+        arena,
+        &locked,
+        unsafe { ResourceMap::new(map) },
+        headroom_now(),
+    )
+}
+
+/// In the place of the pool's charge, `charge(bytes) -> bool`, through
+/// which the mip streaming's jobs count their texture levels in the pool:
+/// the use with `bytes` more kept when it stays under the budget, or past
+/// it within the headroom while the PC has memory, the peak raised; else
+/// the starved byte set and nothing kept, as the game's own does at the
+/// budget. Whether the bytes were taken.
+pub fn charge(bytes: u64) -> bool {
+    let Some(&title) = TITLE.get() else {
+        return false;
+    };
+    charge_in(&Locked::take(title), bytes, headroom_now())
+}
+
+/// [`charge`] under the pager's lock, `title`, with `past` bytes allowed
+/// past the budget.
+fn charge_in(title: &Locked, bytes: u64, past: u64) -> bool {
+    let wanted = title.used().wrapping_add(bytes);
+    match fit(wanted, title.budget(), past) {
+        Fit::Refused => {
+            title.starve();
+            add(Count::ChargesRefused, 1);
+            false
+        }
+        held => {
+            if held == Fit::Past {
+                add(Count::ChargesPast, 1);
+            }
+            title.set_used(wanted);
+            title.raise_peak();
+            true
+        }
+    }
 }
 
 /// In the place of the pager's `unmap(commands, map)`: the map's chunks go
@@ -641,11 +770,17 @@ fn estimate(map: ResourceMap, count: usize) -> u64 {
 }
 
 /// Hands out memory for every chunk of `map` from `arena`, counted in
-/// `title`'s counters, or for none.
-fn map_chunks(arena: &mut Arena, title: &Locked, map: ResourceMap) -> bool {
+/// `title`'s counters, or for none: refused, the starved byte set, when
+/// its estimate passes the budget by more than `past` bytes.
+fn map_chunks(arena: &mut Arena, title: &Locked, map: ResourceMap, past: u64) -> bool {
     let processor = map.processor();
     let count = processor + map.card();
-    if title.used().wrapping_add(estimate(map, count)) > title.budget() {
+    let standing = fit(
+        title.used().wrapping_add(estimate(map, count)),
+        title.budget(),
+        past,
+    );
+    if standing == Fit::Refused {
         title.starve();
         add(Count::RefusedBudget, 1);
         return false;
@@ -655,7 +790,7 @@ fn map_chunks(arena: &mut Arena, title: &Locked, map: ResourceMap) -> bool {
         let size = map.size(index);
         let card = index >= processor;
         let at = if size < BIG {
-            arena.slots(title, slots_for(size), card)
+            arena.slots(title, slots_for(size), card, past)
         } else {
             arena.block(round_page(size), Side::of(card))
         };
@@ -704,6 +839,9 @@ fn map_chunks(arena: &mut Arena, title: &Locked, map: ResourceMap) -> bool {
     }
     title.raise_peak();
     map.take_base();
+    if standing == Fit::Past {
+        add(Count::PastBudget, 1);
+    }
     true
 }
 
@@ -842,6 +980,9 @@ fn speak(_frames: u64, _long: bool) {
         given_level_blocks = count(Count::GivenLevelBlocks),
         level_blocks_past_capacity = count(Count::PastCapacity),
         refused_budget = count(Count::RefusedBudget),
+        past_budget = count(Count::PastBudget),
+        charges_past = count(Count::ChargesPast),
+        charges_refused = count(Count::ChargesRefused),
         refused_maps = count(Count::RefusedMaps),
         refused_room = count(Count::RefusedRoom),
         refused_capacity = count(Count::RefusedCapacity),

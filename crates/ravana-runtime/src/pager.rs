@@ -12,8 +12,11 @@
 //! mappings, which do nothing. All or none: every function's start is checked before the first
 //! is written over. The write-back of placed chunks' cache lines, which the
 //! game runs while its windows are one, as they now are, does nothing: the
-//! card reads copies. On unless `RAVANA_STREAM_ARENA=0`, and only beside the
-//! card levels and the loaded textures on the card.
+//! card reads copies. The pool's charge, through which the mip streaming
+//! counts its texture levels, is Ravana's too unless
+//! `RAVANA_STREAM_HEADROOM_MB=0`, so texture levels and maps alike may pass
+//! the game's budget by the headroom. On unless `RAVANA_STREAM_ARENA=0`,
+//! and only beside the card levels and the loaded textures on the card.
 
 use std::sync::OnceLock;
 
@@ -109,6 +112,12 @@ unsafe extern "system" fn unmap(_commands: usize, map: *mut u8) {
     unsafe { pager::unmap(map) };
 }
 
+/// In the place of the pool's `charge(bytes)`: the bytes counted in the
+/// pool, past the budget within the headroom.
+extern "system" fn charge(bytes: u64) -> u64 {
+    u64::from(pager::charge(bytes))
+}
+
 /// In the place of the pager's `alloc_block(size)`: a block of the arena.
 extern "system" fn alloc_block(size: u64) -> u64 {
     u64::try_from(pager::alloc_block(size)).unwrap_or(0)
@@ -160,6 +169,24 @@ extern "system" fn write_back(map: usize) {
     let at = std::ptr::with_exposed_provenance_mut::<u8>(map);
     let (discarded, reset, kept) = unsafe { pager::give_up_pages(at, &placed) };
     tokens::layer().pages_given(discarded, reset, kept);
+}
+
+/// Puts Ravana's charge in the place of the pool's at `site` of the image
+/// at `base`, so maps and charges may pass the game's budget by the
+/// headroom, unless `RAVANA_STREAM_HEADROOM_MB=0` leaves the game its own
+/// and the budget its edge; a charge that cannot be replaced keeps the
+/// budget the edge too, said.
+fn take_charges(base: usize, site: ravana_title::hooks::Function) {
+    if !pager::headroom_wanted() {
+        return;
+    }
+    let hook = charge as *const () as usize;
+    match unsafe { detour::replace(base + site.offset, site.start, hook) } {
+        Ok(()) => pager::take_charges(),
+        Err(error) => {
+            tracing::warn!(target: "xmem", %error, "the pool's charge could not be replaced; streamed memory is refused at the game's budget");
+        }
+    }
 }
 
 /// Whether the read-back takes `format` through the game's substitution:
@@ -392,6 +419,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) -> Result<(), String> {
             tracing::warn!(target: "xmem", %error, "the write-back of placed chunks could not be replaced; it writes back their cache lines, and no streamed chunk is final");
         }
     }
+    take_charges(base, sites.charge);
     PLACED.store(true, std::sync::atomic::Ordering::Release);
     tracing::info!(target: "xmem", "streamed memory comes from Ravana's arena in the place of the game's streaming pager");
     Ok(())

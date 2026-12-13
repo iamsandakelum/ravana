@@ -344,8 +344,15 @@ impl Arena {
 
     /// `slots` slots, 1 to 16, in a small page of the side, from one that
     /// has them if any: their address. A new page adds 64 KiB to the
-    /// game's count, and is refused while the count stands at the budget.
-    pub(super) fn slots(&mut self, title: &Locked, slots: usize, card: bool) -> Option<usize> {
+    /// game's count, and is refused while the count stands at the budget
+    /// with nothing allowed past it, `past`.
+    pub(super) fn slots(
+        &mut self,
+        title: &Locked,
+        slots: usize,
+        card: bool,
+        past: u64,
+    ) -> Option<usize> {
         if slots < SLOTS {
             let found = (slots..=SLOTS)
                 .filter_map(|run| self.runs[usize::from(card)][run].first().copied())
@@ -358,7 +365,7 @@ impl Arena {
                 return Some(self.address(page) + slot * SLOT);
             }
         }
-        if title.used() == title.budget() {
+        if past == 0 && title.used() == title.budget() {
             add(Count::RefusedBudget, 1);
             return None;
         }
