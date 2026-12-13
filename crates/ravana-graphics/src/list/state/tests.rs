@@ -82,3 +82,216 @@ fn slot_142_takes_the_quad_mask() {
             .all(|&slot| !std::ptr::eq(slot, method))
     );
 }
+
+/// The draws each bench writer binds for in a round.
+const BENCH_DRAWS: u32 = 12_000;
+
+/// The draws a bench writer's list takes before it is closed and started
+/// again, as the game's lists take.
+const BENCH_PER_LIST: u32 = 50;
+
+/// The binds the bench writes down for a draw: three tables, three root
+/// views and a constant.
+const BENCH_BINDS: u32 = 7;
+
+/// The rounds of each way, in turn.
+const BENCH_ROUNDS: usize = 12;
+
+/// The words of the memory each bench writer works through beside its
+/// calls, as the game's threads work through their own: 8 MiB.
+const BENCH_GAME_WORDS: usize = 1 << 20;
+
+/// What a bench writer does before each draw: `touches` words of `game`
+/// stepped to in turn from `seed`, each added to, standing for the game's
+/// own work between its draws; the seed for the next.
+fn game_work(game: &mut [u64], seed: u64, touches: u32) -> u64 {
+    let mut seed = seed;
+    for _ in 0..touches {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let at = usize::try_from(seed).unwrap_or(0) & (game.len() - 1);
+        game[at] = game[at].wrapping_add(1);
+    }
+    seed
+}
+
+/// A bench writer's title allocator and list.
+struct BenchList {
+    /// The allocator.
+    allocator: *mut std::ffi::c_void,
+    /// The list.
+    list: *mut std::ffi::c_void,
+}
+
+impl BenchList {
+    /// A new allocator and list.
+    fn made() -> Self {
+        use crate::list::object::{create_allocator, create_list};
+        use crate::object::S_OK;
+        use windows::Win32::Graphics::Direct3D12::{
+            ID3D12CommandAllocator, ID3D12GraphicsCommandList,
+        };
+        use windows::core::Interface;
+
+        let null = std::ptr::null_mut();
+        let mut allocator = null;
+        let id = ID3D12CommandAllocator::IID;
+        assert_eq!(
+            unsafe { create_allocator(null, 0, &raw const id, &raw mut allocator) },
+            S_OK
+        );
+        let mut list = null;
+        let id = ID3D12GraphicsCommandList::IID;
+        assert_eq!(
+            unsafe { create_list(null, 0, 0, allocator, null, &raw const id, &raw mut list) },
+            S_OK
+        );
+        Self { allocator, list }
+    }
+
+    /// Lets both go, the list's calls applied first.
+    fn release(self) {
+        use crate::list::object::{Allocator, List, close};
+        use crate::object::{S_OK, release};
+
+        assert_eq!(unsafe { close(self.list) }, S_OK);
+        unsafe { crate::list::thin::settle(self.list) };
+        assert_eq!(unsafe { release::<List>(self.list) }, 0);
+        assert_eq!(unsafe { release::<Allocator>(self.allocator) }, 0);
+    }
+}
+
+/// One bench writer's round: binds for [`BENCH_DRAWS`] draws on `list`,
+/// closed and started again every [`BENCH_PER_LIST`], `touches` words of
+/// its own `game` worked through before each draw, once `met` lets every
+/// writer go, binds written lean as `lean` says; the binds left out when
+/// `binding` is false, so the work alone is timed. Its time.
+fn bind_round(
+    (met, list, game): (&std::sync::Barrier, &BenchList, &mut [u64]),
+    (binding, lean, touches): (bool, bool, u32),
+    seed: u64,
+) -> std::time::Duration {
+    use crate::list::object::{close, reset};
+    use crate::list::state::{set_graphics_constant, set_graphics_table, set_graphics_view};
+    use crate::object::S_OK;
+
+    super::LEAN_TESTED.set(Some(lean));
+    let mut seed = seed;
+    met.wait();
+    let began = std::time::Instant::now();
+    for draw in 0..BENCH_DRAWS {
+        seed = game_work(game, seed, touches);
+        if !binding {
+            continue;
+        }
+        let at = 0x1_0000_0000 + u64::from(draw) * 256;
+        for slot in 2..5 {
+            unsafe { set_graphics_table(list.list, slot, at + u64::from(slot) * 32) };
+        }
+        for slot in 5..8 {
+            unsafe { set_graphics_view(list.list, slot, at + u64::from(slot) * 64) };
+        }
+        unsafe { set_graphics_constant(list.list, 0, draw, 0) };
+        if draw % BENCH_PER_LIST == BENCH_PER_LIST - 1 {
+            assert_eq!(unsafe { close(list.list) }, S_OK);
+            assert_eq!(
+                unsafe { reset(list.list, list.allocator, std::ptr::null_mut()) },
+                S_OK
+            );
+        }
+    }
+    let spent = began.elapsed();
+    super::LEAN_TESTED.set(None);
+    spent
+}
+
+/// The cost of the game's binds written down, a bench: with `--ignored
+/// --nocapture` in release, eight threads each bind for 12,000 draws a
+/// round, three tables, three root views and a constant a draw, on a list
+/// of its own closed and started again every 50 draws, the threads applying
+/// list calls taking the calls as they come; the binds written down as
+/// before and lean (`RAVANA_LEAN_BINDS`) in turn, twelve rounds of each,
+/// with the writers doing nothing else and with 64 words of their own
+/// 8 MiB touched before each draw as the game's threads work through their
+/// own memory, that work timed alone and taken away. It tells the
+/// nanoseconds a bind took a writer at the median of its rounds both ways,
+/// and the median of the rounds' differences, a round of each way run
+/// back to back, so what else the processor does meanwhile weighs on both.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release"]
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn binds_written_down_cost() {
+    let writers = 8_usize;
+    let met = std::sync::Arc::new(std::sync::Barrier::new(writers + 1));
+    let (orders, results): (Vec<_>, Vec<_>) = (0..writers)
+        .map(|_| {
+            let (order, taken) = std::sync::mpsc::channel::<(bool, bool, u32)>();
+            let (told, result) = std::sync::mpsc::channel::<std::time::Duration>();
+            (order, (taken, told, result))
+        })
+        .unzip();
+    let mut threads = Vec::new();
+    let mut answers = Vec::new();
+    for (writer, (taken, told, result)) in results.into_iter().enumerate() {
+        let met = std::sync::Arc::clone(&met);
+        answers.push(result);
+        threads.push(std::thread::spawn(move || {
+            let list = BenchList::made();
+            let mut game = vec![0_u64; BENCH_GAME_WORDS];
+            let seed = 0x9E37_79B9_7F4A_7C15_u64 ^ (writer as u64 + 1);
+            while let Ok(way) = taken.recv() {
+                let spent = bind_round((&met, &list, &mut game), way, seed);
+                if told.send(spent).is_err() {
+                    break;
+                }
+            }
+            list.release();
+        }));
+    }
+    let round = |way: (bool, bool, u32)| -> f64 {
+        for order in &orders {
+            order.send(way).unwrap();
+        }
+        met.wait();
+        let mut each: Vec<f64> = answers
+            .iter()
+            .map(|answer| answer.recv().unwrap().as_secs_f64() * 1e9)
+            .collect();
+        each.sort_by(f64::total_cmp);
+        each[each.len() / 2]
+    };
+    let calls = f64::from(BENCH_DRAWS * BENCH_BINDS);
+    let median = |mut values: Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    for touches in [0, 64] {
+        let mut plain = Vec::new();
+        let mut lean = Vec::new();
+        let mut saved = Vec::new();
+        for _ in 0..BENCH_ROUNDS {
+            let work = if touches == 0 {
+                0.0
+            } else {
+                round((false, true, touches))
+            };
+            let before = (round((true, false, touches)) - work) / calls;
+            let after = (round((true, true, touches)) - work) / calls;
+            plain.push(before);
+            lean.push(after);
+            saved.push(before - after);
+        }
+        println!(
+            "binds written down, 8 writers, {} words of their own touched a draw: {:.1} ns a bind as before, {:.1} lean, {:.1} saved at the median of {BENCH_ROUNDS} paired rounds",
+            touches,
+            median(plain),
+            median(lean),
+            median(saved),
+        );
+    }
+    drop(orders);
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}
