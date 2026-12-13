@@ -1,25 +1,26 @@
 //! View slots the title gives back to its view heap's pool of single
-//! views, held back from the pool until no list in flight can name them,
-//! as the reference holds them, unless `RAVANA_FREED_SLOTS_WAIT=0` while
-//! the registry does not serve slots. The pool hands out the slot freed
-//! last at once, with no frame count or fence, and the free stores the
-//! pool's link over the record's first word, while lists recorded before
-//! the free, and some recorded after it in the frame being made, still
-//! pick the slot by an index in their data. On the console the card has
-//! run them by then; here it runs frames behind, and the slot's card side,
-//! made again for the next view the title wrote there or as a record that
-//! names nothing, showed those lists another object's texture, one not
-//! filled yet, or the null: objects flashed brighter or darker for a frame
-//! or two. So a freed slot goes back to the pool once three frames have
-//! begun since its free and the card has finished every submission given a
-//! value by then, those published to be sent and not yet signalled among
-//! them; its card side shows what it showed until then and is made null
-//! just before. Slots go back at each free and at each frame's first
-//! graphics draw (`crate::draw::bake`), not at each submission, as giving
-//! one back makes its card side and lets its texture go. Past 65,536 slots
-//! waiting the oldest go back early, counted and said once, as the pool
-//! keeps no count and hands out nothing once empty. A line a second tells
-//! the slots held back and given back.
+//! views, held back from the pool until no list in flight can name
+//! them, unless `RAVANA_FREED_SLOTS_WAIT=0` while the registry does not
+//! serve slots. The pool hands out the slot freed last at once, with no
+//! frame count or fence, and the free stores the pool's link over the
+//! record's first word, while lists recorded before the free, and some
+//! recorded after it in the frame being made, still pick the slot by an
+//! index in their data. On the console the card has run them by then;
+//! here it runs frames behind, and the slot's card side, made again for
+//! the next view the title wrote there or as a record that names
+//! nothing, showed those lists another object's texture, one not filled
+//! yet, or the null: objects flashed brighter or darker for a frame or
+//! two. So a freed slot goes back to the pool once three frames have
+//! begun since its free and the card has finished every submission
+//! given a value by then, those published to be sent and not yet
+//! signalled among them; its card side shows what it showed until then
+//! and is made null just before. Slots go back at each free and at each
+//! frame's first graphics draw (`crate::draw::bake`), not at each
+//! submission, as giving one back makes its card side and lets its
+//! texture go. Past 65,536 slots waiting the oldest go back early,
+//! counted and said once, as the pool keeps no count and hands out
+//! nothing once empty. A line a second tells the slots held back and
+//! given back.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
