@@ -718,8 +718,9 @@ Ravana works out from the light the visible surfaces send out.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_DSTORAGE_IO` | `handles`, `one`, `overlapped`, `direct` | `handles` | How DirectStorage reads the game's files: a handle for each logical processor, so reads run side by side; `one` the game's handle alone; `overlapped` one overlapped handle; `direct` unbuffered, whole sectors at a time |
-| `RAVANA_DSTORAGE_WORKERS` | a number above 0 | the logical processors | How many threads run DirectStorage requests |
-| `RAVANA_DSTORAGE_PRIORITY` | -2 to 2 | -1: below normal | The priority of DirectStorage's threads |
+| `RAVANA_DSTORAGE_WORKERS` | a number above 0 | the logical processors, twelve at most with `RAVANA_STREAMING_YIELDS` | How many threads run DirectStorage requests |
+| `RAVANA_DSTORAGE_PRIORITY` | -2 to 2 | with `RAVANA_STREAMING_YIELDS` one below the threads applying the game's list calls; else -1: below normal | The priority of DirectStorage's threads. Set, they run at it on any processor |
+| `RAVANA_STREAMING_YIELDS` | `0` | on | DirectStorage's threads, which read, inflate or unpack, detile and make the textures of what the game streams, are twelve at most and run one below the threads applying the game's list calls, the lowest priority by default, on the efficiency cores where the processor has them. A burst of streaming then takes no processor from a frame's work: they had been one for each logical processor, 32 on an i9-14900HX, at the list threads' own priority and on any core. `0` puts them back as they were |
 | `RAVANA_DSTORAGE_STAGING_MB` | MiB | 256 | The least staging limit: the game's own is raised to it, and it caps how much compressed data is in flight at once |
 | `RAVANA_DSTORAGE_HALF` | `1` | off | Submits a queue once half its capacity is enqueued, rather than when the game submits it or it fills |
 | `RAVANA_DSTORAGE_RETRIES` | a number | 12 | How many times pages Windows would not take are written again, the wait doubling from 2 ms to 128 ms, before a request fails |

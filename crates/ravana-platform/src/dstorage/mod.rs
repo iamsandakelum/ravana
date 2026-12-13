@@ -35,6 +35,9 @@ mod pages_tests;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod yields_tests;
+
 /// The factory interface ids the game may ask for, the one it asks for
 /// first.
 const FACTORIES: [Guid; 3] = [
