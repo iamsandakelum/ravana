@@ -9,7 +9,7 @@
 //! While views go to the books one thread maps, as the launcher always
 //! set; `RAVANA_MAP_THREADS` asks for more, or `auto` for 16 while mapping
 //! is busy. Where the game's streaming thread maps, it is lifted above
-//! normal for the call.
+//! normal for the call and put back where the game had it after.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -89,15 +89,39 @@ pub fn wanted() -> usize {
     }
 }
 
+/// A thread lifted above normal for a mapping call, put back at the
+/// priority it had when this goes.
+#[derive(Debug)]
+#[must_use = "the thread goes back to its priority when the lift is dropped"]
+pub struct Lifted(Option<i32>);
+
+impl Drop for Lifted {
+    /// Puts the thread back at the priority it had, where it was lifted.
+    fn drop(&mut self) {
+        if let Some(level) = self.0 {
+            let _ = ravana_sys::cpu::set_current_thread_level(level);
+        }
+    }
+}
+
 /// Lifts the calling thread above normal while it maps when it runs at
 /// lowest or below normal, as the game's streaming thread does: on the
-/// console nothing else wants its core.
-pub fn lift() {
-    if !STREAM_PRIORITY.on() {
-        return;
-    }
-    if matches!(ravana_sys::cpu::current_thread().priority, -2 | -1) {
-        let _ = ravana_sys::cpu::set_current_thread_level(1);
+/// console nothing else wants its core. The thread goes back to the
+/// priority the game gave it once the lift is dropped, at the call's end,
+/// so its own work after it never runs above the game's other threads.
+pub fn lift() -> Lifted {
+    lift_from(
+        STREAM_PRIORITY.on(),
+        ravana_sys::cpu::current_thread().priority,
+    )
+}
+
+/// [`lift`] for a thread at `level`, when the switch is `on`.
+pub(super) fn lift_from(on: bool, level: i32) -> Lifted {
+    if on && matches!(level, -2 | -1) && ravana_sys::cpu::set_current_thread_level(1).is_ok() {
+        Lifted(Some(level))
+    } else {
+        Lifted(None)
     }
 }
 
