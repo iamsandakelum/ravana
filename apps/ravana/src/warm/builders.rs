@@ -873,6 +873,11 @@ fn tally(pass: &Pass<'_, '_>, state: &State, began: Instant) -> Tally {
     let identical: u64 = sum(|shared| shared.identical.load(std::sync::atomic::Ordering::Relaxed));
     let refused: u64 = sum(|shared| shared.refused.load(std::sync::atomic::Ordering::Relaxed));
     let left_out: u64 = sum(|shared| shared.left_out.load(std::sync::atomic::Ordering::Relaxed));
+    let left_out_why = pass.books.iter().fold(0, |bits, shared| {
+        bits | shared
+            .left_out_why
+            .load(std::sync::atomic::Ordering::Relaxed)
+    });
     let set_aside: u64 = sum(|shared| shared.set_aside.load(std::sync::atomic::Ordering::Relaxed));
     let queued: u64 = sum(|shared| shared.left.load(std::sync::atomic::Ordering::Relaxed));
     let starting = state
@@ -897,6 +902,7 @@ fn tally(pass: &Pass<'_, '_>, state: &State, began: Instant) -> Tally {
         queued,
         refused: refused.saturating_sub(left_out),
         left_out,
+        left_out_why,
         set_aside,
         slots,
         pace: (seconds >= 1.0).then(|| f64_of(now_told) / seconds),

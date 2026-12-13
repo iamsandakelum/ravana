@@ -15,7 +15,10 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
-use super::{One, PAGE, Refusal, Shares, buffer_shape, offset_of, pack, refuses, same, shares_of};
+use super::{
+    Bound, One, PAGE, Refusal, Shares, Water, allowed, buffer_shape, offset_of, pack, packed,
+    refuses, same, scaled, shares_of,
+};
 use crate::list::barrier::laid::record;
 use crate::list::barrier::layouts::{
     COPY_DEST, GENERIC_READ, RENDER_TARGET, SHADER_RESOURCE, UNDEFINED, WHOLE,
@@ -45,6 +48,12 @@ const fn one(size: u64, alignment: u64, heap: usize) -> One {
         alignment,
         heap,
     }
+}
+
+/// How far members sharing as `shares` says overlap without the limit: as
+/// far as they like where they share anything, else not at all.
+fn unlimited(shares: &Shares) -> impl Fn(usize, usize) -> u64 + '_ {
+    |a, b| allowed(shares, &[], false, (a, b))
 }
 
 /// Members share where their runs hold a byte in common: two in one page
@@ -83,7 +92,7 @@ fn members_overlap_only_those_they_share_with() {
     let mut shares = Shares::new(ones.len());
     shares.set(0, 1);
     shares.set(1, 2);
-    let (offsets, tops) = pack(&ones, &shares, 1);
+    let (offsets, tops) = pack(&ones, 1, unlimited(&shares));
     assert_eq!(offsets, [0, 0, 12 * MIB, 8 * MIB]);
     assert_eq!(tops, [14 * MIB]);
 }
@@ -99,7 +108,8 @@ fn members_of_one_page_lie_together() {
     ];
     let runs = [run(7, 3, 0, PAGE)];
     let shown: [&[(u64, u64, u64)]; 3] = [&runs, &runs, &runs];
-    let (offsets, tops) = pack(&ones, &shares_of(&shown), 1);
+    let shares = shares_of(&shown);
+    let (offsets, tops) = pack(&ones, 1, unlimited(&shares));
     assert_eq!(offsets, [0, 0, 0]);
     assert_eq!(tops, [6 * MIB]);
 }
@@ -113,7 +123,8 @@ fn heaps_are_packed_apart() {
         one(2 * MIB, PAGE, 2),
         one(MIB, PAGE, 0),
     ];
-    let (offsets, tops) = pack(&ones, &Shares::new(ones.len()), 3);
+    let shares = Shares::new(ones.len());
+    let (offsets, tops) = pack(&ones, 3, unlimited(&shares));
     assert_eq!(offsets, [0, 0, 4 * MIB]);
     assert_eq!(tops, [5 * MIB, 0, 2 * MIB]);
 }
@@ -148,7 +159,7 @@ fn packing_keeps_unshared_members_apart() {
         }
         let shown: Vec<&[(u64, u64, u64)]> = runs.iter().map(Vec::as_slice).collect();
         let shares = shares_of(&shown);
-        let (offsets, tops) = pack(&ones, &shares, 2);
+        let (offsets, tops) = pack(&ones, 2, unlimited(&shares));
         for a in 0..count {
             assert_eq!(offsets[a] % ones[a].alignment, 0);
             assert!(offsets[a] + ones[a].size <= tops[ones[a].heap]);
@@ -159,6 +170,229 @@ fn packing_keeps_unshared_members_apart() {
                 assert!(
                     !meet || shares.get(a, b),
                     "round {round}: members {a} and {b} overlap and share nothing"
+                );
+            }
+        }
+    }
+}
+
+/// Members count the bytes they share page by page: the first and second
+/// share a quarter page, the first and third half a page, the second and
+/// third three quarters of a page and a whole page.
+#[test]
+fn members_count_the_bytes_they_share() {
+    let first = [run(1, 0, 0, PAGE / 2)];
+    let second = [run(1, 0, PAGE / 4, PAGE), run(1, 1, 0, PAGE)];
+    let third = [run(1, 0, 0, PAGE), run(1, 1, 0, PAGE)];
+    let runs: [&[(u64, u64, u64)]; 3] = [&first, &second, &third];
+    let shares = shares_of(&runs);
+    assert_eq!(shares.common(0, 1), PAGE / 4);
+    assert_eq!(shares.common(1, 0), PAGE / 4);
+    assert_eq!(shares.common(0, 2), PAGE / 2);
+    assert_eq!(shares.common(1, 2), PAGE * 3 / 4 + PAGE);
+}
+
+/// A member of `size` bytes on the host over as many of the title's, of
+/// no part of the water's.
+const fn bound(bytes: u64, size: u64) -> Bound {
+    Bound {
+        bytes,
+        size,
+        water: Water::Other,
+    }
+}
+
+/// Two members overlap by their common bytes scaled to each one's host
+/// size, the smaller of the two; none where they share nothing, and as
+/// far as they like without the limit where they share anything.
+#[test]
+fn members_may_overlap_by_their_common_bytes_on_the_host() {
+    assert_eq!(scaled(MIB, 4 * MIB, 4 * MIB), MIB);
+    assert_eq!(scaled(MIB, 2 * MIB, 3 * MIB), 3 * MIB / 2);
+    assert_eq!(scaled(8 * MIB, 2 * MIB, 2 * MIB), 2 * MIB);
+    let bounds = [
+        bound(4 * MIB, 4 * MIB),
+        bound(2 * MIB, 3 * MIB),
+        bound(MIB, MIB),
+    ];
+    let mut shares = Shares::new(3);
+    shares.add(0, 1, MIB);
+    assert_eq!(allowed(&shares, &bounds, true, (0, 1)), MIB);
+    assert_eq!(allowed(&shares, &bounds, true, (1, 0)), MIB);
+    assert_eq!(allowed(&shares, &bounds, true, (0, 2)), 0);
+    assert_eq!(allowed(&shares, &bounds, false, (0, 1)), u64::MAX);
+    assert_eq!(allowed(&shares, &bounds, false, (1, 2)), 0);
+}
+
+/// With the limit, the second member, sharing a mebibyte with the first,
+/// lies over the first's last mebibyte only, where without it it lay over
+/// all of it; the third, all of whose memory the first holds, lies over
+/// the first from the start, apart from the second it shares nothing
+/// with.
+#[test]
+fn members_overlap_no_further_than_they_share() {
+    let ones = [
+        one(4 * MIB, PAGE, 0),
+        one(4 * MIB, PAGE, 0),
+        one(2 * MIB, PAGE, 0),
+    ];
+    let bounds = ones.map(|one| bound(one.size, one.size));
+    let mut shares = Shares::new(3);
+    shares.add(0, 1, MIB);
+    shares.add(0, 2, 2 * MIB);
+    let limited = pack(&ones, 1, |a, b| allowed(&shares, &bounds, true, (a, b)));
+    assert_eq!(limited, (vec![0, 3 * MIB, 0], vec![7 * MIB]));
+    let without = pack(&ones, 1, unlimited(&shares));
+    assert_eq!(without, (vec![0, 0, 4 * MIB], vec![6 * MIB]));
+}
+
+/// The packing tells what the limit spared, with it or without it: the
+/// heaps were members to overlap as far as they share anything, the pair
+/// that would then overlap past its common bytes and its members, largest
+/// first.
+#[test]
+fn the_packing_tells_what_the_limit_spared() {
+    let ones = [
+        one(4 * MIB, PAGE, 0),
+        one(4 * MIB, PAGE, 0),
+        one(2 * MIB, PAGE, 0),
+    ];
+    let bounds = ones.map(|one| bound(one.size, one.size));
+    let mut shares = Shares::new(3);
+    shares.add(0, 1, MIB);
+    shares.add(0, 2, 2 * MIB);
+    for (limit, offsets) in [(true, [0, 3 * MIB, 0]), (false, [0, 0, 4 * MIB])] {
+        let report = packed(&ones, (&shares, &bounds), 1, limit);
+        assert_eq!(report.offsets, offsets);
+        assert_eq!(report.unlimited, 6 * MIB);
+        assert_eq!(report.pairs_past, 1);
+        assert_eq!(report.past, [0, 1]);
+        assert_eq!(report.water_apart, 0);
+    }
+}
+
+/// A 2D texture of `format` with `flags`, as the title describes one.
+fn texture_of(format: u32, flags: u32) -> ResourceDescription {
+    ResourceDescription {
+        dimension: 3,
+        width: 512,
+        height: 512,
+        depth_or_array: 1,
+        mips: 1,
+        format,
+        samples: 1,
+        flags,
+        ..ResourceDescription::default()
+    }
+}
+
+/// The water's float storage, written but never drawn to, and the packed
+/// float target over part of it lie apart, whatever bytes they share,
+/// and are told; where they share all their bytes they lie together. A
+/// packed float texture that is not written as an unordered view, and a
+/// float one that is drawn to, are neither.
+#[test]
+fn the_waters_storage_and_target_lie_apart() {
+    let storage = Water::of(Some(&texture_of(2, 0x4)));
+    let target = Water::of(Some(&texture_of(26, 0x5)));
+    assert_eq!((storage, target), (Water::Storage, Water::Target));
+    assert_eq!(Water::of(Some(&texture_of(26, 0x1))), Water::Other);
+    assert_eq!(Water::of(Some(&texture_of(2, 0x5))), Water::Other);
+    assert_eq!(Water::of(None), Water::Other);
+    let ones = [one(4 * MIB, PAGE, 0), one(MIB, PAGE, 0)];
+    let bounds = [
+        Bound {
+            bytes: 4 * MIB,
+            size: 4 * MIB,
+            water: storage,
+        },
+        Bound {
+            bytes: MIB,
+            size: MIB,
+            water: target,
+        },
+    ];
+    let mut shares = Shares::new(2);
+    shares.add(0, 1, MIB / 2);
+    assert_eq!(allowed(&shares, &bounds, true, (0, 1)), 0);
+    let report = packed(&ones, (&shares, &bounds), 1, true);
+    assert_eq!(report.offsets, [0, 4 * MIB]);
+    assert_eq!(report.water_apart, 1);
+    let whole = [
+        Bound {
+            bytes: MIB,
+            size: 4 * MIB,
+            water: storage,
+        },
+        Bound {
+            bytes: MIB,
+            size: MIB,
+            water: target,
+        },
+    ];
+    let mut all = Shares::new(2);
+    all.add(0, 1, MIB);
+    assert_eq!(allowed(&all, &whole, true, (0, 1)), MIB);
+}
+
+/// However members share, two placed with the limit overlap by no more
+/// than their common bytes allow, each on its alignment under its heap's
+/// top.
+#[test]
+fn packing_holds_every_pair_to_its_common_bytes() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for round in 0..20 {
+        let count = 50 + usize::try_from(next() % 250).unwrap();
+        let mut runs: Vec<Vec<(u64, u64, u64)>> = Vec::with_capacity(count);
+        let mut ones = Vec::with_capacity(count);
+        let mut bounds = Vec::with_capacity(count);
+        for _ in 0..count {
+            let first = next() % 128;
+            let pages = 1 + next() % 16;
+            let section = 1 + next() % 2;
+            let start = (next() % 16) * 4096;
+            let end = PAGE - (next() % 16) * 4096;
+            let shown: Vec<(u64, u64, u64)> = (first..first + pages)
+                .map(|page| {
+                    let from = if page == first { start } else { 0 };
+                    let to = if page + 1 == first + pages && end > from {
+                        end
+                    } else {
+                        PAGE
+                    };
+                    run(section, page, from, to)
+                })
+                .collect();
+            let bytes: u64 = shown.iter().map(|&(_, from, to)| to - from).sum();
+            let size = (bytes * (4 + next() % 5) / 4).next_multiple_of(PAGE);
+            let alignment = if next() % 8 == 0 { 4 * MIB } else { PAGE };
+            runs.push(shown);
+            ones.push(one(size, alignment, usize::try_from(next() % 2).unwrap()));
+            bounds.push(bound(bytes, size));
+        }
+        let shown: Vec<&[(u64, u64, u64)]> = runs.iter().map(Vec::as_slice).collect();
+        let shares = shares_of(&shown);
+        let (offsets, tops) = pack(&ones, 2, |a, b| allowed(&shares, &bounds, true, (a, b)));
+        for a in 0..count {
+            assert_eq!(offsets[a] % ones[a].alignment, 0);
+            assert!(offsets[a] + ones[a].size <= tops[ones[a].heap]);
+            for b in a + 1..count {
+                if ones[a].heap != ones[b].heap {
+                    continue;
+                }
+                let meet = (offsets[a] + ones[a].size)
+                    .min(offsets[b] + ones[b].size)
+                    .saturating_sub(offsets[a].max(offsets[b]));
+                let most = allowed(&shares, &bounds, true, (a, b));
+                assert!(
+                    meet <= most,
+                    "round {round}: members {a} and {b} overlap by {meet} bytes, {most} allowed"
                 );
             }
         }
@@ -464,4 +698,196 @@ fn members_sharing_memory_read_only_what_they_wrote() {
     }
     scopes::TESTED.store(0, Ordering::Relaxed);
     super::TESTED.set(false);
+}
+
+/// The side of the square targets of the test of kept bytes.
+const SIDE: u32 = 256;
+
+/// The bytes of a row of those targets, four a texel.
+const PITCH: u32 = 4 * SIDE;
+
+/// The title's object at `address` of the alias pool: a render target of
+/// [`SIDE`] by [`SIDE`] texels of R8G8B8A8 made through the device, as the
+/// title makes its own.
+fn pool_square(address: u64) -> *mut c_void {
+    let description = ResourceDescription {
+        dimension: 3,
+        width: u64::from(SIDE),
+        height: SIDE,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        flags: 0x1,
+        ..ResourceDescription::default()
+    };
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::without_provenance_mut(8),
+            address,
+            &raw const description,
+            RENDER_TARGET,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// The place of a square target's first level in `buffer`, rows
+/// [`PITCH`] bytes apart.
+fn square_rows(buffer: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(buffer.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT(28),
+                    Width: SIDE,
+                    Height: SIDE,
+                    Depth: 1,
+                    RowPitch: PITCH,
+                },
+            },
+        },
+    }
+}
+
+/// Records on `list` the title taking `object`, whose copy is `copy`, into
+/// use from no layout to copy-dest behind every copy recorded before, its
+/// texels copied from `upload`, and its barrier on to shader resource.
+fn write_square(list: &mut HostList, object: *mut c_void, copy: &PcTexture, upload: &Buffer) {
+    let resource = object.expose_provenance();
+    let copies = Scope {
+        sync: [0x200, 0x200],
+        access: [0x800, 0x400],
+    };
+    let into = entry(
+        resource,
+        [0, 0x200],
+        [0x8000_0000, 0x400],
+        [UNDEFINED, COPY_DEST],
+    );
+    unsafe { record(list, &[copies], &[into]) };
+    copy_between(
+        list,
+        first_of(copy.texture()),
+        square_rows(&upload.resource),
+    );
+    let read = entry(
+        resource,
+        [0x200, 0x1],
+        [0x400, 0x80],
+        [COPY_DEST, SHADER_RESOURCE],
+    );
+    unsafe { record(list, &[], &[read]) };
+}
+
+/// The bytes of the square target's texels `buffer` holds.
+fn square_landed(buffer: &Buffer) -> Vec<u8> {
+    let read = std::ptr::with_exposed_provenance::<u8>(buffer.cpu);
+    let bytes = usize::try_from(PITCH * SIDE).unwrap();
+    unsafe { std::slice::from_raw_parts(read, bytes) }.to_vec()
+}
+
+/// On the card, with the pool shared: two square targets of the alias pool
+/// share one page of the title's memory, the last quarter of the first's
+/// and the first quarter of the second's. The first is written; the
+/// second is taken into use, giving the first up, and written; the first
+/// is taken into use again from no layout with no discard of the title's,
+/// as the title reads what it wrote of a member outside the bytes another
+/// shares, and read. With the limit the second lies over no more of the
+/// first's memory than the page they share, and the first's upper half,
+/// well clear of that page, reads back as it was written; without it the
+/// second lies over all of the first, which reads back the second's
+/// bytes.
+#[test]
+fn bytes_kept_outside_the_shared_page_read_back_as_written() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    let bytes = usize::try_from(PITCH * SIDE).unwrap();
+    let upper = bytes / 2;
+    for (round, limit) in [true, false].into_iter().enumerate() {
+        scopes::TESTED.store(LAYOUTS, Ordering::Relaxed);
+        super::TESTED.set(true);
+        super::UNLIMITED.set(!limit);
+        let base = 0x7745_0000_0000_usize + round * (64 << 20);
+        let section = 0x00B3_0000 + u64::try_from(round).unwrap();
+        ravana_watch::notices::reserved(base, 16 << 20, (0x23, 0x2404));
+        let quarter = u64::from(PITCH * SIDE) * 3 / 4;
+        ravana_watch::notices::view_mapped(base, 1 << 20, section, 0);
+        ravana_watch::notices::view_mapped(base + (4 << 20), 1 << 20, section, quarter);
+        let addresses = [0, 4 << 20].map(|at| u64::try_from(base + at).unwrap());
+        let objects = addresses.map(pool_square);
+        let copies = objects.map(|object| {
+            unsafe { copy_of(object.expose_provenance(), Ask::Make) }
+                .unwrap()
+                .0
+        });
+        assert!(copies.iter().all(|copy| copy.shared()));
+        let offsets = addresses.map(offset_of);
+        assert_eq!(offsets[0] == offsets[1], !limit);
+        let patterns = [0x6B_u8, 0xD2].map(|fill| {
+            (0..u32::try_from(bytes).unwrap())
+                .map(|at| u8::try_from(at % 253).unwrap() ^ fill)
+                .collect::<Vec<u8>>()
+        });
+        let uploads = patterns.each_ref().map(|written| {
+            let upload = make(host, Kind::Upload, u64::try_from(bytes).unwrap()).unwrap();
+            assert!(ravana_sys::safe::write(upload.cpu, written));
+            upload
+        });
+        let back = make(host, Kind::ReadBack, u64::try_from(bytes).unwrap()).unwrap();
+        let [first, second] = &copies;
+        let mut list = HostList::fresh(host).unwrap();
+        write_square(&mut list, objects[0], first, &uploads[0]);
+        run_alone(host, list);
+        let mut list = HostList::fresh(host).unwrap();
+        write_square(&mut list, objects[1], second, &uploads[1]);
+        assert!(list.given_up(first));
+        run_alone(host, list);
+        let mut list = HostList::fresh(host).unwrap();
+        let again = entry(
+            objects[0].expose_provenance(),
+            [0, 0x1],
+            [0x8000_0000, 0x80],
+            [UNDEFINED, SHADER_RESOURCE],
+        );
+        unsafe { record(&mut list, &[], &[again]) };
+        copy_between(
+            &list,
+            square_rows(&back.resource),
+            first_of(first.texture()),
+        );
+        run_alone(host, list);
+        let read = square_landed(&back);
+        assert_eq!(
+            read[..upper] == patterns[0][..upper],
+            limit,
+            "round {round}: the first's upper half kept {} with the limit {limit}",
+            read[..upper] == patterns[0][..upper]
+        );
+        drop(copies);
+        for object in objects {
+            release_last(object);
+        }
+        ravana_watch::notices::unmapping(base, 16 << 20);
+        ravana_watch::notices::freed(base, 16 << 20);
+    }
+    scopes::TESTED.store(0, Ordering::Relaxed);
+    super::TESTED.set(false);
+    super::UNLIMITED.set(false);
 }

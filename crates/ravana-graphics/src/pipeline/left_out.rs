@@ -257,8 +257,10 @@ impl Rules {
     /// again; none for one to make.
     pub fn reason(&self, stages: &[Arc<Shader>], amd: bool) -> Option<&'static str> {
         let held = || stages.iter().filter(|shader| !self.again.names(shader));
-        if !self.again.listed && held().any(|shader| self.listed.contains(&shader.short)) {
-            return Some(LISTED);
+        if !self.again.listed
+            && let Some(shader) = held().find(|shader| self.listed.contains(&shader.short))
+        {
+            return Some(listed_reason(&shader.short));
         }
         if amd && !self.again.listed && held().any(|shader| self.amd_listed.contains(&shader.short))
         {
@@ -279,6 +281,23 @@ impl Rules {
 
 /// The reason a program the list names gives.
 const LISTED: &str = "a program RAVANA_LEAVE_OUT names";
+
+/// The reason the heap compaction pass gives when the list names it.
+const HEAP_LISTED: &str = "the heap compaction pass, which RAVANA_LEAVE_OUT leaves out by default";
+
+/// The reason the heat haze pass gives when the list names it.
+const HAZE_LISTED: &str = "the heat haze pass, which RAVANA_LEAVE_OUT leaves out by default";
+
+/// The reason a program the list names gives, by its short hash: the two
+/// passes left out by default name themselves, so the warm can tell what
+/// it left out.
+fn listed_reason(short: &str) -> &'static str {
+    match short {
+        HEAP_RELOCATION => HEAP_LISTED,
+        HEAT_HAZE => HAZE_LISTED,
+        _ => LISTED,
+    }
+}
 
 /// The reason a program the AMD list names gives on an AMD card.
 const AMD_LISTED: &str = "a program RAVANA_AMD_LEAVE_OUT names, on an AMD card";
@@ -356,7 +375,8 @@ fn speak(_frames: u64, long: bool) {
             .map(|&(calls, _)| calls)
             .sum()
     };
-    let (listed, amd, resolves, probes) = (by(LISTED), by(AMD_LISTED), by(RESOLVE), by(PROBE));
+    let listed = by(LISTED) + by(HEAP_LISTED) + by(HAZE_LISTED);
+    let (amd, resolves, probes) = (by(AMD_LISTED), by(RESOLVE), by(PROBE));
     asked.sort_by_key(|&(calls, _)| std::cmp::Reverse(calls));
     let most: Vec<String> = asked
         .iter()

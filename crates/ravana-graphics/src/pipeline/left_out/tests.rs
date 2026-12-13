@@ -6,8 +6,8 @@
 use std::collections::HashSet;
 
 use super::{
-    AMD_DEFAULT, Again, GLASS_PREPASS, NAME_WINDOW, Named, Rules, fnv1a, listed, name_windows,
-    named_in, names,
+    AMD_DEFAULT, Again, GLASS_PREPASS, HEAP_RELOCATION, HEAT_HAZE, LISTED, NAME_WINDOW, Named,
+    Rules, fnv1a, listed, listed_reason, name_windows, named_in, names,
 };
 use crate::pipeline::{Shader, intern};
 
@@ -218,4 +218,14 @@ fn runs_programs_again() {
     for stage in [&listed_one, &listed_two, &resolve, &rays] {
         assert_eq!(rules.reason(std::slice::from_ref(stage), false), None);
     }
+}
+
+/// The two passes left out by default give reasons that name them, so the
+/// warm can say what it left out; any other program the list names gives
+/// the list's own reason.
+#[test]
+fn the_default_passes_name_themselves() {
+    assert!(listed_reason(HEAP_RELOCATION).starts_with("the heap compaction pass"));
+    assert!(listed_reason(HEAT_HAZE).starts_with("the heat haze pass"));
+    assert_eq!(listed_reason("0123456789abcdef"), LISTED);
 }

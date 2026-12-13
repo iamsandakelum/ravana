@@ -1164,8 +1164,8 @@ mod tests {
     }
 
     /// The picture's step names the scene each mode draws side by side at
-    /// 21:9 and 32:9, DLSS Quality and Balanced on the grid's 16-pixel
-    /// lines: at 3440x1440 Performance 1720x720, Balanced 1984x832 and
+    /// 21:9 and 32:9 on the grid's 16-pixel lines, DLSS Performance up to
+    /// its next one: at 3440x1440 Performance 1728x720, Balanced 1984x832 and
     /// Quality 2288x960, DLAA all of it; at 5120x1440 Performance
     /// 2560x720 and Balanced 2960x832; the game's own upscaler draws the
     /// console's pixels, 2967x1242 at 3440x1440 and 3620x1018 at 5120x1440,
@@ -1179,7 +1179,7 @@ mod tests {
         for (mode, words) in [
             (
                 DlssMode::Performance,
-                "DLSS rebuilds 1720x720 to 3440x1440 with model M",
+                "DLSS rebuilds 1728x720 to 3440x1440 with model M",
             ),
             (
                 DlssMode::Balanced,
@@ -1223,7 +1223,7 @@ mod tests {
     }
 
     /// On a Series S the picture step names the scene each mode draws from
-    /// 1920x1080. The laptop's default, DLSS Performance, draws 960x540,
+    /// 1920x1080. The laptop's default, DLSS Performance, draws 960x544,
     /// Balanced 1104x624, and DLAA the Series S's own 1280x720. DLSS
     /// answering the game's own upscaler rebuilds 1280x720. Without DLSS
     /// files, the game's own upscaler draws it.
@@ -1235,7 +1235,7 @@ mod tests {
         let step = |chosen: &Screen| start(chosen, false).steps[2].text.clone();
         assert_eq!(
             step(&chosen),
-            "DLSS rebuilds 960x540 to 1920x1080 with model M"
+            "DLSS rebuilds 960x544 to 1920x1080 with model M"
         );
         chosen.config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Balanced));
         assert_eq!(
