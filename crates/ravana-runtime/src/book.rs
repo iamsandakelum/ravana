@@ -556,11 +556,12 @@ mod tests {
         assert_eq!(read.row(Setting::Upscaling).applies, Applies::NextStart);
     }
 
-    /// Ray tracing is on the Lighting page and steps from off to the
-    /// shader cores and on to the RT cores as the launch screen offers
-    /// them, each read with no mark, written to the file and taking hold
-    /// from the next start, as the line a change leaves says; on the RT
-    /// cores the dark areas say they take effect only with ray tracing off.
+    /// Ray tracing is on the Lighting page and reads DXR hardware
+    /// acceleration by default; it steps back to the shader cores and to
+    /// off, writing off to the file, and forward again to the RT cores,
+    /// which takes the key out again, each read with no mark and taking
+    /// hold from the next start, as the line a change leaves says; the dark
+    /// areas take effect only with ray tracing off.
     #[test]
     fn ray_tracing_offers_the_rt_cores() {
         use ravana_graphics::output::overlay::menu::{Book, Outcome};
@@ -575,7 +576,10 @@ mod tests {
         let mut read = read();
         read.file = Some(file.clone());
         let row = read.row(Setting::RayTracing);
-        assert_eq!((row.value.as_str(), row.mark.as_str()), ("Off", ""));
+        assert_eq!(
+            (row.value.as_str(), row.mark.as_str()),
+            ("DXR hardware acceleration", "")
+        );
         let mut settings = super::Settings {
             known: true,
             read: Some(read),
@@ -586,20 +590,33 @@ mod tests {
             ))
         };
         assert_eq!(
+            settings.step("ray tracing", true),
+            line("On the shader cores")
+        );
+        assert_eq!(settings.step("ray tracing", true), line("Off"));
+        assert_eq!(settings.step("ray tracing", true), Outcome::Same);
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains("ray_tracing = \"off\""), "{written}");
+        let read = settings.read.as_ref().unwrap();
+        assert_eq!(read.row(Setting::RayTracing).value, "Off");
+        assert_eq!(read.row(Setting::DarkAreas).mark, "");
+        assert_eq!(
             settings.step("ray tracing", false),
             line("On the shader cores")
         );
-        assert_eq!(settings.step("ray tracing", false), line("On the RT cores"));
-        assert_eq!(settings.step("ray tracing", false), Outcome::Same);
+        assert_eq!(
+            settings.step("ray tracing", false),
+            line("DXR hardware acceleration")
+        );
         let written = std::fs::read_to_string(&file).unwrap();
-        assert!(written.contains("ray_tracing = \"hardware\""), "{written}");
+        assert!(!written.contains("ray_tracing"), "{written}");
         let read = settings.read.as_ref().unwrap();
         let row = read.row(Setting::RayTracing);
         assert_eq!(
             (row.value.as_str(), row.note.as_str(), row.mark.as_str()),
             (
-                "On the RT cores",
-                "through DXR · the game's light, shadows and reflections",
+                "DXR hardware acceleration",
+                "on the RT cores · the game's light, shadows and reflections",
                 ""
             )
         );
