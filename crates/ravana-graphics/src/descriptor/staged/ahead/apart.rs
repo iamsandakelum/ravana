@@ -72,6 +72,12 @@ static BUSY: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
+/// What the thread runs each time it takes calls, for benches whose game
+/// threads take test switches of their own, which the thread takes too so
+/// it makes the views those threads would have.
+#[cfg(test)]
+pub(crate) static WAYS: Mutex<Option<fn()>> = Mutex::new(None);
+
 thread_local! {
     /// This game thread's queue, once it handed a call.
     static MINE: RefCell<Option<Arc<Queue>>> = const { RefCell::new(None) };
@@ -197,6 +203,10 @@ fn current() -> Vec<Arc<Queue>> {
 /// Takes every queue's calls in turn through `taken` and makes their
 /// views, the time counted: whether there were any.
 fn take_all(queues: &[Arc<Queue>], taken: &mut Vec<Call>) -> bool {
+    #[cfg(test)]
+    if let Some(ways) = *locked(&WAYS) {
+        ways();
+    }
     let began = Instant::now();
     let mut any = false;
     for queue in queues {

@@ -1713,8 +1713,9 @@ fn calls_written_down_game_shaped() {
 /// Whole game-shaped frames written down while the threads applying list
 /// calls are held, then applied by all of them at once, idle and with the
 /// fast cores crowded, the run's threads placed as the game's are and each
-/// draw viewing per-draw memory anew: run once for each
-/// `RAVANA_THIN_THREADS` to tell what more threads buy.
+/// draw viewing per-draw memory anew, the views' own thread
+/// (`RAVANA_VIEWS_APART`) taking the game's ways as the writers do: run
+/// once for each `RAVANA_THIN_THREADS` to tell what more threads buy.
 #[test]
 #[ignore = "a bench: run with --ignored --nocapture, in release, with RAVANA_THIN on"]
 #[expect(clippy::print_stdout, reason = "a bench tells why it does not run")]
@@ -1732,5 +1733,8 @@ fn game_frames_through_the_list_threads() {
     };
     ravana_watch::place_helper();
     let scene = game_scene(host.views().views);
+    let ways = &crate::descriptor::staged::ahead::apart::WAYS;
+    *ways.lock().unwrap_or_else(PoisonError::into_inner) = Some(|| Ways::GAME.take());
     bench_scene(host, &scene, (Shape::Game, Run::Frames));
+    *ways.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
