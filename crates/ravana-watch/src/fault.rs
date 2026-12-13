@@ -140,6 +140,7 @@ fn handle_write(fault: &mut Fault<'_>, address: usize, ours: bool) -> Verdict {
         let spent = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
         WRITES[0].fetch_add(1, Ordering::Relaxed);
         WRITES[1].fetch_add(spent, Ordering::Relaxed);
+        ravana_core::held::add(ravana_core::held::Held::Faults, spent);
     }
     verdict
 }

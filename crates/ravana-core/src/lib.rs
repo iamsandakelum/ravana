@@ -7,6 +7,7 @@ pub mod display;
 mod error;
 pub mod graphics;
 pub mod guard;
+pub mod held;
 pub mod logging;
 pub mod monitor;
 pub mod output;

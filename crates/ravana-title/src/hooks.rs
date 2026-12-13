@@ -162,6 +162,11 @@ pub struct StreamPager {
     /// map's card chunks, for the console's card to see what its processor
     /// wrote, and otherwise does nothing.
     pub write_back: Function,
+    /// `charge(bytes) -> bool`, under the pager's lock: the pool's use with
+    /// `bytes` more when it stays within the budget, else the starved byte
+    /// set; the mip streaming's jobs count their texture levels through
+    /// it.
+    pub charge: Function,
     /// The pager's lock.
     pub lock: usize,
     /// The functions that take and give the lock, each given its address.
@@ -358,6 +363,11 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
             start: &[0x48, 0x8B, 0x05, 0xF9, 0x64, 0xD2, 0x04],
             moved: &[3],
         },
+        charge: Function {
+            offset: 0x221_C0C0,
+            start: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE],
+            moved: &[],
+        },
         lock: 0x71B_FAD8,
         take_lock: 0x4B40,
         give_lock: 0x4D9_DAB0,
@@ -469,7 +479,7 @@ mod tests {
         for (_, function) in pager
             .functions()
             .into_iter()
-            .chain([("write-back", pager.write_back)])
+            .chain([("write-back", pager.write_back), ("charge", pager.charge)])
             .chain(HOOKS_1_0_2_1.pager_releases.functions())
             .chain(HOOKS_1_0_2_1.slot_free.functions())
             .chain(HOOKS_1_0_2_1.video_planes.functions())

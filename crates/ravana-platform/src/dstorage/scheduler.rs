@@ -2,7 +2,13 @@
 //! every queue's submitted requests on one pool of workers, in parallel,
 //! started in queue order, queues served by weighted round robin over
 //! three priority classes (about tenfold a level, counted in bytes), with
-//! at most the staging buffer's worth of compressed source in flight.
+//! at most the staging buffer's worth of compressed source in flight. The
+//! workers read, inflate or unpack, and detile and make the textures of
+//! the streamed levels they bring, so with `RAVANA_STREAMING_YIELDS` (on
+//! unless 0) they are twelve at most and placed as streaming work, one
+//! below the threads applying the game's list calls and on the
+//! efficiency cores where the processor has them: a burst of streaming
+//! then takes no processor from a frame's work.
 //! What stays in order is completion: a status entry is written once every
 //! request enqueued before it on its queue has finished, with the first
 //! failure in queue order since the status before, or success. Where a
@@ -34,6 +40,66 @@ static WORKERS: Number = Number::new("RAVANA_DSTORAGE_WORKERS");
 /// `RAVANA_DSTORAGE_PRIORITY`: the workers' priority, -2 to 2; 0 leaves
 /// them at normal.
 static PRIORITY: Number = Number::new("RAVANA_DSTORAGE_PRIORITY");
+
+/// `RAVANA_STREAMING_YIELDS`: on unless 0, the workers are
+/// [`YIELDING_WORKERS`] at most and placed as streaming work, below the
+/// threads applying the game's list calls and on the efficiency cores,
+/// unless `RAVANA_DSTORAGE_WORKERS` and `RAVANA_DSTORAGE_PRIORITY` say
+/// otherwise.
+static YIELDS: Flag = Flag::new("RAVANA_STREAMING_YIELDS", Rule::OnUnlessZero);
+
+/// The most workers when they yield and `RAVANA_DSTORAGE_WORKERS` is
+/// unset.
+const YIELDING_WORKERS: usize = 12;
+
+/// The workers' priority without a switch and without yielding: below
+/// normal.
+const BELOW_NORMAL: i32 = -1;
+
+/// How a worker places itself at its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Placing {
+    /// At this priority, -2 to 2, on any processor; 0 leaves it at normal.
+    Level(i32),
+    /// As streaming work (`ravana_watch::place_streaming`).
+    Streaming,
+}
+
+/// How many workers run, of `processors` logical processors: as many as
+/// `asked`, a number above 0, else `processors`, at most
+/// [`YIELDING_WORKERS`] when they `yield_`.
+pub(crate) fn workers_for(asked: Option<i64>, processors: usize, yield_: bool) -> usize {
+    asked
+        .and_then(|count| usize::try_from(count).ok())
+        .filter(|&count| count > 0)
+        .unwrap_or(if yield_ {
+            processors.clamp(1, YIELDING_WORKERS)
+        } else {
+            processors
+        })
+}
+
+/// How the workers place themselves: at the priority `asked` where set,
+/// clamped to -2 to 2; else as streaming work when they `yield_`; else
+/// below normal.
+pub(crate) fn placing_for(asked: Option<i64>, yield_: bool) -> Placing {
+    match asked {
+        Some(level) => Placing::Level(i32::try_from(level.clamp(-2, 2)).unwrap_or(BELOW_NORMAL)),
+        None if yield_ => Placing::Streaming,
+        None => Placing::Level(BELOW_NORMAL),
+    }
+}
+
+/// Places the calling worker as `placing` says.
+pub(crate) fn place(placing: Placing) {
+    match placing {
+        Placing::Streaming => ravana_watch::place_streaming(),
+        Placing::Level(0) => {}
+        Placing::Level(level) => {
+            let _ = ravana_sys::cpu::set_current_thread_level(level);
+        }
+    }
+}
 
 /// `RAVANA_DSTORAGE_STAGING_MB`: the least staging limit the game's own
 /// size is raised to, in MiB.
@@ -695,8 +761,9 @@ struct Scheduler {
 static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
 
 /// The scheduler, its workers started the first time: as many as
-/// `RAVANA_DSTORAGE_WORKERS` says, else logical processors, below normal
-/// unless `RAVANA_DSTORAGE_PRIORITY` says otherwise.
+/// `RAVANA_DSTORAGE_WORKERS` says, else logical processors, twelve at most
+/// with `RAVANA_STREAMING_YIELDS`; placed as streaming work with it, else
+/// below normal, unless `RAVANA_DSTORAGE_PRIORITY` says otherwise.
 fn scheduler() -> &'static Scheduler {
     let mut started = false;
     let scheduler = SCHEDULER.get_or_init(|| {
@@ -708,26 +775,21 @@ fn scheduler() -> &'static Scheduler {
         }
     });
     if started {
-        let workers = WORKERS
-            .get()
-            .and_then(|count| usize::try_from(count).ok())
-            .filter(|&count| count > 0)
-            .unwrap_or_else(read::processors);
-        let priority = i32::try_from(PRIORITY.or(-1).clamp(-2, 2)).unwrap_or(-1);
+        let yield_ = YIELDS.on();
+        let workers = workers_for(WORKERS.get(), read::processors(), yield_);
+        let placing = placing_for(PRIORITY.get(), yield_);
         let running = (0..workers)
             .filter(|number| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {number}"))
                     .spawn(move || {
-                        if priority != 0 {
-                            let _ = ravana_sys::cpu::set_current_thread_level(priority);
-                        }
+                        place(placing);
                         work();
                     })
                     .is_ok()
             })
             .count();
-        tracing::info!(target: "dstorage", workers = running, priority, "DirectStorage workers started");
+        tracing::info!(target: "dstorage", workers = running, placing = ?placing, "DirectStorage workers started (RAVANA_STREAMING_YIELDS)");
         second::start(running);
     }
     scheduler
@@ -769,6 +831,7 @@ fn work() {
         log::read_done(&job, began, result);
         second::read_done(&job.request, began.elapsed(), result.is_ok());
         tokens::layer().landed(destination, result.is_ok());
+        ravana_core::held::since(ravana_core::held::Held::Streaming, began);
         let mut completions = Vec::new();
         let starved = {
             let mut state = lock(scheduler);

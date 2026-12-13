@@ -33,6 +33,7 @@ pub(super) fn summary() -> Summary {
     Summary {
         rate: Some((18.2, 55.0)),
         longest: Some(140.0),
+        lows: Some((14.3, 11.8)),
     }
 }
 

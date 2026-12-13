@@ -92,6 +92,13 @@ pub fn place_list_thread() {
     place::place(place::Role::List);
 }
 
+/// Places the calling thread as one doing streaming work: one below the
+/// threads applying the game's list calls, the lowest at least, and on the
+/// cores outside the fast ones where the processor has them.
+pub fn place_streaming() {
+    place::place_streaming();
+}
+
 /// Whether the submission query stands.
 pub fn standing() -> bool {
     log::LOG.standing()

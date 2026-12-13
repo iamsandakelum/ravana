@@ -1,5 +1,6 @@
 //! The frame times the panels show, from the presents' intervals: the rate,
-//! the mean frame time and the longest frame over the last second.
+//! the mean frame time and the longest frame over the last second, beside
+//! the session's lows of play the meter keeps.
 
 use std::collections::VecDeque;
 
@@ -24,6 +25,9 @@ pub(super) struct Summary {
     /// The last second's longest frame in milliseconds; none before a
     /// frame.
     pub longest: Option<f64>,
+    /// The session's 1% and 0.2% lows of play, frames a second; none
+    /// before a frame of play.
+    pub lows: Option<(f64, f64)>,
 }
 
 /// Microseconds as milliseconds.
@@ -55,7 +59,8 @@ impl Frames {
         self.second_us = 0;
     }
 
-    /// What the frames come to now.
+    /// What the frames come to now, with the session's lows of play as
+    /// the meter keeps them.
     pub(super) fn summary(&self) -> Summary {
         let count = u32::try_from(self.second.len()).unwrap_or(u32::MAX);
         let rate = (count > 0 && self.second_us > 0).then(|| {
@@ -67,7 +72,12 @@ impl Frames {
             .iter()
             .max()
             .map(|&longest| ms(u64::from(longest)));
-        Summary { rate, longest }
+        let lows = crate::output::meter::session_lows().map(|told| (told.low_1, told.low_0_2));
+        Summary {
+            rate,
+            longest,
+            lows,
+        }
     }
 }
 

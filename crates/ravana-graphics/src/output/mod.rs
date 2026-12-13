@@ -24,6 +24,7 @@ pub mod frame_records;
 pub mod hold;
 pub mod keepalive;
 mod logo;
+pub mod lows;
 pub mod meter;
 pub mod overlay;
 pub mod places;
@@ -32,6 +33,7 @@ pub mod present;
 pub mod route;
 pub mod scene;
 pub mod shapes;
+pub mod slow;
 pub mod tally;
 pub mod vrr;
 

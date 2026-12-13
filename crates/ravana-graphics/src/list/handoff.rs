@@ -387,10 +387,13 @@ fn timed_ahead<T>(piece: Ahead, work: impl FnOnce() -> T) -> T {
     }
     let started = Instant::now();
     let result = work();
-    AHEAD[piece as usize].fetch_add(
-        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
-    );
+    let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    AHEAD[piece as usize].fetch_add(micros, Ordering::Relaxed);
+    match piece {
+        Ahead::Tokens => ravana_core::held::add(ravana_core::held::Held::TokenDrains, micros),
+        Ahead::Allotments => ravana_core::held::add(ravana_core::held::Held::Allotments, micros),
+        _ => {}
+    }
     result
 }
 
@@ -1534,7 +1537,10 @@ pub(crate) const fn settle_due(now: u64, last: u64, every: Option<i64>) -> bool 
 /// more, as [`super::flights::settle`] does, the time counted as
 /// preparing's flight waits; whether it waited.
 fn wait_for_flights(why: Why, still: impl Fn() -> bool) -> bool {
-    costs::timed(Part::FlightWaits, || super::flights::settle(why, still))
+    let began = Instant::now();
+    let waited = costs::timed(Part::FlightWaits, || super::flights::settle(why, still));
+    ravana_core::held::since(ravana_core::held::Held::FlightWaits, began);
+    waited
 }
 
 /// What a submission does for the sweep.

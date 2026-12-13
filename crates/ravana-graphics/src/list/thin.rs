@@ -1151,8 +1151,10 @@ pub unsafe fn pipeline_set(this: *mut c_void, pipeline: *mut c_void) {
     }
     stream.settle();
     stream.at_call.store(true, Ordering::Relaxed);
+    let waited = micros_since(began);
     COUNTS[5].fetch_add(1, Ordering::Relaxed);
-    COUNTS[6].fetch_add(micros_since(began), Ordering::Relaxed);
+    COUNTS[6].fetch_add(waited, Ordering::Relaxed);
+    ravana_core::held::add(ravana_core::held::Held::BakeWaits, waited);
 }
 
 /// Drops the calls of the list at `this` written down for no submitted
