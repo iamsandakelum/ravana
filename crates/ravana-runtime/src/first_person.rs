@@ -1,11 +1,14 @@
-//! The game's first-person view, only with `RAVANA_FIRST_PERSON=1`. The
+//! The game's first-person view, unless `RAVANA_FIRST_PERSON=0`. The
 //! game's own test picks the first-person camera when its view mode is 2,
 //! and none of its controls sets that mode. While first person is asked
 //! for, Ravana's code at the entry of the game's camera selector, on the
 //! game's camera thread, holds the mode at 2; once it no longer is, the
 //! mode the game had is put back. F7 and `[controls] first_person` ask
-//! for it. Build 1.0.2.1 only: the selector's first instructions and the
-//! view's accessor are checked before anything is written.
+//! for it. Until first person is first asked for, the code returns at
+//! once and never calls the game's view accessor, so loads and starts run
+//! the game's camera code as it is. Build 1.0.2.1 only: the selector's
+//! first instructions and the view's accessor are checked before anything
+//! is written.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -67,6 +70,11 @@ const fn chosen(mode: u32, asked: bool, held: bool, saved: u32) -> Option<u32> {
 /// thread: the view mode held at first person while it is asked for, and
 /// the game's own put back once it no longer is.
 extern "system" fn selecting() {
+    let asked = ravana_input::view::first_person();
+    let held = HELD.load(Ordering::Relaxed);
+    if !asked && !held {
+        return;
+    }
     let accessor = ACCESSOR.load(Ordering::Acquire);
     if accessor == 0 {
         return;
@@ -77,8 +85,6 @@ extern "system" fn selecting() {
     }
     let mode = (view + MODE_AT) as *mut u32;
     let now = unsafe { mode.read_unaligned() };
-    let asked = ravana_input::view::first_person();
-    let held = HELD.load(Ordering::Relaxed);
     let Some(next) = chosen(now, asked, held, SAVED.load(Ordering::Relaxed)) else {
         return;
     };
@@ -135,15 +141,15 @@ extern "system" fn select() {
 }
 
 /// Whether `value`, the `RAVANA_FIRST_PERSON` switch, asks for the
-/// detour: only `1`. Off by default: on every camera select the detour
-/// asked the game's view accessor, and some starts then stayed on the
-/// loading screen before the world's camera took over.
+/// detour: unless `0`. The detour asks the game's view accessor only once
+/// first person is asked for, so the game's camera code runs as it is
+/// until F7 or `[controls] first_person` asks.
 fn asked_by(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|value| value == "1")
+    value.is_none_or(|value| value != "0")
 }
 
 /// Detours the game's camera selector in the image at `base` whose
-/// executable hashes to `build`, only with `RAVANA_FIRST_PERSON=1` and the
+/// executable hashes to `build`, unless `RAVANA_FIRST_PERSON=0`, with the
 /// build and its code the ones known. Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
     if !asked_by(std::env::var_os("RAVANA_FIRST_PERSON").as_deref()) {
@@ -185,12 +191,12 @@ mod tests {
         assert_eq!(chosen(1, false, false, 0), None);
     }
 
-    /// The detour is off unless the switch is `1`: unset and `0` leave the
-    /// game's camera selector alone.
+    /// The detour is on unless the switch is `0`: unset and `1` place it,
+    /// `0` leaves the game's camera selector alone.
     #[test]
-    fn off_unless_switched_on() {
+    fn on_unless_switched_off() {
         use std::ffi::OsStr;
-        assert!(!super::asked_by(None));
+        assert!(super::asked_by(None));
         assert!(!super::asked_by(Some(OsStr::new("0"))));
         assert!(super::asked_by(Some(OsStr::new("1"))));
     }
