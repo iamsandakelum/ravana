@@ -301,8 +301,9 @@ pub unsafe extern "system" fn set_quad_mask(this: *mut c_void, mask: u64) {
 }
 
 /// `SetComputeRootDescriptorTable(index, first)`: with the game's table
-/// fills heard, the note of the table this thread just filled taken, and
-/// the table told to the next round when rounds leave it to the draws.
+/// fills heard, the note of the table this thread just filled taken, the
+/// table told to the next round when rounds leave it to the draws, and the
+/// views of its placed buffers made with `RAVANA_VIEWS_AHEAD`.
 ///
 /// # Safety
 ///
@@ -310,9 +311,11 @@ pub unsafe extern "system" fn set_quad_mask(this: *mut c_void, mask: u64) {
 pub unsafe extern "system" fn set_compute_table(this: *mut c_void, index: u32, first: u64) {
     if crate::descriptor::fills::wanted()
         && let Some(layout) = crate::descriptor::fills::noted(first)
-        && crate::descriptor::fills::rounds_leave()
     {
-        crate::descriptor::fills::describe(first, layout);
+        if crate::descriptor::fills::rounds_leave() {
+            crate::descriptor::fills::describe(first, layout);
+        }
+        crate::descriptor::staged::ahead::table_bound(first, layout);
     }
     let index = usize::try_from(index).unwrap_or(usize::MAX);
     unsafe {
@@ -323,8 +326,9 @@ pub unsafe extern "system" fn set_compute_table(this: *mut c_void, index: u32, f
 }
 
 /// `SetGraphicsRootDescriptorTable(index, first)`: with the game's table
-/// fills heard, the note of the table this thread just filled taken, and
-/// the table told to the next round when rounds leave it to the draws.
+/// fills heard, the note of the table this thread just filled taken, the
+/// table told to the next round when rounds leave it to the draws, and the
+/// views of its placed buffers made with `RAVANA_VIEWS_AHEAD`.
 ///
 /// # Safety
 ///
@@ -332,9 +336,11 @@ pub unsafe extern "system" fn set_compute_table(this: *mut c_void, index: u32, f
 pub unsafe extern "system" fn set_graphics_table(this: *mut c_void, index: u32, first: u64) {
     if crate::descriptor::fills::wanted()
         && let Some(layout) = crate::descriptor::fills::noted(first)
-        && crate::descriptor::fills::rounds_leave()
     {
-        crate::descriptor::fills::describe(first, layout);
+        if crate::descriptor::fills::rounds_leave() {
+            crate::descriptor::fills::describe(first, layout);
+        }
+        crate::descriptor::staged::ahead::table_bound(first, layout);
     }
     let index = usize::try_from(index).unwrap_or(usize::MAX);
     unsafe {

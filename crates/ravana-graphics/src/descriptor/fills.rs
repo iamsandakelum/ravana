@@ -108,23 +108,27 @@ pub fn layouts(count_at: usize) {
 /// Tells the next round of the table at `table` a bind found its fill's
 /// note for, its slot count read from its layout at `layout`.
 pub fn describe(table: u64, layout: u64) {
-    let Ok(at) = usize::try_from(layout) else {
+    let Some(count) = slots(layout) else {
         return;
     };
-    let mut count = [0_u8; 2];
-    if !ravana_sys::safe::read(at + COUNT_AT.load(Ordering::Relaxed), &mut count) {
-        return;
-    }
-    let count = u32::from(u16::from_le_bytes(count));
-    if count == 0 {
-        return;
-    }
     MINE.with(|mine| {
         mine.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((table, count));
     });
     tally(Counted::Told, 1);
+}
+
+/// The slot count of the layout at `layout`, read without faulting; none
+/// for a count of 0 or a layout that cannot be read.
+pub fn slots(layout: u64) -> Option<u32> {
+    let at = usize::try_from(layout).ok()?;
+    let mut count = [0_u8; 2];
+    if !ravana_sys::safe::read(at + COUNT_AT.load(Ordering::Relaxed), &mut count) {
+        return None;
+    }
+    let count = u32::from(u16::from_le_bytes(count));
+    (count != 0).then_some(count)
 }
 
 /// Every table told since the last round, by address and slot count, the

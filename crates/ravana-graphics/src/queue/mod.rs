@@ -621,6 +621,13 @@ pub fn presents() -> u64 {
     PRESENTS.load(Ordering::Relaxed)
 }
 
+/// Counts a present with nothing presented, for benches whose frames end
+/// as a present ends one: what is told by the frame count moves on.
+#[cfg(test)]
+pub(crate) fn count_present() {
+    PRESENTS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// When the title last presented, in the room's milliseconds.
 static LAST_PRESENT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

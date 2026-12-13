@@ -39,8 +39,12 @@
 //! those went while the lists were applied and in a rest after; idle,
 //! streaming and computing in turn, twice, so runs with
 //! `RAVANA_THIN_THREADS` at each count tell what more threads buy and what
-//! they cost the game's own threads. Its staged region stands as full as
-//! the busy streets keep it, 80,000 views of other records.
+//! they cost the game's own threads. As the game views its per-draw
+//! memory anew for every draw, each draw's third table names a placed raw
+//! view of the next 256 bytes of a 64 MiB ring, which comes round after 32
+//! frames, and each frame ends as a present ends one, the views no list
+//! asked for in eight frames then ended: about 70,000 stand, as in the busy
+//! streets.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -61,12 +65,11 @@ use super::binds::{
 };
 use crate::descriptor::copy::simple;
 use crate::descriptor::heap::DescriptorHeap;
-use crate::descriptor::record;
+use crate::descriptor::pc::PcHeap;
 use crate::descriptor::signature::{
     CommandDescription, CommandSignature, create_command_signature,
 };
-use crate::descriptor::staged::Live;
-use crate::descriptor::write::shader_resource;
+use crate::descriptor::write::{placed_resource, shader_resource};
 use crate::draw::heap_pass::forget_heap;
 use crate::list::object::{Allocator, List, close, create_allocator, create_list, reset};
 use crate::object::{Object, S_OK, release};
@@ -164,8 +167,10 @@ const FRAME_DRAWS: usize = 1_000;
 /// streams the busy streets' frames hand the threads.
 const LIST_DRAWS: usize = 50;
 
-/// Whole frames run first, not told, warming what binding keeps.
-const FRAMES_WARMING: usize = 4;
+/// Whole frames run first, not told, warming what binding keeps until the
+/// ring of per-draw memory came round once, each piece of it copied, and
+/// its views stand as many as they do in play.
+const FRAMES_WARMING: usize = 40;
 
 /// Whole frames run idle, then crowded, in each of [`FRAME_BLOCKS`].
 const FRAMES_EACH: usize = 24;
@@ -184,14 +189,63 @@ const FRESH_FROM: u32 = 16;
 /// The records of a material's third table.
 const FRESH_RECORDS: u32 = 4;
 
-/// The views of other records the staged region of the whole frames' ring
-/// holds standing, as the busy streets keep it: about ten thousand views
-/// of per-draw memory made a frame, each standing eight frames.
-const REGION_CROWD: u32 = 80_000;
+/// The bytes between the views of per-draw memory the whole frames make,
+/// one a draw, over the ring of per-draw memory.
+const PER_DRAW_BYTES: u64 = 256;
 
-/// The title address the views [`REGION_CROWD`] counts show from, 256
-/// bytes apart, below the 2^40 a placed view's record carries.
-const REGION_CROWD_AT: u64 = 0x80_0000_0000;
+/// The bytes of the ring of per-draw memory: 64 MiB, which comes round
+/// after 32 frames of 8,000 draws.
+const PER_DRAW_RING: u64 = 64 << 20;
+
+/// Where the ring of per-draw memory may lie: below 2^40, as the game's
+/// memory does, so a placed view of it is named by a record of its address
+/// as the game's are.
+const PER_DRAW_PLACEMENT: ravana_sys::vm::Placement = ravana_sys::vm::Placement {
+    lowest: 0x20_0000_0000,
+    highest: (1 << 40) - 1,
+    alignment: 64 << 10,
+    top_down: false,
+};
+
+/// The ring of per-draw memory the whole frames view: its start, below
+/// 2^40, and the buffer objects over it, by address.
+#[derive(Debug)]
+struct PerDraw {
+    /// Its start.
+    start: u64,
+    /// The buffer objects over it, one a [`PIECE`].
+    objects: Vec<usize>,
+}
+
+impl PerDraw {
+    /// The ring, written-watched title memory below 2^40 with a buffer
+    /// object over each [`PIECE`] of it; none where Windows gives no memory
+    /// there.
+    fn made() -> Option<Self> {
+        let bytes = usize::try_from(PER_DRAW_RING).ok()?;
+        let start =
+            ravana_sys::vm::allocate(None, bytes, 0x20_3000, 0x04, PER_DRAW_PLACEMENT).ok()?;
+        let start = u64::try_from(start).ok()?;
+        let objects = (0..PER_DRAW_RING / PIECE)
+            .map(|piece| {
+                object_at(start + piece * PIECE, &buffer_description(false)).expose_provenance()
+            })
+            .collect();
+        Some(Self { start, objects })
+    }
+
+    /// Lets the objects and the memory go.
+    fn release(self) {
+        for object in self.objects {
+            assert_eq!(
+                unsafe { release::<Resource>(std::ptr::with_exposed_provenance_mut(object)) },
+                0
+            );
+        }
+        let start = usize::try_from(self.start).unwrap_or(0);
+        assert!(unsafe { ravana_sys::vm::free(start, 0, 0x8000) }.is_ok());
+    }
+}
 
 /// The words each thread crowding the fast cores streams through: 4 MiB,
 /// so the crowd together holds more than the processor's last cache.
@@ -725,43 +779,67 @@ fn press(stop: &AtomicBool) {
     std::hint::black_box(&memory);
 }
 
-/// Fills the staged region of the ring of `scene` with [`REGION_CROWD`]
-/// views standing, as the busy streets keep it: each of a placed view's
-/// record of its own and showing nothing, its slot taken, found by its
-/// record through the region's front and index as the views of every
-/// record not an entry of the view table are.
-fn crowd_region(scene: &Scene) {
-    let Some(pc) = heap_at(scene.ring).made_card_side() else {
+/// The layout of the tables a whole frame's draws fill anew, as the game's
+/// runtime gives a fill's layout: their slot count at byte 8.
+static FRESH_LAYOUT: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
+
+/// Views per-draw memory for draw `drawn` of the run as the game views a
+/// draw's own memory, the next [`PER_DRAW_BYTES`] of the ring of per-draw
+/// memory from `ring`: a placed raw view of 16 words written into slot
+/// `slot` of the writer's heap `staging`, which no list reads, then copied
+/// into entry [`FRESH_ENTRY`] of the tables `tables` filled in `scene`'s
+/// ring, as the game's runtime fills a table with the views made for it.
+fn placed_anew(
+    (scene, ring_start): (&Scene, u64),
+    (staging, slot): (usize, u32),
+    tables: [u64; 3],
+    drawn: usize,
+) {
+    let ring = heap_at(scene.ring);
+    let Some(first) = usize::try_from(tables[2])
+        .ok()
+        .and_then(|handle| ring.slot(handle))
+    else {
         return;
     };
-    let Some(region) = pc.staged() else {
+    let (Some(destination), Some(handle)) = (
+        ring.handle(first + FRESH_ENTRY - FRESH_FROM),
+        heap_at(staging).handle(slot),
+    ) else {
         return;
     };
-    let mut live = Live::default();
-    for number in 0..REGION_CROWD {
-        let named = record::Named::Placed {
-            address: REGION_CROWD_AT + u64::from(number) * 256,
-            pattern: 1,
-        };
-        let Some((i, g)) = record::words(named) else {
-            continue;
-        };
-        let key = u64::from(g) << 32 | u64::from(i);
-        let made = |_| Some((None, true, (0, 0), None));
-        let _ = region.take(key, (&mut live, 0, 0, 0), |_, _, _| true, made);
+    let offset = u64::try_from(drawn).unwrap_or(0) * PER_DRAW_BYTES % PER_DRAW_RING;
+    let address = ring_start + offset;
+    let mut resource = [0_u32; 14];
+    resource[0] = 1;
+    resource[4] = 64;
+    let mut view = [0_u32; 16];
+    view[..10].copy_from_slice(&[39, 1, 0x1688, 0, 0, 0, 16, 0, 1, 0]);
+    view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap_or(0);
+    view[11] = u32::try_from(address >> 32).unwrap_or(0);
+    unsafe {
+        placed_resource(
+            std::ptr::null_mut(),
+            &raw const resource,
+            &raw const view,
+            handle,
+        );
     }
+    unsafe { simple(std::ptr::null_mut(), 1, destination, handle, 0) };
 }
 
 /// The handles of the three tables call `numbered` of `material` reads in
 /// a whole frame, written down by writer `part` of `parts` over the ring's
 /// slots `span`: the first two where the material's lie for good, the
-/// third filled anew with its entry [`FRESH_ENTRY`] a view made anew, as
-/// the game-shaped calls read them. Only the third is filled, so a whole
-/// frame's fills fit the writer's part of the ring before it wraps.
+/// third filled anew with its entry [`FRESH_ENTRY`] a view of per-draw
+/// memory made anew in the writer's heap `staging` ([`placed_anew`]), the
+/// fill noted as the game's runtime notes it before the bind. Only the
+/// third is filled, so a whole frame's fills fit the writer's part of the
+/// ring before it wraps.
 fn frame_tables(
     calls: Calls<'_>,
     (part, parts, span): (usize, usize, Span),
-    numbered: usize,
+    (numbered, staging, per_draw): (usize, usize, u64),
     material: u32,
 ) -> [u64; 3] {
     let records = heap_at(calls.scene.records);
@@ -774,7 +852,10 @@ fn frame_tables(
     let source = records.handle(material * RECORDS + FRESH_FROM).unwrap_or(0);
     unsafe { simple(std::ptr::null_mut(), FRESH_RECORDS, destination, source, 0) };
     let mut tables = [0, 0, destination as u64];
-    made_anew(calls.scene, tables, numbered * 7 + part * 131);
+    let drawn = (numbered / FRAME_DRAWS * parts + part) * FRAME_DRAWS + numbered % FRAME_DRAWS;
+    let slot = u32::try_from(numbered % FRAME_DRAWS).unwrap_or(0);
+    placed_anew((calls.scene, per_draw), (staging, slot), tables, drawn);
+    crate::descriptor::fills::filled(tables[2], FRESH_LAYOUT.as_ptr().expose_provenance() as u64);
     for (table, offset) in [(0, 0), (1, 8)] {
         let slot = PERSISTENT + material * 16 + offset;
         tables[table] = ring.handle(slot).map_or(0, |handle| handle as u64);
@@ -783,25 +864,35 @@ fn frame_tables(
 }
 
 /// A thread writing whole frames down: its lists, each its allocator and
-/// itself by address, and the materials its draws take in turn.
+/// itself by address, the materials its draws take in turn, and the heap
+/// no list reads it views each draw's memory in, by address.
 #[derive(Debug)]
 struct Writer {
     /// Its lists.
     lists: Vec<(usize, usize)>,
     /// The materials its draws take in turn.
     picked: Vec<u32>,
+    /// The heap it views each draw's memory in, a slot a draw.
+    staging: usize,
+    /// The start of the ring of per-draw memory its draws view.
+    per_draw: u64,
 }
 
 /// Writes down `writer`'s share of whole frame `frame`, writer `part` of
 /// `parts` over the ring's slots `span`: [`FRAME_DRAWS`] indirect draws of
 /// its materials in turn over its lists, each list started again, given
-/// [`LIST_DRAWS`] draws and closed, so its calls go to the threads.
+/// [`LIST_DRAWS`] draws and closed, so its calls go to the threads; the
+/// writer's thread takes the ways the game binds with as the threads
+/// applying its calls do, and views of placed buffers are made at its calls
+/// as `RAVANA_VIEWS_AHEAD` says.
 fn write_frame_part(
     calls: Calls<'_>,
     writer: &Writer,
     (part, parts, span): (usize, usize, Span),
     frame: usize,
 ) {
+    Ways::GAME.take();
+    crate::descriptor::staged::ahead::TESTED.set(crate::descriptor::staged::ahead::switched());
     let place = std::ptr::with_exposed_provenance_mut::<c_void>;
     let picked = &writer.picked;
     for (number, &(allocator, list)) in writer.lists.iter().enumerate() {
@@ -811,7 +902,12 @@ fn write_frame_part(
             let call = number * LIST_DRAWS + draw;
             let numbered = frame * FRAME_DRAWS + call;
             let material = picked[numbered % picked.len()];
-            let tables = frame_tables(calls, (part, parts, span), numbered, material);
+            let tables = frame_tables(
+                calls,
+                (part, parts, span),
+                (numbered, writer.staging, writer.per_draw),
+                material,
+            );
             let index = u32::try_from(call).unwrap_or(0);
             bind_calls(list, calls, Way::DrawIndirect, (index, material, tables));
             run_call(list, calls, Way::DrawIndirect);
@@ -965,6 +1061,9 @@ struct FrameSpent {
     /// The rest after the lists were applied, with the threads applying
     /// them idle, and the work the crowd did in it.
     rest: (Duration, u64),
+    /// The time the writers took to write the frame down, the threads
+    /// applying list calls held.
+    writing: Duration,
 }
 
 /// Runs whole frame `frame` of `writers`: the threads applying list calls
@@ -981,6 +1080,7 @@ fn whole_frame(
     let _ = crate::list::thin::take_processor_ms();
     let hold = crate::list::thin::hold_every_thread();
     let (parts, span) = (writers.len(), (0, RING));
+    let writing = Instant::now();
     std::thread::scope(|scope| {
         for (part, writer) in writers.iter().enumerate() {
             scope.spawn(move || {
@@ -989,6 +1089,7 @@ fn whole_frame(
             });
         }
     });
+    let writing = writing.elapsed();
     let work = crowd.work.load(Ordering::Relaxed);
     probes.window.store(window, Ordering::Relaxed);
     let began = Instant::now();
@@ -1002,7 +1103,15 @@ fn whole_frame(
     probes.window.store(0, Ordering::Relaxed);
     let quiet = crowd.work.load(Ordering::Relaxed);
     let resting = Instant::now();
-    std::thread::sleep(FRAME_REST);
+    crate::queue::count_present();
+    if let Some(region) = heap_at(calls.scene.ring)
+        .made_card_side()
+        .as_deref()
+        .and_then(PcHeap::staged)
+    {
+        region.sweep_idle(crate::queue::presents());
+    }
+    std::thread::sleep(FRAME_REST.saturating_sub(resting.elapsed()));
     let rest = (
         resting.elapsed(),
         crowd.work.load(Ordering::Relaxed).saturating_sub(quiet),
@@ -1020,6 +1129,7 @@ fn whole_frame(
         ],
         work: quiet.saturating_sub(work),
         rest,
+        writing,
     }
 }
 
@@ -1089,6 +1199,11 @@ fn tell_frames(spent: &[FrameSpent], load: Load, late: &mut [u64]) {
         .map(|frame| frame.rest.0.as_secs_f64() * 1e6)
         .sum();
     let alone: u64 = spent.iter().map(|frame| frame.rest.1).sum();
+    let writing: f64 = spent
+        .iter()
+        .map(|frame| frame.writing.as_secs_f64() * 1e3)
+        .sum::<f64>()
+        / spent.len().max(1) as f64;
     late.sort_unstable();
     let busy = micros as f64 / 1e3 / (wall * threads as f64).max(1e-9);
     let crowd = if load == Load::Idle {
@@ -1102,7 +1217,7 @@ fn tell_frames(spent: &[FrameSpent], load: Load, late: &mut [u64]) {
         )
     };
     println!(
-        "whole frames, {threads} list threads, {}: {:.2} ms a frame at the median (p10 {:.2}, p90 {:.2}), the threads applying {:.0}% of it, {:.2} us a draw applying and {:.2} on a processor, {:.1} ms on a processor a frame, of the applying {:.0}% on efficiency cores; threads at below normal woke {} us late at the median, {} at the 99th percentile, {} at most, of {} wakes{crowd}",
+        "whole frames, {threads} list threads, {}: {:.2} ms a frame at the median (p10 {:.2}, p90 {:.2}), the threads applying {:.0}% of it, {:.2} us a draw applying and {:.2} on a processor, {:.1} ms on a processor a frame, of the applying {:.0}% on efficiency cores; threads at below normal woke {} us late at the median, {} at the 99th percentile, {} at most, of {} wakes; the writers took {writing:.2} ms a frame{crowd}",
         load.told(),
         at_percent(&walls, 50).unwrap_or(0.0),
         at_percent(&walls, 10).unwrap_or(0.0),
@@ -1119,12 +1234,45 @@ fn tell_frames(spent: &[FrameSpent], load: Load, late: &mut [u64]) {
     );
 }
 
+/// Tells what the staged views did a frame in the block of whole frames
+/// just run with `load`: made, of them at the game's calls, found, of them
+/// made at its calls, the game's calls whose view stood already, its
+/// writes into no heap with a staged region, and those that found no slot.
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a bench's counts are far below 2^52"
+)]
+fn tell_staged(load: Load) {
+    let told = crate::descriptor::staged::take_told();
+    let per = |count: u64| count as f64 / FRAMES_EACH as f64;
+    println!(
+        "staged views, whole frames, {}: {:.0} made a frame, {:.0} of them at the game's calls, {:.0} found, {:.0} of them made at its calls; {:.0} calls found theirs standing, {:.0} writes went into no staged region, {:.0} found no free slot",
+        load.told(),
+        per(told.made),
+        per(told.made_ahead),
+        per(told.found),
+        per(told.found_ahead),
+        per(told.ahead_standing),
+        per(told.ahead_elsewhere),
+        per(told.refused),
+    );
+}
+
 /// Runs whole frames of `calls`, [`FRAMES_WARMING`] first, then idle and
 /// with the fast cores crowded in turn, [`FRAME_BLOCKS`] times, the probes
-/// waking beside, and tells each kind; lets the lists go after.
-#[expect(clippy::print_stdout, reason = "a bench tells why it crowds nothing")]
+/// waking beside, and tells each kind; lets the lists, the writers' heaps
+/// and the ring of per-draw memory go after.
+#[expect(
+    clippy::print_stdout,
+    reason = "a bench tells its parts and why it crowds nothing"
+)]
 fn bench_frames(calls: Calls<'_>) {
-    let ways = Ways::MAIN;
+    let Some(per_draw) = PerDraw::made() else {
+        println!("whole frames: Windows gave no memory below 2^40 for the per-draw ring");
+        return;
+    };
+    let ways = Ways::GAME;
     crate::list::thin::on_every_thread(move || ways.take());
     let writers: Vec<Writer> = (0..FRAME_WRITERS)
         .map(|part| Writer {
@@ -1135,6 +1283,8 @@ fn bench_frames(calls: Calls<'_>) {
                 })
                 .collect(),
             picked: game_materials(part),
+            staging: view_heap(u32::try_from(FRAME_DRAWS).unwrap_or(0), false).expose_provenance(),
+            per_draw: per_draw.start,
         })
         .collect();
     let sets = ravana_watch::title_sets().to_vec();
@@ -1157,11 +1307,21 @@ fn bench_frames(calls: Calls<'_>) {
         for frame in 0..FRAMES_WARMING {
             let _ = whole_frame(calls, &writers, frame, (&probes, &warming, 0));
         }
+        let _ = crate::draw::run::told_run_parts();
+        let _ = crate::descriptor::staged::take_told();
         let mut first = FRAMES_WARMING;
         for _ in 0..FRAME_BLOCKS {
             for (&load, told) in loads.iter().zip(spent.iter_mut()) {
                 let block = frame_block(calls, &writers, (first, load), (&probes, &sets));
                 told.extend(block.into_iter().skip(FRAMES_SETTLING));
+                tell_staged(load);
+                if crate::list::thin::costs_on() {
+                    println!(
+                        "parts, whole frames, {}: {}",
+                        load.told(),
+                        crate::draw::run::told_run_parts()
+                    );
+                }
                 first += FRAMES_EACH;
             }
         }
@@ -1187,6 +1347,13 @@ fn bench_frames(calls: Calls<'_>) {
         assert_eq!(unsafe { release::<List>(list) }, 0);
         assert_eq!(unsafe { release::<Allocator>(allocator) }, 0);
     }
+    for writer in &writers {
+        assert_eq!(
+            unsafe { release::<DescriptorHeap>(place(writer.staging)) },
+            0
+        );
+    }
+    per_draw.release();
 }
 
 /// A title command signature of one argument of `kind`, `stride` bytes
@@ -1522,8 +1689,8 @@ fn calls_written_down_game_shaped() {
 
 /// Whole game-shaped frames written down while the threads applying list
 /// calls are held, then applied by all of them at once, idle and with the
-/// fast cores crowded, the run's threads placed as the game's are and the
-/// staged region as full as the busy streets keep it: run once for each
+/// fast cores crowded, the run's threads placed as the game's are and each
+/// draw viewing per-draw memory anew: run once for each
 /// `RAVANA_THIN_THREADS` to tell what more threads buy.
 #[test]
 #[ignore = "a bench: run with --ignored --nocapture, in release, with RAVANA_THIN on"]
@@ -1542,6 +1709,5 @@ fn game_frames_through_the_list_threads() {
     };
     ravana_watch::place_helper();
     let scene = game_scene(host.views().views);
-    crowd_region(&scene);
     bench_scene(host, &scene, (Shape::Game, Run::Frames));
 }

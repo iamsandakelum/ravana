@@ -1,6 +1,8 @@
 //! Writing views, samplers and targets at descriptor handles. A view or
 //! sampler becomes a record naming it, and the card side of a
-//! shader-visible heap holding the handle follows. A render-target or
+//! shader-visible heap holding the handle follows; a placed shader view of
+//! a buffer has its staged view made there at once with
+//! `RAVANA_VIEWS_AHEAD` (`super::staged::ahead`). A render-target or
 //! depth view becomes a target record of 40 bytes: tag, whether the title
 //! described it, the resource and the six description words; targets
 //! have no card side of their own. Handle 0 writes nothing.
@@ -40,6 +42,23 @@ unsafe fn put(handle: usize, view: TitleView) {
     let words = table::encode(view);
     unsafe { record::write(handle, VIEW_TAG, words) };
     heap::follow(handle);
+}
+
+/// [`put`] for a view `RAVANA_VIEWS_AHEAD` makes at the write: the record
+/// written, then the card side follows and the view's staged view is made
+/// in one look at the heaps ([`super::staged::ahead::written`]); nothing
+/// for handle 0.
+///
+/// # Safety
+///
+/// `handle` is 0 or a descriptor slot.
+unsafe fn put_ahead(handle: usize, view: TitleView) {
+    if handle == 0 {
+        return;
+    }
+    let words = table::encode(view);
+    unsafe { record::write(handle, VIEW_TAG, words) };
+    super::staged::ahead::written(handle);
 }
 
 /// The `N` words at `words`, when it is not null.
@@ -185,7 +204,11 @@ unsafe fn placed(
     }
     let event = view.clone();
     let registered = crate::resource::events::placing::event(&event);
-    unsafe { put(handle, view) };
+    if super::staged::ahead::wanted(&event) {
+        unsafe { put_ahead(handle, view) };
+    } else {
+        unsafe { put(handle, view) };
+    }
     if registered {
         crate::resource::events::placing::written(handle);
     }

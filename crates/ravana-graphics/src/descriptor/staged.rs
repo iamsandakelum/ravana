@@ -43,10 +43,13 @@
 //! nothing held per list. A full region, or a view that cannot be kept
 //! (one held back, levels in waiting), is the caller's to make in a slot of
 //! its own. With `RAVANA_TABLE_LISTS_CHECK=1` one table list in 16 a list
-//! makes has its staged views checked against views made afresh. A line a
-//! second counts the views made, found, ended, checked and waiting, the
-//! views made by kind, the views found standing no more by reason, and the
-//! views ended by reason.
+//! makes has its staged views checked against views made afresh. With
+//! `RAVANA_VIEWS_AHEAD`, on unless 0, the view of a placed buffer the game
+//! writes into a heap with a region is made at the write, on the game's
+//! thread, and found standing at the bind ([`ahead`]). A line a second
+//! counts the views made, found, ended, checked and waiting, the views
+//! made by kind, the views found standing no more by reason, the views
+//! ended by reason, and the views made at the game's write.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
@@ -406,6 +409,17 @@ fn sweeping() -> bool {
 /// view the record names, as decoded to make it; none for a constant view.
 pub type Made = (Option<Held>, bool, (u64, u64), Option<TitleView>);
 
+/// What came of a view made ahead of any list's ask, [`Region::make_ahead`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ahead {
+    /// It was made, and stands for the first list to ask.
+    Made,
+    /// A view of the record stood already.
+    Standing,
+    /// None was made: no slot was free, or none could be made or kept.
+    Unmade,
+}
+
 /// A staged view: its record, its slot, what it shows, the card address a
 /// constant view reads, for a view of title memory or a constant view the
 /// table's answers it was made at, the latest it was found standing at and
@@ -436,9 +450,20 @@ struct Entry {
     view: Option<TitleView>,
     /// The frame a list last asked for it in.
     used: AtomicU64,
+    /// Whether it was made at the game's write of its record and no list
+    /// found it yet.
+    ahead: AtomicBool,
 }
 
 impl Entry {
+    /// Counts it found by a list for the first time where it was made at
+    /// the game's write of its record.
+    fn found_ahead(&self) {
+        if self.ahead.load(Ordering::Relaxed) && self.ahead.swap(false, Ordering::Relaxed) {
+            count(FOUND_AHEAD);
+        }
+    }
+
     /// The table's answers it is known to stand at, none for a view of
     /// anything but title memory or constants: with `RAVANA_STAGED_STOOD`
     /// the latest it was found standing at, else those it was made at. No
@@ -710,7 +735,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// How many kinds of count the line takes.
-const KINDS: usize = 22;
+const KINDS: usize = 26;
 
 /// Views made, found, ended, found standing no more, checked and found by a
 /// check to differ, since the line, by [`MADE`], [`FOUND`], [`ENDED`],
@@ -723,6 +748,64 @@ thread_local! {
     /// This thread's counts not yet added to [`COUNTS`].
     static HELD: crate::output::tally::Held<KINDS> = const { std::cell::Cell::new(([0; KINDS], 0)) };
 }
+
+/// What the staged views did since the last ask, for benches: views made,
+/// found, made at the game's calls, found by a list for the first time
+/// after being made so, the game's calls whose view stood already, its
+/// writes into no heap with a staged region, and the views asked for that
+/// found no free slot.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Told {
+    /// Views made.
+    pub(crate) made: u64,
+    /// Views found.
+    pub(crate) found: u64,
+    /// Views made at the game's calls.
+    pub(crate) made_ahead: u64,
+    /// Views made at the game's calls found by a list for the first time.
+    pub(crate) found_ahead: u64,
+    /// The game's calls whose view stood already.
+    pub(crate) ahead_standing: u64,
+    /// The game's writes into no heap with a staged region.
+    pub(crate) ahead_elsewhere: u64,
+    /// Views asked for that found no free slot.
+    pub(crate) refused: u64,
+}
+
+/// What the staged views did since the last ask, counted from zero again,
+/// for benches; what a thread holds back in its batch not yet among it.
+#[cfg(test)]
+pub(crate) fn take_told() -> Told {
+    let counts = COUNTS
+        .each_ref()
+        .map(|counted| counted.swap(0, Ordering::Relaxed));
+    Told {
+        made: counts[MADE],
+        found: counts[FOUND],
+        made_ahead: counts[MADE_AHEAD],
+        found_ahead: counts[FOUND_AHEAD],
+        ahead_standing: counts[AHEAD_STANDING],
+        ahead_elsewhere: counts[AHEAD_ELSEWHERE],
+        refused: counts[REFUSED],
+    }
+}
+
+/// Where [`COUNTS`] counts views made at the game's write of their record,
+/// `RAVANA_VIEWS_AHEAD`.
+const MADE_AHEAD: usize = 22;
+
+/// Where [`COUNTS`] counts views made at the game's write found by a list
+/// for the first time.
+const FOUND_AHEAD: usize = 23;
+
+/// Where [`COUNTS`] counts the game's writes of records whose view stood
+/// already.
+const AHEAD_STANDING: usize = 24;
+
+/// Where [`COUNTS`] counts the game's writes of views of placed buffers
+/// into no heap with a staged region, left to the bind.
+const AHEAD_ELSEWHERE: usize = 25;
 
 /// Where [`COUNTS`] counts views made.
 const MADE: usize = 0;
@@ -1122,6 +1205,7 @@ impl Region {
                     entry.stood_at(answers);
                     touch(&entry.used, frame);
                     count(FOUND);
+                    entry.found_ahead();
                     return Some((entry.slot, shows_texture(entry.held.as_ref())));
                 }
                 seen
@@ -1141,6 +1225,7 @@ impl Region {
                         entry.stood_at(answers);
                         touch(&entry.used, frame);
                         count(FOUND);
+                        entry.found_ahead();
                         place.store(Arc::as_ptr(entry).cast_mut(), Ordering::Release);
                         return Some((entry.slot, shows_texture(entry.held.as_ref())));
                     }
@@ -1178,6 +1263,7 @@ impl Region {
             span,
             view,
             used: AtomicU64::new(frame),
+            ahead: AtomicBool::new(false),
         });
         self.slots.name(&entry);
         let raced = match locked(self.shard(key)).entry(key) {
@@ -1191,6 +1277,71 @@ impl Region {
         count(MADE);
         self.end(raced, End::Raced);
         Some((slot, texture))
+    }
+
+    /// Makes the view of record `key` ahead of any list's ask, at the game's
+    /// write of the record, at `frame` with the table's answers at
+    /// `answers`, `make` making it into a free slot as [`Region::take`]
+    /// makes one: what came of it. A view of the record standing already is
+    /// left as it is, the first list to ask judging whether it stands. The
+    /// record is looked for in its shard's index under the shard's lock, not
+    /// in the front, as no list's place in the order keeps a view read there
+    /// from going.
+    pub fn make_ahead(
+        &self,
+        key: u64,
+        (frame, answers): (u64, u64),
+        make: impl FnOnce(u32) -> Option<Made>,
+    ) -> Ahead {
+        if key == 0 {
+            return Ahead::Unmade;
+        }
+        if locked(self.shard(key)).contains_key(&key) {
+            count(AHEAD_STANDING);
+            return Ahead::Standing;
+        }
+        let Some(slot) = self.take_free() else {
+            count(REFUSED);
+            return Ahead::Unmade;
+        };
+        let Some((held, true, span, view)) = make(slot) else {
+            locked(&self.slots.free).given.push(slot);
+            return Ahead::Unmade;
+        };
+        let answers = matches!(held, Some(Held::Memory(_))).then_some(answers);
+        let kind = made_kind(0, held.as_ref());
+        let entry = Arc::new(Entry {
+            key,
+            slot,
+            at: 0,
+            held,
+            answers,
+            stood: AtomicU64::new(answers.unwrap_or(0)),
+            span,
+            view,
+            used: AtomicU64::new(frame),
+            ahead: AtomicBool::new(true),
+        });
+        self.slots.name(&entry);
+        let raced = match locked(self.shard(key)).entry(key) {
+            std::collections::hash_map::Entry::Occupied(_) => Some(entry),
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                self.place(key)
+                    .store(Arc::as_ptr(&entry).cast_mut(), Ordering::Release);
+                vacant.insert(entry);
+                None
+            }
+        };
+        let lost = raced.is_some();
+        self.end(raced, End::Raced);
+        if lost {
+            count(AHEAD_STANDING);
+            return Ahead::Standing;
+        }
+        count(kind);
+        count(MADE);
+        count(MADE_AHEAD);
+        Ahead::Made
     }
 
     /// Ends `entries`, which left the index and their places in the front,
@@ -1508,8 +1659,16 @@ fn speak(frames: u64, _long: bool) {
         ("holding", ENDED_HOLDING),
         ("raced", ENDED_RACED),
     ]);
-    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), from_slots = per(counts[FROM_SLOTS]), slots_differed = counts[SLOTS_DIFFERED], refused = per(counts[REFUSED]), by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), seen = crate::draw::seen::on(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, the records readied from their staged views, the staged slots lists readied from the views made into them, those a check found readied with work left in the second, and the views asked for that found no free slot, every slot of their region standing or waiting (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY, RAVANA_STAGED_SEEN, RAVANA_STAGED_SEEN_CHECK)");
+    let ahead = told(&[
+        ("made", MADE_AHEAD),
+        ("found", FOUND_AHEAD),
+        ("standing", AHEAD_STANDING),
+        ("elsewhere", AHEAD_ELSEWHERE),
+    ]);
+    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), from_slots = per(counts[FROM_SLOTS]), slots_differed = counts[SLOTS_DIFFERED], refused = per(counts[REFUSED]), ahead = %ahead, views_ahead = ahead::on(), by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), seen = crate::draw::seen::on(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, the records readied from their staged views, the staged slots lists readied from the views made into them, those a check found readied with work left in the second, and the views asked for that found no free slot, every slot of their region standing or waiting; and the views of placed buffers made at the game's write, those a list found, the writes whose view stood already and those into no heap with a staged region (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY, RAVANA_STAGED_SEEN, RAVANA_STAGED_SEEN_CHECK, RAVANA_VIEWS_AHEAD)");
 }
+
+pub mod ahead;
 
 #[cfg(test)]
 mod tests;

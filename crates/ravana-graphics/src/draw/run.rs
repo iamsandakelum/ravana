@@ -1575,6 +1575,7 @@ impl Heaps for CardHeaps<'_> {
             hash: unsafe { records_hash_at(start, table.count) },
             written: self.list.scratch.written(),
         };
+        laps.lap(FreshPart::Hashed as usize);
         let (first, made, moved, ready) =
             if let Some((first, from, ready)) = self.list.tables.get(&key) {
                 (first, false, from != table.handle, ready)
@@ -1666,6 +1667,7 @@ impl Heaps for CardHeaps<'_> {
             hash: unsafe { records_hash_at(start, inside) } ^ given,
             written: self.list.scratch.written(),
         };
+        laps.lap(FreshPart::Hashed as usize);
         let had = self.had_list((pc, heap), table, (first_title, inside, null), key)?;
         let HadList {
             words,
@@ -2032,22 +2034,25 @@ thread_local! {
 /// `RAVANA_THIN_COSTS=1`.
 #[derive(Debug, Clone, Copy)]
 enum FreshPart {
-    /// The records hashed and the table found in the list or made.
-    Found = 0,
+    /// The table's records read where they lie and hashed.
+    Hashed = 0,
+    /// The table found in the list or made.
+    Found = 1,
     /// The slots' stamps noted and their backlog changes held.
-    Noted = 1,
+    Noted = 2,
     /// The texture slots read made in the PC heap for programs picking
     /// them by index.
-    Mirrored = 2,
+    Mirrored = 3,
     /// The views read made readable and noted for kept frames.
-    Readied = 3,
+    Readied = 4,
 }
 
 /// How many `FreshPart`s there are.
-pub const FRESH_PARTS: usize = 4;
+pub const FRESH_PARTS: usize = 5;
 
 /// The parts' names of a table made afresh on the line, in their order.
-pub const FRESH_PART_NAMES: [&str; FRESH_PARTS] = ["found", "noted", "mirrored", "readied"];
+pub const FRESH_PART_NAMES: [&str; FRESH_PARTS] =
+    ["hashed", "found", "noted", "mirrored", "readied"];
 
 /// Since the parts line: the nanoseconds of each part of the tables made
 /// afresh.
