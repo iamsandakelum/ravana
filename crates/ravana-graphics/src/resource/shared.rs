@@ -8,13 +8,13 @@
 //! come to, not what the pages do.
 //!
 //! Two copies overlap only where their objects share a byte of the title's
-//! physical memory, so the title uses one only once it has given the other
-//! up: it takes a texture into use with a barrier from no layout, and gives
-//! up every object sharing memory with it. A texture's copy here is
-//! therefore moved by the title's barriers alone, at either barrier level,
-//! its taking into use given the discard that sets up its compression
-//! (`crate::list::barrier::laid`), and Ravana's own work never touches a
-//! copy given up.
+//! physical memory, and no further than they share it, so the title uses
+//! one only once it has given the other up: it takes a texture into use
+//! with a barrier from no layout, and gives up every object sharing memory
+//! with it. A texture's copy here is therefore moved by the title's
+//! barriers alone, at either barrier level, its taking into use given the
+//! discard that sets up its compression (`crate::list::barrier::laid`), and
+//! Ravana's own work never touches a copy given up.
 //!
 //! **Members** are the title's objects made at addresses of the pool
 //! ([`member`]), textures the card writes and buffers, whose copies
@@ -24,12 +24,25 @@
 //! **A layout** of a reservation is made at the first place asked in it
 //! ([`texture`], [`placed_buffer`]): each member's size and alignment on the
 //! host, the section bytes the view book shows under it, which members
-//! share a byte, and the members placed largest first, each at the lowest
-//! offset where every member placed that it would overlap shares with it.
-//! A host whose heaps hold every kind gets one heap, any other a heap each
-//! for targets and depth, other textures and buffers. A member made after
-//! its layout, of another shape than laid out, or whose memory the view
-//! book shows elsewhere since, gets memory of its own as before, counted.
+//! share a byte and how many, and the members placed largest first, each at
+//! the lowest offset where every member placed that it would overlap shares
+//! with it. A host whose heaps hold every kind gets one heap, any other a
+//! heap each for targets and depth, other textures and buffers. A member
+//! made after its layout, of another shape than laid out, or whose memory
+//! the view book shows elsewhere since, gets memory of its own as before,
+//! counted.
+//!
+//! **How far** two members overlap is held to the bytes the title has them
+//! share, `RAVANA_POOL_OVERLAP_LIMIT`: their common bytes, each member's
+//! share of them scaled to its size on the host, the smaller of the two.
+//! Members sharing a page of the title's memory mostly share only part of
+//! their bytes, and the title reads what it wrote in the rest of a member
+//! again after taking another into use from no layout; a copy over more of
+//! another's memory than the title's members share wrote over bytes the
+//! title still reads. The water's float storage and the packed float target
+//! over part of it are kept apart unless the title has them share all their
+//! bytes: even an overlap the size of the title's left a fringe of the wrong
+//! colour along the shore.
 //!
 //! A copy placed here holds its heap as private data ([`hold`]), so a
 //! layout whose reservation the title gave up is dropped, its heaps going
@@ -38,7 +51,9 @@
 //! On for a card with less than 10 GiB of memory of its own unless
 //! `RAVANA_SHARED_POOL=0`, and with 1 on every card; off with Ravana's
 //! second queue, whose order between queues knows only the copies its lists
-//! name, and where copies cannot be laid out. A line tells each layout made
+//! name, and where copies cannot be laid out. A line tells each layout made,
+//! with the heaps the members would take overlapping as far as they share
+//! anything and the pairs that would then overlap past their common bytes,
 //! and, each second a count moved, the places given since the start and
 //! those refused by why.
 
@@ -48,7 +63,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 
-use ravana_core::switches::Number;
+use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC,
     D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
@@ -63,7 +78,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, Interface};
 
 use super::copies::{self, DEPTH_STENCIL, PcTexture, RENDER_TARGET, UNORDERED};
-use super::formats::{BUFFER, ResourceDescription, footprint};
+use super::formats::{BUFFER, ResourceDescription, TEXTURE_2D, footprint};
 use crate::host::Host;
 use crate::list::barrier::layouts::UNDEFINED;
 use crate::memory::census::{self, Class};
@@ -75,8 +90,23 @@ use crate::residency;
 /// than [`SMALL_CARD`].
 static SHARED_POOL: Number = Number::new("RAVANA_SHARED_POOL");
 
+/// Whether two members overlap only as far as the title has them share:
+/// `RAVANA_POOL_OVERLAP_LIMIT`, on unless 0.
+static OVERLAP_LIMIT: Flag = Flag::new("RAVANA_POOL_OVERLAP_LIMIT", Rule::OnUnlessZero);
+
 /// The memory of its own under which a card shares the pool unasked.
 const SMALL_CARD: u64 = 10 << 30;
+
+/// The title's format of four 32-bit floats, the water's storage.
+const FLOATS_32: u32 = 2;
+
+/// The title's packed float format of 11, 11 and 10 bits, the target over
+/// part of the water's storage.
+const PACKED_FLOAT: u32 = 26;
+
+/// The members a layout tells by their shapes among those that overlap
+/// past their common bytes without the limit.
+const TOLD: usize = 8;
 
 /// The page the view book counts in, which members are laid out on.
 const PAGE: u64 = 64 << 10;
@@ -118,6 +148,10 @@ thread_local! {
     /// Whether a test on this thread shares the pool whatever the switch
     /// and the card say.
     pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Whether a test on this thread lays members out overlapping as far
+    /// as they share anything, whatever `RAVANA_POOL_OVERLAP_LIMIT` says.
+    pub(crate) static UNLIMITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A title object of the pool.
@@ -288,8 +322,9 @@ static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
 static SPOKEN: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
 
 /// Of the layout made last: the members in its reservation, those laid
-/// out, a copy of memory of its own for each, and its heaps' bytes.
-static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// out, a copy of memory of its own for each, its heaps' bytes, and theirs
+/// were its members to overlap as far as they share anything.
+static LAST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -318,6 +353,17 @@ pub fn on() -> bool {
         Some(1) => true,
         _ => small_card(),
     }
+}
+
+/// Whether members overlap only as far as the title has them share:
+/// `RAVANA_POOL_OVERLAP_LIMIT`, unless a test on this thread asked for the
+/// layout without it.
+fn limited() -> bool {
+    #[cfg(test)]
+    if UNLIMITED.get() {
+        return false;
+    }
+    OVERLAP_LIMIT.on()
 }
 
 /// Whether a test on this thread turned sharing on.
@@ -651,8 +697,8 @@ struct One {
 }
 
 /// A member as a layout takes it: its address and the byte past its title
-/// memory, its host shape, how it packs, and the section bytes under it a
-/// run per page with their digest.
+/// memory, its host shape, how it packs, the section bytes under it a run
+/// per page with their digest, and a texture's title description.
 #[derive(Debug)]
 struct Sized {
     /// Its address.
@@ -667,6 +713,86 @@ struct Sized {
     runs: Vec<Run>,
     /// Their digest.
     digest: u64,
+    /// A texture's title description; none for a buffer.
+    texture: Option<ResourceDescription>,
+}
+
+/// What a member is to the rule keeping the water's two textures apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Water {
+    /// A 2D texture of four 32-bit floats written as an unordered view and
+    /// never drawn to.
+    Storage,
+    /// A 2D packed float texture drawn to and written as an unordered view.
+    Target,
+    /// Any other member.
+    Other,
+}
+
+impl Water {
+    /// What the member of title description `texture` is, none a buffer.
+    fn of(texture: Option<&ResourceDescription>) -> Self {
+        let Some(texture) = texture.filter(|texture| texture.dimension == TEXTURE_2D) else {
+            return Self::Other;
+        };
+        let drawn = texture.flags & RENDER_TARGET != 0;
+        let unordered = texture.flags & UNORDERED != 0;
+        match texture.format {
+            FLOATS_32 if unordered && !drawn => Self::Storage,
+            PACKED_FLOAT if unordered && drawn => Self::Target,
+            _ => Self::Other,
+        }
+    }
+
+    /// Whether `self` and `other` are the water's storage and its target.
+    fn pair(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Storage, Self::Target) | (Self::Target, Self::Storage)
+        )
+    }
+}
+
+/// What a layout knows of each member to bound how far two overlap: the
+/// bytes of its title memory, its size on the host and what it is to the
+/// water's rule.
+#[derive(Debug, Clone, Copy)]
+struct Bound {
+    /// The bytes of its title memory.
+    bytes: u64,
+    /// Its size on the host.
+    size: u64,
+    /// What it is to the water's rule.
+    water: Water,
+}
+
+/// `common` of a member's `bytes` of title memory as bytes of its `size` on
+/// the host.
+fn scaled(common: u64, bytes: u64, size: u64) -> u64 {
+    let share = u128::from(common.min(bytes)) * u128::from(size) / u128::from(bytes.max(1));
+    u64::try_from(share).unwrap_or(u64::MAX)
+}
+
+/// How many bytes the places of members `a` and `b`, of `bounds`, may
+/// overlap in a heap: none where they share none of the title's memory, as
+/// far as they like where `limit` is off, none for the water's storage and
+/// target unless they share all their bytes, else their common bytes scaled
+/// to each one's host size, the smaller.
+fn allowed(shares: &Shares, bounds: &[Bound], limit: bool, (a, b): (usize, usize)) -> u64 {
+    if !shares.get(a, b) {
+        return 0;
+    }
+    if !limit {
+        return u64::MAX;
+    }
+    let (Some(first), Some(second)) = (bounds.get(a), bounds.get(b)) else {
+        return 0;
+    };
+    let common = shares.common(a, b);
+    if first.water.pair(second.water) && (common < first.bytes || common < second.bytes) {
+        return 0;
+    }
+    scaled(common, first.bytes, first.size).min(scaled(common, second.bytes, second.size))
 }
 
 /// The layout of `reservation` on `host` for the members in it, as the
@@ -688,8 +814,24 @@ fn laid_out(
         .collect();
     let runs: Vec<&[Run]> = laid.iter().map(|one| one.runs.as_slice()).collect();
     let ones: Vec<One> = laid.iter().map(|one| one.one).collect();
+    let bounds: Vec<Bound> = laid
+        .iter()
+        .map(|one| Bound {
+            bytes: one.end.saturating_sub(one.address),
+            size: one.one.size,
+            water: Water::of(one.texture.as_ref()),
+        })
+        .collect();
     let kinds = if one_heap { 1 } else { KINDS };
-    let (offsets, tops) = pack(&ones, &shares_of(&runs), kinds);
+    let shares = shares_of(&runs);
+    let Packed {
+        offsets,
+        tops,
+        unlimited,
+        past,
+        pairs_past,
+        water_apart,
+    } = packed(&ones, (&shares, &bounds), kinds, limited());
     let (heaps, of_kind) = heaps_for(
         host,
         reservation,
@@ -722,11 +864,18 @@ fn laid_out(
         u64::try_from(laid.len()).unwrap_or(u64::MAX),
         own,
         held,
+        unlimited,
     ];
     for (last, figure) in LAST.iter().zip(figures) {
         last.store(figure, Ordering::Relaxed);
     }
-    tracing::info!(target: "d3d12", start = format_args!("{:#x}", reservation.start), mib = (reservation.end - reservation.start) >> 20, members = figures[0], laid = figures[1], own_mib = own >> 20, heaps_mib = held >> 20, heaps = heaps.len(), "the alias pool laid out on the card: its members, those laid out, a copy of memory of its own each against its heaps, members overlapping only where the title shares their memory (RAVANA_SHARED_POOL)");
+    let largest: Vec<String> = past
+        .iter()
+        .take(TOLD)
+        .filter_map(|&member| laid.get(member))
+        .map(told_shape)
+        .collect();
+    tracing::info!(target: "d3d12", start = format_args!("{:#x}", reservation.start), mib = (reservation.end - reservation.start) >> 20, members = figures[0], laid = figures[1], own_mib = own >> 20, heaps_mib = held >> 20, heaps = heaps.len(), heaps_unlimited_mib = unlimited >> 20, pairs_past = pairs_past, members_past = past.len(), largest_past = largest.join(", "), water_apart = water_apart, "the alias pool laid out on the card: its members, those laid out, a copy of memory of its own each against its heaps, members overlapping only where the title shares their memory and no further than it does (RAVANA_SHARED_POOL, RAVANA_POOL_OVERLAP_LIMIT); were members to overlap as far as they share anything: the heaps, the pairs overlapping past their common bytes, the members in them and the largest by shape; and the water's pairs kept apart");
     Some(Layout {
         reservation,
         heaps,
@@ -770,7 +919,23 @@ fn sized(host: &Host, address: u64, member: &Member, one_heap: bool) -> Option<S
         },
         runs,
         digest,
+        texture: member.texture,
     })
+}
+
+/// The shape of `member` as a layout's line tells it: its width, height
+/// and depth or layers, its host format and flags and its host size.
+fn told_shape(member: &Sized) -> String {
+    let shape = &member.shape;
+    format!(
+        "{}x{}x{} format {} flags {:#x} {} KiB",
+        shape.Width,
+        shape.Height,
+        shape.DepthOrArraySize,
+        shape.Format.0,
+        shape.Flags.0,
+        member.one.size >> 10
+    )
 }
 
 /// The section bytes the view book shows under `[address, end)`, a run per
@@ -789,13 +954,15 @@ fn shown(address: u64, end: u64) -> Option<(Vec<Run>, u64)> {
 }
 
 /// Which of a layout's members share a byte of the title's memory, a bit
-/// for each pair.
+/// for each pair, and how many bytes each pair shares.
 #[derive(Debug)]
 struct Shares {
     /// The words of a member's row.
     words: usize,
     /// The rows, one after another.
     bits: Vec<u64>,
+    /// The bytes each pair shares, by the pair, the lower member first.
+    common: HashMap<(usize, usize), u64>,
 }
 
 impl Shares {
@@ -805,10 +972,11 @@ impl Shares {
         Self {
             words,
             bits: vec![0; words * count],
+            common: HashMap::new(),
         }
     }
 
-    /// Notes that members `a` and `b` share.
+    /// Notes that members `a` and `b` share, their common bytes unknown.
     fn set(&mut self, a: usize, b: usize) {
         for (row, column) in [(a, b), (b, a)] {
             if let Some(word) = self.bits.get_mut(row * self.words + column / 64) {
@@ -817,16 +985,27 @@ impl Shares {
         }
     }
 
+    /// Notes that members `a` and `b` share `bytes` more.
+    fn add(&mut self, a: usize, b: usize, bytes: u64) {
+        self.set(a, b);
+        *self.common.entry((a.min(b), a.max(b))).or_default() += bytes;
+    }
+
     /// Whether members `a` and `b` share.
     fn get(&self, a: usize, b: usize) -> bool {
         self.bits
             .get(a * self.words + b / 64)
             .is_some_and(|word| word & (1 << (b % 64)) != 0)
     }
+
+    /// The bytes members `a` and `b` share.
+    fn common(&self, a: usize, b: usize) -> u64 {
+        self.common.get(&(a.min(b), a.max(b))).copied().unwrap_or(0)
+    }
 }
 
-/// Which members share a byte, `runs` holding each one's section bytes as
-/// the view book gives them, each run within one page.
+/// Which members share a byte and how many, `runs` holding each one's
+/// section bytes as the view book gives them, each run within one page.
 fn shares_of(runs: &[&[Run]]) -> Shares {
     let mut by_page: HashMap<(u64, u64), Vec<Held>> = HashMap::new();
     for (member, shown) in runs.iter().enumerate() {
@@ -842,7 +1021,7 @@ fn shares_of(runs: &[&[Run]]) -> Shares {
         for (at, &(member, from, to)) in there.iter().enumerate() {
             for &(other, other_from, other_to) in there.iter().skip(at + 1) {
                 if member != other && from < other_to && other_from < to {
-                    shares.set(member, other);
+                    shares.add(member, other, to.min(other_to) - from.max(other_from));
                 }
             }
         }
@@ -852,9 +1031,10 @@ fn shares_of(runs: &[&[Run]]) -> Shares {
 
 /// The offsets of `ones` in their heaps, of `heaps` kinds, and the top of
 /// each: largest first, the earlier of equals first, each at the lowest
-/// offset on its alignment where nothing placed in its heap that it would
-/// overlap is a member it does not share with.
-fn pack(ones: &[One], shares: &Shares, heaps: usize) -> (Vec<u64>, Vec<u64>) {
+/// offset on its alignment where it overlaps no member placed in its heap
+/// by more bytes than `allowed` gives for the two, none for a member it
+/// shares nothing with.
+fn pack(ones: &[One], heaps: usize, allowed: impl Fn(usize, usize) -> u64) -> (Vec<u64>, Vec<u64>) {
     let mut order: Vec<usize> = (0..ones.len()).collect();
     order.sort_by_key(|&at| (Reverse(ones[at].size), at));
     let mut offsets = vec![0; ones.len()];
@@ -867,22 +1047,26 @@ fn pack(ones: &[One], shares: &Shares, heaps: usize) -> (Vec<u64>, Vec<u64>) {
             continue;
         };
         blocking.clear();
-        blocking.extend(
-            there
-                .iter()
-                .filter(|&&other| !shares.get(at, other))
-                .map(|&other| (offsets[other], offsets[other] + ones[other].size)),
-        );
+        blocking.extend(there.iter().filter_map(|&other| {
+            let (from, size) = (offsets[other], ones[other].size);
+            let allowance = allowed(at, other);
+            (allowance < one.size.min(size)).then(|| {
+                (
+                    (from + allowance + 1).saturating_sub(one.size),
+                    from + size - allowance,
+                )
+            })
+        }));
         blocking.sort_unstable();
         let mut offset = 0;
-        for &(from, to) in &blocking {
-            if to <= offset {
+        for &(first, free) in &blocking {
+            if free <= offset {
                 continue;
             }
-            if from >= offset + one.size {
+            if first > offset {
                 break;
             }
-            offset = to.next_multiple_of(one.alignment);
+            offset = free.next_multiple_of(one.alignment);
         }
         offsets[at] = offset;
         there.push(at);
@@ -891,6 +1075,95 @@ fn pack(ones: &[One], shares: &Shares, heaps: usize) -> (Vec<u64>, Vec<u64>) {
         }
     }
     (offsets, tops)
+}
+
+/// The members `ones` packed, and how they would have packed without the
+/// limit.
+#[derive(Debug)]
+struct Packed {
+    /// Each member's offset in its heap.
+    offsets: Vec<u64>,
+    /// The top of each heap.
+    tops: Vec<u64>,
+    /// The heaps' bytes were the members to overlap as far as they share
+    /// anything.
+    unlimited: u64,
+    /// The members that would then overlap another past their common
+    /// bytes, largest first.
+    past: Vec<usize>,
+    /// The pairs that would then overlap so.
+    pairs_past: usize,
+    /// The water's pairs sharing part of their bytes, kept apart.
+    water_apart: usize,
+}
+
+/// `ones`, sharing as `shares` says and bounded by `bounds`, packed in
+/// `heaps` kinds of heap, overlapping only as far as they share their
+/// bytes where `limit`, else as far as they share any; with what the
+/// packing without the limit would do.
+fn packed(
+    ones: &[One],
+    (shares, bounds): (&Shares, &[Bound]),
+    heaps: usize,
+    limit: bool,
+) -> Packed {
+    let limited = |a: usize, b: usize| allowed(shares, bounds, true, (a, b));
+    let unlimited = |a: usize, b: usize| allowed(shares, bounds, false, (a, b));
+    let (old, old_tops) = pack(ones, heaps, unlimited);
+    let (offsets, tops) = if limit {
+        pack(ones, heaps, limited)
+    } else {
+        (old.clone(), old_tops.clone())
+    };
+    let mut past: BTreeSet<usize> = BTreeSet::new();
+    let mut pairs_past = 0;
+    for (a, others) in overlaps(ones, &old).into_iter().enumerate() {
+        for b in others.into_iter().filter(|&b| b > a) {
+            let meet = (old[a] + ones[a].size).min(old[b] + ones[b].size) - old[a].max(old[b]);
+            if meet > limited(a, b) {
+                pairs_past += 1;
+                past.extend([a, b]);
+            }
+        }
+    }
+    let mut past: Vec<usize> = past.into_iter().collect();
+    past.sort_by_key(|&member| (Reverse(ones[member].size), member));
+    let water_apart = shares
+        .common
+        .keys()
+        .filter(|&&(a, b)| {
+            bounds
+                .get(a)
+                .zip(bounds.get(b))
+                .is_some_and(|(first, second)| first.water.pair(second.water))
+                && limited(a, b) == 0
+        })
+        .count();
+    Packed {
+        offsets,
+        tops,
+        unlimited: heap_bytes(ones, &old_tops),
+        past,
+        pairs_past,
+        water_apart,
+    }
+}
+
+/// The bytes the heaps of `ones` packed to `tops` take, each heap's top on
+/// the largest alignment of its members, as [`heaps_for`] makes them.
+fn heap_bytes(ones: &[One], tops: &[u64]) -> u64 {
+    tops.iter()
+        .enumerate()
+        .map(|(kind, &top)| {
+            let alignment = ones
+                .iter()
+                .filter(|one| one.heap == kind)
+                .map(|one| one.alignment)
+                .max()
+                .unwrap_or(PAGE);
+            top.next_multiple_of(alignment)
+        })
+        .sum()
 }
 
 /// For each of `ones` at `offsets`, the others in its heap whose ranges
@@ -1082,9 +1355,9 @@ fn speak(_frames: u64, _long: bool) {
     if now == before {
         return;
     }
-    let last: [u64; 4] = std::array::from_fn(|at| LAST[at].load(Ordering::Relaxed));
+    let last: [u64; 5] = std::array::from_fn(|at| LAST[at].load(Ordering::Relaxed));
     tracing::info!(target: "d3d12", discards_given = now[8], discards_added = now[9], title_discards = now[10], refused_alias_fills = now[11], refused_read_backs = now[12], refused_captures = now[13], used_given_up = now[14], touched_given_up = now[15], aliasing_calls = now[16], "the alias pool's copies taken into use since the start: from no layout with the title's own discard and with one added, the title's discards passed, Ravana's own work refused a copy given up by where, its work at the title's calls finding one given up, the title's barriers from a layout on one, and the title's calls with a legacy aliasing barrier naming a member (RAVANA_SHARED_POOL)");
-    tracing::info!(target: "d3d12", layouts = now[0], textures = now[1], buffers = now[2], late = now[3], unlike = now[4], moved = now[5], refused = now[6], no_heap = now[7], members = last[0], laid = last[1], own_mib = last[2] >> 20, heaps_mib = last[3] >> 20, "the alias pool's copies sharing memory since the start: layouts made, textures and buffers placed, and those given memory of their own as made after their layout or given no place, of another shape, over memory moved since, refused by the card, or with no heap; the last layout's members, those laid out, and a copy of memory of its own each against its heaps (RAVANA_SHARED_POOL)");
+    tracing::info!(target: "d3d12", layouts = now[0], textures = now[1], buffers = now[2], late = now[3], unlike = now[4], moved = now[5], refused = now[6], no_heap = now[7], members = last[0], laid = last[1], own_mib = last[2] >> 20, heaps_mib = last[3] >> 20, heaps_unlimited_mib = last[4] >> 20, "the alias pool's copies sharing memory since the start: layouts made, textures and buffers placed, and those given memory of their own as made after their layout or given no place, of another shape, over memory moved since, refused by the card, or with no heap; the last layout's members, those laid out, and a copy of memory of its own each against its heaps and against them were its members to overlap as far as they share anything (RAVANA_SHARED_POOL, RAVANA_POOL_OVERLAP_LIMIT)");
 }
 
 /// The offset of the place laid out last for the member at `address`.
