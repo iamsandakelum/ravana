@@ -937,9 +937,10 @@ fn speak_costs(frames: u64, _long: bool) {
 
 /// The calls' line each meter second, per frame: the game's list calls and
 /// the milliseconds its threads spent inside them, from the calls timed,
-/// one in sixteen, with the switch or without; then the calls its threads
-/// applied at the call, from a bind of a bake's pipeline on, and their
-/// milliseconds, a part of the time inside.
+/// one in sixteen, with the switch or without, and every close's hand-over
+/// of its calls; then the calls its threads applied at the call, from a
+/// bind of a bake's pipeline on, and their milliseconds, a part of the
+/// time inside.
 fn speak_calls(frames: u64, _long: bool) {
     let [calls, micros, at_call, at_call_micros] = CALLS
         .each_ref()
@@ -949,7 +950,7 @@ fn speak_calls(frames: u64, _long: bool) {
     }
     let per = |count: u64| format!("{:.0}", per_frame(count, frames));
     let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
-    tracing::info!(target: "host", calls = per(calls), inside_ms = millis(micros), at_call = per(at_call), at_call_ms = millis(at_call_micros), written_down = THIN.on(), "the game's list calls a frame and its threads' time inside them, one in 16 timed, and of them the calls applied at the call, from a bind of a bake's pipeline on, every one timed");
+    tracing::info!(target: "host", calls = per(calls), inside_ms = millis(micros), at_call = per(at_call), at_call_ms = millis(at_call_micros), written_down = THIN.on(), "the game's list calls a frame and its threads' time inside them, one in 16 timed and every close's hand-over of its calls, and of them the calls applied at the call, from a bind of a bake's pipeline on, every one timed");
 }
 
 /// `count` a frame of `frames` frames.
@@ -1108,14 +1109,19 @@ fn applied_at_call(began: Instant) {
 }
 
 /// Hands the calls the list at `this` wrote down to the threads, as its
-/// close does.
+/// close does, the time counted as the game's inside its list calls, as a
+/// close's hand-over may wake a thread.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
 pub unsafe fn send_written(this: *mut c_void) {
     if THIN.on() {
+        let began = Instant::now();
         unsafe { Object::<List>::state(this) }.stream().flush();
+        let micros = micros_since(began);
+        CALLS[1].fetch_add(micros, Ordering::Relaxed);
+        ravana_core::held::add(ravana_core::held::Held::ListCalls, micros);
     }
 }
 

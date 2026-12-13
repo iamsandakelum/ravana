@@ -45,7 +45,8 @@ pub enum Held {
     Pager,
     /// The game's threads inside its list calls, writing each down for the
     /// threads applying them or applying it at the call: one call in 16
-    /// timed, its time counted 16 times.
+    /// timed, its time counted 16 times, and every close's hand-over of its
+    /// calls.
     ListCalls,
     /// The game's threads applying its list calls at the call, as a list
     /// is from a bind of a bake's pipeline on.
