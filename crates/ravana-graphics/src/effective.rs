@@ -599,7 +599,7 @@ mod tests {
         );
         assert_eq!(
             read::<RayTracing>("RAVANA_RAY_TRACING", None),
-            RayTracing::Off
+            RayTracing::Hardware
         );
         assert_eq!(
             read::<Upscaling>("RAVANA_UPSCALING", Some("sharper")),

@@ -629,12 +629,13 @@ const fn pipelines(screen: &Screen) -> &'static str {
 }
 
 /// Ray tracing's step: the game's light drawn without rays, or its rays on
-/// the shader cores, slowly, or on the RT cores through DXR.
+/// the shader cores, slowly, or on the RT cores with DXR hardware
+/// acceleration.
 const fn rays(screen: &Screen) -> &'static str {
     match screen.config.graphics.ray_tracing {
         RayTracing::Off => "the game's light is drawn without rays",
         RayTracing::Software => "the game's rays run on the shader cores, slowly",
-        RayTracing::Hardware => "the game's rays run on the RT cores through DXR",
+        RayTracing::Hardware => "the game's rays run on the RT cores with DXR hardware acceleration",
     }
 }
 
@@ -757,13 +758,14 @@ mod tests {
     }
 
     /// A start's steps come in their order, each telling what a start with
-    /// the settings shown does on the laptop: no saves yet, pipelines before
-    /// play, the game's own upscaler drawing 2428x1517 for the panel's own
+    /// the settings shown does on the laptop: no saves yet, the first start
+    /// on the RT cores building their pipelines before play, the game's own
+    /// upscaler drawing 2428x1517 for the panel's own
     /// 2560x1600 until D gets DLSS for the RTX card, so no sharpening,
     /// fullscreen, each of 30
     /// frames shown 8 times on the 240 Hz panel, a Series X's memory, the
-    /// window, no generated frames, the card's own memory, the game's light
-    /// without rays, the default light in shaded places, and Ctrl+C.
+    /// window, no generated frames, the card's own memory, the game's rays on
+    /// the RT cores lighting shaded places too, and Ctrl+C.
     #[test]
     fn a_start_says_what_it_does() {
         let plan = start(&screen(), false);
@@ -772,7 +774,7 @@ mod tests {
             texts(&plan.steps),
             [
                 "no saves to back up yet",
-                "the pipelines are built before play",
+                "the first start on the RT cores builds several thousand pipelines before play: it takes a while",
                 "the game's own upscaler draws 2428x1517 and makes 2560x1600 until D gets DLSS",
                 "no sharpening without DLSS",
                 "fullscreen on NE160QDM-NZC at 2560x1600 @ 240 Hz: Advanced Optimus hands it to the card",
@@ -781,8 +783,8 @@ mod tests {
                 "this window becomes the game's panel",
                 "no frames generated between the game's",
                 "Ravana plans for the card's 8 GB",
-                "the game's light is drawn without rays",
-                "shaded places get 0.8 of the bounced light",
+                "the game's rays run on the RT cores with DXR hardware acceleration",
+                "the game's rays light shaded places",
                 "Ctrl+C in the panel closes the game and saves",
             ]
         );
@@ -983,7 +985,8 @@ mod tests {
         );
     }
 
-    /// On the RT cores the game's rays run there through DXR; until their
+    /// On the RT cores the game's rays run there with DXR hardware
+    /// acceleration; until their
     /// pipelines were built in this home, the first start on them says it
     /// builds several thousand before play and takes a while, and once
     /// they were, with pipelines built during play, or with another ray
@@ -1002,7 +1005,7 @@ mod tests {
         chosen.config.graphics.ray_tracing = RayTracing::Hardware;
         assert_eq!(
             step(&chosen, Topic::Rays),
-            "the game's rays run on the RT cores through DXR"
+            "the game's rays run on the RT cores with DXR hardware acceleration"
         );
         assert_eq!(
             step(&chosen, Topic::Pipelines),

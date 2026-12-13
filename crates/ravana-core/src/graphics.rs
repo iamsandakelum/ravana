@@ -345,17 +345,20 @@ impl fmt::Display for TextureDetail {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(try_from = "String")]
 pub enum RayTracing {
-    /// Not traced, the default: the game told through its own settings to
-    /// leave its traced shadows off and its structures and reflections at
-    /// their lowest quality, its global illumination at its own, its
-    /// structures not built, the fill light lighting what its rays would
-    /// have reached.
-    #[default]
+    /// Not traced: the game told through its own settings to leave its
+    /// traced shadows off and its structures and reflections at their
+    /// lowest quality, its global illumination at its own, its structures
+    /// not built, the fill light lighting what its rays would have reached.
+    /// What the launcher picks when nothing chose and the card answers no
+    /// ray queries.
     Off,
     /// The game's own tracing, wholly on the shader cores: its walks, and
     /// the node tests the console makes on its ray accelerators.
     Software,
-    /// The same rays on the card's ray-tracing hardware, through DXR 1.1.
+    /// The same rays on the card's ray-tracing hardware, through DXR 1.1:
+    /// the default, which the launcher keeps when nothing chose and the
+    /// card answers ray queries.
+    #[default]
     Hardware,
 }
 
@@ -1730,8 +1733,8 @@ mod tests {
     }
 
     /// Case 3 of spec 15: `ray_tracing = " Hardware "` reads as hardware and
-    /// `"on"` refuses the file; the default is off, the game's own light
-    /// without rays.
+    /// `"on"` refuses the file; the default is the RT cores through DXR,
+    /// which the launcher turns off on a card without ray queries.
     #[test]
     fn reads_ray_tracing() {
         let read = |text: &str| toml::from_str::<Graphics>(text);
@@ -1744,7 +1747,7 @@ mod tests {
         for setting in RayTracing::ALL {
             assert_eq!(setting.key().parse::<RayTracing>(), Ok(setting));
         }
-        assert_eq!(Graphics::default().ray_tracing, RayTracing::Off);
+        assert_eq!(Graphics::default().ray_tracing, RayTracing::Hardware);
     }
 
     /// Case 8's sizes of spec 15: the scene the game draws for each mode at
@@ -1949,7 +1952,7 @@ mod tests {
         assert_eq!(
             Graphics::default().environment(CardFacts::default()),
             vec![
-                ("RAVANA_RAY_TRACING", String::from("off")),
+                ("RAVANA_RAY_TRACING", String::from("hardware")),
                 ("RAVANA_UPSCALING", String::from("game")),
                 ("RAVANA_SHARPENING", String::from("0")),
                 ("RAVANA_FRAME_GENERATION", String::from("off")),

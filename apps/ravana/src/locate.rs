@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use ravana_core::config::GameFrom;
+use ravana_core::graphics::RayTracing;
 use ravana_core::{Config, ConfigOverrides};
 use ravana_title::dump;
 
@@ -62,6 +63,9 @@ pub(crate) fn load(overrides: &ConfigOverrides) -> Result<Config> {
     if !ravana_core::config::console_chosen(overrides, config.source.as_deref()) {
         config.console = console_for(crate::pc::Pc::look().card_gigabytes());
     }
+    if !ravana_core::config::ray_tracing_chosen(config.source.as_deref()) {
+        config.graphics.ray_tracing = ray_tracing_for(ray_queries());
+    }
     settle(&mut config, &Places::here());
     absolute(&mut config)?;
     Ok(config)
@@ -75,6 +79,29 @@ fn console_for(gigabytes: Option<u64>) -> ravana_core::Console {
     match gigabytes {
         Some(gigabytes) if gigabytes <= 8 => ravana_core::Console::SeriesS,
         _ => ravana_core::Console::SeriesX,
+    }
+}
+
+/// The DXR tier, as Direct3D numbers it, from which a card answers the ray
+/// queries the game's rays on the RT cores are traced with.
+const RAY_QUERIES: i32 = 11;
+
+/// Whether the card the game runs on answers ray queries (DXR 1.1): a
+/// device made on it and asked; false where none can be made.
+fn ray_queries() -> bool {
+    ravana_d3d::Gpu::new().is_ok_and(|gpu| {
+        ravana_d3d::probe::device_capabilities(gpu.device()).raytracing_tier >= RAY_QUERIES
+    })
+}
+
+/// The ray tracing a PC runs when nothing chose one: on the RT cores
+/// through DXR where its card answers ray queries, the game's own light,
+/// else off.
+const fn ray_tracing_for(queries: bool) -> RayTracing {
+    if queries {
+        RayTracing::Hardware
+    } else {
+        RayTracing::Off
     }
 }
 
@@ -172,6 +199,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use ravana_core::config::GameFrom;
+    use ravana_core::graphics::RayTracing;
     use ravana_core::{Config, Console, CoreError, Output};
     use ravana_title::dump::TITLE_ID;
     use ravana_title::manifest::FILE_NAME;
@@ -387,5 +415,13 @@ mod tests {
         assert_eq!(super::console_for(Some(8)), Console::SeriesS);
         assert_eq!(super::console_for(Some(12)), Console::SeriesX);
         assert_eq!(super::console_for(None), Console::SeriesX);
+    }
+
+    /// A card that answers ray queries traces the game's rays on its RT
+    /// cores when nothing chose ray tracing; one that does not runs it off.
+    #[test]
+    fn ray_query_cards_trace_on_the_rt_cores() {
+        assert_eq!(super::ray_tracing_for(true), RayTracing::Hardware);
+        assert_eq!(super::ray_tracing_for(false), RayTracing::Off);
     }
 }

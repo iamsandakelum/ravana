@@ -2242,7 +2242,7 @@ mod tests {
 │   DLSS model          auto · M                     │   the game's own             as the console                  │
 │   sharpening          auto · off · as the console  │   DLAA                       2560x1600 · every pixel         │
 │   frame generation    off                          │   DLSS Quality               1696x1056 · 44% of the pixels   │
-│   ray tracing         off · lighting approximated  │   DLSS Balanced              1472x928 · 33% of the pixels    │
+│   ray tracing         DXR hardware acceleration    │   DLSS Balanced              1472x928 · 33% of the pixels    │
 │   frame rate          30 a second · as the console │   DLSS Performance           1280x800 · 25% of the pixels    │
 │   display             fullscreen                   │   DLSS Ultra Performance     853x533 · 11% of the pixels     │
 │   monitor             NE160QDM-NZC                 │   AMD FSR Native AA          2560x1600 · every pixel         │
@@ -2273,7 +2273,7 @@ mod tests {
 │   DLSS model          auto · M                     │   the game's own                       │
 │   sharpening          auto · off · as the console  │   DLAA                       2560x1600 │
 │   frame generation    off                          │   DLSS Quality               1696x1056 │
-│   ray tracing         off · lighting approximated  │   DLSS Balanced              1472x928  │
+│   ray tracing         DXR hardware acceleration    │   DLSS Balanced              1472x928  │
 │   frame rate          30 a second · as the console │   DLSS Performance           1280x800  │
 │   display             fullscreen                   │   DLSS Ultra Performance     853x533   │
 │   monitor             NE160QDM-NZC                 │   AMD FSR Native AA          2560x1600 │
@@ -2695,7 +2695,7 @@ mod tests {
 
     /// With ray tracing on the RT cores, where the game's rays bring the
     /// light the dark areas' fill light stands in for, the ray tracing row
-    /// reads the RT cores through DXR and the dark areas row is greyed like
+    /// reads DXR hardware acceleration and the dark areas row is greyed like
     /// the rows this build lacks and reads not with ray tracing, the rest
     /// of the list as the design draws it at a height that shows the whole
     /// list; chosen, its right pane says it takes effect only with ray
@@ -2716,7 +2716,7 @@ mod tests {
         );
         assert_eq!(
             left(&lines[rays]),
-            "│   ray tracing         on the RT cores · DXR        │"
+            "│   ray tracing         DXR hardware acceleration    │"
         );
         for (index, line) in lines
             .iter()
@@ -3354,14 +3354,14 @@ mod tests {
 │   HUD and menus       wide · to the edges          │ · about 83 MB from AMD's GitHub                              │
 │   textures            auto · on demand             │ · every file checked by AMD's signature                      │
 │   card memory         auto · 8 GB on this card     │ · kept in Ravana's data folder                               │
-│   dark areas          0.8 · Ravana's default       │ · then back here saying what was kept                        │
+│   dark areas          0.8 · not with ray tracing   │ · then back here saying what was kept                        │
 │   console             Xbox Series X                │ then Enter starts the game                                   │
 │   pipelines           built before play            │ · the 4 saves are backed up first                            │
-├────────────────────────────────────────────────────┤ · the pipelines are built before play                        │
-│   get BCPack          ready · tables checked       │ · DLSS rebuilds 1280x800 to 2560x1600 with model M           │
-│   get DLSS            ready · Streamline v2.14.16  │ · DLSS's picture is not sharpened                            │
-│ » get FSR             not here · about 83 MB       │ · fullscreen on NE160QDM-NZC at 2560x1600 @ 240 Hz: Advanced │
-│   get D3D12           not here · about 3 MB        │   Optimus hands it to the card                               │
+├────────────────────────────────────────────────────┤ · the first start on the RT cores builds several thousand    │
+│   get BCPack          ready · tables checked       │   pipelines before play: it takes a while                    │
+│   get DLSS            ready · Streamline v2.14.16  │ · DLSS rebuilds 1280x800 to 2560x1600 with model M           │
+│ » get FSR             not here · about 83 MB       │ · DLSS's picture is not sharpened                            │
+│   get D3D12           not here · about 3 MB        │ · 30 frames a second, each shown 8 times                     │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's     │
 │ signature. Both FSR settings use it.                                                                              │
@@ -3389,16 +3389,16 @@ mod tests {
 │   Tinted shadows                          on · console       │ Enter starts the game                              │
 │   Grass shadows                           medium · console   │ · the game is handed 2 of its settings as set here │
 │   Long shadows                            off · console      │ · the 4 saves are backed up first                  │
-│   Particle shadows                        on · console       │ · the pipelines are built before play              │
-│   Soft shadows                            high · console     │ · DLSS rebuilds 1280x800 to 2560x1600 with model M │
-│   Height-map shadows                      0 · console        │ · DLSS's picture is not sharpened                  │
-│ Lighting                                                     │ · fullscreen on NE160QDM-NZC at 2560x1600 @ 240    │
-│   Gamma                                   17                 │   Hz: Advanced Optimus hands it to the card        │
-│   Lighting                                medium · console   │ · 30 frames a second, each shown 8 times           │
-│   Fog and light shafts                    max · console      │ · 13.5 GiB of memory, as on a Series X             │
-│   Light through thin surfaces             high · console     │ · this window becomes the game's panel             │
-│   Lighting of fog                         medium · console   │ · no frames generated between the game's           │
-│   and 69 more                                                │ · Ravana plans for the card's 8 GB                 │
+│   Particle shadows                        on · console       │ · the first start on the RT cores builds several   │
+│   Soft shadows                            high · console     │   thousand pipelines before play: it takes a while │
+│   Height-map shadows                      0 · console        │ · DLSS rebuilds 1280x800 to 2560x1600 with model M │
+│ Lighting                                                     │ · DLSS's picture is not sharpened                  │
+│   Gamma                                   17                 │ · fullscreen on NE160QDM-NZC at 2560x1600 @ 240    │
+│   Lighting                                medium · console   │   Hz: Advanced Optimus hands it to the card        │
+│   Fog and light shafts                    max · console      │ · 30 frames a second, each shown 8 times           │
+│   Light through thin surfaces             high · console     │ · 13.5 GiB of memory, as on a Series X             │
+│   Lighting of fog                         medium · console   │ · this window becomes the game's panel             │
+│   and 69 more                                                │ · no frames generated between the game's           │
 ├──────────────────────────────────────────────────────────────┴────────────────────────────────────────────────────┤
 │ Detail and reach of the shadows the sun casts.                                                                    │
 │ A change takes effect when the game next resets its picture, a short pause.                                       │
@@ -3425,8 +3425,8 @@ mod tests {
 │   Grass shadows                   medium · console   │ · the game is handed 2 of its        │
 │   Long shadows                    off · console      │   settings as set here               │
 │   Particle shadows                on · console       │ · the 4 saves are backed up first    │
-│   Soft shadows                    high · console     │ · the pipelines are built before     │
-│   and 76 more                                        │   play                               │
+│   Soft shadows                    high · console     │ · DLSS rebuilds 1280x800 to          │
+│   and 76 more                                        │   2560x1600 with model M             │
 ├──────────────────────────────────────────────────────┴──────────────────────────────────────┤
 │ Detail and reach of the shadows the sun casts.                                              │
 │ A change takes effect when the game next resets its picture, a short pause.                 │

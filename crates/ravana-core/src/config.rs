@@ -396,6 +396,27 @@ pub fn console_chosen(overrides: &ConfigOverrides, source: Option<&Path>) -> boo
             .is_some_and(|file| file.game.console.is_some())
 }
 
+/// Whether ray tracing was chosen: by `RAVANA_RAY_TRACING`, or under
+/// `[graphics]` in the settings file `source`. When neither chose it, the
+/// launcher picks it by the PC's card.
+#[must_use]
+pub fn ray_tracing_chosen(source: Option<&Path>) -> bool {
+    std::env::var_os("RAVANA_RAY_TRACING").is_some_and(|value| !value.is_empty())
+        || source
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|text| ray_tracing_in(&text))
+}
+
+/// Whether the settings file `text` sets `ray_tracing` under `[graphics]`.
+fn ray_tracing_in(text: &str) -> bool {
+    toml::from_str::<toml::Table>(text).is_ok_and(|table| {
+        table
+            .get("graphics")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|graphics| graphics.contains_key("ray_tracing"))
+    })
+}
+
 /// The game's own settings the `[game]` table of the configuration file at
 /// `path` holds, by key, each value as the game's settings take it: every
 /// key of the table but Ravana's own.
@@ -545,7 +566,7 @@ mod tests {
 
     use super::{
         Config, ConfigOverrides, FileConfig, FileGame, FilePaths, FilePlay, GameFrom, first_file,
-        game_settings, places,
+        game_settings, places, ray_tracing_in,
     };
     use crate::console::Console;
     use crate::display::{DisplayMode, FrameRate, Vrr};
@@ -994,5 +1015,18 @@ mod tests {
         let picked = first_file(&found, |path| path == found[0]).unwrap();
         assert!(picked.is_absolute() && picked.ends_with("ravana.toml"));
         assert_eq!(first_file(&found, |_| false), None);
+    }
+
+    /// Ray tracing counts as chosen in a settings file only where
+    /// `[graphics]` sets it, `off` included, so the launcher's pick by the
+    /// card never overrides a choice.
+    #[test]
+    fn ray_tracing_is_chosen_only_where_set() {
+        assert!(ray_tracing_in("[graphics]\nray_tracing = 'off'\n"));
+        assert!(ray_tracing_in("[graphics]\nray_tracing = 'hardware'\n"));
+        assert!(!ray_tracing_in("[graphics]\nupscaling = 'auto'\n"));
+        assert!(!ray_tracing_in("[game]\nray_tracing = 'off'\n"));
+        assert!(!ray_tracing_in(""));
+        assert!(!ray_tracing_in("not toml ["));
     }
 }
