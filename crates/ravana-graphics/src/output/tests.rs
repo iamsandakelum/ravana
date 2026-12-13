@@ -98,8 +98,8 @@ fn places_planes_of_another_shape_at_their_own() {
 /// the milliseconds since the one before; a second after it began the
 /// meter gives the count, median, 95th and 99th percentiles at index
 /// round((n - 1) q) of the sorted intervals, the longest, and the frames
-/// over 50 and 100 ms, with the frames a second and the milliseconds a
-/// frame, then starts again.
+/// over 50 and 100 ms, those slow frames' holds, with the frames a second
+/// and the milliseconds a frame, then starts again.
 #[test]
 fn meters_a_second_of_presents() {
     let start = Instant::now();
@@ -124,6 +124,9 @@ fn meters_a_second_of_presents() {
     assert!((times.p99 - 140.0).abs() < 1e-9);
     assert!((times.longest - 140.0).abs() < 1e-9);
     assert_eq!((times.over_50, times.over_100), (2, 1));
+    let slow = second.slow.unwrap();
+    assert_eq!(slow.frames, 2);
+    assert!((slow.longest_ms - 140.0).abs() < 1e-9);
     assert_eq!(second.presents, 23);
     assert!((second.fps() - 23.0 / 1.0).abs() < 1e-9);
     assert!((second.milliseconds() - 1000.0 / 23.0).abs() < 1e-9);
@@ -250,6 +253,7 @@ fn second(number: u64) -> Second {
         length: Duration::from_secs(1),
         number,
         lows: None,
+        slow: None,
     }
 }
 
@@ -259,7 +263,7 @@ fn second(number: u64) -> Second {
 fn hands_the_newest_seconds_in_order() {
     let handed = Handed::new();
     for number in 1..=6 {
-        handed.hand(second(number), 0x60);
+        handed.hand(&second(number), 0x60);
     }
     assert_eq!(handed.dropped(), 2);
     let taken: Vec<(u64, usize)> = (0..WAITING_MOST)
@@ -320,7 +324,7 @@ fn serve_noted() {
 fn speaks_seconds_on_its_own_thread() {
     assert!(start("ravana-meter", serve_noted));
     for number in 1..=3 {
-        TEST_HANDED.hand(second(number), 0x70);
+        TEST_HANDED.hand(&second(number), 0x70);
     }
     *SPEAK_GATE
         .lock()

@@ -33,6 +33,7 @@ pub mod present;
 pub mod route;
 pub mod scene;
 pub mod shapes;
+pub mod slow;
 pub mod tally;
 pub mod vrr;
 

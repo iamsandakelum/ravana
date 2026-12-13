@@ -339,6 +339,25 @@ fn slots_for(size: u64) -> usize {
         .clamp(1, SLOTS)
 }
 
+/// The time from its making to its drop, counted as the game's time in
+/// the allocator, its locks' waits with it, for what held a frame.
+#[derive(Debug)]
+struct InPager(std::time::Instant);
+
+impl InPager {
+    /// Counting from now.
+    fn new() -> Self {
+        Self(std::time::Instant::now())
+    }
+}
+
+impl Drop for InPager {
+    /// Counts the time since its making.
+    fn drop(&mut self) {
+        ravana_core::held::since(ravana_core::held::Held::Pager, self.0);
+    }
+}
+
 /// The pager's lock, held while this lives, and the counters it guards.
 #[derive(Debug)]
 struct Locked(Title);
@@ -562,6 +581,7 @@ fn decommit_pages(at: usize, len: usize) -> bool {
 ///
 /// `map` is the game's resource map, alive and the caller's for the call.
 pub unsafe fn map(map: *mut u8) -> bool {
+    let _timed = InPager::new();
     let Some(&title) = TITLE.get() else {
         breach(format_args!(
             "a resource map's hand-out before the allocator was installed; it is refused"
@@ -591,6 +611,7 @@ pub unsafe fn map(map: *mut u8) -> bool {
 /// the starved byte set and nothing kept, as the game's own does at the
 /// budget. Whether the bytes were taken.
 pub fn charge(bytes: u64) -> bool {
+    let _timed = InPager::new();
     let Some(&title) = TITLE.get() else {
         return false;
     };
@@ -626,6 +647,7 @@ fn charge_in(title: &Locked, bytes: u64, past: u64) -> bool {
 ///
 /// As [`map`].
 pub unsafe fn unmap(map: *mut u8) {
+    let _timed = InPager::new();
     let Some(&title) = TITLE.get() else {
         breach(format_args!(
             "a resource map's release before the allocator was installed; nothing is given back"
@@ -696,6 +718,7 @@ pub unsafe fn give_up_pages(map: *mut u8, ranges: &[(usize, usize)]) -> (u64, u6
 /// commit, said, as the game makes its texture at what it gets; the
 /// pool's count is its caller's, as the pager's block leaves it.
 pub fn alloc_block(size: u64) -> usize {
+    let _timed = InPager::new();
     let Some(&title) = TITLE.get() else {
         return 0;
     };
@@ -707,6 +730,7 @@ pub fn alloc_block(size: u64) -> usize {
 /// `address` given back; an address outside the arena is let be, as the
 /// pager lets one outside its windows be.
 pub fn free_block(address: usize, size: u64) {
+    let _timed = InPager::new();
     let Some(&title) = TITLE.get() else {
         return;
     };

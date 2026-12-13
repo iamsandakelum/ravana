@@ -12,7 +12,8 @@
 //! `RAVANA_METER_ASIDE=0`, so the present that ends a second waits for
 //! none of its lines. Once a minute it says the frame time lows of play,
 //! the last minute's and the session's ([`super::lows`]), and the
-//! session's again at its end ([`say_lows`]).
+//! session's again at its end ([`say_lows`]); each second with a frame
+//! over 50 ms, what held those frames ([`super::slow`]).
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -26,6 +27,7 @@ use ravana_sys::cpu::Priority;
 use super::caption;
 use super::costs::{PARTS, Part};
 use super::lows::{self, Lows, Minute, Told, WORLD_DRAWS};
+use super::slow::Slow;
 
 /// Room kept for a second's intervals.
 const ROOM: usize = 512;
@@ -162,14 +164,14 @@ impl Handed {
     /// Hands `second`, with the window its caption follows, to the thread;
     /// with [`WAITING_MOST`] waiting the oldest of them goes unspoken,
     /// counted.
-    pub(crate) fn hand(&self, second: Second, window: usize) {
+    pub(crate) fn hand(&self, second: &Second, window: usize) {
         {
             let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
             if waiting.len() >= WAITING_MOST {
                 waiting.pop_front();
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
-            waiting.push_back((second, window));
+            waiting.push_back((*second, window));
         }
         self.came.notify_one();
     }
@@ -265,11 +267,11 @@ fn serve_handed() {
 /// Hands `second`, with the window its caption follows, to the meter's
 /// thread, started at the first; speaks it here where the thread did not
 /// start.
-fn hand(second: Second, window: usize) {
+fn hand(second: &Second, window: usize) {
     if *STARTED.get_or_init(|| start("ravana-meter", serve_handed)) {
         HANDED.hand(second, window);
     } else {
-        speak(&second, window);
+        speak(second, window);
     }
 }
 
@@ -303,7 +305,7 @@ pub fn count(now: Instant, window: usize) {
             return;
         }
         if aside() {
-            hand(second, window);
+            hand(&second, window);
         } else {
             speak(&second, window);
         }
@@ -396,6 +398,8 @@ pub struct Second {
     /// The lows of play of the minute it ends and since the start, at
     /// every sixtieth second.
     pub lows: Option<Minute>,
+    /// Its frames over 50 ms and what held them; none without one.
+    pub slow: Option<Slow>,
 }
 
 impl Second {
@@ -449,6 +453,10 @@ pub struct Meter {
     lows: Lows,
     /// Whether the frames presented now are of play.
     pub play: bool,
+    /// What can hold a frame, its totals at the last present.
+    held: [u64; ravana_core::held::KINDS],
+    /// This second's frames over 50 ms and what held them.
+    slow: Slow,
 }
 
 impl Meter {
@@ -462,6 +470,8 @@ impl Meter {
             seconds: 0,
             lows: Lows::default(),
             play: false,
+            held: [0; ravana_core::held::KINDS],
+            slow: Slow::default(),
         }
     }
 
@@ -470,14 +480,15 @@ impl Meter {
     /// second began, the second, with the lows at every sixtieth, and the
     /// next one begins.
     pub fn present(&mut self, now: Instant) -> Option<Second> {
+        let held = ravana_core::held::read();
         if let Some(previous) = self.previous {
             let interval = now.saturating_duration_since(previous);
+            let micros = u64::try_from(interval.as_micros()).unwrap_or(u64::MAX);
             self.intervals.push(interval.as_secs_f64() * 1000.0);
-            self.lows.add(
-                u64::try_from(interval.as_micros()).unwrap_or(u64::MAX),
-                self.play,
-            );
+            self.lows.add(micros, self.play);
+            self.slow.add(micros, &held, &self.held);
         }
+        self.held = held;
         self.previous = Some(now);
         self.presents += 1;
         let length = now.saturating_duration_since(self.began);
@@ -494,6 +505,7 @@ impl Meter {
                 .seconds
                 .is_multiple_of(LOWS_EVERY)
                 .then(|| self.lows.take_minute()),
+            slow: (self.slow.frames > 0).then(|| std::mem::take(&mut self.slow)),
         };
         self.intervals.clear();
         self.presents = 0;
@@ -578,9 +590,13 @@ fn present_age() -> (f64, f64) {
 
 /// Notes whether `second`, of `draws` draws a frame, drew the world, so
 /// the frames presented from now on count as of play or are left out, and
-/// says the lows it carries at a minute's end.
+/// says what held its slow frames and the lows it carries at a minute's
+/// end.
 fn lows_after(second: &Second, draws: f64) {
     PLAY.store(draws >= WORLD_DRAWS, Ordering::Relaxed);
+    if let Some(slow) = &second.slow {
+        slow.say();
+    }
     if let Some(minute) = &second.lows {
         lows::say_minute(minute);
     }

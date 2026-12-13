@@ -831,6 +831,7 @@ fn work() {
         log::read_done(&job, began, result);
         second::read_done(&job.request, began.elapsed(), result.is_ok());
         tokens::layer().landed(destination, result.is_ok());
+        ravana_core::held::since(ravana_core::held::Held::Streaming, began);
         let mut completions = Vec::new();
         let starved = {
             let mut state = lock(scheduler);
