@@ -1126,29 +1126,7 @@ pub fn value(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
         },
         Setting::Sharpening => sharpening_shown(config, context),
         Setting::FrameGeneration => frames_shown(config, context),
-        Setting::RayTracing => match graphics.ray_tracing {
-            RayTracing::Off => Shown {
-                warning: true,
-                ..Shown::parts(
-                    "off",
-                    &["lighting approximated", "RT cores for the game's own"],
-                    "approximate",
-                )
-            },
-            RayTracing::Software => Shown::parts(
-                "on the shader cores",
-                &["slow", "the console's picture"],
-                "slow",
-            ),
-            RayTracing::Hardware => Shown::parts(
-                "DXR hardware acceleration",
-                &[
-                    "on the RT cores",
-                    "the game's light, shadows and reflections",
-                ],
-                "RT cores",
-            ),
-        },
+        Setting::RayTracing => rays_shown(graphics.ray_tracing),
         Setting::FrameRate => rate_shown(config.frame_rate, screen_mode(config, context).1),
         Setting::Monitor => monitor_shown(config, context),
         Setting::Resolution => resolution_shown(config, context),
@@ -1209,6 +1187,35 @@ pub fn value(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
                 Shown::parts("built while playing", &["play can stall"], "stalls")
             }
         }
+    }
+}
+
+/// Ray tracing's row: off warned as lighting approximated, the shader
+/// cores noted slow, and DXR hardware acceleration on the RT cores with
+/// the game's own light, shadows and reflections.
+fn rays_shown(tracing: RayTracing) -> Shown {
+    match tracing {
+        RayTracing::Off => Shown {
+            warning: true,
+            ..Shown::parts(
+                "off",
+                &["lighting approximated", "RT cores for the game's own"],
+                "approximate",
+            )
+        },
+        RayTracing::Software => Shown::parts(
+            "on the shader cores",
+            &["slow", "the console's picture"],
+            "slow",
+        ),
+        RayTracing::Hardware => Shown::parts(
+            "DXR hardware acceleration",
+            &[
+                "on the RT cores",
+                "the game's light, shadows and reflections",
+            ],
+            "RT cores",
+        ),
     }
 }
 
