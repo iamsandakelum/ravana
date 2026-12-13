@@ -15,10 +15,10 @@
 //! reading two tables of its material's own where they lie for good, as
 //! the game binds them again, and a third filled anew whose one entry is a
 //! view the title makes anew at the call, as the game makes the views of
-//! its per-draw memory anew each frame. With `RAVANA_LISTS_BY_ADDRESS=1`
-//! the program reads its first and third tables' constant buffers as root
-//! constant views, bound at their constants' address at each call, rather
-//! than through views its lists name. Both run
+//! its per-draw memory anew each frame. Unless `RAVANA_LISTS_BY_ADDRESS`
+//! is 0 the program reads its first and third tables' constant buffers
+//! as root constant views, bound at their constants' address at each
+//! call, rather than through views its lists name. Both run
 //! draws too, direct and indirect, into one render target, their pixel
 //! program bound as the dispatches' program is, and the indirect draws
 //! again beside threads streaming through memory of their own, as the
@@ -719,8 +719,8 @@ fn game_scene(slots: u32) -> Scene {
 }
 
 /// The bench's compute pipeline on `host`, its three tables read through
-/// lists, their constant buffers as root constant views with
-/// `RAVANA_LISTS_BY_ADDRESS=1`.
+/// lists, their constant buffers as root constant views unless
+/// `RAVANA_LISTS_BY_ADDRESS` is 0.
 fn pipeline_of(host: &crate::host::Host) -> HostPipeline {
     pipeline_with(host, [true; 3], true, crate::draw::lists::by_address())
 }

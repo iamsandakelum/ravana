@@ -71,8 +71,8 @@ enum Counted {
     RootFilled = 9,
     /// Table entries read as root constant views naming no constants.
     RootNothing = 10,
-    /// Table constants bound through a table of one constant view, as their
-    /// signature had no room for a root one.
+    /// Table constants bound through their stage's table of constant views,
+    /// as their signature had no room for a root one.
     RootTabled = 11,
 }
 
@@ -89,8 +89,8 @@ pub enum Rooted {
     Filled,
     /// As 64 KiB of zeros, the entry naming no constants.
     Nothing,
-    /// Through a table of one constant view, as the signature had no room
-    /// for a root one.
+    /// Through its stage's table of constant views, as the signature had no
+    /// room for a root one.
     Tabled,
 }
 

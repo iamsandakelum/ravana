@@ -490,7 +490,7 @@ pub(super) fn pipeline(host: &Host, read: [bool; 3], lists: bool) -> HostPipelin
 /// [`pipeline`], with the constant buffers of the first and the third
 /// table read as root constant views where `rooted` and the tables are
 /// read through lists, as a program translated with
-/// `RAVANA_LISTS_BY_ADDRESS=1` reads them.
+/// `RAVANA_LISTS_BY_ADDRESS` on reads them.
 pub(super) fn pipeline_with(
     host: &Host,
     read: [bool; 3],

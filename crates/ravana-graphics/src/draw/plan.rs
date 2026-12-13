@@ -39,9 +39,9 @@ pub struct SlotPlan {
     pub views: Vec<View>,
     /// Each descriptor number read with its first entry, by number.
     pub descriptors: Vec<(u32, usize)>,
-    /// The descriptors, by number, sorted, its program reads through a raw
-    /// view and byte offset its list gives, as the translation names them
-    /// ([`SlotPlan::by_address`]).
+    /// The descriptors, by number, sorted, whose constants its program
+    /// reads as root constant views bound at their address, as the
+    /// translation names them ([`SlotPlan::by_address`]).
     pub given: Vec<u32>,
 }
 
@@ -55,11 +55,11 @@ impl SlotPlan {
         self.entries.get(self.descriptors[found].1)
     }
 
-    /// A key of the descriptors its list gives by address
+    /// A key of the descriptors its program reads by address
     /// ([`SlotPlan::by_address`]) and of whether each is read as constants,
-    /// as the three words a list gives one stand on both, so the lists made
-    /// for it are told apart from those of a program reading them through
-    /// views or reading others so: 0 for none.
+    /// as its list gives each the null slot rather than a view, so the
+    /// lists made for it are told apart from those of a program reading
+    /// them through views or reading others so: 0 for none.
     pub fn by_address_key(&self) -> u64 {
         self.given.iter().fold(0, |key, &number| {
             let constants = self
@@ -70,10 +70,9 @@ impl SlotPlan {
         })
     }
 
-    /// Whether its list gives descriptor `number` by address: its program
-    /// reads it through the raw view, byte offset and bytes three words
-    /// beside the list name, the entry's word carrying
-    /// `ravana_programs::emit::binding::LISTED_BY_ADDRESS`.
+    /// Whether its program reads the constants of descriptor `number` by
+    /// address, as a root constant view each call binds where they lie, so
+    /// its list gives the entry the null slot and makes no view of it.
     pub fn by_address(&self, number: u32) -> bool {
         self.given.binary_search(&number).is_ok()
     }
@@ -90,9 +89,9 @@ pub struct TablePlan {
 }
 
 impl TablePlan {
-    /// The plan with each slot's descriptors its program reads through a
-    /// raw view and byte offset its list gives, `listed` by root slot and
-    /// number, as the translation names them.
+    /// The plan with each slot's descriptors whose constants its program
+    /// reads as root constant views, `listed` by root slot and number, as
+    /// the translation names them.
     #[must_use]
     pub fn given(mut self, listed: &[(u8, u32)]) -> Self {
         for slot in &mut self.slots {
