@@ -410,6 +410,48 @@ fn q_holds_the_shoulder_its_prompt_shows_it_for() {
     }
 }
 
+/// U and O pull the left and right triggers partway, and 7 and 8, 9 and 0
+/// move how far, in every situation of the world: on foot, aiming, at the
+/// wheel, on a bicycle and in the air; no prompt shows them for a trigger.
+#[test]
+fn squeezes_in_every_situation() {
+    let table = built("");
+    let (left, right) = (Control::LeftTrigger, Control::RightTrigger);
+    for layer in [
+        Layer::OnFoot,
+        Layer::Aiming,
+        Layer::Passenger,
+        Layer::Driving,
+        Layer::Bicycle,
+        Layer::Aircraft,
+        Layer::Swimming,
+        Layer::Unknown,
+    ] {
+        let does = |name| table.output(layer, key(name));
+        assert_eq!(does("U"), Some(Output::Squeeze(left)), "{layer:?}");
+        assert_eq!(does("O"), Some(Output::Squeeze(right)), "{layer:?}");
+        assert_eq!(does("7"), Some(Output::Trim(left, false)), "{layer:?}");
+        assert_eq!(does("8"), Some(Output::Trim(left, true)), "{layer:?}");
+        assert_eq!(does("9"), Some(Output::Trim(right, false)), "{layer:?}");
+        assert_eq!(does("0"), Some(Output::Trim(right, true)), "{layer:?}");
+        let stack = Stack::Base(layer, None);
+        for control in [left, right] {
+            for kind in [Kind::Tap, Kind::Hold] {
+                let shown: Vec<&str> = table
+                    .keycaps(stack, control, kind)
+                    .iter()
+                    .map(Key::name)
+                    .collect();
+                assert!(
+                    !shown.iter().any(|name| ["U", "O"].contains(name)),
+                    "{layer:?} {control:?} {kind:?} shows {shown:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(table.output(Layer::Menu, key("U")), None);
+}
+
 /// I4: a prompt of unknown kind shows a key only where tap and hold have
 /// the same one.
 #[test]
@@ -783,7 +825,12 @@ fn default_keys_land_on_their_actions() {
                 };
                 let wanted = match action.target {
                     Target::Press(control, _) | Target::Axis(control) => control,
-                    Target::Walk | Target::Sticks | Target::FreeLook | Target::Nothing => continue,
+                    Target::Walk
+                    | Target::Sticks
+                    | Target::FreeLook
+                    | Target::Squeeze(_)
+                    | Target::Trim(..)
+                    | Target::Nothing => continue,
                 };
                 for key_name in *keys {
                     assert_eq!(

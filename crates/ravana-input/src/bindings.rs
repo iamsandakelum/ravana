@@ -34,6 +34,12 @@ pub enum Output {
     /// Hands the mouse back to the camera while held, where it flies or
     /// steers.
     FreeLook,
+    /// Pulls a trigger partway while the key is held, as far as the
+    /// trigger's trims set it, half at first.
+    Squeeze(Control),
+    /// Moves how far a trigger's squeeze pulls it while the key is held:
+    /// further where `true`, else less.
+    Trim(Control, bool),
     /// Nothing: the key is swallowed.
     Nothing,
 }
@@ -58,7 +64,12 @@ impl Output {
             | Self::Tap(control)
             | Self::HoldOnly(control)
             | Self::Axis(control) => Some(control),
-            Self::Walk | Self::Sticks | Self::FreeLook | Self::Nothing => None,
+            Self::Walk
+            | Self::Sticks
+            | Self::FreeLook
+            | Self::Squeeze(_)
+            | Self::Trim(..)
+            | Self::Nothing => None,
         }
     }
 }
@@ -809,6 +820,8 @@ fn outputs_of(
             Target::Walk => Output::Walk,
             Target::Sticks => Output::Sticks,
             Target::FreeLook => Output::FreeLook,
+            Target::Squeeze(control) => Output::Squeeze(control),
+            Target::Trim(control, more) => Output::Trim(control, more),
             Target::Nothing => Output::Nothing,
         };
         if key.is_wheel() && matches!(output, Output::HoldOnly(_)) {

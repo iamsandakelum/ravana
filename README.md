@@ -463,6 +463,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 
 - While you aim (right mouse held or latched, or the aim trigger pulled halfway), <kbd>G</kbd> throws at once and the mouse wheel zooms a scope.
 - A key held holds its button for as long as you hold it, as the controller's does, so a prompt that asks you to hold a key works with the key it shows, such as <kbd>Q</kbd> to scan a vehicle with the phone camera. `RAVANA_TAP_KEYS_HOLD=0` makes a key that only taps a button tap it however long it is held, as before.
+- <kbd>U</kbd> and <kbd>O</kbd> pull the left and right triggers halfway while held, for the game's trigger puzzles and a gentle throttle. While one is held, <kbd>7</kbd> and <kbd>8</kbd> ease the left trigger off and on, and <kbd>9</kbd> and <kbd>0</kbd> the right; each press starts again at half. Their actions are `squeeze_lt`, `squeeze_rt`, `squeeze_lt_less`, `squeeze_lt_more`, `squeeze_rt_less` and `squeeze_rt_more`.
 - Swimming and parachuting reuse these keys. <kbd>Shift</kbd> swims fast and opens the parachute.
 - <kbd>Left Alt</kbd> does not open the character wheel during <kbd>Alt</kbd>+<kbd>Tab</kbd> or <kbd>Alt</kbd>+<kbd>Enter</kbd>.
 - On the weapon and radio wheels, the mouse points at a slot and the mouse wheel steps through its items. The middle button or <kbd>E</kbd> turns to the next panel and <kbd>Q</kbd> to the one before, on foot and in every vehicle.

@@ -179,6 +179,54 @@ fn held_buttons_do_not_change_meaning() {
     assert_eq!(run.last.buttons & pad::A, pad::A);
 }
 
+/// U pulls the left trigger halfway each time it goes down, 8 held with it
+/// pulls further and 7 less, a whole sweep in 0.8 s, and letting U go lets
+/// the trigger go; the right mouse button pulls it fully over a squeeze.
+/// At the wheel O pulls the right trigger halfway, a gentle throttle, and
+/// 9 eases it off.
+#[test]
+fn squeezes_pull_the_triggers_partway() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("U"))]);
+    run.wait(40_000);
+    assert!(is(run.last.left_trigger, 0.5), "{}", run.last.left_trigger);
+    run.step(&[Event::Down(key("8"))]);
+    run.wait(200_000);
+    let further = run.last.left_trigger;
+    assert!((0.7..0.8).contains(&further), "{further}");
+    run.step(&[Event::Up(key("8")), Event::Down(key("7"))]);
+    run.wait(1_000_000);
+    assert!(is(run.last.left_trigger, 0.0), "{}", run.last.left_trigger);
+    run.step(&[Event::Up(key("7")), Event::Down(key("Mouse2"))]);
+    run.wait(100_000);
+    assert!(is(run.last.left_trigger, 1.0), "{}", run.last.left_trigger);
+    run.step(&[Event::Up(key("Mouse2")), Event::Up(key("U"))]);
+    run.wait(200_000);
+    assert!(is(run.last.left_trigger, 0.0), "{}", run.last.left_trigger);
+    run.step(&[Event::Down(key("U"))]);
+    run.wait(40_000);
+    assert!(is(run.last.left_trigger, 0.5), "{}", run.last.left_trigger);
+    let mut driving = Run::new(DRIVING);
+    driving.step(&[Event::Down(key("O"))]);
+    driving.wait(40_000);
+    assert!(
+        is(driving.last.right_trigger, 0.5),
+        "{}",
+        driving.last.right_trigger
+    );
+    driving.step(&[Event::Down(key("9"))]);
+    driving.wait(200_000);
+    let eased = driving.last.right_trigger;
+    assert!((0.2..0.3).contains(&eased), "{eased}");
+    driving.step(&[Event::Up(key("O"))]);
+    driving.wait(40_000);
+    assert!(
+        is(driving.last.right_trigger, 0.0),
+        "{}",
+        driving.last.right_trigger
+    );
+}
+
 /// With empty hands the left button holds the melee button too, for as
 /// long as it is held; without, it only attacks.
 #[test]

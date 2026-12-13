@@ -61,6 +61,18 @@ const AFTER_FIRE: Micros = 2_000_000;
 /// the pad's both-sticks press, whatever each key does alone.
 const BOTH_STICKS: [Control; 2] = [Control::LeftStickPress, Control::RightStickPress];
 
+/// How far a squeeze pulls its trigger as its key goes down, of 1.
+const SQUEEZE_START: f32 = 0.5;
+
+/// How long a trim held takes a squeeze across the whole of its trigger.
+const SWEEP: Micros = 800_000;
+
+/// The longest step a trim counts, so a stall never jumps a squeeze.
+const TRIM_STEP_MOST: Micros = 100_000;
+
+/// The triggers a squeeze pulls, by their place in the squeezes.
+const SQUEEZED: [Control; 2] = [Control::LeftTrigger, Control::RightTrigger];
+
 /// A change of a control that the game must read before the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Change {
@@ -248,6 +260,11 @@ pub struct Mapper {
     /// The control the left button holds too while it is held, as the
     /// unarmed click asks; none for none.
     left_also: Option<Control>,
+    /// How far each trigger's squeeze pulls it, of 1, while one of its
+    /// keys is held, in [`SQUEEZED`]'s order; none while none is.
+    squeezes: [Option<f32>; 2],
+    /// When the last step was, for the trims.
+    stepped: Option<Micros>,
 }
 
 impl Default for Mapper {
@@ -264,6 +281,8 @@ impl Default for Mapper {
             at_once: false,
             free_look: false,
             left_also: None,
+            squeezes: [None; 2],
+            stepped: None,
         }
     }
 }
@@ -316,12 +335,15 @@ const fn situation(stack: Stack) -> (Layer, bool) {
     }
 }
 
-/// Whether `output` pushes a stick or pulls a trigger, which keys held
-/// into a new situation keep doing.
+/// Whether `output` pushes a stick or pulls a trigger, fully or partway,
+/// which keys held into a new situation keep doing.
 const fn analog(output: Output) -> bool {
     matches!(
         output,
-        Output::Axis(_) | Output::Button(Control::LeftTrigger | Control::RightTrigger)
+        Output::Axis(_)
+            | Output::Button(Control::LeftTrigger | Control::RightTrigger)
+            | Output::Squeeze(_)
+            | Output::Trim(..)
     )
 }
 
@@ -350,6 +372,8 @@ impl Mapper {
         let mut sticks = [Pushes::default(); 2];
         let mut walk = false;
         let mut free_look = false;
+        let mut squeezed = [false; 2];
+        let mut trims = [0_i8; 2];
         let left = Key::mouse(1).index();
         for (index, state) in self.keys.iter().enumerate() {
             if !state.down || state.arms_at.is_some() {
@@ -385,6 +409,16 @@ impl Mapper {
                 }
                 Some(Output::Walk) => walk = true,
                 Some(Output::FreeLook) => free_look = true,
+                Some(Output::Squeeze(control)) => {
+                    if let Some(at) = SQUEEZED.iter().position(|side| *side == control) {
+                        squeezed[at] = true;
+                    }
+                }
+                Some(Output::Trim(control, more)) => {
+                    if let Some(at) = SQUEEZED.iter().position(|side| *side == control) {
+                        trims[at] += if more { 1 } else { -1 };
+                    }
+                }
                 Some(Output::Sticks) => {
                     for stick in BOTH_STICKS {
                         held[stick.index()] = true;
@@ -395,6 +429,7 @@ impl Mapper {
             }
         }
         self.free_look = free_look;
+        self.squeeze(now, squeezed, trims);
         if BOTH_STICKS.iter().all(|stick| reached[stick.index()]) {
             for stick in BOTH_STICKS {
                 held[stick.index()] = true;
@@ -533,7 +568,12 @@ impl Mapper {
                     self.pressers[stick.index()].owe(now);
                 }
             }
-            Output::Axis(_) | Output::Walk | Output::FreeLook | Output::Nothing => {}
+            Output::Axis(_)
+            | Output::Walk
+            | Output::FreeLook
+            | Output::Squeeze(_)
+            | Output::Trim(..)
+            | Output::Nothing => {}
         }
     }
 
@@ -610,6 +650,24 @@ impl Mapper {
         self.free_look
     }
 
+    /// Moves each trigger's squeeze to `now`: where a key `squeezed` it,
+    /// half at first, then further or less as its `trims` held say, a
+    /// whole sweep in [`SWEEP`]; none where no key squeezes it.
+    fn squeeze(&mut self, now: Micros, squeezed: [bool; 2], trims: [i8; 2]) {
+        let step = self
+            .stepped
+            .replace(now)
+            .map_or(0, |before| now.saturating_sub(before).min(TRIM_STEP_MOST));
+        let moved = fraction(step, SWEEP);
+        for ((level, held), trim) in self.squeezes.iter_mut().zip(squeezed).zip(trims) {
+            *level = held.then(|| {
+                level.map_or(SQUEEZE_START, |level| {
+                    (level + f32::from(trim.signum()) * moved).clamp(0.0, 1.0)
+                })
+            });
+        }
+    }
+
     /// Lets go of every key, as when the window loses the focus; a long
     /// press started still finishes.
     pub fn release_all(&mut self) {
@@ -636,10 +694,11 @@ impl Mapper {
         }
     }
 
-    /// The pad: buttons and triggers down, and the sticks the keys and
-    /// owed presses push, shortened to `walk`, the walk scale, while the
-    /// walk key is held on the left; two ways at once
-    /// reach the rim where the layer wants a round stick.
+    /// The pad: buttons and triggers down, each trigger pulled at least as
+    /// far as its squeeze, and the sticks the keys and owed presses push,
+    /// shortened to `walk`, the walk scale, while the walk key is held on
+    /// the left; two ways at once reach the rim where the layer wants a
+    /// round stick.
     fn pad(&self, sticks: [(i32, i32); 2], walk: Option<f32>) -> Pad {
         let mut pad = Pad::default();
         let mut pushed = sticks;
@@ -659,6 +718,8 @@ impl Mapper {
                 pad.right_trigger = 1.0;
             }
         }
+        pad.left_trigger = pad.left_trigger.max(self.squeezes[0].unwrap_or(0.0));
+        pad.right_trigger = pad.right_trigger.max(self.squeezes[1].unwrap_or(0.0));
         let round = situation(self.stack).0.round_stick();
         let unit = |value: i32| f32::from(i8::try_from(value.signum()).unwrap_or(0));
         let rim = |(x, y): (i32, i32)| {
@@ -678,6 +739,15 @@ impl Mapper {
         (pad.right_x, pad.right_y) = rim(pushed[1]);
         pad
     }
+}
+
+/// `part` microseconds of `whole`, as a fraction.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "steps of at most a tenth of a second"
+)]
+fn fraction(part: Micros, whole: Micros) -> f32 {
+    part as f32 / whole.max(1) as f32
 }
 
 /// `seconds` as microseconds.

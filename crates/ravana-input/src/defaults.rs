@@ -24,8 +24,12 @@ pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
 }
 
 /// On foot; aiming, in a passenger seat, swimming, under a parachute and
-/// in a fist fight inherit it. I, K, J and L push the stick the camera
-/// looks with, for puzzles and prompts the mouse does not reach.
+/// in a fist fight inherit it, and the vehicles what they share with it.
+/// I, K, J and L push the stick the camera looks with, for puzzles and
+/// prompts the mouse does not reach. U and O pull the left and right
+/// triggers halfway, for the game's trigger puzzles and a gentle throttle;
+/// while one is held, 7 and 8 ease the left trigger off and on, 9 and 0
+/// the right.
 const ON_FOOT: &[(&str, &[&str])] = &[
     ("move_forward", &["W"]),
     ("move_back", &["S"]),
@@ -60,6 +64,12 @@ const ON_FOOT: &[(&str, &[&str])] = &[
     ("look_right", &["L"]),
     ("special", &["CapsLock"]),
     ("walk", &["B"]),
+    ("squeeze_lt", &["U"]),
+    ("squeeze_rt", &["O"]),
+    ("squeeze_lt_less", &["7"]),
+    ("squeeze_lt_more", &["8"]),
+    ("squeeze_rt_less", &["9"]),
+    ("squeeze_rt_more", &["0"]),
 ];
 
 /// Aiming, as the game says: G throws, the wheel zooms the scope, and in
