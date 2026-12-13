@@ -732,6 +732,18 @@ impl Ways {
         ..Self::ALL
     };
 
+    /// The ways the game binds with as its switches stand by default: main's,
+    /// the slots tables read marked taken with no lock and tables made
+    /// afresh kept across lists, `RAVANA_TABLED_MARKS` and
+    /// `RAVANA_KEPT_TABLES` being on unless 0, and no view kept per record,
+    /// `RAVANA_KEPT_VIEWS` being off unless 1.
+    pub(super) const GAME: Self = Self {
+        marks: true,
+        kept_tables: true,
+        kept_views: false,
+        ..Self::MAIN
+    };
+
     /// Turns the ways on for this thread, or off.
     pub(super) fn take(self) {
         crate::draw::tables::TESTED.set(self.by_records);
@@ -758,6 +770,10 @@ impl Ways {
         if self.lists {
             let mut told = String::from("as main binds");
             let apart = [
+                (
+                    self.marks && self.kept_tables && !self.kept_views,
+                    ", as the game's switches stand",
+                ),
                 (!self.front, ", views looked up under their shards' locks"),
                 (self.churn, ", memory and slots moving"),
                 (!self.stands, ", readied views not standing alone"),

@@ -25,7 +25,11 @@
 //! it reads as root constant views get the null slot in its lists, no view
 //! staged for them, its lists kept apart from those of a program reading
 //! them through views, and bind where their constants lie, in a fill, as
-//! zeros for an entry naming none, or through a table of one view.
+//! zeros for an entry naming none, or through a table of one view. With
+//! `RAVANA_VIEWS_AHEAD`, a placed view of a buffer has its staged view made
+//! at the write past the mirrored slots, or at the bind of a table its fill
+//! was copied into, which the list then names, as the view it would have
+//! made.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -35,6 +39,7 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Resource}
 use windows::core::Interface;
 
 use super::method;
+use crate::descriptor::copy::simple;
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::pc::{PcHeap, Rests, SHADER_READ};
 use crate::descriptor::record::{self, VIEW_TAG};
@@ -514,7 +519,7 @@ fn mirrored_slots_on_older_records_name_staged_views() {
     crate::descriptor::copy::TESTED.set(true);
     for to in [40, 60] {
         let (to, from) = (state.handle(to).unwrap(), state.handle(20).unwrap());
-        unsafe { crate::descriptor::copy::simple(std::ptr::null_mut(), 2, to, from, 0) };
+        unsafe { simple(std::ptr::null_mut(), 2, to, from, 0) };
     }
     crate::descriptor::copy::TESTED.set(false);
     let plan = plan_of(&[ResourceKind::Srv, ResourceKind::Srv]);
@@ -740,7 +745,7 @@ fn fill_again(state: &DescriptorHeap, (from, count): (u32, u32), places: &[u32])
     crate::descriptor::copy::TESTED.set(true);
     for &to in places {
         let (to, from) = (state.handle(to).unwrap(), state.handle(from).unwrap());
-        unsafe { crate::descriptor::copy::simple(std::ptr::null_mut(), count, to, from, 0) };
+        unsafe { simple(std::ptr::null_mut(), count, to, from, 0) };
     }
     crate::descriptor::copy::TESTED.set(false);
 }
@@ -1375,4 +1380,205 @@ fn lists_made_again_by_the_check_stand_on_their_own_views() {
         Some(true),
         "the list made again stands as naming no texture's view"
     );
+}
+
+/// A placed raw view of a buffer's memory written past the mirrored slots
+/// of a large heap, `RAVANA_VIEWS_AHEAD` off and then on, the first view's
+/// record ended between: off, the write stages nothing and the list's bind
+/// makes the view; on, the write makes it and the bind makes none, naming
+/// the view made at the write. Both lists name a staged slot of the same
+/// stride and ready the same bytes of the buffer's copy.
+#[test]
+fn views_of_placed_buffers_made_at_the_write_are_those_lists_name() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let Some(start) = low_title() else {
+        assert_eq!(unsafe { release(views) }, 0);
+        return;
+    };
+    let object = buffer(start);
+    let plan = plan_of(&[ResourceKind::Srv]);
+    let title_heaps = [views.expose_provenance(), 0];
+    let past = pc.sizing().mirrored + 50;
+    let region = pc.staged().unwrap();
+    let mut seen = Vec::new();
+    for (ahead, slot) in [(false, past), (true, past + 1)] {
+        crate::descriptor::staged::ahead::TESTED.set(ahead);
+        let before = region.standing();
+        write_placed_raw(state, slot, start);
+        let at_write = region.standing() - before;
+        let table = table_in(state, slot, &plan);
+        let mut list = HostList::fresh(host).unwrap();
+        let words = CardHeaps {
+            host,
+            list: &mut list,
+            title: title_heaps,
+        }
+        .list(&table)
+        .unwrap();
+        let after_bind = region.standing() - before;
+        let asked: Vec<(u64, u64)> = list
+            .steps()
+            .iter()
+            .filter_map(|step| match *step {
+                Step::Refresh { from, to, .. } => Some((from, to)),
+                _ => None,
+            })
+            .collect();
+        seen.push((
+            (at_write, after_bind),
+            region.holds(words[0]),
+            pc.stride(words[0]),
+            asked,
+        ));
+        assert!(list.reset().is_ok());
+        crate::descriptor::staged::end_key_everywhere(key_at(state, slot));
+    }
+    crate::descriptor::staged::ahead::TESTED.set(false);
+    drop(pc);
+    let let_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    let freed = usize::try_from(start).unwrap();
+    assert!(unsafe { ravana_sys::vm::free(freed, 0, 0x8000) }.is_ok());
+    assert_eq!(seen[0].0, (0, 1));
+    assert_eq!(seen[1].0, (1, 1));
+    assert!(seen[0].1 && seen[1].1);
+    assert_ne!(seen[0].2, 0);
+    assert_eq!(seen[0].2, seen[1].2);
+    assert_eq!(seen[0].3.first().map(|&(from, _)| from), Some(start));
+    assert_eq!(seen[0].3, seen[1].3);
+}
+
+/// The layout of a filled table of one slot, as the game's runtime gives a
+/// fill's layout: its slot count at byte 8.
+static ONE_SLOT: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+
+/// A placed raw view of a buffer's memory written into a heap no list
+/// reads and copied into a mirrored slot of a large heap, as the game's
+/// runtime fills a table, the table bound with its fill noted,
+/// `RAVANA_VIEWS_AHEAD` off and then on, the first view's record ended
+/// between: off, the bind stages nothing and the list makes the view; on,
+/// the bind makes it and the list names it, making none. Both lists name a
+/// staged slot of the same stride and ready the same bytes of the buffer's
+/// copy.
+#[test]
+fn views_of_placed_buffers_in_filled_tables_are_made_at_their_bind() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let source = cpu_heap(1);
+    let source_state = unsafe { Object::<DescriptorHeap>::state(source) };
+    let Some(start) = low_title() else {
+        assert_eq!(unsafe { release(views) }, 0);
+        return;
+    };
+    let object = buffer(start);
+    let plan = plan_of(&[ResourceKind::Srv]);
+    let title_heaps = [views.expose_provenance(), 0];
+    let region = pc.staged().unwrap();
+    let layout = ONE_SLOT.as_ptr().expose_provenance() as u64;
+    crate::descriptor::staged::MIRRORED_TESTED.set(true);
+    let mut seen = Vec::new();
+    for (ahead, slot) in [(false, 5), (true, 6)] {
+        crate::descriptor::staged::ahead::TESTED.set(ahead);
+        let before = region.standing();
+        write_placed_raw(source_state, 0, start);
+        let at = state.handle(slot).unwrap();
+        let from = source_state.handle(0).unwrap();
+        unsafe { simple(std::ptr::null_mut(), 1, at, from, 0) };
+        crate::descriptor::staged::ahead::table_bound(at as u64, layout);
+        let at_bind = region.standing() - before;
+        let table = table_in(state, slot, &plan);
+        let mut list = HostList::fresh(host).unwrap();
+        let words = CardHeaps {
+            host,
+            list: &mut list,
+            title: title_heaps,
+        }
+        .list(&table)
+        .unwrap();
+        let after_list = region.standing() - before;
+        let asked: Vec<(u64, u64)> = list
+            .steps()
+            .iter()
+            .filter_map(|step| match *step {
+                Step::Refresh { from, to, .. } => Some((from, to)),
+                _ => None,
+            })
+            .collect();
+        seen.push((
+            (at_bind, after_list),
+            region.holds(words[0]),
+            pc.stride(words[0]),
+            asked,
+        ));
+        assert!(list.reset().is_ok());
+        crate::descriptor::staged::end_key_everywhere(key_at(state, slot));
+    }
+    crate::descriptor::staged::ahead::TESTED.set(false);
+    crate::descriptor::staged::MIRRORED_TESTED.set(false);
+    drop(pc);
+    let let_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_go(object) }, 0);
+    assert_eq!(unsafe { release(source) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    let freed = usize::try_from(start).unwrap();
+    assert!(unsafe { ravana_sys::vm::free(freed, 0, 0x8000) }.is_ok());
+    assert_eq!(seen[0].0, (0, 1));
+    assert_eq!(seen[1].0, (1, 1));
+    assert!(seen[0].1 && seen[1].1);
+    assert_ne!(seen[0].2, 0);
+    assert_eq!(seen[0].2, seen[1].2);
+    assert_eq!(seen[0].3.first().map(|&(from, _)| from), Some(start));
+    assert_eq!(seen[0].3, seen[1].3);
+}
+
+/// A title view heap of `count` slots no shader sees.
+fn cpu_heap(count: u32) -> *mut c_void {
+    ravana_sys::probe::install();
+    let description = [u64::from(count) << 32, 0, 0, 0];
+    let mut out = std::ptr::null_mut();
+    let id = ID3D12DescriptorHeap::IID;
+    let made = unsafe {
+        create(
+            std::ptr::null_mut(),
+            description.as_ptr().cast(),
+            &raw const id,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// 64 KiB of written-watched title memory below 2^40, where the game's
+/// memory lies, so a placed view of it is named by a record of its address
+/// as the game's are: its start; none where Windows gives none there.
+fn low_title() -> Option<u64> {
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x21_0000_0000,
+        highest: (1 << 40) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let start = ravana_sys::vm::allocate(None, 64 << 10, 0x20_3000, 0x04, placement).ok()?;
+    u64::try_from(start).ok()
 }

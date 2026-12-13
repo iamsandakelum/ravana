@@ -289,6 +289,13 @@ impl DescriptorHeap {
         self.card.get().cloned().flatten()
     }
 
+    /// Its card side where made already, borrowed, none made for the ask:
+    /// for the game's writes, which take no count the threads binding
+    /// would meet on.
+    pub fn card_made(&self) -> Option<&PcHeap> {
+        self.card.get()?.as_deref()
+    }
+
     /// Its card side, made now if it has none, as [`DescriptorHeap::card_side`]
     /// makes it, borrowed: the threads binding at once take no count of
     /// it, whose line they would meet on at every call.
@@ -647,6 +654,16 @@ pub fn holding<T>(handle: usize, visit: impl FnOnce(&DescriptorHeap, u32) -> T) 
 /// the card side.
 pub fn follow(handle: usize) {
     holding(handle, |heap, slot| heap.wait(slot, 1));
+}
+
+/// [`follow`] for a write at `handle`, then `visit` with the heap holding
+/// it and the slot, in one look at the registry: what `visit` gives; none
+/// where no registered heap holds the handle.
+pub fn follow_then<T>(handle: usize, visit: impl FnOnce(&DescriptorHeap, u32) -> T) -> Option<T> {
+    holding(handle, |heap, slot| {
+        heap.wait(slot, 1);
+        visit(heap, slot)
+    })
 }
 
 /// Runs `visit` with the registered heaps a write of `count` slots from
