@@ -28,8 +28,6 @@ const ALLOWED_NAMES: &[&str] = &[
     ".gitattributes",
     ".editorconfig",
     ".ravana-root",
-    "pre-commit",
-    "commit-msg",
     "LICENSE",
     "NOTICE",
 ];
@@ -421,8 +419,6 @@ mod tests {
     fn allowlist_by_name() {
         assert!(is_allowed_name("crates/ravana-core/src/lib.rs"));
         assert!(is_allowed_name("LICENSE"));
-        assert!(is_allowed_name(".githooks/pre-commit"));
-        assert!(is_allowed_name(".githooks/commit-msg"));
         assert!(!is_allowed_name("dump/game_scarlett_master.exe"));
         assert!(!is_allowed_name("assets/shaders.rpf"));
     }

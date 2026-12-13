@@ -1,5 +1,5 @@
-//! Repository tasks: `policy`, `comments`, `stale`, `switches`, `ci`, `dist`
-//! and `install-hooks`.
+//! Repository tasks: `policy`, `comments`, `stale`, `switches`, `ci` and
+//! `dist`.
 
 #![allow(
     clippy::print_stdout,
@@ -39,7 +39,6 @@ fn main() -> ExitCode {
         Some("switches") => switches::run(&root),
         Some("ci") => ci::run(&root),
         Some("dist") => dist::run(&root),
-        Some("install-hooks") => workspace::install_hooks(&root),
         _ => Err(usage()),
     };
     match outcome {
@@ -54,6 +53,6 @@ fn main() -> ExitCode {
 /// The usage text shown for an unknown or missing command.
 fn usage() -> String {
     String::from(
-        "usage: cargo xtask <policy [--staged] | comments | stale [--list] | switches | ci | dist | install-hooks>",
+        "usage: cargo xtask <policy [--staged] | comments | stale [--list] | switches | ci | dist>",
     )
 }

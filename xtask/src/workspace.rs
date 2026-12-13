@@ -3,8 +3,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::TaskResult;
-
 /// The workspace root: the nearest folder holding `.ravana-root` from the
 /// one xtask runs in, so a build shared between worktrees checks the tree
 /// it was started in rather than the one it was built from; the parent of
@@ -78,15 +76,4 @@ pub(crate) fn staged_files(root: &Path) -> Result<Vec<String>, String> {
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect())
-}
-
-/// Points git's hook path at `.githooks/` so the policies run before commits.
-///
-/// # Errors
-///
-/// Returns a message when git refuses the configuration change.
-pub(crate) fn install_hooks(root: &Path) -> TaskResult {
-    git(root, &["config", "core.hooksPath", ".githooks"])?;
-    println!("git hooks installed: core.hooksPath = .githooks");
-    Ok(())
 }
