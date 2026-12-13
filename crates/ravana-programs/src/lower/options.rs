@@ -459,4 +459,9 @@ pub struct LowerModes {
     /// user-data dword holding its table's start and its dword in that
     /// table; none where it has none.
     pub word_view: Option<(u8, u32)>,
+    /// The skips are kept: a mark whose region's loops a console wave
+    /// with no lane left would walk by their own tests, as its group
+    /// answers together and another wave of the group has a lane, is
+    /// refused, so no such wave goes round a loop the console skips.
+    pub skips_kept: bool,
 }

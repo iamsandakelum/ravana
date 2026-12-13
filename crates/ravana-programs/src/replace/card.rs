@@ -758,3 +758,88 @@ fn shows_translations() {
         std::fs::write(folder.join(format!("{short}.compute.cdxil")), &container).unwrap();
     }
 }
+
+/// The card's time to make the pipeline of each program whose container's
+/// short BLAKE3 hash, its first 16 hex digits, the file `RAVANA_TIME_LIST`
+/// names lists, one at the start of each line, translated as the runtime
+/// translates it with the skips kept and without: each translation's null
+/// slot moved down one from the last so that no driver cache holds it,
+/// both made in turn, `RAVANA_TIME_ROUNDS` rounds or 1. Prints each
+/// program's sizes and times and the totals. Skipped without the game's
+/// archive, the list or a card whose waves have 32 lanes.
+#[test]
+#[ignore = "a tool: run with --ignored, RAVANA_GAME_DIR and RAVANA_TIME_LIST"]
+#[expect(clippy::print_stdout, reason = "the times are the tool's output")]
+fn times_pipelines_with_skips_kept() {
+    let Ok(list) = std::env::var("RAVANA_TIME_LIST") else {
+        return;
+    };
+    let Some(data) = game_archive() else {
+        return;
+    };
+    let Some(gpu) = gpus_of_wave(CARD_WAVE).into_iter().last() else {
+        return;
+    };
+    let wanted: std::collections::BTreeSet<String> = std::fs::read_to_string(&list)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_whitespace().find(|word| word.len() == 16))
+        .map(str::to_owned)
+        .collect();
+    let rounds: u32 = std::env::var("RAVANA_TIME_ROUNDS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(1);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut salt = 0;
+    let mut totals = [Duration::ZERO; 2];
+    let mut sizes = [0_usize; 2];
+    for container in archive::records(data).filter_map(|record| record.unpack().ok()) {
+        let short = blake3::hash(&container).to_hex()[..16].to_string();
+        if !wanted.contains(&short) || !seen.insert(short.clone()) {
+            continue;
+        }
+        let mut times = [Duration::ZERO; 2];
+        let mut made = [0_usize; 2];
+        for _ in 0..rounds {
+            for (form, kept) in [false, true].into_iter().enumerate() {
+                salt += 1;
+                let mut options = card_options();
+                options.ladder.skips_kept = kept;
+                options.host.null_slot = NULL_SLOT - salt;
+                let translation = translate(&container, &options).unwrap();
+                let (parameters, samplers) = layout(&translation);
+                let began = std::time::Instant::now();
+                let program = ComputeProgram::from_dxil_sampled(
+                    &gpu,
+                    &translation.finished.container,
+                    &parameters,
+                    &samplers,
+                    true,
+                );
+                times[form] += began.elapsed();
+                assert!(program.is_ok(), "{short} is refused by the card");
+                made[form] = translation.finished.container.len();
+            }
+        }
+        println!(
+            "{short} {} {} bytes, {:.1} {:.1} ms",
+            made[0],
+            made[1],
+            milliseconds(times[0]) / f64::from(rounds),
+            milliseconds(times[1]) / f64::from(rounds)
+        );
+        for form in 0..2 {
+            totals[form] += times[form];
+            sizes[form] += made[form];
+        }
+    }
+    println!(
+        "{} programs: {} against {} bytes, {:.0} against {:.0} ms a round",
+        seen.len(),
+        sizes[0],
+        sizes[1],
+        milliseconds(totals[0]) / f64::from(rounds),
+        milliseconds(totals[1]) / f64::from(rounds)
+    );
+}

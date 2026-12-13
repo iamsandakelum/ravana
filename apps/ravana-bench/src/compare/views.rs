@@ -17,7 +17,9 @@ use ravana_d3d::{
     RootView, SamplerHeap, SamplerState, StaticSampler as HostSampler, TexelFormat, Texture,
     TextureView, sign_dxil,
 };
-use ravana_programs::emit::binding::{ROOT_SPACE, STRIDES_SLOT, TABLE_STRIDES_SLOT, WordKind};
+use ravana_programs::emit::binding::{
+    EVENT_BYTES, EVENTS, ROOT_SPACE, STRIDES_SLOT, TABLE_STRIDES_SLOT, WordKind, events_slot,
+};
 use ravana_programs::emit::translate::HostProgram;
 use ravana_programs::lower::reads::{IndexSource, PickedRead, Reads, TableRead, ViewNeed};
 
@@ -33,6 +35,10 @@ pub(super) const NULL_SLOT: u32 = HEAP_SLOTS - 1;
 
 /// The slot of the view of the strides table, before the view of nothing.
 const STRIDES_VIEW: u32 = NULL_SLOT - 1;
+
+/// The name of the written view the programs' events land in, where they
+/// report them.
+pub(super) const EVENTS_VIEW: &str = "events";
 
 /// The first slot of the tables' places, past those programs name in the
 /// heap itself.
@@ -926,6 +932,13 @@ fn run_on(
     }
     let table = strides_table(gpu, &strides)?;
     heap.buffer_view(gpu, STRIDES_VIEW, &table, BufferView::Raw, false)?;
+    if super::CUT_OFFS.load(std::sync::atomic::Ordering::Relaxed) {
+        let bytes = u64::from(EVENTS * EVENT_BYTES);
+        let events = Buffer::committed(gpu, MemoryKind::System, bytes, true)?;
+        events.write(0, &vec![0; usize::try_from(bytes).unwrap_or(0)]);
+        heap.buffer_view(gpu, events_slot(NULL_SLOT), &events, BufferView::Raw, true)?;
+        held.push((String::from(EVENTS_VIEW), Held::Buffer(events)));
+    }
     let user = user_data(made.program, views);
     if dispatch {
         gpu.run(|commands| {

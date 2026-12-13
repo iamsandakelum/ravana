@@ -6,8 +6,10 @@
 //! skips ran such a copy's slice stores with no lane left, over a slice
 //! count read from the first lane of values no lane had computed, until
 //! the round limit ended every lane before its outputs, leaving whole
-//! groups of 8 by 8 pixels as the targets held them. Skipped without
-//! `RAVANA_GAME_DIR` or a card whose waves have 32 lanes.
+//! groups of 8 by 8 pixels as the targets held them. Each scene runs with
+//! the water's own rule and with it off, the skips then kept by every
+//! program's forms alone. Skipped without `RAVANA_GAME_DIR` or a card
+//! whose waves have 32 lanes.
 
 use ravana_d3d::{BufferView, RootView, TexelFormat, TextureView};
 
@@ -166,16 +168,20 @@ fn left(bytes: &[u8], counted: impl Fn(u32, u32) -> bool) -> Vec<(u32, u32)> {
 
 /// What the translation of the program of short key `short` writes on
 /// the card over `views`, its two tables' lists `words` starting at
-/// `starts`, output by output; none without the game's archive or a card
-/// whose waves have 32 lanes.
+/// `starts`, output by output, translated with the water's own rule where
+/// `water_rule`, else with every program's forms alone; none without the
+/// game's archive or a card whose waves have 32 lanes.
 fn written(
     short: &str,
     views: &[HeapView<'_>],
     (words, starts): (&[u32], &[u32]),
+    water_rule: bool,
 ) -> Option<Vec<Vec<u8>>> {
     let container = console(short)?;
     let mut gpu = gpus_of_wave(32).into_iter().last()?;
-    let translation = translate(&container, &card_options())
+    let mut options = card_options();
+    options.ladder.water_first = water_rule;
+    let translation = translate(&container, &options)
         .unwrap_or_else(|error| panic!("{short} does not translate: {error}"));
     let user = [0, 0, 0, 0, 0, 0, 0, 0, starts[1], starts[0]];
     let roots = [RootBuffer {
@@ -316,6 +322,20 @@ fn depths_of(mask: &[u8], far: u32) -> Vec<u8> {
 /// in-scatter.
 #[test]
 fn submerged_lanes_write_their_outputs() {
+    submerged_lanes(true);
+}
+
+/// The same with the water's own rule off: the branches the console skips
+/// for a wave with no lane left are kept by every program's forms alone,
+/// the skips widened as built.
+#[test]
+fn submerged_lanes_write_their_outputs_with_skips_kept() {
+    submerged_lanes(false);
+}
+
+/// The scene of [`submerged_lanes_write_their_outputs`], translated with
+/// the water's own rule where `water_rule`.
+fn submerged_lanes(water_rule: bool) {
     let mut numbers = Numbers(0x9E37_79B9_7F4A_7C15);
     let lists = lists(&[TABLE_A, TABLE_B]);
     let a = |at| slot(TABLE_A, at);
@@ -398,7 +418,8 @@ fn submerged_lanes_write_their_outputs() {
             .zip(&smalls)
             .map(|(at, texels)| texture(at, [16, 16, 1], TextureView::Single, texels)),
     );
-    let Some(outputs) = written("926c46bab3b86bd6", &views, (&lists.0, &lists.1)) else {
+    let Some(outputs) = written("926c46bab3b86bd6", &views, (&lists.0, &lists.1), water_rule)
+    else {
         return;
     };
     assert_eq!(left(&outputs[2], |_, _| true), Vec::new(), "transmittance");
@@ -416,8 +437,9 @@ fn submerged_lanes_write_their_outputs() {
 /// in-scatter, and every lane of the second copy, the right half's, its
 /// distance; of the program through the portals, `portals`, only the
 /// lanes whose front depth is no greater than their back one, as the
-/// others leave.
-fn from_above_lanes_write_their_outputs(short: &str, portals: bool) {
+/// others leave. Translated with the water's own rule where `water_rule`,
+/// else with every program's forms alone.
+fn from_above_lanes_write_their_outputs(short: &str, portals: bool, water_rule: bool) {
     let mut numbers = Numbers(12);
     let lists = lists(&[TABLE_A, TABLE_B]);
     let a = |at| slot(TABLE_A, at);
@@ -503,7 +525,7 @@ fn from_above_lanes_write_their_outputs(short: &str, portals: bool) {
             .zip(screens.iter().cycle())
             .map(|(at, texels)| texture(at, [SIDE, SIDE, 1], TextureView::Single, texels)),
     );
-    let Some(outputs) = written(short, &views, (&lists.0, &lists.1)) else {
+    let Some(outputs) = written(short, &views, (&lists.0, &lists.1), water_rule) else {
         return;
     };
     let stays = |x: u32, y: u32| {
@@ -548,15 +570,18 @@ fn greatest(texels: &[u8], x: u32, y: u32) -> f32 {
 }
 
 /// The water's volumetrics seen from above, 6871d6e4b3ac9a10, write
-/// every lane's outputs.
+/// every lane's outputs, with the water's own rule and with every
+/// program's forms alone.
 #[test]
 fn from_above_lanes_write_their_outputs_plain() {
-    from_above_lanes_write_their_outputs("6871d6e4b3ac9a10", false);
+    from_above_lanes_write_their_outputs("6871d6e4b3ac9a10", false, true);
+    from_above_lanes_write_their_outputs("6871d6e4b3ac9a10", false, false);
 }
 
 /// The same for its twin through the volumes' portals only,
 /// a10179ab7eda0dc3.
 #[test]
 fn from_above_lanes_write_their_outputs_through_portals() {
-    from_above_lanes_write_their_outputs("a10179ab7eda0dc3", true);
+    from_above_lanes_write_their_outputs("a10179ab7eda0dc3", true, true);
+    from_above_lanes_write_their_outputs("a10179ab7eda0dc3", true, false);
 }
