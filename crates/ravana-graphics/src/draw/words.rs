@@ -9,7 +9,8 @@
 //! view's title address, the bytes a raw view begins before its address,
 //! the threads of a dispatch counted in threads, a table's title address,
 //! the groups along X a dispatch folded into rows asked for, the pixels
-//! of each quad a draw under the quad sample mask keeps.
+//! of each quad a draw under the quad sample mask keeps; and the zero an
+//! NVIDIA card's graphics stages add to the rows they read, always 0.
 //! What the title did not bind gives 0, said once a kind.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -140,7 +141,9 @@ fn value(word: &UserWord, bound: &Bound<'_>, host: &dyn HostWords) -> u32 {
     }
 }
 
-/// The host word `kind` of `word`, whose root argument is `argument`.
+/// The host word `kind` of `word`, whose root argument is `argument`: 0
+/// for the zero ([`HostWord::Zero`]) and for a word whose argument is not
+/// the kind it reads.
 fn host_word(
     kind: HostWord,
     word: &UserWord,
@@ -242,7 +245,8 @@ mod tests {
     /// Constants give their dword or 0 past the end; tables their offset
     /// in the heap holding them, a fresh table's own, 0 where no heap holds
     /// them; a table's list word the place of its list; host words as worked
-    /// out; unset arguments and unread places 0.
+    /// out, the zero 0 though its slot holds constants; unset arguments and
+    /// unread places 0.
     #[test]
     fn fills_user_data() {
         let roots = [
@@ -287,6 +291,7 @@ mod tests {
             word(12, 5, WordKind::Constants, 0),
             word(13, 0, WordKind::Host(HostWord::QuadMask), 0),
             word(14, 2, WordKind::Host(HostWord::TableList), 0),
+            word(15, 0, WordKind::Host(HostWord::Zero), 0),
             word(40, 0, WordKind::Constants, 0),
         ];
         let data = user_data(&words, 16, &bound, &Known);
@@ -296,6 +301,14 @@ mod tests {
         assert_eq!(data[8], 0x5000_0000 + 7 * 32 + 0x20_0000);
         assert_eq!(data[9..12], [0x0020_0000, 74, 0x5000_0000 + 7 * 32]);
         assert_eq!(data[12..], [0, 0b1111, 64, 0]);
+        let zero = [word(0, 0, WordKind::Host(HostWord::Zero), 0)];
+        let unset = Bound {
+            roots: &[Root::None],
+            ..bound
+        };
+        for bound in [&bound, &unset] {
+            assert_eq!(user_data(&zero, 4, bound, &Known), [0; 4]);
+        }
         let unheld = Bound {
             roots: &[Root::Table(0x4000)],
             heaps: [None, None],

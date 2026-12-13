@@ -2,6 +2,7 @@
 //! for, the switches in force, each read once by the caller, and the modes
 //! the driver lowers a console wave of 64 lanes in.
 
+use crate::dxil::container::Kind;
 use crate::emit::switches::{GroupSync, LoopLimit, Optimisation};
 use crate::lift::{SeeThrough, Steps};
 use crate::native::ColourExports;
@@ -99,6 +100,11 @@ pub struct HostFacts {
     /// its own forms of some of the console's code, as the switches keep
     /// them.
     pub amd: bool,
+    /// Whether the host is an NVIDIA card, whose vertex, pixel and mesh
+    /// programs read their user data at rows the driver cannot know, as
+    /// [`LowerSwitches::user_zero`] keeps them
+    /// ([`crate::emit::binding::HostWord::Zero`]).
+    pub nvidia: bool,
     /// Whether a program reports its events at its place in the raw view
     /// at [`crate::emit::binding::events_slot`] of the null slot: each lane
     /// cut off at a loop's limit, each meeting of a console wave's halves
@@ -113,6 +119,15 @@ impl HostFacts {
     /// `switches` keep them: on an AMD card alone.
     pub const fn takes(&self, switches: &LowerSwitches, forms: AmdForms) -> bool {
         self.amd && switches.amd.keeps(forms)
+    }
+
+    /// Whether a program of `kind` adds the host's zero word to the row of
+    /// every other user word it reads
+    /// ([`crate::emit::binding::HostWord::Zero`]): a vertex, pixel or mesh
+    /// program on an NVIDIA card, unless `switches` leave it out. Compute
+    /// programs and other cards read each row the code names.
+    pub const fn hides_rows(&self, switches: &LowerSwitches, kind: Kind) -> bool {
+        self.nvidia && switches.user_zero && !matches!(kind, Kind::Compute)
     }
 }
 
@@ -361,6 +376,10 @@ pub struct LowerSwitches {
     /// The forms an AMD card's driver is given, as their switches keep
     /// them.
     pub amd: AmdForms,
+    /// Whether the vertex, pixel and mesh programs lowered for an NVIDIA
+    /// card read their user data at rows the driver cannot know
+    /// ([`HostFacts::hides_rows`]); no other card's programs read them so.
+    pub user_zero: bool,
 }
 
 impl Default for LowerSwitches {
@@ -406,6 +425,7 @@ impl Default for LowerSwitches {
             steps_own_lanes: true,
             node_tests: NodeTests::Missed,
             amd: AmdForms::ALL,
+            user_zero: true,
         }
     }
 }

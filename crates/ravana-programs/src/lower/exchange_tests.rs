@@ -274,6 +274,16 @@ fn ran_on(words: &[u32], gpus: Vec<Gpu>) -> Vec<Vec<u32>> {
 /// program `container` runs in [`GROUPS`] groups, as each of `gpus` gives
 /// them.
 fn ran_container(container: &[u8], gpus: Vec<Gpu>) -> Vec<Vec<u32>> {
+    ran_container_given(container, gpus, &[0; USER_WORDS as usize])
+}
+
+/// As [`ran_container`], with `constants` as the root constants the
+/// programs read.
+pub(super) fn ran_container_given(
+    container: &[u8],
+    gpus: Vec<Gpu>,
+    constants: &[u32; USER_WORDS as usize],
+) -> Vec<Vec<u32>> {
     let pixel = quiet_pixel();
     let parameters = [
         Root::Constants {
@@ -298,10 +308,9 @@ fn ran_container(container: &[u8], gpus: Vec<Gpu>) -> Vec<Vec<u32>> {
             )
             .unwrap();
             let buffer = filled(&gpu, &[], bytes);
-            let constants = [0; USER_WORDS as usize];
             gpu.run(|commands| {
                 commands.use_graphics(&program);
-                commands.graphics_root_constants(0, &constants);
+                commands.graphics_root_constants(0, constants);
                 commands.graphics_root_uav(1, &buffer);
                 commands.dispatch_mesh([GROUPS, 1, 1], [16, 16]);
             })

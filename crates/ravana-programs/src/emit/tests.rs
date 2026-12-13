@@ -735,6 +735,76 @@ fn reads_user_data_on_the_gpu() {
     assert_eq!(read[6..], [0; 10]);
 }
 
+/// Words read at their rows plus a word the host sets to 0, each row read
+/// once, give on WARP and the card the words read at their rows; with that
+/// word at 1 they give the words a row on, as a row worked out on the card
+/// does.
+#[test]
+fn reads_user_data_at_hidden_rows_on_the_gpu() {
+    let mut program = Program::new(Shape::Compute { threads: [1, 1, 1] }, 3);
+    let block = program.entry;
+    let zero = program.module.i32(0);
+    let view = program.heap(
+        block,
+        zero,
+        HeapAccess {
+            sampler: false,
+            non_uniform: false,
+            properties: [properties::RAW_BUFFER | properties::WRITABLE, 0],
+            bounded: false,
+        },
+    );
+    let hidden = program.user_word(8);
+    for index in [5, 0, 3, 1, 2, 4] {
+        let word = program.user_word_hidden(index, hidden);
+        assert_eq!(program.user_word_hidden(index, hidden), word);
+        let offset = program.module.i32(index * 4);
+        store_raw(&mut program, block, view, offset, word);
+    }
+    program.module.ret(block);
+    let finished = program.finish(Passes::ALL);
+    assert_eq!(finished.user_dwords, 9);
+    let container = signed(&finished.container);
+    let gpus: Vec<Gpu> = [Gpu::warp(), Gpu::new()].into_iter().flatten().collect();
+    assert!(!gpus.is_empty());
+    for mut gpu in gpus {
+        let code = ComputeProgram::from_dxil(
+            &gpu,
+            &container,
+            &[RootParameter::Constants {
+                register: 0,
+                count: 12,
+            }],
+            true,
+        )
+        .unwrap();
+        for (set, shift) in [(0, 0), (1, 4)] {
+            let mut words: [u32; 12] =
+                std::array::from_fn(|index| 11 * (u32::try_from(index).unwrap() + 1));
+            words[8] = set;
+            let output = Buffer::committed(&gpu, MemoryKind::System, 64, true).unwrap();
+            let heap = DescriptorHeap::new(&gpu, 4).unwrap();
+            heap.raw_view(&gpu, 0, Some(&output)).unwrap();
+            gpu.run(|commands| {
+                commands.use_heap(&heap);
+                commands.use_program(&code);
+                commands.root_constants(0, &words);
+                commands.dispatch(1, 1, 1);
+            })
+            .unwrap();
+            let mut bytes = vec![0; 64];
+            assert!(output.read(0, &mut bytes));
+            let read: Vec<u32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| u32::from_le_bytes(*word))
+                .collect();
+            assert_eq!(read[..6], words[shift..shift + 6], "zero {set}");
+        }
+    }
+}
+
 /// A compute program of 64 threads storing user word 5 plus each thread's
 /// id at the thread's place through the raw view at the heap index user
 /// word 6 holds, that index read from the wave's first lane before its

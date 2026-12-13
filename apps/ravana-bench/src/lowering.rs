@@ -6,6 +6,9 @@
 //! pixel program that patches its exports and translates is translated
 //! again with every target taking 16-bit floats, as targets of 16 bits a
 //! channel or fewer take them, and that form validated and counted apart.
+//! The programs reading their user data at rows the driver cannot know are
+//! counted by stage, and the translations of the vertex, mesh and pixel
+//! programs kept, without their bytes, for their pipelines to be laid out.
 //! Every lowered program's bytes are folded into one digest, so two runs
 //! show whether a change moved any program's bytes, and the first programs
 //! refused are named by their short hashes. Where `RAVANA_BENCH_DIGESTS`
@@ -14,7 +17,7 @@
 //! when its folder is named, gives the sizes of the programs it holds, by
 //! stage.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -22,15 +25,16 @@ use crate::exact::{Found, Wanted};
 use ravana_d3d::sign_dxil;
 use ravana_graphics::pipeline::root::{Visibility, layout};
 use ravana_programs::container::Container as ProgramContainer;
+use ravana_programs::emit::binding::{HostWord, WordKind};
 use ravana_programs::emit::console_signature::ConsoleSignatures;
 use ravana_programs::emit::ladder::Rung;
 use ravana_programs::emit::named::{WaterSwitches, patch_water};
 use ravana_programs::emit::switches::{ladder_switches, lower_switches};
-use ravana_programs::emit::translate::{Options, TranslateError, translate_ranked};
+use ravana_programs::emit::translate::{HostProgram, Options, TranslateError, translate_ranked};
 use ravana_programs::lower::options::float_forms::{FRACT, LEGACY, MAX_MIN, MED3, ZERO_SIGN};
 use ravana_programs::lower::options::{HostFacts, LowerModes};
 use ravana_programs::lower::{LowerInput, lower_program};
-use ravana_programs::native::{self, ColourExport, ColourExports, StageIo};
+use ravana_programs::native::{self, ColourExport, ColourExports, Stage, StageIo};
 use ravana_programs::prepare::prepare;
 
 /// The float forms an NVIDIA card's operations stand for.
@@ -112,6 +116,10 @@ pub(crate) struct Lowered {
     /// it out alone, and the constant buffers of its tables' entries it
     /// reads as root constant views.
     roots: Vec<(u32, u32)>,
+    /// Programs lowered reading their user data at rows the driver cannot
+    /// know, by stage, with the user words they read so, the host's zero
+    /// left out.
+    hidden: BTreeMap<&'static str, [u64; 2]>,
     /// Programs the lowering refused, by reason.
     refused: BTreeMap<&'static str, u64>,
     /// The short hashes of the first programs refused, with the reason.
@@ -157,6 +165,10 @@ pub(crate) struct Lowered {
     /// takes it, in hex, with its size in bytes and the rung that gave it,
     /// where `RAVANA_BENCH_DIGESTS` asks for them.
     pub(crate) digests: Vec<(String, String, usize, &'static str)>,
+    /// The translations of the vertex, mesh and pixel programs, by the
+    /// digests their containers' `HASH` parts hold, without their programs'
+    /// bytes, for the pipelines they make to be laid out.
+    pub(crate) kept: HashMap<[u8; 16], HostProgram>,
 }
 
 impl Lowered {
@@ -166,6 +178,12 @@ impl Lowered {
             self.sizes.entry(stage).or_default().extend(sizes);
         }
         self.roots.extend(other.roots);
+        for (stage, counts) in other.hidden {
+            let sums = self.hidden.entry(stage).or_default();
+            for (sum, count) in sums.iter_mut().zip(counts) {
+                *sum += count;
+            }
+        }
         for (reason, count) in other.refused {
             *self.refused.entry(reason).or_default() += count;
         }
@@ -202,6 +220,7 @@ impl Lowered {
         self.messages.truncate(KEPT);
         self.exact.merge(other.exact);
         self.digests.extend(other.digests);
+        self.kept.extend(other.kept);
     }
 
     /// Translates the container `data` named `name`, whose program is
@@ -284,12 +303,27 @@ impl Lowered {
         let laid = layout(&[(Visibility::All, &translated)], false, false, false);
         let listed = u32::try_from(translated.listed.len()).unwrap_or(u32::MAX);
         self.roots.push((laid.dwords(), listed));
+        let words = &translated.user_words;
+        if words
+            .iter()
+            .any(|word| word.kind == WordKind::Host(HostWord::Zero))
+        {
+            let [programs, read] = self.hidden.entry(program.stage.name()).or_default();
+            *programs += 1;
+            *read += u64::try_from(words.len()).map_or(0, |count| count.saturating_sub(1));
+        }
         if let Some(wanted) = wanted {
             self.exact
                 .note((data, name), program, (&translated, rung), capped, wanted);
         }
         if matches!(&program.io, StageIo::Pixel { patches, .. } if !patches.is_empty()) {
             self.lower_halves(data, &options);
+        }
+        if program.stage != Stage::Cs {
+            let mut kept = translated;
+            kept.finished.container = Vec::new();
+            kept.views = Vec::new();
+            self.kept.insert(crate::exact::digest(data), kept);
         }
     }
 
@@ -362,7 +396,9 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 }
 
 /// What the translation is told of this machine's card, an NVIDIA one:
-/// its float forms and waves of 32 lanes, or with `--rdna` an AMD RDNA
+/// its float forms, waves of 32 lanes and graphics stages that read their
+/// user data at rows the driver cannot know unless `RAVANA_USER_ZERO` is
+/// `0`, or with `--rdna` an AMD RDNA
 /// card's float forms and waves of up to 64 lanes, with `--capped` its view heap's
 /// null slot and the title slots it keeps as a game run's are, with
 /// `--reports` besides the first title slot whose reads are reported and
@@ -390,6 +426,7 @@ pub(crate) fn card_options() -> Options {
             float_forms,
             widest_wave,
             amd,
+            nvidia: !amd,
             null_slot: if capped { CAPPED_NULL } else { 0 },
             title_slots: if capped {
                 ravana_programs::emit::binding::title_slots(CAPPED_NULL, None)
@@ -430,6 +467,23 @@ fn roots_report(out: &mut String, roots: &[(u32, u32)]) {
         at(50),
         at(99),
         dwords.last().copied().unwrap_or(0),
+    );
+}
+
+/// The row of `hidden`, the programs reading their user data at rows the
+/// driver cannot know by stage with the user words they read so: how many
+/// in all and of each stage, and the words.
+fn hidden_report(out: &mut String, hidden: &BTreeMap<&'static str, [u64; 2]>) {
+    let programs: u64 = hidden.values().map(|&[programs, _]| programs).sum();
+    let words: u64 = hidden.values().map(|&[_, words]| words).sum();
+    let stages: Vec<String> = hidden
+        .iter()
+        .map(|(stage, [programs, _])| format!("{stage} {programs}"))
+        .collect();
+    let _ = writeln!(
+        out,
+        "  user data at rows the driver cannot know: {programs} programs ({}), {words} user words read so besides the host's zero",
+        stages.join(", ")
     );
 }
 
@@ -580,6 +634,7 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
         over(256 << 10)
     );
     roots_report(out, &lowered.roots);
+    hidden_report(out, &lowered.hidden);
     if let Some(folder) = reference {
         let cached = cached_sizes(folder);
         let held: usize = cached.values().map(Vec::len).sum();

@@ -64,6 +64,7 @@ mod memory;
 mod outside;
 mod pack;
 mod picture;
+mod pipelines;
 mod probe;
 mod rate;
 mod shots;
