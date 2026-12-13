@@ -181,6 +181,8 @@ mod weights;
 mod widen_tests;
 pub(crate) mod word_views;
 mod zero_sign;
+#[cfg(test)]
+mod zero_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 

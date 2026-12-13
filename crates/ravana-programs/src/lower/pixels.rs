@@ -298,6 +298,17 @@ pub(super) fn pixels_ran_after(
     (vertex, output): (&LowerOutput, &LowerOutput),
     blocks: u32,
 ) -> Vec<Vec<u32>> {
+    pixels_ran_given(gpu, (vertex, output), blocks, &[0; USER_WORDS as usize])
+}
+
+/// As [`pixels_ran_after`], with `constants` as the root constants both
+/// programs read.
+pub(super) fn pixels_ran_given(
+    gpu: &mut Gpu,
+    (vertex, output): (&LowerOutput, &LowerOutput),
+    blocks: u32,
+    constants: &[u32; USER_WORDS as usize],
+) -> Vec<Vec<u32>> {
     let parameters = [
         Root::Constants {
             register: 0,
@@ -320,10 +331,9 @@ pub(super) fn pixels_ran_after(
     .unwrap();
     let bytes = usize::try_from(blocks * BLOCK_BYTES).unwrap();
     let buffer = filled(gpu, &[], bytes);
-    let constants = [0; USER_WORDS as usize];
     gpu.run(|commands| {
         commands.use_graphics(&program);
-        commands.graphics_root_constants(0, &constants);
+        commands.graphics_root_constants(0, constants);
         commands.graphics_root_uav(1, &buffer);
         commands.draw_triangles((&buffer, 0, &[]), 3, [WIDTH, HEIGHT]);
     })

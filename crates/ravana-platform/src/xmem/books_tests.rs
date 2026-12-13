@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::books::{self, Kinds, Touch, kinds_of};
-use super::groups::{self, Asked, asked_of, pressed_after};
+use super::groups::{self, Asked, asked_of, lift_from, pressed_after};
 use super::tests::{
     COMMITTED, RESERVED, allocate, free, map_at, peek, placeholder, pointer, poke, release, state,
     unmap, view_len,
@@ -425,4 +425,32 @@ fn the_games_memory_calls_see_views() {
     assert!(!in_books(at));
     release(at, 2);
     free(&numbers);
+}
+
+/// A thread below normal that maps is lifted above normal for the call and
+/// goes back to its own priority after it; one at normal, or with the
+/// switch off, is left as it is.
+#[test]
+fn a_lift_lasts_for_the_call() {
+    std::thread::spawn(|| {
+        let level = || ravana_sys::cpu::current_thread().priority;
+        ravana_sys::cpu::set_current_thread_level(-1).unwrap();
+        {
+            let _lifted = lift_from(true, level());
+            assert_eq!(level(), 1);
+        }
+        assert_eq!(level(), -1);
+        {
+            let _lifted = lift_from(false, level());
+            assert_eq!(level(), -1);
+        }
+        ravana_sys::cpu::set_current_thread_level(0).unwrap();
+        {
+            let _lifted = lift_from(true, level());
+            assert_eq!(level(), 0);
+        }
+        assert_eq!(level(), 0);
+    })
+    .join()
+    .unwrap();
 }

@@ -179,9 +179,11 @@ impl LoopLimit {
 /// `RAVANA_RT_SEE_THROUGH_STEPS` is `0`, where their walks with a body
 /// skip the triangles not opaque instead; the walks with a body keeping
 /// each triangle's own opacity of those `RAVANA_RT_STEPS` lists stepping
-/// too unless `RAVANA_RT_STEPS_BOUNDED` is `0`; and the bodies of stepped
+/// too unless `RAVANA_RT_STEPS_BOUNDED` is `0`; the bodies of stepped
 /// walks taking each lane's own value where the console reads a wave's
-/// first lane unless `RAVANA_RT_STEPS_OWN_LANES` is `0`. The loop limit
+/// first lane unless `RAVANA_RT_STEPS_OWN_LANES` is `0`; and an NVIDIA
+/// card's vertex, pixel and mesh programs reading their user data at rows
+/// the driver cannot know unless `RAVANA_USER_ZERO` is `0`. The loop limit
 /// keeps its default, as only a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
@@ -247,6 +249,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         } else {
             NodeTests::Missed
         },
+        user_zero: read("RAVANA_USER_ZERO").as_deref() != Some("0"),
         ..LowerSwitches::default()
     }
 }
@@ -844,6 +847,27 @@ mod tests {
         assert!(lower_switches(|_| None).lane_loops);
         let off = lower_switches(|name| (name == "RAVANA_LANE_LOOPS").then(|| String::from("0")));
         assert!(!off.lane_loops);
+    }
+
+    /// An NVIDIA card's graphics stages read their user data at rows the
+    /// driver cannot know unless `RAVANA_USER_ZERO` is `0`; any other value
+    /// keeps them so.
+    #[test]
+    fn hidden_rows_are_on_unless_switched_off() {
+        assert!(super::LowerSwitches::default().user_zero);
+        assert!(lower_switches(|_| None).user_zero);
+        let set = |value: &str| {
+            lower_switches(|name| (name == "RAVANA_USER_ZERO").then(|| String::from(value)))
+        };
+        assert!(!set("0").user_zero);
+        assert!(set("1").user_zero);
+        assert_eq!(
+            super::LowerSwitches {
+                user_zero: true,
+                ..set("0")
+            },
+            super::LowerSwitches::default()
+        );
     }
 
     /// More lane pairs are on unless `RAVANA_LANE_PAIRS_MORE` is `0`, apart

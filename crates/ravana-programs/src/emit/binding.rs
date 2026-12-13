@@ -3,7 +3,8 @@
 //! as the constant buffer `b0` of space 0, immediate samplers as static
 //! samplers of space 0, and the title's root views, with the slots Ravana
 //! reserves for itself, in space 1. Descriptors come from the heaps by
-//! index.
+//! index. A graphics stage on an NVIDIA card reads its user data at rows
+//! a word the host sets to 0 hides from the driver ([`HostWord::Zero`]).
 
 /// The register space of the user data and the immediate samplers.
 pub const USER_SPACE: u32 = 0;
@@ -275,11 +276,19 @@ pub enum HostWord {
     /// word counts descriptors, for the program's reads of the table at
     /// places it names outright when it reads tables through lists.
     TableList,
+    /// A word the host sets to 0, which a vertex, pixel or mesh program
+    /// lowered for an NVIDIA card adds to the row of every other user word
+    /// it reads, so the driver cannot know the row when it compiles the
+    /// program. NVIDIA's drivers give some reads of root constants at a row
+    /// the code names an earlier draw's values, in the pixel programs of
+    /// mesh pipelines, which draws objects black or flashing; reads at a
+    /// row they cannot know are right.
+    Zero,
 }
 
 impl HostWord {
     /// Every host word, by code.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::CopiesBase,
         Self::ViewAddressLow,
         Self::ViewAddressHigh,
@@ -292,6 +301,7 @@ impl HostWord {
         Self::DispatchFold,
         Self::QuadMask,
         Self::TableList,
+        Self::Zero,
     ];
 
     /// Its code.
@@ -370,11 +380,12 @@ mod tests {
     #[test]
     fn numbers_host_words() {
         let codes: Vec<u32> = HostWord::ALL.iter().map(|word| word.code()).collect();
-        assert_eq!(codes, (0x100..=0x10B).collect::<Vec<_>>());
+        assert_eq!(codes, (0x100..=0x10C).collect::<Vec<_>>());
         for word in HostWord::ALL {
             assert_eq!(HostWord::of(word.code()), Some(word));
         }
-        assert_eq!(HostWord::of(0x10C), None);
+        assert_eq!(HostWord::Zero.code(), 0x10C);
+        assert_eq!(HostWord::of(0x10D), None);
         assert_eq!(HostWord::of(0xFF), None);
     }
 

@@ -68,6 +68,7 @@ mod views;
 mod waits;
 mod watchdog;
 mod weather;
+mod zeroing;
 
 #[cfg(test)]
 mod tests;
@@ -429,6 +430,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     tables::install(base, BUILD.get());
     waits::install(base, BUILD.get());
     unbuilt::install(base, BUILD.get());
+    zeroing::install(base, BUILD.get());
     slots::install(base, BUILD.get());
     video::install(base, BUILD.get());
     records::install(base, BUILD.get());

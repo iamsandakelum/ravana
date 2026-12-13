@@ -347,7 +347,7 @@ fn save(short: &str, stage: Stage, data: &[u8], translated: &HostProgram) {
 
 /// The digest of the container `data`: its `HASH` part's, else the first
 /// 16 bytes of its BLAKE3.
-fn digest(data: &[u8]) -> [u8; 16] {
+pub(crate) fn digest(data: &[u8]) -> [u8; 16] {
     Container::parse(data)
         .ok()
         .and_then(|container| container.hash())
