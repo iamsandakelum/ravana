@@ -30,24 +30,16 @@ pub const TABLE_STRIDES_SLOT: u32 = 252;
 /// the place its [`HostWord::TableList`] word gives in steps of 32.
 pub const LISTS_SLOT: u32 = 247;
 
-/// The bit of a table list's word for a buffer the host gives as a raw
-/// view and a byte offset (`HostFacts::lists_by_address`): the bits below
-/// it are the dwords from the word's own place to three dwords of the
-/// lists, the view's heap slot, the buffer's byte offset in it and the
-/// buffer's bytes.
-pub const LISTED_BY_ADDRESS: u32 = 1 << 31;
+/// The first root CBV register, in the root views' space, of the constant
+/// buffers a program reads from its tables' entries as root constant views
+/// (`HostFacts::lists_by_address`): the program's `k`-th such entry, as
+/// `LowerOutput::listed` names it, at `TABLE_CBVS + k`, past every title
+/// root parameter's register and below the host's own.
+pub const TABLE_CBVS: u32 = 128;
 
-/// The byte of a raw view a read of a buffer given by offset is sent to at
-/// or past the buffer's bytes: past the end of any raw view the host makes,
-/// which hold at most 2^27 dwords, so the read gives zeros as the console's
-/// does past a buffer's records.
-pub const LISTED_PAST: u32 = 1 << 30;
-
-/// The bytes the host gives a constant buffer read by offset at the least:
-/// a constant view's bytes made a whole number of 256, as the PC's constant
-/// views are, so a read of constants within its first 256 bytes needs no
-/// test of the bytes.
-pub const LISTED_CONSTANTS: u32 = 256;
+/// The most table entries a program reads as root constant views; any past
+/// them it reads through their lists' views.
+pub const MOST_TABLE_CBVS: u32 = 32;
 
 /// The root SRV register, in the root views' space, of the host top level
 /// of a program's first structure view, the one its ray queries trace.

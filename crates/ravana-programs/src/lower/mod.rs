@@ -250,10 +250,10 @@ pub struct LowerOutput {
     pub samplers: Vec<[u32; 4]>,
     /// The structure views its ray queries trace, by register.
     pub structures: Vec<StructureView>,
-    /// The entries of its tables, by root slot and number, it reads through
-    /// a raw view and byte offset their list gives
-    /// ([`HostFacts::lists_by_address`]), every read of each through its
-    /// list such a load.
+    /// The entries of its tables, by root slot and number, whose constant
+    /// buffers it reads as root constant views
+    /// ([`HostFacts::lists_by_address`]), the `k`-th at register
+    /// [`crate::emit::binding::TABLE_CBVS`] plus `k`.
     pub listed: Vec<(u8, u32)>,
 }
 

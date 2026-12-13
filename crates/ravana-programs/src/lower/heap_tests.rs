@@ -14,22 +14,22 @@
 //! reads the same with wide loads and with constant rows. What a
 //! translation reads of its tables is noted where it is collected. Read
 //! through lists, a table's entry is the heap slot its list's word names;
-//! a constant buffer or a buffer read raw that the list gives by a raw
-//! view and byte offset is read there, zeros at and past its bytes, the
-//! entry named to the host, but for one also read through its format.
+//! with lists by address a constant buffer a table holds is read as a root
+//! constant view, alike, the entry named to the host, but for one also read
+//! through a format; a buffer read raw keeps its view.
 
 use ravana_d3d::{BufferView, TexelFormat};
 
 use super::card::{
-    DESCRIPTOR, Entry, HeapView, Held, LANES, LOADED, STORED, TABLE_SLOT, TABLE_WORD, UAV_VIEW,
-    gpus, guard_channels, guarded_as_made, lane_program, lanes_ran_in_heap, lanes_ran_keeping,
-    lanes_ran_listed, lanes_ran_with_strides, lowered, table_program, validated_as, validated_in,
-    validated_with, viewing,
+    DESCRIPTOR, Entry, Extra, HeapView, Held, LANES, LOADED, STORED, TABLE_SLOT, TABLE_WORD,
+    UAV_VIEW, gpus, guard_channels, guarded_as_made, lane_program, lanes_ran_in_heap,
+    lanes_ran_keeping, lanes_ran_listed, lanes_ran_rooted, lanes_ran_with_strides, lowered,
+    table_program, validated_as, validated_in, validated_with, viewing,
 };
 use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::reads::{IndexSource, PickedIndex, TableRead, ViewNeed, collected};
 use super::word_views::word_view;
-use crate::emit::binding::{HostWord, LISTED_BY_ADDRESS, LISTS_SLOT, WordKind};
+use crate::emit::binding::{HostWord, LISTS_SLOT, TABLE_CBVS, WordKind};
 use crate::emit::switches::lower_switches;
 use crate::encode::{LITERAL, int, mubuf, smem, smem_offset, sop1, sop2, vgpr, vop1, vop2};
 use crate::native::ResourceKind;
@@ -1407,30 +1407,16 @@ fn reports_keep_to_programs_that_may_write_views() {
     }
 }
 
-/// What a case expects a load of a listed constant buffer, whose four
-/// dwords start at the first byte, to read at a byte.
-type Expected<'a> = &'a dyn Fn((u32, u32)) -> u32;
-
-/// A constant buffer at a table's first entry read through its list as the
-/// host gives it with lists by address: scalar loads of four dwords at
-/// bytes 0x14 and 0x104 and a buffer load of two at the byte each lane
-/// computes, up to 260. Given as a raw view at slot 40 with the constants
-/// 0x20 bytes into it and 256 bytes long, they read the view there, four
-/// dwords whose first byte lies at or past the constants' bytes reading
-/// zeros, as a constant view's rows past its end do, and the load at 0x14
-/// with no test, lying in the first 256 bytes every constant buffer the
-/// host gives holds; given as a view of its own at slot 41, offset 0 and no
-/// bound of its own, they read that view. The program reads its list, no
-/// table word, and names the entry read so.
+/// A constant buffer at a table's first entry read through its list:
+/// scalar loads of four dwords at bytes 0x14 and 0x104 and a buffer load of
+/// two at the byte each lane computes, up to 260. With lists by address the
+/// program reads it as a root constant view, at register
+/// [`TABLE_CBVS`], names the entry, and reads no list nor table word; run
+/// with the constants bound there it reads what the same program reading
+/// them through the list's view of them reads, on WARP and the card.
 #[test]
-fn constant_buffers_a_list_gives_by_offset_are_read_there() {
-    let window: Vec<u32> = (0..128).map(|dword| 0xC0B0_0000 | dword).collect();
-    let own: Vec<u32> = (0..128).map(|dword| 0xD1D0_0000 | dword).collect();
-    let views = [(40, &window), (41, &own)].map(|(slot, dwords)| HeapView {
-        slot,
-        writable: false,
-        held: Held::Buffer(BufferView::Raw, dwords),
-    });
+fn constant_buffers_tables_hold_are_read_as_root_views() {
+    let constants: Vec<u32> = (0..128).map(|dword| 0xC0B0_0000 | dword).collect();
     let [head, tail] = at_byte("buffer_load_dwordx2", STORED + 8, Some(INDEX), 0, 8);
     let scalar = |at: u32, block: u32| {
         let loaded = LOADED_DESCRIPTORS + 4 + 4 * block;
@@ -1456,21 +1442,28 @@ fn constant_buffers_a_list_gives_by_offset_are_read_there() {
     .concat();
     let words = lane_program(&body, &[STORED, STORED + 4, STORED + 8], None);
     let native = table_program(&words, &[(ResourceKind::Cbv, 0, 0)], false);
-    let facts = HostFacts {
+    let lists = HostFacts {
         table_lists: true,
-        lists_by_address: true,
         ..HostFacts::default()
     };
-    let output = validated_with(&native, facts, LowerSwitches::default());
-    assert!(output.finished.root_srvs.contains(&LISTS_SLOT));
-    assert!(
-        !output
-            .user_data
-            .iter()
-            .any(|word| word.kind == WordKind::Table)
+    let rooted = validated_with(
+        &native,
+        HostFacts {
+            lists_by_address: true,
+            ..lists
+        },
+        LowerSwitches::default(),
     );
-    assert_eq!(output.listed, [(TABLE_SLOT, 0)]);
-    let list_word = output
+    let viewed = validated_with(&native, lists, LowerSwitches::default());
+    assert_eq!(rooted.listed, [(TABLE_SLOT, 0)]);
+    assert_eq!(rooted.finished.root_cbvs, [TABLE_CBVS]);
+    assert!(!rooted.finished.root_srvs.contains(&LISTS_SLOT));
+    assert!(!rooted.user_data.iter().any(|word| matches!(
+        word.kind,
+        WordKind::Table | WordKind::Host(HostWord::TableList)
+    )));
+    assert!(viewed.listed.is_empty() && viewed.finished.root_cbvs.is_empty());
+    let list_word = viewed
         .user_data
         .iter()
         .find(|word| word.kind == WordKind::Host(HostWord::TableList))
@@ -1478,43 +1471,46 @@ fn constant_buffers_a_list_gives_by_offset_are_read_there() {
         .unwrap();
     let mut user_data = vec![0; list_word + 1];
     user_data[list_word] = 32;
-    let offset = [0, LISTED_BY_ADDRESS | 1, 40, 0x20, 256];
-    let alone = [0, LISTED_BY_ADDRESS | 1, 41, 0, u32::MAX];
-    let in_view = |(first, byte): (u32, u32)| {
-        if first < 256 {
-            window[usize::try_from((0x20 + byte) / 4).unwrap()]
-        } else {
-            0
-        }
-    };
-    let of_its_own = |(_, byte): (u32, u32)| own[usize::try_from(byte / 4).unwrap()];
-    let cases: [(&[u32], Expected<'_>); 2] = [(&offset, &in_view), (&alone, &of_its_own)];
+    let views = [HeapView {
+        slot: 40,
+        writable: false,
+        held: Held::Buffer(BufferView::Constant, &constants),
+    }];
+    let extras = [Extra {
+        kind: ResourceKind::Cbv,
+        slot: u8::try_from(TABLE_CBVS).unwrap(),
+        user_data: 0,
+        dwords: &constants,
+    }];
+    let read = |byte: u32| constants[usize::try_from(byte / 4).unwrap()];
     let lanes = lanes();
     for mut gpu in gpus() {
-        for &(lists, read) in &cases {
-            let ran = lanes_ran_listed(&mut gpu, &output, &user_data, (&lanes, 3), (&views, lists));
-            for (got, lane) in ran.iter().zip(&lanes) {
-                let byte = (lane[0] & 63) * 4 + 8;
-                let wanted = [
-                    read((0x14, 0x14)),
-                    read((0x14, 0x18)),
-                    read((0x14, 0x1C)),
-                    read((0x14, 0x20)),
-                    read((0x104, 0x104)),
-                    read((0x104, 0x108)),
-                    read((0x104, 0x10C)),
-                    read((0x104, 0x110)),
-                    read((byte, byte)),
-                    read((byte, byte + 4)),
-                    0,
-                    0,
-                ];
-                assert_eq!(
-                    got.as_slice(),
-                    wanted.as_slice(),
-                    "lists {lists:?}, lane {lane:?}"
-                );
-            }
+        let through_root = lanes_ran_rooted(&mut gpu, &rooted, &user_data, (&lanes, 3), &extras);
+        let through_list = lanes_ran_listed(
+            &mut gpu,
+            &viewed,
+            &user_data,
+            (&lanes, 3),
+            (&views, &[0, 40]),
+        );
+        for ((root, list), lane) in through_root.iter().zip(&through_list).zip(&lanes) {
+            let byte = (lane[0] & 63) * 4 + 8;
+            let wanted = [
+                read(0x14),
+                read(0x18),
+                read(0x1C),
+                read(0x20),
+                read(0x104),
+                read(0x108),
+                read(0x10C),
+                read(0x110),
+                read(byte),
+                read(byte + 4),
+                0,
+                0,
+            ];
+            assert_eq!(root.as_slice(), wanted.as_slice(), "root, lane {lane:?}");
+            assert_eq!(list.as_slice(), wanted.as_slice(), "list, lane {lane:?}");
         }
     }
 }

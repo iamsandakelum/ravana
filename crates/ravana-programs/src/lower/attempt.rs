@@ -118,21 +118,18 @@ pub(super) struct DataJoin {
 }
 
 /// The entries of a program's tables, by root slot and number, read
-/// through their lists: those read by address, those read through their
-/// list's word as a view, and those the attempt reads only as views, as an
-/// attempt before found both; and the view, byte offset and bytes of each
-/// entry read by address, by table slot and byte, made once in the entry
-/// block.
+/// through their lists: those read as root constant views, in the order
+/// first read, which gives each its register; those read through their
+/// list's word as a view; and those the attempt reads only as views, as an
+/// attempt before found both.
 #[derive(Debug, Default)]
 pub(super) struct ListedReads {
-    /// Those read by address.
-    pub(super) given: BTreeSet<(u8, u32)>,
+    /// Those read as root constant views, by first read.
+    pub(super) given: Vec<(u8, u32)>,
     /// Those read through their list's word as a view.
     pub(super) viewed: BTreeSet<(u8, u32)>,
     /// Those read only as views.
     pub(super) excluded: BTreeSet<(u8, u32)>,
-    /// The handle, byte offset and bytes of each entry read by address.
-    pub(super) entries: FastMap<(u8, u32), [dxil::Value; 3]>,
 }
 
 /// One attempt's state.
@@ -566,7 +563,8 @@ impl<'a> Attempt<'a> {
         let both: BTreeSet<(u8, u32)> = self
             .listed
             .given
-            .intersection(&self.listed.viewed)
+            .iter()
+            .filter(|entry| self.listed.viewed.contains(entry))
             .copied()
             .collect();
         if !both.is_empty() {
@@ -576,7 +574,7 @@ impl<'a> Attempt<'a> {
             user_data: self.user_data.into_values().collect(),
             samplers: self.sampler_slots.iter().map(|&(words, _)| words).collect(),
             structures,
-            listed: self.listed.given.iter().copied().collect(),
+            listed: self.listed.given,
             finished: self.out.finish(self.switches.optimisation.passes()),
         };
         (Ok(output), self.needs)

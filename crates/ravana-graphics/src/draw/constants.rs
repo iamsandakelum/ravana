@@ -11,8 +11,11 @@
 //! date for all of it is that copy at that address, as another copy, a
 //! buffer taken as the card's say, can hold it off 256 bytes, where the PC
 //! refuses a constant view. Any other is filled as before. A line a frame
-//! counts the views bound in place and those filled, by why, and the
-//! tables made afresh and found again.
+//! counts the views bound in place and those filled, by why, the tables
+//! made afresh and found again, and how the table constants programs read
+//! as root constant views were bound (`RAVANA_LISTS_BY_ADDRESS`): in place,
+//! filled, as zeros for an entry naming none, or through a table of one
+//! constant view where the signature had no room.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -62,10 +65,34 @@ enum Counted {
     TablesFound = 6,
     /// Views filled, the copy the list brings up to date for them another.
     Moved = 7,
+    /// Table constants bound as root constant views where they lie.
+    RootInPlace = 8,
+    /// Table constants bound as root constant views in a fill.
+    RootFilled = 9,
+    /// Table entries read as root constant views naming no constants.
+    RootNothing = 10,
+    /// Table constants bound through a table of one constant view, as their
+    /// signature had no room for a root one.
+    RootTabled = 11,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 8;
+const COUNTED: usize = 12;
+
+/// How a table entry's constants a program reads as a root constant view
+/// were bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rooted {
+    /// As a root constant view where they lie.
+    InPlace,
+    /// As a root constant view in a fill.
+    Filled,
+    /// As 64 KiB of zeros, the entry naming no constants.
+    Nothing,
+    /// Through a table of one constant view, as the signature had no room
+    /// for a root one.
+    Tabled,
+}
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -138,6 +165,17 @@ pub fn counted(place: Place) {
     });
 }
 
+/// Counts how a table entry's constants read as a root constant view were
+/// bound.
+pub fn rooted(how: Rooted) {
+    tally(match how {
+        Rooted::InPlace => Counted::RootInPlace,
+        Rooted::Filled => Counted::RootFilled,
+        Rooted::Nothing => Counted::RootNothing,
+        Rooted::Tabled => Counted::RootTabled,
+    });
+}
+
 /// Counts a table made afresh when `made`, else one found again.
 pub fn table(made: bool) {
     tally(if made {
@@ -148,8 +186,9 @@ pub fn table(made: bool) {
 }
 
 /// Tells, a frame over the second's `frames`, where tables' constant views
-/// read their constants and how many tables were made afresh, when any
-/// were.
+/// read their constants, how many tables were made afresh, and how the
+/// table constants programs read as root constant views were bound, when
+/// any were.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
@@ -171,8 +210,12 @@ fn speak(frames: u64, _long: bool) {
         not_asked = %per(Counted::Off),
         tables_made = %per(Counted::TablesMade),
         tables_found = %per(Counted::TablesFound),
+        root_in_place = %per(Counted::RootInPlace),
+        root_filled = %per(Counted::RootFilled),
+        root_nothing = %per(Counted::RootNothing),
+        root_tabled = %per(Counted::RootTabled),
         aligned = aligned(),
-        "tables' constant views per frame (RAVANA_CONSTANTS_ALIGNED)"
+        "tables' constant views per frame (RAVANA_CONSTANTS_ALIGNED, RAVANA_LISTS_BY_ADDRESS)"
     );
 }
 

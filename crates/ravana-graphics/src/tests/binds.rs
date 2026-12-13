@@ -40,7 +40,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ravana_programs::dxil::container::Kind;
-use ravana_programs::emit::binding::{HostWord, UserWord, WordKind};
+use ravana_programs::emit::binding::{HostWord, TABLE_CBVS, UserWord, WordKind};
 use ravana_programs::emit::program::Finished;
 use ravana_programs::emit::translate::HostProgram;
 use ravana_programs::native::{Binding, ResourceKind, RootKind};
@@ -64,7 +64,7 @@ use crate::list::state::{DrawState, Root};
 use crate::object::{Object, S_OK, release};
 use crate::pipeline::host_build::{HostPipeline, StageBinding};
 use crate::pipeline::intern;
-use crate::pipeline::root::{RootView, StageRoots};
+use crate::pipeline::root::{RootView, StageRoots, TableCbv};
 use crate::pipeline::translation::Translation;
 use crate::resource::formats::ResourceDescription;
 use crate::resource::objects::{Resource, create_at};
@@ -123,6 +123,19 @@ const PROGRAM: &str = r#"
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {}
 "#;
+
+/// The bench's compute program with two root constant views more, for its
+/// tables' constant buffers read as root constant views.
+const PROGRAM_ROOTED: &str = r#"
+#define BENCH_ROOT "RootConstants(num32BitConstants=8, b0), CBV(b1), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), CBV(b128, space=1), CBV(b129, space=1)"
+[RootSignature(BENCH_ROOT)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {}
+"#;
+
+/// The table entries whose constant buffers a rooted bench program reads
+/// as root constant views: the first of the first and of the third table.
+const ROOTED: [(u8, u32); 2] = [(2, 0), (4, 0)];
 
 /// Title memory and the objects in it: buffers to read, buffers to
 /// write, textures, the materials' records in a heap the title copies
@@ -408,9 +421,11 @@ fn entries(slot: u8, size: u32, constant: bool, writes: bool) -> Vec<Binding> {
         .collect()
 }
 
-/// The bench's compute program on `host`, with its root signature.
-fn program(host: &Host) -> (ID3D12RootSignature, ID3D12PipelineState) {
-    let code = ravana_d3d::compile_hlsl(PROGRAM, "main", "cs_5_1").unwrap();
+/// The bench's compute program on `host`, with its root signature, two
+/// root constant views more where `rooted`.
+fn program(host: &Host, rooted: bool) -> (ID3D12RootSignature, ID3D12PipelineState) {
+    let source = if rooted { PROGRAM_ROOTED } else { PROGRAM };
+    let code = ravana_d3d::compile_hlsl(source, "main", "cs_5_1").unwrap();
     let root: ID3D12RootSignature = unsafe { host.device().CreateRootSignature(0, &code) }.unwrap();
     let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
@@ -428,13 +443,62 @@ fn program(host: &Host) -> (ID3D12RootSignature, ID3D12PipelineState) {
     (root, pipeline)
 }
 
+/// The bench's compute program as its translation would give it: eight
+/// user dwords, the words `user_words` name, and, where `rooted`, the
+/// constant buffers of [`ROOTED`] read as root constant views from
+/// register [`TABLE_CBVS`].
+fn bench_program(user_words: Vec<UserWord>, rooted: bool) -> HostProgram {
+    HostProgram {
+        kind: Kind::Compute,
+        finished: Finished {
+            container: Vec::new(),
+            user_dwords: 8,
+            samplers: 0,
+            comparisons: 0,
+            root_cbvs: if rooted {
+                vec![TABLE_CBVS, TABLE_CBVS + 1]
+            } else {
+                Vec::new()
+            },
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            structures: Vec::new(),
+            copies: Vec::new(),
+            wave_size: None,
+            inexact: Vec::new(),
+            ordered: Vec::new(),
+        },
+        user_words,
+        sampler_words: Vec::new(),
+        static_samplers: Vec::new(),
+        views: Vec::new(),
+        structures: Vec::new(),
+        lift: None,
+        listed: if rooted { ROOTED.to_vec() } else { Vec::new() },
+    }
+}
+
 /// A compute pipeline on `host` reading the tables `read` says of the
 /// three, at root slots 2 to 4, their offsets in user dwords 4 to 6, or
 /// with `lists` the places of their lists there, four constants from root
 /// slot 0, a root constant view from slot 5 and one shader and one
 /// unordered view, tabled, from slots 6 and 7.
 pub(super) fn pipeline(host: &Host, read: [bool; 3], lists: bool) -> HostPipeline {
-    let (root, made) = program(host);
+    pipeline_with(host, read, lists, false)
+}
+
+/// [`pipeline`], with the constant buffers of the first and the third
+/// table read as root constant views where `rooted` and the tables are
+/// read through lists, as a program translated with
+/// `RAVANA_LISTS_BY_ADDRESS=1` reads them.
+pub(super) fn pipeline_with(
+    host: &Host,
+    read: [bool; 3],
+    lists: bool,
+    rooted: bool,
+) -> HostPipeline {
+    let rooted = rooted && lists && read[0] && read[2];
+    let (root, made) = program(host, rooted);
     let mut resources = Vec::new();
     let mut user_words: Vec<UserWord> = (0..4)
         .map(|dword| UserWord {
@@ -467,31 +531,16 @@ pub(super) fn pipeline(host: &Host, read: [bool; 3], lists: bool) -> HostPipelin
         parameter,
         tabled,
     };
-    let program = HostProgram {
-        kind: Kind::Compute,
-        finished: Finished {
-            container: Vec::new(),
-            user_dwords: 8,
-            samplers: 0,
-            comparisons: 0,
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            structures: Vec::new(),
-            copies: Vec::new(),
-            wave_size: None,
-            inexact: Vec::new(),
-            ordered: Vec::new(),
-        },
-        user_words,
-        sampler_words: Vec::new(),
-        static_samplers: Vec::new(),
-        views: Vec::new(),
-        structures: Vec::new(),
-        lift: None,
-        listed: Vec::new(),
-    };
-    let plan = TablePlan::of(&resources, &program.views);
+    let program = bench_program(user_words, rooted);
+    let plan = TablePlan::of(&resources, &program.views).given(&program.listed);
+    let table_cbvs = (4..)
+        .zip(&program.listed)
+        .map(|(parameter, &entry)| TableCbv {
+            entry,
+            parameter,
+            tabled: None,
+        })
+        .collect();
     let stage = StageBinding {
         shader: intern("compute", &[0xC5; 32]),
         plan,
@@ -512,6 +561,7 @@ pub(super) fn pipeline(host: &Host, read: [bool; 3], lists: bool) -> HostPipelin
             structures: Vec::new(),
             copies: Vec::new(),
             ordered: None,
+            table_cbvs,
         },
     };
     HostPipeline {

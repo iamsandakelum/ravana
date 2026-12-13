@@ -20,6 +20,7 @@ use std::path::Path;
 
 use crate::exact::{Found, Wanted};
 use ravana_d3d::sign_dxil;
+use ravana_graphics::pipeline::root::{Visibility, layout};
 use ravana_programs::container::Container as ProgramContainer;
 use ravana_programs::emit::console_signature::ConsoleSignatures;
 use ravana_programs::emit::ladder::Rung;
@@ -107,6 +108,10 @@ const CACHED_STAGES: [&str; 8] = ["ls", "hs", "es", "gs", "vs", "ps", "ms", "cs"
 pub(crate) struct Lowered {
     /// Programs lowered, by stage: each one's size.
     sizes: BTreeMap<&'static str, Vec<u64>>,
+    /// Each lowered program's dwords of a root signature as the host lays
+    /// it out alone, and the constant buffers of its tables' entries it
+    /// reads as root constant views.
+    roots: Vec<(u32, u32)>,
     /// Programs the lowering refused, by reason.
     refused: BTreeMap<&'static str, u64>,
     /// The short hashes of the first programs refused, with the reason.
@@ -159,6 +164,7 @@ impl Lowered {
         for (stage, sizes) in other.sizes {
             self.sizes.entry(stage).or_default().extend(sizes);
         }
+        self.roots.extend(other.roots);
         for (reason, count) in other.refused {
             *self.refused.entry(reason).or_default() += count;
         }
@@ -269,6 +275,9 @@ impl Lowered {
             .entry(program.stage.name())
             .or_default()
             .push(container.len() as u64);
+        let laid = layout(&[(Visibility::All, &translated)], false, false, false);
+        let listed = u32::try_from(translated.listed.len()).unwrap_or(u32::MAX);
+        self.roots.push((laid.dwords(), listed));
         if let Some(wanted) = wanted {
             self.exact
                 .note((data, name), program, (&translated, rung), capped, wanted);
@@ -353,8 +362,9 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 /// `--reports` besides the first title slot whose reads are reported and
 /// with `--events` that programs report their events, tables read through
 /// lists unless `RAVANA_TABLE_LISTS` is `0`, as a
-/// game run reads them, their constant buffers by offset with
-/// `RAVANA_LISTS_BY_ADDRESS=1`, and the lowering's and the ladder's
+/// game run reads them, their constant buffers as root constant views
+/// unless `RAVANA_LISTS_BY_ADDRESS` is `0`, and the lowering's and the
+/// ladder's
 /// switches as the environment sets them,
 /// so a corpus can be taken in another order, with other forms or with a
 /// lowering switch on.
@@ -387,13 +397,34 @@ pub(crate) fn card_options() -> Options {
             },
             table_lists: read("RAVANA_TABLE_LISTS").as_deref() != Some("0"),
             lists_by_address: read("RAVANA_TABLE_LISTS").as_deref() != Some("0")
-                && read("RAVANA_LISTS_BY_ADDRESS").as_deref() == Some("1"),
+                && read("RAVANA_LISTS_BY_ADDRESS").as_deref() != Some("0"),
             events,
             ..HostFacts::default()
         },
         switches: lower_switches(read),
         ladder: ladder_switches(read),
     }
+}
+
+/// The rows of `roots`, each lowered program's dwords of a root signature
+/// laid out alone and the constant buffers it reads from its tables as root
+/// constant views: the dwords' spread and those past half of 64, and the
+/// programs reading such constant buffers, how many in all and most in one.
+fn roots_report(out: &mut String, roots: &[(u32, u32)]) {
+    let mut dwords: Vec<u32> = roots.iter().map(|&(dwords, _)| dwords).collect();
+    dwords.sort_unstable();
+    let at = |share: usize| dwords.get(dwords.len() * share / 100).copied().unwrap_or(0);
+    let past_half = dwords.iter().filter(|&&used| used > 32).count();
+    let rooted = roots.iter().filter(|&&(_, listed)| listed > 0).count();
+    let entries: u64 = roots.iter().map(|&(_, listed)| u64::from(listed)).sum();
+    let most = roots.iter().map(|&(_, listed)| listed).max().unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "  root signatures laid out alone: median {} dwords, p99 {}, max {}, {past_half} past 32; table constant buffers as root views: {rooted} programs, {entries} in all, at most {most} in one",
+        at(50),
+        at(99),
+        dwords.last().copied().unwrap_or(0),
+    );
 }
 
 /// `bytes` in KiB.
@@ -542,6 +573,7 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
         over(64 << 10),
         over(256 << 10)
     );
+    roots_report(out, &lowered.roots);
     if let Some(folder) = reference {
         let cached = cached_sizes(folder);
         let held: usize = cached.values().map(Vec::len).sum();

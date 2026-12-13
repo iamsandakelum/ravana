@@ -830,7 +830,7 @@ fn readied(
         .list
         .listed
         .taken(place.slot)
-        .and_then(|words| crate::draw::lists::shown_at(words, usize::try_from(number).ok()?));
+        .and_then(|words| words.get(usize::try_from(number).ok()?).copied());
     if let Some(listed) = listed {
         readable(card.host, card.list, heap, slot, writes);
         heap_pass::table_slot(heap, slot, true);

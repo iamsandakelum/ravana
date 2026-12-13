@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ravana_programs::emit::binding::{
-    COPIES_POOL, DIRECTORY_SLOT, FAULTS_SLOT, FIRST_ARRAY, FIRST_STRUCTURE, HostWord,
-    LISTED_BY_ADDRESS, LISTS_SLOT, STRIDES_SLOT, TABLE_STRIDES_SLOT, WordKind,
+    COPIES_POOL, DIRECTORY_SLOT, FAULTS_SLOT, FIRST_ARRAY, FIRST_STRUCTURE, HostWord, LISTS_SLOT,
+    STRIDES_SLOT, TABLE_STRIDES_SLOT, WordKind,
 };
 use ravana_programs::trace::View;
 use windows::Win32::Graphics::Direct3D12::{
@@ -35,7 +35,7 @@ use crate::list::state::{DrawState, Root};
 use crate::list::thin::Laps;
 use crate::memory::address::{Ready, ReadyInputs, Use};
 use crate::pipeline::host_build::{HostPipeline, StageBinding};
-use crate::pipeline::root::{RootView, ViewKind};
+use crate::pipeline::root::{RootView, TableCbv, ViewKind};
 
 /// Whether a call dropped for want of what Ravana's own slots bind was
 /// said.
@@ -72,6 +72,10 @@ const OWN_SLOTS: [u32; 5] = [
 
 /// Whether a call dropped for want of a table's list was said.
 static UNLISTED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a call dropped for table constants read as a root constant view
+/// that could bind none was said.
+static CONSTANTS_UNBOUND_SAID: AtomicBool = AtomicBool::new(false);
 
 /// The bytes of a view descriptor as the title's heaps and user words
 /// count them.
@@ -316,6 +320,21 @@ pub trait Heaps: Copies {
     /// The card address of 64 KiB of zeros, for a root view that names no
     /// memory; none without.
     fn zeros(&mut self) -> Option<u64>;
+    /// The card address the constant buffer of entry `number` of the table
+    /// from title handle `table` binds at as a root constant view: its
+    /// constants' where they lie on 256 bytes with 64 KiB of room, else a
+    /// fill's of them, or 64 KiB of zeros' for an entry naming none. None
+    /// when nothing can be had.
+    fn table_constants(&mut self, _table: Option<u64>, _number: u32) -> Option<u64> {
+        None
+    }
+    /// The handle of the first of consecutive slots showing constant views
+    /// of the constant buffers of `entries`, each an entry's number in the
+    /// table from a title handle, a null constant view for one naming no
+    /// constants, for a table of them. None when no slots can be had.
+    fn constant_table(&mut self, _entries: &[(Option<u64>, u32)]) -> Option<u64> {
+        None
+    }
     /// The card address of the host top level built at title `address`,
     /// which the list keeps alive, or of the empty top level where none
     /// was; none where host structures are not on.
@@ -530,6 +549,62 @@ fn bind_view(
         heaps.declare(address);
     }
     true
+}
+
+/// Binds the constant buffers `stage`'s program reads from its tables'
+/// entries as root constant views, from the tables their root slots hold in
+/// `inputs`: each root one at the card address
+/// [`Heaps::table_constants`] finds, and those the layout had no room for
+/// in one table of constant views [`Heaps::constant_table`] makes. False
+/// when nothing can be had, the call then dropped, said once.
+fn bind_table_cbvs(
+    stage: &StageBinding,
+    inputs: &Inputs<'_>,
+    (heaps, recorder): (&mut dyn Heaps, &mut dyn Recorder),
+) -> bool {
+    let mut tabled: Vec<(Option<u64>, u32)> = Vec::new();
+    let mut table_parameter = None;
+    for view in &stage.roots.table_cbvs {
+        let table = match root(inputs.roots, u32::from(view.entry.0)) {
+            Root::Table(handle) => Some(*handle),
+            _ => None,
+        };
+        if view.tabled.is_some() {
+            tabled.push((table, view.entry.1));
+            table_parameter = Some(view.parameter);
+            continue;
+        }
+        let Some(gpu) = heaps.table_constants(table, view.entry.1) else {
+            return unbound_constants(view);
+        };
+        let bind = Bind::View {
+            parameter: view.parameter,
+            kind: ViewKind::Cbv,
+            gpu,
+        };
+        recorder.bind(inputs.compute, bind);
+    }
+    if let Some(parameter) = table_parameter {
+        let Some(gpu) = heaps.constant_table(&tabled) else {
+            return stage
+                .roots
+                .table_cbvs
+                .iter()
+                .find(|view| view.tabled.is_some())
+                .is_some_and(unbound_constants);
+        };
+        recorder.bind(inputs.compute, Bind::Table { parameter, gpu });
+    }
+    true
+}
+
+/// False, said once, for table constants `view` read as a root constant
+/// view that could bind nothing, the call then dropped.
+fn unbound_constants(view: &TableCbv) -> bool {
+    if !CONSTANTS_UNBOUND_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", entry = ?view.entry, "a call whose table constants read as a root constant view can bind none is dropped");
+    }
+    false
 }
 
 /// Binds the root view `view` of `kind` at one of Ravana's own slots,
@@ -1017,17 +1092,7 @@ fn list_of(
     {
         for entry in &slot.entries {
             let number = usize::try_from(entry.offset / DESCRIPTOR_DWORDS).unwrap_or(usize::MAX);
-            let word = words.get(number).copied();
-            let given = word.is_some_and(|word| word & LISTED_BY_ADDRESS != 0);
-            let shown = if given {
-                super::lists::shown_at(words, number)
-            } else {
-                word
-            };
-            if given && shown.is_none() {
-                continue;
-            }
-            let why = shown.map_or(super::null_reads::PAST, |word| {
+            let why = words.get(number).map_or(super::null_reads::PAST, |&word| {
                 heaps.null_read(handle, entry.offset, Some(word))
             });
             let at = handle.saturating_add(u64::from(entry.offset) * 4);
@@ -1187,6 +1252,9 @@ fn bind_stage_parts(
         if !set {
             return false;
         }
+    }
+    if !bind_table_cbvs(stage, inputs, (&mut *heaps, &mut *recorder)) {
+        return false;
     }
     laps.lap(Part::Views as usize);
     let structured = stage

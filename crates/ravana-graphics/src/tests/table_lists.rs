@@ -21,17 +21,15 @@
 //! views made again for the same records alike and the list made again
 //! standing on its own views; and a table two programs read readies the
 //! entries each reads, found by its records or at its place. With
-//! `RAVANA_LISTS_BY_ADDRESS`, a program translated for it is given the
-//! buffers of its tables it reads by address as a raw view, byte offset and
-//! bytes beside its list: those of the fed heap in one window staged once,
-//! constants elsewhere in raw views of their copies, others in their own
-//! views, and its lists are kept apart from those of a program reading
-//! them through views.
+//! `RAVANA_LISTS_BY_ADDRESS`, the constant buffers a program translated for
+//! it reads as root constant views get the null slot in its lists, no view
+//! staged for them, its lists kept apart from those of a program reading
+//! them through views, and bind where their constants lie, in a fill, as
+//! zeros for an entry naming none, or through a table of one view.
 
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use ravana_programs::emit::binding::LISTED_BY_ADDRESS;
 use ravana_programs::native::ResourceKind;
 use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Resource};
 use windows::core::Interface;
@@ -336,77 +334,17 @@ fn write_placed_raw(state: &DescriptorHeap, slot: u32, address: u64) {
     }
 }
 
-/// The three words the list `words` gives its entry `number` read by
-/// address, its word carrying the flag.
-fn three_of(words: &[u32], number: usize) -> [u32; 3] {
-    let word = words[number];
-    assert_ne!(word & LISTED_BY_ADDRESS, 0);
-    let at = number + usize::try_from(word & !LISTED_BY_ADDRESS).unwrap();
-    words[at..at + 3].try_into().unwrap()
-}
-
-/// The lists of `table`, and on the first list of `viewed`, the same table
-/// read through views, that three lists of their own on `host` make in the
-/// title heap `views`, the first two with `fed` taken as the fed heap: the
-/// first list's two, the second's and the third's; and how many views the
-/// first list staged in `region`.
-fn given_lists(
-    host: &'static Host,
-    views: *mut c_void,
-    (table, viewed): (&Fresh<'_>, &Fresh<'_>),
-    (fed, region): (
-        &Arc<crate::memory::copy::Copy>,
-        &crate::descriptor::staged::Region,
-    ),
-) -> ([Arc<[u32]>; 4], usize) {
-    let title = [views.expose_provenance(), 0];
-    let before = region.standing();
-    let mut first = HostList::fresh(host).unwrap();
-    let mut card = CardHeaps {
-        host,
-        list: &mut first,
-        title,
-    };
-    crate::draw::run::FED_TESTED.set(Some(Arc::clone(fed)));
-    let named = card.list(table).unwrap();
-    let staged = region.standing() - before;
-    let other = card.list(viewed).unwrap();
-    let mut second = HostList::fresh(host).unwrap();
-    let mut card = CardHeaps {
-        host,
-        list: &mut second,
-        title,
-    };
-    let seconds = card.list(table).unwrap();
-    crate::draw::run::FED_TESTED.set(None);
-    let mut third = HostList::fresh(host).unwrap();
-    let mut card = CardHeaps {
-        host,
-        list: &mut third,
-        title,
-    };
-    let unfed = card.list(table).unwrap();
-    assert!(first.reset().is_ok());
-    assert!(second.reset().is_ok());
-    assert!(third.reset().is_ok());
-    ([named, other, seconds, unfed], staged)
-}
-
 /// A title heap as large as the card's view heap, its table past the
 /// mirrored slots over a typed view of a buffer, two constant views, a
-/// placed raw view and a slot with nothing, every entry read by a program
-/// translated to read them by address, the title memory taken as the fed
-/// heap's: each word carries the flag and names its three words after the
-/// list; the constants and the placed view are given in one window of the
-/// fed heap, staged once, at their bytes' place in it with their bytes;
-/// the typed view keeps its staged view whole; the constant buffer with no
-/// record is given the null slot with no bytes. A second list finds the
-/// same window. The same table read through views has a list of its own on
-/// the same list, naming no flag. With the memory not the fed heap's, a
-/// list gives the constants raw views of their copy in slots of its own,
-/// on 16 bytes with their bytes, and the placed view its staged view whole.
+/// placed raw view and a slot with nothing, its constant buffers read by a
+/// program translated to read them as root constant views: its list names
+/// the null slot for them and stages no view of them, the typed and placed
+/// views staged as before; the same table read through views has a list of
+/// its own on the same list, naming views of its constants. The constants
+/// bind at a card address each, the slot with nothing at the 64 KiB of
+/// zeros, and a table of their views takes slots of its own.
 #[test]
-fn buffers_are_given_by_address_in_lists() {
+fn constant_buffers_read_as_root_views_are_left_out_of_lists() {
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -432,15 +370,15 @@ fn buffers_are_given_by_address_in_lists() {
         ResourceKind::Srv,
         ResourceKind::Cbv,
     ];
-    let by_address = SlotPlan {
-        given: vec![0, 1, 2, 3, 4],
+    let rooted = SlotPlan {
+        given: vec![1, 2, 4],
         ..plan_of(&kinds)
     };
     let through_views = plan_of(&kinds);
     let table = Fresh {
         handle: state.handle(past).unwrap() as u64,
         count: 5,
-        plan: &by_address,
+        plan: &rooted,
         selected: &[],
         stores: false,
     };
@@ -448,48 +386,35 @@ fn buffers_are_given_by_address_in_lists() {
         plan: &through_views,
         ..table
     };
-    let fed = crate::memory::factory::make(host, crate::memory::factory::Kind::Unordered, 8192)
-        .map(|buffer| {
-            Arc::new_cyclic(|myself| {
-                crate::memory::copy::Copy::fed(start, 8192, buffer, myself.clone())
-            })
-        })
-        .unwrap();
-    let skew = u32::try_from(fed.shader_buffer().at % 16).unwrap();
     let region = pc.staged().unwrap();
-    let ([named, other, seconds, unfed], staged) =
-        given_lists(host, views, (&table, &viewed), (&fed, region));
-    let window = three_of(&named, 1)[0];
-    let held = region.holds(three_of(&named, 0)[0]) && region.holds(window);
-    let own = pc.is_scratch(three_of(&unfed, 1)[0]) && pc.is_scratch(three_of(&unfed, 2)[0]);
-    drop((fed, pc));
+    let before = region.standing();
+    let mut list = HostList::fresh(host).unwrap();
+    let mut card = CardHeaps {
+        host,
+        list: &mut list,
+        title: [views.expose_provenance(), 0],
+    };
+    let named = card.list(&table).unwrap();
+    let staged = region.standing() - before;
+    let other = card.list(&viewed).unwrap();
+    let bound = [1, 2, 4].map(|number| card.table_constants(Some(table.handle), number));
+    let zeros = card.zeros();
+    let tabled = card.constant_table(&[(Some(table.handle), 1), (Some(table.handle), 4)]);
+    let held = region.holds(named[0]) && region.holds(named[3]);
+    assert!(list.reset().is_ok());
+    drop((list, pc));
     let let_go: Count = unsafe { method(object, 0x10) };
     assert_eq!(unsafe { let_go(object) }, 0);
     assert_eq!(unsafe { release(views) }, 0);
     drop(title);
-    let whole = crate::draw::lists::WHOLE;
-    assert_eq!(named.len(), 5 + 15);
-    assert!(named[..5].iter().all(|&word| word & LISTED_BY_ADDRESS != 0));
-    assert!(held && own);
-    assert_eq!(three_of(&named, 0)[1..], [0, whole]);
-    assert_eq!(
-        crate::draw::lists::shown_at(&named, 0),
-        Some(three_of(&named, 0)[0])
-    );
-    assert_eq!(three_of(&named, 1), [window, skew, 256]);
-    assert_eq!(three_of(&named, 2), [window, skew + 16, 256]);
-    assert_eq!(three_of(&named, 3), [window, skew + 512, 64]);
-    assert_eq!(three_of(&named, 4), [null, 0, 0]);
-    assert_eq!(crate::draw::lists::shown_at(&named, 1), None);
+    assert_eq!((named[1], named[2], named[4]), (null, null, null));
+    assert!(held);
     assert_eq!(staged, 2);
-    assert_eq!(three_of(&seconds, 1)[0], window);
-    assert_eq!(other.len(), 5);
-    assert!(other.iter().all(|&word| word & LISTED_BY_ADDRESS == 0));
-    assert_eq!(unfed.len(), 5 + 15);
-    assert_eq!(three_of(&unfed, 1)[1..], [0, 256]);
-    assert_eq!(three_of(&unfed, 2)[1..], [0, 256]);
-    assert_eq!(three_of(&unfed, 3)[1..], [0, whole]);
-    assert_eq!(three_of(&unfed, 4), [null, 0, 0]);
+    assert_eq!((other[0], other[3]), (named[0], named[3]));
+    assert!(other[1] != null && other[2] != null && other[1] != other[2]);
+    assert!(bound[0].is_some() && bound[1].is_some() && bound[0] != bound[1]);
+    assert_eq!(bound[2], zeros);
+    assert!(zeros.is_some() && tabled.is_some());
 }
 
 /// With the check on, a list made over a staged view that stands finds it

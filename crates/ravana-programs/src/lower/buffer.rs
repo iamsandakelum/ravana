@@ -612,10 +612,8 @@ impl<'a> Attempt<'a> {
     /// Lowers the buffer access `op`, whose memory fields are `memory`, as
     /// a load of `count` dwords from the rows of the constant buffer
     /// `source` names, at the byte the index in rows and offset `at` give,
-    /// each written under the guard: through the raw view and byte offset
-    /// the table's list gives a buffer it gives so
-    /// ([`Attempt::listed_dwords`]); else through its view, with constant
-    /// rows each row the dwords lie in read once.
+    /// each written under the guard; with constant rows each row the dwords
+    /// lie in is read once.
     ///
     /// # Errors
     ///
@@ -629,13 +627,9 @@ impl<'a> Attempt<'a> {
         count: u8,
     ) -> Result<(), &'static str> {
         let name = op.machine.name();
-        let resource = if self.listed_of(source) {
-            None
-        } else {
-            Some(self.resource(source, Need::Constant)?)
-        };
+        let resource = self.resource(source, Need::Constant)?;
         let mut byte = offset;
-        if let Some(bytes) = resource.as_ref().and_then(|resource| resource.offset) {
+        if let Some(bytes) = resource.offset {
             byte = Some(self.plus(byte, bytes));
         }
         if let Some(index) = index {
@@ -648,13 +642,6 @@ impl<'a> Attempt<'a> {
             return Err(name);
         };
         let guard = self.guard()?;
-        let Some(resource) = resource else {
-            let words = self.listed_dwords(source, byte, count).ok_or(name)?;
-            for (word, register) in words.into_iter().zip(u16::from(register)..) {
-                self.write_vgpr(op, Register::vector(register), word, guard);
-            }
-            return Ok(());
-        };
         if self.switches.optimisation.constant_rows() {
             let words = self.constant_dwords(resource.handle, byte, count);
             for (word, register) in words.into_iter().zip(u16::from(register)..) {

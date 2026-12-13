@@ -16,12 +16,11 @@
 //! is made again and the two compared. With `RAVANA_THIN_COSTS=1` it also
 //! keeps the place each list was made for, by the table's records, so the
 //! parts line can count lists made again for the same records at another
-//! place. With `RAVANA_LISTS_BY_ADDRESS=1`, an entry a program's
-//! translation reads through a raw view and byte offset carries
-//! `ravana_programs::emit::binding::LISTED_BY_ADDRESS` in its word and names
-//! three words after the table's, the view's slot, the buffer's byte in it
-//! and its bytes; such lists are kept apart from those of programs reading
-//! the same tables through views.
+//! place. With `RAVANA_LISTS_BY_ADDRESS`, on unless 0, an entry whose
+//! constant buffer a program's translation reads as a root constant view
+//! gets the null slot in the list, no view made for it, and such lists are
+//! kept apart from those of programs reading the same tables through
+//! views.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -30,7 +29,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ravana_core::switches::{Flag, Rule};
-use ravana_programs::emit::binding::LISTED_BY_ADDRESS;
 
 use super::scratch::{Piece, Scratch};
 use super::tables::{FreshKey, ReadyAt};
@@ -60,34 +58,16 @@ static BY_RECORDS: Flag = Flag::new("RAVANA_LISTS_BY_RECORDS", Rule::OnUnlessZer
 )]
 static BY_RECORDS_CHECK: Flag = Flag::new("RAVANA_LISTS_BY_RECORDS_CHECK", Rule::OnlyIfOne);
 
-/// Whether programs read the buffers their tables' lists give through a
-/// raw view and a byte offset: `RAVANA_LISTS_BY_ADDRESS`, only with 1.
-static BY_ADDRESS: Flag = Flag::new("RAVANA_LISTS_BY_ADDRESS", Rule::OnlyIfOne);
+/// Whether programs read the constant buffers their tables hold as root
+/// constant views bound at the constants' address:
+/// `RAVANA_LISTS_BY_ADDRESS`, on unless 0.
+static BY_ADDRESS: Flag = Flag::new("RAVANA_LISTS_BY_ADDRESS", Rule::OnUnlessZero);
 
-/// Whether programs are translated to read the buffers their tables'
-/// lists give through a raw view and a byte offset, as
-/// `RAVANA_LISTS_BY_ADDRESS` says, only with 1.
+/// Whether programs are translated to read the constant buffers their
+/// tables hold as root constant views, as `RAVANA_LISTS_BY_ADDRESS` says,
+/// on unless 0.
 pub fn by_address() -> bool {
     BY_ADDRESS.on()
-}
-
-/// The bytes the three words of an entry a program reads by address name
-/// where it keeps its own view: all of the view.
-pub const WHOLE: u32 = u32::MAX;
-
-/// The slot whose view the list `words` names for its entry at `place`: its
-/// word, or for an entry its program reads by address the slot of its own
-/// view the three words its word names hold, from the view's first byte to
-/// its end; none for an entry given memory or the null view with no bytes
-/// that way, and past the list.
-pub fn shown_at(words: &[u32], place: usize) -> Option<u32> {
-    let word = *words.get(place)?;
-    if word & LISTED_BY_ADDRESS == 0 {
-        return Some(word);
-    }
-    let at = place.checked_add(usize::try_from(word & !LISTED_BY_ADDRESS).ok()?)?;
-    let three = words.get(at..at.checked_add(3)?)?;
-    (three[2] == WHOLE).then_some(three[0])
 }
 
 #[cfg(test)]

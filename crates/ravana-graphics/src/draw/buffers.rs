@@ -132,9 +132,32 @@ pub fn root_view(
     copies.fill(address, length)
 }
 
+/// The card address the constants of `rows` bytes at title `address` a
+/// table's entry names bind at as a root constant view, and whether they
+/// lie there: in their copy, those bytes asked up to date, where the copy
+/// holds them all on 256 bytes and its buffer holds the 64 KiB a constant
+/// view may read from there; otherwise in a copy of those bytes on 256
+/// bytes filled at submission into scratch with 64 KiB past it, as a
+/// table's constant view filled is. None when no scratch can be had for a
+/// fill.
+pub fn table_constants(address: u64, rows: u64, copies: &mut dyn Copies) -> Option<(u64, bool)> {
+    let held = copies.locate(address).filter(|held| {
+        held.gpu.is_multiple_of(CONSTANT_ALIGNMENT)
+            && held.room >= ROOT_CBV_BYTES
+            && held.rest >= rows
+    });
+    if let Some(held) = held
+        && let Some((gpu, _)) = copies.find(address, rows)
+        && gpu == held.gpu
+    {
+        return Some((gpu, true));
+    }
+    copies.fill(address, rows).map(|gpu| (gpu, false))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Copies, Held, index_view, root_view, vertex_views};
+    use super::{Copies, Held, index_view, root_view, table_constants, vertex_views};
     use crate::list::state::{VERTEX_SLOTS, View};
 
     /// One copy of title memory from 0x1000 to 0x9000 at card address
@@ -251,5 +274,29 @@ mod tests {
             ]
         );
         assert_eq!(one.found.len(), 3);
+    }
+
+    /// A table's constants bind as a root constant view in place, over
+    /// their rows alone, where their copy holds them all on 256 bytes with
+    /// the 64 KiB a constant view may read in its buffer; otherwise a fill
+    /// of their rows, off 256 bytes, short of room or with no copy.
+    #[test]
+    fn binds_table_constants() {
+        let mut one = One::default();
+        assert_eq!(
+            table_constants(0x1000, 0x100, &mut one),
+            Some((0x7000_0000, true))
+        );
+        assert_eq!(one.found, [(0x1000, 0x100)]);
+        for address in [0x1100, 0x1010, 0xA000] {
+            assert_eq!(
+                table_constants(address, 0x100, &mut one),
+                Some((0x5000_0000, false))
+            );
+        }
+        assert_eq!(
+            one.filled,
+            [(0x1100, 0x100), (0x1010, 0x100), (0xA000, 0x100)]
+        );
     }
 }

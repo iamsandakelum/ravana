@@ -84,19 +84,16 @@ pub struct HostFacts {
     /// picked from the heap itself are read as before.
     pub table_lists: bool,
     /// Whether a constant buffer a table holds, read through the table's
-    /// list, is read through a raw view and a byte offset the list gives
-    /// for it: its list word, with
-    /// [`crate::emit::binding::LISTED_BY_ADDRESS`], names three dwords beside
-    /// it, a heap slot of a raw view, the constants' byte offset in that
-    /// view and their bytes, at least
-    /// [`crate::emit::binding::LISTED_CONSTANTS`], and every four dwords
-    /// read are one raw load at the offset plus their byte, sent past any
-    /// view's end where that byte lies at or past the bytes, with no test
-    /// where the byte is known to lie in the first
-    /// [`crate::emit::binding::LISTED_CONSTANTS`]. Only an entry whose
-    /// bindings all declare a constant buffer and whose every read through
-    /// its list is such a load is read so; the program names them to the
-    /// host ([`crate::lower::LowerOutput::listed`]). Never with raw twins.
+    /// list, is read as a root constant view the host binds at the
+    /// constants' address rather than through a view the list names: the
+    /// `k`-th such entry at register
+    /// [`crate::emit::binding::TABLE_CBVS`] plus `k`, its reads the rows
+    /// any constant view's are. Only an entry whose bindings all declare a
+    /// constant buffer and that every read through its list reads as
+    /// constants is read so, the first
+    /// [`crate::emit::binding::MOST_TABLE_CBVS`] of them; the program names
+    /// them to the host ([`crate::lower::LowerOutput::listed`]). Never with
+    /// raw twins.
     pub lists_by_address: bool,
     /// Whether the host is an AMD card, whose driver's compiler is given
     /// its own forms of some of the console's code, as the switches keep

@@ -123,11 +123,9 @@ impl Attempt<'_> {
 
     /// The `count` dwords a scalar buffer load whose memory fields are
     /// `memory` reads: from the constant table for a descriptor built
-    /// around the code; through the raw view and byte offset the table's
-    /// list gives a constant buffer it gives so
-    /// ([`Attempt::listed_dwords`]); else
-    /// through the descriptor's buffer, raw where the buffer used is a view
-    /// for reading or writing, else a constant buffer.
+    /// around the code; else through the descriptor's buffer, raw where
+    /// the buffer used is a view for reading or writing, else a constant
+    /// buffer.
     ///
     /// # Errors
     ///
@@ -149,12 +147,6 @@ impl Attempt<'_> {
             return self.table_dwords(byte, count);
         }
         let kind = self.used(source).map(|binding| binding.kind);
-        if kind == Some(ResourceKind::Cbv) && self.listed_of(source) {
-            let byte = self.scalar_offsets(op, memory, None)?;
-            if let Some(words) = self.listed_dwords(source, byte, count) {
-                return Ok(words);
-            }
-        }
         if let Source::Loaded { load, first } = source
             && kind.is_none()
             && self.heap_loaded(*load)

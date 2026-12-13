@@ -6,7 +6,13 @@
 //! copy must read zeros, but for Ravana's own slots (the strides tables,
 //! the memory directory and the faults), which stay root views, as all do
 //! with `RAVANA_ROOT_SRV_DIRECT` set. A pixel program's ordered views come
-//! as one table of the view heap from `u0` of each of their spaces. Its
+//! as one table of the view heap from `u0` of each of their spaces. The
+//! constant buffers a program reads from its tables' entries as root
+//! constant views, at their registers from `TABLE_CBVS` of space 1, come
+//! after every stage's other parameters: root CBVs while the signature
+//! keeps room in its 64 dwords for one table more for each stage still to
+//! place, the rest of a stage's in one table of constant views, counted.
+//! Its
 //! immediate samplers are static samplers of space 0 at their slots, an
 //! anisotropic filter with a point mip filter blending two levels where the
 //! card cannot. Both heaps are directly indexed, and graphics root
@@ -17,7 +23,7 @@ use std::ffi::c_void;
 
 use ravana_core::switches::Text;
 use ravana_programs::emit::binding::{
-    DIRECTORY_SLOT, FAULTS_SLOT, LISTS_SLOT, OrderedTable, ROOT_SPACE, STRIDES_SLOT,
+    DIRECTORY_SLOT, FAULTS_SLOT, LISTS_SLOT, OrderedTable, ROOT_SPACE, STRIDES_SLOT, TABLE_CBVS,
     TABLE_STRIDES_SLOT, USER_SPACE,
 };
 use ravana_programs::emit::program::Finished;
@@ -27,8 +33,8 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_COMPARISON_FUNC,
     D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
-    D3D12_DESCRIPTOR_RANGE_TYPE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-    D3D12_DESCRIPTOR_RANGE1, D3D12_FILTER, D3D12_ROOT_CONSTANTS,
+    D3D12_DESCRIPTOR_RANGE_TYPE, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+    D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_DESCRIPTOR_RANGE1, D3D12_FILTER, D3D12_ROOT_CONSTANTS,
     D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE, D3D12_ROOT_DESCRIPTOR_TABLE1, D3D12_ROOT_DESCRIPTOR1,
     D3D12_ROOT_PARAMETER_TYPE, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
     D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
@@ -49,6 +55,13 @@ static DIRECT: Text = Text::new("RAVANA_ROOT_SRV_DIRECT");
 
 /// Ravana's own root SRV slots, which stay root views.
 const OWN_SRVS: [u32; 4] = [STRIDES_SLOT, TABLE_STRIDES_SLOT, DIRECTORY_SLOT, LISTS_SLOT];
+
+/// The dwords a root signature holds at the most.
+const MOST_DWORDS: u32 = 64;
+
+/// The table constant buffers laid out in tables of constant views for want
+/// of room in their signatures, counted once per layout.
+static TABLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Which stages see a parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +128,17 @@ pub enum Parameter {
         /// The stage seeing it.
         visibility: Visibility,
     },
+    /// A table of `count` constant views of a stage's tables' constant
+    /// buffers, from register `first` of space 1, which its signature had no
+    /// room to make root views of.
+    Constants {
+        /// The first register.
+        first: u32,
+        /// How many.
+        count: u32,
+        /// The stage seeing them.
+        visibility: Visibility,
+    },
     /// A table of the view heap from `u0` of each ordered table's space.
     Ordered {
         /// The tables' spaces.
@@ -133,6 +157,20 @@ pub struct RootView {
     pub parameter: u32,
     /// Whether it is a table of one view rather than a root view.
     pub tabled: bool,
+}
+
+/// Where a constant buffer a stage reads from its tables' entry as a root
+/// constant view went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableCbv {
+    /// The table's root slot and the entry's number in it.
+    pub entry: (u8, u32),
+    /// The host's root parameter.
+    pub parameter: u32,
+    /// Its place among the views of its stage's table of constant views,
+    /// where the signature had no room for a root view of it; none for a
+    /// root view.
+    pub tabled: Option<u32>,
 }
 
 /// Where one stage's bindings went.
@@ -154,6 +192,9 @@ pub struct StageRoots {
     pub copies: Vec<RootView>,
     /// The parameter of the ordered views' table.
     pub ordered: Option<u32>,
+    /// The constant buffers of its tables' entries it reads as root
+    /// constant views (`ravana_programs::emit::binding::TABLE_CBVS`).
+    pub table_cbvs: Vec<TableCbv>,
 }
 
 /// A static sampler and the stage seeing it.
@@ -213,7 +254,7 @@ pub fn layout(
                 visibility,
             });
         }
-        for &slot in &finished.root_cbvs {
+        for &slot in finished.root_cbvs.iter().filter(|&&slot| slot < TABLE_CBVS) {
             stage.cbvs.push(RootView {
                 slot,
                 parameter: next(&parameters),
@@ -278,12 +319,107 @@ pub fn layout(
         );
         roots.push(stage);
     }
+    place_table_cbvs(stages, &mut parameters, &mut roots);
     Layout {
         parameters,
         samplers,
         stages: roots,
         graphics,
     }
+}
+
+/// The dwords `parameter` takes of a root signature.
+const fn dwords(parameter: &Parameter) -> u32 {
+    match parameter {
+        Parameter::UserData { dwords, .. } => *dwords,
+        Parameter::Root { .. } => 2,
+        Parameter::OneView { .. } | Parameter::Constants { .. } | Parameter::Ordered { .. } => 1,
+    }
+}
+
+/// Puts after `parameters` the constant buffers each of `stages` reads from
+/// its tables' entries as root constant views, at its registers from
+/// [`TABLE_CBVS`] on, each kept in its stage's place of `roots`: root CBVs
+/// in register order while the signature keeps room for one table more for
+/// each stage still to place, the rest of a stage's in one table of
+/// consecutive constant views, counted.
+fn place_table_cbvs(
+    stages: &[(Visibility, &HostProgram)],
+    parameters: &mut Vec<Parameter>,
+    roots: &mut [StageRoots],
+) {
+    let entries: Vec<Vec<(u32, (u8, u32))>> = stages
+        .iter()
+        .map(|&(_, program)| {
+            program
+                .finished
+                .root_cbvs
+                .iter()
+                .filter(|&&register| register >= TABLE_CBVS)
+                .filter_map(|&register| {
+                    let place = usize::try_from(register - TABLE_CBVS).ok()?;
+                    Some((register, *program.listed.get(place)?))
+                })
+                .collect()
+        })
+        .collect();
+    let mut used: u32 = parameters.iter().map(dwords).sum();
+    let mut tabled = 0;
+    for (at, ((&(visibility, _), stage), wanted)) in
+        stages.iter().zip(roots).zip(&entries).enumerate()
+    {
+        let owing = entries[at + 1..]
+            .iter()
+            .filter(|later| !later.is_empty())
+            .count();
+        let owing = u32::try_from(owing).unwrap_or(u32::MAX);
+        let count = u32::try_from(wanted.len()).unwrap_or(u32::MAX);
+        let mut rooted = count;
+        while rooted > 0 && used + 2 * rooted + u32::from(rooted < count) + owing > MOST_DWORDS {
+            rooted -= 1;
+        }
+        for (place, &(register, entry)) in (0..).zip(wanted) {
+            if place < rooted {
+                stage.table_cbvs.push(TableCbv {
+                    entry,
+                    parameter: next(parameters),
+                    tabled: None,
+                });
+                parameters.push(Parameter::Root {
+                    kind: ViewKind::Cbv,
+                    slot: register,
+                    visibility,
+                });
+            }
+        }
+        used += 2 * rooted;
+        if rooted < count {
+            let parameter = next(parameters);
+            for (place, &(_, entry)) in (0..).zip(&wanted[usize::try_from(rooted).unwrap_or(0)..]) {
+                stage.table_cbvs.push(TableCbv {
+                    entry,
+                    parameter,
+                    tabled: Some(place),
+                });
+            }
+            parameters.push(Parameter::Constants {
+                first: TABLE_CBVS + rooted,
+                count: count - rooted,
+                visibility,
+            });
+            used += 1;
+            tabled += u64::from(count - rooted);
+        }
+    }
+    if tabled > 0 {
+        TABLED.fetch_add(tabled, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The table constant buffers laid out in tables of constant views for want
+/// of room in their signatures so far.
+pub fn tabled_cbvs() -> u64 {
+    TABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The root views of the host top levels `finished` traces and of the
@@ -348,6 +484,14 @@ fn ranges(parameter: &Parameter) -> Vec<D3D12_DESCRIPTOR_RANGE1> {
             };
             vec![range(kind, 1, *slot, ROOT_SPACE)]
         }
+        Parameter::Constants { first, count, .. } => {
+            vec![range(
+                D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                *count,
+                *first,
+                ROOT_SPACE,
+            )]
+        }
         Parameter::Ordered { spaces, .. } => spaces
             .iter()
             .map(|&space| range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, u32::MAX, 0, space))
@@ -395,7 +539,9 @@ fn described(parameter: &Parameter, ranges: &[D3D12_DESCRIPTOR_RANGE1]) -> D3D12
             },
             *visibility,
         ),
-        Parameter::OneView { visibility, .. } | Parameter::Ordered { visibility, .. } => (
+        Parameter::OneView { visibility, .. }
+        | Parameter::Constants { visibility, .. }
+        | Parameter::Ordered { visibility, .. } => (
             D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             table(),
             *visibility,
@@ -447,6 +593,11 @@ fn bytes(blob: &ID3DBlob) -> Vec<u8> {
 }
 
 impl Layout {
+    /// The dwords its parameters take of a root signature's 64.
+    pub fn dwords(&self) -> u32 {
+        self.parameters.iter().map(dwords).sum()
+    }
+
     /// Whether it holds static samplers.
     pub fn has_samplers(&self) -> bool {
         !self.samplers.is_empty()
@@ -512,7 +663,9 @@ mod tests {
     use ravana_programs::emit::samplers::StaticSampler;
     use ravana_programs::emit::translate::HostProgram;
 
-    use super::{Layout, Parameter, RootView, ViewKind, Visibility, layout};
+    use ravana_programs::emit::binding::TABLE_CBVS;
+
+    use super::{Layout, Parameter, RootView, TableCbv, ViewKind, Visibility, layout};
 
     /// A program reading `user` dwords of user data and the root views
     /// given, with `samplers` immediate samplers.
@@ -542,6 +695,92 @@ mod tests {
             lift: None,
             listed: Vec::new(),
         }
+    }
+
+    /// The constant buffers a program reads from its tables' entries as
+    /// root constant views come after every stage's other parameters, at
+    /// their registers, each standing for its entry: root CBVs while the
+    /// signature keeps a dword for each later stage's table, the rest of a
+    /// stage's in one table of constant views from the first left over.
+    #[test]
+    fn lays_table_constants_out_as_root_views_while_they_fit() {
+        let registers = [TABLE_CBVS, 2, TABLE_CBVS + 1];
+        let mut roomy = program(8, [&registers, &[], &[]], 0);
+        roomy.listed = vec![(2, 0), (3, 1)];
+        let mut pixel = program(49, [&[TABLE_CBVS], &[], &[]], 0);
+        pixel.listed = vec![(4, 2)];
+        let laid = layout(
+            &[(Visibility::Vertex, &roomy), (Visibility::Pixel, &pixel)],
+            true,
+            false,
+            false,
+        );
+        let root = |slot: u32, visibility: Visibility| Parameter::Root {
+            kind: ViewKind::Cbv,
+            slot,
+            visibility,
+        };
+        assert_eq!(
+            laid.parameters[2..],
+            [
+                Parameter::UserData {
+                    dwords: 49,
+                    visibility: Visibility::Pixel,
+                },
+                root(TABLE_CBVS, Visibility::Vertex),
+                root(TABLE_CBVS + 1, Visibility::Vertex),
+                Parameter::Constants {
+                    first: TABLE_CBVS,
+                    count: 1,
+                    visibility: Visibility::Pixel,
+                },
+            ]
+        );
+        assert_eq!(
+            laid.stages[0].cbvs,
+            [RootView {
+                slot: 2,
+                parameter: 1,
+                tabled: false,
+            }]
+        );
+        let entry = |entry: (u8, u32), parameter: u32, tabled: Option<u32>| TableCbv {
+            entry,
+            parameter,
+            tabled,
+        };
+        assert_eq!(
+            laid.stages[0].table_cbvs,
+            [entry((2, 0), 3, None), entry((3, 1), 4, None)]
+        );
+        assert_eq!(laid.stages[1].table_cbvs, [entry((4, 2), 5, Some(0))]);
+        assert_eq!(laid.dwords(), 64);
+        assert!(laid.serialize().is_ok());
+        let mut crowded = program(
+            60,
+            [&[TABLE_CBVS, TABLE_CBVS + 1, TABLE_CBVS + 2], &[], &[]],
+            0,
+        );
+        crowded.listed = vec![(2, 0), (2, 1), (5, 0)];
+        let laid = layout(&[(Visibility::All, &crowded)], false, false, false);
+        assert_eq!(
+            laid.stages[0].table_cbvs,
+            [
+                entry((2, 0), 1, None),
+                entry((2, 1), 2, Some(0)),
+                entry((5, 0), 2, Some(1)),
+            ]
+        );
+        assert_eq!(
+            laid.parameters[2],
+            Parameter::Constants {
+                first: TABLE_CBVS + 1,
+                count: 2,
+                visibility: Visibility::All,
+            }
+        );
+        assert_eq!(laid.dwords(), 63);
+        assert!(laid.serialize().is_ok());
     }
 
     /// Stage by stage: user data, root CBVs, SRVs as one-view tables but

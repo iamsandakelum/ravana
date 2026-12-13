@@ -1136,6 +1136,21 @@ pub(super) fn lanes_ran_listed(
     lanes_ran_all(gpu, output, user_data, (lanes, blocks), bound)
 }
 
+/// As [`lanes_ran_in_heap`], with the root views `extras` and no heap.
+pub(super) fn lanes_ran_rooted(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    (lanes, blocks): (&[[u32; 4]], usize),
+    extras: &[Extra<'_>],
+) -> Vec<Vec<u32>> {
+    let bound = Bound {
+        extras,
+        ..Bound::default()
+    };
+    lanes_ran_all(gpu, output, user_data, (lanes, blocks), bound)
+}
+
 /// As [`lanes_ran_in_heap`], with the host's stride table of `strides`.
 pub(super) fn lanes_ran_with_strides(
     gpu: &mut Gpu,

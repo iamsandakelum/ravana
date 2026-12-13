@@ -15,7 +15,10 @@
 //! reading two tables of its material's own where they lie for good, as
 //! the game binds them again, and a third filled anew whose one entry is a
 //! view the title makes anew at the call, as the game makes the views of
-//! its per-draw memory anew each frame. Both run
+//! its per-draw memory anew each frame. With `RAVANA_LISTS_BY_ADDRESS=1`
+//! the program reads its first and third tables' constant buffers as root
+//! constant views, bound at their constants' address at each call, rather
+//! than through views its lists name. Both run
 //! draws too, direct and indirect, into one render target, their pixel
 //! program bound as the dispatches' program is, and the indirect draws
 //! again beside threads streaming through memory of their own, as the
@@ -40,7 +43,7 @@ use windows::core::Interface;
 
 use super::binds::{
     Named, PIECE, RECORDS, RING, Scene, Span, Ways, buffer_description, fill, heap_at, materials,
-    object_at, pipeline, raw_words, ring_heap, scene_shaped, view_heap, write_material,
+    object_at, pipeline_with, raw_words, ring_heap, scene_shaped, view_heap, write_material,
 };
 use crate::descriptor::copy::simple;
 use crate::descriptor::heap::DescriptorHeap;
@@ -109,6 +112,19 @@ const TARGET_ADDRESS: u64 = 0x7731_0000_0000;
 /// under the dispatches' root signature.
 const PAINT: &str = r#"
 #define BENCH_ROOT "RootConstants(num32BitConstants=8, b0), CBV(b1), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0))"
+[RootSignature(BENCH_ROOT)]
+float4 corner(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+[RootSignature(BENCH_ROOT)]
+float4 paint() : SV_Target { return float4(0, 1, 0, 1); }
+"#;
+
+/// [`PAINT`] under the rooted bench program's root signature, two root
+/// constant views more.
+const PAINT_ROOTED: &str = r#"
+#define BENCH_ROOT "RootConstants(num32BitConstants=8, b0), CBV(b1), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), CBV(b128, space=1), CBV(b129, space=1)"
 [RootSignature(BENCH_ROOT)]
 float4 corner(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -703,16 +719,24 @@ fn game_scene(slots: u32) -> Scene {
 }
 
 /// The bench's compute pipeline on `host`, its three tables read through
-/// lists.
+/// lists, their constant buffers as root constant views with
+/// `RAVANA_LISTS_BY_ADDRESS=1`.
 fn pipeline_of(host: &crate::host::Host) -> HostPipeline {
-    pipeline(host, [true; 3], true)
+    pipeline_with(host, [true; 3], true, crate::draw::lists::by_address())
 }
 
 /// A graphics pipeline on `host` drawing [`PAINT`] into a target of
-/// eight-bit RGBA, its pixel stage bound as `made`'s one stage is.
+/// eight-bit RGBA, its pixel stage bound as `made`'s one stage is, with
+/// [`PAINT_ROOTED`]'s two root constant views more where that stage reads
+/// its tables' constant buffers so.
 fn painter(host: &crate::host::Host, made: HostPipeline) -> HostPipeline {
-    let vertex = ravana_d3d::compile_hlsl(PAINT, "corner", "vs_5_1").unwrap();
-    let pixel = ravana_d3d::compile_hlsl(PAINT, "paint", "ps_5_1").unwrap();
+    let rooted = made
+        .stages
+        .first()
+        .is_some_and(|stage| !stage.roots.table_cbvs.is_empty());
+    let source = if rooted { PAINT_ROOTED } else { PAINT };
+    let vertex = ravana_d3d::compile_hlsl(source, "corner", "vs_5_1").unwrap();
+    let pixel = ravana_d3d::compile_hlsl(source, "paint", "ps_5_1").unwrap();
     let root: ID3D12RootSignature =
         unsafe { host.device().CreateRootSignature(0, &vertex) }.unwrap();
     let mut description = D3D12_GRAPHICS_PIPELINE_STATE_DESC {

@@ -13,8 +13,7 @@ use super::slots::HeapSlot;
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::{self, Binary, Cast, Predicate};
 use crate::emit::binding::{
-    HostWord, LISTED_BY_ADDRESS, LISTED_CONSTANTS, LISTED_PAST, LISTS_SLOT, REPORT_BYTES, REPORTS,
-    report_slot,
+    HostWord, LISTS_SLOT, MOST_TABLE_CBVS, REPORT_BYTES, REPORTS, TABLE_CBVS, report_slot,
 };
 use crate::emit::program::HeapAccess;
 use crate::front::ir::{Def, Op, Site, Value};
@@ -240,7 +239,9 @@ impl<'a> Attempt<'a> {
             .is_some_and(|parameter| parameter.kind == RootKind::ResourceHeap)
     }
 
-    /// The resource `source` gives an access needing `need`.
+    /// The resource `source` gives an access needing `need`: a constant
+    /// buffer a table's entry holds that is read as a root constant view
+    /// through that view ([`Attempt::listed_view`]).
     ///
     /// # Errors
     ///
@@ -254,6 +255,14 @@ impl<'a> Attempt<'a> {
         source: &'a Source,
         need: Need,
     ) -> Result<Resource, &'static str> {
+        if need == Need::Constant
+            && let Some(handle) = self.listed_view(source)
+        {
+            return Ok(Resource {
+                handle,
+                offset: None,
+            });
+        }
         match source {
             Source::Built { address, .. } => self.root_view(address, need),
             Source::Constant(_) => Err(CONSTANT_RESOURCE),
@@ -974,40 +983,28 @@ impl<'a> Attempt<'a> {
     /// of the lists the host binds at root SRV [`LISTS_SLOT`] at the
     /// table's place, as its [`HostWord::TableList`] word gives it in steps
     /// of 32, plus the descriptor's.
-    pub(super) fn list_word(&mut self, entry: (u8, u32)) -> dxil::Value {
-        let place = self.list_place(entry);
-        self.lists_dwords(place, 1)[0]
-    }
-
-    /// The place among the lists' dwords of the word of the entry at byte
-    /// `byte` of the table of root parameter slot `slot`, as
-    /// [`Attempt::list_word`] reads it, in the current block.
-    fn list_place(&mut self, (slot, byte): (u8, u32)) -> dxil::Value {
+    pub(super) fn list_word(&mut self, (slot, byte): (u8, u32)) -> dxil::Value {
         let start = self.host_word(HostWord::TableList, u32::from(slot), 0);
         let skip = self.int(byte);
         let byte = self.binary(Binary::Add, start, skip);
         let shift = self.int(VIEW_SHIFT);
-        self.binary(Binary::LShr, byte, shift)
-    }
-
-    /// The `count` dwords of the lists from place `place` on, in the
-    /// current block.
-    fn lists_dwords(&mut self, place: dxil::Value, count: u8) -> Vec<dxil::Value> {
+        let place = self.binary(Binary::LShr, byte, shift);
         let four = self.int(4);
         let byte = self.binary(Binary::Mul, place, four);
         let lists = self.out.root_srv(LISTS_SLOT);
         let undefined = self.out.module.undef(self.out.types.int);
-        self.load_raw(lists, [byte, undefined], count)
+        self.load_raw(lists, [byte, undefined], 1)[0]
     }
 
-    /// The table slot and byte of the constant buffer the descriptor
-    /// `source` names, where it may be read through a raw view and byte
-    /// offset its table's list gives ([`HostFacts::lists_by_address`]): a
-    /// descriptor loaded from a table at a place the program names
+    /// The table slot and number of the constant buffer the descriptor
+    /// `source` names, where it is read as a root constant view the host
+    /// binds at the constants' address ([`HostFacts::lists_by_address`]):
+    /// a descriptor loaded from a table at a place the program names
     /// outright, read through the table's list, every binding at the entry
-    /// a constant buffer, and the entry not one an attempt before read as a
-    /// view too. None for any other: buffers read raw or as structures keep
-    /// their views, which the host finds by their records.
+    /// a constant buffer, the entry not one an attempt before read as a
+    /// view too, and one of the first [`MOST_TABLE_CBVS`] the program reads
+    /// so. None for any other: buffers read raw or as structures keep their
+    /// views, which the host finds by their records.
     fn listed_by_address(&self, source: &Source) -> Option<(u8, u32)> {
         if !self.host.lists_by_address || self.host.raw_twins != 0 {
             return None;
@@ -1016,9 +1013,12 @@ impl<'a> Attempt<'a> {
             return None;
         };
         let (slot, byte) = self.listed_load(load, first)?;
+        let entry = (slot, byte >> VIEW_SHIFT);
         let declared = self.declared_all((slot, byte), ResourceKind::Cbv);
-        let excluded = self.listed.excluded.contains(&(slot, byte >> VIEW_SHIFT));
-        (declared && !excluded).then_some((slot, byte))
+        let excluded = self.listed.excluded.contains(&entry);
+        let room = self.listed.given.contains(&entry)
+            || self.listed.given.len() < usize::try_from(MOST_TABLE_CBVS).unwrap_or(0);
+        (declared && !excluded && room).then_some(entry)
     }
 
     /// The table slot and byte of the entry the descriptor load at `load`
@@ -1030,16 +1030,10 @@ impl<'a> Attempt<'a> {
         self.listed_entry((kind, place), address, first, false)
     }
 
-    /// Whether the constant buffer the descriptor `source` names may be
-    /// read through a raw view and byte offset its list gives
-    /// ([`Attempt::listed_by_address`]).
-    pub(super) fn listed_of(&self, source: &Source) -> bool {
-        self.listed_by_address(source).is_some()
-    }
-
     /// Notes the entry the descriptor load at `load` reads from its dword
     /// `first` through its table's list read as a view, so the attempt
-    /// reads it as one everywhere where it was read by address too.
+    /// reads it as one everywhere where it was read as a root constant view
+    /// too.
     fn note_listed_view(&mut self, load: Site, first: u32) {
         if !self.host.lists_by_address {
             return;
@@ -1049,87 +1043,23 @@ impl<'a> Attempt<'a> {
         }
     }
 
-    /// The `count` dwords from `byte` on of the constant buffer the
-    /// descriptor `source` names where it is read through a raw view and
-    /// byte offset its list gives ([`Attempt::listed_by_address`]): a raw
-    /// load at the offset plus the byte of each four dwords, or each dword
-    /// without wide loads, sent past the view's end where that byte is at
-    /// or past the constants' bytes, as a constant view's rows past its end
-    /// read zeros; with no test where the byte is known to lie in the first
-    /// [`LISTED_CONSTANTS`], which every constant buffer the host gives
-    /// holds. The entry noted read so. None for any other descriptor.
-    pub(super) fn listed_dwords(
-        &mut self,
-        source: &Source,
-        byte: dxil::Value,
-        count: u8,
-    ) -> Option<Vec<dxil::Value>> {
-        let (slot, place) = self.listed_by_address(source)?;
-        self.listed.given.insert((slot, place >> VIEW_SHIFT));
-        let [handle, offset, bytes] = self.listed_values((slot, place));
-        let known = self
-            .out
-            .module
-            .int_value(byte)
-            .and_then(|value| u32::try_from(value & 0xFFFF_FFFF).ok());
-        let step: u8 = if self.switches.optimisation.wide_loads() {
-            4
-        } else {
-            1
-        };
-        let undefined = self.out.module.undef(self.out.types.int);
-        let mut words = Vec::with_capacity(usize::from(count));
-        let mut first = 0;
-        while first < count {
-            let taken = step.min(count - first);
-            let skip = 4 * u32::from(first);
-            let ahead = self.int(skip);
-            let from = self.binary(Binary::Add, byte, ahead);
-            let mut at = self.binary(Binary::Add, offset, from);
-            let held = known.is_some_and(|known| known.saturating_add(skip) < LISTED_CONSTANTS);
-            if !held {
-                let inside = self.compare(Predicate::ULt, from, bytes);
-                let past = self.int(LISTED_PAST);
-                at = self.select(inside, at, past);
-            }
-            words.extend(self.load_raw(handle, [at, undefined], taken));
-            first += taken;
-        }
-        Some(words)
-    }
-
-    /// The handle of the raw view, the byte offset and the bytes the list
-    /// gives the entry at byte `byte` of the table of root parameter slot
-    /// `slot`: the three dwords the list's word names beside it, made once
-    /// in the entry block, the view's slot clamped at the null slot.
-    fn listed_values(&mut self, (slot, byte): (u8, u32)) -> [dxil::Value; 3] {
-        if let Some(&made) = self.listed.entries.get(&(slot, byte)) {
-            return made;
-        }
-        let entry = self.out.entry;
-        let current = std::mem::replace(&mut self.current, entry);
-        let place = self.list_place((slot, byte));
-        let word = self.lists_dwords(place, 1)[0];
-        let reach = self.masked(word, !LISTED_BY_ADDRESS);
-        let beside = self.binary(Binary::Add, place, reach);
-        let given = self.lists_dwords(beside, 3);
-        let mut index = given[0];
-        if self.host.null_slot != 0 {
-            let null = self.int(self.host.null_slot);
-            let inside = self.compare(Predicate::ULt, index, null);
-            index = self.select(inside, index, null);
-        }
-        let access = HeapAccess {
-            sampler: false,
-            non_uniform: false,
-            properties: Self::described(Need::Raw { unordered: false }),
-            bounded: true,
-        };
-        let handle = self.out.heap(entry, index, access);
-        self.current = current;
-        let made = [handle, given[1], given[2]];
-        self.listed.entries.insert((slot, byte), made);
-        made
+    /// The handle of the root constant view of the table entry the
+    /// descriptor `source` names, where it is read as one
+    /// ([`Attempt::listed_by_address`]): the `k`-th such entry the program
+    /// reads, by first read, at register [`TABLE_CBVS`] plus `k`, the entry
+    /// noted read so. None for any other descriptor.
+    fn listed_view(&mut self, source: &Source) -> Option<dxil::Value> {
+        let entry = self.listed_by_address(source)?;
+        let given = &mut self.listed.given;
+        let place = given
+            .iter()
+            .position(|&named| named == entry)
+            .unwrap_or_else(|| {
+                given.push(entry);
+                given.len() - 1
+            });
+        let register = TABLE_CBVS + u32::try_from(place).ok()?;
+        Some(self.out.root_cbv(register))
     }
 
     /// Whether every binding the program declares at the descriptor at byte

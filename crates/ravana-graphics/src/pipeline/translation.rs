@@ -367,6 +367,21 @@ impl Translator {
         &self.options
     }
 
+    /// What the translation of the program whose short hash is `short` is
+    /// told: what every translation is, but that a program a built-in
+    /// replacement is written for reads its tables' constant buffers
+    /// through views, as the replacements were written against, and as
+    /// `ravana warm` translates it.
+    fn options_of(&self, short: &str) -> Options {
+        let mut options = self.options;
+        if options.host.lists_by_address
+            && ravana_programs::replace::built_in_for(&self.options.host, short)
+        {
+            options.host.lists_by_address = false;
+        }
+        options
+    }
+
     /// The fingerprint of its translations.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
@@ -381,7 +396,8 @@ impl Translator {
     /// Returns why the container is refused, kept or found now.
     pub fn translate(&self, stage: &str, short: &str, data: &[u8]) -> Translated {
         let lift = lift_mode();
-        let (made, kept) = self.made_with(data, &self.options, lift);
+        let options = self.options_of(short);
+        let (made, kept) = self.made_with(data, &options, lift);
         if let Ok(program) = &made {
             tell_lift(short, program.lift.as_ref());
         }
@@ -422,7 +438,7 @@ impl Translator {
         if form.quad.is_some() && super::replace::replaced(stage, short, &self.options.host) {
             return Err(Arc::from(REPLACED_UNMASKED));
         }
-        let mut options = self.options;
+        let mut options = self.options_of(short);
         options.switches.quad_mask = form.quad;
         options.switches.colour_exports = form.exports;
         let (made, kept) = self.made_with(data, &options, lift_mode());
