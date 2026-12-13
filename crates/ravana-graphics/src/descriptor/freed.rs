@@ -14,9 +14,12 @@
 //! begun since its free and the card has finished every submission given a
 //! value by then, those published to be sent and not yet signalled among
 //! them; its card side shows what it showed until then and is made null
-//! just before. Past 65,536 slots waiting the oldest go back early, counted
-//! and said once, as the pool keeps no count and hands out nothing once
-//! empty. A line a second tells the slots held back and given back.
+//! just before. Slots go back at each free and at each frame's first
+//! graphics draw (`crate::draw::bake`), not at each submission, as giving
+//! one back makes its card side and lets its texture go. Past 65,536 slots
+//! waiting the oldest go back early, counted and said once, as the pool
+//! keeps no count and hands out nothing once empty. A line a second tells
+//! the slots held back and given back.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
