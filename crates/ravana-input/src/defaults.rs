@@ -141,11 +141,16 @@ const WHEEL: &[(&str, &[&str])] = &[
     ("ignore", &["Mouse1", "Mouse2"]),
 ];
 
-/// The phone.
+/// The phone, over the keys of the situation beneath: Backspace goes
+/// back, Delete takes its extra option, and the arrows and the wheel move
+/// through its lists. It takes no key the situation beneath presses
+/// another button with, so a key a prompt shows there presses the same
+/// button with the phone up, in its camera too: the key that presses A
+/// beneath selects, and the mouse buttons fire and aim as beneath.
 const PHONE: &[(&str, &[&str])] = &[
-    ("select", &["Enter", "Mouse1"]),
-    ("back", &["Backspace", "Esc", "Mouse2"]),
-    ("option", &["Space", "Mouse3"]),
+    ("select", &[]),
+    ("back", &["Backspace"]),
+    ("option", &[]),
     ("extra", &["Delete"]),
     ("up", &["Up", "WheelUp"]),
     ("down", &["Down", "WheelDown"]),

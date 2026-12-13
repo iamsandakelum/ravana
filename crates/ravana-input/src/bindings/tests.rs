@@ -127,22 +127,27 @@ fn complete_under(layout: Layout) {
     }
 }
 
-/// The series' PC keys on foot: a tap where the button means something
-/// else held, a hold where it means something else tapped, the button
-/// itself where the key has all its meanings.
+/// The series' PC keys on foot: the button itself where the key has all
+/// its meanings or the tap's, so a key held holds the button as the pad
+/// does, a hold where it has the hold's alone and the button means
+/// something else tapped. With `RAVANA_TAP_KEYS_HOLD=0` a key with the
+/// tap's meaning alone taps where the button means something else held.
 #[test]
 fn on_foot_outputs() {
     let table = built("");
     let on_foot = |name| table.output(Layer::OnFoot, key(name));
-    assert_eq!(on_foot("Q"), Some(Output::Tap(Control::RightShoulder)));
-    assert_eq!(on_foot("LCtrl"), Some(Output::Tap(Control::LeftStickPress)));
+    assert_eq!(on_foot("Q"), Some(Output::Button(Control::RightShoulder)));
+    assert_eq!(
+        on_foot("LCtrl"),
+        Some(Output::Button(Control::LeftStickPress))
+    );
     assert_eq!(
         on_foot("X"),
         Some(Output::HoldOnly(Control::LeftStickPress))
     );
     assert_eq!(on_foot("Tab"), Some(Output::Button(Control::LeftShoulder)));
     assert_eq!(on_foot("LAlt"), Some(Output::HoldOnly(Control::Right)));
-    assert_eq!(on_foot("G"), Some(Output::Tap(Control::Right)));
+    assert_eq!(on_foot("G"), Some(Output::Button(Control::Right)));
     assert_eq!(on_foot("Right"), Some(Output::Button(Control::Right)));
     assert_eq!(
         on_foot("Mouse2"),
@@ -154,10 +159,26 @@ fn on_foot_outputs() {
     );
     assert_eq!(on_foot("C"), Some(Output::Button(Control::RightStickPress)));
     assert_eq!(on_foot("W"), Some(Output::Axis(Control::LeftStickUp)));
-    assert_eq!(on_foot("Mouse3"), Some(Output::Tap(Control::Up)));
+    assert_eq!(on_foot("Mouse3"), Some(Output::Button(Control::Up)));
     assert_eq!(on_foot("M"), Some(Output::Button(Control::Menu)));
     assert_eq!(on_foot("Esc"), Some(Output::Button(Control::Menu)));
     assert_eq!(on_foot("H"), None);
+    super::TAPS_TESTED.set(true);
+    let tapped = built("");
+    super::TAPS_TESTED.set(false);
+    let tapping = |name| tapped.output(Layer::OnFoot, key(name));
+    assert_eq!(tapping("Q"), Some(Output::Tap(Control::RightShoulder)));
+    assert_eq!(tapping("LCtrl"), Some(Output::Tap(Control::LeftStickPress)));
+    assert_eq!(tapping("G"), Some(Output::Tap(Control::Right)));
+    assert_eq!(tapping("Mouse3"), Some(Output::Tap(Control::Up)));
+    assert_eq!(
+        tapped.output(Layer::Aiming, key("Q")),
+        Some(Output::Tap(Control::RightShoulder))
+    );
+    assert_eq!(
+        tapped.output(Layer::Driving, key("H")),
+        Some(Output::Tap(Control::X))
+    );
 }
 
 /// Driving, flying, a bicycle and a passenger seat, as the defaults say.
@@ -167,7 +188,7 @@ fn vehicle_outputs() {
     let driving = |name| table.output(Layer::Driving, key(name));
     assert_eq!(driving("W"), Some(Output::Button(Control::RightTrigger)));
     assert_eq!(driving("Space"), Some(Output::Button(Control::A)));
-    assert_eq!(driving("H"), Some(Output::Tap(Control::X)));
+    assert_eq!(driving("H"), Some(Output::Button(Control::X)));
     assert_eq!(driving("X"), Some(Output::Button(Control::X)));
     assert_eq!(driving("Q"), Some(Output::HoldOnly(Control::Left)));
     assert_eq!(
@@ -200,7 +221,8 @@ fn vehicle_outputs() {
 
 /// Layers close to being on foot press the same buttons with the same
 /// keys: Shift swims fast and opens the parachute; Q dives and fires
-/// under the parachute; aiming keeps Q a tap and G throws.
+/// under the parachute; aiming, Q holds the shoulder as on foot and G
+/// throws.
 #[test]
 fn inheritance() {
     let table = built("");
@@ -222,7 +244,7 @@ fn inheritance() {
     );
     assert_eq!(
         table.output(Layer::Aiming, key("Q")),
-        Some(Output::Tap(Control::RightShoulder))
+        Some(Output::Button(Control::RightShoulder))
     );
     assert_eq!(
         table.output(Layer::Aiming, key("G")),
@@ -283,6 +305,99 @@ fn prompt_keys() {
         shown(menu, Control::RightStickDown, Kind::Tap),
         Some("WheelDown")
     );
+}
+
+/// Under every layout and in every stack, the key a prompt shows for a
+/// button, the first of those that tap it, presses that button tapped and
+/// held there, as the pad does, but a wheel notch, which only taps: so a
+/// prompt asking to hold a button holds it with the key it shows, on foot,
+/// in vehicles, with the phone, a wheel or a dialog up, in menus and on the
+/// map alike.
+#[test]
+fn shown_keys_press_their_buttons_held_too() {
+    for layout in Layout::ALL {
+        let table = laid_out(layout);
+        for stack in Stack::all() {
+            for control in ALL_CONTROLS {
+                let Some(shown) = table.keycap(stack, control, Some(Kind::Tap)) else {
+                    continue;
+                };
+                if shown == Key::MOTION {
+                    continue;
+                }
+                let output = table.slot(stack, shown).map(|slot| slot.output);
+                let held = if shown.is_wheel() {
+                    Kind::Tap
+                } else {
+                    Kind::Hold
+                };
+                for kind in [Kind::Tap, held] {
+                    assert_eq!(
+                        output.and_then(|output| output.covers(kind)),
+                        Some(control),
+                        "{layout:?} {stack:?} {control:?} shows {} {kind:?}",
+                        shown.name()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Under every layout, the phone over any situation leaves each key a
+/// prompt shows beneath, tapped or held, pressing the same button the same
+/// way, so a prompt drawn as the phone comes up, or as its camera opens,
+/// still names a key that works.
+#[test]
+fn the_phone_keeps_the_keys_prompts_show_beneath() {
+    for layout in Layout::ALL {
+        let table = laid_out(layout);
+        for base in BASES {
+            let beneath = Stack::Base(base, None);
+            let phone = Stack::Base(base, Some(Layer::Phone));
+            for control in ALL_CONTROLS {
+                for kind in [Kind::Tap, Kind::Hold] {
+                    let Some(shown) = table.keycap(beneath, control, Some(kind)) else {
+                        continue;
+                    };
+                    if shown == Key::MOTION {
+                        continue;
+                    }
+                    let output = table.slot(phone, shown).map(|slot| slot.output);
+                    assert_eq!(
+                        output.and_then(|output| output.covers(kind)),
+                        Some(control),
+                        "{layout:?} {base:?} {control:?} shows {} {kind:?}",
+                        shown.name()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The phone camera's prompt to hold the right shoulder over a vehicle,
+/// under the layout a profile starts with, shows Q on foot and aiming,
+/// with the phone up or not, and Q held holds the shoulder in each.
+#[test]
+fn q_holds_the_shoulder_its_prompt_shows_it_for() {
+    let table = Table::build(&Controls::default()).unwrap();
+    for base in [Layer::OnFoot, Layer::Aiming] {
+        for overlay in [None, Some(Layer::Phone)] {
+            let stack = Stack::Base(base, overlay);
+            assert_eq!(
+                table.keycap(stack, Control::RightShoulder, Some(Kind::Tap)),
+                Some(key("Q")),
+                "{stack:?}"
+            );
+            let output = table.slot(stack, key("Q")).map(|slot| slot.output);
+            assert_eq!(
+                output.and_then(|output| output.covers(Kind::Hold)),
+                Some(Control::RightShoulder),
+                "{stack:?}"
+            );
+        }
+    }
 }
 
 /// I4: a prompt of unknown kind shows a key only where tap and hold have

@@ -273,17 +273,27 @@ fn alt_tapped_does_nothing() {
     assert_eq!(run.presses(pad::RIGHT), Vec::<Micros>::new());
 }
 
-/// Q held a whole second still taps cover, well short of the game's hold
-/// time; X held briefly still rests, held for the hold time.
+/// Q held a whole second holds the shoulder that long, as the pad does;
+/// with `RAVANA_TAP_KEYS_HOLD=0` it taps cover, well short of the game's
+/// hold time. X held briefly still rests, held for the hold time.
 #[test]
 fn taps_and_holds_keep_their_length() {
+    let held_for = |taps: bool| {
+        crate::bindings::TAPS_TESTED.set(taps);
+        let mut run = Run::new(ON_FOOT);
+        crate::bindings::TAPS_TESTED.set(false);
+        run.step(&[Event::Down(key("Q"))]);
+        run.wait(1_000_000);
+        run.step(&[Event::Up(key("Q"))]);
+        run.presses(pad::RIGHT_SHOULDER)
+    };
+    let held = held_for(false);
+    assert_eq!(held.len(), 1);
+    assert!(held[0] >= 900_000, "{held:?}");
+    let tapped = held_for(true);
+    assert_eq!(tapped.len(), 1);
+    assert!(tapped[0] < 200_000, "{tapped:?}");
     let mut run = Run::new(ON_FOOT);
-    run.step(&[Event::Down(key("Q"))]);
-    run.wait(1_000_000);
-    run.step(&[Event::Up(key("Q"))]);
-    let cover = run.presses(pad::RIGHT_SHOULDER);
-    assert_eq!(cover.len(), 1);
-    assert!(cover[0] < 200_000, "{cover:?}");
     run.step(&tap("X"));
     run.wait(1_000_000);
     let rest = run.presses(pad::LEFT_STICK);
@@ -563,8 +573,8 @@ const BOTH: u32 = pad::LEFT_STICK | pad::RIGHT_STICK;
 
 /// A key for each stick's press held together presses both sticks in the
 /// same reading and holds them for as long as both keys are held: E and C
-/// at the wheel, and on foot Ctrl and C, where Ctrl alone only taps the
-/// left stick.
+/// at the wheel, and on foot Ctrl and C, where Ctrl held alone then keeps
+/// the left stick pressed, as the pad does.
 #[test]
 fn both_sticks_press_together() {
     let mut run = Run::new(DRIVING);
@@ -581,6 +591,9 @@ fn both_sticks_press_together() {
     on_foot.wait(300_000);
     assert_eq!(on_foot.last.buttons & BOTH, BOTH);
     on_foot.step(&[Event::Up(key("C"))]);
+    on_foot.wait(300_000);
+    assert_eq!(on_foot.last.buttons & BOTH, pad::LEFT_STICK);
+    on_foot.step(&[Event::Up(key("LCtrl"))]);
     on_foot.wait(300_000);
     assert_eq!(on_foot.last.buttons & BOTH, 0);
 }
