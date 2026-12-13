@@ -1272,4 +1272,66 @@ mod tests {
             Err(Error::Invalid)
         );
     }
+
+    /// The bytes a second one thread detiles, a bench: with `--ignored
+    /// --nocapture` in release, whole textures of 2048 by 2048 with every
+    /// level, block compressed at 8 and 16 bytes a block and plain at 4
+    /// bytes a texel, in 64 KiB blocks of standard and display order and
+    /// 4 KiB blocks of standard order, each level into rows of its own
+    /// width; the best of five runs.
+    #[test]
+    #[ignore = "a bench: run with --ignored --nocapture, in release"]
+    #[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a bench's bytes and nanoseconds are far below 2^52"
+    )]
+    fn detile_throughput() {
+        let shapes = [("BC1", 3, 4), ("BC7", 4, 4), ("RGBA8", 2, 1)];
+        let modes = [
+            ("64 KiB standard", Swizzle::SW_64KB_S),
+            ("64 KiB display", Swizzle::SW_64KB_D),
+            ("4 KiB standard", Swizzle::SW_4KB_S),
+        ];
+        for (shape, element_log2, block) in shapes {
+            for (mode, swizzle) in modes {
+                let mut plane = desc(2048, 2048, 12, element_log2, swizzle);
+                plane.block = block;
+                let Ok(layout) = Layout::new(&plane, Pipes::SeriesX) else {
+                    println!("detile {shape}, {mode}: no such layout");
+                    continue;
+                };
+                let tiled = vec![0x5A_u8; usize::try_from(layout.bytes_from(0)).unwrap()];
+                let bytes = layout.element_bytes() as usize;
+                let levels: Vec<(u32, usize, usize)> = (0_u32..)
+                    .zip(&layout.mips)
+                    .map(|(mip, level)| {
+                        let pitch = level.width as usize * bytes;
+                        (mip, pitch, pitch * level.height as usize)
+                    })
+                    .collect();
+                let total: usize = levels.iter().map(|&(_, _, size)| size).sum();
+                let mut linear = vec![0_u8; total];
+                let best = (0..5)
+                    .map(|_| {
+                        let began = std::time::Instant::now();
+                        let mut at = 0;
+                        for &(mip, pitch, size) in &levels {
+                            let rows = &mut linear[at..at + size];
+                            layout.detile(&tiled, mip, 0, rows, pitch, size).unwrap();
+                            at += size;
+                        }
+                        began.elapsed()
+                    })
+                    .min()
+                    .unwrap();
+                println!(
+                    "detile {shape}, {mode}: {:.0} MB/s, {:.2} ms for {:.2} MB",
+                    total as f64 / best.as_secs_f64() / 1e6,
+                    best.as_secs_f64() * 1e3,
+                    total as f64 / 1e6
+                );
+            }
+        }
+    }
 }

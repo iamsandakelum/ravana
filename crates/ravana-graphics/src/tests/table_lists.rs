@@ -1383,11 +1383,13 @@ fn lists_made_again_by_the_check_stand_on_their_own_views() {
 }
 
 /// A placed raw view of a buffer's memory written past the mirrored slots
-/// of a large heap, `RAVANA_VIEWS_AHEAD` off and then on, the first view's
-/// record ended between: off, the write stages nothing and the list's bind
-/// makes the view; on, the write makes it and the bind makes none, naming
-/// the view made at the write. Both lists name a staged slot of the same
-/// stride and ready the same bytes of the buffer's copy.
+/// of a large heap, `RAVANA_VIEWS_AHEAD` off, then on, then on with
+/// `RAVANA_VIEWS_APART`, each view's record ended before the next: off, the
+/// write stages nothing and the list's bind makes the view; on, the write
+/// makes it, or the views' own thread once handed it, and the bind makes
+/// none, naming the view made for the write. Every list names a staged
+/// slot of the same stride and readies the same bytes of the buffer's
+/// copy.
 #[test]
 fn views_of_placed_buffers_made_at_the_write_are_those_lists_name() {
     let _turn = super::host::CARD
@@ -1411,10 +1413,16 @@ fn views_of_placed_buffers_made_at_the_write_are_those_lists_name() {
     let past = pc.sizing().mirrored + 50;
     let region = pc.staged().unwrap();
     let mut seen = Vec::new();
-    for (ahead, slot) in [(false, past), (true, past + 1)] {
+    for (ahead, apart, slot) in [
+        (false, false, past),
+        (true, false, past + 1),
+        (true, true, past + 2),
+    ] {
         crate::descriptor::staged::ahead::TESTED.set(ahead);
+        crate::descriptor::staged::ahead::apart::TESTED.set(apart);
         let before = region.standing();
         write_placed_raw(state, slot, start);
+        crate::descriptor::staged::ahead::apart::drained();
         let at_write = region.standing() - before;
         let table = table_in(state, slot, &plan);
         let mut list = HostList::fresh(host).unwrap();
@@ -1444,6 +1452,7 @@ fn views_of_placed_buffers_made_at_the_write_are_those_lists_name() {
         crate::descriptor::staged::end_key_everywhere(key_at(state, slot));
     }
     crate::descriptor::staged::ahead::TESTED.set(false);
+    crate::descriptor::staged::ahead::apart::TESTED.set(false);
     drop(pc);
     let let_go: Count = unsafe { method(object, 0x10) };
     assert_eq!(unsafe { let_go(object) }, 0);
@@ -1452,11 +1461,12 @@ fn views_of_placed_buffers_made_at_the_write_are_those_lists_name() {
     assert!(unsafe { ravana_sys::vm::free(freed, 0, 0x8000) }.is_ok());
     assert_eq!(seen[0].0, (0, 1));
     assert_eq!(seen[1].0, (1, 1));
-    assert!(seen[0].1 && seen[1].1);
+    assert_eq!(seen[2].0, (1, 1));
+    assert!(seen.iter().all(|(_, held, _, _)| *held));
     assert_ne!(seen[0].2, 0);
-    assert_eq!(seen[0].2, seen[1].2);
+    assert!(seen.iter().all(|(_, _, stride, _)| *stride == seen[0].2));
     assert_eq!(seen[0].3.first().map(|&(from, _)| from), Some(start));
-    assert_eq!(seen[0].3, seen[1].3);
+    assert!(seen.iter().all(|(_, _, _, asked)| *asked == seen[0].3));
 }
 
 /// The layout of a filled table of one slot, as the game's runtime gives a
@@ -1464,13 +1474,14 @@ fn views_of_placed_buffers_made_at_the_write_are_those_lists_name() {
 static ONE_SLOT: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
 
 /// A placed raw view of a buffer's memory written into a heap no list
-/// reads and copied into a mirrored slot of a large heap, as the game's
-/// runtime fills a table, the table bound with its fill noted,
-/// `RAVANA_VIEWS_AHEAD` off and then on, the first view's record ended
-/// between: off, the bind stages nothing and the list makes the view; on,
-/// the bind makes it and the list names it, making none. Both lists name a
-/// staged slot of the same stride and ready the same bytes of the buffer's
-/// copy.
+/// reads and copied into a slot of a large heap, as the game's runtime
+/// fills a table, the table bound with its fill noted, `RAVANA_VIEWS_AHEAD`
+/// off, then on into a mirrored slot, then on with `RAVANA_VIEWS_APART`
+/// into a slot past the mirrored ones, each view's record ended before the
+/// next: off, the bind stages nothing and the list makes the view; on, the
+/// bind makes it, or the views' own thread once handed it, and the list
+/// names it, making none. Every list names a staged slot of the same
+/// stride and readies the same bytes of the buffer's copy.
 #[test]
 fn views_of_placed_buffers_in_filled_tables_are_made_at_their_bind() {
     let _turn = super::host::CARD
@@ -1496,15 +1507,18 @@ fn views_of_placed_buffers_in_filled_tables_are_made_at_their_bind() {
     let region = pc.staged().unwrap();
     let layout = ONE_SLOT.as_ptr().expose_provenance() as u64;
     crate::descriptor::staged::MIRRORED_TESTED.set(true);
+    let past = pc.sizing().mirrored + 50;
     let mut seen = Vec::new();
-    for (ahead, slot) in [(false, 5), (true, 6)] {
+    for (ahead, apart, slot) in [(false, false, 5), (true, false, 6), (true, true, past)] {
         crate::descriptor::staged::ahead::TESTED.set(ahead);
+        crate::descriptor::staged::ahead::apart::TESTED.set(apart);
         let before = region.standing();
         write_placed_raw(source_state, 0, start);
         let at = state.handle(slot).unwrap();
         let from = source_state.handle(0).unwrap();
         unsafe { simple(std::ptr::null_mut(), 1, at, from, 0) };
         crate::descriptor::staged::ahead::table_bound(at as u64, layout);
+        crate::descriptor::staged::ahead::apart::drained();
         let at_bind = region.standing() - before;
         let table = table_in(state, slot, &plan);
         let mut list = HostList::fresh(host).unwrap();
@@ -1534,6 +1548,7 @@ fn views_of_placed_buffers_in_filled_tables_are_made_at_their_bind() {
         crate::descriptor::staged::end_key_everywhere(key_at(state, slot));
     }
     crate::descriptor::staged::ahead::TESTED.set(false);
+    crate::descriptor::staged::ahead::apart::TESTED.set(false);
     crate::descriptor::staged::MIRRORED_TESTED.set(false);
     drop(pc);
     let let_go: Count = unsafe { method(object, 0x10) };
@@ -1544,11 +1559,12 @@ fn views_of_placed_buffers_in_filled_tables_are_made_at_their_bind() {
     assert!(unsafe { ravana_sys::vm::free(freed, 0, 0x8000) }.is_ok());
     assert_eq!(seen[0].0, (0, 1));
     assert_eq!(seen[1].0, (1, 1));
-    assert!(seen[0].1 && seen[1].1);
+    assert_eq!(seen[2].0, (1, 1));
+    assert!(seen.iter().all(|(_, held, _, _)| *held));
     assert_ne!(seen[0].2, 0);
-    assert_eq!(seen[0].2, seen[1].2);
+    assert!(seen.iter().all(|(_, _, stride, _)| *stride == seen[0].2));
     assert_eq!(seen[0].3.first().map(|&(from, _)| from), Some(start));
-    assert_eq!(seen[0].3, seen[1].3);
+    assert!(seen.iter().all(|(_, _, _, asked)| *asked == seen[0].3));
 }
 
 /// A title view heap of `count` slots no shader sees.

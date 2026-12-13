@@ -588,15 +588,16 @@ static STATE_LISTS_OUT: ravana_core::switches::Flag = ravana_core::switches::Fla
 );
 
 /// Whether such a list's lead-in stays out with it where it would only
-/// move copies, `RAVANA_STATE_LEAD_INS_OUT`, off unless set to anything
-/// but 0: the list never runs, and the copies stay as the lists before
-/// left them, and the lead-ins of the lists after it join the shared
-/// lead-in as though it named none. Off, as a list holding only the
-/// title's transitions counts as one of state alone, its transitions moving
-/// copies in its lead-in, and leaving that lead-in out drops them.
+/// move copies, `RAVANA_STATE_LEAD_INS_OUT`, on unless 0: the list never
+/// runs, and the copies stay as the lists before left them, and the
+/// lead-ins of the lists after it join the shared lead-in as though it
+/// named none. A lead-in that makes a transition of the title's own stays
+/// in, [`HostList::leads_title_moves`]: a list holding only the title's
+/// transitions is one of state alone, and only its lead-in moves the
+/// copies they name.
 static STATE_LEAD_INS_OUT: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_STATE_LEAD_INS_OUT",
-    ravana_core::switches::Rule::SetNotZero,
+    ravana_core::switches::Rule::OnUnlessZero,
 );
 
 #[cfg(test)]
@@ -1155,8 +1156,10 @@ impl Run {
     /// lead-ins are noted as sent on its lists' queue. A list that
     /// recorded nothing but state is left out, unless
     /// `RAVANA_STATE_LISTS_OUT=0`, and with `RAVANA_STATE_LEAD_INS_OUT` its
-    /// lead-in too where it would only move copies, [`Needs::moves_only`]:
-    /// nothing is named, moved or settled for it.
+    /// lead-in too where it would only move copies, [`Needs::moves_only`],
+    /// and makes no transition of the title's own,
+    /// [`HostList::leads_title_moves`]: nothing is named, moved or settled
+    /// for it.
     fn lead_ins(&self, host: &Host, parts: &[usize]) -> LeadIns {
         let mut made = LeadIns::default();
         let placed: Vec<(usize, &HostList)> = self
@@ -1187,7 +1190,12 @@ impl Run {
                 made.cuts.push(made.lists.len());
             }
             let needs = Needs::of(side, staged);
-            if unleading && !side.card_work() && needs.moves_only() && side.laid().is_empty() {
+            if unleading
+                && !side.card_work()
+                && needs.moves_only()
+                && side.laid().is_empty()
+                && !side.leads_title_moves()
+            {
                 state_only += 1;
                 unled += 1;
                 continue;

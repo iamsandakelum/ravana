@@ -10,6 +10,8 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ravana_core::switches::{Flag, Rule};
+
 use super::object::{List, ListState};
 use crate::descriptor::write::TargetRecord;
 use crate::object::Object;
@@ -24,6 +26,29 @@ pub type View = [u32; 4];
 
 /// Draws, indexed draws, mesh dispatches and indirect executions called.
 static DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a bind that reads nothing but its arguments is written down
+/// with them alone: `RAVANA_LEAN_BINDS`, on unless 0, which writes each
+/// down with an empty copy of the title's words beside it, 24 bytes more,
+/// as before.
+static LEAN_BINDS: Flag = Flag::new("RAVANA_LEAN_BINDS", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What the benches take [`lean_binds`] to say on their thread, where
+    /// set.
+    pub(crate) static LEAN_TESTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether binds are written down lean, `RAVANA_LEAN_BINDS`; in tests as
+/// the thread sets it, where it does.
+fn lean_binds() -> bool {
+    #[cfg(test)]
+    if let Some(set) = LEAN_TESTED.get() {
+        return set;
+    }
+    LEAN_BINDS.on()
+}
 
 /// Dispatches called.
 static DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -187,13 +212,25 @@ pub fn called() -> (u64, u64) {
 /// Runs `bind` on the draw state of the list at `this`, binding only: no
 /// title call is counted, nothing is recorded, and without a PC list
 /// nothing changes; written down with `RAVANA_THIN`, what it reads taken
-/// at the call.
+/// at the call, with nothing beside it but with `RAVANA_LEAN_BINDS=0`.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
 unsafe fn binding(this: *mut c_void, bind: impl FnOnce(&mut DrawState) + Send + 'static) {
-    unsafe { binding_given::<u32>(this, &[], move |state, _| bind(state)) };
+    if !lean_binds() {
+        unsafe { binding_given::<u32>(this, &[], move |state, _| bind(state)) };
+        return;
+    }
+    let bound = move |this: *mut c_void| {
+        let list = unsafe { Object::<List>::state(this) };
+        let mut fields = list.lock();
+        let ListState { host, state, .. } = &mut *fields;
+        if host.is_some() {
+            bind(state);
+        }
+    };
+    unsafe { crate::list::thin::write(this, bound) };
 }
 
 /// As [`binding`], for a bind that reads `given` too, the title's words,

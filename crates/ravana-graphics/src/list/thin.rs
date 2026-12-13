@@ -206,13 +206,30 @@ static CLOCKS: Mutex<Vec<(ravana_sys::cpu::ThreadClock, u64)>> = Mutex::new(Vec:
 /// standing for all of them.
 const TIMED_ONE_IN: u64 = 16;
 
-/// Since the calls' last line: the game's list calls and the microseconds
-/// its threads spent inside them, both from the calls timed.
-static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the calls' last line: the game's list calls and the nanoseconds
+/// its threads spent inside them, both from the calls timed; then the
+/// calls applied at the call and their nanoseconds, every one timed.
+static CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The timed stretches inside list calls a thread holds before adding them
+/// to the calls' totals and to what can hold a frame, so the game's
+/// threads do not meet on those counts' lines of memory at every timed
+/// call.
+const INSIDE_BATCH: u32 = 8;
 
 thread_local! {
     /// The list calls this thread made, for the one in sixteen it times.
     static MADE: Cell<u64> = const { Cell::new(0) };
+
+    /// This thread's time inside list calls not yet added to the totals:
+    /// its nanoseconds, the timed calls among it, the stretches held, and
+    /// the nanoseconds under a whole microsecond what can hold a frame has
+    /// not been given.
+    static INSIDE: Cell<(u64, u64, u32, u64)> = const { Cell::new((0, 0, 0, 0)) };
+
+    /// The nanoseconds under a whole microsecond of this thread's calls
+    /// applied at the call that what can hold a frame has not been given.
+    static AT_CALL_UNDER: Cell<u64> = const { Cell::new(0) };
 
     /// Whether this thread applies a chunk of calls recorded ahead of any
     /// submission of them, which no submission in the line waits for yet.
@@ -866,6 +883,31 @@ fn processor_ms(frames: u64) -> Vec<f64> {
         .collect()
 }
 
+/// The nanoseconds since `began`.
+fn nanos_since(began: Instant) -> u64 {
+    u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Holds `nanos` more of this thread's time inside list calls, of `calls`
+/// timed calls, adding what it holds to the calls' totals and, in whole
+/// microseconds, to what can hold a frame at every [`INSIDE_BATCH`]th
+/// stretch.
+fn hold_inside(nanos: u64, calls: u64) {
+    INSIDE.with(|inside| {
+        let (held, timed, stretches, under) = inside.get();
+        let (held, timed, stretches) = (held + nanos, timed + calls, stretches + 1);
+        if stretches < INSIDE_BATCH {
+            inside.set((held, timed, stretches, under));
+            return;
+        }
+        CALLS[0].fetch_add(timed, Ordering::Relaxed);
+        CALLS[1].fetch_add(held, Ordering::Relaxed);
+        let all = held + under;
+        ravana_core::held::add(ravana_core::held::Held::ListCalls, all / 1000);
+        inside.set((0, 0, 0, all % 1000));
+    });
+}
+
 /// The microseconds since `began`.
 fn micros_since(began: Instant) -> u64 {
     u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX)
@@ -936,17 +978,20 @@ fn speak_costs(frames: u64, _long: bool) {
 
 /// The calls' line each meter second, per frame: the game's list calls and
 /// the milliseconds its threads spent inside them, from the calls timed,
-/// one in sixteen, with the switch or without.
+/// one in sixteen, with the switch or without, and every close's hand-over
+/// of its calls; then the calls its threads applied at the call, from a
+/// bind of a bake's pipeline on, and their milliseconds, a part of the
+/// time inside.
 fn speak_calls(frames: u64, _long: bool) {
-    let [calls, micros] = CALLS
+    let [calls, nanos, at_call, at_call_nanos] = CALLS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     if calls == 0 {
         return;
     }
     let per = |count: u64| format!("{:.0}", per_frame(count, frames));
-    let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
-    tracing::info!(target: "host", calls = per(calls), inside_ms = millis(micros), written_down = THIN.on(), "the game's list calls a frame and its threads' time inside them, one in 16 timed");
+    let millis = |nanos: u64| format!("{:.2}", per_frame(nanos, frames) / 1e6);
+    tracing::info!(target: "host", calls = per(calls), inside_ms = millis(nanos), at_call = per(at_call), at_call_ms = millis(at_call_nanos), written_down = THIN.on(), "the game's list calls a frame and its threads' time inside them, one in 16 timed and every close's hand-over of its calls, and of them the calls applied at the call, from a bind of a bake's pipeline on, every one timed");
 }
 
 /// `count` a frame of `frames` frames.
@@ -1058,8 +1103,7 @@ unsafe fn written(
     SPEAKING.call_once(|| crate::output::meter::add_speaker(speak_calls));
     let began = Instant::now();
     unsafe { written_now(this, call, submitted) };
-    CALLS[0].fetch_add(TIMED_ONE_IN, Ordering::Relaxed);
-    CALLS[1].fetch_add(micros_since(began) * TIMED_ONE_IN, Ordering::Relaxed);
+    hold_inside(nanos_since(began) * TIMED_ONE_IN, TIMED_ONE_IN);
 }
 
 /// [`written`] itself: at once without the switch or while the list is
@@ -1079,7 +1123,9 @@ unsafe fn written_now<C: FnOnce(*mut c_void) + Send + 'static>(
     }
     let stream = unsafe { Object::<List>::state(this) }.stream();
     if stream.at_call.load(Ordering::Relaxed) {
+        let began = Instant::now();
         call(this);
+        applied_at_call(began);
         return;
     }
     let at = this.expose_provenance();
@@ -1091,15 +1137,39 @@ unsafe fn written_now<C: FnOnce(*mut c_void) + Send + 'static>(
     }
 }
 
+/// Counts a call applied at the call, begun at `began`, for the calls'
+/// line and as what can hold a frame.
+fn applied_at_call(began: Instant) {
+    hold_at_call(nanos_since(began));
+}
+
+/// Counts a call applied at the call that took `nanos`: for the calls'
+/// line, and as what can hold a frame in whole microseconds, the rest
+/// kept for this thread's next, so calls under a microsecond each still
+/// add up.
+fn hold_at_call(nanos: u64) {
+    CALLS[2].fetch_add(1, Ordering::Relaxed);
+    CALLS[3].fetch_add(nanos, Ordering::Relaxed);
+    let all = AT_CALL_UNDER.with(|under| {
+        let all = under.get() + nanos;
+        under.set(all % 1000);
+        all
+    });
+    ravana_core::held::add(ravana_core::held::Held::AtCall, all / 1000);
+}
+
 /// Hands the calls the list at `this` wrote down to the threads, as its
-/// close does.
+/// close does, the time counted as the game's inside its list calls, as a
+/// close's hand-over may wake a thread.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
 pub unsafe fn send_written(this: *mut c_void) {
     if THIN.on() {
+        let began = Instant::now();
         unsafe { Object::<List>::state(this) }.stream().flush();
+        hold_inside(nanos_since(began), 0);
     }
 }
 

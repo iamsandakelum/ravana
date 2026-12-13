@@ -735,7 +735,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// How many kinds of count the line takes.
-const KINDS: usize = 26;
+const KINDS: usize = 28;
 
 /// Views made, found, ended, found standing no more, checked and found by a
 /// check to differ, since the line, by [`MADE`], [`FOUND`], [`ENDED`],
@@ -752,8 +752,9 @@ thread_local! {
 /// What the staged views did since the last ask, for benches: views made,
 /// found, made at the game's calls, found by a list for the first time
 /// after being made so, the game's calls whose view stood already, its
-/// writes into no heap with a staged region, and the views asked for that
-/// found no free slot.
+/// writes into no heap with a staged region, its binds and writes handed
+/// to the views' own thread, and the views asked for that found no free
+/// slot.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Told {
@@ -769,6 +770,8 @@ pub(crate) struct Told {
     pub(crate) ahead_standing: u64,
     /// The game's writes into no heap with a staged region.
     pub(crate) ahead_elsewhere: u64,
+    /// The game's binds and writes handed to the views' own thread.
+    pub(crate) handed: u64,
     /// Views asked for that found no free slot.
     pub(crate) refused: u64,
 }
@@ -787,6 +790,7 @@ pub(crate) fn take_told() -> Told {
         found_ahead: counts[FOUND_AHEAD],
         ahead_standing: counts[AHEAD_STANDING],
         ahead_elsewhere: counts[AHEAD_ELSEWHERE],
+        handed: counts[APART_HANDED],
         refused: counts[REFUSED],
     }
 }
@@ -806,6 +810,14 @@ const AHEAD_STANDING: usize = 24;
 /// Where [`COUNTS`] counts the game's writes of views of placed buffers
 /// into no heap with a staged region, left to the bind.
 const AHEAD_ELSEWHERE: usize = 25;
+
+/// Where [`COUNTS`] counts the game's binds and writes handed to the views'
+/// own thread, `RAVANA_VIEWS_APART`.
+const APART_HANDED: usize = 26;
+
+/// Where [`COUNTS`] counts the game's binds and writes its queue for the
+/// views' own thread was too full to take, left to the lists.
+const APART_DROPPED: usize = 27;
 
 /// Where [`COUNTS`] counts views made.
 const MADE: usize = 0;
@@ -1606,9 +1618,10 @@ pub fn end_holding_everywhere(picked: impl Fn(&Held) -> bool) {
 /// found to differ in the second; then the views made by kind, the views
 /// found standing no more by reason and the views ended by reason, a
 /// frame, and the staged views named for mirrored slots whose card views
-/// were made from other records. The views made, found and ended, with
-/// those ended idle and those ended as the answers moved, go to Ravana's
-/// panels while one shows.
+/// were made from other records, with the milliseconds a frame the game's
+/// threads, and the views' own thread, spent making views of their binds
+/// and writes. The views made, found and ended, with those ended idle and
+/// those ended as the answers moved, go to Ravana's panels while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
@@ -1624,6 +1637,8 @@ fn speak(frames: u64, _long: bool) {
         .each_ref()
         .map(|counted| counted.swap(0, Ordering::Relaxed));
     let frame_of = |amount: u64| amount as f64 / frames.max(1) as f64;
+    let ahead_ms = frame_of(ahead::take_nanos()) / 1e6;
+    let apart_ms = frame_of(ahead::apart::take_busy_nanos()) / 1e6;
     let [made, found, ended, stale, checked, differed, ..] = counts;
     crate::output::overlay::staged_second(
         frame_of(made),
@@ -1664,8 +1679,10 @@ fn speak(frames: u64, _long: bool) {
         ("found", FOUND_AHEAD),
         ("standing", AHEAD_STANDING),
         ("elsewhere", AHEAD_ELSEWHERE),
+        ("handed", APART_HANDED),
+        ("dropped", APART_DROPPED),
     ]);
-    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), from_slots = per(counts[FROM_SLOTS]), slots_differed = counts[SLOTS_DIFFERED], refused = per(counts[REFUSED]), ahead = %ahead, views_ahead = ahead::on(), by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), seen = crate::draw::seen::on(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, the records readied from their staged views, the staged slots lists readied from the views made into them, those a check found readied with work left in the second, and the views asked for that found no free slot, every slot of their region standing or waiting; and the views of placed buffers made at the game's write, those a list found, the writes whose view stood already and those into no heap with a staged region (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY, RAVANA_STAGED_SEEN, RAVANA_STAGED_SEEN_CHECK, RAVANA_VIEWS_AHEAD)");
+    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), from_slots = per(counts[FROM_SLOTS]), slots_differed = counts[SLOTS_DIFFERED], refused = per(counts[REFUSED]), ahead = %ahead, ahead_ms = format_args!("{ahead_ms:.2}"), apart_ms = format_args!("{apart_ms:.2}"), views_ahead = ahead::on(), views_apart = ahead::apart::on(), by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), seen = crate::draw::seen::on(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, the records readied from their staged views, the staged slots lists readied from the views made into them, those a check found readied with work left in the second, and the views asked for that found no free slot, every slot of their region standing or waiting; and the views of placed buffers made at the game's write, those a list found, the writes whose view stood already, those into no heap with a staged region, and the binds and writes handed to the views' own thread and those its queues were too full to take, with the milliseconds the game's threads spent making them at their binds and writes, one in 16 timed, and the views' own thread spent making them (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY, RAVANA_STAGED_SEEN, RAVANA_STAGED_SEEN_CHECK, RAVANA_VIEWS_AHEAD, RAVANA_VIEWS_APART)");
 }
 
 pub mod ahead;
