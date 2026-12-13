@@ -1,5 +1,6 @@
 //! `ravana-bench compare <game folder> [--first <n>] [--only <hashes>]
-//! [--named <words>] [--save <folder>] [--cut-offs] [<switch>=<value>...]`: the corpus
+//! [--named <words>] [--save <folder>] [--cut-offs] [--base <settings>]
+//! [--seeds <n>] [<switch>=<value>...]`: the corpus
 //! compared on the card. Every compute program of the game's shader archive
 //! is translated two ways, as today and with the named switches, and run on
 //! the card on the same made-up inputs: a view heap of buffers and textures
@@ -32,9 +33,16 @@
 //! where the program indexes it. With `--cut-offs`, both forms report their
 //! events in a view of their own, compared with the rest, and the programs
 //! whose lanes a form cut off at a loop's limit are counted and named for
-//! each form. Each program's
-//! outcome is told on the error stream as it comes. A container the archive
-//! holds more than once is run once.
+//! each form. With `--base`, its settings, `name=value` with a comma
+//! between, make today's form, and the switched form where the switch
+//! settings do not name them. With `--seeds`, each program runs on that
+//! many sets of random inputs in place of the made-up ones, the same
+//! places and kinds of views holding 0, 1.0, floats from -8 to 8, whole
+//! numbers below 64, bytes, every bit set or any bits, and its root
+//! constants whole numbers from 1 to 16: it is equal only where it is on
+//! every set, and the sets whose runs wrote anything are told. Each
+//! program's outcome is told on the error stream as it comes. A container
+//! the archive holds more than once is run once.
 
 mod views;
 
@@ -63,7 +71,7 @@ use ravana_programs::native::{self, Stage};
 
 use crate::lowering::card_options;
 use views::{
-    EVENTS_VIEW, NULL_SLOT, Poke, Stride, Views, Written, made, makes, placed, ran, unran,
+    EVENTS_VIEW, NULL_SLOT, Poke, Stride, Views, Written, made, makes, placed, ran, salted, unran,
 };
 
 /// The game's shader archive, in its folder.
@@ -111,6 +119,12 @@ struct Asked {
     strides: Vec<Stride>,
     /// Whether both forms report the lanes they cut off at a loop's limit.
     cut_offs: bool,
+    /// The settings both forms take where the switch settings do not name
+    /// them, by name.
+    base: BTreeMap<String, String>,
+    /// The sets of random inputs each program runs on; 0 for the made-up
+    /// inputs.
+    seeds: u32,
 }
 
 impl Asked {
@@ -218,8 +232,17 @@ pub(crate) fn run(game_dir: &Path, args: &[String]) -> Result<()> {
             let send = send.clone();
             let (records, next, asked, seen) = (&records, &next, &asked, &seen);
             scope.spawn(move || {
-                let today = options(|_| None, asked.cut_offs);
-                let switched = options(|name| asked.settings.get(name).cloned(), asked.cut_offs);
+                let today = options(|name| asked.base.get(name).cloned(), asked.cut_offs);
+                let switched = options(
+                    |name| {
+                        asked
+                            .settings
+                            .get(name)
+                            .or_else(|| asked.base.get(name))
+                            .cloned()
+                    },
+                    asked.cut_offs,
+                );
                 while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Ok(container) = record.unpack() else {
                         continue;
@@ -251,18 +274,21 @@ pub(crate) fn run(game_dir: &Path, args: &[String]) -> Result<()> {
         drop(send);
         compare_all(receive, &asked)
     })?;
-    let named: Vec<String> = asked
-        .settings
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect();
-    print!("{}", report(&tally, &named));
+    let told = |settings: &BTreeMap<String, String>| -> Vec<String> {
+        settings
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect()
+    };
+    let named = told(&asked.settings);
+    let base = told(&asked.base);
+    print!("{}", report(&tally, (&named, &base), asked.seeds));
     Ok(())
 }
 
 /// What the arguments `args` ask: `--first <n>`, `--only <hashes>`,
-/// `--named <words>`, `--save <folder>` and switch settings, `name=value`
-/// each.
+/// `--named <words>`, `--save <folder>`, `--base <settings>`, `--seeds
+/// <n>` and switch settings, `name=value` each.
 ///
 /// # Errors
 ///
@@ -277,6 +303,8 @@ fn asked(args: &[String]) -> Result<Asked> {
         pokes: Vec::new(),
         strides: Vec::new(),
         cut_offs: false,
+        base: BTreeMap::new(),
+        seeds: 0,
     };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -311,6 +339,21 @@ fn asked(args: &[String]) -> Result<Asked> {
                 }
             }
             "--cut-offs" => asked.cut_offs = true,
+            "--seeds" => {
+                let count = args.next().context("--seeds takes a count")?;
+                asked.seeds = count.parse().context("--seeds takes a count")?;
+            }
+            "--base" => {
+                let settings = args.next().context("--base takes settings")?;
+                for setting in settings.split(',') {
+                    let Some((name, value)) = setting.split_once('=') else {
+                        bail!("a base setting is name=value: {setting}");
+                    };
+                    asked
+                        .base
+                        .insert(name.trim().to_owned(), value.trim().to_owned());
+                }
+            }
             "--only" => {
                 let hashes = args.next().context("--only takes short hashes")?;
                 asked.only = Some(
@@ -508,15 +551,14 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
             saved(folder, &pair)?;
         }
         let began = Instant::now();
-        let mut ran_both = compared(&mut gpu, &pair, &views);
-        if ran_both.is_err() {
-            gpu = again(gpu, vendor)?;
-            ran_both = compared(&mut gpu, &pair, &views);
-        }
-        let (outcome, cut) = match ran_both {
-            Ok((outcome, cut)) => (Ok(outcome), cut),
-            Err(error) => (Err(error), [0; 2]),
-        };
+        let (made_again, ran) = seeded(gpu, vendor, (&pair, &views), asked.seeds)?;
+        gpu = made_again;
+        let Seeded {
+            outcome,
+            cut,
+            wrote,
+            stopped,
+        } = ran;
         tally.cut_off(&pair, cut);
         let told = match &outcome {
             Ok(Outcome::Equal) => String::from("equal"),
@@ -533,14 +575,15 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
         } else {
             ""
         };
+        let sets = sets_told(asked.seeds, (wrote, stopped));
         if matches!(
             outcome,
             Ok(Outcome::Equal | Outcome::Untouched | Outcome::Left(_))
         ) {
-            eprintln!("{tried} {} {told}{zeros} {ms} ms", pair.short);
+            eprintln!("{tried} {} {told}{zeros}{sets} {ms} ms", pair.short);
         } else {
             eprintln!(
-                "{tried} {} {told}{zeros} {ms} ms ({})",
+                "{tried} {} {told}{zeros}{sets} {ms} ms ({})",
                 pair.short, pair.name
             );
         }
@@ -571,6 +614,83 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
         }
     }
     Ok(tally)
+}
+
+/// What the sets of inputs a program ran on came to.
+struct Seeded {
+    /// The outcome: the first set's that was not equal, else equal, or
+    /// untouched where every set left every view it writes as made.
+    outcome: ravana_d3d::D3dResult<Outcome>,
+    /// The lanes each form cut off at a loop's limit, over every set.
+    cut: [u32; 2],
+    /// The sets whose runs wrote anything.
+    wrote: u32,
+    /// The set the outcome stood at, where it was not equal.
+    stopped: Option<u32>,
+}
+
+/// Runs `pair` on `views` on `gpu` as [`compared`] does, on the made-up
+/// inputs where `seeds` is 0, else on that many sets of random inputs one
+/// after another, a lost card made again on an adapter of `vendor` and the
+/// set run once more, each set until one is not equal; with the card.
+///
+/// # Errors
+///
+/// Returns why the card cannot be made again.
+fn seeded(
+    mut gpu: Gpu,
+    vendor: Vendor,
+    (pair, views): (&Pair, &Views),
+    seeds: u32,
+) -> Result<(Gpu, Seeded)> {
+    let mut ran = Seeded {
+        outcome: Ok(Outcome::Untouched),
+        cut: [0; 2],
+        wrote: 0,
+        stopped: None,
+    };
+    let salts = if seeds == 0 { 0..=0 } else { 1..=seeds };
+    for salt in salts {
+        salted(salt);
+        let mut ran_both = compared(&mut gpu, pair, views);
+        if ran_both.is_err() {
+            gpu = again(gpu, vendor)?;
+            ran_both = compared(&mut gpu, pair, views);
+        }
+        let (this, lanes) = match ran_both {
+            Ok((this, lanes)) => (Ok(this), lanes),
+            Err(error) => (Err(error), [0; 2]),
+        };
+        ran.cut = [
+            ran.cut[0].saturating_add(lanes[0]),
+            ran.cut[1].saturating_add(lanes[1]),
+        ];
+        match this {
+            Ok(Outcome::Untouched) => {}
+            Ok(Outcome::Equal) => {
+                ran.wrote += 1;
+                ran.outcome = Ok(Outcome::Equal);
+            }
+            other => {
+                ran.outcome = other;
+                ran.stopped = Some(salt);
+                break;
+            }
+        }
+    }
+    salted(0);
+    Ok((gpu, ran))
+}
+
+/// What a program's line tells of its sets of random inputs, `seeds` of
+/// them: none for the made-up inputs; the set its outcome stood at where it
+/// `stopped` at one, else how many of them its runs `wrote` anything on.
+fn sets_told(seeds: u32, (wrote, stopped): (u32, Option<u32>)) -> String {
+    match (seeds, stopped) {
+        (0, _) => String::new(),
+        (_, Some(salt)) => format!(" on set {salt} of {seeds}"),
+        (_, None) => format!(", written on {wrote} of {seeds} sets"),
+    }
 }
 
 /// Writes both forms of `pair` to `folder`, as `<short>.today.dxil` and
@@ -868,10 +988,12 @@ fn differences(today: &[Written], other: &[Written]) -> Vec<String> {
         .collect()
 }
 
-/// The report: how many containers were left out and why, how many forms
+/// The report of the switches `named` against today's form, both forms
+/// with the settings `base`, each program on `seeds` sets of random inputs
+/// where any: how many containers were left out and why, how many forms
 /// came out unchanged, equal, different, uneven or lost, and the programs
 /// of the last three by short hash and name.
-fn report(tally: &Tally, named: &[String]) -> String {
+fn report(tally: &Tally, (named, base): (&[String], &[String]), seeds: u32) -> String {
     let mut out = String::new();
     let switches = if named.is_empty() {
         String::from("today's form against itself")
@@ -879,6 +1001,12 @@ fn report(tally: &Tally, named: &[String]) -> String {
         named.join(" ")
     };
     let _ = writeln!(out, "compared on the card: {switches}");
+    if !base.is_empty() {
+        let _ = writeln!(out, "  both forms with {}", base.join(" "));
+    }
+    if seeds > 0 {
+        let _ = writeln!(out, "  each on {seeds} sets of random inputs");
+    }
     let run = tally.equal + tally.differ.len() + tally.uneven.len() + tally.lost.len();
     let _ = writeln!(
         out,
