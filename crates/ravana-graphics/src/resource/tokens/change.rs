@@ -354,6 +354,7 @@ fn exchange(token: u64, reach: &Reach<'_>, first: u32, levels: &Arc<Levels>, ops
         levels: Arc::clone(levels),
     };
     reach.queue().exchange(token, showing, ops);
+    super::drain::queued();
 }
 
 /// Every piece a texture of `shape` holds, from its first held level on

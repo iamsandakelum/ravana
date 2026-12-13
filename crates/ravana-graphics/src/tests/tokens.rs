@@ -28,7 +28,9 @@ use crate::object::{Object, S_OK};
 use crate::resource::copies::{Ask, PcTexture, copy_of, transition};
 use crate::resource::objects::{create_at, token_of};
 use crate::resource::placed::description_of;
-use crate::resource::tokens::{self, Count, Layer, RESTING, Range, TOKEN_BIT, send_from, shape};
+use crate::resource::tokens::{
+    self, Count, Layer, RESTING, Range, TOKEN_BIT, record_ahead, send_from, shape,
+};
 
 /// The copy-source state.
 const COPY_SOURCE: u32 = 0x800;
@@ -230,6 +232,116 @@ fn drains_upload_levels_and_copy_those_kept() {
         texels(2, 16 * 16 * 4)
     );
     tokens.release(token);
+}
+
+/// On the card: ops recorded ahead of the drain go out in its list, ahead
+/// of those it records itself, in the order queued: a token's first levels
+/// recorded ahead and its growth left to the drain, each texture holds the
+/// texels its levels were tiled from and rests in the shader-read states,
+/// and the counts tell the ops each way; with nothing queued nothing is
+/// recorded ahead.
+#[test]
+fn ops_recorded_ahead_go_out_in_the_next_drain() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let tokens: &'static Layer = Box::leak(Box::new(Layer::new(false)));
+    assert_eq!(record_ahead(tokens, host), 0);
+    let whole = image();
+    let token = tokens.hand_out(&range(tokens::Kind::InPlace, 2));
+    let (_, end_2) = place(2);
+    read(tokens, token, 0, &whole[..end_2]);
+    tokens.issued(token);
+    let ahead = record_ahead(tokens, host);
+    assert!(ahead > 0);
+    assert_eq!(record_ahead(tokens, host), 0);
+    assert_eq!(tokens.count(Count::OpsAhead), u64::try_from(ahead).unwrap());
+    tokens.set_levels(token, 0);
+    let (start_1, _) = place(1);
+    let (_, end_0) = place(0);
+    read(tokens, token, start_1, &whole[start_1..end_0]);
+    tokens.issued(token);
+    drain(tokens, host);
+    assert!(tokens.count(Count::OpsAtDrain) > 0);
+    assert_eq!(tokens.count(Count::Drains), 1);
+    let grown = tokens.shown(token).unwrap();
+    assert_eq!(grown.first, 0);
+    let texture = Arc::clone(grown.levels.made().unwrap());
+    assert_eq!(texture.state(), RESTING);
+    assert_eq!(
+        read_back(host, &texture, 0, (64, 64)),
+        texels(0, 64 * 64 * 4)
+    );
+    assert_eq!(
+        read_back(host, &texture, 2, (16, 16)),
+        texels(2, 16 * 16 * 4)
+    );
+    assert!(send_from(tokens, host).is_none());
+    tokens.release(token);
+}
+
+/// Tokens of the test's image whose levels are read whole and issued into
+/// `tokens`, `count` of them, their ops queued: the tokens.
+fn queue_burst(tokens: &Layer, count: usize) -> Vec<u64> {
+    let whole = image();
+    (0..count)
+        .map(|_| {
+            let token = tokens.hand_out(&range(tokens::Kind::InPlace, 0));
+            read(tokens, token, 0, &whole);
+            tokens.issued(token);
+            token
+        })
+        .collect()
+}
+
+/// A bench of what a drain costs the submitting thread in a burst of
+/// streamed levels: rounds of 64 tokens, three levels each and so 192
+/// uploads a drain, as the busiest seconds of play sent about 200 a drain,
+/// drained as the submitting thread drains them with nothing recorded
+/// ahead, and with the drains' thread's work done first, as it records
+/// the ops while they are queued. Prints the median and the 90th
+/// percentile of the drain's time on the submitting thread each way.
+#[test]
+#[ignore = "bench: cargo test --release -p ravana-graphics drains_recorded_ahead_cost -- --ignored --nocapture"]
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn drains_recorded_ahead_cost() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let tokens: &'static Layer = Box::leak(Box::new(Layer::new(false)));
+    let mut spans = [Vec::new(), Vec::new()];
+    for round in 0..40 {
+        let ahead = round % 2 == 1;
+        let burst = queue_burst(tokens, 64);
+        if ahead {
+            while record_ahead(tokens, host) > 0 {}
+        }
+        let began = std::time::Instant::now();
+        let drained = send_from(tokens, host).unwrap();
+        spans[usize::from(ahead)].push(began.elapsed());
+        host.run_now(&[drained.command_list()]).unwrap();
+        drained.landed(host);
+        for token in burst {
+            tokens.release(token);
+        }
+    }
+    for (name, times) in ["at the drain", "recorded ahead"].iter().zip(&mut spans) {
+        times.sort_unstable();
+        let at = |share: usize| times[(times.len() - 1) * share / 100].as_secs_f64() * 1e3;
+        println!(
+            "a drain of 192 uploads, {name}: {:.3} ms at the half, {:.3} ms at the 90th",
+            at(50),
+            at(90)
+        );
+    }
 }
 
 /// On the card: with textures made ahead the worker that detiled a

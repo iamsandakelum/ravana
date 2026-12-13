@@ -131,7 +131,7 @@ pub unsafe extern "system" fn map_physical_pages_scatter(
     if addresses.is_null() {
         return 0;
     }
-    groups::lift();
+    let _lifted = groups::lift();
     let list = unsafe { std::slice::from_raw_parts(addresses, count) };
     if groups::wanted() > 1 && count > 1 && list.iter().all(|&address| address % PAGE == 0) {
         let numbers: Vec<u64> = if pages.is_null() {
@@ -314,7 +314,7 @@ pub(crate) fn copy_locked(to: u64, from: u64, len: u64, runs: bool, in_books: bo
 /// thread, the copies go page by page in groups.
 pub fn copy_many(list: &[(u64, u64, u64)]) -> bool {
     let timing = costs::start();
-    groups::lift();
+    let _lifted = groups::lift();
     let grouped = (groups::wanted() > 1)
         .then(|| {
             let pages: Option<Vec<(usize, usize, usize)>> = list

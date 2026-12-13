@@ -11,8 +11,14 @@
 //! and ranges guarded at submission, ranges declared written, megabytes
 //! sent to card sides, pieces compared on the card, pieces fetched back
 //! and snapshot megabytes.
-//! `RAVANA_CLASS_COUNTS=0` counts nothing.
+//! `RAVANA_CLASS_COUNTS=0` counts nothing. Whether a range lies in the
+//! alias pool is asked at every fill, title copy and refresh of a
+//! submission and for every step the card might take, so with
+//! `RAVANA_POOL_APART` the pool's reservations are kept apart and a range
+//! none of them holds is answered with no lookup among the title's other
+//! reservations, tens of thousands of commits in its arena among them.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ravana_core::switches::{Flag, Rule};
@@ -20,6 +26,25 @@ use ravana_core::switches::{Flag, Rule};
 /// Whether the work is counted by class: `RAVANA_CLASS_COUNTS`, on unless
 /// 0.
 static CLASS_COUNTS: Flag = Flag::new("RAVANA_CLASS_COUNTS", Rule::OnUnlessZero);
+
+/// Whether the alias pool's reservations are kept apart, so a range none of
+/// them holds is known outside the pool at once: `RAVANA_POOL_APART`, on
+/// unless 0.
+static POOL_APART: Flag = Flag::new("RAVANA_POOL_APART", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's word, for its own thread alone, on keeping the pool's
+    /// reservations apart: none as `RAVANA_POOL_APART` says.
+    static APART_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Has the calling test's thread keep the pool's reservations apart or not,
+/// whatever `RAVANA_POOL_APART` says; none goes back to it.
+#[cfg(test)]
+pub fn force_pool_apart(forced: Option<bool>) {
+    APART_FORCED.set(forced);
+}
 
 /// The XMem flags of the title's graphics heap.
 const GRAPHICS_HEAP: u64 = 0x27;
@@ -142,6 +167,34 @@ pub fn pool_bytes() -> u64 {
         })
         .map(|(start, end)| u64::try_from(end.saturating_sub(start)).unwrap_or(0))
         .sum()
+}
+
+/// Whether the reservation holding all of `[start, start + length)`, a
+/// length of 0 taken as 1, is one of the title's alias pool, as [`of`]
+/// classes it: with the pool's reservations kept apart,
+/// `RAVANA_POOL_APART`, a range none of them holds is not, with no lookup
+/// among the others.
+pub fn in_pool(start: u64, length: u64) -> bool {
+    let (Ok(at), Ok(bytes)) = (usize::try_from(start), usize::try_from(length.max(1))) else {
+        return false;
+    };
+    if pool_apart() && !ravana_watch::reservations::kept_holds(at, bytes) {
+        return false;
+    }
+    class_of(ravana_watch::reservations::holding(at, bytes)) == Class::Pool
+}
+
+/// Whether the pool's reservations are kept apart: `RAVANA_POOL_APART`, or
+/// a test's word, the watch asked to keep them apart at the first ask, as
+/// it keeps one kind apart.
+fn pool_apart() -> bool {
+    static KEPT: OnceLock<bool> = OnceLock::new();
+    let kept = || *KEPT.get_or_init(|| ravana_watch::reservations::keep_apart(ALIAS_POOL));
+    #[cfg(test)]
+    if let Some(forced) = APART_FORCED.get() {
+        return forced && kept();
+    }
+    POOL_APART.on() && kept()
 }
 
 /// The class of memory a reservation of XMem flags and protection

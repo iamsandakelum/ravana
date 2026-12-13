@@ -367,7 +367,7 @@ pub fn member(object: usize, address: u64, description: &ResourceDescription) {
     } else {
         footprint(description).map_or(0, |(size, _)| size)
     };
-    if bytes == 0 || census::of(address, bytes, false) != Class::Pool {
+    if bytes == 0 || !census::in_pool(address, bytes) {
         return;
     }
     let member = Member {

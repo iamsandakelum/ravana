@@ -49,7 +49,7 @@ use ravana_core::switches::{Flag, Rule};
 
 pub use buffers::{Destination, Hold};
 pub use detile::{Image, Levels, Shape, Staging, shape, shifted};
-pub use drain::{Drained, RESTING, send, send_from, settle};
+pub use drain::{Drained, RESTING, record_ahead, send, send_from, settle};
 pub use drops::counts as drop_counts;
 pub use kept::Figures;
 pub use line::speak;
@@ -227,6 +227,11 @@ pub enum Count {
     /// Textures made by the worker that detiled the levels uploaded into
     /// them, `RAVANA_LEVELS_AHEAD`.
     MadeAhead,
+    /// Ops the drains' thread recorded ahead of the drain that sends them,
+    /// `RAVANA_DRAINS_AHEAD`.
+    OpsAhead,
+    /// Ops the drain recorded itself on the submitting thread.
+    OpsAtDrain,
     /// Textures a drain made, finding them unmade.
     MadeByDrain,
     /// Resource objects asked for at a token, none made.
@@ -471,6 +476,8 @@ pub struct Layer {
     check: bool,
     /// Which textures are made ahead of the drain.
     ahead: Ahead,
+    /// The ops recorded ahead of the next drain into the list it sends.
+    recorded: Mutex<drain::Recorded>,
 }
 
 /// Which of a layer's textures are made ahead of the drain that sends
@@ -496,6 +503,7 @@ impl Layer {
             keep,
             check: false,
             ahead: Ahead::default(),
+            recorded: Mutex::new(drain::Recorded::default()),
         }
     }
 
@@ -1138,6 +1146,17 @@ impl Layer {
     /// The ops waiting for the drain, in their order.
     pub fn take(&self) -> Vec<Op> {
         self.queue().take()
+    }
+
+    /// The first ops waiting for the drain, at least `most` where as many
+    /// wait and to the end of the last one's exchange, in their order.
+    pub fn take_front(&self, most: usize) -> Vec<Op> {
+        self.queue().take_front(most)
+    }
+
+    /// The list recorded ahead of the next drain, held.
+    fn recorded(&self) -> MutexGuard<'_, drain::Recorded> {
+        self.recorded.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Puts `ops`, taken by a drain that could not send them, back ahead of
