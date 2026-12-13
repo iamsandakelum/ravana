@@ -530,6 +530,7 @@ fn bootstrap() -> Result<u32, String> {
     tracing::info!(target: "host", ?paced, "the process's pace");
     libraries::hook_late_loads(places);
     stacks::schedule();
+    stacks::report_stalls();
     exit::register();
     ravana_platform::kernel::placing::started();
     for library in libraries {
