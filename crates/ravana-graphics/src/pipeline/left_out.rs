@@ -4,9 +4,9 @@
 //! short hash in `RAVANA_LEAVE_OUT`, a comma list of 16 hex digits each,
 //! others ignored, which by default names the pass that compacts one of the
 //! title's heaps on the card, 11.85 ms of the card's time a frame in the
-//! first area played, and the pass that mixes heat haze and in-scattered
-//! light into the picture, which reads distances the glass pass spoils, and
-//! when set, empty or `none` included, names those it lists instead; on an
+//! first area played, and with `RAVANA_MIST_PASS=0` the mist pass too,
+//! which blends the light mist and fog scatter into the distance, and when
+//! set, empty or `none` included, names those it lists instead; on an
 //! AMD card, a stage named by its short hash in `RAVANA_AMD_LEAVE_OUT`,
 //! which by default names the breakable glass's depth prepass, whose
 //! pipeline AMD's driver fails to compile on RDNA 3 and 4 cards; a
@@ -16,7 +16,7 @@
 //! the screen probes' ray activation with
 //! `RAVANA_ACTIVATE_RAYS=0`. `RAVANA_RUN_LEFT_OUT` lets programs run
 //! again whatever leaves them out: a comma list of short hashes and of
-//! sets, `heap-relocation` and `heat-haze` for the two defaults, `listed`
+//! sets, `heap-relocation` and `mist` for those two passes, `listed`
 //! for every program the list names, `resolves`, `probe-rays`, and `all`.
 //! Programs are known by the length and the FNV-1a 64 of a name a
 //! container holds after `CS_`, so no name of the title's sits in the
@@ -50,17 +50,33 @@ static RT_RESOLVE: Flag = Flag::new("RAVANA_RT_RESOLVE", Rule::SetNotZero);
 /// Keeps the screen probes' ray activation: on unless 0.
 static ACTIVATE_RAYS: Flag = Flag::new("RAVANA_ACTIVATE_RAYS", Rule::OnUnlessZero);
 
+/// Runs the mist pass: on unless 0, which leaves it out by default as
+/// before.
+static MIST_PASS: Flag = Flag::new("RAVANA_MIST_PASS", Rule::OnUnlessZero);
+
 /// The short hashes left out by default: the pass that compacts one of the
-/// title's heaps and the pass that mixes heat haze and in-scattered light
-/// into the picture.
-pub const DEFAULT: [&str; 2] = [HEAP_RELOCATION, HEAT_HAZE];
+/// title's heaps.
+pub const DEFAULT: [&str; 1] = [HEAP_RELOCATION];
+
+/// The short hashes left out by default with `RAVANA_MIST_PASS=0`: the
+/// heap compaction pass and the mist pass.
+const WITHOUT_MIST: [&str; 2] = [HEAP_RELOCATION, MIST];
 
 /// The pass that works out the moves compacting one of the title's heaps.
 pub const HEAP_RELOCATION: &str = "02384a60fda6f2d0";
 
-/// The pass that mixes heat haze and in-scattered light into the picture,
-/// dispatched indirectly.
-pub const HEAT_HAZE: &str = "731a39171b568298";
+/// The mist pass: it mixes the light mist and fog scatter, the blur they
+/// give the distance and heat haze into the picture, over the tiles of 16
+/// by 16 pixels the game lists for it, dispatched indirectly. The game asks
+/// for it once a frame through most of its play; its forms without heat
+/// haze or over the whole picture run as the game picks them.
+pub const MIST: &str = "731a39171b568298";
+
+/// The short hashes left out by default: the mist pass among them unless
+/// `mist`.
+fn defaults(mist: bool) -> &'static [&'static str] {
+    if mist { &DEFAULT } else { &WITHOUT_MIST }
+}
 
 /// The short hashes left out by default on an AMD card: the breakable
 /// glass's depth prepass.
@@ -172,8 +188,8 @@ pub struct Again {
 
 impl Again {
     /// What `text` lets run again: its short hashes, and its sets
-    /// `heap-relocation`, `heat-haze`, `listed`, `resolves`, `probe-rays`
-    /// and `all`; other words left out.
+    /// `heap-relocation`, `mist` or as before `heat-haze`, `listed`,
+    /// `resolves`, `probe-rays` and `all`; other words left out.
     pub fn of(text: &str) -> Self {
         let mut again = Self {
             programs: listed(text),
@@ -184,8 +200,8 @@ impl Again {
                 "heap-relocation" => {
                     again.programs.insert(HEAP_RELOCATION.to_owned());
                 }
-                "heat-haze" => {
-                    again.programs.insert(HEAT_HAZE.to_owned());
+                "mist" | "heat-haze" => {
+                    again.programs.insert(MIST.to_owned());
                 }
                 "listed" => again.listed = true,
                 "resolves" => again.resolves = true,
@@ -228,15 +244,20 @@ pub struct Rules {
 
 impl Rules {
     /// The rules the switches choose: the short hashes `RAVANA_LEAVE_OUT`
-    /// lists when set, else the defaults; on an AMD card those
-    /// `RAVANA_AMD_LEAVE_OUT` lists when set, else its defaults; hit
-    /// resolves kept with the builder, host structures or
-    /// `RAVANA_RT_RESOLVE`; the probes' rays unless 0; what
-    /// `RAVANA_RUN_LEFT_OUT` lets run again.
+    /// lists when set, else the defaults, the mist pass among them with
+    /// `RAVANA_MIST_PASS=0`; on an AMD card those `RAVANA_AMD_LEAVE_OUT`
+    /// lists when set, else its defaults; hit resolves kept with the
+    /// builder, host structures or `RAVANA_RT_RESOLVE`; the probes' rays
+    /// unless 0; what `RAVANA_RUN_LEFT_OUT` lets run again.
     fn chosen() -> &'static Self {
         static CHOSEN: LazyLock<Rules> = LazyLock::new(|| Rules {
             listed: LEAVE_OUT.get().map_or_else(
-                || DEFAULT.iter().map(|&short| short.to_owned()).collect(),
+                || {
+                    defaults(MIST_PASS.on())
+                        .iter()
+                        .map(|&short| short.to_owned())
+                        .collect()
+                },
                 listed,
             ),
             amd_listed: AMD_LEAVE_OUT.get().map_or_else(
@@ -285,16 +306,16 @@ const LISTED: &str = "a program RAVANA_LEAVE_OUT names";
 /// The reason the heap compaction pass gives when the list names it.
 const HEAP_LISTED: &str = "the heap compaction pass, which RAVANA_LEAVE_OUT leaves out by default";
 
-/// The reason the heat haze pass gives when the list names it.
-const HAZE_LISTED: &str = "the heat haze pass, which RAVANA_LEAVE_OUT leaves out by default";
+/// The reason the mist pass gives when the list names it.
+const MIST_LISTED: &str = "the mist pass, which RAVANA_MIST_PASS=0 or RAVANA_LEAVE_OUT leaves out";
 
-/// The reason a program the list names gives, by its short hash: the two
-/// passes left out by default name themselves, so the warm can tell what
-/// it left out.
+/// The reason a program the list names gives, by its short hash: the heap
+/// compaction pass and the mist pass name themselves, so the warm can tell
+/// what it left out.
 fn listed_reason(short: &str) -> &'static str {
     match short {
         HEAP_RELOCATION => HEAP_LISTED,
-        HEAT_HAZE => HAZE_LISTED,
+        MIST => MIST_LISTED,
         _ => LISTED,
     }
 }
@@ -375,7 +396,7 @@ fn speak(_frames: u64, long: bool) {
             .map(|&(calls, _)| calls)
             .sum()
     };
-    let listed = by(LISTED) + by(HEAP_LISTED) + by(HAZE_LISTED);
+    let listed = by(LISTED) + by(HEAP_LISTED) + by(MIST_LISTED);
     let (amd, resolves, probes) = (by(AMD_LISTED), by(RESOLVE), by(PROBE));
     asked.sort_by_key(|&(calls, _)| std::cmp::Reverse(calls));
     let most: Vec<String> = asked

@@ -16,6 +16,8 @@ use crate::lower::Refusal;
 use crate::native::Stage;
 use crate::native::tests::{fssm, part};
 
+mod mist;
+
 /// The root parameter slot of the root view a test program writes.
 const SLOT: u8 = 1;
 
