@@ -35,7 +35,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -124,7 +124,16 @@ const TRANSLATION_EVERY: Duration = Duration::from_millis(250);
 /// The panel's lines: the workers graph, which follows the translation
 /// and then the builders, then the build's notes, a row for each kind, as
 /// [`note_rows`] gives them.
-const LINES: usize = 6;
+const LINES: usize = 7;
+
+/// The records a build counts, built and still to tell, from which it is
+/// a whole build, as after an update of Ravana or of the graphics driver,
+/// and the panel says it runs once.
+const WHOLE_BUILD: u64 = 10_000;
+
+/// The pipelines built after which a whole build goes faster, most of the
+/// programs they share built by then.
+const FASTER_AFTER: u64 = 10_000;
 
 /// The workers graph's name while the shaders are translated.
 const TRANSLATING: &str = "translating";
@@ -891,6 +900,9 @@ struct Shared<'a> {
     /// Records left out by choice, as the hit resolves of traced rays are
     /// while no structures are built.
     left_out: AtomicU64,
+    /// Why records were left out by choice: a bit of [`WHY_LEFT_OUT`] for
+    /// each reason seen.
+    left_out_why: AtomicU8,
     /// Records set aside.
     set_aside: AtomicU64,
     /// Records not yet told of.
@@ -968,6 +980,8 @@ impl Shared<'_> {
         for told in std::iter::once(record).chain(twins) {
             if !built && chosen(rest) {
                 self.left_out.fetch_add(1, Ordering::Relaxed);
+                self.left_out_why
+                    .fetch_or(left_out_bit(rest), Ordering::Relaxed);
             } else if !built {
                 self.panel.warn(1);
             }
@@ -996,6 +1010,8 @@ impl Shared<'_> {
     fn unbuilt(&self, record: usize, why: &str) {
         if chosen(why) {
             self.left_out.fetch_add(1, Ordering::Relaxed);
+            self.left_out_why
+                .fetch_or(left_out_bit(why), Ordering::Relaxed);
         } else {
             self.panel.warn(1);
         }
@@ -1050,6 +1066,44 @@ fn chosen(why: &str) -> bool {
     why.starts_with("never built, by choice")
 }
 
+/// The reasons records are left out by choice, each as the words its
+/// refusal holds and as the panel names it, in the order the panel names
+/// them; a bit each, the first the lowest. A reason none of them holds is
+/// one a program `RAVANA_LEAVE_OUT` lists gives.
+const WHY_LEFT_OUT: [(&str, &str); 5] = [
+    ("traced rays' hits", "ray tracing off"),
+    ("probes' ray activation", "probe rays off"),
+    ("heap compaction pass", "heap compaction"),
+    ("heat haze pass", "heat haze"),
+    ("RAVANA_AMD_LEAVE_OUT", "AMD list"),
+];
+
+/// The panel's name for a reason none of [`WHY_LEFT_OUT`] holds.
+const LISTED_LEFT_OUT: &str = "RAVANA_LEAVE_OUT";
+
+/// The bit of [`WHY_LEFT_OUT`] for the reason `why` gives, the bit past
+/// them for any other.
+fn left_out_bit(why: &str) -> u8 {
+    WHY_LEFT_OUT
+        .iter()
+        .position(|(words, _)| why.contains(words))
+        .map_or(1 << WHY_LEFT_OUT.len(), |at| 1 << at)
+}
+
+/// The panel's names for the reasons in `bits`, in the order of
+/// [`WHY_LEFT_OUT`], joined.
+fn left_out_names(bits: u8) -> String {
+    WHY_LEFT_OUT
+        .iter()
+        .map(|&(_, name)| name)
+        .chain(std::iter::once(LISTED_LEFT_OUT))
+        .enumerate()
+        .filter(|&(at, _)| bits & (1 << at) != 0)
+        .map(|(_, name)| name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// How long `left` records are likely to take after `told` were told of
 /// in `taken`, at that pace; none before ten were, while the pace still
 /// settles, or after none are left.
@@ -1101,6 +1155,8 @@ struct Tally {
     refused: u64,
     /// Records left out by choice.
     left_out: u64,
+    /// Why they were: a bit of [`WHY_LEFT_OUT`] for each reason seen.
+    left_out_why: u8,
     /// Records set aside.
     set_aside: u64,
     /// What each worker is doing.
@@ -1732,6 +1788,7 @@ impl Work<'_> {
             identical: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             left_out: AtomicU64::new(0),
+            left_out_why: AtomicU8::new(0),
             set_aside: AtomicU64::new(0),
             left: AtomicU64::new(left as u64),
             naming: self.naming.as_ref(),
@@ -3109,19 +3166,50 @@ fn settle(tally: &Tally, lines: &[Arc<Line>; LINES]) {
 
 /// The build's notes from `tally` at `now`, each a row of the panel's grid
 /// for one kind, and an empty row, which takes no room, where there is
-/// nothing to tell. First come the records left out by choice, as the hit
-/// resolves of traced rays are while no structures are built. While
-/// `building`, the workers waiting for memory with the commit left follow,
-/// then the slowest build at hand once it takes long. Last come the records
-/// refused and those set aside.
+/// nothing to tell. While a whole build is `building`, a note in the accent
+/// says it runs once, and until its first 10,000 pipelines are built that
+/// it goes faster after them. Then come the records left out by choice,
+/// with the reasons seen, as the hit resolves of traced rays are while no
+/// structures are built. While `building`, the workers waiting for memory
+/// with the commit left follow, then the slowest build at hand once it
+/// takes long. Last come the records refused and those set aside.
 fn note_rows(tally: &Tally, now: Instant, building: bool) -> [Row; LINES - 1] {
     let none = || Row::text(Vec::new());
     let count = |value: u64| plain(progress::grouped(value));
+    let once = if building && tally.built + tally.queued >= WHOLE_BUILD {
+        let row = Row::status(
+            Mark::Info,
+            "one time",
+            vec![(
+                Tone::Accent,
+                String::from("again only after a Ravana or graphics driver update"),
+            )],
+        );
+        if tally.built < FASTER_AFTER {
+            row.more(vec![vec![(
+                Tone::Accent,
+                format!(
+                    "builds speed up after the first {} pipelines",
+                    progress::grouped(FASTER_AFTER)
+                ),
+            )]])
+        } else {
+            row
+        }
+    } else {
+        none()
+    };
     let left_out = if tally.left_out > 0 {
         Row::status(
             Mark::Info,
             "left out",
-            vec![count(tally.left_out), quiet(" (ray tracing off)")],
+            vec![
+                count(tally.left_out),
+                quiet(format!(
+                    " by design ({})",
+                    left_out_names(tally.left_out_why)
+                )),
+            ],
         )
     } else {
         none()
@@ -3172,7 +3260,7 @@ fn note_rows(tally: &Tally, now: Instant, building: bool) -> [Row; LINES - 1] {
     } else {
         none()
     };
-    [left_out, memory, slowest, refused, set_aside]
+    [once, left_out, memory, slowest, refused, set_aside]
 }
 
 /// The cell of a worker in `slot` at `now`: empty while idle, in a
@@ -3351,10 +3439,11 @@ pub(crate) mod tests {
         Ahead, BOOK_EARLY, BOOK_FOLDER, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS,
         FIRST_PIPELINES, FIRST_SAMPLERS, Face, LINES, Order, Outcome, Places, SLOW_FILE, Slot,
         Tally, Translation, about, book_bytes, book_entries, book_keys, book_records, book_share,
-        book_source, building_row, chosen, first_samplers, keys_of, mark_rt_cores, note_rows,
-        nothing_sheet, play_tiers, recording_row, records_taken, rt_cores_warmed,
-        runtime_fingerprint, samplers_source, shipped, slow_of, stages, structures_kept, time_left,
-        translating_row, warm_environment, with_rays, with_structures, write_built_keys,
+        book_source, building_row, chosen, first_samplers, keys_of, left_out_bit, left_out_names,
+        mark_rt_cores, note_rows, nothing_sheet, play_tiers, recording_row, records_taken,
+        rt_cores_warmed, runtime_fingerprint, samplers_source, shipped, slow_of, stages,
+        structures_kept, time_left, translating_row, warm_environment, with_rays, with_structures,
+        write_built_keys,
     };
     use crate::guard::WIDEST;
 
@@ -4286,6 +4375,7 @@ pub(crate) mod tests {
         let noted = Tally {
             refused: 2,
             left_out: 1_002,
+            left_out_why: left_out_bit(RAYS_OFF_WHY),
             set_aside: 1,
             slots: vec![
                 Slot::Memory,
@@ -4300,15 +4390,19 @@ pub(crate) mod tests {
             .iter()
             .map(|row| drawn(row, 76))
             .collect();
-        assert_eq!(building[0], "» left out    1,002 (ray tracing off)");
-        assert!(
-            building[1].starts_with("! memory      1 waiting · "),
-            "{}",
-            building[1]
+        assert_eq!(building[0], "");
+        assert_eq!(
+            building[1],
+            "» left out    1,002 by design (ray tracing off)"
         );
-        assert_eq!(building[2], "! slowest     #1,234 · 45 s");
-        assert_eq!(building[3], "! refused     2");
-        assert_eq!(building[4], "× set aside   1");
+        assert!(
+            building[2].starts_with("! memory      1 waiting · "),
+            "{}",
+            building[2]
+        );
+        assert_eq!(building[3], "! slowest     #1,234 · 45 s");
+        assert_eq!(building[4], "! refused     2");
+        assert_eq!(building[5], "× set aside   1");
         let done: Vec<String> = note_rows(&noted, now, false)
             .iter()
             .map(|row| drawn(row, 76))
@@ -4316,13 +4410,80 @@ pub(crate) mod tests {
         assert_eq!(
             done,
             [
-                "» left out    1,002 (ray tracing off)",
+                "",
+                "» left out    1,002 by design (ray tracing off)",
                 "",
                 "",
                 "! refused     2",
                 "× set aside   1"
             ]
         );
+    }
+
+    /// The refusal of a hit resolve while no structures are built, as the
+    /// builders tell it.
+    const RAYS_OFF_WHY: &str =
+        "never built, by choice: a resolve of traced rays' hits while no structures are built";
+
+    /// Records left out by choice name the reasons seen, in a set order:
+    /// with ray tracing on, the two passes left out by default, and no
+    /// word of ray tracing; a reason none names is the list's.
+    #[test]
+    fn left_out_names_its_reasons() {
+        let heap = "never built, by choice: the heap compaction pass, which RAVANA_LEAVE_OUT leaves out by default";
+        let haze = "never built, by choice: the heat haze pass, which RAVANA_LEAVE_OUT leaves out by default";
+        let listed = "never built, by choice: a program RAVANA_LEAVE_OUT names";
+        assert_eq!(
+            left_out_names(left_out_bit(haze) | left_out_bit(heap)),
+            "heap compaction, heat haze"
+        );
+        assert_eq!(
+            left_out_names(left_out_bit(RAYS_OFF_WHY) | left_out_bit(heap)),
+            "ray tracing off, heap compaction"
+        );
+        assert_eq!(left_out_names(left_out_bit(listed)), "RAVANA_LEAVE_OUT");
+        let tally = Tally {
+            left_out: 2,
+            left_out_why: left_out_bit(heap) | left_out_bit(haze),
+            ..Tally::default()
+        };
+        assert_eq!(
+            drawn(&note_rows(&tally, Instant::now(), false)[1], 76),
+            "» left out    2 by design (heap compaction, heat haze)"
+        );
+    }
+
+    /// A whole build says in the accent that it runs once, and until its
+    /// first 10,000 pipelines are built that it speeds up after them; a
+    /// smaller build, and a build that is done, say nothing of it.
+    #[test]
+    fn a_whole_build_says_it_runs_once() {
+        let now = Instant::now();
+        let whole = Tally {
+            built: 1_200,
+            queued: 25_690,
+            ..Tally::default()
+        };
+        assert_eq!(
+            drawn(&note_rows(&whole, now, true)[0], 76),
+            "» one time    again only after a Ravana or graphics driver update\n              builds speed up after the first 10,000 pipelines"
+        );
+        let later = Tally {
+            built: 12_000,
+            queued: 14_890,
+            ..Tally::default()
+        };
+        assert_eq!(
+            drawn(&note_rows(&later, now, true)[0], 76),
+            "» one time    again only after a Ravana or graphics driver update"
+        );
+        let small = Tally {
+            built: 1_200,
+            queued: 310,
+            ..Tally::default()
+        };
+        assert_eq!(drawn(&note_rows(&small, now, true)[0], 76), "");
+        assert_eq!(drawn(&note_rows(&whole, now, false)[0], 76), "");
     }
 
     /// A moment of a warm before play, for the run panel's tests.
@@ -4378,6 +4539,7 @@ pub(crate) mod tests {
         let mut lines = vec![graph];
         let left_out = Tally {
             left_out: 1_002,
+            left_out_why: left_out_bit(RAYS_OFF_WHY),
             ..Tally::default()
         };
         if matches!(moment, Moment::Building | Moment::Done) {

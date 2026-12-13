@@ -1369,7 +1369,11 @@ fn the_warm_shows_one_phase_after_the_other() {
             );
         }
         assert_eq!(
-            has_row(&drawn, "│ » left out    ", "1,002 (ray tracing off)"),
+            has_row(
+                &drawn,
+                "│ » left out    ",
+                "1,002 by design (ray tracing off)"
+            ),
             matches!(moment, Moment::Building | Moment::Done),
             "{name}: {wide}"
         );

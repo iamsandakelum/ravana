@@ -2026,7 +2026,7 @@ mod tests {
         left_out.lines[1].set(vec![
             (Tone::Quiet, String::from("left out ")),
             plain("1,000"),
-            (Tone::Quiet, String::from(" (ray tracing off)")),
+            (Tone::Quiet, String::from(" by design (ray tracing off)")),
         ]);
         let view = View {
             columns: 81,
