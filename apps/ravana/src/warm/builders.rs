@@ -30,8 +30,10 @@
 //!   two seconds, stays above 4 GiB and its own expected peak, and free
 //!   commit likewise above 2 GiB, or when nothing is building. A record told
 //!   of has given its memory back and counts no more. At most four records
-//!   expected over 512 MiB build at once. A record's expected peak is the slow list's
-//!   MiB, else 128 MiB, or 640 MiB for programs of 256 KiB or more.
+//!   expected over 512 MiB build at once; while four do, the next record
+//!   under 512 MiB goes ahead of the heavy ones waiting, so the other
+//!   workers keep building. A record's expected peak is the slow list's
+//!   MiB, else 128 MiB, or 384 MiB for programs of 256 KiB or more.
 //! - Long builds: a record expected at 8 s or more is built on a thread held
 //!   on the performance cores while it builds, at most one a performance
 //!   core.
@@ -116,8 +118,9 @@ const MOST_HEAVY: usize = 4;
 const PLAIN_MIB: u32 = 128;
 
 /// The expected peak of a record of large programs no warm measured, in
-/// MiB.
-const LARGE_MIB: u32 = 640;
+/// MiB. It stays under [`HEAVY_MIB`]: nearly all builds measured slow peak
+/// far below it, and the free memory read holds back the rare large one.
+const LARGE_MIB: u32 = 384;
 
 /// The bytes of programs from which a record is large.
 const LARGE_BYTES: u64 = 256 << 10;
@@ -605,8 +608,9 @@ fn start_wanted(pass: &Pass<'_, '_>, state: &mut State, sender: &Sender<Event>) 
 
 /// Gives the ready builders of `state` records while they have threads
 /// free and the memory admits them: the quarantine one at a time from its
-/// own queue, the others from the queue in order; a record expected long
-/// holds its thread on the performance cores while such holds are free.
+/// own queue, the others from the queue in order, [`next_place`]; a record
+/// expected long holds its thread on the performance cores while such
+/// holds are free.
 fn feed(pass: &Pass<'_, '_>, state: &mut State) {
     state.waiting = false;
     let now = Instant::now();
@@ -620,14 +624,6 @@ fn feed(pass: &Pass<'_, '_>, state: &mut State) {
                 break;
             }
             let quarantine = builder.quarantine;
-            let source = if quarantine {
-                &state.quarantine
-            } else {
-                &state.queue
-            };
-            let Some(&item) = source.front() else {
-                break;
-            };
             let flights = state.builders.iter().flat_map(|builder| &builder.flights);
             let heavy = flights
                 .clone()
@@ -636,6 +632,25 @@ fn feed(pass: &Pass<'_, '_>, state: &mut State) {
             let longs = flights.clone().filter(|flight| flight.long).count();
             let idle = flights.clone().count() == 0;
             let recent = recent_peaks(flights, now);
+            let source = if quarantine {
+                &state.quarantine
+            } else {
+                &state.queue
+            };
+            let place = if quarantine {
+                source.front().map(|_| 0)
+            } else {
+                next_place(source, heavy)
+            };
+            let Some((place, item)) =
+                place.and_then(|place| source.get(place).map(|&item| (place, item)))
+            else {
+                if source.is_empty() {
+                    break;
+                }
+                state.waiting = true;
+                return;
+            };
             if !admits(memory, recent, (item.mib, heavy), idle) {
                 state.waiting = true;
                 return;
@@ -648,11 +663,23 @@ fn feed(pass: &Pass<'_, '_>, state: &mut State) {
             if quarantine {
                 state.quarantine.pop_front();
             } else {
-                state.queue.pop_front();
+                state.queue.remove(place);
                 state.handed += 1;
             }
         }
     }
+}
+
+/// Where in `queue` the next record to give out stands, with `heavy` heavy
+/// records building: the first, unless it is heavy while [`MOST_HEAVY`]
+/// build, when the first record behind it under [`HEAVY_MIB`] goes ahead
+/// of it; none when the queue is empty, or holds only heavy records then.
+fn next_place(queue: &VecDeque<Item>, heavy: usize) -> Option<usize> {
+    let first = queue.front()?;
+    if first.mib <= HEAVY_MIB || heavy < MOST_HEAVY {
+        return Some(0);
+    }
+    queue.iter().position(|item| item.mib <= HEAVY_MIB)
 }
 
 /// The expected peaks of `flights` given out in the last [`RECENT`] at
@@ -1015,13 +1042,13 @@ mod tests {
 
     /// T9 F3: a record's expected time and memory are the slow list's
     /// where it has them, its memory from its programs' size where the list
-    /// measured none; else 4 s and 640 MiB from 256 KiB of programs, 1 s
+    /// measured none; else 4 s and 384 MiB from 256 KiB of programs, 1 s
     /// from 64 KiB and 0.15 s below, 128 MiB both.
     #[test]
     fn expects_from_the_slow_list_or_the_size() {
         assert_eq!(expected(Some((9_000, 2_300)), Some(10)), (9_000, 2_300));
-        assert_eq!(expected(Some((9_000, 0)), Some(300 << 10)), (9_000, 640));
-        assert_eq!(expected(None, Some(256 << 10)), (4_000, 640));
+        assert_eq!(expected(Some((9_000, 0)), Some(300 << 10)), (9_000, 384));
+        assert_eq!(expected(None, Some(256 << 10)), (4_000, 384));
         assert_eq!(expected(None, Some((256 << 10) - 1)), (1_000, 128));
         assert_eq!(expected(None, Some(64 << 10)), (1_000, 128));
         assert_eq!(expected(None, Some(100)), (150, 128));
@@ -1079,6 +1106,33 @@ mod tests {
         assert!(admits((gib(10), gib(10)), 0, (512, 4), false));
         assert!(admits((gib(1), gib(1)), 0, (2_300, 0), true));
         assert!(!admits((gib(64), gib(64)), 0, (600, 4), true));
+    }
+
+    /// The user's warm before play after a translation change: every record
+    /// of large programs went first as heavy, four built and the other
+    /// twenty workers stood idle behind them. A heavy record held back while
+    /// four heavy ones build lets the first record behind it under 512 MiB
+    /// go ahead; with fewer building, or a light record first, the first
+    /// goes; with only heavy records left beside four building, none does.
+    #[test]
+    fn lighter_records_pass_heavy_ones_held_back() {
+        let item = |record, mib| Item {
+            book: 0,
+            record,
+            ms: 4_000,
+            mib,
+            asked: false,
+        };
+        let queue: VecDeque<Item> =
+            [item(0, 640), item(1, 2_300), item(2, 384), item(3, 128)].into();
+        assert_eq!(next_place(&queue, 3), Some(0));
+        assert_eq!(next_place(&queue, 4), Some(2));
+        let heavy_only: VecDeque<Item> = [item(0, 640), item(1, 2_300)].into();
+        assert_eq!(next_place(&heavy_only, 4), None);
+        assert_eq!(next_place(&VecDeque::new(), 0), None);
+        let light_first: VecDeque<Item> = [item(0, 128), item(1, 2_300)].into();
+        assert_eq!(next_place(&light_first, 4), Some(0));
+        assert!(expected(None, Some(256 << 10)).1 <= HEAVY_MIB);
     }
 
     /// Long builds are held one a performance core: two logical processors
