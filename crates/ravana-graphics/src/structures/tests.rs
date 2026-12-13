@@ -1506,6 +1506,122 @@ fn a_copy_builds_the_source_the_title_asked_before_it_on_the_card() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// Where a bottom level the title asked before giving its memory back
+/// waits as the give-back is called.
+#[derive(Debug, Clone, Copy)]
+enum Waited {
+    /// In its list's calls, applied only after the give-back's call, then
+    /// held for a later frame.
+    Unapplied,
+    /// Held for a later frame in a block the title's arena then gives back
+    /// whole, while a call made before the give-back is still open.
+    InBlock,
+}
+
+/// On the card: a bottom level the title asks before it gives that memory
+/// back never stands after the give-back, wherever it waited. One whose
+/// call Ravana applies only after the give-back's call is dropped as it
+/// is applied, so the bottom level the title builds there after the
+/// give-back stands once a later frame's call is sent; one waiting for a
+/// later frame in a block the title's arena gives back whole, while a call
+/// made before the give-back is open, is dropped as that later call would
+/// give it, so nothing stands in the block. Each is counted. With
+/// `RAVANA_RT_GIVE_BACKS_WIN=0` each goes at the later frame's call and
+/// stands after the give-back: over the newer bottom level at its address,
+/// or alone in the block given back.
+#[test]
+fn a_bottom_level_asked_before_its_memory_went_back_never_stands_after_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let built = |at: u64| job(at, 0, 0, Inputs::Bottom(vec![triangles]));
+    let held = |list: &mut HostList, at: u64| {
+        super::OVER_TARGET_TESTED.set(true);
+        crate::frame_begun();
+        super::called(host, list, vec![built(at)], false);
+        super::OVER_TARGET_TESTED.set(false);
+        submitted(list);
+    };
+    let stood = |base: u64, waited: Waited| {
+        let (address, top) = (base + 0x1000, base + 0x10_0000);
+        let gone = super::budget::gone();
+        let open = matches!(waited, Waited::InBlock).then(|| {
+            block_made(base, 0x8000);
+            super::order::called()
+        });
+        let first = super::order::called();
+        let mut stale = HostList::fresh(host).unwrap();
+        super::book::calling(&mut stale, first);
+        let newer = match waited {
+            Waited::Unapplied => {
+                given_back(address);
+                let second = super::order::called();
+                let mut fresh = HostList::fresh(host).unwrap();
+                super::book::calling(&mut fresh, second);
+                record_jobs(host, &mut fresh, &[built(address)], false);
+                submitted(&mut fresh);
+                ran(host, fresh);
+                let newer = at(address);
+                held(&mut stale, address);
+                newer
+            }
+            Waited::InBlock => {
+                held(&mut stale, address);
+                super::given_back_told(base, super::Told::Elsewhere);
+                None
+            }
+        };
+        ran(host, stale);
+        crate::frame_begun();
+        let instances = [instance(address)];
+        brought_up(
+            host,
+            instances.as_ptr().expose_provenance(),
+            size_of_val(&instances),
+        );
+        let third = super::order::called();
+        let mut later = HostList::fresh(host).unwrap();
+        super::book::calling(&mut later, third);
+        super::called(
+            host,
+            &mut later,
+            vec![job(top, 0, 0, laid(&instances))],
+            false,
+        );
+        submitted(&mut later);
+        ran(host, later);
+        drop(open);
+        super::budget::forget(base, base + 0x8000);
+        (super::budget::gone() - gone, at(address) == newer)
+    };
+    let both = [Waited::Unapplied, Waited::InBlock];
+    let mut base = 0x7D90_0000_0000;
+    for waited in both {
+        assert_eq!(stood(base, waited), (1, true), "{waited:?}");
+        base += 0x1000_0000;
+    }
+    super::order::LOST_TESTED.set(true);
+    let lost: Vec<(u64, bool)> = both
+        .iter()
+        .map(|&waited| {
+            base += 0x1000_0000;
+            stood(base, waited)
+        })
+        .collect();
+    super::order::LOST_TESTED.set(false);
+    assert_eq!(lost, [(0, false); 2]);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// On the card, with the card past its memory target and host structures'
 /// own memory with room, as after a load fills the card with textures: a
 /// bottom level held for memory, named by a top level that finds it

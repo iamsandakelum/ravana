@@ -15,7 +15,13 @@
 //! it ([`settle`]). A call left open past [`STALE`] holds no give-back
 //! back, counted. Streamed memory the game releases, where its prebuilt
 //! bottom levels lie, takes its number and waits its turn the same way
-//! ([`release`]).
+//! ([`release`]). A bottom level a call asked before memory given back or
+//! released holding its address never stands after it, unless
+//! `RAVANA_RT_GIVE_BACKS_WIN=0`: its build is dropped, counted, as its call
+//! is applied after the give-back's, as it is about to be given after
+//! waiting for a later frame or taken by a copy called after the
+//! give-back, and once the give-back ends what it gives back
+//! ([`given_back_after`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +40,19 @@ thread_local! {
     /// their memory back, as the switch at 0 has it; off for every other
     /// test.
     pub(super) static AT_CALL_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a bottom level a call asked before memory given back or
+/// released holding its address is dropped wherever it waits:
+/// `RAVANA_RT_GIVE_BACKS_WIN`, on unless 0.
+static WIN: Flag = Flag::new("RAVANA_RT_GIVE_BACKS_WIN", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread keeps a bottom level asked before
+    /// memory given back holding its address, as `RAVANA_RT_GIVE_BACKS_WIN=0`
+    /// has it; off for every other test.
+    pub(super) static LOST_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// How long a call stays open before it holds no give-back back.
@@ -82,6 +101,20 @@ pub(super) struct Given {
     pub(super) told: bool,
 }
 
+impl Given {
+    /// Whether it holds title address `at` before it ends what it gives
+    /// back: the streamed memory released, the whole block where the
+    /// title's arena told it one, else its address alone.
+    fn holds(&self, at: u64) -> bool {
+        let bytes = match (self.released, self.block) {
+            (Some(bytes), _) => bytes,
+            (None, Some(size)) if self.told => size,
+            _ => 1,
+        };
+        (self.memory..self.memory.saturating_add(bytes.max(1))).contains(&at)
+    }
+}
+
 /// The numbers taken, the calls open and the give-backs waiting.
 #[derive(Debug)]
 struct Order {
@@ -121,6 +154,31 @@ pub(super) fn on() -> bool {
         return false;
     }
     IN_ORDER.on()
+}
+
+/// Whether a bottom level asked before memory given back or released
+/// holding its address is dropped: the switch, and in a test unless its
+/// thread turned it off.
+pub(super) fn wins() -> bool {
+    #[cfg(test)]
+    if LOST_TESTED.get() {
+        return false;
+    }
+    WIN.on()
+}
+
+/// Whether memory given back or released holding title address `at`
+/// waits, numbered after `asked` and before `before`, for the calls before
+/// it: a bottom level the call numbered `asked` asked there never stands
+/// after it. Never with the switch at 0.
+pub(super) fn given_back_after(at: u64, asked: u64, before: u64) -> bool {
+    if !wins() {
+        return false;
+    }
+    order()
+        .waiting
+        .iter()
+        .any(|given| given.number > asked && given.number < before && given.holds(at))
 }
 
 /// A structure call of the title's, by its number, open while it lives;

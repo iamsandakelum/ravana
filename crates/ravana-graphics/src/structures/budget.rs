@@ -35,7 +35,9 @@
 //! past the share, counted; one whose call's list is not sent yet is passed
 //! over, and one whose list was let go unsent is dropped, counted. A build
 //! asked again for the same address replaces the one waiting there, memory
-//! the title gives back takes the builds waiting in it, and a copy of a
+//! the title gives back takes the builds waiting in it, and those its
+//! calls asked before it there as they come, unless
+//! `RAVANA_RT_GIVE_BACKS_WIN=0` (`order`), and a copy of a
 //! bottom level that waits has it built at once, as one of a bottom level
 //! given on another list not sent yet has it built again
 //! (`RAVANA_RT_COPY_SOURCES_AGAIN`). The title's copies and
@@ -61,7 +63,7 @@ use std::sync::{Mutex, PoisonError};
 use ravana_core::switches::{Flag, Number, Rule};
 
 use super::frozen::{self, Frozen, Usable};
-use super::{Inputs, Job, UPDATE, cost, index_format, timing};
+use super::{Inputs, Job, UPDATE, cost, index_format, order, timing};
 
 /// `RAVANA_RT_BUILDS_PER_FRAME`: the builds and rehydrates of bottom
 /// levels a frame gives the card, 0 for all.
@@ -300,6 +302,14 @@ pub(super) trait Ways {
     /// The number of the list the call records on.
     fn list(&self) -> u64;
 
+    /// The number of the title's call recorded now (`order`); 0 for none.
+    fn call(&self) -> u64;
+
+    /// Whether memory given back or released after the call numbered
+    /// `asked` holds title address `at`, so a bottom level that call asked
+    /// there never stands (`order`).
+    fn given_back(&self, at: u64, asked: u64) -> bool;
+
     /// The addresses top levels' instances named and found no structure at
     /// since the sample's places written stood at `seen`, with `seen` moved
     /// on (`instances`).
@@ -325,8 +335,9 @@ pub(super) struct Queue {
     /// What the current frame gave.
     given: Given,
     /// The bottom levels waiting, oldest first, each with the frame it was
-    /// held at.
-    waiting: VecDeque<(Held, u64)>,
+    /// held at and the number of the title's call that asked it, 0 for
+    /// none.
+    waiting: VecDeque<(Held, u64, u64)>,
     /// Builds and updates held for a later frame since the start.
     held: u64,
     /// The addresses top levels named and found no structure at, read as
@@ -343,6 +354,9 @@ pub(super) struct Queue {
     /// waiting ones given past the card's target as top levels named them
     /// or as they waited long.
     memory: [u64; 4],
+    /// Bottom levels dropped since the start as memory given back or
+    /// released after the call that asked them holds their address.
+    gone: u64,
 }
 
 impl Queue {
@@ -362,6 +376,7 @@ impl Queue {
             seen: 0,
             first: [0; 2],
             memory: [0; 4],
+            gone: 0,
         }
     }
 
@@ -382,7 +397,8 @@ impl Queue {
     /// [`Queue::release`] tells,
     /// the addresses top levels named unbuilt read as a frame begins where
     /// `caps` asks it. A job asked for an address replaces one waiting
-    /// there.
+    /// there, and a bottom level whose call memory given back or released
+    /// after it holds the address of is dropped, counted.
     pub(super) fn split(
         &mut self,
         frame: u64,
@@ -398,12 +414,12 @@ impl Queue {
                 self.wanted.dedup();
                 let since = frame.saturating_sub(AGED);
                 for held in ways.revived(&self.wanted) {
-                    self.waiting.push_front((held, since));
+                    self.waiting.push_front((held, since, 0));
                 }
             }
         }
         self.given.roll(frame);
-        self.waiting.retain(|((waiting, _, _), _)| {
+        self.waiting.retain(|((waiting, _, _), _, _)| {
             !jobs
                 .iter()
                 .any(|job| job.destination == waiting.destination)
@@ -412,7 +428,12 @@ impl Queue {
         let earlier = self.release(frame, caps, ways);
         let mut now = Vec::with_capacity(jobs.len());
         let mut refused = Vec::new();
+        let asked = ways.call();
         for job in jobs {
+            if held(&job) && ways.given_back(job.destination, asked) {
+                self.gone += 1;
+                continue;
+            }
             let (nanos, refit) = ways.weigh(&job);
             if !held(&job) {
                 if costed {
@@ -451,7 +472,8 @@ impl Queue {
                     self.memory[0] += 1;
                 }
                 self.held += 1;
-                self.waiting.push_back(((job, rehydrate, kept), frame));
+                self.waiting
+                    .push_back(((job, rehydrate, kept), frame, asked));
             }
         }
         (earlier, now, refused)
@@ -466,13 +488,15 @@ impl Queue {
     /// that goes first is bound, where `caps` asks, by host structures' own
     /// memory alone, counted where the card's use would have held it: the
     /// card stays past its target for good once the game's textures fill
-    /// it, and the builds the game names then would never go.
+    /// it, and the builds the game names then would never go. One whose
+    /// address memory given back or released after its call holds is
+    /// dropped as it would be given, counted.
     fn release(&mut self, frame: u64, caps: Caps, ways: &dyn Ways) -> Vec<Held> {
         let list = ways.list();
         let mut earlier = Vec::new();
         for first in [true, false] {
             let mut place = 0;
-            while let Some(((job, _, kept), since)) = self.waiting.get(place) {
+            while let Some(((job, _, kept), since, asked)) = self.waiting.get(place) {
                 let why = self.first_for(job.destination, frame.saturating_sub(*since), caps);
                 if why.is_some() != first {
                     place += 1;
@@ -493,6 +517,11 @@ impl Queue {
                     }
                     Usable::Yes => {}
                 }
+                if ways.given_back(job.destination, *asked) {
+                    self.waiting.remove(place);
+                    self.gone += 1;
+                    continue;
+                }
                 let bytes = memory_of(job);
                 let past = !ways.room(bytes);
                 if past && !(first && caps.named && ways.own_room(bytes)) {
@@ -508,7 +537,7 @@ impl Queue {
                 if let Some(why) = why {
                     self.first[why] += 1;
                 }
-                earlier.extend(self.waiting.remove(place).map(|(held, _)| held));
+                earlier.extend(self.waiting.remove(place).map(|(held, _, _)| held));
             }
         }
         earlier
@@ -533,13 +562,22 @@ impl Queue {
     /// the list numbered `list`: where its inputs' list is another not sent
     /// yet, without them, made ready from the title's memory as recorded;
     /// none, the build dropped and counted, where that list was let go
-    /// unsent.
-    pub(super) fn take(&mut self, destination: u64, list: u64) -> Option<Held> {
+    /// unsent, or where `gone` says memory given back after the call
+    /// numbered as the one that asked it holds its address.
+    pub(super) fn take(
+        &mut self,
+        (destination, list): (u64, u64),
+        gone: impl FnOnce(u64) -> bool,
+    ) -> Option<Held> {
         let place = self
             .waiting
             .iter()
-            .position(|((job, _, _), _)| job.destination == destination)?;
-        let ((job, rehydrate, kept), _) = self.waiting.remove(place)?;
+            .position(|((job, _, _), _, _)| job.destination == destination)?;
+        let ((job, rehydrate, kept), _, asked) = self.waiting.remove(place)?;
+        if gone(asked) {
+            self.gone += 1;
+            return None;
+        }
         match kept
             .as_ref()
             .map_or(Usable::Yes, |kept| kept.usable_on(list))
@@ -556,9 +594,17 @@ impl Queue {
     /// Drops the builds waiting at addresses from `start` up to `end`, the
     /// memory the title gave back; how many.
     pub(super) fn forget(&mut self, start: u64, end: u64) -> usize {
+        self.forget_before(start, end, u64::MAX)
+    }
+
+    /// Drops the builds waiting at addresses from `start` up to `end` that
+    /// calls numbered before `number` asked, memory the title gave back or
+    /// released; how many.
+    pub(super) fn forget_before(&mut self, start: u64, end: u64, number: u64) -> usize {
         let before = self.waiting.len();
-        self.waiting
-            .retain(|((job, _, _), _)| job.destination < start || job.destination >= end);
+        self.waiting.retain(|((job, _, _), _, asked)| {
+            job.destination < start || job.destination >= end || *asked >= number
+        });
         before - self.waiting.len()
     }
 
@@ -566,7 +612,7 @@ impl Queue {
     pub(super) fn waits_within(&self, start: u64, end: u64) -> bool {
         self.waiting
             .iter()
-            .any(|((job, _, _), _)| (start..end).contains(&job.destination))
+            .any(|((job, _, _), _, _)| (start..end).contains(&job.destination))
     }
 
     /// The builds waiting now, those held since the start, and those given
@@ -574,6 +620,12 @@ impl Queue {
     /// long.
     pub(super) fn figures(&self) -> (usize, u64, [u64; 2]) {
         (self.waiting.len(), self.held, self.first)
+    }
+
+    /// The bottom levels dropped since the start as memory given back or
+    /// released after the call that asked them holds their address.
+    pub(super) const fn gone(&self) -> u64 {
+        self.gone
     }
 }
 
@@ -602,12 +654,17 @@ pub(super) fn weighed(job: &Job, refit: bool) -> (u64, bool) {
 }
 
 /// Takes out the build waiting at `destination`, to be given at once on
-/// the list numbered `list`, as [`Queue::take`] tells.
-pub(super) fn take(destination: u64, list: u64) -> Option<Held> {
+/// the list numbered `list` for the title's call numbered `call`, as
+/// [`Queue::take`] tells: none, dropped, where memory given back or
+/// released after the call that asked it and before `call` holds its
+/// address (`order`).
+pub(super) fn take(destination: u64, list: u64, call: u64) -> Option<Held> {
     QUEUE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .take(destination, list)
+        .take((destination, list), |asked| {
+            order::given_back_after(destination, asked, call)
+        })
 }
 
 /// Counts `nanos` of estimate against the frame's share for work that
@@ -628,6 +685,20 @@ pub(super) fn forget(start: u64, end: u64) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .forget(start, end);
+}
+
+/// Drops the builds waiting in memory from `start` up to `end` that calls
+/// numbered before `number` asked, counted.
+pub(super) fn forget_before(start: u64, end: u64, number: u64) {
+    let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+    let dropped = queue.forget_before(start, end, number);
+    queue.gone += u64::try_from(dropped).unwrap_or(0);
+}
+
+/// The bottom levels dropped since the start as memory given back or
+/// released after the call that asked them holds their address.
+pub(super) fn gone() -> u64 {
+    QUEUE.lock().unwrap_or_else(PoisonError::into_inner).gone()
 }
 
 /// Whether a build waits in memory from `start` up to `end`.
@@ -687,8 +758,9 @@ mod tests {
     use crate::structures::{Inputs, Instances, Job, Ready, Refusal, Triangles, UPDATE};
 
     /// A call's ways for the tests: each job weighed by `weigh`, kept by
-    /// `keep`, on the list numbered `list`, top levels having named
-    /// `named` unbuilt.
+    /// `keep`, on the list numbered `list` for the call numbered `call`,
+    /// top levels having named `named` unbuilt, memory given back holding
+    /// the addresses `gone` tells.
     struct Calls<'a> {
         /// Each job's estimate and whether it runs as an update.
         weigh: fn(&Job) -> (u64, bool),
@@ -703,6 +775,11 @@ mod tests {
         /// Whether host structures' own share of the card's target has
         /// room.
         own: bool,
+        /// The number of the call recorded.
+        call: u64,
+        /// Each address memory given back holds, with the give-back's
+        /// number.
+        gone: Vec<(u64, u64)>,
     }
 
     impl super::Ways for Calls<'_> {
@@ -716,6 +793,16 @@ mod tests {
 
         fn list(&self) -> u64 {
             self.list
+        }
+
+        fn call(&self) -> u64 {
+            self.call
+        }
+
+        fn given_back(&self, at: u64, asked: u64) -> bool {
+            self.gone
+                .iter()
+                .any(|&(address, number)| address == at && number > asked)
         }
 
         fn named_since(&self, seen: &mut u32) -> Vec<u64> {
@@ -746,6 +833,8 @@ mod tests {
             named: Vec::new(),
             room: true,
             own: true,
+            call: 0,
+            gone: Vec::new(),
         }
     }
 
@@ -767,6 +856,8 @@ mod tests {
             named: Vec::new(),
             room: true,
             own: true,
+            call: 0,
+            gone: Vec::new(),
         }
     }
 
@@ -965,14 +1056,49 @@ mod tests {
         let (_, now, _) = queue.split(1, (vec![bottom(0x30, 6, false)], false), CAPS, ways);
         assert_eq!(now.len(), 0);
         assert_eq!(queue.figures().0, 4);
-        let taken = queue.take(0x40, 1).map(|(job, _, _)| job.destination);
+        let taken = queue
+            .take((0x40, 1), |_| false)
+            .map(|(job, _, _)| job.destination);
         assert_eq!(taken, Some(0x40));
-        assert!(queue.take(0x40, 1).is_none());
+        assert!(queue.take((0x40, 1), |_| false).is_none());
         assert_eq!(queue.forget(0x50, 0x60), 1);
         assert_eq!(queue.figures().0, 2);
         let found = [(0x30, 0x31), (0x31, 0x60), (0x60, 0x61), (0x40, 0x60)]
             .map(|(start, end)| queue.waits_within(start, end));
         assert_eq!(found, [true, false, true, false]);
+    }
+
+    /// A bottom level whose address memory given back after its call
+    /// holds is dropped, counted: as its call is applied, as a later call
+    /// reaches it waiting, and as a copy called after the give-back would
+    /// take it; one a call after the give-back asked waits and goes, and a
+    /// copy takes one where it may.
+    #[test]
+    fn builds_asked_before_memory_given_back_are_dropped() {
+        let mut queue = Queue::new();
+        let mut asked = Calls {
+            call: 5,
+            ..plainly(flagged)
+        };
+        let jobs = (1..=5).map(|at| bottom(at * 0x10, 3, false)).collect();
+        let (_, now, _) = queue.split(1, (jobs, false), CAPS, &mut asked);
+        assert_eq!(at(&now), [0x10, 0x20]);
+        asked.gone = vec![(0x60, 6), (0x30, 6), (0x40, 4)];
+        let (_, now, _) = queue.split(1, (vec![bottom(0x60, 3, false)], false), CAPS, &mut asked);
+        assert_eq!(now.len(), 0);
+        assert_eq!((queue.figures().0, queue.gone()), (2, 2));
+        let (earlier, _, _) = queue.split(2, (Vec::new(), false), CAPS, &mut asked);
+        assert_eq!(kept(&earlier), [(0x40, false), (0x50, false)]);
+        assert_eq!((queue.figures().0, queue.gone()), (0, 2));
+        asked.call = 7;
+        let jobs = [0x60, 0x70, 0x80].map(|at| bottom(at, 3, false)).to_vec();
+        let (_, now, _) = queue.split(2, (jobs, false), CAPS, &mut asked);
+        assert_eq!(now.len(), 0);
+        assert!(queue.take((0x70, 1), |asked| asked == 7).is_none());
+        let taken = queue.take((0x80, 1), |_| false);
+        assert_eq!(taken.map(|(job, _, _)| job.destination), Some(0x80));
+        assert_eq!((queue.figures().0, queue.gone()), (1, 3));
+        assert!(queue.waits_within(0x60, 0x61));
     }
 
     /// A build held keeps its inputs where they are kept: it waits until
@@ -1042,10 +1168,10 @@ mod tests {
         assert_eq!(at(&now), [0x10, 0x20]);
         let taken =
             |held: Option<Held>| held.map(|(job, _, frozen)| (job.destination, frozen.is_some()));
-        assert_eq!(taken(queue.take(0x30, 7)), Some((0x30, true)));
-        assert_eq!(taken(queue.take(0x40, 8)), Some((0x40, false)));
+        assert_eq!(taken(queue.take((0x30, 7), |_| false)), Some((0x30, true)));
+        assert_eq!(taken(queue.take((0x40, 8), |_| false)), Some((0x40, false)));
         witnesses.clear();
-        assert_eq!(taken(queue.take(0x50, 8)), None);
+        assert_eq!(taken(queue.take((0x50, 8), |_| false)), None);
         assert_eq!(queue.figures().0, 0);
     }
 
