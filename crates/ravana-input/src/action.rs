@@ -237,17 +237,29 @@ pub enum Target {
     Sticks,
     /// Hands the mouse back to the camera while it flies or steers.
     FreeLook,
+    /// Pulls a trigger partway while held: half at first each time, then
+    /// as far as its trims move it.
+    Squeeze(Control),
+    /// Moves how far a trigger's squeeze pulls it while held: further
+    /// where `true`, else less.
+    Trim(Control, bool),
     /// Nothing: its keys are swallowed.
     Nothing,
 }
 
 impl Target {
-    /// The control it ends on, if any.
+    /// The control it presses or pushes fully, if any: none for a squeeze
+    /// or its trim, which pull a trigger partway beside its press.
     #[must_use]
     pub const fn control(self) -> Option<Control> {
         match self {
             Self::Press(control, _) | Self::Axis(control) => Some(control),
-            Self::Walk | Self::Sticks | Self::FreeLook | Self::Nothing => None,
+            Self::Walk
+            | Self::Sticks
+            | Self::FreeLook
+            | Self::Squeeze(_)
+            | Self::Trim(..)
+            | Self::Nothing => None,
         }
     }
 }

@@ -290,6 +290,12 @@ pub(super) fn calling(list: &mut HostList, call: Option<Called>) {
     pending.calls.extend(call);
 }
 
+/// The number of the title's call whose work `list` records now; 0 for
+/// none ([`calling`]).
+pub(super) fn current(list: &HostList) -> u64 {
+    list.structures().current
+}
+
 /// Puts `structure` at title address `at` for the work recorded next on
 /// `list`, the structures whose bytes meet its own taken out there too,
 /// those at addresses the list's own work reached judged as that work

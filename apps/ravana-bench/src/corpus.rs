@@ -12,9 +12,10 @@
 //! read as the PC program will declare them, and gets the front end's
 //! verdict, its errors in the order the translation reports them; where
 //! the front end takes it, it is lowered and validated, and its size
-//! counted. With `--exact <folder>` the programs the exact forms work
-//! follows are listed there too, the pipeline pack's mesh and pixel
-//! pairs read first.
+//! counted; the pipeline pack's graphics pipelines are then laid out from
+//! their stages' translations, as the host lays out their root signatures.
+//! With `--exact <folder>` the programs the exact forms work follows are
+//! listed there too, the pipeline pack's mesh and pixel pairs read first.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -27,6 +28,7 @@ use anyhow::{Context, Result};
 
 use crate::exact::{self, Wanted};
 use crate::lowering::{self, Lowered};
+use crate::pipelines::Pipelines;
 use ravana_programs::archive::{self, Record};
 use ravana_programs::container::{Container, Tag};
 use ravana_programs::dxil::container::Kind;
@@ -429,6 +431,7 @@ pub(crate) fn run(game_dir: &Path, reference: Option<&Path>, exact: Option<&Path
     let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let records: Vec<Record<'_>> = archive::records(&data).collect();
     let wanted = exact.map(|_| Wanted::of(&data));
+    let pipelines = Pipelines::of(&data);
     let next = AtomicUsize::new(0);
     let seen = Mutex::new(HashSet::new());
     let workers = workers();
@@ -451,6 +454,7 @@ pub(crate) fn run(game_dir: &Path, reference: Option<&Path>, exact: Option<&Path
         began.elapsed().as_secs_f64(),
         reference,
     );
+    pipelines.report(&mut out, &tally.lowered.kept);
     if let (Some(folder), Some(wanted)) = (exact, &wanted) {
         exact::report(&mut out, folder, &tally.lowered.exact, wanted)?;
     }

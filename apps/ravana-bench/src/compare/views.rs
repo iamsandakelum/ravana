@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ravana_d3d::{
     Buffer, BufferView, ComputeProgram, D3dResult, DescriptorHeap, Gpu, MemoryKind, RootParameter,
@@ -121,6 +122,16 @@ const HOME_SLOTS: u32 = 32;
 
 /// The seed of contents that are zeros.
 const ZEROS: u32 = u32::MAX;
+
+/// The salt of the inputs runs make: 0 for the made-up ones, else the seed
+/// of random ones.
+static SALT: AtomicU32 = AtomicU32::new(0);
+
+/// Has the runs from now on make inputs salted `salt`: 0 for the made-up
+/// ones, else random ones of that seed ([`random_word`]).
+pub(super) fn salted(salt: u32) {
+    SALT.store(salt, Ordering::Relaxed);
+}
 
 /// Why a program reading views and samplers from one table is left out.
 const MIXED: &str = "views and samplers in one table";
@@ -932,7 +943,7 @@ fn run_on(
     }
     let table = strides_table(gpu, &strides)?;
     heap.buffer_view(gpu, STRIDES_VIEW, &table, BufferView::Raw, false)?;
-    if super::CUT_OFFS.load(std::sync::atomic::Ordering::Relaxed) {
+    if super::CUT_OFFS.load(Ordering::Relaxed) {
         let bytes = u64::from(EVENTS * EVENT_BYTES);
         let events = Buffer::committed(gpu, MemoryKind::System, bytes, true)?;
         events.write(0, &vec![0; usize::try_from(bytes).unwrap_or(0)]);
@@ -1111,10 +1122,14 @@ fn strides_table(gpu: &Gpu, words: &[u32]) -> D3dResult<Buffer> {
 
 /// A made-up dword of the contents of seed `seed`, at dword `dword`: a
 /// small whole number, 0 or 1.0 by its place, so that loops over data stay
-/// short.
-const fn made_word(seed: u32, dword: u32) -> u32 {
+/// short; with a salt, a random dword of the three ([`random_word`]).
+fn made_word(seed: u32, dword: u32) -> u32 {
     if seed == ZEROS {
         return 0;
+    }
+    let salt = SALT.load(Ordering::Relaxed);
+    if salt != 0 {
+        return random_word(mixed(salt, seed, dword));
     }
     let mixed = (seed.wrapping_mul(0x9E37_79B1) ^ dword.wrapping_mul(0x85EB_CA77)).rotate_left(13);
     match mixed % 4 {
@@ -1124,12 +1139,46 @@ const fn made_word(seed: u32, dword: u32) -> u32 {
     }
 }
 
+/// The bits the salt `salt`, the contents' seed `seed` and the dword
+/// `dword` hash to.
+fn mixed(salt: u32, seed: u32, dword: u32) -> u64 {
+    let picked = (u64::from(salt) << 32) | u64::from(seed);
+    let mut word = picked ^ u64::from(dword).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    word ^= word >> 30;
+    word = word.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    word ^= word >> 27;
+    word = word.wrapping_mul(0x94D0_49BB_1331_11EB);
+    word ^ (word >> 31)
+}
+
+/// A random dword of the bits `mixed`, by turns: 0, 1.0, a float from -8
+/// to 8, a whole number below 64, a byte, every bit set, or any bits.
+fn random_word(mixed: u64) -> u32 {
+    let high = u32::try_from(mixed >> 32).unwrap_or(0);
+    match mixed % 8 {
+        0 => 0,
+        1 => 0x3F80_0000,
+        2 | 3 => ((f32::from_bits(0x3F80_0000 | (high >> 9)) - 1.5) * 16.0).to_bits(),
+        4 => high % 64,
+        5 => high & 0xFF,
+        6 => u32::MAX,
+        _ => high,
+    }
+}
+
 /// The user data of `program` for a run on `views`: each table's place,
-/// each root constant a small whole number by its index, or 0 where the
-/// inputs are zeros, and the host words 0.
+/// each root constant a small whole number by its index, random below 17
+/// with a salt, or 0 where the inputs are zeros, and the host words 0.
 fn user_data(program: &HostProgram, views: &Views) -> Vec<u32> {
+    let salt = SALT.load(Ordering::Relaxed);
     let constant = |index: u32| {
-        if views.fills.zeros { 0 } else { 1 + index % 4 }
+        if views.fills.zeros {
+            0
+        } else if salt != 0 {
+            1 + u32::try_from(mixed(salt, CONSTANTS_SEED, index) % 16).unwrap_or(0)
+        } else {
+            1 + index % 4
+        }
     };
     let mut user = (0..program.finished.user_dwords)
         .map(constant)

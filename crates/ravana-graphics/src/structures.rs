@@ -45,6 +45,8 @@
 //! range there, unless `RAVANA_RT_FIRST_RANGES=0`; once every structure
 //! call the title made before the give-back is sent, and only what those
 //! calls put, unless `RAVANA_RT_GIVE_BACKS_IN_ORDER=0` (`order`). A
+//! bottom level a call asked there before the give-back never stands after
+//! it, wherever its build waited, unless `RAVANA_RT_GIVE_BACKS_WIN=0`. A
 //! bottom level the title rehydrates from its prebuilt archives lies in
 //! the streamed memory its archive came in, which the title never gives
 //! back through the call structures go back through: it ends as that
@@ -808,8 +810,13 @@ pub fn released(start: u64, bytes: u64) {
 
 /// Ends the structures in the title addresses `start` up to `end` of
 /// released streamed memory that calls numbered before `number` put,
-/// counted, each noted for the sort of instances naming none.
+/// counted, each noted for the sort of instances naming none, and drops
+/// the builds such calls asked that still wait there, unless
+/// `RAVANA_RT_GIVE_BACKS_WIN=0` (`order`).
 fn ended_released((start, end): (u64, u64), number: u64) {
+    if order::wins() {
+        budget::forget_before(start, end, number);
+    }
     let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let ended: Vec<u64> = book
         .range(start..end)
@@ -844,7 +851,9 @@ fn streamed_releases() -> bool {
 /// [`first_range`] judges it, the block no longer
 /// among the blocks unless one was made there since, the builds waiting in
 /// it dropped, and every structure in it a call before it put; else the
-/// structure at its address, where a call before it put it. A structure
+/// structure at its address, where a call before it put it. The builds
+/// calls before it asked that still wait where it ends structures are
+/// dropped too, unless `RAVANA_RT_GIVE_BACKS_WIN=0` (`order`). A structure
 /// ended that the book did not hold at the give-back's call is counted:
 /// ending at the call missed it. Streamed memory released ends every
 /// structure such calls put in it ([`ended_released`]).
@@ -870,6 +879,9 @@ fn ended_in_order(given: &order::Given) {
         budget::forget(memory.saturating_add(1), memory.saturating_add(size));
     }
     let end = memory.saturating_add(whole.unwrap_or(1));
+    if order::wins() {
+        budget::forget_before(memory, end, given.number);
+    }
     let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let ended: Vec<u64> = book
         .range(memory..end)
@@ -1095,6 +1107,14 @@ impl budget::Ways for Calling<'_> {
 
     fn list(&self) -> u64 {
         self.list.number()
+    }
+
+    fn call(&self) -> u64 {
+        book::current(self.list)
+    }
+
+    fn given_back(&self, at: u64, asked: u64) -> bool {
+        order::given_back_after(at, asked, u64::MAX)
     }
 
     fn named_since(&self, seen: &mut u32) -> Vec<u64> {
@@ -3341,7 +3361,7 @@ fn compact_own(host: &Host, list: &mut HostList) {
 /// call (`asked`), counted, unless the address is quarantined or the build
 /// estimated past what the card may run at once.
 fn source_for_copy(host: &Host, list: &mut HostList, from: u64, asked: Option<&Rebuild>) {
-    if let Some(held) = budget::take(from, list.number()) {
+    if let Some(held) = budget::take(from, list.number(), book::current(list)) {
         record_given(host, list, vec![(&held.0, held.2.as_ref())], held.1);
         if sources_again() {
             book::handed(list, std::slice::from_ref(&held));
@@ -3540,7 +3560,8 @@ pub fn overlapping<T>(
 /// pass its bound, the frames whose waiting builds stayed for it, those
 /// that went past it as their inputs could not be kept and the waiting
 /// ones given past the card's target as top levels named them or as they
-/// waited long (`budget`), the snapshots of held
+/// waited long, and those dropped as memory given back or released after
+/// their call holds their address (`budget`), the snapshots of held
 /// builds' inputs taken, the builds that went past the frame's share for
 /// want of room in the ring, the held builds dropped as their call's list
 /// was never sent and the ring's free bytes (`frozen`), with the top
@@ -3563,6 +3584,7 @@ fn speak_levels_and_given(counts: &[u64; 26]) {
             memory_stops,
             over_bound,
             named_past_target,
+            dropped_given_back = budget::gone(),
             snapshots,
             went_past,
             dropped_unsent,
@@ -3572,7 +3594,7 @@ fn speak_levels_and_given(counts: &[u64; 26]) {
             tops_alike = counts[TOP_ALIKE],
             tops_for_updates = counts[TOP_UPDATABLE],
             top_instances = counts[TOP_INSTANCES],
-            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, those held as their memory would pass its bound, the frames whose waiting builds stayed for it, those that went past it as their inputs could not be kept and the waiting ones given past the card's target as top levels named them or as they waited long, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
+            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, those held as their memory would pass its bound, the frames whose waiting builds stayed for it, those that went past it as their inputs could not be kept and the waiting ones given past the card's target as top levels named them or as they waited long, those dropped as memory given back or released after their call holds their address, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
         );
     }
     let given = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));

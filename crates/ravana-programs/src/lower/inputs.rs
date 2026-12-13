@@ -1,6 +1,7 @@
 //! The registers a program starts with: what each holds, made in the entry
 //! block before the body, and the user data a root parameter's SGPRs hold,
-//! made on first read.
+//! made on first read, in a graphics stage on an NVIDIA card at rows the
+//! driver cannot know.
 
 use super::attempt::{Attempt, Form};
 use super::ordered::only_taken_apart;
@@ -189,13 +190,47 @@ impl Attempt<'_> {
                 dword,
             },
         );
-        Some(Form::Number(self.out.user_word(index)))
+        Some(Form::Number(self.user_read(index)))
     }
 
-    /// The host word `word` for root parameter `slot` and `dword`: the
-    /// index it was given when asked before, else the first free index past
-    /// the layout's own words.
+    /// The host word `word` for root parameter `slot` and `dword`, read as
+    /// every user word is (`user_read`).
     pub(super) fn host_word(&mut self, word: HostWord, slot: u32, dword: u32) -> dxil::Value {
+        let index = self.host_index(word, slot, dword);
+        self.user_read(index)
+    }
+
+    /// User word `index`: in a program that hides its rows from the driver
+    /// ([`super::options::HostFacts::hides_rows`]), read at its row plus the
+    /// host's zero word, which the driver cannot know when it compiles the
+    /// program; else at its row.
+    fn user_read(&mut self, index: u32) -> dxil::Value {
+        match self.zero_word() {
+            Some(zero) => self.out.user_word_hidden(index, zero),
+            None => self.out.user_word(index),
+        }
+    }
+
+    /// The host's zero word ([`HostWord::Zero`]), read once at its own row,
+    /// where the program hides the rows of its other user words: a vertex,
+    /// pixel or mesh program on an NVIDIA card unless `RAVANA_USER_ZERO` is
+    /// `0`; none in any other.
+    fn zero_word(&mut self) -> Option<dxil::Value> {
+        if !self.host.hides_rows(&self.switches, self.kind) {
+            return None;
+        }
+        let index = self.host_index(HostWord::Zero, 0, 0);
+        Some(self.out.user_word(index))
+    }
+
+    /// The index of the host word `word` for root parameter `slot` and
+    /// `dword`: the one it was given when asked before, else the first free
+    /// index past the layout's own words, given it now. The host's zero
+    /// takes the first free index no root constant or table word of the
+    /// layout can take before that, a root descriptor's or a heap's dwords
+    /// among them, where the layout has one, so it most often takes no
+    /// dword of the user data of its own.
+    fn host_index(&mut self, word: HostWord, slot: u32, dword: u32) -> u32 {
         let kind = WordKind::Host(word);
         let asked = self
             .user_data
@@ -203,7 +238,7 @@ impl Attempt<'_> {
             .find(|read| read.kind == kind && read.slot == slot && read.dword == dword)
             .map(|read| read.index);
         if let Some(index) = asked {
-            return self.out.user_word(index);
+            return index;
         }
         let first = self.first_word();
         let past = self
@@ -215,9 +250,18 @@ impl Attempt<'_> {
             })
             .max()
             .unwrap_or(0);
-        let index = (past..=u32::MAX)
-            .find(|index| !self.user_data.contains_key(index))
-            .unwrap_or(past);
+        let unclaimed = (word == HostWord::Zero)
+            .then(|| {
+                (0..past).find(|&index| {
+                    !self.user_data.contains_key(&index) && !self.claimed(index + first)
+                })
+            })
+            .flatten();
+        let index = unclaimed.unwrap_or_else(|| {
+            (past..=u32::MAX)
+                .find(|index| !self.user_data.contains_key(index))
+                .unwrap_or(past)
+        });
         self.user_data.insert(
             index,
             UserWord {
@@ -227,7 +271,18 @@ impl Attempt<'_> {
                 dword,
             },
         );
-        self.out.user_word(index)
+        index
+    }
+
+    /// Whether a root constant or a table word of the layout lies at the
+    /// console user-data index `at`, which the program may read as a user
+    /// word ([`Attempt::parameter_word`]).
+    fn claimed(&self, at: u32) -> bool {
+        self.native.layout.iter().any(|parameter| {
+            let start = u32::from(parameter.user_data);
+            matches!(parameter.kind, RootKind::Constants | RootKind::Table)
+                && (start..start.saturating_add(parameter.dwords)).contains(&at)
+        })
     }
 
     /// The console user-data index the host's user words count from: past

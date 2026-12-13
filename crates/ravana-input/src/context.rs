@@ -2,7 +2,8 @@
 //! the map, a wheel, or what the player is doing. Only signals known to
 //! mean a menu take every key; the rest only free the mouse. A base
 //! layer must hold a moment before keys follow it, so a flicker of the
-//! game's state never moves them; menus and wheels apply at once.
+//! game's state never moves them, and so must the phone's screen showing
+//! or going; menus and wheels apply at once.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,7 +12,8 @@ use crate::layer::{Layer, Stack};
 /// Microseconds on the input system's clock.
 pub type Micros = u64;
 
-/// How long a new base layer must hold before keys follow it.
+/// How long a new base layer, or the phone's screen showing or going,
+/// must hold before keys follow it.
 const SETTLE: Micros = 50_000;
 
 /// A vehicle's kind, as far as keys care.
@@ -161,14 +163,18 @@ pub(crate) fn aimed(context: Context, aiming: bool) -> Context {
     }
 }
 
-/// Follows the context over time: settles base layers, keeps the last
-/// context when the game cannot be read, and counts changes.
+/// Follows the context over time: settles base layers and the phone's
+/// screen, keeps the last context when the game cannot be read, and
+/// counts changes.
 #[derive(Debug, Clone)]
 pub struct Tracker {
     /// The context in effect.
     current: Context,
     /// A base layer seen, and since when, not yet in effect.
     pending: Option<(Layer, Micros)>,
+    /// The phone's screen seen showing or gone, as the overlay it leaves,
+    /// and since when, not yet in effect.
+    phone: Option<(Option<Layer>, Micros)>,
     /// Changes so far.
     changes: u32,
 }
@@ -180,7 +186,42 @@ impl Tracker {
         Self {
             current: context,
             pending: None,
+            phone: None,
             changes: 0,
+        }
+    }
+
+    /// The overlay keys follow at `now`, the game showing `after` where
+    /// `before` is in effect: the phone's screen showing or going only
+    /// once it has held [`SETTLE`], so its keys never come and go with a
+    /// flicker of the game's state; any other change at once.
+    fn overlay(
+        &mut self,
+        before: Option<Layer>,
+        after: Option<Layer>,
+        now: Micros,
+    ) -> Option<Layer> {
+        let phone = matches!(
+            (before, after),
+            (None, Some(Layer::Phone)) | (Some(Layer::Phone), None)
+        );
+        if !phone {
+            self.phone = None;
+            return after;
+        }
+        match self.phone {
+            Some((seen, since)) if seen == after => {
+                if now.saturating_sub(since) >= SETTLE {
+                    self.phone = None;
+                    after
+                } else {
+                    before
+                }
+            }
+            _ => {
+                self.phone = Some((after, now));
+                before
+            }
         }
     }
 
@@ -199,7 +240,14 @@ impl Tracker {
     /// Takes the context `wanted` at `now`, or nothing when the game could
     /// not be read; the context in effect when it changed.
     pub fn update(&mut self, wanted: Option<Context>, now: Micros) -> Option<Context> {
-        let wanted = wanted?;
+        let mut wanted = wanted?;
+        if let (Stack::Base(_, before), Stack::Base(base, after)) =
+            (self.current.stack, wanted.stack)
+        {
+            wanted.stack = Stack::Base(base, self.overlay(before, after, now));
+        } else {
+            self.phone = None;
+        }
         let settled = match (self.current.stack, wanted.stack) {
             (Stack::Base(old, _), Stack::Base(new, overlay)) if old != new => match self.pending {
                 Some((layer, since)) if layer == new && now.saturating_sub(since) >= SETTLE => {
@@ -238,9 +286,8 @@ impl Tracker {
 /// The most times the phone's screen starting or stopping to show is told.
 pub(crate) const PHONE_TOLD: u32 = 8;
 
-/// The phone's screen as last read, for the log: whether it tracks the
-/// phone being up is not known yet, so the first few times it starts or
-/// stops showing are told, and the keys do not follow it.
+/// The phone's screen as last read, for the log: the first few times it
+/// starts or stops showing are told, with the situation the keys follow.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Phone {
     /// Whether it showed at the last read; none before the first.
@@ -481,6 +528,37 @@ mod tests {
         assert_eq!(tracker.update(Some(driving), 100_000), None);
         assert_eq!(tracker.update(Some(driving), 149_000), None);
         assert_eq!(tracker.update(Some(driving), 150_000), Some(driving));
+        assert_eq!(tracker.changes(), 4);
+    }
+
+    /// The phone's screen showing or going moves the keys only once it has
+    /// held a moment, so a flicker of it leaves the keys as they were; the
+    /// wheel opens over the phone at once.
+    #[test]
+    fn settles_the_phone() {
+        let on_foot = Context::default();
+        let with_phone = Context {
+            stack: Stack::Base(Layer::OnFoot, Some(Layer::Phone)),
+            soft_menu: false,
+        };
+        let wheel = Context {
+            stack: Stack::Base(Layer::OnFoot, Some(Layer::Wheel)),
+            soft_menu: false,
+        };
+        let mut tracker = Tracker::new(on_foot);
+        assert_eq!(tracker.update(Some(with_phone), 0), None);
+        assert_eq!(tracker.update(Some(on_foot), 4_000), None);
+        assert_eq!(tracker.update(Some(with_phone), 10_000), None);
+        assert_eq!(tracker.update(Some(with_phone), 59_000), None);
+        assert_eq!(tracker.update(Some(with_phone), 60_000), Some(with_phone));
+        assert_eq!(tracker.update(Some(on_foot), 70_000), None);
+        assert_eq!(tracker.update(Some(with_phone), 80_000), None);
+        assert_eq!(tracker.update(Some(on_foot), 90_000), None);
+        assert_eq!(tracker.current(), with_phone);
+        assert_eq!(tracker.update(Some(on_foot), 140_000), Some(on_foot));
+        assert_eq!(tracker.update(Some(with_phone), 150_000), None);
+        assert_eq!(tracker.update(Some(with_phone), 200_000), Some(with_phone));
+        assert_eq!(tracker.update(Some(wheel), 210_000), Some(wheel));
         assert_eq!(tracker.changes(), 4);
     }
 

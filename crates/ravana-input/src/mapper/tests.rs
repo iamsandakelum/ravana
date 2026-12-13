@@ -179,6 +179,54 @@ fn held_buttons_do_not_change_meaning() {
     assert_eq!(run.last.buttons & pad::A, pad::A);
 }
 
+/// U pulls the left trigger halfway each time it goes down, 8 held with it
+/// pulls further and 7 less, a whole sweep in 0.8 s, and letting U go lets
+/// the trigger go; the right mouse button pulls it fully over a squeeze.
+/// At the wheel O pulls the right trigger halfway, a gentle throttle, and
+/// 9 eases it off.
+#[test]
+fn squeezes_pull_the_triggers_partway() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("U"))]);
+    run.wait(40_000);
+    assert!(is(run.last.left_trigger, 0.5), "{}", run.last.left_trigger);
+    run.step(&[Event::Down(key("8"))]);
+    run.wait(200_000);
+    let further = run.last.left_trigger;
+    assert!((0.7..0.8).contains(&further), "{further}");
+    run.step(&[Event::Up(key("8")), Event::Down(key("7"))]);
+    run.wait(1_000_000);
+    assert!(is(run.last.left_trigger, 0.0), "{}", run.last.left_trigger);
+    run.step(&[Event::Up(key("7")), Event::Down(key("Mouse2"))]);
+    run.wait(100_000);
+    assert!(is(run.last.left_trigger, 1.0), "{}", run.last.left_trigger);
+    run.step(&[Event::Up(key("Mouse2")), Event::Up(key("U"))]);
+    run.wait(200_000);
+    assert!(is(run.last.left_trigger, 0.0), "{}", run.last.left_trigger);
+    run.step(&[Event::Down(key("U"))]);
+    run.wait(40_000);
+    assert!(is(run.last.left_trigger, 0.5), "{}", run.last.left_trigger);
+    let mut driving = Run::new(DRIVING);
+    driving.step(&[Event::Down(key("O"))]);
+    driving.wait(40_000);
+    assert!(
+        is(driving.last.right_trigger, 0.5),
+        "{}",
+        driving.last.right_trigger
+    );
+    driving.step(&[Event::Down(key("9"))]);
+    driving.wait(200_000);
+    let eased = driving.last.right_trigger;
+    assert!((0.2..0.3).contains(&eased), "{eased}");
+    driving.step(&[Event::Up(key("O"))]);
+    driving.wait(40_000);
+    assert!(
+        is(driving.last.right_trigger, 0.0),
+        "{}",
+        driving.last.right_trigger
+    );
+}
+
 /// With empty hands the left button holds the melee button too, for as
 /// long as it is held; without, it only attacks.
 #[test]
@@ -273,17 +321,27 @@ fn alt_tapped_does_nothing() {
     assert_eq!(run.presses(pad::RIGHT), Vec::<Micros>::new());
 }
 
-/// Q held a whole second still taps cover, well short of the game's hold
-/// time; X held briefly still rests, held for the hold time.
+/// Q held a whole second holds the shoulder that long, as the pad does;
+/// with `RAVANA_TAP_KEYS_HOLD=0` it taps cover, well short of the game's
+/// hold time. X held briefly still rests, held for the hold time.
 #[test]
 fn taps_and_holds_keep_their_length() {
+    let held_for = |taps: bool| {
+        crate::bindings::TAPS_TESTED.set(taps);
+        let mut run = Run::new(ON_FOOT);
+        crate::bindings::TAPS_TESTED.set(false);
+        run.step(&[Event::Down(key("Q"))]);
+        run.wait(1_000_000);
+        run.step(&[Event::Up(key("Q"))]);
+        run.presses(pad::RIGHT_SHOULDER)
+    };
+    let held = held_for(false);
+    assert_eq!(held.len(), 1);
+    assert!(held[0] >= 900_000, "{held:?}");
+    let tapped = held_for(true);
+    assert_eq!(tapped.len(), 1);
+    assert!(tapped[0] < 200_000, "{tapped:?}");
     let mut run = Run::new(ON_FOOT);
-    run.step(&[Event::Down(key("Q"))]);
-    run.wait(1_000_000);
-    run.step(&[Event::Up(key("Q"))]);
-    let cover = run.presses(pad::RIGHT_SHOULDER);
-    assert_eq!(cover.len(), 1);
-    assert!(cover[0] < 200_000, "{cover:?}");
     run.step(&tap("X"));
     run.wait(1_000_000);
     let rest = run.presses(pad::LEFT_STICK);
@@ -563,8 +621,8 @@ const BOTH: u32 = pad::LEFT_STICK | pad::RIGHT_STICK;
 
 /// A key for each stick's press held together presses both sticks in the
 /// same reading and holds them for as long as both keys are held: E and C
-/// at the wheel, and on foot Ctrl and C, where Ctrl alone only taps the
-/// left stick.
+/// at the wheel, and on foot Ctrl and C, where Ctrl held alone then keeps
+/// the left stick pressed, as the pad does.
 #[test]
 fn both_sticks_press_together() {
     let mut run = Run::new(DRIVING);
@@ -581,6 +639,9 @@ fn both_sticks_press_together() {
     on_foot.wait(300_000);
     assert_eq!(on_foot.last.buttons & BOTH, BOTH);
     on_foot.step(&[Event::Up(key("C"))]);
+    on_foot.wait(300_000);
+    assert_eq!(on_foot.last.buttons & BOTH, pad::LEFT_STICK);
+    on_foot.step(&[Event::Up(key("LCtrl"))]);
     on_foot.wait(300_000);
     assert_eq!(on_foot.last.buttons & BOTH, 0);
 }

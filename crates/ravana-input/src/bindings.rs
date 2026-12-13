@@ -34,6 +34,12 @@ pub enum Output {
     /// Hands the mouse back to the camera while held, where it flies or
     /// steers.
     FreeLook,
+    /// Pulls a trigger partway while the key is held, as far as the
+    /// trigger's trims set it, half at first.
+    Squeeze(Control),
+    /// Moves how far a trigger's squeeze pulls it while the key is held:
+    /// further where `true`, else less.
+    Trim(Control, bool),
     /// Nothing: the key is swallowed.
     Nothing,
 }
@@ -58,7 +64,12 @@ impl Output {
             | Self::Tap(control)
             | Self::HoldOnly(control)
             | Self::Axis(control) => Some(control),
-            Self::Walk | Self::Sticks | Self::FreeLook | Self::Nothing => None,
+            Self::Walk
+            | Self::Sticks
+            | Self::FreeLook
+            | Self::Squeeze(_)
+            | Self::Trim(..)
+            | Self::Nothing => None,
         }
     }
 }
@@ -809,6 +820,8 @@ fn outputs_of(
             Target::Walk => Output::Walk,
             Target::Sticks => Output::Sticks,
             Target::FreeLook => Output::FreeLook,
+            Target::Squeeze(control) => Output::Squeeze(control),
+            Target::Trim(control, more) => Output::Trim(control, more),
             Target::Nothing => Output::Nothing,
         };
         if key.is_wheel() && matches!(output, Output::HoldOnly(_)) {
@@ -854,12 +867,38 @@ fn meanings(
         })
 }
 
+/// `RAVANA_TAP_KEYS_HOLD`, on unless 0, read once.
+static TAP_KEYS_HOLD: OnceLock<bool> = OnceLock::new();
+
+/// Whether a key bound to a button's tap meaning alone holds the button
+/// while it is held, as the pad does, rather than tapping it however long
+/// it is held: `RAVANA_TAP_KEYS_HOLD`, on unless 0, and in a test unless
+/// its thread turned it off.
+fn tap_keys_hold() -> bool {
+    #[cfg(test)]
+    if TAPS_TESTED.get() {
+        return false;
+    }
+    *TAP_KEYS_HOLD
+        .get_or_init(|| std::env::var_os("RAVANA_TAP_KEYS_HOLD").is_none_or(|value| value != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether tables a test on this thread builds tap a button with a key
+    /// bound to its tap meaning alone, as `RAVANA_TAP_KEYS_HOLD=0` has it;
+    /// off for every other test.
+    pub(crate) static TAPS_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The output of a key bound to `bound`, presses of `control` in
 /// `layer`: the button passed through when the key has every meaning
-/// the button has; a tap when it has the tap's alone and the button means
-/// something else held, here or in a situation the game may be in
-/// instead; a hold when it has the hold's alone and the button means
-/// something else tapped.
+/// the button has, or its tap's alone, so a prompt asking to hold the
+/// button holds it with the key it shows; a hold when it has the hold's
+/// alone and the button means something else tapped. With
+/// `RAVANA_TAP_KEYS_HOLD=0` a key with the tap's meaning alone taps the
+/// button however long it is held, where the button means something else
+/// held, here or in a situation the game may be in instead.
 fn press(layer: Layer, layout: Layout, control: Control, bound: &[&Action]) -> Output {
     let Some(situation) = layer.situation() else {
         return Output::Button(control);
@@ -877,7 +916,9 @@ fn press(layer: Layer, layout: Layout, control: Control, bound: &[&Action]) -> O
             .is_some_and(|other_hold| !has(other_hold) && Some(other_hold) != tap)
     });
     match (bound_tap, bound_hold) {
-        (true, false) if hold.is_some() || foreign_hold => Output::Tap(control),
+        (true, false) if (hold.is_some() || foreign_hold) && !tap_keys_hold() => {
+            Output::Tap(control)
+        }
         (false, true) if tap.is_some() => Output::HoldOnly(control),
         _ => Output::Button(control),
     }

@@ -227,6 +227,15 @@ mod tests {
         forced.switches.steps_bounded = false;
         let mut first_lanes = options;
         first_lanes.switches.steps_own_lanes = false;
+        let mut nvidia = options;
+        nvidia.host.nvidia = true;
+        let mut plain_rows = nvidia;
+        plain_rows.switches.user_zero = false;
+        assert_ne!(
+            fingerprint_with(&plain_rows, unset),
+            fingerprint_with(&nvidia, unset),
+            "hidden rows"
+        );
         for (label, changed) in [
             ("widest wave", host),
             ("float forms", floats),
@@ -245,6 +254,8 @@ mod tests {
             ("see-through walks skipping", skipped),
             ("bounded walks forced opaque", forced),
             ("stepped walks' first lanes", first_lanes),
+            ("nvidia", nvidia),
+            ("rows as named", plain_rows),
         ] {
             assert_ne!(fingerprint_with(&changed, unset), plain, "{label}");
         }

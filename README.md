@@ -440,7 +440,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 | Move | <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> | Accelerate · brake and reverse | <kbd>W</kbd> · <kbd>S</kbd> |
 | Sprint · jump · crouch | <kbd>Shift</kbd> · <kbd>Space</kbd> · <kbd>Ctrl</kbd> | Steer · lean | <kbd>A</kbd> <kbd>D</kbd> · <kbd>Shift</kbd> <kbd>Ctrl</kbd> |
 | Enter a vehicle, interact | <kbd>F</kbd> or <kbd>E</kbd> | Handbrake · get out | <kbd>Space</kbd> · <kbd>F</kbd> |
-| Take cover · melee | <kbd>Q</kbd> · <kbd>R</kbd> | Horn · headlights | <kbd>E</kbd> · <kbd>H</kbd> (hold <kbd>X</kbd> to duck) |
+| Take cover · melee | <kbd>Q</kbd> · <kbd>R</kbd> | Horn · headlights | <kbd>N</kbd> or <kbd>E</kbd> · <kbd>H</kbd> (hold <kbd>X</kbd> to duck) |
 | Fire · aim | Left mouse · right mouse | Vehicle menu (hold) | <kbd>Q</kbd> |
 | Holster (tap) · weapon wheel (hold) | <kbd>Tab</kbd> | Fire from the vehicle | Left mouse |
 | Look behind · camera view | <kbd>C</kbd> · <kbd>V</kbd> | Indicators | <kbd>←</kbd> <kbd>→</kbd> |
@@ -456,12 +456,14 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 | Flying | | Menus | |
 |---|---|---|---|
 | Throttle up · down | <kbd>W</kbd> · <kbd>S</kbd> | Accept · back | <kbd>Enter</kbd> or left click · <kbd>Esc</kbd>, <kbd>Backspace</kbd> or right click |
-| Turn left · right | <kbd>A</kbd> · <kbd>D</kbd> | Options | <kbd>Space</kbd> · <kbd>Tab</kbd> |
-| Pitch · roll | <kbd>Num8</kbd> <kbd>Num5</kbd> · <kbd>Num4</kbd> <kbd>Num6</kbd> (or <kbd>I</kbd> <kbd>K</kbd> · <kbd>J</kbd> <kbd>L</kbd>) | Tabs · pages | <kbd>Q</kbd> <kbd>E</kbd> · <kbd>Page Down</kbd> <kbd>Page Up</kbd> |
+| Pitch down · up | <kbd>Shift</kbd> · <kbd>Ctrl</kbd> (or <kbd>Num8</kbd> · <kbd>Num5</kbd>, <kbd>I</kbd> · <kbd>K</kbd>) | Options | <kbd>Space</kbd> · <kbd>Tab</kbd> |
+| Roll · turn left and right | <kbd>A</kbd> <kbd>D</kbd> (or <kbd>Num4</kbd> <kbd>Num6</kbd>, <kbd>J</kbd> <kbd>L</kbd>) · <kbd>Q</kbd> <kbd>E</kbd> | Tabs · pages | <kbd>Q</kbd> <kbd>E</kbd> · <kbd>Page Down</kbd> <kbd>Page Up</kbd> |
 | Fire · landing gear | Left mouse or <kbd>Space</kbd> · <kbd>G</kbd> | Move | Arrow keys or <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> |
 |  |  | Scroll | The wheel (sideways with <kbd>Shift</kbd>) · <kbd>I</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> |
 
-- While you aim (right mouse held or latched, or the aim trigger pulled halfway), <kbd>G</kbd> throws at once and the mouse wheel zooms a scope. <kbd>Q</kbd> stays a tap.
+- While you aim (right mouse held or latched, or the aim trigger pulled halfway), <kbd>G</kbd> throws at once and the mouse wheel zooms a scope.
+- A key held holds its button for as long as you hold it, as the controller's does, so a prompt that asks you to hold a key works with the key it shows, such as <kbd>Q</kbd> to scan a vehicle with the phone camera. `RAVANA_TAP_KEYS_HOLD=0` makes a key that only taps a button tap it however long it is held, as before.
+- <kbd>U</kbd> and <kbd>O</kbd> pull the left and right triggers halfway while held, for the game's trigger puzzles and a gentle throttle. While one is held, <kbd>7</kbd> and <kbd>8</kbd> ease the left trigger off and on, and <kbd>9</kbd> and <kbd>0</kbd> the right; each press starts again at half. Their actions are `squeeze_lt`, `squeeze_rt`, `squeeze_lt_less`, `squeeze_lt_more`, `squeeze_rt_less` and `squeeze_rt_more`.
 - Swimming and parachuting reuse these keys. <kbd>Shift</kbd> swims fast and opens the parachute.
 - <kbd>Left Alt</kbd> does not open the character wheel during <kbd>Alt</kbd>+<kbd>Tab</kbd> or <kbd>Alt</kbd>+<kbd>Enter</kbd>.
 - On the weapon and radio wheels, the mouse points at a slot and the mouse wheel steps through its items. The middle button or <kbd>E</kbd> turns to the next panel and <kbd>Q</kbd> to the one before, on foot and in every vehicle.
@@ -513,7 +515,7 @@ handbrake = ["Space"]
 - Each action takes up to four keys. Prompts show the first, and `[]` unbinds the action.
 - The situations are `on_foot`, `aiming`, `passenger`, `driving`, `bicycle`, `aircraft`, `swimming`, `parachute`, `melee`, `unknown`, `wheel`, `phone`, `dialog`, `menu`, `map`, `text_entry` and `overlay`. `unknown` applies when Ravana cannot read the game's state. `dialog` applies over the situation beneath on the game's pop-up screens and further pauses, where <kbd>Enter</kbd> or a left click accepts and <kbd>Backspace</kbd> or a right click goes back; every other key does what it does beneath.
 - `aiming`, `passenger`, `swimming`, `parachute`, `melee` and `unknown` inherit changes to `on_foot`. `driving` inherits the `on_foot` actions it shares. `bicycle` and `aircraft` inherit from `driving`, and `map` from `menu`.
-- Swimming, the parachute and melee are not detected yet, so changes to them have no effect for now. The phone's keys apply while its screen shows: <kbd>Enter</kbd> or a left click selects, <kbd>Backspace</kbd>, <kbd>Esc</kbd> or a right click goes back, and the arrows or the wheel move through its lists.
+- Swimming, the parachute and melee are not detected yet, so changes to them have no effect for now. The phone's keys apply while its screen shows: <kbd>Backspace</kbd> goes back, <kbd>Delete</kbd> takes the extra option, and the arrows or the wheel move through its lists. Every other key does what it does beneath, so the keys prompts show keep working with the phone up, in its camera too.
 - Key names follow a US layout, such as `LShift`, `RCtrl`, `Num0`, `PageDown`, `Mouse4` and `WheelUp`. <kbd>F1</kbd> to <kbd>F4</kbd>, <kbd>F7</kbd>, <kbd>F9</kbd>, the Windows keys and <kbd>Print Screen</kbd> are reserved for Ravana.
 - Ravana reports errors with their line and column before the game starts: a key your file uses twice in one situation, a reserved key, a long press on a wheel notch, or <kbd>Enter</kbd> or <kbd>Esc</kbd> reassigned in menus. A file with an error is not applied.
 - A key you bind takes the place of a default that used it in that situation, so new default keys never break your file. The log names each key taken and any action left with none.

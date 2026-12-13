@@ -267,7 +267,7 @@ mod tests {
     /// another button, shows the key of its button where the keys are; a
     /// number not a pad icon, and every prompt while a controller is in
     /// use, keep the game's own picture. At the wheel an input prompts do
-    /// not know drawn on both sticks pressed shows one picture of E and C
+    /// not know drawn on both sticks pressed shows one picture of N and C
     /// held together, where a known input's two pictures stay apart. While
     /// a PlayStation pad is in use A shows the pad's cross, and a stick's
     /// directions keep the game's picture.
@@ -342,8 +342,8 @@ mod tests {
         };
         let (pictures, drawn) = both(Some(name_hash("INPUT_LOOK_FOR_A_TARGET")));
         assert_eq!(drawn.len(), 1);
-        assert_eq!(keys_of(drawn[0]).as_deref(), Some("E+C"));
-        assert_eq!(keys_of(pictures[0]).as_deref(), Some("E"));
+        assert_eq!(keys_of(drawn[0]).as_deref(), Some("N+C"));
+        assert_eq!(keys_of(pictures[0]).as_deref(), Some("N"));
         assert_eq!(keys_of(pictures[1]).as_deref(), Some("C"));
         let (pictures, drawn) = both(Some(name_hash("INPUT_VEH_HORN")));
         assert_eq!(drawn, pictures);

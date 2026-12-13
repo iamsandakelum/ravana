@@ -292,6 +292,9 @@ pub struct Program {
     user_data: Option<Value>,
     /// The rows of user data read, by row.
     user_rows: HashMap<u32, Value>,
+    /// The rows of user data read at a row plus a word the host sets to 0,
+    /// by row and that word.
+    hidden_rows: HashMap<(u32, Value), Value>,
     /// The user words read, by index.
     user_words: HashMap<u32, Value>,
     /// The immediate sampler handles, by slot.
@@ -340,6 +343,7 @@ impl Program {
             user_dwords: 0,
             user_data: None,
             user_rows: HashMap::new(),
+            hidden_rows: HashMap::new(),
             user_words: HashMap::new(),
             samplers: BTreeMap::new(),
             comparisons: 0,
@@ -409,6 +413,21 @@ impl Program {
         word
     }
 
+    /// User word `index`, read once, in the entry block, from its row plus
+    /// `zero`, a user word the host sets to 0
+    /// ([`super::binding::HostWord::Zero`]): the same word, at a row the
+    /// driver cannot know when it compiles the program.
+    pub fn user_word_hidden(&mut self, index: u32, zero: Value) -> Value {
+        if let Some(&word) = self.user_words.get(&index) {
+            return word;
+        }
+        self.user_dwords = self.user_dwords.max(index.saturating_add(1));
+        let row = self.hidden_row(index / 4, zero);
+        let word = self.module.extract(self.entry, row, index % 4);
+        self.user_words.insert(index, word);
+        word
+    }
+
     /// Discards the pixel in `block` where `mask`, a quad-mask word
     /// ([`super::binding::HostWord::QuadMask`]), leaves out its place in its
     /// 2 by 2 quad: bit `(x & 1) | (y & 1) << 1` of the render-target column
@@ -467,6 +486,39 @@ impl Program {
         if let Some(&loaded) = self.user_rows.get(&row) {
             return loaded;
         }
+        let (handle, load) = self.row_load();
+        let at = self.module.i32(row);
+        let loaded = self.module.call_operation(
+            self.entry,
+            load,
+            Operation::CBufferLoadLegacy,
+            &[handle, at],
+        );
+        self.user_rows.insert(row, loaded);
+        loaded
+    }
+
+    /// Row `row` of the user data, read once, in the entry block, at `row`
+    /// plus `zero`.
+    fn hidden_row(&mut self, row: u32, zero: Value) -> Value {
+        if let Some(&loaded) = self.hidden_rows.get(&(row, zero)) {
+            return loaded;
+        }
+        let (handle, load) = self.row_load();
+        let named = self.module.i32(row);
+        let at = self.module.binary(self.entry, Binary::Add, named, zero);
+        let loaded = self.module.call_operation(
+            self.entry,
+            load,
+            Operation::CBufferLoadLegacy,
+            &[handle, at],
+        );
+        self.hidden_rows.insert((row, zero), loaded);
+        loaded
+    }
+
+    /// The user data's handle and the operation reading a row of it.
+    fn row_load(&mut self) -> (Value, Value) {
         let handle = self.user_data();
         let Types {
             int,
@@ -480,15 +532,7 @@ impl Program {
             row_type,
             &[handle_type, int],
         );
-        let at = self.module.i32(row);
-        let loaded = self.module.call_operation(
-            self.entry,
-            load,
-            Operation::CBufferLoadLegacy,
-            &[handle, at],
-        );
-        self.user_rows.insert(row, loaded);
-        loaded
+        (handle, load)
     }
 
     /// The user data's handle, made the first time; annotated with a size

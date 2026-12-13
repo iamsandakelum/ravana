@@ -24,8 +24,12 @@ pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
 }
 
 /// On foot; aiming, in a passenger seat, swimming, under a parachute and
-/// in a fist fight inherit it. I, K, J and L push the stick the camera
-/// looks with, for puzzles and prompts the mouse does not reach.
+/// in a fist fight inherit it, and the vehicles what they share with it.
+/// I, K, J and L push the stick the camera looks with, for puzzles and
+/// prompts the mouse does not reach. U and O pull the left and right
+/// triggers halfway, for the game's trigger puzzles and a gentle throttle;
+/// while one is held, 7 and 8 ease the left trigger off and on, 9 and 0
+/// the right.
 const ON_FOOT: &[(&str, &[&str])] = &[
     ("move_forward", &["W"]),
     ("move_back", &["S"]),
@@ -60,6 +64,12 @@ const ON_FOOT: &[(&str, &[&str])] = &[
     ("look_right", &["L"]),
     ("special", &["CapsLock"]),
     ("walk", &["B"]),
+    ("squeeze_lt", &["U"]),
+    ("squeeze_rt", &["O"]),
+    ("squeeze_lt_less", &["7"]),
+    ("squeeze_lt_more", &["8"]),
+    ("squeeze_rt_less", &["9"]),
+    ("squeeze_rt_more", &["0"]),
 ];
 
 /// Aiming, as the game says: G throws, the wheel zooms the scope, and in
@@ -83,7 +93,7 @@ const DRIVING: &[(&str, &[&str])] = &[
     ("lean_back", &["LCtrl"]),
     ("handbrake", &["Space"]),
     ("exit", &["F"]),
-    ("horn", &["E"]),
+    ("horn", &["N", "E"]),
     ("headlights", &["H", "X"]),
     ("vehicle_duck", &["X"]),
     ("vehicle_menu", &["Q", "Left"]),
@@ -106,20 +116,23 @@ const BICYCLE: &[(&str, &[&str])] = &[
     ("bell", &["E"]),
 ];
 
-/// Flying; what it shares with driving is inherited, but I, K, J and L
-/// pitch and roll here, so the camera's look keys are none.
+/// Flying: W and S throttle, Shift and Ctrl pitch, A and D roll, Q and E
+/// yaw and G works the landing gear; what it shares with driving is
+/// inherited, but Q yaws rather than holding the vehicle menu, and I, K,
+/// J and L pitch and roll here, so the camera's look keys are none.
 const AIRCRAFT: &[(&str, &[&str])] = &[
     ("throttle_up", &["W"]),
     ("throttle_down", &["S"]),
-    ("yaw_left", &["A"]),
-    ("yaw_right", &["D"]),
-    ("pitch_forward", &["Num8", "I"]),
-    ("pitch_back", &["Num5", "K"]),
-    ("roll_left", &["Num4", "J"]),
-    ("roll_right", &["Num6", "L"]),
+    ("yaw_left", &["Q"]),
+    ("yaw_right", &["E"]),
+    ("pitch_forward", &["LShift", "Num8", "I"]),
+    ("pitch_back", &["LCtrl", "Num5", "K"]),
+    ("roll_left", &["A", "Num4", "J"]),
+    ("roll_right", &["D", "Num6", "L"]),
     ("attack", &["Mouse1", "Space"]),
     ("landing_gear", &["G"]),
     ("radio_toggle", &["Left"]),
+    ("vehicle_menu", &["Left"]),
     ("look_up", &[]),
     ("look_down", &[]),
     ("look_left", &[]),
@@ -141,11 +154,16 @@ const WHEEL: &[(&str, &[&str])] = &[
     ("ignore", &["Mouse1", "Mouse2"]),
 ];
 
-/// The phone.
+/// The phone, over the keys of the situation beneath: Backspace goes
+/// back, Delete takes its extra option, and the arrows and the wheel move
+/// through its lists. It takes no key the situation beneath presses
+/// another button with, so a key a prompt shows there presses the same
+/// button with the phone up, in its camera too: the key that presses A
+/// beneath selects, and the mouse buttons fire and aim as beneath.
 const PHONE: &[(&str, &[&str])] = &[
-    ("select", &["Enter", "Mouse1"]),
-    ("back", &["Backspace", "Esc", "Mouse2"]),
-    ("option", &["Space", "Mouse3"]),
+    ("select", &[]),
+    ("back", &["Backspace"]),
+    ("option", &[]),
     ("extra", &["Delete"]),
     ("up", &["Up", "WheelUp"]),
     ("down", &["Down", "WheelDown"]),

@@ -138,18 +138,18 @@ pub(crate) fn fingerprint_on(gpu: Option<&Gpu>) -> String {
 
 /// What the translator is told of the card `gpu`: its widest wave, as
 /// `RAVANA_HOST_WAVE` picks among its waves; the float forms its vendor's
-/// own operations stand for, as the switches set them; whether it is an
-/// AMD card; the null slot and raw twins of the largest view heap a trial
-/// makes: on an AMD card the million views capped cards take unless
-/// `RAVANA_AMD_CAPPED_VIEWS` is 0, else 2^22 views with raw twins unless
-/// `RAVANA_RAW_VIEWS` is 0, else 2^21, else the million; and the slots such a
-/// heap shows of a title heap too large for it, with the scratch slots
-/// `RAVANA_DYNAMIC_SLOTS` asks for, as the runtime lays its heaps out;
-/// with `RAVANA_PAST_READS=1` the first title slot whose reads programs
-/// report; tables read through lists unless `RAVANA_TABLE_LISTS` is 0, as
-/// the runtime reads them, and unless `RAVANA_LISTS_BY_ADDRESS` is 0, with
-/// no raw twins, their constant buffers as root constant views; and with
-/// `RAVANA_SHADER_EVENTS=1` that programs report their events.
+/// own operations stand for, as the switches set them; whether it is an AMD
+/// card or an NVIDIA card; the null slot and raw twins of the largest view
+/// heap a trial makes: on an AMD card the million views capped cards take
+/// unless `RAVANA_AMD_CAPPED_VIEWS` is 0, else 2^22 views with raw twins
+/// unless `RAVANA_RAW_VIEWS` is 0, else 2^21, else the million; and the
+/// slots such a heap shows of a title heap too large for it, with the
+/// scratch slots `RAVANA_DYNAMIC_SLOTS` asks for, as the runtime lays its
+/// heaps out; with `RAVANA_PAST_READS=1` the first title slot whose reads
+/// programs report; tables read through lists unless `RAVANA_TABLE_LISTS`
+/// is 0, as the runtime reads them, and unless `RAVANA_LISTS_BY_ADDRESS` is
+/// 0, with no raw twins, their constant buffers as root constant views; and
+/// with `RAVANA_SHADER_EVENTS=1` that programs report their events.
 fn host_facts(gpu: &Gpu) -> HostFacts {
     let capabilities = device_capabilities(gpu.device());
     let vendor = gpu.vendor().ok();
@@ -163,6 +163,7 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
         _ => 0,
     };
     let amd = vendor == Some(Vendor::Amd);
+    let nvidia = vendor == Some(Vendor::Nvidia);
     let twins = switch("RAVANA_RAW_VIEWS").as_deref() != Some("0");
     let (null_slot, raw_twins) = if amd && AMD_CAPPED.on() {
         (CAPPED_VIEWS - 1, 0)
@@ -192,6 +193,7 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
             && switch("RAVANA_LISTS_BY_ADDRESS").as_deref() != Some("0")
             && raw_twins == 0,
         amd,
+        nvidia,
         events: SHADER_EVENTS.on(),
     }
 }
