@@ -588,14 +588,15 @@ static STATE_LISTS_OUT: ravana_core::switches::Flag = ravana_core::switches::Fla
 );
 
 /// Whether such a list's lead-in stays out with it where it would only
-/// move copies, `RAVANA_STATE_LEAD_INS_OUT`, on unless 0: the list never
-/// runs, and it leaves every copy it names in the state it takes it in, as
-/// a change of state within a list records a barrier, which is work; so
-/// the copies stay as the lists before left them, and the lead-ins of the
-/// lists after it join the shared lead-in as though it named none.
+/// move copies, `RAVANA_STATE_LEAD_INS_OUT`, off unless set to anything
+/// but 0: the list never runs, and the copies stay as the lists before
+/// left them, and the lead-ins of the lists after it join the shared
+/// lead-in as though it named none. Off, as a list holding only the
+/// title's transitions counts as one of state alone, its transitions moving
+/// copies in its lead-in, and leaving that lead-in out drops them.
 static STATE_LEAD_INS_OUT: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_STATE_LEAD_INS_OUT",
-    ravana_core::switches::Rule::OnUnlessZero,
+    ravana_core::switches::Rule::SetNotZero,
 );
 
 #[cfg(test)]
