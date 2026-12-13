@@ -4450,8 +4450,9 @@ mod tests {
     }
 
     /// On a Series S each upscaling mode shows the scene it draws from
-    /// 1920x1080 and its share of the pixels. DLAA shows the Series S's own
-    /// 1280x720. The laptop's default is DLSS Performance.
+    /// 1920x1080 and its share of the pixels, DLSS Performance's up to its
+    /// next 16-pixel line. DLAA shows the Series S's own 1280x720. The
+    /// laptop's default is DLSS Performance.
     #[test]
     fn a_series_s_reads_its_scenes() {
         let mut config = config(PathBuf::from("home"));
@@ -4464,12 +4465,12 @@ mod tests {
         assert_eq!(
             read_out(&listed)[..7],
             [
-                "*auto | DLSS Performance · 960x540 · 25% of the pixels",
+                "*auto | DLSS Performance · 960x544 · 25% of the pixels",
                 "the game's own | as the console",
                 "DLAA | 1280x720 · the Series S's own",
                 "DLSS Quality | 1280x720 · 44% of the pixels",
                 "DLSS Balanced | 1104x624 · 33% of the pixels",
-                "DLSS Performance | 960x540 · 25% of the pixels",
+                "DLSS Performance | 960x544 · 25% of the pixels",
                 "DLSS Ultra Performance | 640x360 · 11% of the pixels",
             ]
         );

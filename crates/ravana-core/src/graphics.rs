@@ -24,10 +24,34 @@ pub const GRID: u32 = 16;
 /// at a size on [`GRID`]'s lines.
 static RENDER_GRID: Flag = Flag::new("RAVANA_RENDER_GRID", Rule::OnUnlessZero);
 
-/// Whether the scene DLSS and FSR take is drawn at a size on [`GRID`]'s
-/// lines: unless `RAVANA_RENDER_GRID=0`.
-pub fn render_grid() -> bool {
-    RENDER_GRID.on()
+/// `RAVANA_RENDER_GRID_ALL`, on unless 0: with the grid, DLSS
+/// Performance's scene goes up to [`GRID`]'s next line too.
+static RENDER_GRID_ALL: Flag = Flag::new("RAVANA_RENDER_GRID_ALL", Rule::OnUnlessZero);
+
+/// Which modes draw their scene on [`GRID`]'s lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grid {
+    /// None: every mode draws the game's own size.
+    Off,
+    /// FSR's modes below native and DLSS Quality and Balanced, each down
+    /// to the last line at or below its size.
+    Lines,
+    /// Those, and DLSS Performance up to the next line at or above its
+    /// size.
+    All,
+}
+
+/// Which modes draw their scene on [`GRID`]'s lines: none with
+/// `RAVANA_RENDER_GRID=0`, DLSS Performance too unless
+/// `RAVANA_RENDER_GRID_ALL=0`.
+pub fn render_grid() -> Grid {
+    if !RENDER_GRID.on() {
+        Grid::Off
+    } else if RENDER_GRID_ALL.on() {
+        Grid::All
+    } else {
+        Grid::Lines
+    }
 }
 
 /// `side` down to the last line of [`GRID`] at or below it; a side shorter
@@ -38,6 +62,17 @@ const fn on_grid(side: u32) -> u32 {
     } else {
         side
     }
+}
+
+/// `side` up to the first line of [`GRID`] at or above it, no further than
+/// the last line within `output`; a side shorter than the grid as it is.
+const fn up_on_grid(side: u32, output: u32) -> u32 {
+    if side < GRID {
+        return side;
+    }
+    let up = side.div_ceil(GRID) * GRID;
+    let most = on_grid(output);
+    if up <= most { up } else { most }
 }
 
 /// `RAVANA_SCENE_CAP`, on unless 0: on an output of more pixels than the
@@ -556,13 +591,24 @@ impl Upscaling {
         }
     }
 
-    /// Whether the scene the mode draws is put on [`GRID`]'s lines: every
-    /// FSR mode below native, as AMD's context is made at the size the game
-    /// asks, and DLSS Quality and Balanced, which DLSS takes at any size
-    /// from Performance's up to the mode's own. DLSS Performance and Ultra
-    /// Performance are taken at their own size alone, and DLAA and native
-    /// draw the output's.
-    pub const fn on_grid_lines(self) -> bool {
+    /// Whether the scene the mode draws is put on [`GRID`]'s lines under
+    /// `grid`: with any grid, every FSR mode below native, as AMD's context
+    /// is made at the size the game asks, and DLSS Quality and Balanced,
+    /// which DLSS takes at any size from Performance's up to the mode's
+    /// own; with [`Grid::All`], DLSS Performance too, whose size DLSS takes
+    /// up to Balanced's own. Ultra Performance, which DLSS takes at its own
+    /// size alone and no other mode at less than Performance's, keeps it,
+    /// and DLAA and native draw the output's.
+    pub const fn on_grid_lines(self, grid: Grid) -> bool {
+        match grid {
+            Grid::Off => false,
+            Grid::Lines => self.on_lines(),
+            Grid::All => self.on_lines() || self.up_to_a_line(),
+        }
+    }
+
+    /// Whether the mode's scene goes down to a line with any grid.
+    const fn on_lines(self) -> bool {
         matches!(
             self,
             Self::Dlss(DlssMode::Quality | DlssMode::Balanced)
@@ -575,33 +621,48 @@ impl Upscaling {
         )
     }
 
+    /// Whether the mode's scene goes up to a line with [`Grid::All`]: DLSS
+    /// Performance, which DLSS takes at its own size alone, so a scene
+    /// down to a line would be taken by no mode, while one up to a line is
+    /// taken by Balanced's, from Performance's size up to Balanced's own.
+    const fn up_to_a_line(self) -> bool {
+        matches!(self, Self::Dlss(DlssMode::Performance))
+    }
+
     /// The size the game draws its scene at for an output of `output`
     /// pixels, spec 15 3.6.2, as [`Upscaling::render_size_on`] makes it, on
-    /// [`GRID`]'s lines unless `RAVANA_RENDER_GRID=0`.
+    /// [`GRID`]'s lines as `RAVANA_RENDER_GRID` and `RAVANA_RENDER_GRID_ALL`
+    /// say.
     pub fn render_size(self, output: (u32, u32)) -> Option<(u32, u32)> {
         self.render_size_on(output, render_grid())
     }
 
     /// The size the game draws its scene at for an output of `output`
     /// pixels: each side times the mode's scale in 32-bit floats,
-    /// truncated, as the game works it out, then, with `grid` and a mode
-    /// [`Upscaling::on_grid_lines`] names, down to [`GRID`]'s last line at
-    /// or below it, which keeps it within the mode's own size; none for the
-    /// game's own. DLSS's own answer for a mode rounds instead, 1707x960 for
-    /// Quality at 2560x1440, and its context takes any size within the
-    /// range it answers.
+    /// truncated, as the game works it out, then, for a mode
+    /// [`Upscaling::on_grid_lines`] names under `grid`, down to [`GRID`]'s
+    /// last line at or below it, which keeps it within the mode's own size,
+    /// or for DLSS Performance up to its first line at or above it, within
+    /// the output; none for the game's own. DLSS's own answer for a mode
+    /// rounds instead, 1707x960 for Quality at 2560x1440, and its context
+    /// takes any size within the range it answers.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "a side times a scale of at most 1 truncates to a side no longer"
     )]
-    pub fn render_size_on(self, output: (u32, u32), grid: bool) -> Option<(u32, u32)> {
+    pub fn render_size_on(self, output: (u32, u32), grid: Grid) -> Option<(u32, u32)> {
         let scale = self.scale()?;
-        let lined = grid && self.on_grid_lines();
+        let lined = self.on_grid_lines(grid);
+        let up = lined && self.up_to_a_line();
         let side = |length: u32| {
-            let length = f32::from(u16::try_from(length).unwrap_or(u16::MAX));
-            let drawn = (length * scale) as u32;
-            if lined { on_grid(drawn) } else { drawn }
+            let wide = f32::from(u16::try_from(length).unwrap_or(u16::MAX));
+            let drawn = (wide * scale) as u32;
+            match (lined, up) {
+                (true, true) => up_on_grid(drawn, length),
+                (true, false) => on_grid(drawn),
+                (false, _) => drawn,
+            }
         };
         Some((side(output.0), side(output.1)))
     }
@@ -611,7 +672,7 @@ impl Upscaling {
     /// [`Upscaling::render_size_on`] gives it with `grid`, at most
     /// [`SERIES_S_MOST`]. Without `shared`, it is [`SERIES_S_MOST`] in every
     /// mode. The game's own upscaler has none.
-    pub fn series_s_size_on(self, grid: bool, shared: bool) -> Option<(u32, u32)> {
+    pub fn series_s_size_on(self, grid: Grid, shared: bool) -> Option<(u32, u32)> {
         let size = self.render_size_on(SERIES_S_OUTPUT, grid)?;
         let within = size.0 <= SERIES_S_MOST.0 && size.1 <= SERIES_S_MOST.1;
         Some(if shared && within {
@@ -1217,9 +1278,9 @@ impl Graphics {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONSOLE_SCENE, CardFacts, DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode,
-        Graphics, RayTracing, RtxSeries, SERIES_S_MOST, Sharpening, TextureDetail, Upscaling,
-        VramLimit, amd_card, auto_upscaling, on_grid, own_scene, small_card,
+        CONSOLE_SCENE, CardFacts, DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode, GRID,
+        Graphics, Grid, RayTracing, RtxSeries, SERIES_S_MOST, Sharpening, TextureDetail, Upscaling,
+        VramLimit, amd_card, auto_upscaling, on_grid, own_scene, small_card, up_on_grid,
     };
 
     /// Limits parse from `auto` and numbers of gigabytes in range only.
@@ -1759,7 +1820,7 @@ mod tests {
         let at = (2560, 1440);
         let sizes: Vec<Option<(u32, u32)>> = Upscaling::ALL
             .iter()
-            .map(|setting| setting.render_size_on(at, false))
+            .map(|setting| setting.render_size_on(at, Grid::Off))
             .collect();
         assert_eq!(
             sizes,
@@ -1778,11 +1839,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            Upscaling::Fsr(FsrMode::Balanced).render_size_on((1920, 1080), false),
+            Upscaling::Fsr(FsrMode::Balanced).render_size_on((1920, 1080), Grid::Off),
             Some((1129, 635))
         );
         assert_eq!(
-            Upscaling::Dlss(DlssMode::Balanced).render_size_on((3840, 2160), false),
+            Upscaling::Dlss(DlssMode::Balanced).render_size_on((3840, 2160), Grid::Off),
             Some((2227, 1252))
         );
     }
@@ -1790,15 +1851,16 @@ mod tests {
     /// The scene on the grid's lines: DLSS Quality and Balanced and FSR's
     /// modes below native come down to 16-pixel lines, so Balanced's
     /// 1484x835 at 2560x1440, whose odd rows gave the game's half-size
-    /// targets two heights, is 1472x832; DLSS Performance and Ultra
-    /// Performance keep the one size DLSS takes for them, and DLAA and
-    /// native the output's, at 1920x1080 too.
+    /// targets two heights, is 1472x832; DLSS Performance goes up to a line
+    /// with the whole grid, 960x544 at 1920x1080, and keeps 960x540 with
+    /// the lines alone; Ultra Performance keeps the one size DLSS takes for
+    /// it, and DLAA and native the output's, at 1920x1080 too.
     #[test]
     fn render_sizes_on_the_grid() {
         let at = (2560, 1440);
         let sizes: Vec<Option<(u32, u32)>> = Upscaling::ALL
             .iter()
-            .map(|setting| setting.render_size_on(at, true))
+            .map(|setting| setting.render_size_on(at, Grid::All))
             .collect();
         assert_eq!(
             sizes,
@@ -1817,25 +1879,80 @@ mod tests {
             ]
         );
         let at = (1920, 1080);
+        let performance = Upscaling::Dlss(DlssMode::Performance);
+        assert_eq!(performance.render_size_on(at, Grid::All), Some((960, 544)));
         assert_eq!(
-            Upscaling::Dlss(DlssMode::Performance).render_size_on(at, true),
+            performance.render_size_on(at, Grid::Lines),
             Some((960, 540))
         );
+        assert_eq!(performance.render_size_on(at, Grid::Off), Some((960, 540)));
         assert_eq!(
-            Upscaling::Dlss(DlssMode::Balanced).render_size_on(at, true),
+            Upscaling::Dlss(DlssMode::UltraPerformance).render_size_on(at, Grid::All),
+            Some((640, 360))
+        );
+        assert_eq!(
+            Upscaling::Dlss(DlssMode::Balanced).render_size_on(at, Grid::All),
             Some((1104, 624))
         );
         assert_eq!(
-            Upscaling::Fsr(FsrMode::Performance).render_size_on(at, true),
+            Upscaling::Fsr(FsrMode::Performance).render_size_on(at, Grid::All),
             Some((960, 528))
         );
         assert_eq!(
-            Upscaling::Dlss(DlssMode::Dlaa).render_size_on(at, true),
+            Upscaling::Dlss(DlssMode::Dlaa).render_size_on(at, Grid::All),
             Some((1920, 1080))
+        );
+        assert_eq!(
+            performance.render_size_on((2560, 1600), Grid::All),
+            Some((1280, 800))
+        );
+        assert_eq!(
+            performance.render_size_on((3440, 1440), Grid::All),
+            Some((1728, 720))
         );
         assert_eq!(on_grid(835), 832);
         assert_eq!(on_grid(848), 848);
         assert_eq!(on_grid(9), 9);
+        assert_eq!(up_on_grid(540, 1080), 544);
+        assert_eq!(up_on_grid(544, 1080), 544);
+        assert_eq!(up_on_grid(1075, 1080), 1072);
+        assert_eq!(up_on_grid(9, 1080), 9);
+    }
+
+    /// Every scene on the whole grid, of every mode that goes on its lines,
+    /// at each output the tests know, lies on 16-pixel lines, so the game's
+    /// targets of a half, a quarter and a sixteenth of it are whole; DLSS
+    /// Performance's lies from its own size to less than a line past it.
+    #[test]
+    fn scenes_on_the_whole_grid_divide_into_sixteenths() {
+        let outputs = [
+            (1920, 1080),
+            (2560, 1440),
+            (2560, 1600),
+            (3440, 1440),
+            (3840, 2160),
+            (5120, 1440),
+        ];
+        for output in outputs {
+            for setting in Upscaling::ALL
+                .into_iter()
+                .filter(|setting| setting.on_grid_lines(Grid::All))
+            {
+                let (width, height) = setting.render_size_on(output, Grid::All).unwrap();
+                for part in [2, 4, GRID] {
+                    assert_eq!(
+                        (width % part, height % part),
+                        (0, 0),
+                        "{setting} at {output:?}"
+                    );
+                }
+            }
+            let performance = Upscaling::Dlss(DlssMode::Performance);
+            let own = performance.render_size_on(output, Grid::Off).unwrap();
+            let lined = performance.render_size_on(output, Grid::All).unwrap();
+            assert!(lined.0 >= own.0 && lined.0 < own.0 + GRID, "{output:?}");
+            assert!(lined.1 >= own.1 && lined.1 < own.1 + GRID, "{output:?}");
+        }
     }
 
     /// The game's own upscaler draws the console's 2560x1440 at 2160p
@@ -1856,15 +1973,15 @@ mod tests {
     }
 
     /// A Series S draws each mode's share of 1920x1080, on the grid where
-    /// the mode uses it: 960x540 for DLSS Performance, 1104x624 for
-    /// Balanced. No mode draws more than 1280x720, which Quality, DLAA and
-    /// native AA draw. Unshared, every mode draws 1280x720. The game's own
-    /// upscaler has no share.
+    /// the mode uses it: 960x544 for DLSS Performance, 960x540 with the
+    /// lines alone, 1104x624 for Balanced. No mode draws more than
+    /// 1280x720, which Quality, DLAA and native AA draw. Unshared, every
+    /// mode draws 1280x720. The game's own upscaler has no share.
     #[test]
     fn a_series_s_draws_its_share() {
         let sizes: Vec<Option<(u32, u32)>> = Upscaling::ALL
             .iter()
-            .map(|setting| setting.series_s_size_on(true, true))
+            .map(|setting| setting.series_s_size_on(Grid::All, true))
             .collect();
         assert_eq!(
             sizes,
@@ -1873,7 +1990,7 @@ mod tests {
                 Some(SERIES_S_MOST),
                 Some((1280, 720)),
                 Some((1104, 624)),
-                Some((960, 540)),
+                Some((960, 544)),
                 Some((640, 360)),
                 Some(SERIES_S_MOST),
                 Some((1280, 720)),
@@ -1882,10 +1999,14 @@ mod tests {
                 Some((640, 352)),
             ]
         );
+        assert_eq!(
+            Upscaling::Dlss(DlssMode::Performance).series_s_size_on(Grid::Lines, true),
+            Some((960, 540))
+        );
         assert!(
             Upscaling::ALL[1..]
                 .iter()
-                .all(|setting| setting.series_s_size_on(true, false) == Some(SERIES_S_MOST))
+                .all(|setting| setting.series_s_size_on(Grid::All, false) == Some(SERIES_S_MOST))
         );
     }
 

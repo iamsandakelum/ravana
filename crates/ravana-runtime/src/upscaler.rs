@@ -16,7 +16,11 @@
 //! out, so the game's targets of a half, a quarter and a sixteenth of the
 //! scene come out whole and of one size: 1472x832 for DLSS Balanced at
 //! 2560x1440 in place of 1484x835, whose odd rows made half-size targets of
-//! 417 and of 418 rows. With DLSS, on either console, the level-of-detail
+//! 417 and of 418 rows. Unless `RAVANA_RENDER_GRID_ALL=0`, DLSS
+//! Performance's scene goes up to its next line, 960x544 at a 1920x1080
+//! output in place of 960x540, whose sixteenth is no whole number of rows,
+//! and DLSS takes it with Balanced's feature, from Performance's size up to
+//! Balanced's own. With DLSS, on either console, the level-of-detail
 //! bias the FidelityFX path gives the game's samplers becomes the one DLSS
 //! asks for, the log2 of the scene's width over the output's, where the
 //! game takes one more off it, as FSR asks: -0.8 in place of -1.8 for DLSS
@@ -26,7 +30,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ravana_core::Console;
-use ravana_core::graphics::{self, Upscaling};
+use ravana_core::graphics::{self, Grid, Upscaling};
 use ravana_core::switches::Text;
 use ravana_sys::patch::detour;
 use ravana_title::upscaler::{Check, SIZING_FUNCTION, changes, dlss_bias, holds, temporal_pass};
@@ -40,8 +44,8 @@ static BUILD: Text = Text::new("RAVANA_BUILD");
 static SIZING_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 /// The upscaling whose scene the sizing function's sizes are put on the
-/// grid for.
-static LINED: OnceLock<Upscaling> = OnceLock::new();
+/// grid for, and the grid.
+static LINED: OnceLock<(Upscaling, Grid)> = OnceLock::new();
 
 /// The output last told with its size, packed by [`packed`]; nothing told
 /// yet at 0.
@@ -82,8 +86,9 @@ pub(crate) fn apply(image: LoadedImage, console: Console) {
     if takes_dlss_bias(upscaling) {
         unbias(image, known);
     }
-    if graphics::render_grid() && upscaling.on_grid_lines() {
-        follow_sizing(image, upscaling);
+    let grid = graphics::render_grid();
+    if upscaling.on_grid_lines(grid) {
+        follow_sizing(image, upscaling, grid);
     }
 }
 
@@ -120,11 +125,12 @@ fn share(image: LoadedImage, upscaling: Upscaling, mode: &str, known: bool) -> b
 /// the render targets have no room for it. With DLSS, the DLSS bias
 /// applies either way.
 fn series_s(image: LoadedImage, upscaling: Upscaling, mode: &str, known: bool) {
-    let drawn = upscaling.series_s_size_on(graphics::render_grid(), graphics::s_scene_shared());
+    let grid = graphics::render_grid();
+    let drawn = upscaling.series_s_size_on(grid, graphics::s_scene_shared());
     let smaller = drawn.is_some_and(|size| size != graphics::SERIES_S_MOST);
     if smaller && share(image, upscaling, mode, known) {
-        if graphics::render_grid() && upscaling.on_grid_lines() {
-            follow_sizing(image, upscaling);
+        if upscaling.on_grid_lines(grid) {
+            follow_sizing(image, upscaling, grid);
         }
     } else {
         tracing::info!(target: "display", "the Series S upscales through its own path at two thirds of its output, which Ravana's upscaler takes as it is");
@@ -185,10 +191,10 @@ fn unbias(image: LoadedImage, known: bool) {
 }
 
 /// Puts Ravana's code after the upscaler's sizing function in `image`, so
-/// the scene `upscaling` draws lies on the grid's lines; said either way,
-/// a refusal leaving the game's own size.
-fn follow_sizing(image: LoadedImage, upscaling: Upscaling) {
-    let _ = LINED.set(upscaling);
+/// the scene `upscaling` draws lies on `grid`'s lines; said either way, a
+/// refusal leaving the game's own size.
+fn follow_sizing(image: LoadedImage, upscaling: Upscaling, grid: Grid) {
+    let _ = LINED.set((upscaling, grid));
     let Ok(offset) = u32::try_from(SIZING_FUNCTION.offset) else {
         return;
     };
@@ -203,7 +209,7 @@ fn follow_sizing(image: LoadedImage, upscaling: Upscaling) {
     };
     match placed {
         Ok(()) => {
-            tracing::info!(target: "display", grid = graphics::GRID, "the game's scene for Ravana's upscaler goes on lines of this many pixels (RAVANA_RENDER_GRID)");
+            tracing::info!(target: "display", grid = graphics::GRID, ?upscaling, all = grid == Grid::All, "the game's scene for Ravana's upscaler goes on lines of this many pixels (RAVANA_RENDER_GRID, and DLSS Performance's up to its next line, RAVANA_RENDER_GRID_ALL)");
         }
         Err(error) => {
             tracing::warn!(target: "display", %error, "the upscaler's sizing could not be followed; the scene keeps the game's size");
@@ -218,12 +224,16 @@ fn packed(output: (u32, u32), drawn: (u32, u32)) -> u64 {
 }
 
 /// The size to write over `wrote`, what the game's sizing wrote for an
-/// output of `output`, for `upscaling`: its size on the grid, when the
-/// game's matches the size Ravana works out for it; none otherwise, or when
-/// they are one.
-fn lined_size(upscaling: Upscaling, output: (u32, u32), wrote: (u32, u32)) -> Option<(u32, u32)> {
-    let game = upscaling.render_size_on(output, false)?;
-    let drawn = upscaling.render_size_on(output, true)?;
+/// output of `output`, for `upscaling`: its size on `grid`'s lines, when
+/// the game's matches the size Ravana works out for it; none otherwise, or
+/// when they are one.
+fn lined_size(
+    (upscaling, grid): (Upscaling, Grid),
+    output: (u32, u32),
+    wrote: (u32, u32),
+) -> Option<(u32, u32)> {
+    let game = upscaling.render_size_on(output, Grid::Off)?;
+    let drawn = upscaling.render_size_on(output, grid)?;
     (game == wrote && drawn != wrote).then_some(drawn)
 }
 
@@ -248,7 +258,7 @@ extern "system" fn sizing(upscaler: u64, width: u64, height: u64, across: i32, d
     let at = SIZING_ORIGINAL.load(Ordering::Acquire);
     let original = unsafe { std::mem::transmute::<usize, Sizing>(at) };
     let asked = original(upscaler, width, height, across, down);
-    let (Some(&upscaling), Ok(across), Ok(down)) =
+    let (Some(&lined), Ok(across), Ok(down)) =
         (LINED.get(), u32::try_from(across), u32::try_from(down))
     else {
         return asked;
@@ -257,7 +267,7 @@ extern "system" fn sizing(upscaler: u64, width: u64, height: u64, across: i32, d
         return asked;
     };
     let wrote = (wrote_width, wrote_height);
-    let Some(drawn) = lined_size(upscaling, (across, down), wrote) else {
+    let Some(drawn) = lined_size(lined, (across, down), wrote) else {
         return asked;
     };
     if !(put_side(width, drawn.0) && put_side(height, drawn.1)) {
@@ -265,14 +275,14 @@ extern "system" fn sizing(upscaler: u64, width: u64, height: u64, across: i32, d
     }
     let told = packed((across, down), drawn);
     if TOLD.swap(told, Ordering::Relaxed) != told {
-        tracing::info!(target: "display", output = ?[across, down], game = ?[wrote.0, wrote.1], drawn = ?[drawn.0, drawn.1], "the game's scene is drawn on the grid's lines (RAVANA_RENDER_GRID)");
+        tracing::info!(target: "display", output = ?[across, down], game = ?[wrote.0, wrote.1], drawn = ?[drawn.0, drawn.1], "the game's scene is drawn on the grid's lines (RAVANA_RENDER_GRID, RAVANA_RENDER_GRID_ALL)");
     }
     i32::try_from(drawn.1).unwrap_or(asked)
 }
 
 #[cfg(test)]
 mod tests {
-    use ravana_core::graphics::{DlssMode, FsrMode, Upscaling};
+    use ravana_core::graphics::{DlssMode, FsrMode, Grid, Upscaling};
 
     use super::{lined_size, packed, takes_dlss_bias};
 
@@ -299,21 +309,36 @@ mod tests {
     }
 
     /// The game's 1484x835 for DLSS Balanced at 2560x1440 is written over
-    /// with 1472x832, and FSR Balanced's 1505x847 with 1504x832; a size the
-    /// game wrote that is not the one Ravana works out, or one already on
-    /// the grid, is left as it is.
+    /// with 1472x832, and FSR Balanced's 1505x847 with 1504x832; DLSS
+    /// Performance's 960x540 at 1920x1080 with 960x544 on the whole grid
+    /// and not with the lines alone; a size the game wrote that is not the
+    /// one Ravana works out, or one already on the grid, is left as it is.
     #[test]
     fn the_sizing_is_followed_onto_the_grid() {
         let output = (2560, 1440);
-        let balanced = Upscaling::Dlss(DlssMode::Balanced);
+        let balanced = (Upscaling::Dlss(DlssMode::Balanced), Grid::All);
         assert_eq!(lined_size(balanced, output, (1484, 835)), Some((1472, 832)));
         assert_eq!(
-            lined_size(Upscaling::Fsr(FsrMode::Balanced), output, (1505, 847)),
+            lined_size(
+                (Upscaling::Fsr(FsrMode::Balanced), Grid::All),
+                output,
+                (1505, 847)
+            ),
             Some((1504, 832))
         );
         assert_eq!(lined_size(balanced, output, (1280, 720)), None);
+        let performance = Upscaling::Dlss(DlssMode::Performance);
         assert_eq!(
-            lined_size(Upscaling::Dlss(DlssMode::Performance), output, (1280, 720)),
+            lined_size((performance, Grid::All), output, (1280, 720)),
+            None
+        );
+        let series_s = (1920, 1080);
+        assert_eq!(
+            lined_size((performance, Grid::All), series_s, (960, 540)),
+            Some((960, 544))
+        );
+        assert_eq!(
+            lined_size((performance, Grid::Lines), series_s, (960, 540)),
             None
         );
         assert_ne!(
