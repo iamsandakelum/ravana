@@ -39,10 +39,9 @@ pub struct SlotPlan {
     pub views: Vec<View>,
     /// Each descriptor number read with its first entry, by number.
     pub descriptors: Vec<(u32, usize)>,
-    /// The descriptors, by number, sorted, its program reads from title
-    /// memory by address where its list's word says so, as the translation
-    /// tells them, which a list made for it may give so
-    /// ([`SlotPlan::by_address`]).
+    /// The descriptors, by number, sorted, whose constants its program
+    /// reads as root constant views bound at their address, as the
+    /// translation names them ([`SlotPlan::by_address`]).
     pub given: Vec<u32>,
 }
 
@@ -56,19 +55,24 @@ impl SlotPlan {
         self.entries.get(self.descriptors[found].1)
     }
 
-    /// The descriptors its list may give by address
-    /// ([`SlotPlan::by_address`]) among the first 64, a bit each, for the
-    /// lists made for it to be told apart from those of a program reading
-    /// them through views.
-    pub fn by_address_mask(&self) -> u64 {
-        self.given
-            .iter()
-            .filter(|&&number| number < 64)
-            .fold(0, |mask, &number| mask | 1 << number)
+    /// A key of the descriptors its program reads by address
+    /// ([`SlotPlan::by_address`]) and of whether each is read as constants,
+    /// as its list gives each the null slot rather than a view, so the
+    /// lists made for it are told apart from those of a program reading
+    /// them through views or reading others so: 0 for none.
+    pub fn by_address_key(&self) -> u64 {
+        self.given.iter().fold(0, |key, &number| {
+            let constants = self
+                .entry(number)
+                .is_some_and(|entry| entry.kind == ResourceKind::Cbv);
+            let mixed = u64::from(number) << 1 | u64::from(constants);
+            (key ^ (mixed + 1)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        })
     }
 
-    /// Whether its list may give descriptor `number` by address: its
-    /// program reads it so where the list's word says so.
+    /// Whether its program reads the constants of descriptor `number` by
+    /// address, as a root constant view each call binds where they lie, so
+    /// its list gives the entry the null slot and makes no view of it.
     pub fn by_address(&self, number: u32) -> bool {
         self.given.binary_search(&number).is_ok()
     }
@@ -85,9 +89,9 @@ pub struct TablePlan {
 }
 
 impl TablePlan {
-    /// The plan with each slot's descriptors its program reads by address
-    /// where the list's word says so, `listed` by root slot and number, as
-    /// the translation tells them.
+    /// The plan with each slot's descriptors whose constants its program
+    /// reads as root constant views, `listed` by root slot and number, as
+    /// the translation names them.
     #[must_use]
     pub fn given(mut self, listed: &[(u8, u32)]) -> Self {
         for slot in &mut self.slots {
@@ -216,5 +220,29 @@ mod tests {
         );
         assert_eq!(two.entry(1), None);
         assert_eq!(plan.order, [(0, 0), (1, 0), (0, 1), (0, 2)]);
+    }
+
+    /// A plan giving no descriptor by address keys its lists 0, as before;
+    /// one giving descriptors by address names them, and plans giving
+    /// others, or the same ones read as other kinds, key theirs apart.
+    #[test]
+    fn keys_lists_by_what_they_give() {
+        let mixed = [
+            binding(2, 0, ResourceKind::Cbv, RootKind::Table),
+            binding(2, 8, ResourceKind::Srv, RootKind::Table),
+        ];
+        let views = [
+            binding(2, 0, ResourceKind::Srv, RootKind::Table),
+            binding(2, 8, ResourceKind::Srv, RootKind::Table),
+        ];
+        let none = TablePlan::of(&mixed, &[]);
+        let both = TablePlan::of(&mixed, &[]).given(&[(2, 1), (2, 0), (3, 4)]);
+        let first = TablePlan::of(&mixed, &[]).given(&[(2, 0)]);
+        let read_alike = TablePlan::of(&views, &[]).given(&[(2, 0), (2, 1)]);
+        let keys = [&none, &both, &first, &read_alike].map(|plan| plan.slots[0].by_address_key());
+        assert_eq!(keys[0], 0);
+        assert_eq!(both.slots[0].given, [0, 1]);
+        assert!(both.slots[0].by_address(1) && !first.slots[0].by_address(1));
+        assert!(keys[1] != keys[2] && keys[1] != keys[3] && keys[2] != 0);
     }
 }

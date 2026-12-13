@@ -123,10 +123,9 @@ impl Attempt<'_> {
 
     /// The `count` dwords a scalar buffer load whose memory fields are
     /// `memory` reads: from the constant table for a descriptor built
-    /// around the code; for a buffer the table's list may give by address,
-    /// as [`Attempt::listed_dwords`] reads it; else
-    /// through the descriptor's buffer, raw where the buffer used is a view
-    /// for reading or writing, else a constant buffer.
+    /// around the code; else through the descriptor's buffer, raw where
+    /// the buffer used is a view for reading or writing, else a constant
+    /// buffer.
     ///
     /// # Errors
     ///
@@ -148,14 +147,6 @@ impl Attempt<'_> {
             return self.table_dwords(byte, count);
         }
         let kind = self.used(source).map(|binding| binding.kind);
-        if let Some(kind @ (ResourceKind::Cbv | ResourceKind::Srv)) = kind
-            && self.listed_of(source, kind)
-        {
-            let byte = self.scalar_offsets(op, memory, None)?;
-            if let Some(words) = self.listed_dwords(source, kind, byte, count)? {
-                return Ok(words);
-            }
-        }
         if let Source::Loaded { load, first } = source
             && kind.is_none()
             && self.heap_loaded(*load)
@@ -276,12 +267,7 @@ impl Attempt<'_> {
 
     /// The `count` dwords from `byte` on of the raw buffer `handle`: one
     /// load a dword, or one a four dwords with wide loads.
-    pub(super) fn raw_words(
-        &mut self,
-        handle: dxil::Value,
-        byte: dxil::Value,
-        count: u8,
-    ) -> Vec<dxil::Value> {
+    fn raw_words(&mut self, handle: dxil::Value, byte: dxil::Value, count: u8) -> Vec<dxil::Value> {
         let step: u8 = if self.switches.optimisation.wide_loads() {
             4
         } else {

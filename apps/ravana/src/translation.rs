@@ -90,8 +90,8 @@ impl Translator {
 
     /// The translation of the container `data`, or why it is refused, and
     /// whether it was kept before: a program a built-in replacement is
-    /// written for reads its tables' buffers through views, as the runtime
-    /// translates it.
+    /// written for reads its tables' constant buffers through views, as the
+    /// runtime translates it.
     pub(crate) fn translate(&self, data: &[u8]) -> (Result<HostProgram, String>, bool) {
         let mut options = self.options;
         let short = blake3::hash(data).to_hex()[..16].to_string();
@@ -147,8 +147,9 @@ pub(crate) fn fingerprint_on(gpu: Option<&Gpu>) -> String {
 /// `RAVANA_DYNAMIC_SLOTS` asks for, as the runtime lays its heaps out;
 /// with `RAVANA_PAST_READS=1` the first title slot whose reads programs
 /// report; tables read through lists unless `RAVANA_TABLE_LISTS` is 0, as
-/// the runtime reads them; and with `RAVANA_SHADER_EVENTS=1` that programs
-/// report their events.
+/// the runtime reads them, and unless `RAVANA_LISTS_BY_ADDRESS` is 0, with
+/// no raw twins, their constant buffers as root constant views; and with
+/// `RAVANA_SHADER_EVENTS=1` that programs report their events.
 fn host_facts(gpu: &Gpu) -> HostFacts {
     let capabilities = device_capabilities(gpu.device());
     let vendor = gpu.vendor().ok();
@@ -188,7 +189,8 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
         widest_wave: host_wave(lanes, switch("RAVANA_HOST_WAVE").as_deref()),
         table_lists: switch("RAVANA_TABLE_LISTS").as_deref() != Some("0"),
         lists_by_address: switch("RAVANA_TABLE_LISTS").as_deref() != Some("0")
-            && switch("RAVANA_LISTS_BY_ADDRESS").as_deref() != Some("0"),
+            && switch("RAVANA_LISTS_BY_ADDRESS").as_deref() != Some("0")
+            && raw_twins == 0,
         amd,
         events: SHADER_EVENTS.on(),
     }

@@ -149,18 +149,25 @@ impl Layout {
 
     /// The layout of records of `kind` by stages whose bindings went where
     /// `roots` says: their constants and their constant views bound as root
-    /// views, by increasing root parameter; none for a kind not run, a
-    /// parameter named twice, or more words than a record may carry.
+    /// views, the title's and those of their tables' constant buffers, by
+    /// increasing root parameter; none for a kind not run, a parameter
+    /// named twice, or more words than a record may carry.
     pub fn of_roots<'a>(
         roots: impl Iterator<Item = &'a StageRoots> + Clone,
         kind: u32,
     ) -> Option<Self> {
         let arguments = indirect::least_stride(kind)?;
-        let views = roots
+        let title = roots
             .clone()
             .flat_map(|roots| roots.cbvs.iter())
             .filter(|view| !view.tabled)
-            .map(|view| Carried::View(view.parameter));
+            .map(|view| view.parameter);
+        let tables = roots
+            .clone()
+            .flat_map(|roots| roots.table_cbvs.iter())
+            .filter(|view| view.tabled.is_none())
+            .map(|view| view.parameter);
+        let views = title.chain(tables).map(Carried::View);
         let constants = roots
             .filter_map(|roots| roots.user)
             .filter(|&(_, words)| words > 0)

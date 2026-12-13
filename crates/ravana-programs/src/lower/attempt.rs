@@ -93,6 +93,10 @@ pub(super) enum Failure {
     /// The program must be lowered again with what the marks of its
     /// stripped form were found to need.
     Marks(Marked),
+    /// The program must be lowered again with these entries of its tables,
+    /// by root slot and number, read through views: each was read by
+    /// address somewhere and as a view elsewhere.
+    Listed(BTreeSet<(u8, u32)>),
 }
 
 /// The failure that refuses the program at byte `offset` for `reason`.
@@ -113,18 +117,19 @@ pub(super) struct DataJoin {
     pub(super) bit: bool,
 }
 
-/// The descriptors of a program's tables, by root slot and number, read
-/// through their lists by address where the list's word says so, and
-/// those read through their list's word as a view elsewhere, which the
-/// host must then give as views.
+/// The entries of a program's tables, by root slot and number, read
+/// through their lists: those read as root constant views, in the order
+/// first read, which gives each its register; those read through their
+/// list's word as a view; and those the attempt reads only as views, as an
+/// attempt before found both.
 #[derive(Debug, Default)]
 pub(super) struct ListedReads {
-    /// Those read by address where the list's word says so.
-    pub(super) given: BTreeSet<(u8, u32)>,
-    /// Those read as a view other than beside a read by address.
+    /// Those read as root constant views, by first read.
+    pub(super) given: Vec<(u8, u32)>,
+    /// Those read through their list's word as a view.
     pub(super) viewed: BTreeSet<(u8, u32)>,
-    /// Whether the view being made is the view arm of a read by address.
-    pub(super) arm: bool,
+    /// Those read only as views.
+    pub(super) excluded: BTreeSet<(u8, u32)>,
 }
 
 /// One attempt's state.
@@ -211,12 +216,12 @@ pub(super) struct Attempt<'a> {
     /// descriptor load and dword, and the resource properties or, for a
     /// stride word, the stride table's slot.
     pub(super) heap_handles: FastMap<(Block, Site, u32, [u32; 2]), dxil::Value>,
-    /// The descriptors of its tables read by address where their list's
-    /// word says so, and those read as views elsewhere.
-    pub(super) listed: ListedReads,
     /// The heap slots, handles and table limits made once in the entry
     /// block.
     pub(super) early: Early,
+    /// The entries of its tables read by address, those read as views and
+    /// those read only as views.
+    pub(super) listed: ListedReads,
     /// The numbers of lane masks read as numbers, and the bits of SCCs
     /// that say whether some lane of a mask is set, by value.
     pub(super) ballots: FastMap<Value, dxil::Value>,
@@ -492,8 +497,8 @@ impl<'a> Attempt<'a> {
             abort: None,
             code_table: None,
             heap_handles: FastMap::default(),
-            listed: ListedReads::default(),
             early: Early::default(),
+            listed: ListedReads::default(),
             ballots: FastMap::default(),
             some_lane_refusals: FastMap::default(),
             host_ballots: FastMap::default(),
@@ -555,17 +560,21 @@ impl<'a> Attempt<'a> {
             self.user_data
                 .retain(|index, word| word.kind != WordKind::Table || live.contains(index));
         }
-        let listed = self
+        let both: BTreeSet<(u8, u32)> = self
             .listed
             .given
-            .difference(&self.listed.viewed)
+            .iter()
+            .filter(|entry| self.listed.viewed.contains(entry))
             .copied()
             .collect();
+        if !both.is_empty() {
+            return (Err(Failure::Listed(both)), self.needs);
+        }
         let output = LowerOutput {
             user_data: self.user_data.into_values().collect(),
             samplers: self.sampler_slots.iter().map(|&(words, _)| words).collect(),
             structures,
-            listed,
+            listed: self.listed.given,
             finished: self.out.finish(self.switches.optimisation.passes()),
         };
         (Ok(output), self.needs)

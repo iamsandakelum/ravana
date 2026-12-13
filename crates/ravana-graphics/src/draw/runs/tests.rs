@@ -25,7 +25,7 @@ use crate::draw::indirect::{DISPATCH, DRAW, INDEXED, MESH};
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer, Kind};
-use crate::pipeline::root::{RootView, StageRoots, ViewKind};
+use crate::pipeline::root::{RootView, StageRoots, TableCbv, ViewKind};
 
 /// A stage's roots of user data at `user` and root constant views at
 /// `views`, each a host parameter, the tabled ones marked.
@@ -83,6 +83,31 @@ fn layouts_carry_arguments_by_parameter() {
         Layout::of_roots(fits.iter(), DISPATCH).unwrap().prefix,
         MOST_PREFIX
     );
+}
+
+/// A stage's table constants read as root constant views ride in each
+/// record as the title's root constant views do; one bound through a table
+/// of constant views rides in none.
+#[test]
+fn layouts_carry_table_constants_read_as_root_views() {
+    let stage = StageRoots {
+        user: Some((0, 2)),
+        table_cbvs: vec![
+            TableCbv {
+                entry: (2, 0),
+                parameter: 1,
+                tabled: None,
+            },
+            TableCbv {
+                entry: (3, 0),
+                parameter: 2,
+                tabled: Some(0),
+            },
+        ],
+        ..StageRoots::default()
+    };
+    let layout = Layout::of_roots(std::iter::once(&stage), DISPATCH).unwrap();
+    assert_eq!(layout.carried, [Carried::Constants(0, 2), Carried::View(1)]);
 }
 
 /// A bind kept with root constants at parameter 0, a constant view at

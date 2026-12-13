@@ -30,13 +30,16 @@ pub const TABLE_STRIDES_SLOT: u32 = 252;
 /// the place its [`HostWord::TableList`] word gives in steps of 32.
 pub const LISTS_SLOT: u32 = 247;
 
-/// The bit of a table list's word for a buffer the host gives by address
-/// (`HostFacts::lists_by_address`): the bits below it are the dwords from
-/// the word's own place to three dwords of the lists, the buffer's address,
-/// low then high, and its bytes, which the program reads from title memory
-/// through the memory directory. A word without it is the heap slot of the
-/// entry's view, as any entry's is.
-pub const LISTED_BY_ADDRESS: u32 = 1 << 31;
+/// The first root CBV register, in the root views' space, of the constant
+/// buffers a program reads from its tables' entries as root constant views
+/// (`HostFacts::lists_by_address`): the program's `k`-th such entry, as
+/// `LowerOutput::listed` names it, at `TABLE_CBVS + k`, past every title
+/// root parameter's register and below the host's own.
+pub const TABLE_CBVS: u32 = 128;
+
+/// The most table entries a program reads as root constant views; any past
+/// them it reads through their lists' views.
+pub const MOST_TABLE_CBVS: u32 = 32;
 
 /// The root SRV register, in the root views' space, of the host top level
 /// of a program's first structure view, the one its ray queries trace.

@@ -369,9 +369,9 @@ impl Translator {
 
     /// What the translation of the program whose short hash is `short` is
     /// told: what every translation is, but that a program a built-in
-    /// replacement is written for reads its tables' buffers through views,
-    /// as the replacements were written against, and as `ravana warm`
-    /// translates it.
+    /// replacement is written for reads its tables' constant buffers
+    /// through views, as the replacements were written against, and as
+    /// `ravana warm` translates it.
     fn options_of(&self, short: &str) -> Options {
         let mut options = self.options;
         if options.host.lists_by_address

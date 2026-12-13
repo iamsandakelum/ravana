@@ -33,7 +33,7 @@ use crate::list::state::{DrawState, Root};
 use crate::memory::address::{Ready, ReadyInputs, Use};
 use crate::pipeline::host_build::StageBinding;
 use crate::pipeline::intern;
-use crate::pipeline::root::{RootView, StageRoots, ViewKind};
+use crate::pipeline::root::{RootView, StageRoots, TableCbv, ViewKind};
 use crate::pipeline::translation::Translation;
 
 /// Where the stand-ins' zeros lie on the card.
@@ -105,6 +105,12 @@ struct Slots {
     placing: bool,
     /// The calls' lists it wrote.
     placed: Vec<Vec<u32>>,
+    /// The table entries whose constants it bound as root constant views,
+    /// by table and number.
+    rooted: Vec<(Option<u64>, u32)>,
+    /// The table entries it made each table of constant views of, by table
+    /// and number.
+    tabled: Vec<Vec<(Option<u64>, u32)>>,
 }
 
 /// What title memory by address was asked with.
@@ -194,6 +200,16 @@ impl Heaps for Slots {
 
     fn zeros(&mut self) -> Option<u64> {
         Some(ZEROS)
+    }
+
+    fn table_constants(&mut self, table: Option<u64>, number: u32) -> Option<u64> {
+        self.rooted.push((table, number));
+        Some(0x7700_0000 + table? + u64::from(number) * 0x100)
+    }
+
+    fn constant_table(&mut self, entries: &[(Option<u64>, u32)]) -> Option<u64> {
+        self.tabled.push(entries.to_vec());
+        Some(0xE000)
     }
 
     fn structure(&mut self, address: Option<u64>) -> Option<u64> {
@@ -371,6 +387,7 @@ fn stage_storing(
             structures: Vec::new(),
             copies: Vec::new(),
             ordered: None,
+            table_cbvs: Vec::new(),
         },
     }
 }
@@ -503,6 +520,59 @@ fn binds_a_stage() {
         (&mut heaps, &Zero),
         &mut kept
     ));
+}
+
+/// The constant buffers a stage reads from its tables' entries as root
+/// constant views bind after its root views: a root one at the card
+/// address the heaps give for its table's entry, and those its layout put
+/// in a table of constant views together, at the handle of the views the
+/// heaps make of them, in their order.
+#[test]
+fn binds_table_constants_read_as_root_views() {
+    let mut stage = stage(Vec::new(), Vec::new(), Vec::new());
+    let tabled = |entry: (u8, u32), place: u32| TableCbv {
+        entry,
+        parameter: 6,
+        tabled: Some(place),
+    };
+    stage.roots.table_cbvs = vec![
+        TableCbv {
+            entry: (10, 2),
+            parameter: 5,
+            tabled: None,
+        },
+        tabled((11, 0), 0),
+        tabled((12, 3), 1),
+    ];
+    let mut roots = roots();
+    roots[10] = Root::Table(0x9000);
+    roots[11] = Root::Table(0x9400);
+    roots[12] = Root::Table(0x9800);
+    let inputs = inputs(&roots);
+    let mut heaps = Slots::default();
+    let mut kept = Kept::default();
+    assert!(bind_stage(
+        &stage,
+        &inputs,
+        [None, None],
+        (&mut heaps, &Zero),
+        &mut kept
+    ));
+    assert_eq!(
+        kept.0[1..],
+        [
+            root_view(5, ViewKind::Cbv, 0x7700_9200),
+            (
+                false,
+                Bind::Table {
+                    parameter: 6,
+                    gpu: 0xE000
+                }
+            ),
+        ]
+    );
+    assert_eq!(heaps.rooted, [(Some(0x9000), 2)]);
+    assert_eq!(heaps.tabled, [vec![(Some(0x9400), 0), (Some(0x9800), 3)]]);
 }
 
 /// The root unordered views of a stage that stores are declared written

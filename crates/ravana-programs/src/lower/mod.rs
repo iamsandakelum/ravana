@@ -250,10 +250,10 @@ pub struct LowerOutput {
     pub samplers: Vec<[u32; 4]>,
     /// The structure views its ray queries trace, by register.
     pub structures: Vec<StructureView>,
-    /// The descriptors of its tables, by root slot and number, it reads
-    /// from title memory by address where their list's word says so
-    /// ([`HostFacts::lists_by_address`]), every read of each through its
-    /// list able to.
+    /// The entries of its tables, by root slot and number, whose constant
+    /// buffers it reads as root constant views
+    /// ([`HostFacts::lists_by_address`]), the `k`-th at register
+    /// [`crate::emit::binding::TABLE_CBVS`] plus `k`.
     pub listed: Vec<(u8, u32)>,
 }
 
@@ -317,7 +317,9 @@ pub struct Lowered {
 }
 
 /// Lowers the program `input` names, again for each join found missing
-/// late, until an attempt makes the program or fails for another reason.
+/// late, and again with the entries of its tables read by address in one
+/// place and as views in another read as views everywhere, until an
+/// attempt makes the program or fails for another reason.
 ///
 /// # Errors
 ///
@@ -335,10 +337,12 @@ pub fn lower(input: &LowerInput<'_>) -> Lowered {
     let mut held = false;
     let mut needs = BTreeSet::new();
     let mut marked = Marked::default();
+    let mut excluded = BTreeSet::new();
     loop {
         let (outcome, needed) = match Attempt::new(input, &missing, held) {
             Ok(mut attempt) => {
                 attempt.marks.marked = marked.clone();
+                attempt.listed.excluded.clone_from(&excluded);
                 attempt.zero_shared();
                 attempt.run()
             }
@@ -363,6 +367,16 @@ pub fn lower(input: &LowerInput<'_>) -> Lowered {
             }
             Err(Failure::Retry { join, reason }) => {
                 if missing.insert(join, reason).is_none() {
+                    continue;
+                }
+                Err(Refusal {
+                    offset: 0,
+                    reason: UNSETTLED,
+                })
+            }
+            Err(Failure::Listed(both)) => {
+                if !both.is_subset(&excluded) {
+                    excluded.extend(both);
                     continue;
                 }
                 Err(Refusal {

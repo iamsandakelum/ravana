@@ -175,9 +175,9 @@ impl Cache {
 
     /// The file [`Cache::file_of`] gives the translation of the container
     /// `data` with `lift` and `options`, one whose host reads tables
-    /// through lists but its constant buffers through views kept in one of
-    /// its own beside it, as a program a replacement may take is
-    /// translated so where the rest read them by address.
+    /// through lists but their constant buffers through views kept in one
+    /// of its own beside it, as a program a replacement may take is
+    /// translated so where the rest read them as root constant views.
     fn file_for(&self, data: &[u8], lift: Lift, options: &Options) -> PathBuf {
         let path = self.file_of(data, lift, &options.switches);
         if options.host.table_lists && !options.host.lists_by_address {
