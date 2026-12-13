@@ -6,11 +6,15 @@
 //! while its registers are read and its frames copied into room made
 //! beforehand; nothing is allocated or logged until it runs again. From
 //! main's `stacks.rs`.
+//!
+//! Stall reports (`RAVANA_STALL_STACKS`, on unless 0): once the game has
+//! shown its first frames, a stretch with no new frame logs the same
+//! report, and once more a minute later while no frame comes.
 
 use std::ffi::c_void;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ravana_core::switches::Text;
+use ravana_core::switches::{Flag, Rule, Text};
 use windows::Wdk::System::Threading::{NtQueryInformationThread, THREADINFOCLASS};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_FLAGS, GetThreadContext};
@@ -36,6 +40,24 @@ const BASIC_INFORMATION: THREADINFOCLASS = THREADINFOCLASS(0);
 
 /// When to report every thread's stack: seconds from the start.
 static STACK_TIMES: Text = Text::new("RAVANA_STACKS");
+
+/// Whether a stall is reported: `RAVANA_STALL_STACKS`, on unless 0.
+static STALL_STACKS: Flag = Flag::new("RAVANA_STALL_STACKS", Rule::OnUnlessZero);
+
+/// The frames the game shows before a stretch without one counts as a
+/// stall, so its first loads and pipeline builds are none.
+const PLAYING_AFTER: u64 = 600;
+
+/// How long the game shows no new frame before every thread's stack is
+/// logged.
+const STALL: Duration = Duration::from_secs(10);
+
+/// How long after a stall's first report it is reported again while no
+/// frame comes.
+const STILL_STALLED: Duration = Duration::from_secs(60);
+
+/// How often the stall reports look at the frames shown.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// What Windows says of a thread in `ThreadBasicInformation`.
 #[repr(C)]
@@ -80,7 +102,7 @@ pub(crate) fn schedule() {
     let spawned = std::thread::Builder::new()
         .name(String::from("ravana stacks"))
         .spawn(move || {
-            let start = std::time::Instant::now();
+            let start = Instant::now();
             for time in times {
                 std::thread::sleep(time.saturating_sub(start.elapsed()));
                 report();
@@ -88,6 +110,55 @@ pub(crate) fn schedule() {
         });
     if spawned.is_err() {
         tracing::warn!(target: "stacks", "the stack reports could not be scheduled");
+    }
+}
+
+/// Whether a stall is due a report: `shown` frames since the start, the
+/// last new one `quiet` ago, `reported` reports given since it: the first
+/// after [`STALL`], the second after [`STILL_STALLED`] more, none before
+/// the game shows [`PLAYING_AFTER`] frames and none after the second.
+pub(crate) const fn stall_due(shown: u64, quiet: Duration, reported: u32) -> bool {
+    if shown < PLAYING_AFTER {
+        return false;
+    }
+    match reported {
+        0 => quiet.as_secs() >= STALL.as_secs(),
+        1 => quiet.as_secs() >= STALL.as_secs() + STILL_STALLED.as_secs(),
+        _ => false,
+    }
+}
+
+/// Starts the stall reports unless `RAVANA_STALL_STACKS=0`: a thread that
+/// looks at the frames the game has shown every second and, when
+/// [`stall_due`] says so, logs how long no frame came and every other
+/// thread's stack; a new frame ends the stall.
+pub(crate) fn report_stalls() {
+    if !STALL_STACKS.on() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name(String::from("ravana stalls"))
+        .spawn(|| {
+            let mut last = ravana_graphics::queue::presents();
+            let mut since = Instant::now();
+            let mut reported = 0_u32;
+            loop {
+                std::thread::sleep(LOOK_EVERY);
+                let shown = ravana_graphics::queue::presents();
+                if shown != last {
+                    (last, since, reported) = (shown, Instant::now(), 0);
+                    continue;
+                }
+                let quiet = since.elapsed();
+                if stall_due(shown, quiet, reported) {
+                    tracing::warn!(target: "stacks", seconds = quiet.as_secs(), frames = shown, "the game has shown no new frame for a while: every other thread's stack follows (RAVANA_STALL_STACKS)");
+                    report();
+                    reported += 1;
+                }
+            }
+        });
+    if spawned.is_err() {
+        tracing::warn!(target: "stacks", "the stall reports could not start");
     }
 }
 
@@ -231,8 +302,24 @@ mod tests {
         THREAD_SUSPEND_RESUME,
     };
 
-    use super::{basic, frames_of, stack_of};
+    use std::time::Duration;
+
+    use super::{PLAYING_AFTER, basic, frames_of, stack_of, stall_due};
     use crate::crash::{FRAMES, Registers};
+
+    /// No stall is reported before the game shows its first frames; then
+    /// the first report comes after 10 seconds with no new frame, the
+    /// second a minute later, and no third.
+    #[test]
+    fn stalls_are_reported_twice_once_frames_came() {
+        let seconds = Duration::from_secs;
+        assert!(!stall_due(PLAYING_AFTER - 1, seconds(600), 0));
+        assert!(!stall_due(PLAYING_AFTER, seconds(9), 0));
+        assert!(stall_due(PLAYING_AFTER, seconds(10), 0));
+        assert!(!stall_due(PLAYING_AFTER, seconds(69), 1));
+        assert!(stall_due(PLAYING_AFTER, seconds(70), 1));
+        assert!(!stall_due(PLAYING_AFTER, seconds(3600), 2));
+    }
 
     /// A thread's registers are read into a record on sixteen bytes, and a
     /// busy thread frozen twenty times gives its frames every time, its
