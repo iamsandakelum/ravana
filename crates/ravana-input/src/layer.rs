@@ -263,6 +263,7 @@ pub fn actions(layer: Layer, layout: Layout, view: ViewButton) -> Vec<Action> {
             ViewButton::Camera => Control::Menu,
         };
         actions.push(action("map", Target::Press(map, Side::Both)));
+        actions.extend(squeezes());
     }
     if matches!(
         layer,
@@ -283,6 +284,21 @@ pub fn actions(layer: Layer, layout: Layout, view: ViewButton) -> Vec<Action> {
 /// An action.
 const fn action(name: &'static str, target: Target) -> Action {
     Action { name, target }
+}
+
+/// The actions that pull either trigger partway, for the game's trigger
+/// puzzles and a gentle throttle, and move how far: in every situation of
+/// the world.
+const fn squeezes() -> [Action; 6] {
+    let (left, right) = (Control::LeftTrigger, Control::RightTrigger);
+    [
+        action("squeeze_lt", Target::Squeeze(left)),
+        action("squeeze_rt", Target::Squeeze(right)),
+        action("squeeze_lt_less", Target::Trim(left, false)),
+        action("squeeze_lt_more", Target::Trim(left, true)),
+        action("squeeze_rt_less", Target::Trim(right, false)),
+        action("squeeze_rt_more", Target::Trim(right, true)),
+    ]
 }
 
 /// The actions of the game's layout for `situation`: one for each

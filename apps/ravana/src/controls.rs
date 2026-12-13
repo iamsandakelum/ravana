@@ -112,6 +112,9 @@ fn does(output: Output) -> String {
         Output::Walk => String::from("slow left stick"),
         Output::Sticks => String::from("both sticks"),
         Output::FreeLook => String::from("mouse to the camera"),
+        Output::Squeeze(control) => format!("{} partway", control.name()),
+        Output::Trim(control, true) => format!("{} further", control.name()),
+        Output::Trim(control, false) => format!("{} less", control.name()),
         Output::Nothing => String::from("nothing"),
     }
 }
@@ -364,18 +367,18 @@ pub(crate) mod tests {
 │ mouse     sensitivity 4.0 · aiming 1.0 · vehicles 1.0 · not inverted         │
 │ settings  none: the defaults apply                                           │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ √ on foot     33 actions · defaults · [controls.on_foot]                     │
+│ √ on foot     39 actions · defaults · [controls.on_foot]                     │
 │               view              V (View)                                     │
 │               holster           Tab (LB)                                     │
 │               loadout           Tab (LB)                                     │
 │               aim               Mouse2 (LT)                                  │
-│               phone             Mouse3 (Up tap) · Up (Up)                    │
+│               phone             Mouse3 (Up) · Up (Up)                        │
 │               phone_scanner     Up (Up)                                      │
 │               radio_toggle      Left (Left)                                  │
 │               radio_menu        Left (Left)                                  │
-│               hud               Z (Down tap) · Down (Down)                   │
+│               hud               Z (Down) · Down (Down)                       │
 │               hud_navigate      Down (Down)                                  │
-│               detonate          G (Right tap) · Right (Right)                │
+│               detonate          G (Right) · Right (Right)                    │
 │               switch_character  LAlt (Right hold) · Right (Right)            │
 │               sprint            LShift (LS) · Enter (LS)                     │
 │               move_forward      W (LS-Up)                                    │
@@ -383,11 +386,11 @@ pub(crate) mod tests {
 │               move_left         A (LS-Left)                                  │
 │               move_right        D (LS-Right)                                 │
 │               pause             Esc (Menu) · P (Menu)                        │
-│               cover             Q (RB tap)                                   │
+│               cover             Q (RB)                                       │
 │               attack            Mouse1 (RT)                                  │
 │               enter_interact    F (Y) · E (Y)                                │
 │               melee             R (X)                                        │
-│               duck              LCtrl (B tap)                                │
+│               duck              LCtrl (B)                                    │
 │               rest              X (B hold)                                   │
 │               jump              Space (A)                                    │
 │               look_behind       C (RS)                                       │
@@ -396,6 +399,12 @@ pub(crate) mod tests {
 │               look_left         J (RS-Left)                                  │
 │               look_right        L (RS-Right)                                 │
 │               map               M (Menu)                                     │
+│               squeeze_lt        U (LT partway)                               │
+│               squeeze_rt        O (RT partway)                               │
+│               squeeze_lt_less   7 (LT less)                                  │
+│               squeeze_lt_more   8 (LT further)                               │
+│               squeeze_rt_less   9 (RT less)                                  │
+│               squeeze_rt_more   0 (RT further)                               │
 │               walk              B (slow left stick)                          │
 │               special           CapsLock (both sticks)                       │
 │               look              the mouse                                    │
@@ -490,7 +499,7 @@ pub(crate) mod tests {
             r"settings  D:\Games\MyDump\ravana.toml · 1 change"
         )));
         assert!(lines.contains(&String::from(
-            "» on foot     33 actions · 1 changed · [controls.on_foot]"
+            "» on foot     39 actions · 1 changed · [controls.on_foot]"
         )));
         assert!(lines.contains(&String::from(
             "              jump              Space (A) · Mouse4 (A)  changed"

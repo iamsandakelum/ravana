@@ -33,8 +33,10 @@
 //! translator's, for gate M1; `ravana-bench count`, both sides' DXIL
 //! instruction counts for gate M1; `ravana-bench compare <game folder>
 //! [--first <n>] [--only <hashes>] [--named <words>] [--save <folder>] [--cut-offs]
-//! [<switch>=<value>...]`, every compute program run on the card as today
-//! and with the switches named, what each leaves compared byte for byte;
+//! [--base <settings>] [--seeds <n>] [<switch>=<value>...]`, every compute
+//! program run on the card as today, or with the base settings, and with
+//! the switches named, on made-up or random inputs, what each leaves
+//! compared byte for byte;
 //! and `ravana-bench sample` and `ravana-bench shot`, a game run's memory,
 //! card memory, focus and window seen from outside its processes.
 
