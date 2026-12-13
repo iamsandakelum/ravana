@@ -5,7 +5,11 @@
 //! format and shape in another size, as a title streams a texture with
 //! more or fewer levels; at 2 any view of the same dimension; at 0 none.
 //! `RAVANA_KEEP_VIEWS=0` keeps nothing: the slot reads the null until the
-//! new view is made.
+//! new view is made. A slot rewritten with a view of a streamed texture,
+//! one the card levels hold under a token, keeps what it showed only where
+//! that was the same texture at another residency, unless
+//! `RAVANA_KEEP_SAME_TEXTURE=0`: the game's pool hands the slot it freed
+//! last to the next texture it makes, often one of the same description.
 
 use ravana_core::switches::{Flag, Number, Rule};
 
@@ -18,6 +22,28 @@ static KEEP_VIEWS: Flag = Flag::new("RAVANA_KEEP_VIEWS", Rule::OnUnlessZero);
 /// How far a rewritten slot keeps what it showed: `RAVANA_KEEP_SHOWN`,
 /// 1 unless set.
 static KEEP_SHOWN: Number = Number::new("RAVANA_KEEP_SHOWN");
+
+/// Whether a slot rewritten with a streamed texture's view keeps only the
+/// same texture's picture: `RAVANA_KEEP_SAME_TEXTURE`, on unless 0.
+static KEEP_SAME_TEXTURE: Flag = Flag::new("RAVANA_KEEP_SAME_TEXTURE", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What a test on this thread takes `RAVANA_KEEP_SAME_TEXTURE` to say,
+    /// none for the switch.
+    pub(crate) static SAME_TESTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a slot rewritten with a streamed texture's view keeps what it
+/// showed only where that was the same texture at another residency, as
+/// `RAVANA_KEEP_SAME_TEXTURE` says, or a test on this thread.
+pub fn same_texture_only() -> bool {
+    #[cfg(test)]
+    if let Some(tested) = SAME_TESTED.get() {
+        return tested;
+    }
+    KEEP_SAME_TEXTURE.on()
+}
 
 /// The dimension word of a resource description that is a buffer's.
 const BUFFER: u32 = 1;

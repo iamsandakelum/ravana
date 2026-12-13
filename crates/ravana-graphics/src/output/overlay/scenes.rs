@@ -177,6 +177,7 @@ pub(super) const fn told() -> Told {
             blank: 0.0,
             blank_most: 0.0,
             blank_tokens: 0.0,
+            others: 0.0,
         }),
         staged: Some(STAGED_TOLD),
         scratch: Some(Scratch {

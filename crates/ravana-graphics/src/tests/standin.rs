@@ -17,7 +17,9 @@ use super::copy_slots::{pattern, release, title_texture};
 use super::rounds::heap;
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc::{PcHeap, rebuild_slot};
-use crate::descriptor::standin::{counts, hold_counts, holding, is_blank, set_on, swap};
+use crate::descriptor::standin::{
+    blank_count, counts, hold_counts, holding, is_blank, met, set_on, swap,
+};
 use crate::descriptor::write::shader_resource;
 use crate::draw::binder::{DESCRIPTOR_BYTES, Fresh, Heaps};
 use crate::draw::plan::{Entry, SlotPlan};
@@ -361,7 +363,8 @@ fn tables_show_older_copies_at_once() {
 /// of a texture no copy is made of yet leaves the null, and the texture
 /// pass's making keeps it while the copy goes up; the submission whose
 /// lead-in records the copy's first upload shows it there as it goes to
-/// the card, and the slot is blank no more.
+/// the card, and the slot is blank no more, nor counted as one that
+/// submission met.
 #[test]
 fn slots_showing_nothing_for_a_copy_are_noted_blank() {
     let _turn = super::host::CARD
@@ -387,9 +390,11 @@ fn slots_showing_nothing_for_a_copy_are_noted_blank() {
     holding(false, || rebuild_slot(host, &card, title, 7, true));
     assert!(is_blank(handle));
     assert_eq!(slot_bytes(&card, 7, size), null);
+    let (others, before) = (blank_count().saturating_sub(1), met());
     submit(host, texture.expose_provenance());
     assert_ne!(slot_bytes(&card, 7, size), null);
     assert!(!is_blank(handle));
+    assert!(met().saturating_sub(before) <= u64::try_from(others).unwrap());
     assert_eq!((release(views), release(texture)), (0, 0));
     drop(memory);
 }

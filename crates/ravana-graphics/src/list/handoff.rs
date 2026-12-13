@@ -1804,13 +1804,11 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 /// whose newest texture is ahead of every reader now, those kept on what
 /// they showed whose copies are on the card now and those made on the
 /// copies of buffer objects and of buffers taken as the card's that left
-/// their class; then counts the slots still showing nothing for want of
-/// their texture's copy, which the submission's lists may read.
+/// their class.
 pub(super) fn remake_slots(host: &Host) {
     crate::resource::tokens::settle(host);
     crate::descriptor::waits::release();
     crate::descriptor::standin::swap(host);
-    crate::descriptor::standin::note_send();
     let mut left = crate::memory::uploaded::take_left();
     left.extend(crate::memory::taken::take_left());
     if !left.is_empty() {
@@ -1823,10 +1821,13 @@ pub(super) fn remake_slots(host: &Host) {
 /// [`remake_slots`] on `host` for a submission whose lead-ins record the
 /// first uploads of `firsts`, then the held slots showing nothing whose
 /// copies those are made over them, as its lists run behind those
-/// lead-ins.
+/// lead-ins; then counts the slots still showing nothing for want of
+/// their texture's copy, which the submission's lists may read, those the
+/// submission's own uploads just made no longer among them.
 pub(super) fn remake_slots_sending(host: &Host, firsts: &[Arc<PcTexture>]) {
     remake_slots(host);
     crate::descriptor::standin::sent(firsts, host);
+    crate::descriptor::standin::note_send();
 }
 
 /// A submission's lead-ins and lists as [`Run::lead_ins`] makes them.

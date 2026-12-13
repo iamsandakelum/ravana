@@ -573,6 +573,124 @@ fn own_slots_show_a_token_texture_once_queued() {
     assert_eq!(unsafe { release(views) }, 0);
 }
 
+/// Writes the title's shader view of `token`'s texture, of the test
+/// description from level 0, into slot `slot` of `heap`, as the game writes
+/// a streamed texture's view: the slot's card side follows at once.
+fn write_view(heap: &DescriptorHeap, slot: u32, token: u64) {
+    let mut view = [0_u32; 16];
+    view[..6].copy_from_slice(&[28, 4, 0x1688, 0, 0, u32::MAX]);
+    view[10] = u32::try_from(token & 0xFFFF_FFFF).unwrap();
+    view[11] = u32::try_from(token >> 32).unwrap();
+    let words = description();
+    let handle = heap.handle(slot).unwrap();
+    unsafe {
+        placed_resource(
+            std::ptr::null_mut(),
+            &raw const words,
+            &raw const view,
+            handle,
+        );
+    }
+}
+
+/// A token of `tokens` for the texture of the texinfo at `texinfo`, of the
+/// test description, streamed whole from level 0, its levels read and its
+/// change issued: exchanged, its copies sent by no drain yet.
+fn streamed(tokens: &Layer, texinfo: usize) -> u64 {
+    let token = tokens.hand_out(&Range {
+        texinfo,
+        ..range(tokens::Kind::Whole, 0)
+    });
+    read(tokens, token, 0, &image());
+    tokens.issued(token);
+    token
+}
+
+/// Whether slot `slot` of `card` shows `texture`.
+fn shows(card: &crate::descriptor::pc::PcHeap, slot: u32, texture: &Arc<PcTexture>) -> bool {
+    card.held_texture(slot)
+        .is_some_and(|held| Arc::ptr_eq(&held, texture))
+}
+
+/// On the card, with `RAVANA_KEEP_SAME_TEXTURE` as `same_only` has it: a
+/// slot showing one streamed texture is given by the game to another of
+/// the same description, as its pool of single views hands out the slot
+/// freed last, while the new texture's copies are sent by no drain yet;
+/// another slot showing the first texture is rewritten with that texture's
+/// next residency, a texinfo's next token. Whether the given slot showed
+/// the new texture at once and the slot of the same texture kept its old
+/// picture, the given slot counted once either way; after a drain sent the
+/// new copies and the card ran it, both show their new textures. Every
+/// token is released and the heap let go.
+fn give_slot_to_another_texture(same_only: bool) -> Option<(bool, bool)> {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let (made, views) = heap(0, 4, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let card = unsafe { heap_of(views.expose_provenance()) }?;
+    let host = crate::host::host()?;
+    crate::descriptor::kin::SAME_TESTED.set(Some(same_only));
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let tokens = tokens::layer();
+    let first = streamed(tokens, 0x3000);
+    drain(tokens, host);
+    write_view(state, 1, first);
+    write_view(state, 2, first);
+    let old = Arc::clone(tokens.shown(first).unwrap().levels.made().unwrap());
+    assert!(shows(&card, 1, &old) && shows(&card, 2, &old));
+    let counted = crate::descriptor::standin::others();
+    let other = streamed(tokens, 0x4000);
+    write_view(state, 1, other);
+    let given = tokens.shown(other).unwrap().levels;
+    let given = Arc::clone(given.made().expect("the new texture is made ahead"));
+    let shown_at_once = shows(&card, 1, &given);
+    assert!(shown_at_once || shows(&card, 1, &old));
+    let again = streamed(tokens, 0x3000);
+    write_view(state, 2, again);
+    let same_kept = shows(&card, 2, &old);
+    assert_eq!(crate::descriptor::standin::others(), counted + 1);
+    drain(tokens, host);
+    tokens::settle(host);
+    crate::descriptor::waits::release();
+    let next = Arc::clone(tokens.shown(again).unwrap().levels.made().unwrap());
+    assert!(shows(&card, 2, &next) && shows(&card, 1, &given));
+    crate::descriptor::kin::SAME_TESTED.set(None);
+    for token in [first, other, again] {
+        tokens.release(token);
+    }
+    drop((old, given, next, card));
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        unsafe { super::method(views, 0x10) };
+    assert_eq!(unsafe { release(views) }, 0);
+    Some((shown_at_once, same_kept))
+}
+
+/// On the card: a slot the game gives to another streamed texture of the
+/// same description shows the new texture at once, its copies queued for
+/// the drain ahead of every list sent after the write, never the old
+/// texture's picture while the new one is not ahead of every reader; a
+/// slot rewritten with the same texture at another residency keeps its old
+/// picture until the new texture is ahead of every reader, then shows it.
+#[test]
+fn slots_given_to_another_texture_show_it_at_once() {
+    if let Some(found) = give_slot_to_another_texture(true) {
+        assert_eq!(found, (true, true));
+    }
+}
+
+/// On the card, with `RAVANA_KEEP_SAME_TEXTURE=0`: a slot the game gives to
+/// another streamed texture of the same description keeps the old
+/// texture's picture until the new one is ahead of every reader, as
+/// before, and is counted all the same.
+#[test]
+fn slots_given_to_another_texture_keep_the_old_picture_at_0() {
+    if let Some(found) = give_slot_to_another_texture(false) {
+        assert_eq!(found, (false, true));
+    }
+}
+
 /// On the card: a loaded token's texture, detiled at its hand-out, is sent
 /// by the next drain; its level images then come back from the card, each
 /// the texels its level was tiled from, the reader waiting for them.
