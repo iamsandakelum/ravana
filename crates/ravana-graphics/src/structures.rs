@@ -1129,6 +1129,10 @@ impl budget::Ways for Calling<'_> {
         own_room_for(bytes)
     }
 
+    fn moving(&self, job: &Job) -> bool {
+        moving(self.list, job)
+    }
+
     fn revived(&self, wanted: &[u64]) -> Vec<budget::Held> {
         let held = evict::revived(wanted);
         for (job, rehydrate, _) in &held {
@@ -1138,6 +1142,23 @@ impl budget::Ways for Calling<'_> {
         }
         held
     }
+}
+
+/// Whether `job` asks a moving thing's bottom level, as `list` finds what
+/// stands at its addresses: an update of a bottom level built for updates
+/// standing at its source, a build where one built for updates stands, or
+/// one built for updates itself where any bottom level stands. The game
+/// builds and updates the structures of its characters and vehicles for
+/// updates, every frame, out of place.
+fn moving(list: &HostList, job: &Job) -> bool {
+    let bottom = |at: u64| book::get(list, at).filter(|standing| !standing.top);
+    let updatable = |standing: &Structure| standing.flags & ALLOW_UPDATE != 0;
+    let built_for_updates = crate::rays::host_flags(job.flags) & ALLOW_UPDATE != 0;
+    let updates = job.flags & UPDATE != 0
+        && job.source != 0
+        && bottom(job.source).is_some_and(|standing| updatable(&standing));
+    updates
+        || bottom(job.destination).is_some_and(|standing| built_for_updates || updatable(&standing))
 }
 
 /// Whether a bottom level reckoned at `bytes` of host structures' memory
@@ -3560,14 +3581,15 @@ pub fn overlapping<T>(
 /// pass its bound, the frames whose waiting builds stayed for it, those
 /// that went past it as their inputs could not be kept and the waiting
 /// ones given past the card's target as top levels named them or as they
-/// waited long, and those dropped as memory given back or released after
-/// their call holds their address (`budget`), the snapshots of held
-/// builds' inputs taken, the builds that went past the frame's share for
-/// want of room in the ring, the held builds dropped as their call's list
-/// was never sent and the ring's free bytes (`frozen`), with the top
-/// levels built whole, updated, built over one alike and built for updates
-/// and their instances; and what the builds were given, the geometries
-/// passing their count, those widened and the copies made.
+/// waited long, the moving things' bottom levels given at their call where
+/// they would have waited, and those dropped as memory given back or
+/// released after their call holds their address (`budget`), the snapshots
+/// of held builds' inputs taken, the builds that went past the frame's
+/// share for want of room in the ring, the held builds dropped as their
+/// call's list was never sent and the ring's free bytes (`frozen`), with
+/// the top levels built whole, updated, built over one alike and built for
+/// updates and their instances; and what the builds were given, the
+/// geometries passing their count, those widened and the copies made.
 fn speak_levels_and_given(counts: &[u64; 26]) {
     let (waiting, held, [given_wanted, given_aged]) = budget::figures();
     let [held_for_memory, memory_stops, over_bound, named_past_target] = budget::memory_figures();
@@ -3584,6 +3606,7 @@ fn speak_levels_and_given(counts: &[u64; 26]) {
             memory_stops,
             over_bound,
             named_past_target,
+            moving_at_call = budget::moving(),
             dropped_given_back = budget::gone(),
             snapshots,
             went_past,
@@ -3594,7 +3617,7 @@ fn speak_levels_and_given(counts: &[u64; 26]) {
             tops_alike = counts[TOP_ALIKE],
             tops_for_updates = counts[TOP_UPDATABLE],
             top_instances = counts[TOP_INSTANCES],
-            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, those held as their memory would pass its bound, the frames whose waiting builds stayed for it, those that went past it as their inputs could not be kept and the waiting ones given past the card's target as top levels named them or as they waited long, those dropped as memory given back or released after their call holds their address, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
+            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, those held as their memory would pass its bound, the frames whose waiting builds stayed for it, those that went past it as their inputs could not be kept and the waiting ones given past the card's target as top levels named them or as they waited long, the moving things' bottom levels given at their call where they would have waited, those dropped as memory given back or released after their call holds their address, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
         );
     }
     let given = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));
