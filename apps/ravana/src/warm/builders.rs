@@ -933,8 +933,8 @@ mod tests {
 
     use super::{
         BELOW_NORMAL_PRIORITY_CLASS, Flight, HEAVY_MIB, IDLE_PRIORITY_CLASS, Item, Pass, Sizing,
-        Slot, admits, expected, long_slots, next_place, order, recent_peaks, run, sizing,
-        slots_of, write_left,
+        Slot, admits, expected, long_slots, next_place, order, recent_peaks, run, sizing, slots_of,
+        write_left,
     };
     use crate::warm::during::Quiet;
     use crate::warm::tests::silent_server;
