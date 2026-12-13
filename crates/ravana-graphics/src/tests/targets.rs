@@ -332,7 +332,10 @@ fn transition_to(resource: *mut c_void, after: u32, begin_only: bool) -> TitleBa
 /// of the textures they name to the states they end in as each copy can
 /// take them: a render target to the render-target state, a texture that
 /// is no unordered-access target to the common state for unordered
-/// access, and a transition's first half alone leaves its copy as it was.
+/// access, and a transition's first half alone leaves its copy as it was;
+/// so too with the lead-ins of lists of state alone left out
+/// (`RAVANA_STATE_LEAD_INS_OUT`), as a list holding only transitions is
+/// one and its lead-in alone makes them.
 #[test]
 fn title_barriers_move_copies() {
     let _turn = super::host::CARD
@@ -371,7 +374,9 @@ fn title_barriers_move_copies() {
     assert_eq!(unsafe { close(list) }, S_OK);
     unsafe { crate::list::thin::settle(list) };
     let state = unsafe { Object::<List>::state(list) };
+    crate::list::handoff::STATE_LEAD_INS_TESTED.set(Some(true));
     crate::list::handoff::whole(&[state], host).run(host);
+    crate::list::handoff::STATE_LEAD_INS_TESTED.set(None);
     let after: Vec<u32> = copies.iter().map(|copy| copy.state()).collect();
     assert_eq!(after, [0x4, 0, before[2]]);
     drop(copies);

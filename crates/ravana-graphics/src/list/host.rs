@@ -725,6 +725,10 @@ pub struct Noted {
     /// Whether the list writes it: it took it in a state shaders, targets,
     /// copies or resolves write.
     pub written: bool,
+    /// Whether a call of the title's barriers took it first in the list,
+    /// so the state the list takes it in is where a transition of the
+    /// title's own ends, which only the list's lead-in makes.
+    pub by_title: bool,
 }
 
 /// Since the meter last spoke: resets that waited for the card to run the
@@ -1740,12 +1744,21 @@ impl HostList {
             start: wanted,
             end: wanted,
             written: writes,
+            by_title: self.moved.for_title,
         });
     }
 
     /// The copies this list moves.
     pub fn noted(&self) -> &[Noted] {
         &self.states
+    }
+
+    /// Whether its lead-in makes a transition of the title's own: a call of
+    /// the title's barriers took a copy first in it, so the state the list
+    /// takes the copy in, which the lead-in brings the copy to, is where the
+    /// title's transition ends.
+    pub fn leads_title_moves(&self) -> bool {
+        self.states.iter().any(|noted| noted.by_title)
     }
 
     /// The state this list leaves `copy` in so far; none when it does not

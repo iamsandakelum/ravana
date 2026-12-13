@@ -365,9 +365,10 @@ type Came = ((usize, usize, usize), usize, usize, u32, [Vec<u8>; 2]);
 /// The lead-ins of a submission of three lists on `host`, the lead-ins of
 /// lists of state alone left out with them as `out` says: the first and the
 /// third read a texture of `rows` of their own into a read-back each, and
-/// the second, given nothing but state, takes it as a copy's destination:
-/// what they came to.
-fn state_between(host: &crate::host::Host, rows: &[u8], out: bool) -> Came {
+/// the second, given nothing but state, takes it as a copy's destination,
+/// by a transition of the title's own where `titled` says: what they came
+/// to.
+fn state_between(host: &crate::host::Host, rows: &[u8], (out, titled): (bool, bool)) -> Came {
     let (memory, title) = title_texture(rows);
     let bytes = u64::from(PITCH * ROWS);
     let backs = [0; 2].map(|_| make(host, Kind::ReadBack, bytes).unwrap());
@@ -377,7 +378,9 @@ fn state_between(host: &crate::host::Host, rows: &[u8], out: bool) -> Came {
         .map(|(copy, _)| copy)
         .unwrap();
     copy_out(&mut lists[0], &copy, &backs[0].resource);
+    lists[1].title_moves(titled);
     lists[1].want(&copy, COPY_DEST);
+    lists[1].title_moves(false);
     copy_out(&mut lists[2], &copy, &backs[1].resource);
     let sides = lists
         .into_iter()
@@ -434,11 +437,36 @@ fn lists_of_state_alone_move_no_copy() {
     };
     crate::list::flights::force(false);
     let rows = pattern(19);
-    let (made, again, left_out, state, read) = state_between(host, &rows, true);
+    let (made, again, left_out, state, read) = state_between(host, &rows, (true, false));
     assert_eq!((made, again, left_out), ((1, 3, 1), 0, 1));
     assert_eq!(state, COPY_SOURCE);
     assert_eq!(read, [rows.clone(), rows.clone()]);
-    let (made, again, left_out, state, read) = state_between(host, &rows, false);
+    let (made, again, left_out, state, read) = state_between(host, &rows, (false, false));
+    assert_eq!((made, again, left_out), ((3, 3, 1), 2, 1));
+    assert_eq!(state, COPY_SOURCE);
+    assert_eq!(read, [rows.clone(), rows]);
+}
+
+/// On WARP or the card, the submission of [`lists_of_state_alone_move_no_copy`]
+/// with the second list's state a transition of the title's own: with
+/// lists of state alone left out with their lead-ins
+/// (`RAVANA_STATE_LEAD_INS_OUT`), the list of state still keeps its lead-in,
+/// which alone makes the title's transition, so the three lead-in lists
+/// are made as without the switch; the list of state is left out of the
+/// queue call, both read-backs hold the texture's rows and the texture is
+/// known in copy-source at the end.
+#[test]
+fn lists_of_the_titles_transitions_keep_their_lead_ins() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::list::flights::force(false);
+    let rows = pattern(23);
+    let (made, again, left_out, state, read) = state_between(host, &rows, (true, true));
     assert_eq!((made, again, left_out), ((3, 3, 1), 2, 1));
     assert_eq!(state, COPY_SOURCE);
     assert_eq!(read, [rows.clone(), rows]);
