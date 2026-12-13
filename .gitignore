@@ -25,6 +25,8 @@
 *.exp
 *.ilk
 *.idb
+*.profraw
+*.profdata
 *.i64
 *.id0
 *.id1

@@ -1,5 +1,5 @@
-//! Repository tasks: `policy`, `comments`, `stale`, `switches`, `ci` and
-//! `dist`.
+//! Repository tasks: `policy`, `comments`, `stale`, `switches`, `ci`,
+//! `dist` and `pgo-merge`.
 
 #![allow(
     clippy::print_stdout,
@@ -11,6 +11,7 @@ mod ci;
 mod comments;
 mod dist;
 mod lexer;
+mod pgo;
 mod policy;
 mod stale;
 mod switches;
@@ -38,7 +39,8 @@ fn main() -> ExitCode {
         Some("stale") => stale::run(&root),
         Some("switches") => switches::run(&root),
         Some("ci") => ci::run(&root),
-        Some("dist") => dist::run(&root),
+        Some("dist") => dist::run(&root, &flags),
+        Some("pgo-merge") => pgo::merge(&root, &flags),
         _ => Err(usage()),
     };
     match outcome {
@@ -53,6 +55,7 @@ fn main() -> ExitCode {
 /// The usage text shown for an unknown or missing command.
 fn usage() -> String {
     String::from(
-        "usage: cargo xtask <policy [--staged] | comments | stale [--list] | switches | ci | dist>",
+        "usage: cargo xtask <policy [--staged] | comments | stale [--list] | switches | ci \
+         | dist [--pgo-generate | --pgo-use FILE] | pgo-merge [--from FOLDER] [--to FILE]>",
     )
 }

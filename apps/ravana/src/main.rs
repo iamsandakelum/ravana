@@ -67,8 +67,10 @@ fn typed_at() -> bool {
 /// own as a double click starts it or a shell's window, the launch screen
 /// shows first; started on a console of its own, a failure keeps the
 /// window open until a key is pressed, so what went wrong can be read; the
-/// sheet's hint says so.
+/// sheet's hint says so. A build instrumented for profile-guided
+/// optimisation writes its path counts all along and at the end.
 fn main() -> ExitCode {
+    ravana_core::pgo::start("ravana");
     let began = Instant::now();
     let alone = ravana_sys::launch::own_console();
     let args: Vec<OsString> = std::env::args_os().collect();
@@ -91,6 +93,7 @@ fn main() -> ExitCode {
             eprintln!();
         }
     }
+    ravana_core::pgo::finish();
     code
 }
 

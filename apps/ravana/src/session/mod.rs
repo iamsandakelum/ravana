@@ -495,7 +495,7 @@ pub(crate) fn write_session(
         Duration::ZERO,
         Level::INFO,
         "ravana",
-        &format!("ravana {} starts the game", env!("CARGO_PKG_VERSION")),
+        &format!("ravana {} starts the game", ravana_core::pgo::VERSION),
         fields.into_iter(),
         false,
     );
