@@ -924,7 +924,7 @@ impl<'a> Replay<'a> {
                 }
             }
             Call::Copy(to, from, compact) => {
-                record_copy(self.host, list, (to, from), (compact, None));
+                record_copy(self.host, list, (to, from), (compact, None), None);
             }
             Call::GiveBack(block) => {
                 whole_block_back(block);

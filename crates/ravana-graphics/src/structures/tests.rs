@@ -415,7 +415,7 @@ fn copied_now(
     (to, from): (u64, u64),
     compact: bool,
 ) {
-    record_copy(host, list, (to, from), (compact, None));
+    record_copy(host, list, (to, from), (compact, None), None);
     submitted(list);
 }
 
@@ -1101,7 +1101,7 @@ fn bottom_levels_side_by_side_in_the_arena_stand_on_the_card() {
         recorded(host, &mut list, &super::spanned(vec![built(first)]), false);
         recorded(host, &mut list, &super::spanned(vec![built(second)]), false);
         let span = super::arena_span(copy);
-        record_copy(host, &mut list, (copy, first), (false, span));
+        record_copy(host, &mut list, (copy, first), (false, span), None);
         submitted(&mut list);
         recorded(host, &mut list, &super::spanned(vec![built(beside)]), false);
         ran(host, list);
@@ -1393,6 +1393,116 @@ fn a_copy_whose_source_waits_on_another_list_builds_it_again_on_the_card() {
     let left = copied(0x7D50_1000_0000);
     super::SOURCES_LEFT_TESTED.set(false);
     assert_eq!(left, (0, false, false, 1));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// Where a copy's source stands as the copy's list records it.
+#[derive(Debug, Clone, Copy)]
+enum Standing {
+    /// Built at its call on another list, not sent yet.
+    Unsent,
+    /// Asked on another list whose calls are not applied yet.
+    Unapplied,
+    /// Waiting for a later frame, then dropped as the title gave its
+    /// memory back after the copy's call.
+    GivenBack,
+}
+
+/// On the card: a copy whose source no list it may read holds as its list
+/// records it, the source built at its call on another list not sent yet,
+/// asked on a list whose calls are not applied yet, or waiting for a later
+/// frame and dropped as the title gave its memory back after the copy's
+/// call, builds the source first on its own list from the job the title
+/// asked there before the copy's call, counted, and copies it; a top level
+/// built after names the copy and finds it, the copy's list run before the
+/// other. With `RAVANA_RT_COPY_SOURCES_ASKED=0` each copy is refused for
+/// want of a source and the top level finds nothing.
+#[test]
+fn a_copy_builds_the_source_the_title_asked_before_it_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let copied = |base: u64, standing: Standing| {
+        let (source, copy, top) = (base, base + 0x10_0000, base + 0x20_0000);
+        let built = job(source, 0, 0, Inputs::Bottom(vec![triangles]));
+        super::asked::asked(std::slice::from_ref(&built), false);
+        let mut builds = HostList::fresh(host).unwrap();
+        match standing {
+            Standing::Unsent => record_jobs(host, &mut builds, std::slice::from_ref(&built), false),
+            Standing::Unapplied => {}
+            Standing::GivenBack => {
+                super::OVER_TARGET_TESTED.set(true);
+                crate::frame_begun();
+                super::called(host, &mut builds, vec![built.clone()], false);
+                super::OVER_TARGET_TESTED.set(false);
+                submitted(&mut builds);
+            }
+        }
+        let call = super::order::called();
+        let asked = super::asked::copied((copy, source), None);
+        if matches!(standing, Standing::GivenBack) {
+            given_back(source);
+        }
+        let before = COUNTS[super::SOURCES_ASKED_BUILT].load(Ordering::Relaxed);
+        let mut copies = HostList::fresh(host).unwrap();
+        super::book::calling(&mut copies, call);
+        record_copy(
+            host,
+            &mut copies,
+            (copy, source),
+            (false, None),
+            asked.as_deref(),
+        );
+        let built_asked = COUNTS[super::SOURCES_ASKED_BUILT].load(Ordering::Relaxed) - before;
+        submitted(&mut copies);
+        ran(host, copies);
+        if matches!(standing, Standing::Unapplied) {
+            record_jobs(host, &mut builds, std::slice::from_ref(&built), false);
+        }
+        submitted(&mut builds);
+        ran(host, builds);
+        let instances = [instance(copy)];
+        brought_up(
+            host,
+            instances.as_ptr().expose_provenance(),
+            size_of_val(&instances),
+        );
+        let missed = super::instances::missed().0;
+        let mut tops = HostList::fresh(host).unwrap();
+        recorded(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
+        ran(host, tops);
+        super::asked::forget(base, base + 0x30_0000);
+        (
+            built_asked,
+            at(copy).is_some(),
+            super::instances::missed().0.wrapping_sub(missed),
+        )
+    };
+    let all = [Standing::Unsent, Standing::Unapplied, Standing::GivenBack];
+    let mut base = 0x7D80_0000_0000;
+    for standing in all {
+        assert_eq!(copied(base, standing), (1, true, 0), "{standing:?}");
+        base += 0x1000_0000;
+    }
+    super::asked::UNASKED_TESTED.set(true);
+    let unasked: Vec<(u64, bool, u32)> = all
+        .iter()
+        .map(|&standing| {
+            base += 0x1000_0000;
+            copied(base, standing)
+        })
+        .collect();
+    super::asked::UNASKED_TESTED.set(false);
+    assert_eq!(unasked, [(0, false, 1); 3]);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
@@ -2741,7 +2851,7 @@ fn copies_and_updates_of_top_levels_built_in_place_on_the_card() {
     let compacted = COUNTS[COMPACTED].load(Ordering::Relaxed);
     let uncompacted = COUNTS[UNCOMPACTED].load(Ordering::Relaxed);
     let mut copying = HostList::fresh(host).unwrap();
-    record_copy(host, &mut copying, (copy, top), (true, None));
+    record_copy(host, &mut copying, (copy, top), (true, None), None);
     let mut again = HostList::fresh(host).unwrap();
     record_jobs(host, &mut again, &[tops(2, 0)], false);
     submitted(&mut again);
