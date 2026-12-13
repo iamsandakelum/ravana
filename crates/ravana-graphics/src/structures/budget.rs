@@ -16,7 +16,14 @@
 //! update waited behind every build waiting, asked again each frame in
 //! place of the one before, so while an area's builds drained every top
 //! level named its structure as it stood, a moving character or vehicle
-//! staying where it was in every traced ray. With
+//! staying where it was in every traced ray. A moving thing's bottom level
+//! that would wait goes at its call too unless
+//! `RAVANA_RT_MOVING_AT_CALL=0`, counted, where host structures' own memory
+//! takes it: an update out of place of one built for updates, a build
+//! where one built for updates stands, and one built for updates where any
+//! stands, rehydrates aside; the game's updates of moving things are out of
+//! place, and each such build waiting left every top level naming the
+//! older shape standing at its address. With
 //! `RAVANA_RT_COST_BUDGET=0` a frame gives instead at most
 //! `RAVANA_RT_BUILDS_PER_FRAME` builds and rehydrates of bottom levels,
 //! 256 unless set, with at most 64 MiB of the indices and positions they
@@ -87,12 +94,21 @@ static UPDATES_AT_CALL: Flag = Flag::new("RAVANA_RT_UPDATES_AT_CALL", Rule::OnUn
 /// card's use: `RAVANA_RT_NAMED_PAST_TARGET`, on unless 0.
 static NAMED_PAST_TARGET: Flag = Flag::new("RAVANA_RT_NAMED_PAST_TARGET", Rule::OnUnlessZero);
 
+/// Whether a moving thing's bottom level that would wait goes at its call
+/// where host structures' own memory takes it: `RAVANA_RT_MOVING_AT_CALL`,
+/// on unless 0.
+static MOVING_AT_CALL: Flag = Flag::new("RAVANA_RT_MOVING_AT_CALL", Rule::OnUnlessZero);
+
 #[cfg(test)]
 thread_local! {
     /// Whether a test on this thread holds a waiting build that goes first
     /// by the card's use too, as `RAVANA_RT_NAMED_PAST_TARGET=0` has it;
     /// off for every other test.
     pub(super) static NAMED_HELD_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a test on this thread holds a moving thing's bottom level as
+    /// any build, as `RAVANA_RT_MOVING_AT_CALL=0` has it; off for every
+    /// other test.
+    pub(super) static MOVING_HELD_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The frames a build waits before it goes with those wanted.
@@ -119,6 +135,10 @@ pub(super) const MOST_NANOS: u64 = 250_000_000;
 pub(super) const ALONE_NANOS: u64 = 50_000_000;
 
 /// What a frame gives at most.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a switch of its own the frame's share follows"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Caps {
     /// Builds and rehydrates.
@@ -140,6 +160,9 @@ pub(super) struct Caps {
     /// unbuilt or as it waited long, is bound by host structures' own
     /// memory alone, not by the card's use.
     pub(super) named: bool,
+    /// Whether a moving thing's bottom level that would wait goes at its
+    /// call where host structures' own memory takes it.
+    pub(super) moving: bool,
 }
 
 /// What a frame gives as the switches say: none where they ask for all.
@@ -162,6 +185,7 @@ pub(super) fn caps() -> Option<Caps> {
         wanted: WANTED_FIRST.on(),
         updates: UPDATES_AT_CALL.on(),
         named: named_past_target(),
+        moving: moving_at_call(),
     })
 }
 
@@ -174,6 +198,16 @@ fn named_past_target() -> bool {
         return false;
     }
     NAMED_PAST_TARGET.on()
+}
+
+/// Whether a moving thing's bottom level that would wait goes at its call:
+/// the switch, and in a test unless its thread turned it off.
+fn moving_at_call() -> bool {
+    #[cfg(test)]
+    if MOVING_HELD_TESTED.get() {
+        return false;
+    }
+    MOVING_AT_CALL.on()
 }
 
 /// Whether the frame's share is counted in estimated time, as
@@ -243,11 +277,15 @@ impl Given {
         fits
     }
 
-    /// Counts an update going at its call, estimated at `nanos`, whatever
-    /// the frame has left.
-    fn take_update(&mut self, nanos: u64) {
+    /// Counts a bottom level going at its call, estimated at `nanos`, an
+    /// update when `refit`, whatever the frame has left.
+    fn take(&mut self, nanos: u64, refit: bool) {
         self.spent = self.spent.saturating_add(nanos);
-        self.refits = self.refits.saturating_add(1);
+        if refit {
+            self.refits = self.refits.saturating_add(1);
+        } else {
+            self.builds = self.builds.saturating_add(1);
+        }
     }
 }
 
@@ -323,6 +361,12 @@ pub(super) trait Ways {
     /// own share of the card's target, whatever the card's use.
     fn own_room(&self, bytes: u64) -> bool;
 
+    /// Whether `job` asks a moving thing's bottom level, as the list finds
+    /// what stands at its addresses: an update of one built for updates, a
+    /// build where one built for updates stands, or one built for updates
+    /// where any stands.
+    fn moving(&self, job: &Job) -> bool;
+
     /// The builds again of the bottom levels let go for room at the
     /// addresses `wanted`, which top levels named and found no structure at
     /// (`evict`).
@@ -357,6 +401,9 @@ pub(super) struct Queue {
     /// Bottom levels dropped since the start as memory given back or
     /// released after the call that asked them holds their address.
     gone: u64,
+    /// Moving things' bottom levels given at their call since the start
+    /// where they would have waited.
+    moving: u64,
 }
 
 impl Queue {
@@ -377,6 +424,7 @@ impl Queue {
             first: [0; 2],
             memory: [0; 4],
             gone: 0,
+            moving: 0,
         }
     }
 
@@ -390,11 +438,13 @@ impl Queue {
     /// call's jobs that fit, its top levels, counted, and refused jobs
     /// among them; where `caps` asks, its updates of structures built for
     /// updates, in place or within the memory bound, counted, whatever is
-    /// left and whatever waits; with an estimate, the bottom levels past
-    /// [`MOST_NANOS`] apart, refused; the rest wait, each kept as it is
-    /// about to be held, or going now, past the share and counted, where
-    /// there is no room to keep it. The builds waiting are given as
-    /// [`Queue::release`] tells,
+    /// left and whatever waits, and its other bottom levels of moving
+    /// things that would wait, rehydrates aside, within the memory bound or
+    /// host structures' own memory, counted apart; with an estimate, the
+    /// bottom levels past [`MOST_NANOS`] apart, refused; the rest wait,
+    /// each kept as it is about to be held, or going now, past the share
+    /// and counted, where there is no room to keep it. The builds waiting
+    /// are given as [`Queue::release`] tells,
     /// the addresses top levels named unbuilt read as a frame begins where
     /// `caps` asks it. A job asked for an address replaces one waiting
     /// there, and a bottom level whose call memory given back or released
@@ -443,14 +493,22 @@ impl Queue {
             } else if costed && nanos > MOST_NANOS {
                 refused.push(job);
             } else {
-                let roomy = ways.room(memory_of(&job));
+                let bytes = memory_of(&job);
+                let roomy = ways.room(bytes);
                 if caps.updates && refit && (roomy || job.destination == job.source) {
-                    self.given.take_update(nanos);
+                    self.given.take(nanos, true);
                     now.push(job);
                     continue;
                 }
                 if roomy && self.waiting.is_empty() && self.given.admit(&job, caps, (nanos, refit))
                 {
+                    now.push(job);
+                    continue;
+                }
+                if caps.moving && !rehydrate && (roomy || ways.own_room(bytes)) && ways.moving(&job)
+                {
+                    self.given.take(nanos, refit);
+                    self.moving += 1;
                     now.push(job);
                     continue;
                 }
@@ -627,6 +685,12 @@ impl Queue {
     pub(super) const fn gone(&self) -> u64 {
         self.gone
     }
+
+    /// Moving things' bottom levels given at their call since the start
+    /// where they would have waited.
+    pub(super) const fn moving(&self) -> u64 {
+        self.moving
+    }
 }
 
 /// The run's queue.
@@ -699,6 +763,15 @@ pub(super) fn forget_before(start: u64, end: u64, number: u64) {
 /// released after the call that asked them holds their address.
 pub(super) fn gone() -> u64 {
     QUEUE.lock().unwrap_or_else(PoisonError::into_inner).gone()
+}
+
+/// Moving things' bottom levels given at their call since the start where
+/// they would have waited.
+pub(super) fn moving() -> u64 {
+    QUEUE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .moving()
 }
 
 /// Whether a build waits in memory from `start` up to `end`.
@@ -780,6 +853,8 @@ mod tests {
         /// Each address memory given back holds, with the give-back's
         /// number.
         gone: Vec<(u64, u64)>,
+        /// The addresses where a moving thing's bottom level stands.
+        moving: Vec<u64>,
     }
 
     impl super::Ways for Calls<'_> {
@@ -818,13 +893,17 @@ mod tests {
             self.own
         }
 
+        fn moving(&self, job: &Job) -> bool {
+            self.moving.contains(&job.destination)
+        }
+
         fn revived(&self, _: &[u64]) -> Vec<Held> {
             Vec::new()
         }
     }
 
     /// Ways weighing each job by `weigh` and keeping nothing, on list 1,
-    /// top levels having named nothing unbuilt.
+    /// top levels having named nothing unbuilt, no moving thing standing.
     fn plainly(weigh: fn(&Job) -> (u64, bool)) -> Calls<'static> {
         Calls {
             weigh,
@@ -835,6 +914,7 @@ mod tests {
             own: true,
             call: 0,
             gone: Vec::new(),
+            moving: Vec::new(),
         }
     }
 
@@ -858,6 +938,7 @@ mod tests {
             own: true,
             call: 0,
             gone: Vec::new(),
+            moving: Vec::new(),
         }
     }
 
@@ -903,8 +984,8 @@ mod tests {
         jobs.iter().map(|job| job.destination).collect()
     }
 
-    /// Two builds and one update a frame, room for any bytes, updates
-    /// waiting as builds do.
+    /// Two builds and one update a frame, room for any bytes, updates and
+    /// moving things waiting as builds do.
     const CAPS: Caps = Caps {
         builds: 2,
         bytes: 1 << 20,
@@ -913,6 +994,7 @@ mod tests {
         wanted: true,
         updates: false,
         named: true,
+        moving: false,
     };
 
     /// The frame's estimate given in place of the counts.
@@ -1365,5 +1447,55 @@ mod tests {
         let (_, now, _) = queue.split(1, (jobs(), false), at_call, &mut plainly(as_builds));
         assert_eq!(at(&now), [0x10, 0x20, 0x30]);
         assert_eq!(queue.figures().0, 4);
+    }
+
+    /// Where the caps ask, a moving thing's bottom level that would wait,
+    /// behind a waiting build or past the memory bound, goes at its call,
+    /// counted, within the bound or host structures' own memory; a
+    /// rehydrate of one waits, as does any other build, and one with no
+    /// room in that own memory. Without the caps' word it waits as before.
+    #[test]
+    fn moving_things_go_at_their_call() {
+        let big = 90_000 * 3;
+        let moving = Caps {
+            updates: true,
+            moving: true,
+            ..COSTED
+        };
+        let mut queue = Queue::new();
+        let mut witnesses = Vec::new();
+        let mut ways = Calls {
+            moving: vec![0x50, 0x70, 0x80, 0x90],
+            ..freezing(&mut witnesses, 1)
+        };
+        let filling = (1..=4).map(|at| bottom(at * 0x10, big, false)).collect();
+        let (_, now, _) = queue.split(1, (filling, false), moving, &mut ways);
+        assert_eq!(at(&now), [0x10, 0x20, 0x30]);
+        assert_eq!(queue.figures().0, 1);
+        let asked = vec![bottom(0x50, 3, false), bottom(0x60, 3, false)];
+        let (_, now, _) = queue.split(1, (asked, false), moving, &mut ways);
+        assert_eq!(at(&now), [0x50]);
+        assert_eq!((queue.figures().0, queue.moving()), (2, 1));
+        let (_, now, _) = queue.split(1, (vec![bottom(0x50, 3, false)], true), moving, &mut ways);
+        assert_eq!(now.len(), 0);
+        ways.room = false;
+        ways.own = false;
+        let (_, now, _) = queue.split(1, (vec![bottom(0x70, 3, false)], false), moving, &mut ways);
+        assert_eq!(now.len(), 0);
+        ways.own = true;
+        let moved = Job {
+            source: 0x88,
+            ..bottom(0x80, 3, true)
+        };
+        let (_, now, _) = queue.split(1, (vec![moved], false), moving, &mut ways);
+        assert_eq!(at(&now), [0x80]);
+        assert_eq!(queue.moving(), 2);
+        let held = Caps {
+            moving: false,
+            ..moving
+        };
+        let (_, now, _) = queue.split(1, (vec![bottom(0x90, 3, false)], false), held, &mut ways);
+        assert_eq!(now.len(), 0);
+        assert_eq!((queue.figures().0, queue.moving()), (5, 2));
     }
 }

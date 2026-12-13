@@ -3134,6 +3134,111 @@ fn a_dispatch_traces_the_top_level_built_before_it_on_the_card() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// On the card, the card past its memory target and host structures' own
+/// memory with room, as all through the bank's cutscene: a moving thing's
+/// bottom level asked again where the one built for updates stands, by an
+/// update out of place from the one beside it and by a build, goes at its
+/// call, counted, and the ray traced through the top level built after it
+/// meets the triangle where the new inputs put it. With
+/// `RAVANA_RT_MOVING_AT_CALL=0` each waits for a later frame, held for
+/// memory, and the ray meets the older shape standing at its address.
+/// Without the PC's shader compiler it checks nothing.
+#[test]
+fn a_moving_things_bottom_level_asked_again_is_traced_as_asked_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() || !super::frozen::ready(host) {
+        return;
+    }
+    let Some(code) = crate::pipeline::host_build::card_tests::compiled(TRACE, "cs_6_5") else {
+        return;
+    };
+    let root: ID3D12RootSignature = unsafe { host.device().CreateRootSignature(0, &code) }.unwrap();
+    let pipeline = super::positions::pipeline(host.device(), &root, &code).unwrap();
+    super::budget::forget(0, u64::MAX);
+    let before = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let after = [0.0_f32, 0.0, 2.0, 1.0, 0.0, 2.0, 0.0, 1.0, 2.0];
+    let indices = [0_u16, 1, 2, 0];
+    let bring_up = |vertices: &[f32]| {
+        brought_up(
+            host,
+            vertices.as_ptr().expose_provenance(),
+            size_of_val(vertices),
+        );
+        brought_up(
+            host,
+            indices.as_ptr().expose_provenance(),
+            size_of_val(&indices),
+        );
+    };
+    let traced = |base: u64, update: bool| {
+        let (beside, moving, top) = (base, base + 0x10_0000, base + 0x20_0000);
+        let shaped = |vertices: &[f32]| Inputs::Bottom(vec![triangle(vertices, &indices)]);
+        let mut made = HostList::fresh(host).unwrap();
+        let built = [
+            job(beside, ALLOW_UPDATE, 0, shaped(&before)),
+            job(moving, ALLOW_UPDATE, 0, shaped(&before)),
+        ];
+        recorded(host, &mut made, &built, false);
+        bring_up(&before);
+        ran(host, made);
+        let asked = if update {
+            job(moving, ALLOW_UPDATE | UPDATE, beside, shaped(&after))
+        } else {
+            job(moving, ALLOW_UPDATE, 0, shaped(&after))
+        };
+        let named = job(
+            top,
+            0,
+            0,
+            Inputs::Top(Instances {
+                at: 0,
+                count: 1,
+                read: vec![instance(moving)],
+            }),
+        );
+        let given = super::budget::moving();
+        super::OVER_TARGET_TESTED.set(true);
+        crate::frame_begun();
+        let mut tracing = HostList::fresh(host).unwrap();
+        super::called(host, &mut tracing, vec![asked], false);
+        super::called(host, &mut tracing, vec![named], false);
+        super::OVER_TARGET_TESTED.set(false);
+        let waiting = super::budget::waits_within(moving, moving + 1);
+        let bound = super::top::bound_on(host, &mut tracing, Some(top)).unwrap();
+        let hit = make(host, Kind::Shared, 256).unwrap();
+        let newest = tracing.newest().cloned().unwrap();
+        unsafe { newest.SetComputeRootSignature(&root) };
+        unsafe { newest.SetPipelineState(&pipeline) };
+        unsafe { newest.SetComputeRootShaderResourceView(0, bound) };
+        unsafe { newest.SetComputeRootUnorderedAccessView(1, hit.gpu) };
+        unsafe { newest.Dispatch(1, 1, 1) };
+        bring_up(&after);
+        run_in_line(host, vec![tracing]);
+        super::budget::forget(base, base + 0x100_0000);
+        let distance = unsafe { std::ptr::with_exposed_provenance::<f32>(hit.cpu).read_volatile() };
+        (
+            (distance * 4.0).round() / 4.0,
+            waiting,
+            super::budget::moving() - given,
+        )
+    };
+    assert_eq!(traced(0x7DA0_0000_0000, true), (3.0, false, 1));
+    assert_eq!(traced(0x7DA0_1000_0000, false), (3.0, false, 1));
+    super::budget::MOVING_HELD_TESTED.set(true);
+    let held = [
+        traced(0x7DA0_2000_0000, true),
+        traced(0x7DA0_3000_0000, false),
+    ];
+    super::budget::MOVING_HELD_TESTED.set(false);
+    assert_eq!(held, [(1.0, true, 0), (1.0, true, 0)]);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// A level is cut where one job meets another's work in place: an update
 /// reading a structure a job before it in the run updates in place, and
 /// an update in place of one a job before it in the run reads, begin runs
