@@ -228,8 +228,8 @@ pub fn freeing(handle: usize) {
 /// time has come: once three frames have begun since a slot's free, the
 /// highest value of the submit fence handed out then, those published and
 /// not yet signalled among them, is the one it waits for, and it goes back
-/// once the card has finished that value; past [`LIMIT`] the oldest go
-/// back early, counted and said once. Each one's card side is made null
+/// once the card has finished that value; past 65,536 held back the
+/// oldest go back early, counted and said once. Each one's card side is made null
 /// first, as the title may write another view in it the moment it is
 /// back. Nothing, with no lock taken, while none is held.
 pub fn give_back() {
