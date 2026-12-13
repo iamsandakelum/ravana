@@ -14,7 +14,9 @@
 //! bind, so the bind finds the view standing; a record whose view stands
 //! already is left as it is. A view written into a heap with no staged
 //! region is left to the bind and counted, so a run tells where the game
-//! writes its views.
+//! writes its views. With `RAVANA_VIEWS_APART` the game's thread hands the
+//! bind or the write to a thread of Ravana's own that makes them instead
+//! (`apart`). One bind or write in 16 of each thread is timed.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +25,8 @@ use std::time::Instant;
 use ravana_core::switches::{Flag, Rule};
 
 use super::{AHEAD_ELSEWHERE, Ahead, Region, count};
+
+pub(crate) mod apart;
 use crate::descriptor::heap::{self, DescriptorHeap};
 use crate::descriptor::pc::PcHeap;
 use crate::descriptor::record::{self, Named, VIEW_TAG};
@@ -129,16 +133,19 @@ pub(super) fn take_micros() -> u64 {
 /// the write at `handle`: the card side of the heap holding it follows the
 /// write, and in the same look at the heaps the view's staged view is made
 /// in the heap's staged region where the handle lies past the slots its
-/// card side mirrors, or the write is counted as left to the bind where
-/// that heap has no staged region. A mirrored slot is made from the record
-/// as the card side follows, and named in place.
+/// card side mirrors, or handed to the views' own thread to make
+/// (`apart`), or the write is counted as left to the bind where that
+/// heap has no staged region. A mirrored slot is made from the record as
+/// the card side follows, and named in place.
 pub fn written(handle: usize) {
     let placed = heap::follow_then(handle, |heap, slot| {
         let pc = heap.card_made()?;
         let region = pc.staged()?;
         if slot >= pc.sizing().mirrored {
             timed(|| {
-                made(heap, (pc, region), slot, moments());
+                if !apart::hand(apart::Call::Written(handle)) {
+                    made(heap, (pc, region), slot, moments());
+                }
             });
         }
         Some(())
@@ -149,15 +156,31 @@ pub fn written(handle: usize) {
     }
 }
 
+/// The staged view of the placed buffer view written at `handle`, where
+/// the handle still lies past the slots its heap's card side mirrors in a
+/// heap with a staged region, made on the views' own thread
+/// ([`apart`]).
+fn made_past(handle: usize) {
+    let _ = heap::holding(handle, |heap, slot| {
+        let pc = heap.card_made()?;
+        let region = pc.staged()?;
+        (slot >= pc.sizing().mirrored).then(|| made(heap, (pc, region), slot, moments()))
+    });
+}
+
 /// At the game's bind of the table at `first`, which its runtime has just
 /// filled with the layout at `layout`: with the switch on, the staged view
 /// of each placed buffer record of the table made now in the staged region
-/// of the heap holding it, but for one in a slot the card side mirrors and
-/// shows that record in, which lists name in place; 64 entries at
-/// most.
+/// of the heap holding it, or by the views' own thread once handed the bind
+/// (`apart`), but for one in a slot the card side mirrors and shows that
+/// record in, which lists name in place; 64 entries at most.
 pub fn table_bound(first: u64, layout: u64) {
     if on() {
-        timed(|| bound(first, layout));
+        timed(|| {
+            if !apart::hand(apart::Call::Bound(first, layout)) {
+                bound(first, layout);
+            }
+        });
     }
 }
 
@@ -194,7 +217,9 @@ fn bound(first: u64, layout: u64) {
 
 /// The staged view of the record in title slot `title_slot` of `heap`, a
 /// placed buffer view, made in `region` of `pc` at `moments` where none
-/// stands: what came of it.
+/// stands, and kept only where the slot still holds that record once it
+/// is made, as the game may write the slot again meanwhile when the views'
+/// own thread makes it: what came of it.
 fn made(
     heap: &DescriptorHeap,
     (pc, region): (&PcHeap, &Region),
@@ -212,8 +237,9 @@ fn made(
         let view = crate::descriptor::table::decode(i, g).filter(placed_buffer)?;
         let (kept, shown) =
             crate::descriptor::pc::make_slot_staged(host, pc, heap, (title_slot, slot));
+        let still = unsafe { record::read(handle, VIEW_TAG) } == Some((i, g));
         let span = crate::descriptor::pc::memory_span(Some(&view));
-        Some((shown, kept, span, Some(view)))
+        still.then_some((shown, kept, span, Some(view)))
     })
 }
 

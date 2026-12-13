@@ -884,7 +884,8 @@ struct Writer {
 /// [`LIST_DRAWS`] draws and closed, so its calls go to the threads; the
 /// writer's thread takes the ways the game binds with as the threads
 /// applying its calls do, and views of placed buffers are made at its calls
-/// as `RAVANA_VIEWS_AHEAD` says.
+/// as `RAVANA_VIEWS_AHEAD` says, on the views' own thread as
+/// `RAVANA_VIEWS_APART` says.
 fn write_frame_part(
     calls: Calls<'_>,
     writer: &Writer,
@@ -893,6 +894,8 @@ fn write_frame_part(
 ) {
     Ways::GAME.take();
     crate::descriptor::staged::ahead::TESTED.set(crate::descriptor::staged::ahead::switched());
+    crate::descriptor::staged::ahead::apart::TESTED
+        .set(crate::descriptor::staged::ahead::apart::switched());
     let place = std::ptr::with_exposed_provenance_mut::<c_void>;
     let picked = &writer.picked;
     for (number, &(allocator, list)) in writer.lists.iter().enumerate() {
@@ -1255,7 +1258,8 @@ fn tell_frames(spent: &[FrameSpent], load: Load, late: &mut [u64]) {
 /// Tells what the staged views did a frame in the block of whole frames
 /// just run with `load`: made, of them at the game's calls, found, of them
 /// made at its calls, the game's calls whose view stood already, its
-/// writes into no heap with a staged region, and those that found no slot.
+/// writes into no heap with a staged region, its calls handed to the views'
+/// own thread, and those that found no slot.
 #[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
 #[expect(
     clippy::cast_precision_loss,
@@ -1265,7 +1269,7 @@ fn tell_staged(load: Load) {
     let told = crate::descriptor::staged::take_told();
     let per = |count: u64| count as f64 / FRAMES_EACH as f64;
     println!(
-        "staged views, whole frames, {}: {:.0} made a frame, {:.0} of them at the game's calls, {:.0} found, {:.0} of them made at its calls; {:.0} calls found theirs standing, {:.0} writes went into no staged region, {:.0} found no free slot",
+        "staged views, whole frames, {}: {:.0} made a frame, {:.0} of them at the game's calls, {:.0} found, {:.0} of them made at its calls; {:.0} calls found theirs standing, {:.0} writes went into no staged region, {:.0} calls went to the views' own thread, {:.0} found no free slot",
         load.told(),
         per(told.made),
         per(told.made_ahead),
@@ -1273,6 +1277,7 @@ fn tell_staged(load: Load) {
         per(told.found_ahead),
         per(told.ahead_standing),
         per(told.ahead_elsewhere),
+        per(told.handed),
         per(told.refused),
     );
 }
