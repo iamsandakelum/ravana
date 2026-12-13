@@ -50,6 +50,15 @@ pub fn title_sets() -> &'static [u32] {
     place::title_sets()
 }
 
+/// The logical processors the plan leaves beside the fast cores the
+/// game's threads keep to and the line's core, which count the threads
+/// applying the game's list calls: the efficiency cores of a processor
+/// mixing core kinds; none before the plan, where the game's threads are
+/// not placed, or where the process may not run on every processor.
+pub fn list_room() -> Option<usize> {
+    place::list_room()
+}
+
 /// Places the calling thread as a helper of Ravana's that a frame waits
 /// for one by one: at the helpers' priority and, from `RAVANA_FAST_CORES`
 /// 1, on the fast cores, as the write watch's own askers are placed.

@@ -26,11 +26,25 @@
 //! `RAVANA_THIN` on, writes the game-shaped frames down for the threads
 //! applying list calls, as the game's lists are, and tells what those
 //! threads spent a call, their processor time, the share on efficiency
-//! cores and how the tables read through lists were had.
+//! cores and how the tables read through lists were had. A fourth, also
+//! with `RAVANA_THIN` on and the run's threads placed as the game's are,
+//! writes whole game-shaped frames down while every thread applying list
+//! calls is held, 8,000 indirect draws in 160 lists, as many as the busy
+//! streets draw, then lets the threads go: it tells how long they took to
+//! apply a frame, what they spent a draw, the share on efficiency cores,
+//! how late threads at below normal woke meanwhile, standing for the
+//! game's own threads there, its streaming among them, and with the fast
+//! cores crowded by threads at normal priority, as the game's keep them,
+//! streaming through memory or computing in their registers, how fast
+//! those went while the lists were applied and in a rest after; idle,
+//! streaming and computing in turn, twice, so runs with
+//! `RAVANA_THIN_THREADS` at each count tell what more threads buy and what
+//! they cost the game's own threads. Its staged region stands as full as
+//! the busy streets keep it, 80,000 views of other records.
 
 use std::ffi::c_void;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -47,9 +61,11 @@ use super::binds::{
 };
 use crate::descriptor::copy::simple;
 use crate::descriptor::heap::DescriptorHeap;
+use crate::descriptor::record;
 use crate::descriptor::signature::{
     CommandDescription, CommandSignature, create_command_signature,
 };
+use crate::descriptor::staged::Live;
 use crate::descriptor::write::shader_resource;
 use crate::draw::heap_pass::forget_heap;
 use crate::list::object::{Allocator, List, close, create_allocator, create_list, reset};
@@ -136,6 +152,72 @@ float4 paint() : SV_Target { return float4(0, 1, 0, 1); }
 
 /// The argument of a command signature for a dispatch, as D3D12 numbers it.
 const DISPATCH_ARGUMENT: u32 = 2;
+
+/// Threads writing the whole frames down, each its own lists.
+const FRAME_WRITERS: usize = 8;
+
+/// Draws each writes down a whole frame: 8,000 a frame in all, as the
+/// busy streets draw.
+const FRAME_DRAWS: usize = 1_000;
+
+/// Draws a list of the whole frames holds: 160 lists a frame, near the
+/// streams the busy streets' frames hand the threads.
+const LIST_DRAWS: usize = 50;
+
+/// Whole frames run first, not told, warming what binding keeps.
+const FRAMES_WARMING: usize = 4;
+
+/// Whole frames run idle, then crowded, in each of [`FRAME_BLOCKS`].
+const FRAMES_EACH: usize = 24;
+
+/// The blocks of idle and crowded whole frames, in turn.
+const FRAME_BLOCKS: usize = 2;
+
+/// Whole frames at the start of each block not told, the threads settling
+/// to the processors' load.
+const FRAMES_SETTLING: usize = 2;
+
+/// The first record of a material's third table, the one a whole frame's
+/// draws fill anew.
+const FRESH_FROM: u32 = 16;
+
+/// The records of a material's third table.
+const FRESH_RECORDS: u32 = 4;
+
+/// The views of other records the staged region of the whole frames' ring
+/// holds standing, as the busy streets keep it: about ten thousand views
+/// of per-draw memory made a frame, each standing eight frames.
+const REGION_CROWD: u32 = 80_000;
+
+/// The title address the views [`REGION_CROWD`] counts show from, 256
+/// bytes apart, below the 2^40 a placed view's record carries.
+const REGION_CROWD_AT: u64 = 0x80_0000_0000;
+
+/// The words each thread crowding the fast cores streams through: 4 MiB,
+/// so the crowd together holds more than the processor's last cache.
+const CROWD_WORDS: usize = 1 << 19;
+
+/// The words a crowding thread streaming memory goes through between
+/// counts.
+const CROWD_BLOCK: usize = 1 << 13;
+
+/// The steps a crowding thread computing takes between counts.
+const CROWD_STEPS: u64 = 64_000;
+
+/// The rest after each whole frame is applied, the threads applying list
+/// calls idle, in which the crowd's work is counted alone.
+const FRAME_REST: Duration = Duration::from_millis(3);
+
+/// Threads at below normal standing for the game's own there, as many as
+/// the game's threads that ask for idle priority and are run at below
+/// normal.
+const PROBES: usize = 6;
+
+/// How often each of [`PROBES`] wakes.
+const PROBE_EVERY: Duration = Duration::from_millis(2);
+
+/// The work each does at each wake.
+const PROBE_WORK: Duration = Duration::from_micros(200);
 
 /// How a dispatch is called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -643,6 +725,470 @@ fn press(stop: &AtomicBool) {
     std::hint::black_box(&memory);
 }
 
+/// Fills the staged region of the ring of `scene` with [`REGION_CROWD`]
+/// views standing, as the busy streets keep it: each of a placed view's
+/// record of its own and showing nothing, its slot taken, found by its
+/// record through the region's front and index as the views of every
+/// record not an entry of the view table are.
+fn crowd_region(scene: &Scene) {
+    let Some(pc) = heap_at(scene.ring).made_card_side() else {
+        return;
+    };
+    let Some(region) = pc.staged() else {
+        return;
+    };
+    let mut live = Live::default();
+    for number in 0..REGION_CROWD {
+        let named = record::Named::Placed {
+            address: REGION_CROWD_AT + u64::from(number) * 256,
+            pattern: 1,
+        };
+        let Some((i, g)) = record::words(named) else {
+            continue;
+        };
+        let key = u64::from(g) << 32 | u64::from(i);
+        let made = |_| Some((None, true, (0, 0), None));
+        let _ = region.take(key, (&mut live, 0, 0, 0), |_, _, _| true, made);
+    }
+}
+
+/// The handles of the three tables call `numbered` of `material` reads in
+/// a whole frame, written down by writer `part` of `parts` over the ring's
+/// slots `span`: the first two where the material's lie for good, the
+/// third filled anew with its entry [`FRESH_ENTRY`] a view made anew, as
+/// the game-shaped calls read them. Only the third is filled, so a whole
+/// frame's fills fit the writer's part of the ring before it wraps.
+fn frame_tables(
+    calls: Calls<'_>,
+    (part, parts, span): (usize, usize, Span),
+    numbered: usize,
+    material: u32,
+) -> [u64; 3] {
+    let records = heap_at(calls.scene.records);
+    let ring = heap_at(calls.scene.ring);
+    let room = usize::try_from(span.1).unwrap_or(0) / parts;
+    let each = usize::try_from(FRESH_RECORDS).unwrap_or(1);
+    let from = usize::try_from(span.0).unwrap_or(0);
+    let place = from + part * room + numbered % (room / each) * each;
+    let destination = ring.handle(u32::try_from(place).unwrap_or(0)).unwrap_or(0);
+    let source = records.handle(material * RECORDS + FRESH_FROM).unwrap_or(0);
+    unsafe { simple(std::ptr::null_mut(), FRESH_RECORDS, destination, source, 0) };
+    let mut tables = [0, 0, destination as u64];
+    made_anew(calls.scene, tables, numbered * 7 + part * 131);
+    for (table, offset) in [(0, 0), (1, 8)] {
+        let slot = PERSISTENT + material * 16 + offset;
+        tables[table] = ring.handle(slot).map_or(0, |handle| handle as u64);
+    }
+    tables
+}
+
+/// A thread writing whole frames down: its lists, each its allocator and
+/// itself by address, and the materials its draws take in turn.
+#[derive(Debug)]
+struct Writer {
+    /// Its lists.
+    lists: Vec<(usize, usize)>,
+    /// The materials its draws take in turn.
+    picked: Vec<u32>,
+}
+
+/// Writes down `writer`'s share of whole frame `frame`, writer `part` of
+/// `parts` over the ring's slots `span`: [`FRAME_DRAWS`] indirect draws of
+/// its materials in turn over its lists, each list started again, given
+/// [`LIST_DRAWS`] draws and closed, so its calls go to the threads.
+fn write_frame_part(
+    calls: Calls<'_>,
+    writer: &Writer,
+    (part, parts, span): (usize, usize, Span),
+    frame: usize,
+) {
+    let place = std::ptr::with_exposed_provenance_mut::<c_void>;
+    let picked = &writer.picked;
+    for (number, &(allocator, list)) in writer.lists.iter().enumerate() {
+        let list = place(list);
+        start_list((place(allocator), list), calls, Way::DrawIndirect);
+        for draw in 0..LIST_DRAWS {
+            let call = number * LIST_DRAWS + draw;
+            let numbered = frame * FRAME_DRAWS + call;
+            let material = picked[numbered % picked.len()];
+            let tables = frame_tables(calls, (part, parts, span), numbered, material);
+            let index = u32::try_from(call).unwrap_or(0);
+            bind_calls(list, calls, Way::DrawIndirect, (index, material, tables));
+            run_call(list, calls, Way::DrawIndirect);
+        }
+        assert_eq!(unsafe { close(list) }, S_OK);
+    }
+}
+
+/// Threads at below normal with no wake boosts, as the game's own run
+/// there, its streaming among them: each wakes every [`PROBE_EVERY`] for
+/// [`PROBE_WORK`] of work and notes how late it woke while the threads
+/// applying list calls apply a whole frame.
+#[derive(Debug, Default)]
+struct Probes {
+    /// Set to end them.
+    stop: AtomicBool,
+    /// The load of the frame being applied now, its place in
+    /// [`Load::ALL`] after 1; 0 for none.
+    window: AtomicUsize,
+    /// The microseconds each wake came late, by the load of the frame.
+    late: [Mutex<Vec<u64>>; LOADS],
+}
+
+/// How the fast cores are kept busy in a block of whole frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Load {
+    /// Not at all.
+    Idle,
+    /// By threads at normal priority streaming through memory of their
+    /// own.
+    Streaming,
+    /// By threads at normal priority computing in their registers alone.
+    Computing,
+}
+
+/// The loads the blocks of whole frames run with.
+const LOADS: usize = 3;
+
+impl Load {
+    /// Every load, in the order the blocks run them.
+    const ALL: [Self; LOADS] = [Self::Idle, Self::Streaming, Self::Computing];
+
+    /// What the bench's lines call it.
+    const fn told(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Streaming => "fast cores crowded, streaming memory",
+            Self::Computing => "fast cores crowded, computing",
+        }
+    }
+
+    /// What its crowd counts as it works.
+    const fn unit(self) -> &'static str {
+        match self {
+            Self::Idle => "nothing",
+            Self::Streaming => "lines of memory",
+            Self::Computing => "thousand steps",
+        }
+    }
+}
+
+/// One of the probes' threads, until they are stopped, at full speed as
+/// the threads of the game in front are run.
+fn probe(probes: &Probes) {
+    let _ = ravana_sys::cpu::set_current_thread_level(-1);
+    let _ = ravana_sys::cpu::set_boosts_of(ravana_sys::cpu::current_thread_id(), false);
+    let _ = ravana_sys::cpu::set_current_thread_eco(false);
+    let mut due = Instant::now();
+    while !probes.stop.load(Ordering::Relaxed) {
+        due += PROBE_EVERY;
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        let woke = Instant::now();
+        let window = probes.window.load(Ordering::Relaxed);
+        if let Some(late) = window.checked_sub(1).and_then(|at| probes.late.get(at)) {
+            let micros = woke.saturating_duration_since(due).as_micros();
+            late.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(u64::try_from(micros).unwrap_or(u64::MAX));
+        }
+        while woke.elapsed() < PROBE_WORK {
+            std::hint::spin_loop();
+        }
+        due = due.max(woke);
+    }
+}
+
+/// Threads standing for the game's own on the fast cores: one at normal
+/// priority kept to each of the sets the game's threads keep to, each
+/// working as its load says until stopped and counting its work.
+#[derive(Debug, Default)]
+struct Crowd {
+    /// Set to end them.
+    stop: AtomicBool,
+    /// The work done so far, all of them, in its load's unit.
+    work: AtomicU64,
+}
+
+/// One of the crowd's threads, kept to `sets` at full speed, as the
+/// threads of the game in front are run, until the crowd is stopped:
+/// streaming through [`CROWD_WORDS`] of memory of its own, a write to each
+/// line, or computing [`CROWD_STEPS`] steps of a random sequence in its
+/// registers at a time, as `load` says.
+fn crowding(crowd: &Crowd, sets: &[u32], load: Load) {
+    let _ = ravana_sys::cpu::set_current_thread_level(0);
+    let _ = ravana_sys::cpu::keep_current_thread_on(sets);
+    let _ = ravana_sys::cpu::set_current_thread_eco(false);
+    if load == Load::Computing {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64 ^ u64::from(ravana_sys::cpu::current_thread_id());
+        while !crowd.stop.load(Ordering::Relaxed) {
+            for _ in 0..CROWD_STEPS {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+            }
+            crowd.work.fetch_add(CROWD_STEPS / 1_000, Ordering::Relaxed);
+        }
+        std::hint::black_box(seed);
+        return;
+    }
+    let mut memory = vec![0_u64; CROWD_WORDS];
+    let mut round = 0_u64;
+    while !crowd.stop.load(Ordering::Relaxed) {
+        for block in memory.chunks_mut(CROWD_BLOCK) {
+            for line in block.chunks_mut(8) {
+                line[0] = line[0].wrapping_add(round);
+            }
+            let lines = u64::try_from(block.len() / 8).unwrap_or(0);
+            crowd.work.fetch_add(lines, Ordering::Relaxed);
+        }
+        round += 1;
+    }
+    std::hint::black_box(&memory);
+}
+
+/// What a whole frame took the threads applying list calls once let go.
+#[derive(Debug, Clone, Copy, Default)]
+struct FrameSpent {
+    /// The wall time until every list was applied.
+    wall: Duration,
+    /// The microseconds applying, the holds' own left out.
+    micros: u64,
+    /// The threads' processor time, in milliseconds.
+    processor: f64,
+    /// The microseconds applying on a thread that began on a performance
+    /// core, and on an efficiency core.
+    by_core: [u64; 2],
+    /// The work the crowd did meanwhile.
+    work: u64,
+    /// The rest after the lists were applied, with the threads applying
+    /// them idle, and the work the crowd did in it.
+    rest: (Duration, u64),
+}
+
+/// Runs whole frame `frame` of `writers`: the threads applying list calls
+/// held while each writer writes its share down on a thread of its own,
+/// then let go, and what the threads took until every list was applied,
+/// the probes and `crowd` counting for `window`; then a rest of
+/// [`FRAME_REST`] with the threads idle, the crowd's work in it counted.
+fn whole_frame(
+    calls: Calls<'_>,
+    writers: &[Writer],
+    frame: usize,
+    (probes, crowd, window): (&Probes, &Crowd, usize),
+) -> FrameSpent {
+    let _ = crate::list::thin::take_processor_ms();
+    let hold = crate::list::thin::hold_every_thread();
+    let (parts, span) = (writers.len(), (0, RING));
+    std::thread::scope(|scope| {
+        for (part, writer) in writers.iter().enumerate() {
+            scope.spawn(move || {
+                ravana_watch::place_helper();
+                write_frame_part(calls, writer, (part, parts, span), frame);
+            });
+        }
+    });
+    let work = crowd.work.load(Ordering::Relaxed);
+    probes.window.store(window, Ordering::Relaxed);
+    let began = Instant::now();
+    hold.release();
+    for writer in writers {
+        for &(_, list) in &writer.lists {
+            unsafe { crate::list::thin::settle(std::ptr::with_exposed_provenance_mut(list)) };
+        }
+    }
+    let wall = began.elapsed();
+    probes.window.store(0, Ordering::Relaxed);
+    let quiet = crowd.work.load(Ordering::Relaxed);
+    let resting = Instant::now();
+    std::thread::sleep(FRAME_REST);
+    let rest = (
+        resting.elapsed(),
+        crowd.work.load(Ordering::Relaxed).saturating_sub(quiet),
+    );
+    let holding = hold.spent();
+    let (_, micros) = crate::list::thin::take_applied();
+    let [fast, slow, _] = crate::list::thin::take_by_core();
+    FrameSpent {
+        wall,
+        micros: micros.saturating_sub(holding.iter().sum()),
+        processor: crate::list::thin::take_processor_ms(),
+        by_core: [
+            fast.saturating_sub(holding[0]),
+            slow.saturating_sub(holding[1]),
+        ],
+        work: quiet.saturating_sub(work),
+        rest,
+    }
+}
+
+/// Runs [`FRAMES_EACH`] whole frames of `writers` from frame `first`, the
+/// fast cores `sets` kept busy as `load` says, the probes counting them:
+/// what each took.
+fn frame_block(
+    calls: Calls<'_>,
+    writers: &[Writer],
+    (first, load): (usize, Load),
+    (probes, sets): (&Probes, &[u32]),
+) -> Vec<FrameSpent> {
+    let crowd = Crowd::default();
+    std::thread::scope(|scope| {
+        let crowding: Vec<_> = if load == Load::Idle {
+            Vec::new()
+        } else {
+            sets.iter()
+                .map(|_| scope.spawn(|| crowding(&crowd, sets, load)))
+                .collect()
+        };
+        let window = 1 + Load::ALL
+            .iter()
+            .position(|&known| known == load)
+            .unwrap_or(0);
+        let spent = (first..first + FRAMES_EACH)
+            .map(|frame| whole_frame(calls, writers, frame, (probes, &crowd, window)))
+            .collect();
+        crowd.stop.store(true, Ordering::Relaxed);
+        for thread in crowding {
+            thread.join().unwrap();
+        }
+        spent
+    })
+}
+
+/// The value at `percent` of `sorted`, none when it is empty.
+fn at_percent<T: Copy>(sorted: &[T], percent: usize) -> Option<T> {
+    let last = sorted.len().checked_sub(1)?;
+    sorted.get(last * percent / 100).copied()
+}
+
+/// Tells the whole frames `spent` with the fast cores kept busy as `load`
+/// says, with the microseconds the probes' wakes came late meanwhile,
+/// `late`.
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a bench's counts and microseconds are far below 2^52"
+)]
+fn tell_frames(spent: &[FrameSpent], load: Load, late: &mut [u64]) {
+    let threads = crate::list::thin::threads();
+    let mut walls: Vec<f64> = spent
+        .iter()
+        .map(|frame| frame.wall.as_secs_f64() * 1e3)
+        .collect();
+    walls.sort_by(f64::total_cmp);
+    let wall: f64 = walls.iter().sum();
+    let draws = (spent.len() * FRAME_WRITERS * FRAME_DRAWS).max(1) as f64;
+    let micros: u64 = spent.iter().map(|frame| frame.micros).sum();
+    let processor: f64 = spent.iter().map(|frame| frame.processor).sum();
+    let fast: u64 = spent.iter().map(|frame| frame.by_core[0]).sum();
+    let slow: u64 = spent.iter().map(|frame| frame.by_core[1]).sum();
+    let work: u64 = spent.iter().map(|frame| frame.work).sum();
+    let rested: f64 = spent
+        .iter()
+        .map(|frame| frame.rest.0.as_secs_f64() * 1e6)
+        .sum();
+    let alone: u64 = spent.iter().map(|frame| frame.rest.1).sum();
+    late.sort_unstable();
+    let busy = micros as f64 / 1e3 / (wall * threads as f64).max(1e-9);
+    let crowd = if load == Load::Idle {
+        String::new()
+    } else {
+        format!(
+            ", the fast cores' own threads doing {:.1} {} a microsecond while the lists were applied and {:.1} with the threads applying them idle",
+            work as f64 / (wall * 1e3).max(1e-9),
+            load.unit(),
+            alone as f64 / rested.max(1e-9),
+        )
+    };
+    println!(
+        "whole frames, {threads} list threads, {}: {:.2} ms a frame at the median (p10 {:.2}, p90 {:.2}), the threads applying {:.0}% of it, {:.2} us a draw applying and {:.2} on a processor, {:.1} ms on a processor a frame, of the applying {:.0}% on efficiency cores; threads at below normal woke {} us late at the median, {} at the 99th percentile, {} at most, of {} wakes{crowd}",
+        load.told(),
+        at_percent(&walls, 50).unwrap_or(0.0),
+        at_percent(&walls, 10).unwrap_or(0.0),
+        at_percent(&walls, 90).unwrap_or(0.0),
+        busy * 100.0,
+        micros as f64 / draws,
+        processor * 1e3 / draws,
+        processor / spent.len().max(1) as f64,
+        share(slow, fast + slow),
+        at_percent(late, 50).unwrap_or(0),
+        at_percent(late, 99).unwrap_or(0),
+        late.last().copied().unwrap_or(0),
+        late.len(),
+    );
+}
+
+/// Runs whole frames of `calls`, [`FRAMES_WARMING`] first, then idle and
+/// with the fast cores crowded in turn, [`FRAME_BLOCKS`] times, the probes
+/// waking beside, and tells each kind; lets the lists go after.
+#[expect(clippy::print_stdout, reason = "a bench tells why it crowds nothing")]
+fn bench_frames(calls: Calls<'_>) {
+    let ways = Ways::MAIN;
+    crate::list::thin::on_every_thread(move || ways.take());
+    let writers: Vec<Writer> = (0..FRAME_WRITERS)
+        .map(|part| Writer {
+            lists: (0..FRAME_DRAWS / LIST_DRAWS)
+                .map(|_| {
+                    let (allocator, list) = title_list();
+                    (allocator.expose_provenance(), list.expose_provenance())
+                })
+                .collect(),
+            picked: game_materials(part),
+        })
+        .collect();
+    let sets = ravana_watch::title_sets().to_vec();
+    if sets.is_empty() {
+        println!(
+            "whole frames: the game's threads are placed on no fast cores here, so none are crowded"
+        );
+    }
+    let loads: Vec<Load> = Load::ALL
+        .into_iter()
+        .filter(|&load| load == Load::Idle || !sets.is_empty())
+        .collect();
+    let probes = Probes::default();
+    let mut spent: [Vec<FrameSpent>; LOADS] = Default::default();
+    std::thread::scope(|scope| {
+        let probing: Vec<_> = (0..PROBES)
+            .map(|_| scope.spawn(|| probe(&probes)))
+            .collect();
+        let warming = Crowd::default();
+        for frame in 0..FRAMES_WARMING {
+            let _ = whole_frame(calls, &writers, frame, (&probes, &warming, 0));
+        }
+        let mut first = FRAMES_WARMING;
+        for _ in 0..FRAME_BLOCKS {
+            for (&load, told) in loads.iter().zip(spent.iter_mut()) {
+                let block = frame_block(calls, &writers, (first, load), (&probes, &sets));
+                told.extend(block.into_iter().skip(FRAMES_SETTLING));
+                first += FRAMES_EACH;
+            }
+        }
+        probes.stop.store(true, Ordering::Relaxed);
+        for thread in probing {
+            thread.join().unwrap();
+        }
+    });
+    for ((&load, told), late) in loads.iter().zip(&spent).zip(&probes.late) {
+        let mut late = late.lock().unwrap_or_else(PoisonError::into_inner);
+        tell_frames(told, load, &mut late);
+    }
+    crate::list::thin::on_every_thread(|| Ways::NONE.take());
+    let place = std::ptr::with_exposed_provenance_mut::<c_void>;
+    for &(allocator, list) in writers.iter().flat_map(|writer| &writer.lists) {
+        let (allocator, list) = (place(allocator), place(list));
+        assert_eq!(
+            unsafe { reset(list, allocator, std::ptr::null_mut()) },
+            S_OK
+        );
+        assert_eq!(unsafe { close(list) }, S_OK);
+        unsafe { crate::list::thin::settle(list) };
+        assert_eq!(unsafe { release::<List>(list) }, 0);
+        assert_eq!(unsafe { release::<Allocator>(allocator) }, 0);
+    }
+}
+
 /// A title command signature of one argument of `kind`, `stride` bytes
 /// apart.
 fn one_signature(kind: u32, stride: u32) -> *mut c_void {
@@ -794,10 +1340,23 @@ fn target_texture() -> *mut c_void {
     object_at(TARGET_ADDRESS, &description)
 }
 
-/// Runs the benches of `shape` over `scene` on `host`'s card: direct and
-/// indirect dispatches, on one thread and on [`THREADS`] at once, then lets
-/// the scene go.
-fn bench_scene(host: &crate::host::Host, scene: &Scene, (shape, written): (Shape, bool)) {
+/// What a bench of a scene runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Run {
+    /// Each way of calling, on one thread and on [`THREADS`] at once, then
+    /// the indirect draws beside threads pressing memory.
+    Each,
+    /// The indirect draws written down for the threads applying list
+    /// calls, three times.
+    Written,
+    /// Whole frames of indirect draws written down while the threads
+    /// applying list calls are held, then applied by all of them at once.
+    Frames,
+}
+
+/// Runs the benches `run` names of `shape` over `scene` on `host`'s card,
+/// then lets the scene go.
+fn bench_scene(host: &crate::host::Host, scene: &Scene, (shape, run): (Shape, Run)) {
     let made = Arc::new(pipeline_of(host));
     let pipeline = made_for_bench(vec![intern("compute", &[0xC6; 32])], made);
     let painted = Arc::new(painter(host, pipeline_of(host)));
@@ -838,26 +1397,24 @@ fn bench_scene(host: &crate::host::Host, scene: &Scene, (shape, written): (Shape
         draw_signature: draw_signature.expose_provenance(),
         target,
     };
-    if written {
-        for _ in 0..3 {
-            bench_written(calls, (Way::DrawIndirect, Ways::MAIN));
+    match run {
+        Run::Written => {
+            for _ in 0..3 {
+                bench_written(calls, (Way::DrawIndirect, Ways::MAIN));
+            }
         }
-        release_scene(
-            scene,
-            [signature, draw_signature],
-            [pipeline, drawing],
-            colour,
-        );
-        return;
-    }
-    for threads in [1, THREADS] {
-        for way in [Way::Direct, Way::Indirect, Way::Draw, Way::DrawIndirect] {
-            bench(calls, (way, Ways::MAIN), (threads, false));
-        }
-    }
-    for _ in 0..2 {
-        for pressed in [false, true] {
-            bench(calls, (Way::DrawIndirect, Ways::MAIN), (THREADS, pressed));
+        Run::Frames => bench_frames(calls),
+        Run::Each => {
+            for threads in [1, THREADS] {
+                for way in [Way::Direct, Way::Indirect, Way::Draw, Way::DrawIndirect] {
+                    bench(calls, (way, Ways::MAIN), (threads, false));
+                }
+            }
+            for _ in 0..2 {
+                for pressed in [false, true] {
+                    bench(calls, (Way::DrawIndirect, Ways::MAIN), (THREADS, pressed));
+                }
+            }
         }
     }
     release_scene(
@@ -903,7 +1460,7 @@ fn release_scene(
 fn calls_through_title_lists() {
     let _turn = super::host::CARD
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(PoisonError::into_inner);
     if crate::list::thin::THIN.on() {
         println!(
             "calls through title lists: run with RAVANA_THIN=0, so each call is applied on the bench's threads"
@@ -915,7 +1472,7 @@ fn calls_through_title_lists() {
     };
     ravana_watch::place_helper();
     let scene = scene_shaped(host.views().views, true, true);
-    bench_scene(host, &scene, (Shape::Bench, false));
+    bench_scene(host, &scene, (Shape::Bench, Run::Each));
 }
 
 /// The bench of frames shaped as the game's busy streets: dispatches direct
@@ -926,7 +1483,7 @@ fn calls_through_title_lists() {
 fn calls_through_title_lists_game_shaped() {
     let _turn = super::host::CARD
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(PoisonError::into_inner);
     if crate::list::thin::THIN.on() {
         println!(
             "calls through title lists: run with RAVANA_THIN=0, so each call is applied on the bench's threads"
@@ -938,7 +1495,7 @@ fn calls_through_title_lists_game_shaped() {
     };
     ravana_watch::place_helper();
     let scene = game_scene(host.views().views);
-    bench_scene(host, &scene, (Shape::Game, false));
+    bench_scene(host, &scene, (Shape::Game, Run::Each));
 }
 
 /// The game-shaped frames written down for the threads applying list
@@ -950,7 +1507,7 @@ fn calls_through_title_lists_game_shaped() {
 fn calls_written_down_game_shaped() {
     let _turn = super::host::CARD
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(PoisonError::into_inner);
     if !crate::list::thin::THIN.on() {
         println!("calls written down: run with RAVANA_THIN on");
         return;
@@ -960,5 +1517,31 @@ fn calls_written_down_game_shaped() {
     };
     ravana_watch::place_helper();
     let scene = game_scene(host.views().views);
-    bench_scene(host, &scene, (Shape::Game, true));
+    bench_scene(host, &scene, (Shape::Game, Run::Written));
+}
+
+/// Whole game-shaped frames written down while the threads applying list
+/// calls are held, then applied by all of them at once, idle and with the
+/// fast cores crowded, the run's threads placed as the game's are and the
+/// staged region as full as the busy streets keep it: run once for each
+/// `RAVANA_THIN_THREADS` to tell what more threads buy.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release, with RAVANA_THIN on"]
+#[expect(clippy::print_stdout, reason = "a bench tells why it does not run")]
+fn game_frames_through_the_list_threads() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !crate::list::thin::THIN.on() {
+        println!("whole frames: run with RAVANA_THIN on");
+        return;
+    }
+    ravana_watch::plan_placement();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    ravana_watch::place_helper();
+    let scene = game_scene(host.views().views);
+    crowd_region(&scene);
+    bench_scene(host, &scene, (Shape::Game, Run::Frames));
 }
