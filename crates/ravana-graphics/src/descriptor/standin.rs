@@ -265,6 +265,13 @@ pub fn is_blank(handle: usize) -> bool {
             .contains_key(&handle)
 }
 
+/// The missed slots the submissions met since the line last told them,
+/// for the tests.
+#[cfg(test)]
+pub(crate) fn met() -> u64 {
+    SENDS[1].load(Ordering::Relaxed)
+}
+
 /// Counts the blank slots a submission meets as it goes to the GPU. Slots
 /// waiting for a texture copy are counted as misses. Slots of streamed
 /// textures whose first texture is not made yet are counted apart: the
