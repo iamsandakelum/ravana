@@ -219,6 +219,38 @@ fn constants_follow_the_dispatch() {
     assert_eq!(plan::multipliers(None), [1.0, 1.0]);
 }
 
+/// A Series S scene of DLSS Performance on the whole grid, 960x544 at a
+/// 1920x1080 output, runs at its own size throughout: Balanced is the
+/// first mode whose size holds it, as Performance's 960x540 does not, the
+/// motion vectors cover 960x544, the motion scale the game gives for that
+/// size divides to one, the jitter passes as the game gives it, and the
+/// lens takes the scene's aspect, not the mode's own.
+#[test]
+fn a_scene_up_to_a_line_runs_at_its_own_size() {
+    let view = View {
+        jitter: [0.375, -0.125],
+        motion: [960.0, 544.0],
+        render: [960, 544],
+        output: [1920, 1080],
+        near: 0.15,
+        far: 10_000.0,
+        fov_y: 0.9,
+        reset: false,
+        flags: plan::HDR,
+    };
+    let published = |mode: u32| plan::published_size(mode, view.output);
+    assert_eq!(
+        plan::mode_for(view.render, view.output, &published),
+        Some(abi::MODE_BALANCED)
+    );
+    assert_eq!(published(abi::MODE_PERFORMANCE), Some([960, 540]));
+    assert_eq!(view.motion_covers(), [960, 544]);
+    let constants = view.constants([1.0; 2], [1.0; 2]);
+    assert_eq!(constants.offsets[0], [0.375, -0.125]);
+    assert_eq!(constants.offsets[1], [1.0, 1.0]);
+    assert!((constants.planes[3] - 960.0 / 544.0).abs() < 1e-6);
+}
+
 /// Where a point at `depth` metres lands in clip depth through `matrix`.
 fn clip_depth(matrix: &abi::Matrix, depth: f32) -> f32 {
     (depth * matrix[2][2] + matrix[3][2]) / (depth * matrix[2][3] + matrix[3][3])
@@ -660,14 +692,16 @@ fn dlss_child() {
     super::library::shut_down();
 }
 
-/// Every DLSS mode's scene, on the grid as the game is made to draw it at
-/// 2560x1440, 1920x1080 and 3840x2160, lies within what DLSS takes for the
-/// mode Ravana gives it, for the model DLSS picks and for M: no larger than
-/// that mode's own size, which Streamline makes the feature at, and no
-/// smaller than the least it takes.
+/// Every DLSS mode's scene, on the whole grid as the game is made to draw
+/// it at 2560x1440, 1920x1080, 2560x1600 and 3840x2160, lies within what
+/// DLSS takes for the mode Ravana gives it, for the model DLSS picks and
+/// for M: no larger than that mode's own size, which Streamline makes the
+/// feature at, and no smaller than the least it takes. DLSS Performance's
+/// 960x544 at 1920x1080, a line past its own 960x540, goes to Balanced's
+/// feature, which takes it.
 fn takes_every_render_size(dlss: super::library::Dlss) {
-    use ravana_core::graphics::Upscaling;
-    for output in [[2560, 1440], [1920, 1080], [3840, 2160]] {
+    use ravana_core::graphics::{DlssMode, Grid, Upscaling};
+    for output in [[2560, 1440], [1920, 1080], [2560, 1600], [3840, 2160]] {
         for model in [0, 13] {
             let answer = |mode: u32| {
                 let options = DlssOptions::at(mode, output, model);
@@ -680,7 +714,7 @@ fn takes_every_render_size(dlss: super::library::Dlss) {
                 .filter(|setting| matches!(setting, Upscaling::Dlss(_)));
             for setting in modes {
                 let (width, height) = setting
-                    .render_size_on((output[0], output[1]), true)
+                    .render_size_on((output[0], output[1]), Grid::All)
                     .unwrap();
                 let render = [width, height];
                 let chosen = plan::mode_for(render, output, &|tried| {
@@ -694,6 +728,15 @@ fn takes_every_render_size(dlss: super::library::Dlss) {
                     sizes.least,
                     plan::mode_name(chosen)
                 );
+                assert!(
+                    render[0] <= sizes.best[0] && render[1] <= sizes.best[1],
+                    "{setting} at {output:?} draws {render:?}, past {}'s own {:?}",
+                    plan::mode_name(chosen),
+                    sizes.best
+                );
+                if setting == Upscaling::Dlss(DlssMode::Performance) && output == [1920, 1080] {
+                    assert_eq!((render, chosen), ([960, 544], abi::MODE_BALANCED));
+                }
             }
         }
     }
