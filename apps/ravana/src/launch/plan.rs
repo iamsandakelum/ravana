@@ -635,7 +635,9 @@ const fn rays(screen: &Screen) -> &'static str {
     match screen.config.graphics.ray_tracing {
         RayTracing::Off => "the game's light is drawn without rays",
         RayTracing::Software => "the game's rays run on the shader cores, slowly",
-        RayTracing::Hardware => "the game's rays run on the RT cores with DXR hardware acceleration",
+        RayTracing::Hardware => {
+            "the game's rays run on the RT cores with DXR hardware acceleration"
+        }
     }
 }
 

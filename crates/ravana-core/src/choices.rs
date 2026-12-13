@@ -1142,7 +1142,10 @@ pub fn value(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
             ),
             RayTracing::Hardware => Shown::parts(
                 "DXR hardware acceleration",
-                &["on the RT cores", "the game's light, shadows and reflections"],
+                &[
+                    "on the RT cores",
+                    "the game's light, shadows and reflections",
+                ],
                 "RT cores",
             ),
         },
