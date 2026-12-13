@@ -60,6 +60,13 @@ const AGAINST: &str = "a loop a lane outside its masks cannot leave by them";
 /// their own is refused.
 const PAIRS_ANSWER: &str = "a branch left out the group answers where console waves meet apart";
 
+/// Why a mark is refused while the skips are kept: a console wave with no
+/// lane left at it would go round the loops of its region by their own
+/// tests, as its group answers together and another console wave of the
+/// group has a lane.
+const WALKS_LOOPS: &str =
+    "a branch left out whose loops a wave with no lane left walks with its group";
+
 /// The lanes of a host wave, a step of the group's dwords.
 const HOST: u32 = 32;
 
@@ -593,7 +600,9 @@ impl Attempt<'_> {
     /// # Errors
     ///
     /// Refuses a way against the lane's own mask bit that is not taken
-    /// alone at an early-out, and what [`Attempt::gone`] refuses.
+    /// alone at an early-out; while the skips are kept, a way a wave with
+    /// no lane left would not take, as the whole group answers for it; and
+    /// what [`Attempt::gone`] refuses.
     pub(super) fn way_out(
         &mut self,
         from: usize,
@@ -617,6 +626,9 @@ impl Attempt<'_> {
         if gone.ended && !alone {
             return Ok(condition);
         }
+        if self.modes.skips_kept && !alone && self.answered_by_group(index) {
+            return Err(WALKS_LOOPS);
+        }
         if way.against && !(alone && self.marks.left[index].ends) {
             return Err(AGAINST);
         }
@@ -627,6 +639,16 @@ impl Attempt<'_> {
             let stay = self.not(out);
             self.binary(Binary::And, condition, stay)
         })
+    }
+
+    /// Whether the mark of index `index` is answered for every console wave
+    /// of a group of several together: its region holds a meeting and its
+    /// console waves do not each answer for themselves.
+    fn answered_by_group(&self, index: usize) -> bool {
+        let site = self.marks.left[index].block;
+        self.group_threads() > CONSOLE
+            && self.marks.marked.ask.contains(&site)
+            && !self.marks.marked.wavewise.contains(&site)
     }
 
     /// Whether a lane that was out of EXEC at the mark of index `index`

@@ -258,8 +258,10 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
 /// with scalars followed tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`, the
 /// exact forms in place of an inexact first emission unless
 /// `RAVANA_EXACT_FIRST` is `0`, lane pairs unless `RAVANA_LANE_PAIRS` is
-/// `0`, more lane pairs unless `RAVANA_LANE_PAIRS_MORE` is `0`, and the
-/// water's volumetrics widened first unless `RAVANA_WATER_WIDE` is `0`.
+/// `0`, more lane pairs unless `RAVANA_LANE_PAIRS_MORE` is `0`, the
+/// water's volumetrics widened first unless `RAVANA_WATER_WIDE` is `0`,
+/// and the branches every stripped form leaves out kept unless
+/// `RAVANA_SKIPS_KEPT` is `0`.
 pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches {
     LadderSwitches {
         local: WaveLocal::parse(read("RAVANA_WAVE_LOCAL").as_deref()),
@@ -271,6 +273,7 @@ pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches 
         lane_pairs: read("RAVANA_LANE_PAIRS").as_deref() != Some("0"),
         more_pairs: read("RAVANA_LANE_PAIRS_MORE").as_deref() != Some("0"),
         water_first: read("RAVANA_WATER_WIDE").as_deref() != Some("0"),
+        skips_kept: read("RAVANA_SKIPS_KEPT").as_deref() != Some("0"),
     }
 }
 
@@ -383,20 +386,28 @@ pub enum WaveWide {
     Never,
     /// Only programs reading a lane mask as data.
     MaskOnly,
+    /// Every program in console waves of 64 on a host of 32 that is stuck
+    /// or inexact as built is widened as built before any other form, each
+    /// branch its console wave takes with no lane left taken by the whole
+    /// wave: the console's own branches, to hold other forms to; else the
+    /// default order.
+    Whole,
 }
 
 impl WaveWide {
     /// The setting `text` makes: unset or `ruled` the default order,
     /// `scenes` the earlier one with the scene kernels and the exact
-    /// widenings, `kernels` that with the scene kernels alone, `1` every
-    /// program, `0` none, and anything else only programs reading a lane
-    /// mask as data.
+    /// widenings, `kernels` that with the scene kernels alone, `whole` every
+    /// program stuck or inexact widened as built first, `1` every program,
+    /// `0` none, and anything else only programs reading a lane mask as
+    /// data.
     pub fn parse(text: Option<&str>) -> Self {
         match text {
             Some("1") => Self::Every,
             None | Some("ruled") => Self::Ruled,
             Some("scenes") => Self::Scenes,
             Some("kernels") => Self::Kernels,
+            Some("whole") => Self::Whole,
             Some("0") => Self::Never,
             Some(_) => Self::MaskOnly,
         }
@@ -513,6 +524,12 @@ pub struct LadderSwitches {
     /// Whether the water's transmission volumetrics are widened as built
     /// before any other form, their skips taken by the whole console wave.
     pub water_first: bool,
+    /// Whether every program's stripped forms keep the branches they leave
+    /// out as marks, whatever the spec's forms say, and widening starts
+    /// from the program as built, its skips taken by the whole console
+    /// wave: no console wave with no lane left runs what its console code
+    /// skips.
+    pub skips_kept: bool,
 }
 
 impl Default for LadderSwitches {
@@ -527,6 +544,7 @@ impl Default for LadderSwitches {
             lane_pairs: true,
             more_pairs: true,
             water_first: true,
+            skips_kept: true,
         }
     }
 }
@@ -765,6 +783,7 @@ mod tests {
             lane_pairs: false,
             more_pairs: false,
             water_first: false,
+            skips_kept: false,
         };
         assert_eq!(set, expected);
         let other = ladder_switches(|_| Some(String::from("1")));
@@ -774,6 +793,7 @@ mod tests {
         assert!(other.lane_pairs);
         assert!(other.more_pairs);
         assert!(other.water_first);
+        assert!(other.skips_kept);
     }
 
     /// The spec's forms: the marks alone unset; none at `0`, `none` or for
@@ -850,6 +870,18 @@ mod tests {
         assert!(off.deep_skips);
     }
 
+    /// The skips are kept unless `RAVANA_SKIPS_KEPT` is `0`, apart from
+    /// the spec's forms.
+    #[test]
+    fn skips_are_kept_unless_switched_off() {
+        assert!(LadderSwitches::default().skips_kept);
+        assert!(ladder_switches(|_| None).skips_kept);
+        let off = ladder_switches(|name| (name == "RAVANA_SKIPS_KEPT").then(|| String::from("0")));
+        assert!(!off.skips_kept);
+        assert_eq!(off.forms, WaveForms::DEFAULT);
+        assert!(off.water_first);
+    }
+
     /// The host float forms: NVIDIA's all four exact bits by default, masked
     /// to them, none at 0; RDNA's 15 by default, masked to 15.
     #[test]
@@ -897,6 +929,7 @@ mod tests {
         assert_eq!(WaveWide::parse(Some("1")), WaveWide::Every);
         assert_eq!(WaveWide::parse(Some("scenes")), WaveWide::Scenes);
         assert_eq!(WaveWide::parse(Some("kernels")), WaveWide::Kernels);
+        assert_eq!(WaveWide::parse(Some("whole")), WaveWide::Whole);
         assert_eq!(WaveWide::parse(Some("0")), WaveWide::Never);
         assert_eq!(WaveWide::parse(Some("yes")), WaveWide::MaskOnly);
         assert_eq!(LoopsWave::parse(None), LoopsWave::Halves);

@@ -1,5 +1,5 @@
 //! `ravana-bench compare <game folder> [--first <n>] [--only <hashes>]
-//! [--named <words>] [--save <folder>] [<switch>=<value>...]`: the corpus
+//! [--named <words>] [--save <folder>] [--cut-offs] [<switch>=<value>...]`: the corpus
 //! compared on the card. Every compute program of the game's shader archive
 //! is translated two ways, as today and with the named switches, and run on
 //! the card on the same made-up inputs: a view heap of buffers and textures
@@ -29,7 +29,10 @@
 //! numbers in decimal or after `0x`, where its made-up dwords would be, in
 //! every program run that reads the table; with `--stride
 //! t<table>+<byte>=<bytes>` that view's elements are that many bytes apart
-//! where the program indexes it. Each program's
+//! where the program indexes it. With `--cut-offs`, both forms report their
+//! events in a view of their own, compared with the rest, and the programs
+//! whose lanes a form cut off at a loop's limit are counted and named for
+//! each form. Each program's
 //! outcome is told on the error stream as it comes. A container the archive
 //! holds more than once is run once.
 
@@ -49,7 +52,9 @@ use ravana_d3d::probe::Vendor;
 use ravana_programs::archive::{self, Record};
 use ravana_programs::container::{Container, Tag};
 use ravana_programs::dxil::container::Kind;
-use ravana_programs::emit::binding::{DIRECTORY_SLOT, FAULTS_SLOT, HostWord, WordKind};
+use ravana_programs::emit::binding::{
+    CUT_OFF, DIRECTORY_SLOT, EVENT_BYTES, FAULTS_SLOT, HostWord, WordKind,
+};
 use ravana_programs::emit::switches::{ladder_switches, lower_switches};
 use ravana_programs::emit::translate::{HostProgram, Options, translate};
 use ravana_programs::lower::options::HostFacts;
@@ -57,10 +62,16 @@ use ravana_programs::lower::reads::{Reads, collected};
 use ravana_programs::native::{self, Stage};
 
 use crate::lowering::card_options;
-use views::{NULL_SLOT, Poke, Stride, Views, Written, made, makes, placed, ran, unran};
+use views::{
+    EVENTS_VIEW, NULL_SLOT, Poke, Stride, Views, Written, made, makes, placed, ran, unran,
+};
 
 /// The game's shader archive, in its folder.
 const ARCHIVE: &str = "shaders.rpf";
+
+/// Whether the forms report their events and runs bind the view they land
+/// in, as `--cut-offs` asks.
+static CUT_OFFS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The translations held ahead of the card's runs.
 const AHEAD: usize = 64;
@@ -98,6 +109,8 @@ struct Asked {
     pokes: Vec<Poke>,
     /// The strides given made-up views in place of the made-up ones.
     strides: Vec<Stride>,
+    /// Whether both forms report the lanes they cut off at a loop's limit.
+    cut_offs: bool,
 }
 
 impl Asked {
@@ -161,6 +174,27 @@ struct Tally {
     uneven: Vec<(String, String)>,
     /// Programs the card lost, with the card made again.
     lost: Vec<(String, String)>,
+    /// Programs whose lanes today's form cut off at a loop's limit, with
+    /// how many, by short hash and name.
+    cut_today: Vec<(String, String, u32)>,
+    /// The same for the switched form.
+    cut_switched: Vec<(String, String, u32)>,
+}
+
+impl Tally {
+    /// Notes the lanes today's form and the switched one of `pair` cut off
+    /// at a loop's limit, `cut`, where either did, telling it as it comes.
+    fn cut_off(&mut self, pair: &Pair, cut: [u32; 2]) {
+        for (lanes, list, form) in [
+            (cut[0], &mut self.cut_today, "today's"),
+            (cut[1], &mut self.cut_switched, "the switched"),
+        ] {
+            if lanes > 0 {
+                eprintln!("    {form} form cut off {lanes} lanes at a loop's limit");
+                list.push((pair.short.clone(), pair.name.clone(), lanes));
+            }
+        }
+    }
 }
 
 /// Compares the corpus of the archive in `game_dir` on the card, today's
@@ -171,20 +205,21 @@ struct Tally {
 /// Returns why the arguments, the archive or the card cannot be had.
 pub(crate) fn run(game_dir: &Path, args: &[String]) -> Result<()> {
     let asked = asked(args)?;
+    CUT_OFFS.store(asked.cut_offs, Ordering::Relaxed);
     let path = game_dir.join(ARCHIVE);
     let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let records: Vec<Record<'_>> = archive::records(&data).collect();
     let next = AtomicUsize::new(0);
     let seen = Mutex::new(BTreeSet::new());
     let (send, receive) = sync_channel::<Found>(AHEAD);
-    let workers = std::thread::available_parallelism().map_or(4, usize::from);
+    let workers = crate::corpus::workers();
     let tally = std::thread::scope(|scope| {
         for _ in 0..workers {
             let send = send.clone();
             let (records, next, asked, seen) = (&records, &next, &asked, &seen);
             scope.spawn(move || {
-                let today = options(|_| None);
-                let switched = options(|name| asked.settings.get(name).cloned());
+                let today = options(|_| None, asked.cut_offs);
+                let switched = options(|name| asked.settings.get(name).cloned(), asked.cut_offs);
                 while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Ok(container) = record.unpack() else {
                         continue;
@@ -241,6 +276,7 @@ fn asked(args: &[String]) -> Result<Asked> {
         settings: BTreeMap::new(),
         pokes: Vec::new(),
         strides: Vec::new(),
+        cut_offs: false,
     };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -274,6 +310,7 @@ fn asked(args: &[String]) -> Result<Asked> {
                     asked.strides.push(stride(spec.trim())?);
                 }
             }
+            "--cut-offs" => asked.cut_offs = true,
             "--only" => {
                 let hashes = args.next().context("--only takes short hashes")?;
                 asked.only = Some(
@@ -355,14 +392,16 @@ fn number(text: &str) -> Result<u32> {
 }
 
 /// What the translation is told for the check: this machine's card, its
-/// view indices past the made-up heap sent to its view of nothing, and the
-/// switches `read` gives by name.
-fn options(read: impl Fn(&str) -> Option<String> + Copy) -> Options {
+/// view indices past the made-up heap sent to its view of nothing, its
+/// events reported where `cut_offs`, and the switches `read` gives by
+/// name.
+fn options(read: impl Fn(&str) -> Option<String> + Copy, cut_offs: bool) -> Options {
     let card = card_options();
     Options {
         host: HostFacts {
             null_slot: NULL_SLOT,
             raw_twins: 0,
+            events: cut_offs,
             ..card.host
         },
         switches: lower_switches(read),
@@ -469,11 +508,16 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
             saved(folder, &pair)?;
         }
         let began = Instant::now();
-        let mut outcome = compared(&mut gpu, &pair, &views);
-        if outcome.is_err() {
+        let mut ran_both = compared(&mut gpu, &pair, &views);
+        if ran_both.is_err() {
             gpu = again(gpu, vendor)?;
-            outcome = compared(&mut gpu, &pair, &views);
+            ran_both = compared(&mut gpu, &pair, &views);
         }
+        let (outcome, cut) = match ran_both {
+            Ok((outcome, cut)) => (Ok(outcome), cut),
+            Err(error) => (Err(error), [0; 2]),
+        };
+        tally.cut_off(&pair, cut);
         let told = match &outcome {
             Ok(Outcome::Equal) => String::from("equal"),
             Ok(Outcome::Untouched) => String::from("equal, every view it writes as it was made"),
@@ -683,26 +727,71 @@ enum Outcome {
 /// # Errors
 ///
 /// Returns the card's error, the card then lost.
-fn compared(gpu: &mut Gpu, pair: &Pair, views: &Views) -> ravana_d3d::D3dResult<Outcome> {
+fn compared(
+    gpu: &mut Gpu,
+    pair: &Pair,
+    views: &Views,
+) -> ravana_d3d::D3dResult<(Outcome, [u32; 2])> {
     let Some(today) = made(gpu, &pair.today.0)? else {
-        return Ok(Outcome::Left("today's form is not taken by the card"));
+        return Ok((
+            Outcome::Left("today's form is not taken by the card"),
+            [0; 2],
+        ));
     };
     let switched = if pair.same() {
         None
     } else {
         let Some(switched) = made(gpu, &pair.switched.0)? else {
-            return Ok(Outcome::Left("the switched form is not taken by the card"));
+            return Ok((
+                Outcome::Left("the switched form is not taken by the card"),
+                [0; 2],
+            ));
         };
         Some(switched)
     };
     let first = ran(gpu, &today, views)?;
-    let second = ran(gpu, &today, views)?;
+    let other = ran(gpu, switched.as_ref().unwrap_or(&today), views)?;
+    let cut = [cut_off(&first), cut_off(&other)];
+    let outcome = compared_runs(gpu, (&today, switched.as_ref()), views, (first, other))?;
+    Ok((outcome, cut))
+}
+
+/// The lanes a run cut off at a loop's limit, as its events view counts
+/// them; 0 where the run reports no events.
+fn cut_off(written: &[Written]) -> u32 {
+    written
+        .iter()
+        .filter(|view| view.view == EVENTS_VIEW)
+        .flat_map(|view| {
+            view.bytes
+                .as_chunks::<{ EVENT_BYTES as usize }>()
+                .0
+                .iter()
+                .filter_map(|event| event.get(CUT_OFF as usize..CUT_OFF as usize + 4))
+                .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+        })
+        .fold(0, u32::saturating_add)
+}
+
+/// The rest of [`compared`] once today's form left `first` and the
+/// switched one, `made.1`, or today's again where the forms are one
+/// program, left `other`.
+///
+/// # Errors
+///
+/// Returns the card's error, the card then lost.
+fn compared_runs(
+    gpu: &mut Gpu,
+    (today, switched): (&views::Made<'_>, Option<&views::Made<'_>>),
+    views: &Views,
+    (first, other): (Vec<Written>, Vec<Written>),
+) -> ravana_d3d::D3dResult<Outcome> {
+    let second = ran(gpu, today, views)?;
     if second != first {
         return Ok(Outcome::Uneven(differences(&first, &second)));
     }
-    let other = ran(gpu, switched.as_ref().unwrap_or(&today), views)?;
     if other == first {
-        let untouched = unran(gpu, &today, views)? == first;
+        let untouched = unran(gpu, today, views)? == first;
         return Ok(if untouched {
             Outcome::Untouched
         } else {
@@ -713,7 +802,7 @@ fn compared(gpu: &mut Gpu, pair: &Pair, views: &Views) -> ravana_d3d::D3dResult<
         return Ok(Outcome::Uneven(differences(&first, &other)));
     }
     for _ in 0..AGAIN {
-        let again = ran(gpu, &today, views)?;
+        let again = ran(gpu, today, views)?;
         if again != first {
             return Ok(Outcome::Uneven(differences(&first, &again)));
         }
@@ -805,6 +894,20 @@ fn report(tally: &Tally, named: &[String]) -> String {
     );
     for (why, count) in &tally.left {
         let _ = writeln!(out, "  left out {count}: {why}");
+    }
+    for (form, list) in [
+        ("today's form", &tally.cut_today),
+        ("the switched form", &tally.cut_switched),
+    ] {
+        let lanes: u64 = list.iter().map(|&(_, _, cut)| u64::from(cut)).sum();
+        let _ = writeln!(
+            out,
+            "  {form} cut lanes off at a loop's limit in {} programs, {lanes} lanes",
+            list.len()
+        );
+        for (short, name, cut) in list.iter().take(NAMED) {
+            let _ = writeln!(out, "    {short} {name}: {cut} lanes");
+        }
     }
     for (outcome, list) in [
         ("equal with every view written as made", &tally.untouched),

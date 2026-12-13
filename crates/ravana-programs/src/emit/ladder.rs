@@ -366,9 +366,10 @@ impl Ladder<'_> {
     }
 
     /// Whether the program's stripped forms keep the branches they leave
-    /// out as marks: with the switch's marks, for the programs ruled so.
+    /// out as marks: every program's while the skips are kept, else with
+    /// the switch's marks, the programs ruled so.
     fn marked(&self) -> bool {
-        self.options.ladder.forms.marks && marked(self.key)
+        self.options.ladder.skips_kept || (self.options.ladder.forms.marks && marked(self.key))
     }
 
     /// `program` without its early-outs, marked where the program's
@@ -391,12 +392,48 @@ impl Ladder<'_> {
         }
     }
 
-    /// The program widening starts from: the deepest stripped form `forms`
-    /// holds, else `prepared`'s program; for a program whose stripped forms
-    /// keep marks, the deepest stripped form without them, as their answers
-    /// could not be given where a widened group's console waves meet each
-    /// on its own.
+    /// Whether, while the skips are kept and the program's stripped forms
+    /// keep marks that do not lower, one of the forms the ladder took
+    /// before, without its early-outs or its skips and no mark kept, would
+    /// have lowered usable, and exact where `exact`: such a program is
+    /// widened as built rather than taken in an approximate form, as before
+    /// it was exact.
+    fn stripped_was_exact(&self, prepared: &Prepared, exact: bool) -> bool {
+        if !self.options.ladder.skips_kept || !self.halves() {
+            return false;
+        }
+        let program = &prepared.program;
+        let deep = self
+            .options
+            .ladder
+            .deep_skips
+            .then(|| without_skips(program, true).0)
+            .flatten();
+        [
+            without_early_outs(program),
+            without_skips(program, false).0,
+            deep,
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|form| self.readied(Some(form)))
+        .any(|form| {
+            let emitted = self.emit(&form, self.modes);
+            emitted.usable(self.options.host.widest_wave) && (!exact || emitted.exact())
+        })
+    }
+
+    /// The program widening starts from: while the skips are kept, the
+    /// program as built, each branch its console wave takes with no lane
+    /// left then taken by the whole wave; else the deepest stripped form
+    /// `forms` holds, else `prepared`'s program; for a program whose
+    /// stripped forms keep marks, the deepest stripped form without them,
+    /// as their answers could not be given where a widened group's console
+    /// waves meet each on its own.
     fn widening_base<'p>(&self, prepared: &'p Prepared, forms: &'p Forms) -> Cow<'p, Program> {
+        if self.options.ladder.skips_kept {
+            return Cow::Borrowed(&prepared.program);
+        }
         if self.marked() {
             let program = &prepared.program;
             let deep = self
@@ -545,22 +582,45 @@ impl Ladder<'_> {
         } else {
             Rung::Plain
         };
-        let mut found = None;
-        if first.stuck() && self.native.stage == Stage::Cs && self.halves() {
-            found = self.climb(prepared, &first);
-        } else if self.native.stage == Stage::Cs
-            && self.halves()
-            && self.options.ladder.exact_first
-            && first.usable(self.options.host.widest_wave)
-            && !first.exact()
-        {
-            found = self.exact_instead(prepared);
-        }
+        let found = self.whole(prepared, &first).or_else(|| {
+            if first.stuck() && self.native.stage == Stage::Cs && self.halves() {
+                self.climb(prepared, &first)
+            } else if self.native.stage == Stage::Cs
+                && self.halves()
+                && self.options.ladder.exact_first
+                && first.usable(self.options.host.widest_wave)
+                && !first.exact()
+            {
+                self.exact_instead(prepared)
+            } else {
+                None
+            }
+        });
         let (result, rung) = match found {
             Some((emitted, rung)) => (emitted.outcome, rung),
             None => self.mask_widened(prepared, first.outcome, rung),
         };
         self.sized(prepared, result, rung)
+    }
+
+    /// With `RAVANA_WAVE_WIDE=whole`, a compute program in console waves
+    /// of 64 on a host of 32 whose first emission `first` is stuck or
+    /// inexact, widened as built where that lowers usable: every branch
+    /// its console wave takes with no lane left taken by the whole wave.
+    /// None otherwise.
+    fn whole(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
+        let settled = !first.stuck() && first.exact();
+        if self.options.ladder.wide != WaveWide::Whole
+            || self.native.stage != Stage::Cs
+            || !self.halves()
+            || settled
+        {
+            return None;
+        }
+        let widened = self.widen(&prepared.program, false, true);
+        widened
+            .usable(self.options.host.widest_wave)
+            .then_some((widened, Rung::Widened))
     }
 
     /// The pass's `result` from `rung` over `prepared` with its wave size
@@ -676,8 +736,11 @@ impl Ladder<'_> {
     /// forms without its early-outs, without its skips and, where the
     /// allocation idiom holds, in local waves that lowers exact: a block the
     /// first emission reads a first lane in where not every lane runs may be
-    /// one every lane runs in another form, where the halves exchange. None
-    /// where none is exact.
+    /// one every lane runs in another form, where the halves exchange; then,
+    /// where only a stripped form keeping no mark lowered exact before the
+    /// skips were kept, the program widened as built, else that form with
+    /// its marks kept as [`Ladder::marks_walked`] gives it. None where none
+    /// is exact.
     fn exact_instead(&self, prepared: &Prepared) -> Option<(Emitted, Rung)> {
         let widest = self.options.host.widest_wave;
         let exact = |emitted: Emitted, rung: Rung| {
@@ -692,10 +755,53 @@ impl Ladder<'_> {
                 return Some(found);
             }
         }
-        if self.options.ladder.local == WaveLocal::Off || !self.idiom_holds(prepared) {
+        if self.options.ladder.local != WaveLocal::Off
+            && self.idiom_holds(prepared)
+            && let Some(found) = exact(self.emit(prepared, self.local_modes()), Rung::LocalExact)
+        {
+            return Some(found);
+        }
+        if !self.stripped_was_exact(prepared, true) {
             return None;
         }
-        exact(self.emit(prepared, self.local_modes()), Rung::LocalExact)
+        exact(self.widen(&prepared.program, false, true), Rung::Widened)
+            .or_else(|| self.marks_walked(prepared, true))
+    }
+
+    /// While the skips are kept, the first of the program's stripped forms
+    /// keeping marks, without its early-outs, without its skips and without
+    /// them, scalars followed, that lowers usable, and exact where `exact`,
+    /// with the marks a whole group answers allowed though a console wave
+    /// with no lane left walks their loops while another wave has a lane:
+    /// for a program with no other exact form, as every wave walked them in
+    /// the forms of before. None otherwise.
+    fn marks_walked(&self, prepared: &Prepared, exact: bool) -> Option<(Emitted, Rung)> {
+        if !self.options.ladder.skips_kept {
+            return None;
+        }
+        let modes = LowerModes {
+            skips_kept: false,
+            ..self.modes
+        };
+        let program = &prepared.program;
+        let deep = self
+            .options
+            .ladder
+            .deep_skips
+            .then(|| self.stripped_skips(program, true))
+            .flatten();
+        [
+            (self.stripped_early_outs(program), Rung::EarlyOuts),
+            (self.stripped_skips(program, false), Rung::Skips),
+            (deep, Rung::DeepSkips),
+        ]
+        .into_iter()
+        .filter_map(|(form, rung)| self.readied(form).map(|form| (form, rung)))
+        .find_map(|(form, rung)| {
+            let emitted = self.emit(&form, modes);
+            (emitted.usable(self.options.host.widest_wave) && (!exact || emitted.exact()))
+                .then_some((emitted, rung))
+        })
     }
 
     /// The rungs of the wave64 part of the ladder over `prepared`, its
@@ -710,7 +816,7 @@ impl Ladder<'_> {
                 return Some((paired, Rung::LanePairs));
             }
         }
-        if self.options.ladder.wide == WaveWide::Ruled {
+        if matches!(self.options.ladder.wide, WaveWide::Ruled | WaveWide::Whole) {
             self.climb_ruled(prepared, first)
         } else {
             self.climb_earlier(prepared, first)
@@ -795,8 +901,9 @@ impl Ladder<'_> {
         if found.is_some() {
             return found;
         }
-        if rule == Some(Ruled::AfterExact)
+        if (rule == Some(Ruled::AfterExact) || self.stripped_was_exact(prepared, false))
             && let Some(found) = usable(self.widen(&prepared.program, false, true), Rung::Widened)
+                .or_else(|| self.marks_walked(prepared, false))
         {
             return Some(found);
         }
@@ -842,7 +949,7 @@ impl Ladder<'_> {
             && match ladder.wide {
                 WaveWide::Scenes | WaveWide::Kernels => self.scene_kernel(),
                 WaveWide::Every => true,
-                WaveWide::Never | WaveWide::MaskOnly | WaveWide::Ruled => false,
+                WaveWide::Never | WaveWide::MaskOnly | WaveWide::Ruled | WaveWide::Whole => false,
             };
         let driver_loop = !taken_out
             && matches!(ladder.wide, WaveWide::Scenes | WaveWide::Kernels)
@@ -997,7 +1104,7 @@ impl Ladder<'_> {
     fn whole_wave(&self) -> bool {
         let listed = match self.options.ladder.wide {
             WaveWide::Never => false,
-            WaveWide::Ruled => self.rule() == Some(Ruled::WaveFirst),
+            WaveWide::Ruled | WaveWide::Whole => self.rule() == Some(Ruled::WaveFirst),
             _ => WHOLE_WAVE.contains(&self.digest),
         };
         listed && !self.taken_out()
@@ -1023,7 +1130,9 @@ impl Ladder<'_> {
     /// inactive lanes in a block not every lane runs: one ruled so, unless
     /// `RAVANA_WAVE_WIDE_SKIP` takes it out.
     fn fetch_ruled(&self) -> bool {
-        self.options.ladder.wide == WaveWide::Ruled && fetch_widened(self.key) && !self.taken_out()
+        matches!(self.options.ladder.wide, WaveWide::Ruled | WaveWide::Whole)
+            && fetch_widened(self.key)
+            && !self.taken_out()
     }
 
     /// Whether the program is a scene kernel, which the ladder widens when

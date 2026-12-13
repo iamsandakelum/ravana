@@ -44,6 +44,10 @@ use ravana_programs::trace::{self, Trace};
 /// The game's shader archive, in its folder.
 const ARCHIVE: &str = "shaders.rpf";
 
+/// The switch naming how many threads read the corpus, all of the
+/// machine's where unset.
+const WORKERS: &str = "RAVANA_BENCH_WORKERS";
+
 /// The stages a container's program is translated from, the first of them
 /// in the order its part lists them.
 const TRANSLATED: [Stage; 4] = [Stage::Vs, Stage::Ps, Stage::Ms, Stage::Cs];
@@ -399,6 +403,16 @@ impl Held {
     }
 }
 
+/// The threads the corpus is read and translated on: as many as
+/// `RAVANA_BENCH_WORKERS` gives, else all of the machine's.
+pub(crate) fn workers() -> usize {
+    std::env::var(WORKERS)
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .filter(|&count| count > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, usize::from))
+}
+
 /// Reads the corpus of the game in `game_dir` and prints its totals, the
 /// reference's cache in `reference` among them when one is named; with
 /// `exact`, lists the programs the exact forms work follows in that
@@ -417,7 +431,7 @@ pub(crate) fn run(game_dir: &Path, reference: Option<&Path>, exact: Option<&Path
     let wanted = exact.map(|_| Wanted::of(&data));
     let next = AtomicUsize::new(0);
     let seen = Mutex::new(HashSet::new());
-    let workers = std::thread::available_parallelism().map_or(4, usize::from);
+    let workers = workers();
     let mut tally = Tally::default();
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
@@ -447,9 +461,10 @@ pub(crate) fn run(game_dir: &Path, reference: Option<&Path>, exact: Option<&Path
     Ok(())
 }
 
-/// Writes to `file` each program's own digest by its short hash, a line
-/// each in order of the short hashes: the corpus's programs, then the
-/// structure builder's, each line naming which.
+/// Writes to `file` each program's own digest by its short hash, with its
+/// size in bytes and the rung of the ladder that gave it, a line each in
+/// order of the short hashes: the corpus's programs, then the structure
+/// builder's, each line naming which.
 ///
 /// # Errors
 ///
@@ -459,8 +474,8 @@ fn write_digests(file: &Path, corpus: &Lowered, builder: &Lowered) -> Result<()>
     for (side, lowered) in [("corpus", corpus), ("builder", builder)] {
         let mut digests = lowered.digests.clone();
         digests.sort();
-        for (short, digest) in digests {
-            let _ = writeln!(text, "{side} {short} {digest}");
+        for (short, digest, size, rung) in digests {
+            let _ = writeln!(text, "{side} {short} {digest} {size} {rung}");
         }
     }
     std::fs::write(file, text).with_context(|| format!("writing {}", file.display()))

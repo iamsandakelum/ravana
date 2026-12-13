@@ -154,8 +154,9 @@ pub(crate) struct Lowered {
     /// What the exact forms work follows, when asked for.
     pub(crate) exact: Found,
     /// Each lowered program's short hash and its own digest, as the fold
-    /// takes it, in hex, where `RAVANA_BENCH_DIGESTS` asks for them.
-    pub(crate) digests: Vec<(String, String)>,
+    /// takes it, in hex, with its size in bytes and the rung that gave it,
+    /// where `RAVANA_BENCH_DIGESTS` asks for them.
+    pub(crate) digests: Vec<(String, String, usize, &'static str)>,
 }
 
 impl Lowered {
@@ -252,7 +253,12 @@ impl Lowered {
         }
         if std::env::var_os(DIGESTS).is_some() {
             let short = blake3::hash(data).to_hex()[..16].to_string();
-            self.digests.push((short, own.to_hex()[..32].to_string()));
+            self.digests.push((
+                short,
+                own.to_hex()[..32].to_string(),
+                container.len(),
+                rung.map_or("none", Rung::name),
+            ));
         }
         let mut capped = false;
         match sign_dxil(container) {
