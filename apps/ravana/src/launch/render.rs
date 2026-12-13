@@ -2242,7 +2242,7 @@ mod tests {
 │   DLSS model          auto · M                     │   the game's own             as the console                  │
 │   sharpening          auto · off · as the console  │   DLAA                       2560x1600 · every pixel         │
 │   frame generation    off                          │   DLSS Quality               1696x1056 · 44% of the pixels   │
-│   ray tracing         off · no rays                │   DLSS Balanced              1472x928 · 33% of the pixels    │
+│   ray tracing         off · lighting approximated  │   DLSS Balanced              1472x928 · 33% of the pixels    │
 │   frame rate          30 a second · as the console │   DLSS Performance           1280x800 · 25% of the pixels    │
 │   display             fullscreen                   │   DLSS Ultra Performance     853x533 · 11% of the pixels     │
 │   monitor             NE160QDM-NZC                 │   AMD FSR Native AA          2560x1600 · every pixel         │
@@ -2273,7 +2273,7 @@ mod tests {
 │   DLSS model          auto · M                     │   the game's own                       │
 │   sharpening          auto · off · as the console  │   DLAA                       2560x1600 │
 │   frame generation    off                          │   DLSS Quality               1696x1056 │
-│   ray tracing         off · no rays                │   DLSS Balanced              1472x928  │
+│   ray tracing         off · lighting approximated  │   DLSS Balanced              1472x928  │
 │   frame rate          30 a second · as the console │   DLSS Performance           1280x800  │
 │   display             fullscreen                   │   DLSS Ultra Performance     853x533   │
 │   monitor             NE160QDM-NZC                 │   AMD FSR Native AA          2560x1600 │

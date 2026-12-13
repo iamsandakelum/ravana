@@ -15,8 +15,10 @@
 //! naming a bottom level whose range's slot among the stamps does not hold
 //! the stamp the book gave it names none too, as the card has not built
 //! that structure yet in its order, and is counted apart, named before
-//! built (`stamps`). The same pass writes the top level's instance array
-//! in the pool. A top level built so holds every bottom level the table
+//! built (`stamps`), and marks each bottom level it finds, built or not,
+//! with the frame it was recorded at, in its range's slot (`stamps`), so
+//! the bottom levels no top level named lately are known (`evict`). The
+//! same pass writes the top level's instance array in the pool. A top level built so holds every bottom level the table
 //! names and their copies, as any of them may be named, and so do its
 //! range and its array while it is what the card finds built there last
 //! (`Named`). What a table holds
@@ -417,9 +419,10 @@ pub(super) struct Making {
     pub(super) array: Option<u64>,
 }
 
-/// Records on `list` of `host` the passes `making`, which read `table`;
-/// one of no instances only writes its array's count, and one of no
-/// instances and no array is passed over.
+/// Records on `list` of `host` the passes `making`, which read `table`,
+/// marking the bottom levels they find with the frame now where the slots
+/// can be had; one of no instances only writes its array's count, and one
+/// of no instances and no array is passed over.
 pub(super) fn record(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
@@ -433,7 +436,9 @@ pub(super) fn record(
     unsafe { list.SetPipelineState(&pass.pipeline) };
     unsafe { list.SetComputeRootShaderResourceView(2, table.upload.gpu) };
     unsafe { list.SetComputeRootUnorderedAccessView(5, pass.tally.gpu) };
-    let slots = super::stamps::address().unwrap_or(pass.tally.gpu);
+    let slots = super::stamps::address();
+    let frame = slots.map_or(0, |_| super::stamps::mark_now());
+    let slots = slots.unwrap_or(pass.tally.gpu);
     unsafe { list.SetComputeRootUnorderedAccessView(6, slots) };
     for one in making {
         let (source, into) = if one.count == 0 {
@@ -450,8 +455,9 @@ pub(super) fn record(
             table.capacity,
             u32::try_from(source & 15).unwrap_or(0),
             u32::from(one.array.is_some()),
+            frame,
         ];
-        unsafe { list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0) };
+        unsafe { list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0) };
         unsafe { list.SetComputeRootShaderResourceView(1, source & !15) };
         unsafe { list.SetComputeRootUnorderedAccessView(3, into) };
         unsafe { list.SetComputeRootUnorderedAccessView(4, one.array.unwrap_or(into)) };

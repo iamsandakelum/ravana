@@ -300,6 +300,12 @@ pub struct LowerSwitches {
     /// before anything else, so a read of a dword it never writes gives 0
     /// rather than what an earlier group left there.
     pub lds_zero: bool,
+    /// Whether a block closing a loop that each lane of a console wave
+    /// leaves on its own counts as one not every lane runs, as a lane that
+    /// left does not run it again, so the two host waves of a console wave
+    /// never meet or exchange in it: such a loop that reads other lanes
+    /// goes round with its whole console wave instead.
+    pub lane_loops: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -389,6 +395,7 @@ impl Default for LowerSwitches {
             lds_allocation: true,
             lds_inside: true,
             lds_zero: true,
+            lane_loops: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             opaque_rays: true,

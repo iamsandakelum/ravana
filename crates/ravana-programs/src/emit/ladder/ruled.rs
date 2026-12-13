@@ -10,9 +10,10 @@
 //! its halves' exchange of the reservation through shared memory was seen
 //! to lose tiles on the host. A program in waves of 32 ruled so would be
 //! widened where its quad reads fetch the lanes its early-outs left; none
-//! is ruled so now. Every other program reaches widening last of all,
-//! after the approximate local forms, as widening puts group barriers
-//! inside branches and loops.
+//! is ruled so now. The water's transmission volumetrics are widened as
+//! built first under a switch of their own. Every other program reaches
+//! widening last of all, after the approximate local forms, as widening
+//! puts group barriers inside branches and loops.
 
 /// How the default order takes a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +110,24 @@ const WAVE_FIRST: [u64; 56] = [
     0x6D0D_87C9_4738_9C8D,
     0xA90B_4F95_3443_A7F4,
     0xEC19_B58C_520A_DD6C,
+];
+
+/// The water's transmission volumetrics, widened as built before any
+/// other form while their switch is on: the water seen from above, through
+/// its volumes' portals only and from under it. A console wave of each
+/// runs its pixels in two or four copies, and a copy's lane holding the
+/// greatest key in the group's shared memory stores the copy's averages
+/// into the slices of the volumes the in-scatter feeds; a copy whose
+/// lanes hold no such key, as an earlier copy's lane held a greater one,
+/// skips those stores. Their forms without skips ran the stores with no
+/// lane left, over a slice count read from the first lane of values no
+/// lane had computed, until the round limit ended every lane before the
+/// copy's outputs: whole blocks of 8 by 8 pixels kept the in-scatter and
+/// transmittance their targets held, blocks of stale light under water.
+const WATER_FIRST: [u64; 3] = [
+    0x6871_D6E4_B3AC_9A10,
+    0xA101_79AB_7EDA_0DC3,
+    0x926C_46BA_B3B8_6BD6,
 ];
 
 /// The programs widened after their exact forms: the two decal resolves,
@@ -219,8 +238,15 @@ const LANE_PAIRS: [u64; 28] = [
 /// twin, the tiled lights' first material tiles and the water's tiled
 /// transmission volumetrics, and the luminance bilateral grid, otherwise
 /// skipping; each one console wave a host wave, with the same bytes as
-/// those forms.
-const LANE_PAIRS_MORE: [u64; 7] = [
+/// those forms. Then four whose loops each lane leaves on its own read
+/// other lanes in their closing blocks, where two host waves of a console
+/// wave cannot meet as the lanes leave at different rounds: the shadow
+/// mask's two Poisson-disc denoises, whose eight loops each read a value
+/// at a lane each lane names, the entity fire's classification and the
+/// liquid trail's decal ray pre-pass, whose loops serve one descriptor a
+/// round; in lane pairs each loop goes round with its whole console wave,
+/// with the bytes of the widened forms.
+const LANE_PAIRS_MORE: [u64; 11] = [
     0xF0C9_1B4D_2578_F5BF,
     0xA64F_464C_720E_BAED,
     0x5567_9A05_4764_9D0B,
@@ -228,6 +254,10 @@ const LANE_PAIRS_MORE: [u64; 7] = [
     0xBAD0_1F53_F532_48E5,
     0x5DC3_B259_8662_2949,
     0xFD46_5200_3220_8BED,
+    0xB1EB_5DB3_61C1_0621,
+    0xC078_2359_1D4C_66C0,
+    0x41AA_4D3D_5109_4531,
+    0x8149_6061_1204_0C03,
 ];
 
 /// The programs whose stripped forms keep the branches they leave out as
@@ -322,6 +352,12 @@ pub(super) fn more_paired(key: u64) -> bool {
     LANE_PAIRS_MORE.contains(&key)
 }
 
+/// Whether the program of short key `key` is one of the water's
+/// volumetrics, widened as built first while their switch is on.
+pub(super) fn water_first(key: u64) -> bool {
+    WATER_FIRST.contains(&key)
+}
+
 /// Whether the program of short key `key` may reserve on a counter in its
 /// group's LDS.
 pub(super) fn lds_counter(key: u64) -> bool {
@@ -355,6 +391,7 @@ pub(super) fn ruled(key: u64) -> Option<Ruled> {
 mod tests {
     use super::{
         Ruled, fetch_widened, lane_paired, lds_counter, marked, more_paired, own_barriers, ruled,
+        water_first,
     };
 
     /// Neither distant-shadow upsample is widened for its fetch, and both
@@ -480,8 +517,9 @@ mod tests {
     /// lanes a host thread under their own switch, apart from lane pairs
     /// and with no rule of their own, and so do the tree culls, the first
     /// material tiles, the water's transmission volumetrics and the
-    /// luminance bilateral grid, with their rules kept for the switch off;
-    /// no other program does so, the raster classification results, which
+    /// luminance bilateral grid, with their rules kept for the switch off,
+    /// and the shadow mask's two denoises, the entity fire's classification
+    /// and the liquid trail's decal ray pre-pass; no other program does so, the raster classification results, which
     /// have a built-in replacement, among them.
     #[test]
     fn more_lane_pairs_are_found_by_short_key() {
@@ -496,12 +534,39 @@ mod tests {
             0xBAD0_1F53_F532_48E5,
             0x5DC3_B259_8662_2949,
             0xFD46_5200_3220_8BED,
+            0xB1EB_5DB3_61C1_0621,
+            0xC078_2359_1D4C_66C0,
+            0x41AA_4D3D_5109_4531,
+            0x8149_6061_1204_0C03,
         ] {
             assert!(more_paired(key), "{key:016x}");
             assert!(!lane_paired(key), "{key:016x}");
         }
         assert!(!more_paired(0xB8F3_F797_9D6B_BC50));
         assert!(!more_paired(0x191E_CAED_66EE_A3B1));
+    }
+
+    /// The water's three transmission volumetrics are found by their short
+    /// keys, ruled by no table of their own, and neither their tiled twins
+    /// nor their temporal passes are.
+    #[test]
+    fn water_volumetrics_are_found_by_short_key() {
+        for key in [
+            0x6871_D6E4_B3AC_9A10,
+            0xA101_79AB_7EDA_0DC3,
+            0x926C_46BA_B3B8_6BD6,
+        ] {
+            assert!(water_first(key), "{key:016x}");
+            assert_eq!(ruled(key), None, "{key:016x}");
+        }
+        for key in [
+            0x5DC3_B259_8662_2949,
+            0x6F22_5B64_1C5B_0708,
+            0x9E27_BDED_35FE_7C33,
+            0x5C79_138E_77A3_3090,
+        ] {
+            assert!(!water_first(key), "{key:016x}");
+        }
     }
 
     /// The programs keeping marks are found by their short keys, and no

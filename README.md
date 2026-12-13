@@ -255,7 +255,7 @@ The launch screen shows your PC and game, and lists Ravana's settings with the v
 │   DLSS model          auto · M                     │   the game's own                       │
 │   sharpening          auto · off · as the console  │   DLAA                       2560x1600 │
 │   frame generation    off                          │   DLSS Quality               1696x1056 │
-│   ray tracing         off · no rays                │   DLSS Balanced              1472x928  │
+│   ray tracing         off · lighting approximated  │   DLSS Balanced              1472x928  │
 │   frame rate          30 a second · as the console │   DLSS Performance           1280x800  │
 │   display             fullscreen                   │   DLSS Ultra Performance     853x533   │
 │   monitor             NE160QDM-NZC                 │   AMD FSR Native AA          2560x1600 │
@@ -553,7 +553,7 @@ upscaling = "dlss-balanced"
 | `[graphics] dlss_preset` | `auto`, `default`, `e`, `f`, `j`, `k`, `l`, `m` | `auto` is M on RTX 40 and 50, and DLSS's own choice on RTX 20 and 30. |
 | `[graphics] sharpening` | `auto`, `off`, `0` to `1` | `auto` is none, as on the console. NVIDIA Image Scaling sharpens DLSS and DLAA output only. |
 | `[graphics] frame_generation` | `off`, `dlss-2x` to `dlss-6x`, `fsr-2x` | `off`. DLSS makes 2x on RTX 40, up to 6x on RTX 50, and none on older GPUs. A higher choice is lowered to what the GPU supports. `fsr-2x` works on any GPU, with DLSS or FSR upscaling. |
-| `[graphics] ray_tracing` | `off`, `software`, `hardware` | `off` turns off the game's traced shadows and lowers its reflections and ray tracing structures; global illumination keeps the game's own quality. `software` gives the console's picture on the shader cores, slowly. `hardware` uses DXR 1.1 on the RT cores. |
+| `[graphics] ray_tracing` | `off`, `software`, `hardware` | `off` turns off the game's traced shadows and lowers its reflections and ray tracing structures; global illumination keeps the game's own quality. The lighting is then Ravana's approximation, and some places, such as underwater, can look wrong; the launch screen marks it. `software` gives the console's picture on the shader cores, slowly. `hardware` uses DXR 1.1 on the RT cores and gives the game's own lighting. |
 | `[graphics] texture_detail` | `auto`, `all`, `on-demand` | `auto` keeps all detail from 12 GB of VRAM and loads it on demand below. On demand saves VRAM, but textures can blur until their detail arrives. |
 | `[graphics] vram_limit` | `auto`, `6` to `24` | `auto` uses what Windows reports. Lower it, in GB, to leave VRAM for other programs. |
 | `[graphics] dark_areas` | `0` to `4` | `0.8`. Estimated light added to shaded areas without hardware ray tracing, less smooth than the console's traced light. `0` leaves black or blocky patches indoors. |
@@ -791,7 +791,7 @@ Intel GPUs with the required Direct3D 12 features should work, but are not teste
 Ravana runs the game's own renderer at Series X or Series S settings. Three defaults differ from the console:
 
 - `upscaling = "auto"` uses DLSS on RTX GPUs with the DLSS files, and AMD FSR on AMD GPUs with the FSR files. `game` uses the console's upscaler.
-- `ray_tracing = "off"` turns off the game's traced shadows, and `dark_areas` adds estimated light instead. `software` gives the console's picture at a lower frame rate.
+- `ray_tracing = "off"` turns off the game's traced shadows, and `dark_areas` adds estimated light instead. This is an approximation of the console's lighting: the game lights its world with rays, so some places, such as underwater, can look wrong. For the game's own lighting use `hardware`, which needs more GPU memory. `software` gives the console's picture at a lower frame rate.
 - Ravana's logo appears on the start screen. [`RAVANA_LOGO=0`](FLAGS.md#the-window-and-the-picture) hides it.
 
 ### Why is it a single file?

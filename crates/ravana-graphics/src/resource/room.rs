@@ -572,6 +572,11 @@ pub fn count_card(bytes: u64) {
 /// The least margin between the card's budget and its target.
 const MARGIN_LEAST: u64 = 256 << 20;
 
+/// The card's budget as the last sweep read it; 0 with none known.
+pub fn budget() -> u64 {
+    BUDGET.load(Ordering::Relaxed)
+}
+
 /// The card's target, what everything Ravana puts on it aims to stay
 /// under: its known budget less a sixteenth of it, at least 256 MiB; 0
 /// with no budget known.

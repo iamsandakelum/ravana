@@ -3,7 +3,8 @@
 //! (`replay`): each call's frame and list, the builds asked with their
 //! inputs' shapes, the top levels with the bottom levels their instances
 //! named as the processor read them, the copies, the blocks of structure
-//! memory made and given back, and each list's sending in order. Records
+//! memory made and given back, the streamed memory released, and each
+//! list's sending in order. Records
 //! go into a buffer that a thread of their own writes to
 //! `rt-record-<process>.bin` in the logs folder every half second, and at
 //! once when the card is lost; at 256 MiB the file is put aside as
@@ -60,6 +61,9 @@ pub(crate) enum Kind {
     /// A list sent, its structure work made the book's: its number and the
     /// sending's place in order, eight bytes each.
     Sent = 5,
+    /// Streamed memory released: its address and its bytes, eight bytes
+    /// each.
+    Released = 6,
 }
 
 /// The buffer of records not yet written, and the records dropped for
@@ -254,6 +258,14 @@ pub(super) fn given_back(memory: u64) {
     );
 }
 
+/// Notes the `bytes` of streamed memory at `start` released.
+pub(super) fn released(start: u64, bytes: u64) {
+    let mut payload = Vec::with_capacity(16);
+    payload.extend_from_slice(&start.to_le_bytes());
+    payload.extend_from_slice(&bytes.to_le_bytes());
+    put(Kind::Released, (crate::frames_begun(), 0), &payload);
+}
+
 /// Notes the list numbered `list` sent, its structure work made the
 /// book's, in its place among the sendings.
 pub(super) fn sent(list: u64) {
@@ -358,6 +370,8 @@ pub(super) enum Record {
     GivenBack(u64, u64),
     /// A list sent, in its place among the sendings.
     Sent(u64, u64, u64),
+    /// Streamed memory released at the address, of the bytes.
+    Released(u64, u64, u64),
 }
 
 /// A job read back: destination, span, source, the console's flags, and
@@ -447,6 +461,10 @@ pub(super) fn read(bytes: &[u8]) -> Vec<Record> {
                 .map(|(memory, size)| Record::Block(frame, memory, size)),
             4 => fields.long().map(|memory| Record::GivenBack(frame, memory)),
             5 => fields.long().map(|place| Record::Sent(frame, list, place)),
+            6 => fields
+                .long()
+                .zip(fields.long())
+                .map(|(start, bytes)| Record::Released(frame, start, bytes)),
             _ => continue,
         };
         match record {
@@ -524,8 +542,8 @@ mod tests {
 
     /// Records read back as written: a call's builds with a bottom level's
     /// geometry and a top level's instances read as the processor reads
-    /// them, a copy, a block made, memory given back and a sending; a record
-    /// cut short ends the reading.
+    /// them, a copy, a block made, memory given back, a sending and streamed
+    /// memory released; a record cut short ends the reading.
     #[test]
     fn records_read_back_as_written() {
         let names = [0x7F00_0001_0000_u64, 0, 0x7F00_0001_0000, 0x7F00_0002_0000];
@@ -579,6 +597,9 @@ mod tests {
         encode(&mut bytes, Kind::Block, (8, 0), &block);
         encode(&mut bytes, Kind::GivenBack, (8, 0), &0x30_u64.to_le_bytes());
         encode(&mut bytes, Kind::Sent, (8, 3), &5_u64.to_le_bytes());
+        let mut released = 0x40_u64.to_le_bytes().to_vec();
+        released.extend_from_slice(&0x2000_u64.to_le_bytes());
+        encode(&mut bytes, Kind::Released, (9, 0), &released);
         let records = read(&bytes);
         let geometry = (1, 57, 6, 300, 102, 12, 0x1000, 0x2000, false);
         assert_eq!(
@@ -612,8 +633,9 @@ mod tests {
                 Record::Block(8, 0x30, 1 << 24),
                 Record::GivenBack(8, 0x30),
                 Record::Sent(8, 3, 5),
+                Record::Released(9, 0x40, 0x2000),
             ]
         );
-        assert_eq!(read(&bytes[..bytes.len() - 1]).len(), 4);
+        assert_eq!(read(&bytes[..bytes.len() - 1]).len(), 5);
     }
 }

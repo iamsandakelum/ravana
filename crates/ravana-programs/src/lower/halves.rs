@@ -202,6 +202,10 @@ pub(super) struct Weighed<'a> {
     pub(super) unordered: &'a FastSet<Site>,
     /// Whether each console wave's halves meet on their own.
     pub(super) pairs: bool,
+    /// Whether a block closing a loop each lane leaves on its own counts as
+    /// one not every lane runs, with or without the halves meeting on their
+    /// own.
+    pub(super) lane_loops: bool,
     /// Whether the group's own barriers order its LDS, the halves never
     /// meeting around it nor exchanging.
     pub(super) own_barriers: bool,
@@ -232,7 +236,7 @@ pub(super) fn decide(
     let small = weighed.group <= HALF;
     let variant = Variant {
         group: false,
-        pairs: weighed.pairs,
+        pairs: weighed.pairs || weighed.lane_loops,
         bounded: weighed.bounded,
     };
     let every: Option<Vec<bool>> = Regions::of(weighed.ir, weighed.lanes, variant).map(|regions| {
@@ -748,13 +752,14 @@ impl Attempt<'_> {
 
     /// The regions of the branches each lane takes its own way, made once,
     /// a branch closing a loop lying in its own region where a mesh
-    /// program's halves meet on their own; none where a block leaves by an
-    /// address in registers.
+    /// program's halves meet on their own or the switch for loops each lane
+    /// leaves on its own is on; none where a block leaves by an address in
+    /// registers.
     pub(super) fn lane_regions(&self) -> Option<&Regions> {
         let (ir, lanes) = (self.ir, self.lanes);
         let variant = Variant {
             group: false,
-            pairs: self.mesh_pairs.is_some(),
+            pairs: self.mesh_pairs.is_some() || self.switches.lane_loops,
             bounded: self.modes.bounded,
         };
         self.regions

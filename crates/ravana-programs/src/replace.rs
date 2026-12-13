@@ -45,11 +45,13 @@ use crate::emit::translate::HostProgram;
 use crate::lower::options::HostFacts;
 
 #[cfg(test)]
-mod card;
+pub(crate) mod card;
 #[cfg(test)]
 mod exact;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod volumetrics;
 
 /// A built-in replacement: the program's short hash, its stage, the
 /// interface line of the translation it was written against and its
