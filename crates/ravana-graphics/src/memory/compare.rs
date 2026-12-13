@@ -145,9 +145,11 @@ pub struct Kit {
 /// The kit, made once; `None` remembered when it cannot be made.
 static KIT: OnceLock<Option<Kit>> = OnceLock::new();
 
-/// The compiled program, through System32's compiler; `None`, told, when
+/// The compiled program's bytes, through System32's compiler, copied out of
+/// its blob and the blobs let go in the compiler's turn, as letting one go
+/// while another thread compiles faults in the compiler; `None`, told, when
 /// it cannot be had.
-pub(crate) fn compiled() -> Option<windows::Win32::Graphics::Direct3D::ID3DBlob> {
+pub(crate) fn compiled() -> Option<Vec<u8>> {
     let module = ravana_sys::library::load_system32("d3dcompiler_47.dll")?;
     let address = ravana_sys::library::procedure(module, "D3DCompile")?;
     let compile = unsafe { std::mem::transmute::<usize, Compile>(address) };
@@ -172,24 +174,30 @@ pub(crate) fn compiled() -> Option<windows::Win32::Graphics::Direct3D::ID3DBlob>
             &raw mut errors,
         )
     };
-    drop(turn);
     if !errors.is_null() {
         drop(unsafe { windows::Win32::Graphics::Direct3D::ID3DBlob::from_raw(errors) });
     }
-    if result < 0 || code.is_null() {
+    let blob = (!code.is_null())
+        .then(|| unsafe { windows::Win32::Graphics::Direct3D::ID3DBlob::from_raw(code) });
+    let bytes = blob.as_ref().map(|blob| {
+        let pointer = unsafe { blob.GetBufferPointer() };
+        let length = unsafe { blob.GetBufferSize() };
+        unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), length) }.to_vec()
+    });
+    drop(blob);
+    drop(turn);
+    if result < 0 || bytes.is_none() {
         tracing::warn!(target: "d3d12", result = format_args!("{result:#x}"), "the card's compare program did not compile");
         return None;
     }
-    Some(unsafe { windows::Win32::Graphics::Direct3D::ID3DBlob::from_raw(code) })
+    bytes
 }
 
 /// The kit for `host`'s device, made the first time it is asked for.
 pub fn kit(host: &Host) -> Option<&'static Kit> {
     KIT.get_or_init(|| {
         let code = compiled()?;
-        let pointer = unsafe { code.GetBufferPointer() };
-        let length = unsafe { code.GetBufferSize() };
-        let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), length) };
+        let bytes = code.as_slice();
         let device = host.device();
         let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes) }.ok()?;
         let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {

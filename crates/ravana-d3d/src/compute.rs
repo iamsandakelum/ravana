@@ -425,7 +425,9 @@ pub fn compiling() -> MutexGuard<'static, ()> {
 }
 
 /// Compiles HLSL with the system compiler, allowing tables of views over
-/// a whole heap, in the compiler's turn.
+/// a whole heap, in the compiler's turn, which its blobs are copied out of
+/// and let go in too: letting one go while another thread compiles faults
+/// in the compiler as two compiles at once do.
 ///
 /// # Errors
 ///
@@ -451,10 +453,11 @@ pub fn compile_hlsl(source: &str, entry: &str, target: &str) -> D3dResult<Vec<u8
             Some(&raw mut errors),
         )
     };
+    let messages = errors.take().as_ref().map_or_else(Vec::new, blob_bytes);
+    let compiled = code.take().as_ref().map(blob_bytes);
     drop(turn);
-    let messages = errors.as_ref().map_or_else(Vec::new, blob_bytes);
-    match (result, code) {
-        (Ok(()), Some(blob)) => Ok(blob_bytes(&blob)),
+    match (result, compiled) {
+        (Ok(()), Some(bytes)) => Ok(bytes),
         _ => Err(D3dError::Compile(
             String::from_utf8_lossy(&messages).into_owned(),
         )),
