@@ -1,13 +1,14 @@
 //! Spec 09 3.18's pipelines left out by choice: the FNV-1a 64 of a name,
 //! names found after `CS_`, in the container and in the windows kept of
 //! it, the short hashes a list gives, the first reason that applies to a
-//! pipeline's stages, and those an AMD card leaves out.
+//! pipeline's stages, those an AMD card leaves out, and the defaults with
+//! the mist pass's switch on and at 0.
 
 use std::collections::HashSet;
 
 use super::{
-    AMD_DEFAULT, Again, GLASS_PREPASS, HEAP_RELOCATION, HEAT_HAZE, LISTED, NAME_WINDOW, Named,
-    Rules, fnv1a, listed, listed_reason, name_windows, named_in, names,
+    AMD_DEFAULT, Again, DEFAULT, GLASS_PREPASS, HEAP_RELOCATION, LISTED, MIST, NAME_WINDOW, Named,
+    Rules, WITHOUT_MIST, defaults, fnv1a, listed, listed_reason, name_windows, named_in, names,
 };
 use crate::pipeline::{Shader, intern};
 
@@ -155,12 +156,13 @@ fn an_amd_card_leaves_out_the_glass_prepass() {
     assert_eq!(every.reason(&[glass], true), None);
 }
 
-/// The sets and short hashes a run-again list gives: the two defaults by
-/// name, every listed program, the resolves, the probes' rays, all of them
-/// with `all`, other words left out.
+/// The sets and short hashes a run-again list gives: the heap compaction
+/// and mist passes by name, the mist pass by its old name too, every
+/// listed program, the resolves, the probes' rays, all of them with `all`,
+/// other words left out.
 #[test]
 fn reads_what_runs_again() {
-    let again = Again::of(" heap-relocation, HEAT-HAZE ,0123456789abcdef, resolves, more");
+    let again = Again::of(" heap-relocation, MIST ,0123456789abcdef, resolves, more");
     assert_eq!(
         again.programs,
         HashSet::from([
@@ -168,6 +170,10 @@ fn reads_what_runs_again() {
             String::from("731a39171b568298"),
             String::from("0123456789abcdef")
         ])
+    );
+    assert_eq!(
+        Again::of("heat-haze").programs,
+        HashSet::from([String::from(MIST)])
     );
     assert!(again.resolves && !again.listed && !again.probe_rays);
     let all = Again::of("all");
@@ -220,12 +226,52 @@ fn runs_programs_again() {
     }
 }
 
-/// The two passes left out by default give reasons that name them, so the
+/// The heap compaction and mist passes give reasons that name them, so the
 /// warm can say what it left out; any other program the list names gives
 /// the list's own reason.
 #[test]
 fn the_default_passes_name_themselves() {
     assert!(listed_reason(HEAP_RELOCATION).starts_with("the heap compaction pass"));
-    assert!(listed_reason(HEAT_HAZE).starts_with("the heat haze pass"));
+    assert!(listed_reason(MIST).starts_with("the mist pass"));
     assert_eq!(listed_reason("0123456789abcdef"), LISTED);
+}
+
+/// The mist pass is made by default and left out only with its switch at
+/// 0, beside the heap compaction pass, which stays left out either way;
+/// under the defaults a pipeline of the mist pass is made and one of the
+/// heap compaction pass is not.
+#[test]
+fn the_mist_pass_runs_unless_its_switch_is_0() {
+    assert_eq!(defaults(true), DEFAULT.as_slice());
+    assert_eq!(defaults(true), [HEAP_RELOCATION].as_slice());
+    assert_eq!(defaults(false), WITHOUT_MIST.as_slice());
+    assert_eq!(defaults(false), [HEAP_RELOCATION, MIST].as_slice());
+    let mist = std::sync::Arc::new(Shader::new("compute", MIST.to_owned(), &[]));
+    let heap = std::sync::Arc::new(Shader::new("compute", HEAP_RELOCATION.to_owned(), &[]));
+    let chosen = |runs| {
+        rules(
+            defaults(runs),
+            (true, true),
+            b"CS_Test_Resolve",
+            b"CS_Test_Rays",
+        )
+    };
+    let on = chosen(true);
+    assert_eq!(on.reason(std::slice::from_ref(&mist), false), None);
+    assert!(
+        on.reason(std::slice::from_ref(&heap), false)
+            .unwrap()
+            .starts_with("the heap compaction pass")
+    );
+    let off = chosen(false);
+    assert!(
+        off.reason(std::slice::from_ref(&mist), false)
+            .unwrap()
+            .starts_with("the mist pass")
+    );
+    let again = Rules {
+        again: Again::of("mist"),
+        ..off
+    };
+    assert_eq!(again.reason(&[mist], false), None);
 }

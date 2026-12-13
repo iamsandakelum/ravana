@@ -1074,7 +1074,7 @@ const WHY_LEFT_OUT: [(&str, &str); 5] = [
     ("traced rays' hits", "ray tracing off"),
     ("probes' ray activation", "probe rays off"),
     ("heap compaction pass", "heap compaction"),
-    ("heat haze pass", "heat haze"),
+    ("mist pass", "mist"),
     ("RAVANA_AMD_LEAVE_OUT", "AMD list"),
 ];
 
@@ -4426,16 +4426,16 @@ pub(crate) mod tests {
         "never built, by choice: a resolve of traced rays' hits while no structures are built";
 
     /// Records left out by choice name the reasons seen, in a set order:
-    /// with ray tracing on, the two passes left out by default, and no
+    /// with ray tracing on, the heap compaction and mist passes, and no
     /// word of ray tracing; a reason none names is the list's.
     #[test]
     fn left_out_names_its_reasons() {
         let heap = "never built, by choice: the heap compaction pass, which RAVANA_LEAVE_OUT leaves out by default";
-        let haze = "never built, by choice: the heat haze pass, which RAVANA_LEAVE_OUT leaves out by default";
+        let mist = "never built, by choice: the mist pass, which RAVANA_MIST_PASS=0 or RAVANA_LEAVE_OUT leaves out";
         let listed = "never built, by choice: a program RAVANA_LEAVE_OUT names";
         assert_eq!(
-            left_out_names(left_out_bit(haze) | left_out_bit(heap)),
-            "heap compaction, heat haze"
+            left_out_names(left_out_bit(mist) | left_out_bit(heap)),
+            "heap compaction, mist"
         );
         assert_eq!(
             left_out_names(left_out_bit(RAYS_OFF_WHY) | left_out_bit(heap)),
@@ -4444,12 +4444,12 @@ pub(crate) mod tests {
         assert_eq!(left_out_names(left_out_bit(listed)), "RAVANA_LEAVE_OUT");
         let tally = Tally {
             left_out: 2,
-            left_out_why: left_out_bit(heap) | left_out_bit(haze),
+            left_out_why: left_out_bit(heap) | left_out_bit(mist),
             ..Tally::default()
         };
         assert_eq!(
             drawn(&note_rows(&tally, Instant::now(), false)[1], 76),
-            "» left out    2 by design (heap compaction, heat haze)"
+            "» left out    2 by design (heap compaction, mist)"
         );
     }
 
