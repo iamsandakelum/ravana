@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ravana_core::switches::{Flag, Rule};
 
-use super::census::{self, Class};
+use super::census;
 use super::copy::Copy;
 use super::factory;
 use super::taken::{READERS, Reader};
@@ -94,12 +94,9 @@ pub fn wanted() -> bool {
 }
 
 /// Whether all of `[start, start + length)` lies in one reservation of the
-/// alias pool.
+/// alias pool, [`census::in_pool`].
 pub fn in_pool(start: u64, length: u64) -> bool {
-    let (Ok(at), Ok(bytes)) = (usize::try_from(start), usize::try_from(length.max(1))) else {
-        return false;
-    };
-    census::class_of(ravana_watch::reservations::holding(at, bytes)) == Class::Pool
+    census::in_pool(start, length)
 }
 
 /// The card's own copy of the buffer over `[start, start + length)`,
@@ -142,6 +139,13 @@ pub fn made(host: &Host, start: u64, length: u64) -> Option<Arc<Copy>> {
         crate::output::meter::add_speaker(speak);
     }
     Some(copy)
+}
+
+/// Has the readers' paths ask about the pool as they do once a copy of it
+/// was made, for a bench; it stays so, as it does once one is made.
+#[cfg(test)]
+pub(crate) fn as_if_made() {
+    ANY.store(true, Ordering::Release);
 }
 
 /// `reader` read `[at, at + length)` of title memory on the processor:

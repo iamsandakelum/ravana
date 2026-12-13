@@ -6,10 +6,14 @@
 //! forgets those starting where it does. Every call that gives the game
 //! memory notes one, its commits too, so they are kept by size class and
 //! the smallest holding a range is found with a lookup or two a class,
-//! however many there are.
+//! however many there are. The reservations of one kind the card's side
+//! asks about at every step are kept apart too ([`keep_apart`]), so a
+//! range none of them holds is known held by none of that kind with no
+//! lookup in the classes and no wait for their lock.
 
 use std::collections::BTreeMap;
-use std::sync::{PoisonError, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 /// A reservation's first byte, and its turn among those noted.
 type Key = (usize, u64);
@@ -24,6 +28,105 @@ const CLASSES: usize = usize::BITS as usize;
 
 /// The reservations noted, by size class.
 static RESERVATIONS: RwLock<Kept> = RwLock::new(Kept::new());
+
+/// The kind of reservation kept apart, its flags and protection, once the
+/// card's side has asked for one ([`keep_apart`]).
+static APART_KIND: OnceLock<(u64, u32)> = OnceLock::new();
+
+/// The reservations of the kind kept apart.
+static APART: Apart = Apart::new();
+
+/// The reservations of one kind kept apart from the size classes: each
+/// range noted with it once, and the span they cover together, read with
+/// no lock, so a range outside the span is answered at once.
+#[derive(Debug)]
+struct Apart {
+    /// The ranges, `[start, end)`.
+    ranges: RwLock<Vec<(usize, usize)>>,
+    /// The lowest first byte of the ranges; the highest address with none.
+    low: AtomicUsize,
+    /// The highest byte past a range's end; 0 with none.
+    high: AtomicUsize,
+}
+
+impl Apart {
+    /// None kept.
+    const fn new() -> Self {
+        Self {
+            ranges: RwLock::new(Vec::new()),
+            low: AtomicUsize::new(usize::MAX),
+            high: AtomicUsize::new(0),
+        }
+    }
+
+    /// Sets the span from `ranges`, before their lock is let go.
+    fn set_span(&self, ranges: &[(usize, usize)]) {
+        let low = ranges.iter().map(|&(start, _)| start).min();
+        let high = ranges.iter().map(|&(_, end)| end).max();
+        self.low.store(low.unwrap_or(usize::MAX), Ordering::Release);
+        self.high.store(high.unwrap_or(0), Ordering::Release);
+    }
+
+    /// Notes `range`, noted again with the kind kept apart when `of_kind`,
+    /// else with another, which takes it out as the size classes take its
+    /// flags anew; the lock taken to write only where it changes.
+    fn noted(&self, range: (usize, usize), of_kind: bool) {
+        let known = self
+            .ranges
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&range);
+        if known == of_kind {
+            return;
+        }
+        let mut ranges = self.ranges.write().unwrap_or_else(PoisonError::into_inner);
+        if of_kind {
+            ranges.push(range);
+        } else {
+            ranges.retain(|&kept| kept != range);
+        }
+        self.set_span(&ranges);
+    }
+
+    /// Forgets what freeing `[at, at + len)` forgets in the size classes:
+    /// with a length every range it overlaps, without those starting at
+    /// `at`; the lock taken to write only where one goes.
+    fn forgotten(&self, at: usize, len: usize) {
+        let end = at.saturating_add(len);
+        let goes = |&(start, stop): &(usize, usize)| {
+            if len == 0 {
+                start == at
+            } else {
+                stop > at && start < end
+            }
+        };
+        let any = self
+            .ranges
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(goes);
+        if !any {
+            return;
+        }
+        let mut ranges = self.ranges.write().unwrap_or_else(PoisonError::into_inner);
+        ranges.retain(|range| !goes(range));
+        self.set_span(&ranges);
+    }
+
+    /// Whether one of the ranges holds all of `[at, end)`: none where it
+    /// lies outside their span, asked with no lock.
+    fn holds(&self, at: usize, end: usize) -> bool {
+        if at < self.low.load(Ordering::Acquire) || end > self.high.load(Ordering::Acquire) {
+            return false;
+        }
+        self.ranges
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|&(start, stop)| start <= at && end <= stop)
+    }
+}
 
 /// The game's heaps committed whole as they were reserved, read-write,
 /// by first byte with the byte past each one's end: the write-combined
@@ -151,6 +254,17 @@ impl Kept {
         runs
     }
 
+    /// Those noted with `kind`, its flags and protection, each as
+    /// `[start, end)`.
+    fn of_kind(&self, kind: (u64, u32)) -> Vec<(usize, usize)> {
+        classes_in(self.filled)
+            .filter_map(|class| self.classes.get(class))
+            .flat_map(BTreeMap::iter)
+            .filter(|&(_, &(_, flags, protect))| (flags, protect) == kind)
+            .map(|(&(start, _), &(end, ..))| (start, end))
+            .collect()
+    }
+
     /// The flags and the protection of the smallest one holding all of
     /// `[at, end)`, the first noted among the smallest.
     fn holding(&self, at: usize, end: usize) -> Option<(u64, u32)> {
@@ -214,20 +328,23 @@ pub(crate) fn add(at: usize, len: usize, asked: (u64, u32)) {
         return;
     }
     let end = at.saturating_add(len);
-    RESERVATIONS
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .add((at, end), asked);
+    let mut kept = RESERVATIONS.write().unwrap_or_else(PoisonError::into_inner);
+    kept.add((at, end), asked);
+    if let Some(&kind) = APART_KIND.get() {
+        APART.noted((at, end), asked == kind);
+    }
 }
 
 /// Forgets the reservations the game freed: with a length, every one that
 /// overlaps `[at, at + len)`, whole; without (a whole allocation), those
 /// starting at `at`.
 pub(crate) fn forget(at: usize, len: usize) {
-    RESERVATIONS
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .forget(at, len);
+    let mut kept = RESERVATIONS.write().unwrap_or_else(PoisonError::into_inner);
+    kept.forget(at, len);
+    if APART_KIND.get().is_some() {
+        APART.forgotten(at, len);
+    }
+    drop(kept);
     let mut committed = COMMITTED.write().unwrap_or_else(PoisonError::into_inner);
     if len == 0 {
         committed.remove(&at);
@@ -280,6 +397,30 @@ pub fn holding(at: usize, len: usize) -> Option<(u64, u32)> {
         .holding(at, end)
 }
 
+/// Keeps the reservations of `kind`, its flags and protection, apart from
+/// the size classes too, those noted so far among them, so [`kept_holds`]
+/// answers for it with no lookup in the classes. One kind is kept apart:
+/// whether it is `kind`.
+pub fn keep_apart(kind: (u64, u32)) -> bool {
+    let kept = RESERVATIONS.read().unwrap_or_else(PoisonError::into_inner);
+    let mut ranges = APART.ranges.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&known) = APART_KIND.get() {
+        return known == kind;
+    }
+    *ranges = kept.of_kind(kind);
+    APART.set_span(&ranges);
+    let _ = APART_KIND.set(kind);
+    true
+}
+
+/// Whether a reservation of the kind kept apart holds all of `[at, at +
+/// len)`, a length of 0 taken as 1: only then can the smallest holding it
+/// be of that kind. True while no kind is kept apart, so a caller looks
+/// the range up as before.
+pub fn kept_holds(at: usize, len: usize) -> bool {
+    APART_KIND.get().is_none() || APART.holds(at, at.saturating_add(len.max(1)))
+}
+
 /// The smallest reservation holding all of `[at, at + len)`, a length of
 /// 0 taken as 1, when one does; of the smallest, the first noted.
 pub fn holder(at: usize, len: usize) -> Option<Holder> {
@@ -292,7 +433,9 @@ pub fn holder(at: usize, len: usize) -> Option<Holder> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kept, holder, holding, in_committed_heap, with_flags};
+    use super::{
+        Apart, Kept, holder, holding, in_committed_heap, keep_apart, kept_holds, with_flags,
+    };
     use crate::notices::{committed_heap, freed, reserved};
 
     /// The holder of a range is the smallest reservation around it, with
@@ -399,10 +542,14 @@ mod tests {
     /// Reservations kept by size class answer as a list of every one in
     /// the order noted does: the smallest holding a range, the first noted
     /// among equals, through nested, overlapping and repeated notes and
-    /// both kinds of freeing, and the runs of each flag.
+    /// both kinds of freeing, and the runs of each flag; those of one kind
+    /// kept apart hold a range just where one of that kind in the list
+    /// does, always where the smallest holding it is of that kind.
     #[test]
     fn size_classes_answer_as_the_list_does() {
+        const KIND: (u64, u32) = (1, 2);
         let mut kept = Kept::new();
+        let apart = Apart::new();
         let mut listed: Vec<Listed> = Vec::new();
         let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
         let mut next = move || {
@@ -421,24 +568,32 @@ mod tests {
                     let range = (at, at + length(next()));
                     let asked = (next() % 4, u32::try_from(next() % 3).unwrap());
                     kept.add(range, asked);
+                    apart.noted(range, asked == KIND);
                     list_add(&mut listed, range, asked);
                 }
                 6 if !listed.is_empty() => {
                     let index = usize::try_from(next()).unwrap() % listed.len();
                     let (start, stop, ..) = listed[index];
-                    let asked = (next() % 4, 9);
+                    let asked = if next() % 2 == 0 {
+                        KIND
+                    } else {
+                        (next() % 4, 9)
+                    };
                     kept.add((start, stop), asked);
+                    apart.noted((start, stop), asked == KIND);
                     list_add(&mut listed, (start, stop), asked);
                 }
                 7 if !listed.is_empty() => {
                     let index = usize::try_from(next()).unwrap() % listed.len();
                     let start = listed[index].0;
                     kept.forget(start, 0);
+                    apart.forgotten(start, 0);
                     list_forget(&mut listed, start, 0);
                 }
                 8 => {
                     let len = length(next()) / 8;
                     kept.forget(at, len);
+                    apart.forgotten(at, len);
                     list_forget(&mut listed, at, len);
                 }
                 _ => {}
@@ -446,8 +601,15 @@ mod tests {
             for _ in 0..8 {
                 let from = page(next()) + usize::try_from(next() % 4096).unwrap();
                 let end = from + usize::try_from(next() % (1 << 16)).unwrap().max(1);
-                assert_eq!(kept.holding(from, end), list_holding(&listed, from, end));
+                let held = kept.holding(from, end);
+                assert_eq!(held, list_holding(&listed, from, end));
+                let of_kind = listed.iter().any(|&(start, stop, flags, protect)| {
+                    (flags, protect) == KIND && start <= from && end <= stop
+                });
+                assert_eq!(apart.holds(from, end), of_kind);
+                assert!(held != Some(KIND) || of_kind);
             }
+            assert!(!apart.holds(0, 1));
         }
         for flags in 0..4 {
             let mut found: Vec<(usize, usize)> = listed
@@ -466,6 +628,39 @@ mod tests {
             assert_eq!(kept.with_flags(flags), runs);
         }
         assert!(listed.len() > 64);
+    }
+
+    /// With a kind kept apart, a reservation of it noted before or after
+    /// holds what lies wholly in it and nothing past it or outside; noted
+    /// again with other flags, or freed, it holds nothing; one kind alone
+    /// is kept apart.
+    #[test]
+    fn a_kind_kept_apart_holds_its_reservations() {
+        let kind = (0x7A5, 0x2404);
+        let base = 0x7E_0000_0000;
+        let size = 1 << 24;
+        reserved(base, size, kind);
+        reserved(base + 2 * size, size, (0x7A5, 0x2004));
+        assert!(keep_apart(kind));
+        assert!(keep_apart(kind));
+        assert!(!keep_apart((0x7A6, 0x2404)));
+        assert!(kept_holds(base + 64, 256));
+        assert!(kept_holds(base + size - 1, 0));
+        assert!(!kept_holds(base + size - 1, 2));
+        assert!(!kept_holds(base + 2 * size + 64, 256));
+        assert!(!kept_holds(0, 0));
+        reserved(base + 4 * size, size, kind);
+        assert!(kept_holds(base + 4 * size, size));
+        reserved(base + 4 * size, size, (0x7A5, 0x2004));
+        assert!(!kept_holds(base + 4 * size, size));
+        reserved(base + 4 * size, size, kind);
+        assert!(kept_holds(base + 4 * size, 4096));
+        freed(base + 4 * size, 0);
+        assert!(!kept_holds(base + 4 * size, 4096));
+        assert!(kept_holds(base + 4096, 4096));
+        freed(base + 8192, 4096);
+        assert!(!kept_holds(base + 4096, 4096));
+        freed(base + 2 * size, size);
     }
 
     /// A heap committed whole holds every range wholly inside it and none

@@ -13,23 +13,34 @@ use crate::memory::taken::Reader;
 /// The alias pool's flags and protection.
 const POOL: (u64, u32) = (0x23, 0x2404);
 
-/// A range lies in the pool when one reservation of the pool's flags and
-/// protection holds all of it; the streaming pager's pool, the
-/// write-combined heap, a range crossing out of the pool and memory no
-/// reservation holds are not the pool.
+/// A range lies in the pool when the smallest reservation holding all of it
+/// has the pool's flags and protection; the streaming pager's pool, the
+/// write-combined heap, a range crossing out of the pool, a commit of other
+/// flags inside the pool and memory no reservation holds are not the pool.
+/// The pool's reservations kept apart or not (`RAVANA_POOL_APART`), those
+/// noted before they were kept apart and after, the answers are the same.
 #[test]
 fn the_pool_is_found_by_its_reservation() {
     let base = 0x7B_0000_0000_usize;
-    ravana_watch::notices::reserved(base, 1 << 20, POOL);
-    ravana_watch::notices::reserved(base + (2 << 20), 1 << 20, (0x23, 0x2004));
-    ravana_watch::notices::reserved(base + (4 << 20), 1 << 20, (0x283, 0x2404));
-    let at = u64::try_from(base).unwrap();
-    assert!(in_pool(at, 0x1000));
-    assert!(in_pool(at + 0xF_F000, 0x1000));
-    assert!(!in_pool(at + 0xF_F000, 0x2000));
-    assert!(!in_pool(at + (2 << 20), 0x1000));
-    assert!(!in_pool(at + (4 << 20), 0x1000));
-    assert!(!in_pool(at + (6 << 20), 0x1000));
+    for apart in [false, true] {
+        crate::memory::census::force_pool_apart(Some(apart));
+        ravana_watch::notices::reserved(base, 1 << 20, POOL);
+        ravana_watch::notices::reserved(base + (2 << 20), 1 << 20, (0x23, 0x2004));
+        ravana_watch::notices::reserved(base + (4 << 20), 1 << 20, (0x283, 0x2404));
+        ravana_watch::notices::reserved(base + (8 << 20), 1 << 20, POOL);
+        ravana_watch::notices::reserved(base + (8 << 20) + 0x1000, 0x1000, (0, 0x4));
+        let at = u64::try_from(base).unwrap();
+        assert!(in_pool(at, 0x1000));
+        assert!(in_pool(at + 0xF_F000, 0x1000));
+        assert!(!in_pool(at + 0xF_F000, 0x2000));
+        assert!(!in_pool(at + (2 << 20), 0x1000));
+        assert!(!in_pool(at + (4 << 20), 0x1000));
+        assert!(!in_pool(at + (6 << 20), 0x1000));
+        assert!(in_pool(at + (8 << 20), 0x1000));
+        assert!(!in_pool(at + (8 << 20) + 0x1000, 0x100));
+        assert!(in_pool(at + (8 << 20) + 0x2000, 0x100));
+    }
+    crate::memory::census::force_pool_apart(None);
 }
 
 /// On the card: a buffer the game made in the pool is given a copy in the
