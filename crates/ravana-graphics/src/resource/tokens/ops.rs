@@ -141,6 +141,18 @@ impl Queue {
         std::mem::take(&mut self.ops)
     }
 
+    /// Takes the first ops waiting, in their order: at least `most` of
+    /// them where as many wait, and on to the end of the exchange the last
+    /// belongs to, its [`Op::Shows`], so a texture is never shown apart
+    /// from the copies before it.
+    pub(super) fn take_front(&mut self, most: usize) -> Vec<Op> {
+        let mut end = most.min(self.ops.len());
+        while end < self.ops.len() && end > 0 && !matches!(self.ops[end - 1], Op::Shows { .. }) {
+            end += 1;
+        }
+        self.ops.drain(..end).collect()
+    }
+
     /// Puts `ops`, taken by a drain that could not send them, back ahead of
     /// those queued since, in their order.
     pub(super) fn put_back(&mut self, ops: Vec<Op>) {
