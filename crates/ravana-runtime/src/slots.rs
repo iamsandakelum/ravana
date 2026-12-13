@@ -1,14 +1,13 @@
 //! The game's statement that a view slot goes back to its view heap's pool
-//! of single views, heard for the texture registry: code put in the
-//! function's place hands the slot to Ravana's graphics
-//! (`ravana_graphics::descriptor::freed`), which gives it back to the pool
-//! through the function as it was once no list in flight can name it.
-//! Only while the registry serves slots.
+//! of single views: code put in the function's place hands the slot to
+//! Ravana's graphics (`ravana_graphics::descriptor::freed`), which gives it
+//! back to the pool through the function as it was once no list in flight
+//! can name it. Unless `RAVANA_FREED_SLOTS_WAIT=0` while the texture
+//! registry does not serve slots.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ravana_graphics::descriptor::freed;
-use ravana_graphics::resource::events::placing;
 
 /// The function as it was.
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -33,11 +32,11 @@ fn push(handle: usize) {
 }
 
 /// Puts code in the place of the slot pool's free in the image at `base`,
-/// whose executable hashes to `build`, when the registry serves slots and
-/// Ravana knows the build: the start checked first, not taken over when it
-/// differs, said. Called before the game runs.
+/// whose executable hashes to `build`, when freed slots are held back
+/// (`freed::wanted`) and Ravana knows the build: the start checked first,
+/// not taken over when it differs, said. Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    if !placing::serving() {
+    if !freed::wanted() {
         return;
     }
     let Some(hooks) = build.and_then(ravana_title::hooks::hooks) else {
@@ -62,7 +61,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     };
     match placed {
         Ok(()) => {
-            tracing::info!(target: "d3d12", "freed view slots go back to the game's pool once no list can name them");
+            tracing::info!(target: "d3d12", "freed view slots go back to the game's pool once no list can name them (RAVANA_FREED_SLOTS_WAIT)");
         }
         Err(error) => {
             tracing::warn!(target: "d3d12", %error, "the view slot pool's free could not be taken over; freed slots go back at once");
