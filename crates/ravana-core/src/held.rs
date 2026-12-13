@@ -43,10 +43,21 @@ pub enum Held {
     /// The game's calls into the streamed memory's allocator, with the
     /// waits for its locks.
     Pager,
+    /// The game's threads inside its list calls, writing each down for the
+    /// threads applying them or applying it at the call: one call in 16
+    /// timed, its time counted 16 times.
+    ListCalls,
+    /// The game's threads applying its list calls at the call, as a list
+    /// is from a bind of a bake's pipeline on.
+    AtCall,
+    /// The game's threads making the views of its per-draw memory at its
+    /// table binds and view writes (`RAVANA_VIEWS_AHEAD`): one bind or
+    /// write in 16 timed, its time counted 16 times.
+    ViewsAhead,
 }
 
 /// How many kinds there are.
-pub const KINDS: usize = 14;
+pub const KINDS: usize = 17;
 
 impl Held {
     /// Every kind, in the order the slow frames' line tells them.
@@ -65,6 +76,9 @@ impl Held {
         Self::Faults,
         Self::Streaming,
         Self::Pager,
+        Self::ListCalls,
+        Self::AtCall,
+        Self::ViewsAhead,
     ];
 
     /// Its name in the slow frames' line.
@@ -84,6 +98,9 @@ impl Held {
             Self::Faults => "faults",
             Self::Streaming => "streaming",
             Self::Pager => "pager",
+            Self::ListCalls => "list_calls",
+            Self::AtCall => "at_call",
+            Self::ViewsAhead => "views_ahead",
         }
     }
 }

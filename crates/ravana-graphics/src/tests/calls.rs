@@ -1064,6 +1064,9 @@ struct FrameSpent {
     /// The time the writers took to write the frame down, the threads
     /// applying list calls held.
     writing: Duration,
+    /// The writers' microseconds inside list calls and making views at
+    /// their binds and writes, each one in 16 timed.
+    inside: [u64; 2],
 }
 
 /// Runs whole frame `frame` of `writers`: the threads applying list calls
@@ -1080,6 +1083,7 @@ fn whole_frame(
     let _ = crate::list::thin::take_processor_ms();
     let hold = crate::list::thin::hold_every_thread();
     let (parts, span) = (writers.len(), (0, RING));
+    let before = ravana_core::held::read();
     let writing = Instant::now();
     std::thread::scope(|scope| {
         for (part, writer) in writers.iter().enumerate() {
@@ -1090,6 +1094,12 @@ fn whole_frame(
         }
     });
     let writing = writing.elapsed();
+    let after = ravana_core::held::read();
+    let inside = [
+        ravana_core::held::Held::ListCalls,
+        ravana_core::held::Held::ViewsAhead,
+    ]
+    .map(|kind| after[kind as usize].saturating_sub(before[kind as usize]));
     let work = crowd.work.load(Ordering::Relaxed);
     probes.window.store(window, Ordering::Relaxed);
     let began = Instant::now();
@@ -1130,6 +1140,7 @@ fn whole_frame(
         work: quiet.saturating_sub(work),
         rest,
         writing,
+        inside,
     }
 }
 
@@ -1204,6 +1215,11 @@ fn tell_frames(spent: &[FrameSpent], load: Load, late: &mut [u64]) {
         .map(|frame| frame.writing.as_secs_f64() * 1e3)
         .sum::<f64>()
         / spent.len().max(1) as f64;
+    let inside = [0, 1].map(|kind| {
+        spent.iter().map(|frame| frame.inside[kind]).sum::<u64>() as f64
+            / 1e3
+            / spent.len().max(1) as f64
+    });
     late.sort_unstable();
     let busy = micros as f64 / 1e3 / (wall * threads as f64).max(1e-9);
     let crowd = if load == Load::Idle {
@@ -1217,7 +1233,7 @@ fn tell_frames(spent: &[FrameSpent], load: Load, late: &mut [u64]) {
         )
     };
     println!(
-        "whole frames, {threads} list threads, {}: {:.2} ms a frame at the median (p10 {:.2}, p90 {:.2}), the threads applying {:.0}% of it, {:.2} us a draw applying and {:.2} on a processor, {:.1} ms on a processor a frame, of the applying {:.0}% on efficiency cores; threads at below normal woke {} us late at the median, {} at the 99th percentile, {} at most, of {} wakes; the writers took {writing:.2} ms a frame{crowd}",
+        "whole frames, {threads} list threads, {}: {:.2} ms a frame at the median (p10 {:.2}, p90 {:.2}), the threads applying {:.0}% of it, {:.2} us a draw applying and {:.2} on a processor, {:.1} ms on a processor a frame, of the applying {:.0}% on efficiency cores; threads at below normal woke {} us late at the median, {} at the 99th percentile, {} at most, of {} wakes; the writers took {writing:.2} ms a frame, on their threads {:.2} ms inside list calls and {:.2} making views at their binds and writes, one in 16 timed{crowd}",
         load.told(),
         at_percent(&walls, 50).unwrap_or(0.0),
         at_percent(&walls, 10).unwrap_or(0.0),
@@ -1231,6 +1247,8 @@ fn tell_frames(spent: &[FrameSpent], load: Load, late: &mut [u64]) {
         at_percent(late, 99).unwrap_or(0),
         late.last().copied().unwrap_or(0),
         late.len(),
+        inside[0],
+        inside[1],
     );
 }
 

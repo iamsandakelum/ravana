@@ -1606,9 +1606,10 @@ pub fn end_holding_everywhere(picked: impl Fn(&Held) -> bool) {
 /// found to differ in the second; then the views made by kind, the views
 /// found standing no more by reason and the views ended by reason, a
 /// frame, and the staged views named for mirrored slots whose card views
-/// were made from other records. The views made, found and ended, with
-/// those ended idle and those ended as the answers moved, go to Ravana's
-/// panels while one shows.
+/// were made from other records, with the milliseconds a frame the game's
+/// threads spent making views at their binds and writes. The views made,
+/// found and ended, with those ended idle and those ended as the answers
+/// moved, go to Ravana's panels while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
@@ -1624,6 +1625,7 @@ fn speak(frames: u64, _long: bool) {
         .each_ref()
         .map(|counted| counted.swap(0, Ordering::Relaxed));
     let frame_of = |amount: u64| amount as f64 / frames.max(1) as f64;
+    let ahead_ms = frame_of(ahead::take_micros()) / 1000.0;
     let [made, found, ended, stale, checked, differed, ..] = counts;
     crate::output::overlay::staged_second(
         frame_of(made),
@@ -1665,7 +1667,7 @@ fn speak(frames: u64, _long: bool) {
         ("standing", AHEAD_STANDING),
         ("elsewhere", AHEAD_ELSEWHERE),
     ]);
-    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), from_slots = per(counts[FROM_SLOTS]), slots_differed = counts[SLOTS_DIFFERED], refused = per(counts[REFUSED]), ahead = %ahead, views_ahead = ahead::on(), by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), seen = crate::draw::seen::on(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, the records readied from their staged views, the staged slots lists readied from the views made into them, those a check found readied with work left in the second, and the views asked for that found no free slot, every slot of their region standing or waiting; and the views of placed buffers made at the game's write, those a list found, the writes whose view stood already and those into no heap with a staged region (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY, RAVANA_STAGED_SEEN, RAVANA_STAGED_SEEN_CHECK, RAVANA_VIEWS_AHEAD)");
+    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), from_slots = per(counts[FROM_SLOTS]), slots_differed = counts[SLOTS_DIFFERED], refused = per(counts[REFUSED]), ahead = %ahead, ahead_ms = format_args!("{ahead_ms:.2}"), views_ahead = ahead::on(), by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), seen = crate::draw::seen::on(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, the records readied from their staged views, the staged slots lists readied from the views made into them, those a check found readied with work left in the second, and the views asked for that found no free slot, every slot of their region standing or waiting; and the views of placed buffers made at the game's write, those a list found, the writes whose view stood already and those into no heap with a staged region, with the milliseconds the game's threads spent making them at their binds and writes, one in 16 timed (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY, RAVANA_STAGED_SEEN, RAVANA_STAGED_SEEN_CHECK, RAVANA_VIEWS_AHEAD)");
 }
 
 pub mod ahead;

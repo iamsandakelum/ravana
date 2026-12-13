@@ -207,8 +207,9 @@ static CLOCKS: Mutex<Vec<(ravana_sys::cpu::ThreadClock, u64)>> = Mutex::new(Vec:
 const TIMED_ONE_IN: u64 = 16;
 
 /// Since the calls' last line: the game's list calls and the microseconds
-/// its threads spent inside them, both from the calls timed.
-static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// its threads spent inside them, both from the calls timed; then the
+/// calls applied at the call and their microseconds, every one timed.
+static CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 thread_local! {
     /// The list calls this thread made, for the one in sixteen it times.
@@ -936,9 +937,11 @@ fn speak_costs(frames: u64, _long: bool) {
 
 /// The calls' line each meter second, per frame: the game's list calls and
 /// the milliseconds its threads spent inside them, from the calls timed,
-/// one in sixteen, with the switch or without.
+/// one in sixteen, with the switch or without; then the calls its threads
+/// applied at the call, from a bind of a bake's pipeline on, and their
+/// milliseconds, a part of the time inside.
 fn speak_calls(frames: u64, _long: bool) {
-    let [calls, micros] = CALLS
+    let [calls, micros, at_call, at_call_micros] = CALLS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     if calls == 0 {
@@ -946,7 +949,7 @@ fn speak_calls(frames: u64, _long: bool) {
     }
     let per = |count: u64| format!("{:.0}", per_frame(count, frames));
     let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
-    tracing::info!(target: "host", calls = per(calls), inside_ms = millis(micros), written_down = THIN.on(), "the game's list calls a frame and its threads' time inside them, one in 16 timed");
+    tracing::info!(target: "host", calls = per(calls), inside_ms = millis(micros), at_call = per(at_call), at_call_ms = millis(at_call_micros), written_down = THIN.on(), "the game's list calls a frame and its threads' time inside them, one in 16 timed, and of them the calls applied at the call, from a bind of a bake's pipeline on, every one timed");
 }
 
 /// `count` a frame of `frames` frames.
@@ -1058,8 +1061,10 @@ unsafe fn written(
     SPEAKING.call_once(|| crate::output::meter::add_speaker(speak_calls));
     let began = Instant::now();
     unsafe { written_now(this, call, submitted) };
+    let micros = micros_since(began) * TIMED_ONE_IN;
     CALLS[0].fetch_add(TIMED_ONE_IN, Ordering::Relaxed);
-    CALLS[1].fetch_add(micros_since(began) * TIMED_ONE_IN, Ordering::Relaxed);
+    CALLS[1].fetch_add(micros, Ordering::Relaxed);
+    ravana_core::held::add(ravana_core::held::Held::ListCalls, micros);
 }
 
 /// [`written`] itself: at once without the switch or while the list is
@@ -1079,7 +1084,9 @@ unsafe fn written_now<C: FnOnce(*mut c_void) + Send + 'static>(
     }
     let stream = unsafe { Object::<List>::state(this) }.stream();
     if stream.at_call.load(Ordering::Relaxed) {
+        let began = Instant::now();
         call(this);
+        applied_at_call(began);
         return;
     }
     let at = this.expose_provenance();
@@ -1089,6 +1096,15 @@ unsafe fn written_now<C: FnOnce(*mut c_void) + Send + 'static>(
     } else {
         stream.defer_as(call, std::any::type_name::<C>);
     }
+}
+
+/// Counts a call applied at the call, begun at `began`, for the calls'
+/// line and as what can hold a frame.
+fn applied_at_call(began: Instant) {
+    let micros = micros_since(began);
+    CALLS[2].fetch_add(1, Ordering::Relaxed);
+    CALLS[3].fetch_add(micros, Ordering::Relaxed);
+    ravana_core::held::add(ravana_core::held::Held::AtCall, micros);
 }
 
 /// Hands the calls the list at `this` wrote down to the threads, as its

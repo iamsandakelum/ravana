@@ -16,6 +16,10 @@
 //! region is left to the bind and counted, so a run tells where the game
 //! writes its views.
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
 use ravana_core::switches::{Flag, Rule};
 
 use super::{AHEAD_ELSEWHERE, Ahead, Region, count};
@@ -31,10 +35,24 @@ static AHEAD: Flag = Flag::new("RAVANA_VIEWS_AHEAD", Rule::OnUnlessZero);
 /// The most entries of a table looked at for views to make.
 const MOST_ENTRIES: u32 = 64;
 
+/// One in how many of a thread's binds and writes that make views is
+/// timed.
+const TIMED_ONE_IN: u64 = 16;
+
+/// Since the staged views' last line: the microseconds the game's threads
+/// spent making views at their binds and writes, from those timed.
+static MICROS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The binds and writes this thread made views at, for the one in
+    /// sixteen it times.
+    static LOOKS: Cell<u64> = const { Cell::new(0) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// What the tests take [`on`] to say on their thread.
-    pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static TESTED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether views of placed buffers are made at the game's calls:
@@ -76,6 +94,37 @@ pub fn wanted(view: &TitleView) -> bool {
     on() && placed_buffer(view)
 }
 
+/// Whether this thread times the bind or write it makes views at now: one
+/// in sixteen.
+fn timed_now() -> bool {
+    LOOKS.with(|looks| {
+        let turn = looks.get().wrapping_add(1);
+        looks.set(turn);
+        turn % TIMED_ONE_IN == 0
+    })
+}
+
+/// Runs `look`, the views made at a bind or a write, timing one in sixteen
+/// of this thread's, the time counted sixteen times for the staged views'
+/// line and as what can hold a frame.
+fn timed(look: impl FnOnce()) {
+    if !timed_now() {
+        look();
+        return;
+    }
+    let began = Instant::now();
+    look();
+    let micros = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX) * TIMED_ONE_IN;
+    MICROS.fetch_add(micros, Ordering::Relaxed);
+    ravana_core::held::add(ravana_core::held::Held::ViewsAhead, micros);
+}
+
+/// The microseconds the game's threads spent making views at their binds
+/// and writes since the last ask, from those timed.
+pub(super) fn take_micros() -> u64 {
+    MICROS.swap(0, Ordering::Relaxed)
+}
+
 /// After the game wrote the record of a view [`wanted`] says is made at
 /// the write at `handle`: the card side of the heap holding it follows the
 /// write, and in the same look at the heaps the view's staged view is made
@@ -88,7 +137,9 @@ pub fn written(handle: usize) {
         let pc = heap.card_made()?;
         let region = pc.staged()?;
         if slot >= pc.sizing().mirrored {
-            made(heap, (pc, region), slot, moments());
+            timed(|| {
+                made(heap, (pc, region), slot, moments());
+            });
         }
         Some(())
     })
@@ -105,9 +156,13 @@ pub fn written(handle: usize) {
 /// shows that record in, which lists name in place; 64 entries at
 /// most.
 pub fn table_bound(first: u64, layout: u64) {
-    if !on() {
-        return;
+    if on() {
+        timed(|| bound(first, layout));
     }
+}
+
+/// [`table_bound`] with the switch on.
+fn bound(first: u64, layout: u64) {
     let (Some(count), Ok(start)) = (
         crate::descriptor::fills::slots(layout),
         usize::try_from(first),
@@ -160,4 +215,17 @@ fn made(
         let span = crate::descriptor::pc::memory_span(Some(&view));
         Some((shown, kept, span, Some(view)))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// A thread times one bind or write in sixteen: of its first 32, the
+    /// 16th and the 32nd.
+    #[test]
+    fn one_look_in_sixteen_is_timed() {
+        let timed = std::thread::spawn(|| (1..=32).filter(|_| super::timed_now()).count())
+            .join()
+            .unwrap();
+        assert_eq!(timed, 2);
+    }
 }

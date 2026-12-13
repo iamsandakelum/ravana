@@ -236,7 +236,7 @@ fn closures_of_every_shape_are_applied_and_dropped_once() {
 
 /// With `RAVANA_THIN`, a list binding a bake's pipeline waits until the
 /// calls another list handed over before are applied, then is applied at
-/// its calls, until it binds another pipeline.
+/// its calls, each counted so, until it binds another pipeline.
 #[test]
 fn a_bake_bind_waits_for_every_list_before_it() {
     use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12PipelineState};
@@ -316,8 +316,13 @@ fn a_bake_bind_waits_for_every_list_before_it() {
     );
     let at_once = Arc::new(AtomicBool::new(false));
     let noted = Arc::clone(&at_once);
+    let counted = super::CALLS[2].load(Ordering::Relaxed);
     unsafe { super::write(list, move |_| noted.store(true, Ordering::Release)) };
     assert!(at_once.load(Ordering::Acquire), "applied at the call");
+    assert!(
+        super::CALLS[2].load(Ordering::Relaxed) > counted,
+        "counted as applied at the call"
+    );
     unsafe { set_pipeline(list, std::ptr::null_mut()) };
     assert!(
         !unsafe { Object::<List>::state(list) }

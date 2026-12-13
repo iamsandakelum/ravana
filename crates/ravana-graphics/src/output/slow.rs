@@ -108,8 +108,11 @@ impl Slow {
             faults_ms = %by(Held::Faults),
             streaming_ms = %by(Held::Streaming),
             pager_ms = %by(Held::Pager),
+            list_calls_ms = %by(Held::ListCalls),
+            at_call_ms = %by(Held::AtCall),
+            views_ahead_ms = %by(Held::ViewsAhead),
             mostly = %mostly,
-            "frames over 50 ms in the last second and what held them, summed over them: the submission line's time with nothing in it (the game had not submitted), gathering lists, working and waiting, the card idle, and within or beside those the flight waits, streamed levels' drains and allotments on the line, the game's presents waiting for the line, its binds of bakes waiting for every list, draws held for pipelines, guarded-memory write faults, DirectStorage's workers busy (summed over them) and the game's calls into streamed memory; then how many the line spent mostly in each of its states"
+            "frames over 50 ms in the last second and what held them, summed over them: the submission line's time with nothing in it (the game had not submitted), gathering lists, working and waiting, the card idle, and within or beside those the flight waits, streamed levels' drains and allotments on the line, the game's presents waiting for the line, its binds of bakes waiting for every list, draws held for pipelines, guarded-memory write faults, DirectStorage's workers busy (summed over them), the game's calls into streamed memory, its threads inside its list calls (one in 16 timed), applying them at the call, and making views of its per-draw memory at its binds and writes (one in 16 timed), each summed over its threads; then how many the line spent mostly in each of its states"
         );
     }
 }
