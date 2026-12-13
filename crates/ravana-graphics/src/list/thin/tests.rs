@@ -11,7 +11,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Chunk, Cost, Stream, core_kind, count_of, top, trimmed};
 
@@ -347,6 +347,35 @@ fn one_call_in_sixteen_is_timed() {
     assert_eq!(timed, 2);
 }
 
+/// A thread's time inside list calls reaches the calls' totals in
+/// nanoseconds, with the timed calls, once it holds eight stretches, and
+/// what can hold a frame in whole microseconds, the rest kept for later.
+#[test]
+fn time_inside_reaches_the_totals_in_batches() {
+    use ravana_core::held::{Held, read};
+
+    let added = std::thread::spawn(|| {
+        let before = [
+            super::CALLS[0].load(Ordering::Relaxed),
+            super::CALLS[1].load(Ordering::Relaxed),
+            read()[Held::ListCalls as usize],
+        ];
+        for _ in 0..8 {
+            super::hold_inside(1_300, 16);
+        }
+        [
+            super::CALLS[0].load(Ordering::Relaxed) - before[0],
+            super::CALLS[1].load(Ordering::Relaxed) - before[1],
+            read()[Held::ListCalls as usize] - before[2],
+        ]
+    })
+    .join()
+    .unwrap();
+    assert!(added[0] >= 128, "{added:?}");
+    assert!(added[1] >= 10_400, "{added:?}");
+    assert!(added[2] >= 10, "{added:?}");
+}
+
 /// A kind of call the costs test writes down.
 fn kind_one() -> &'static str {
     "ravana_graphics::list::methods::draw::{{closure}}"
@@ -409,4 +438,146 @@ fn the_threads_are_counted_by_the_switch_or_the_room_left() {
     assert_eq!(count_of(None, Some(4)), 8);
     assert_eq!(count_of(None, Some(60)), 32);
     assert_eq!(count_of(None, None), 8);
+}
+
+/// The calls each bench writer writes down.
+const BENCH_CALLS: u32 = 200_000;
+
+/// The calls a bench writer's list takes before it is closed, as the
+/// game's busiest lists take.
+const BENCH_PER_LIST: u32 = 400;
+
+/// The words of the memory each bench writer works through beside its
+/// calls, as the game's threads work through their own: 8 MiB.
+const BENCH_GAME_WORDS: usize = 1 << 20;
+
+/// The words of its memory a bench writer touches before each call.
+const BENCH_TOUCHES: u32 = 24;
+
+/// What a bench writer does before each call: `touches` words of `game`
+/// stepped to in turn from `seed`, each added to, standing for the game's
+/// own work between its calls; the seed for the next.
+fn game_work(game: &mut [u64], seed: u64, touches: u32) -> u64 {
+    let mut seed = seed;
+    for _ in 0..touches {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let at = usize::try_from(seed).unwrap_or(0) & (game.len() - 1);
+        game[at] = game[at].wrapping_add(1);
+    }
+    seed
+}
+
+/// Eight writers' nanoseconds a call at the median, the lowest and the
+/// highest, each writing [`BENCH_CALLS`] calls down into a stream of its
+/// own, closed every [`BENCH_PER_LIST`], with `touches` words of its own
+/// memory touched before each, the threads applying list calls taking them
+/// as they come; `call` makes each call's closure from its number. With
+/// `written` false the calls are not written and only the work is timed.
+fn writers_cost<F: FnOnce() + Send + 'static>(
+    touches: u32,
+    written: bool,
+    call: fn(u32) -> F,
+) -> (f64, f64, f64) {
+    let writers = 8;
+    let met = Arc::new(std::sync::Barrier::new(writers));
+    let threads: Vec<_> = (0..writers)
+        .map(|writer| {
+            let met = Arc::clone(&met);
+            std::thread::spawn(move || {
+                let stream = Arc::new(Stream::default());
+                let mut game = vec![0_u64; BENCH_GAME_WORDS];
+                let mut seed = 0x9E37_79B9_7F4A_7C15_u64 ^ (writer as u64 + 1);
+                met.wait();
+                let began = Instant::now();
+                for number in 0..BENCH_CALLS {
+                    seed = game_work(&mut game, seed, touches);
+                    if !written {
+                        continue;
+                    }
+                    stream.defer(call(number));
+                    if number % BENCH_PER_LIST == BENCH_PER_LIST - 1 {
+                        stream.flush();
+                    }
+                }
+                let spent = began.elapsed();
+                stream.settle();
+                std::hint::black_box(&game);
+                spent
+            })
+        })
+        .collect();
+    let mut each: Vec<f64> = threads
+        .into_iter()
+        .map(|thread| thread.join().unwrap().as_secs_f64() * 1e9 / f64::from(BENCH_CALLS))
+        .collect();
+    each.sort_by(f64::total_cmp);
+    (each[each.len() / 2], each[0], each[each.len() - 1])
+}
+
+/// A call of 24 bytes, shaped as a draw's.
+fn small_call(number: u32) -> impl FnOnce() + Send + 'static {
+    let words = (number, 3_u32, 5_u32, 7_u32, 11_u32, 13_u32);
+    move || {
+        std::hint::black_box(words);
+    }
+}
+
+/// A call of 48 bytes, a draw's with 24 more, as a call's entry is 24
+/// bytes more than it needs.
+fn larger_call(number: u32) -> impl FnOnce() + Send + 'static {
+    let words = (number, 3_u32, 5_u32, 7_u32, 11_u32, 13_u32);
+    let more = (number, 17_u32, 19_u32, 23_u32, 29_u32, 31_u32);
+    move || {
+        std::hint::black_box((words, more));
+    }
+}
+
+/// The cost of writing calls down on the game's threads, a bench: with
+/// `--ignored --nocapture` in release, eight threads each write 200,000
+/// calls into a list of its own closed after every 400, the threads
+/// applying list calls taking them as they come: the nanoseconds a call
+/// took its writer at the median, with no other work and with 24 words of
+/// the writer's own 8 MiB touched before each call, as the game's threads
+/// work through their own memory between calls, that work timed alone and
+/// taken away; for calls of 24 bytes, shaped as a draw's, and of 48. Beside
+/// them, the same calls pushed into a chunk of one thread's own, with no
+/// lock and no hand-over, and a lock taken and let go alone.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release"]
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a bench's nanoseconds are far below 2^52"
+)]
+fn written_down_cost() {
+    let quiet = writers_cost(0, true, small_call);
+    let work = writers_cost(BENCH_TOUCHES, false, small_call);
+    let busy = writers_cost(BENCH_TOUCHES, true, small_call);
+    let larger = writers_cost(BENCH_TOUCHES, true, larger_call);
+    let mut chunk = Chunk::default();
+    let began = Instant::now();
+    for number in 0..BENCH_CALLS {
+        chunk.push(small_call(number), kind_one);
+        if chunk.full() {
+            chunk.discard();
+        }
+    }
+    let alone = began.elapsed().as_nanos() as f64 / f64::from(BENCH_CALLS);
+    let lock = Mutex::new(0_u32);
+    let began = Instant::now();
+    for number in 0..BENCH_CALLS {
+        *super::locked(&lock) = number;
+    }
+    let locking = began.elapsed().as_nanos() as f64 / f64::from(BENCH_CALLS);
+    println!(
+        "written down, 8 writers, ns a call at the median (lowest to highest): quiet {:.1} ({:.1} to {:.1}); amid their own work {:.1} for 24 bytes and {:.1} for 48, the work alone {:.1} taken away; pushed into a chunk of its own {alone:.1}; a lock alone {locking:.1}",
+        quiet.0,
+        quiet.1,
+        quiet.2,
+        busy.0 - work.0,
+        larger.0 - work.0,
+        work.0,
+    );
 }

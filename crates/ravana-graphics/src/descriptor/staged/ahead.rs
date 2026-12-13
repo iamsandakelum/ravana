@@ -43,14 +43,23 @@ const MOST_ENTRIES: u32 = 64;
 /// timed.
 const TIMED_ONE_IN: u64 = 16;
 
-/// Since the staged views' last line: the microseconds the game's threads
+/// Since the staged views' last line: the nanoseconds the game's threads
 /// spent making views at their binds and writes, from those timed.
-static MICROS: AtomicU64 = AtomicU64::new(0);
+static NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// The timed binds and writes a thread holds the time of before adding it
+/// to the staged views' total and to what can hold a frame.
+const LOOKS_BATCH: u32 = 8;
 
 thread_local! {
     /// The binds and writes this thread made views at, for the one in
     /// sixteen it times.
     static LOOKS: Cell<u64> = const { Cell::new(0) };
+
+    /// This thread's time making views not yet added to the totals: its
+    /// nanoseconds, the timed looks among it, and the nanoseconds under a
+    /// whole microsecond what can hold a frame has not been given.
+    static SPENT: Cell<(u64, u32, u64)> = const { Cell::new((0, 0, 0)) };
 }
 
 #[cfg(test)]
@@ -110,7 +119,8 @@ fn timed_now() -> bool {
 
 /// Runs `look`, the views made at a bind or a write, timing one in sixteen
 /// of this thread's, the time counted sixteen times for the staged views'
-/// line and as what can hold a frame.
+/// line and as what can hold a frame, in nanoseconds, a thread's held and
+/// added at every [`LOOKS_BATCH`]th timed look.
 fn timed(look: impl FnOnce()) {
     if !timed_now() {
         look();
@@ -118,15 +128,25 @@ fn timed(look: impl FnOnce()) {
     }
     let began = Instant::now();
     look();
-    let micros = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX) * TIMED_ONE_IN;
-    MICROS.fetch_add(micros, Ordering::Relaxed);
-    ravana_core::held::add(ravana_core::held::Held::ViewsAhead, micros);
+    let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX) * TIMED_ONE_IN;
+    SPENT.with(|spent| {
+        let (held, looks, under) = spent.get();
+        let (held, looks) = (held + nanos, looks + 1);
+        if looks < LOOKS_BATCH {
+            spent.set((held, looks, under));
+            return;
+        }
+        NANOS.fetch_add(held, Ordering::Relaxed);
+        let all = held + under;
+        ravana_core::held::add(ravana_core::held::Held::ViewsAhead, all / 1000);
+        spent.set((0, 0, all % 1000));
+    });
 }
 
-/// The microseconds the game's threads spent making views at their binds
+/// The nanoseconds the game's threads spent making views at their binds
 /// and writes since the last ask, from those timed.
-pub(super) fn take_micros() -> u64 {
-    MICROS.swap(0, Ordering::Relaxed)
+pub(super) fn take_nanos() -> u64 {
+    NANOS.swap(0, Ordering::Relaxed)
 }
 
 /// After the game wrote the record of a view [`wanted`] says is made at

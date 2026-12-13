@@ -1637,8 +1637,8 @@ fn speak(frames: u64, _long: bool) {
         .each_ref()
         .map(|counted| counted.swap(0, Ordering::Relaxed));
     let frame_of = |amount: u64| amount as f64 / frames.max(1) as f64;
-    let ahead_ms = frame_of(ahead::take_micros()) / 1000.0;
-    let apart_ms = frame_of(ahead::apart::take_busy_micros()) / 1000.0;
+    let ahead_ms = frame_of(ahead::take_nanos()) / 1e6;
+    let apart_ms = frame_of(ahead::apart::take_busy_nanos()) / 1e6;
     let [made, found, ended, stale, checked, differed, ..] = counts;
     crate::output::overlay::staged_second(
         frame_of(made),

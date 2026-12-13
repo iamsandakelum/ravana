@@ -64,7 +64,7 @@ static ASLEEP: AtomicBool = AtomicBool::new(false);
 /// Whether a call came since the thread last woke, and its wake.
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
-/// The microseconds the thread spent making views since the staged views'
+/// The nanoseconds the thread spent making views since the staged views'
 /// last line.
 static BUSY: AtomicU64 = AtomicU64::new(0);
 
@@ -209,8 +209,8 @@ fn take_all(queues: &[Arc<Queue>], taken: &mut Vec<Call>) -> bool {
         }
     }
     if any {
-        let micros = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
-        BUSY.fetch_add(micros, Ordering::Relaxed);
+        let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        BUSY.fetch_add(nanos, Ordering::Relaxed);
     }
     any
 }
@@ -243,8 +243,8 @@ fn sleep(queues: &[Arc<Queue>], joined: u64) {
     ASLEEP.store(false, Ordering::SeqCst);
 }
 
-/// The microseconds the thread spent making views since the last ask.
-pub(crate) fn take_busy_micros() -> u64 {
+/// The nanoseconds the thread spent making views since the last ask.
+pub(crate) fn take_busy_nanos() -> u64 {
     BUSY.swap(0, Ordering::Relaxed)
 }
 
