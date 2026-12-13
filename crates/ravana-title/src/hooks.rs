@@ -34,6 +34,7 @@ mod video;
 mod views;
 mod waits;
 mod weather;
+mod zeroing;
 
 pub use allotments::{AllotmentSites, Rewrite};
 pub use camera::{
@@ -95,6 +96,7 @@ pub use weather::{
     DATA_RAIN as WEATHER_DATA_RAIN, DATA_SECOND as WEATHER_DATA_SECOND,
     TYPE_BYTES as WEATHER_TYPE_BYTES, TYPE_DATA as WEATHER_TYPE_DATA, Weather,
 };
+pub use zeroing::Zeroing;
 
 /// A function of the game's that Ravana's code takes the place of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +288,8 @@ pub struct Hooks {
     pub unsubscribes: Unsubscribes,
     /// The frame loop's tick and frame token post.
     pub frame_loop: FrameLoop,
+    /// The clearing of a large object by `CLZERO` loops.
+    pub zeroing: Zeroing,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -411,6 +415,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     interface_movies: interface::INTERFACE_MOVIES_1_0_2_1,
     unsubscribes: subscriptions::UNSUBSCRIBES_1_0_2_1,
     frame_loop: frame_loop::FRAME_LOOP_1_0_2_1,
+    zeroing: zeroing::ZEROING_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
