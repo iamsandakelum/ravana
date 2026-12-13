@@ -440,7 +440,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 | Move | <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> | Accelerate · brake and reverse | <kbd>W</kbd> · <kbd>S</kbd> |
 | Sprint · jump · crouch | <kbd>Shift</kbd> · <kbd>Space</kbd> · <kbd>Ctrl</kbd> | Steer · lean | <kbd>A</kbd> <kbd>D</kbd> · <kbd>Shift</kbd> <kbd>Ctrl</kbd> |
 | Enter a vehicle, interact | <kbd>F</kbd> or <kbd>E</kbd> | Handbrake · get out | <kbd>Space</kbd> · <kbd>F</kbd> |
-| Take cover · melee | <kbd>Q</kbd> · <kbd>R</kbd> | Horn · headlights | <kbd>E</kbd> · <kbd>H</kbd> (hold <kbd>X</kbd> to duck) |
+| Take cover · melee | <kbd>Q</kbd> · <kbd>R</kbd> | Horn · headlights | <kbd>N</kbd> or <kbd>E</kbd> · <kbd>H</kbd> (hold <kbd>X</kbd> to duck) |
 | Fire · aim | Left mouse · right mouse | Vehicle menu (hold) | <kbd>Q</kbd> |
 | Holster (tap) · weapon wheel (hold) | <kbd>Tab</kbd> | Fire from the vehicle | Left mouse |
 | Look behind · camera view | <kbd>C</kbd> · <kbd>V</kbd> | Indicators | <kbd>←</kbd> <kbd>→</kbd> |
@@ -456,8 +456,8 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 | Flying | | Menus | |
 |---|---|---|---|
 | Throttle up · down | <kbd>W</kbd> · <kbd>S</kbd> | Accept · back | <kbd>Enter</kbd> or left click · <kbd>Esc</kbd>, <kbd>Backspace</kbd> or right click |
-| Turn left · right | <kbd>A</kbd> · <kbd>D</kbd> | Options | <kbd>Space</kbd> · <kbd>Tab</kbd> |
-| Pitch · roll | <kbd>Num8</kbd> <kbd>Num5</kbd> · <kbd>Num4</kbd> <kbd>Num6</kbd> (or <kbd>I</kbd> <kbd>K</kbd> · <kbd>J</kbd> <kbd>L</kbd>) | Tabs · pages | <kbd>Q</kbd> <kbd>E</kbd> · <kbd>Page Down</kbd> <kbd>Page Up</kbd> |
+| Pitch down · up | <kbd>Shift</kbd> · <kbd>Ctrl</kbd> (or <kbd>Num8</kbd> · <kbd>Num5</kbd>, <kbd>I</kbd> · <kbd>K</kbd>) | Options | <kbd>Space</kbd> · <kbd>Tab</kbd> |
+| Roll · turn left and right | <kbd>A</kbd> <kbd>D</kbd> (or <kbd>Num4</kbd> <kbd>Num6</kbd>, <kbd>J</kbd> <kbd>L</kbd>) · <kbd>Q</kbd> <kbd>E</kbd> | Tabs · pages | <kbd>Q</kbd> <kbd>E</kbd> · <kbd>Page Down</kbd> <kbd>Page Up</kbd> |
 | Fire · landing gear | Left mouse or <kbd>Space</kbd> · <kbd>G</kbd> | Move | Arrow keys or <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> |
 |  |  | Scroll | The wheel (sideways with <kbd>Shift</kbd>) · <kbd>I</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> |
 

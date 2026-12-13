@@ -83,7 +83,7 @@ const DRIVING: &[(&str, &[&str])] = &[
     ("lean_back", &["LCtrl"]),
     ("handbrake", &["Space"]),
     ("exit", &["F"]),
-    ("horn", &["E"]),
+    ("horn", &["N", "E"]),
     ("headlights", &["H", "X"]),
     ("vehicle_duck", &["X"]),
     ("vehicle_menu", &["Q", "Left"]),
@@ -106,20 +106,23 @@ const BICYCLE: &[(&str, &[&str])] = &[
     ("bell", &["E"]),
 ];
 
-/// Flying; what it shares with driving is inherited, but I, K, J and L
-/// pitch and roll here, so the camera's look keys are none.
+/// Flying: W and S throttle, Shift and Ctrl pitch, A and D roll, Q and E
+/// yaw and G works the landing gear; what it shares with driving is
+/// inherited, but Q yaws rather than holding the vehicle menu, and I, K,
+/// J and L pitch and roll here, so the camera's look keys are none.
 const AIRCRAFT: &[(&str, &[&str])] = &[
     ("throttle_up", &["W"]),
     ("throttle_down", &["S"]),
-    ("yaw_left", &["A"]),
-    ("yaw_right", &["D"]),
-    ("pitch_forward", &["Num8", "I"]),
-    ("pitch_back", &["Num5", "K"]),
-    ("roll_left", &["Num4", "J"]),
-    ("roll_right", &["Num6", "L"]),
+    ("yaw_left", &["Q"]),
+    ("yaw_right", &["E"]),
+    ("pitch_forward", &["LShift", "Num8", "I"]),
+    ("pitch_back", &["LCtrl", "Num5", "K"]),
+    ("roll_left", &["A", "Num4", "J"]),
+    ("roll_right", &["D", "Num6", "L"]),
     ("attack", &["Mouse1", "Space"]),
     ("landing_gear", &["G"]),
     ("radio_toggle", &["Left"]),
+    ("vehicle_menu", &["Left"]),
     ("look_up", &[]),
     ("look_down", &[]),
     ("look_left", &[]),

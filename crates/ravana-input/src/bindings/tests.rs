@@ -199,7 +199,17 @@ fn vehicle_outputs() {
     assert_eq!(driving("LShift"), Some(Output::Axis(Control::LeftStickUp)));
     assert_eq!(driving("Tab"), Some(Output::Button(Control::LeftShoulder)));
     let aircraft = |name| table.output(Layer::Aircraft, key(name));
-    assert_eq!(aircraft("A"), Some(Output::Button(Control::X)));
+    assert_eq!(aircraft("Q"), Some(Output::Button(Control::X)));
+    assert_eq!(aircraft("E"), Some(Output::Button(Control::B)));
+    assert_eq!(aircraft("A"), Some(Output::Axis(Control::LeftStickLeft)));
+    assert_eq!(aircraft("D"), Some(Output::Axis(Control::LeftStickRight)));
+    assert_eq!(aircraft("LShift"), Some(Output::Axis(Control::LeftStickUp)));
+    assert_eq!(
+        aircraft("LCtrl"),
+        Some(Output::Axis(Control::LeftStickDown))
+    );
+    assert_eq!(aircraft("W"), Some(Output::Button(Control::RightTrigger)));
+    assert_eq!(aircraft("S"), Some(Output::Button(Control::LeftTrigger)));
     assert_eq!(aircraft("Num8"), Some(Output::Axis(Control::LeftStickUp)));
     assert_eq!(
         aircraft("Space"),
@@ -715,7 +725,7 @@ fn laid_out(layout: Layout) -> Table {
 /// In every layout the game offers, the series' PC keys press the buttons
 /// the layout gives their actions: on foot `LShift` sprints, Space jumps,
 /// `LCtrl` ducks and F gets into a vehicle; at the wheel F gets out, Space
-/// pulls the handbrake, W accelerates and E sounds the horn.
+/// pulls the handbrake, W accelerates and N and E sound the horn.
 #[test]
 fn keys_follow_every_layout() {
     for layout in Layout::ALL {
@@ -744,6 +754,7 @@ fn keys_follow_every_layout() {
                 "W",
                 "VEHICLE_ACCELERATE",
             ),
+            (Layer::Driving, Situation::Vehicle, "N", "VEHICLE_HORN"),
             (Layer::Driving, Situation::Vehicle, "E", "VEHICLE_HORN"),
         ] {
             let wanted = place(situation, game);
