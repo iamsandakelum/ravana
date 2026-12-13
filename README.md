@@ -911,6 +911,25 @@ cargo xtask ci
 
 `cargo xtask ci` stops at the first failure. It runs the repository policy, comment, stale-code and switch checks. Then it runs `cargo fmt --check`, `cargo clippy`, `cargo test` and `cargo doc`, with warnings as errors, and `cargo deny check` if it is installed.
 
+A profile-guided release is optimised with counts taken in play. It needs the toolchain's LLVM tools once:
+
+```cmd
+rustup component add llvm-tools
+
+rem 1. A build that counts the paths its code runs; its version says instrumented, never release it
+cargo xtask dist --pgo-generate
+
+rem 2. Play with target\x86_64-pc-windows-msvc\dist\ravana.exe, then merge the counts
+cargo xtask pgo-merge
+
+rem 3. The release, optimised with the merged profile
+cargo xtask dist --pgo-use %LOCALAPPDATA%\Ravana\pgo\ravana.profdata
+```
+
+- The instrumented build writes its counts to the `pgo` folder of Ravana's home every minute and when Ravana ends the game.
+- `pgo-merge` takes `--from FOLDER` and `--to FILE`. It refuses to write a profile into the repository.
+- Both profile-guided builds land in `target\x86_64-pc-windows-msvc\dist`.
+
 ### Tests
 
 - The workspace has over 3,400 unit tests.

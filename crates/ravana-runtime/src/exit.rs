@@ -3,10 +3,11 @@
 //! the handlers registered for the process's end, Ravana's among them:
 //! that one takes the attached images out of the notice list, stops thread
 //! notices, saves the pipeline library and play history for the next
-//! start, shuts DLSS's Streamline down before the devices go, and ends
-//! every other thread under a five-second watchdog, then
-//! tells the images the process is going, the DLLs last attached first and
-//! then the executable. Images that do not finish in time are abandoned.
+//! start, shuts DLSS's Streamline down before the devices go, writes an
+//! instrumented build's path counts, and ends every other thread under a
+//! five-second watchdog, then tells the images the process is going, the
+//! DLLs last attached first and then the executable. Images that do not
+//! finish in time are abandoned.
 
 use std::sync::Once;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -53,15 +54,18 @@ pub(crate) fn register() {
 
 /// Ravana's handler for the process's end: the session's frame time lows
 /// are said, the pipeline library and play history are saved while every
-/// thread still runs, as one ended may hold their locks, and the log's
-/// lines given a short while to reach its file, then the images are told
-/// as `ExitProcess` would tell them, once every other thread is ended.
+/// thread still runs, as one ended may hold their locks, a build
+/// instrumented for profile-guided optimisation writes its path counts,
+/// and the log's lines are given a short while to reach its file, then the
+/// images are told as `ExitProcess` would tell them, once every other
+/// thread is ended.
 extern "C" fn at_exit() {
     let images = notices::take_all_for_exit();
     start_watchdog();
     ravana_graphics::output::meter::say_lows();
     ravana_graphics::pipeline::build_queue::save_now();
     ravana_graphics::upscale::shut_down();
+    ravana_core::pgo::finish();
     ravana_core::logging::flush(ravana_core::logging::LAST_LINES);
     stop_every_other_thread(&[]);
     detach_for_exit(&images);

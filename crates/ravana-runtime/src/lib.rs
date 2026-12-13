@@ -117,13 +117,15 @@ static BUILD: Text = Text::new("RAVANA_BUILD");
 static WARM: Text = Text::new("RAVANA_WARM");
 
 /// Entry of the prepared game executable: runs the title and ends the
-/// process with its exit code.
+/// process with its exit code, a build instrumented for profile-guided
+/// optimisation writing its path counts last.
 #[unsafe(no_mangle)]
 pub extern "system" fn rv_bootstrap() -> u32 {
     let code = bootstrap().unwrap_or_else(|message| {
         tracing::error!(target: "host", "the title cannot start: {message}");
         FAILED
     });
+    ravana_core::pgo::finish();
     relay::flush(RELAY_DEADLINE);
     unsafe { ExitProcess(code) }
 }
@@ -141,6 +143,7 @@ pub extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_
 /// the title told nothing, as nothing of it is kept.
 fn end_recording() {
     recording::end();
+    ravana_core::pgo::finish();
     relay::flush(RELAY_DEADLINE);
     let process = unsafe { GetCurrentProcess() };
     let _ = unsafe { TerminateProcess(process, 0) };
@@ -288,10 +291,12 @@ fn figures(frames: u64) -> ravana_graphics::output::meter::Figures {
 
 /// What runs just before the process ends once the title is suspended:
 /// the session's frame time lows are said, then the pipeline library is
-/// saved.
+/// saved, and a build instrumented for profile-guided optimisation writes
+/// its path counts.
 fn end_of_run() {
     ravana_graphics::output::meter::say_lows();
     ravana_graphics::pipeline::build_queue::save_now();
+    ravana_core::pgo::finish();
 }
 
 /// Tells the logo on the start screen of each press of A the title takes,
@@ -458,6 +463,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
 /// started.
 fn bootstrap() -> Result<u32, String> {
     init_logging();
+    ravana_core::pgo::start("runtime");
     ravana_graphics::pipeline::book::end_when_recorded(end_recording);
     recording::start();
     if let Some(spec) = WARM.get() {

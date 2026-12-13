@@ -30,7 +30,7 @@ const STYLES: Styles = Styles::styled()
 #[command(
     name = "ravana",
     bin_name = "ravana",
-    version,
+    version = ravana_core::pgo::VERSION,
     override_usage = "ravana [OPTIONS] [COMMAND]",
     after_help = "With no command, ravana opens the launch screen on a console a person is at, \
                   its own as a double click starts it or a shell's window, and Enter there \
@@ -578,7 +578,7 @@ mod tests {
     fn named_ravana_everywhere() {
         assert_eq!(
             Cli::command().render_version(),
-            format!("ravana {}\n", env!("CARGO_PKG_VERSION"))
+            format!("ravana {}\n", ravana_core::pgo::VERSION)
         );
         let error = parse_from(line(&[r"C:\Games\ravana.exe", "doctor", "--bogus"]))
             .err()
