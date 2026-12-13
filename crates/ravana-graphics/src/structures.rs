@@ -21,7 +21,10 @@
 //! clones the source's structure; a copy
 //! the title asks to compact, of a structure built to be compacted, takes
 //! the compacted size the card wrote as its build ended (`posted`) and
-//! compacts it into a range of that size, else clones it. A bottom level
+//! compacts it into a range of that size, else clones it. A copy finding
+//! no source its list may read builds it first from the job the title
+//! asked there before the copy, unless `RAVANA_RT_COPY_SOURCES_ASKED=0`
+//! (`asked`). A bottom level
 //! the title builds neither for updates nor to be compacted is built to
 //! be compacted, and once the card wrote its compacted size Ravana copies
 //! it compacted into a range of that size at the start of a later call,
@@ -88,6 +91,7 @@
 //! restored by a copy in place of its build, and one it does not is kept
 //! once built, unless `RAVANA_RT_CACHE=0` (`cache`).
 
+mod asked;
 pub(crate) mod book;
 mod budget;
 mod cache;
@@ -528,9 +532,10 @@ pub(super) type Rebuild = (Job, bool);
 /// top levels built, updated, built over one alike and built for
 /// updates, with their instances, the levels recorded, the bottom levels
 /// given back alone at the address of a block holding more, the sources
-/// copies built again, and the structures ended as the streamed memory
-/// they lay in was released, since the start.
-static COUNTS: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
+/// copies built again, the structures ended as the streamed memory they
+/// lay in was released, and the sources copies built from the job the
+/// title asked, since the start.
+static COUNTS: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
 
 /// Where [`COUNTS`] counts builds.
 const BUILDS: usize = 0;
@@ -614,6 +619,10 @@ const SOURCES_AGAIN_BUILT: usize = 23;
 /// Where it counts the structures ended as the streamed memory they lay in
 /// was released (`RAVANA_RT_STREAMED_RELEASES`).
 const ENDED_WITH_STREAMED: usize = 24;
+
+/// Where it counts the sources copies built from the job the title asked
+/// there before them (`RAVANA_RT_COPY_SOURCES_ASKED`).
+const SOURCES_ASKED_BUILT: usize = 25;
 
 /// The blocks of structure memory the title was given, by address, with
 /// their bytes.
@@ -731,11 +740,12 @@ pub fn given_back(memory: u64) {
 /// `memory`, of which the title's arena of bottom levels said `told`:
 /// every one in its block where it is a block given back, else the one
 /// built there. The build waiting there for a later frame is dropped at
-/// once; the rest waits for every structure call the title made before it
-/// to be sent and then ends only what those calls put (`ended_in_order`),
-/// unless `RAVANA_RT_GIVE_BACKS_IN_ORDER=0`, which ends it at once
-/// (`ended_at_call`). A range the arena handed out at a block's address is
-/// counted as a first range given back alone.
+/// once, as is the job asked there, every one asked in a block the arena
+/// told whole (`asked`); the rest waits for every structure call the title
+/// made before it to be sent and then ends only what those calls put
+/// (`ended_in_order`), unless `RAVANA_RT_GIVE_BACKS_IN_ORDER=0`, which
+/// ends it at once (`ended_at_call`). A range the arena handed out at a
+/// block's address is counted as a first range given back alone.
 pub fn given_back_told(memory: u64, told: Told) {
     if record::on() {
         record::given_back(memory);
@@ -748,6 +758,8 @@ pub fn given_back_told(memory: u64, told: Told) {
     if told == Told::Range && block.is_some() {
         COUNTS[FIRST_RANGES_ALONE].fetch_add(1, Ordering::Relaxed);
     }
+    let whole = block.filter(|_| told == Told::Elsewhere).unwrap_or(1);
+    asked::forget(memory, memory.saturating_add(whole));
     if !order::on() {
         ended_at_call(memory, told);
         return;
@@ -767,19 +779,25 @@ pub fn given_back_told(memory: u64, told: Told) {
 /// the title releases: the bottom levels it rehydrated there from its
 /// prebuilt archives, which lie in their archive's streamed memory and go
 /// with it, as the title gives none of them back through [`given_back`].
-/// The builds waiting there for a later frame are dropped at once; the
-/// rest waits for every structure call the title made before it to be sent
-/// and then ends only what those calls put, as a give-back does, unless
-/// `RAVANA_RT_GIVE_BACKS_IN_ORDER=0`, which ends it at once. Nothing with
-/// `RAVANA_RT_STREAMED_RELEASES=0`. Called only with host structures on.
+/// The jobs asked there are dropped at once (`asked`). The builds waiting
+/// there for a later frame are dropped at once too; the rest waits for
+/// every structure call the title made before it to be sent and then ends
+/// only what those calls put, as a give-back does, unless
+/// `RAVANA_RT_GIVE_BACKS_IN_ORDER=0`, which ends it at once. Nothing more
+/// with `RAVANA_RT_STREAMED_RELEASES=0`. Called only with host structures
+/// on.
 pub fn released(start: u64, bytes: u64) {
-    if bytes == 0 || !streamed_releases() {
+    if bytes == 0 {
+        return;
+    }
+    let end = start.saturating_add(bytes);
+    asked::forget(start, end);
+    if !streamed_releases() {
         return;
     }
     if record::on() {
         record::released(start, bytes);
     }
-    let end = start.saturating_add(bytes);
     budget::forget(start, end);
     if order::on() {
         order::release(start, bytes);
@@ -977,7 +995,9 @@ fn sources_again() -> bool {
 /// first, then this call's that fit, the rest waiting for a later frame,
 /// and those estimated past what the card may run at once refused; nothing
 /// without host structures, and nothing but a count on a list that is not
-/// Ravana's or has no PC list. The call takes its number now (`order`).
+/// Ravana's or has no PC list. The call takes its number now (`order`),
+/// and its bottom levels are kept as the last asked at their addresses
+/// (`asked`).
 pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     if jobs.is_empty() || !on() {
         return;
@@ -986,6 +1006,7 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         crate::output::meter::add_speaker(speak);
     }
     let jobs = spanned(jobs);
+    asked::asked(&jobs, rehydrate);
     let call = order::called();
     at_place(list, move |host, current| {
         book::calling(current, call);
@@ -1237,19 +1258,27 @@ fn refuse_costly(list: &mut HostList, job: &Job) {
 /// title address `from` to `to` in the console's copy `mode`: a
 /// compaction where it asks one and the structure's compacted size was
 /// written, else a clone; nothing without host structures. The call takes
-/// its number now (`order`).
+/// its number now (`order`) and the job the title asked at the source
+/// before it (`asked`).
 pub fn copy(list: usize, to: u64, from: u64, mode: u32) {
     if to == 0 || from == 0 || to == from || !on() {
         return;
     }
     let span = arena_span(to);
+    let asked = asked::copied((to, from), span);
     let call = order::called();
     at_place(list, move |host, current| {
         book::calling(current, call);
         if record::on() {
             record::copy(current.number(), (to, from), mode == COMPACT);
         }
-        record_copy(host, current, (to, from), (mode == COMPACT, span));
+        record_copy(
+            host,
+            current,
+            (to, from),
+            (mode == COMPACT, span),
+            asked.as_deref(),
+        );
     });
 }
 
@@ -3299,29 +3328,19 @@ fn compact_own(host: &Host, list: &mut HostList) {
     stamps::record(host, list, &stamped);
 }
 
-/// Records on `list` of `host` a copy of the structure at title address
-/// `from` to `to`: where `compact` asks it and the card wrote the
-/// structure's compacted size as its build ended, a compaction into a
-/// range of that size, which takes updates as its source did and is not
-/// compacted again; else a clone in a range of its size, which keeps where
-/// its source's compacted size is written. A top level is cloned while top
-/// levels are built in place, not counted as uncompacted: one built in its
-/// source's range before the card runs the copy may compact larger, or not
-/// be built to be compacted. Either takes the source's level, flags and
-/// span, and a top level's range and array hold what the card finds named
-/// in its source's as it runs the copy (`book`). A source still waiting
-/// for the frame's budget is built first, past it, from its inputs as kept
-/// at its call where this list may read them (`budget::take`); one the
-/// budget gave on another list not sent yet, which the card may run after
-/// this one, is built again first the same way, counted, unless
-/// `RAVANA_RT_COPY_SOURCES_AGAIN=0`. The copy spans `span`, the range the
-/// title's arena handed out at `to` where it told one, else its source's.
-fn record_copy(
-    host: &Host,
-    list: &mut HostList,
-    (to, from): (u64, u64),
-    (compact, span): (bool, Option<u64>),
-) {
+/// Gives `list` of `host` the source at title address `from` a copy is
+/// about to read where it finds none another way: one still waiting for
+/// the frame's budget is built first, past it, from its inputs as kept at
+/// its call where this list may read them (`budget::take`); one the budget
+/// gave on another list not sent yet, which the card may run after this
+/// one, is built again first the same way, counted, unless
+/// `RAVANA_RT_COPY_SOURCES_AGAIN=0`; one let go for room is built again
+/// first from the job that built it last (`evict`). Where none of these
+/// gives a source the list may read, it is built from `asked`, the job the
+/// title asked there before the copy's call, as the copy took it at that
+/// call (`asked`), counted, unless the address is quarantined or the build
+/// estimated past what the card may run at once.
+fn source_for_copy(host: &Host, list: &mut HostList, from: u64, asked: Option<&Rebuild>) {
     if let Some(held) = budget::take(from, list.number()) {
         record_given(host, list, vec![(&held.0, held.2.as_ref())], held.1);
         if sources_again() {
@@ -3340,7 +3359,41 @@ fn record_copy(
             cache::prepare(&job);
         }
         record_given(host, list, vec![(&job, None)], rehydrate);
+    } else if let Some((job, rehydrate)) = asked
+        && book::get(list, from).is_none()
+        && buildable(job)
+    {
+        if *rehydrate {
+            cache::prepare(job);
+        }
+        record_given(host, list, vec![(job, None)], *rehydrate);
+        COUNTS[SOURCES_ASKED_BUILT].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Records on `list` of `host` a copy of the structure at title address
+/// `from` to `to`: where `compact` asks it and the card wrote the
+/// structure's compacted size as its build ended, a compaction into a
+/// range of that size, which takes updates as its source did and is not
+/// compacted again; else a clone in a range of its size, which keeps where
+/// its source's compacted size is written. A top level is cloned while top
+/// levels are built in place, not counted as uncompacted: one built in its
+/// source's range before the card runs the copy may compact larger, or not
+/// be built to be compacted. Either takes the source's level, flags and
+/// span, and a top level's range and array hold what the card finds named
+/// in its source's as it runs the copy (`book`). A source the list finds
+/// no other way is built first ([`source_for_copy`]), from `asked`, the
+/// job the title asked there before the copy's call, where nothing else
+/// gives it. The copy spans `span`, the range the title's arena handed out
+/// at `to` where it told one, else its source's.
+fn record_copy(
+    host: &Host,
+    list: &mut HostList,
+    (to, from): (u64, u64),
+    (compact, span): (bool, Option<u64>),
+    asked: Option<&Rebuild>,
+) {
+    source_for_copy(host, list, from, asked);
     let Some(newest) = list.newest().cloned() else {
         return;
     };
@@ -3424,6 +3477,14 @@ fn record_copy(
     );
 }
 
+/// Whether a copy may build its source from the job the title asked: the
+/// address not quarantined, and with the frame's share counted in time
+/// the build estimated within what the card may run at once.
+fn buildable(job: &Job) -> bool {
+    let costly = budget::costed() && budget::weighed(job, false).0 > budget::MOST_NANOS;
+    !(costly || timing::quarantined(job.destination))
+}
+
 /// `rebuild`, a bottom level's at its own address, as it builds a copy of
 /// it at title address `to` spanning `span` bytes; none for none.
 fn retargeted(rebuild: Option<&Rebuild>, (to, span): (u64, u64)) -> Option<Arc<Rebuild>> {
@@ -3486,7 +3547,7 @@ pub fn overlapping<T>(
 /// levels built whole, updated, built over one alike and built for updates
 /// and their instances; and what the builds were given, the geometries
 /// passing their count, those widened and the copies made.
-fn speak_levels_and_given(counts: &[u64; 25]) {
+fn speak_levels_and_given(counts: &[u64; 26]) {
     let (waiting, held, [given_wanted, given_aged]) = budget::figures();
     let [held_for_memory, memory_stops, over_bound, named_past_target] = budget::memory_figures();
     let ([snapshots, went_past, dropped_unsent], ring_free) = frozen::figures();
@@ -3535,7 +3596,7 @@ fn speak_levels_and_given(counts: &[u64; 25]) {
 /// range it handed out and of them those whose range was smaller than the
 /// size told for their shape ([`spanned`]), and the MiB the pool of
 /// triangle copies gave back (`positions`).
-fn speak_ends_and_spans(counts: &[u64; 25]) {
+fn speak_ends_and_spans(counts: &[u64; 26]) {
     let ([let_go, let_go_bytes, built_again], remembered) = evict::figures();
     tracing::info!(
         target: "d3d12",
@@ -3590,8 +3651,9 @@ fn speak_peak() {
 /// compactions with the bytes they took the ranges from and to and those
 /// made as clones for want of a compacted
 /// size, the compactions of Ravana's own with their bytes, those not
-/// built by why and the sources copies built again as the budget gave them
-/// on another list not sent yet, with the cost budget the ratio in
+/// built by why, the sources copies built again as the budget gave them
+/// on another list not sent yet and those built from the job the title
+/// asked (`asked`), with the cost budget the ratio in
 /// thousandths the card's measured time taught, the chunks it measured
 /// past 100 ms, the
 /// addresses quarantined and the first strikes towards that, the chunks
@@ -3680,6 +3742,7 @@ fn speak(_frames: u64, long: bool) {
         refused_alignment = refused[7],
         refused_no_source = refused[8],
         sources_built_again = counts[SOURCES_AGAIN_BUILT],
+        sources_built_asked = counts[SOURCES_ASKED_BUILT],
         refused_no_room = refused[9],
         refused_no_memory = refused[10],
         refused_costly = refused[11],
