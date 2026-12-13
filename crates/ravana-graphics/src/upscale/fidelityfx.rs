@@ -156,18 +156,6 @@ static QUERIES_SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Upscalings the game's own ran since the last line, DLSS refusing them.
 static LEFT: AtomicU64 = AtomicU64::new(0);
 
-/// The exposure the game's last upscale call said its colour was drawn
-/// with, its bits in the low half and the high half 1 once one was seen.
-static PRE_EXPOSURE: AtomicU64 = AtomicU64::new(0);
-
-/// The exposure the game's last upscale call said its colour was drawn
-/// with; none before the first.
-pub fn pre_exposure() -> Option<f32> {
-    let held = PRE_EXPOSURE.load(Ordering::Relaxed);
-    let bits = u32::try_from(held & u64::from(u32::MAX)).unwrap_or_default();
-    (held >> 32 != 0).then(|| f32::from_bits(bits))
-}
-
 /// `ffxCreateContext(context, description, memory)`.
 type Create = unsafe extern "C" fn(*mut *mut c_void, *mut u64, *const c_void) -> u32;
 
@@ -401,8 +389,7 @@ unsafe extern "C" fn query(context: *mut *mut c_void, description: *mut u64) -> 
 /// own temporal upscaler, that upscaler's rule is kept: the history starts
 /// again when the field of view moved more than [`FOV_JUMP`] since the
 /// upscaler's last upscaling, for DLSS in its constants and for FSR in the
-/// copied dispatch's reset. The dispatch's depth is noted with the
-/// render's size for the frame and sky watches, which find the sky in it.
+/// copied dispatch's reset.
 unsafe extern "C" fn dispatch(context: *mut *mut c_void, description: *mut u64) -> u32 {
     let Some(theirs) = theirs(4) else {
         return BAD_PARAMETER;
@@ -423,12 +410,6 @@ unsafe extern "C" fn dispatch(context: *mut *mut c_void, description: *mut u64) 
         return unsafe { theirs(context, description) };
     };
     let mut request = unsafe { request_at(description, upscaler) };
-    unsafe {
-        crate::output::frame_watch::note_depth(
-            request.textures[record::DEPTH].0,
-            request.view.render,
-        );
-    }
     let jumped = crate::console() == ravana_core::Console::SeriesX
         && !request.view.reset
         && fov_jumped(last_fov, fov);
@@ -438,10 +419,6 @@ unsafe extern "C" fn dispatch(context: *mut *mut c_void, description: *mut u64) 
     }
     let lens = request.view.planes_in_order();
     crate::draw::fill_light::passes::note_lens(lens.near, lens.fov_y);
-    PRE_EXPOSURE.store(
-        (1 << 32) | u64::from(request.pre_exposure.to_bits()),
-        Ordering::Relaxed,
-    );
     let outcome = if fsr_runs() {
         let mut call = unsafe { ffx::UpscaleCall::of_game(description) };
         if jumped {

@@ -245,20 +245,18 @@ enum Counted {
     ReadBacks = 12,
     /// Captures that left a copy given up alone.
     Captures = 13,
-    /// Frame watches that left a depth given up alone.
-    Watches = 14,
     /// Work of Ravana's at a call of the title's that found its copy given
     /// up.
-    UsedGivenUp = 15,
+    UsedGivenUp = 14,
     /// Barriers of the title's from a layout on a copy given up.
-    TouchedGivenUp = 16,
+    TouchedGivenUp = 15,
     /// Calls of the title's with a legacy aliasing barrier naming a member
     /// texture, which Ravana passes no part of.
-    Aliasing = 17,
+    Aliasing = 16,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 18;
+const COUNTED: usize = 17;
 
 /// Where Ravana's own work, outside a call of the title's that uses the
 /// copy, may find a copy given up, and leaves it alone.
@@ -270,8 +268,6 @@ pub enum Refusal {
     ReadBack,
     /// The frame capture of the targets a kept frame wrote.
     Capture,
-    /// The frame watch's read of a frame's depth.
-    FrameWatch,
 }
 
 impl Refusal {
@@ -281,7 +277,6 @@ impl Refusal {
             Self::AliasFill => Counted::AliasFills,
             Self::ReadBack => Counted::ReadBacks,
             Self::Capture => Counted::Captures,
-            Self::FrameWatch => Counted::Watches,
         }
     }
 }
@@ -1088,7 +1083,7 @@ fn speak(_frames: u64, _long: bool) {
         return;
     }
     let last: [u64; 4] = std::array::from_fn(|at| LAST[at].load(Ordering::Relaxed));
-    tracing::info!(target: "d3d12", discards_given = now[8], discards_added = now[9], title_discards = now[10], refused_alias_fills = now[11], refused_read_backs = now[12], refused_captures = now[13], refused_watches = now[14], used_given_up = now[15], touched_given_up = now[16], aliasing_calls = now[17], "the alias pool's copies taken into use since the start: from no layout with the title's own discard and with one added, the title's discards passed, Ravana's own work refused a copy given up by where, its work at the title's calls finding one given up, the title's barriers from a layout on one, and the title's calls with a legacy aliasing barrier naming a member (RAVANA_SHARED_POOL)");
+    tracing::info!(target: "d3d12", discards_given = now[8], discards_added = now[9], title_discards = now[10], refused_alias_fills = now[11], refused_read_backs = now[12], refused_captures = now[13], used_given_up = now[14], touched_given_up = now[15], aliasing_calls = now[16], "the alias pool's copies taken into use since the start: from no layout with the title's own discard and with one added, the title's discards passed, Ravana's own work refused a copy given up by where, its work at the title's calls finding one given up, the title's barriers from a layout on one, and the title's calls with a legacy aliasing barrier naming a member (RAVANA_SHARED_POOL)");
     tracing::info!(target: "d3d12", layouts = now[0], textures = now[1], buffers = now[2], late = now[3], unlike = now[4], moved = now[5], refused = now[6], no_heap = now[7], members = last[0], laid = last[1], own_mib = last[2] >> 20, heaps_mib = last[3] >> 20, "the alias pool's copies sharing memory since the start: layouts made, textures and buffers placed, and those given memory of their own as made after their layout or given no place, of another shape, over memory moved since, refused by the card, or with no heap; the last layout's members, those laid out, and a copy of memory of its own each against its heaps (RAVANA_SHARED_POOL)");
 }
 

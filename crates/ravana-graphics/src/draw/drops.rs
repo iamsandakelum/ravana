@@ -139,9 +139,9 @@ pub fn dropped_words(before: &[u64; WHYS + 2], after: &[u64; WHYS + 2]) -> Strin
     }
 }
 
-/// The counts the speaker reads, and the frame records and the frame watch
-/// take: those of [`Why`] but the unmade, then the build queue's calls left
-/// out, still being made and refused, each since the run began.
+/// The counts the speaker reads and the frame records take: those of
+/// [`Why`] but the unmade, then the build queue's calls left out, still
+/// being made and refused, each since the run began.
 pub fn spoken() -> [u64; WHYS + 2] {
     let counts = totals();
     let [left_out, being_made, refused] = [

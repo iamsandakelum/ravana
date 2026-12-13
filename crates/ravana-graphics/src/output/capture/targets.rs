@@ -66,10 +66,9 @@ type Noted = (u64, Arc<PcTexture>, u32, u64);
 static NOTED: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
 
 /// Whether textures a list wants are noted for the frame being built:
-/// the switch is on and `RAVANA_CAPTURE` keeps that frame, or the frame
-/// watch keeps it whole.
+/// the switch is on and `RAVANA_CAPTURE` keeps that frame.
 pub(super) fn noting(frame: u64) -> bool {
-    TARGETS.on() && super::wanted(frame) || super::whole(frame)
+    TARGETS.on() && super::wanted(frame)
 }
 
 /// Notes `copy`, which list number `list` wants in `state`, when that

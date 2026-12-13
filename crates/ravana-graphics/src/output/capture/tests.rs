@@ -5,8 +5,8 @@ use super::indirect::words;
 use super::pixels::{half_float, non_finite, png, rgb, scaled, small_float, texel};
 use super::views::{covers, told};
 use super::{
-    Counted, Frame, MOST_BURST, NOT_BEGUN, burst_of, file_name, first_call, in_burst, keep_whole,
-    non_finite_lines, uniform, whole,
+    Counted, Frame, MOST_BURST, NOT_BEGUN, burst_of, file_name, first_call, in_burst,
+    non_finite_lines, uniform,
 };
 use crate::descriptor::view::{TitleView, with_address};
 
@@ -309,18 +309,4 @@ list 9 dispatch 4x4x1 [compute cccccccccccccccc]";
         non_finite_lines(&textures[..1], calls)[0],
         "no texture holds NaN or infinity"
     );
-}
-
-/// A frame the frame watch keeps whole is kept, its textures noted
-/// whatever `RAVANA_CAPTURE_TARGETS` says, and no other frame with it.
-#[test]
-fn frames_kept_whole_note_their_textures() {
-    let frame = u64::MAX - 7;
-    assert!(!whole(frame));
-    keep_whole(frame);
-    assert!(whole(frame));
-    assert!(super::wanted(frame));
-    assert!(super::targets::noting(frame));
-    assert!(!whole(frame - 1));
-    assert!(!whole(frame + 1));
 }

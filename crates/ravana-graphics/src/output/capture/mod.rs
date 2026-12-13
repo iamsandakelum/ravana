@@ -12,10 +12,8 @@
 //! shown alone has the swap chain's buffer it was drawn into kept too, as
 //! the screen showed it, the logo included; a frame of two planes is kept
 //! as the screen showed it. The first frame kept that is not all one
-//! colour is said. The frame watch (`super::frame_watch`) keeps a frame
-//! whole, every texture it draws and its calls with it, without these
-//! switches. The copies are read and saved on a thread of their own, and
-//! the NaNs and infinities each texture a kept frame drew holds are
+//! colour is said. The copies are read and saved on a thread of their own,
+//! and the NaNs and infinities each texture a kept frame drew holds are
 //! counted into `frame-<process>-<frame>-nonfinite.txt`, the first such
 //! texture, in the order first written, named with the call that first
 //! wrote it.
@@ -69,14 +67,6 @@ static WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// Frames to keep found while playing.
 static FOUND: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-
-/// Frames the frame watch keeps whole: every texture they draw and their
-/// calls with them, whatever `RAVANA_CAPTURE_TARGETS` says.
-static WHOLE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-
-/// The latest frame [`WHOLE`] holds, 0 while it holds none. A frame past
-/// it is not kept whole, which [`whole`] answers with no lock.
-static WHOLE_LAST: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a frame kept has shown more than one colour yet.
 static SHOWN_SOMETHING: AtomicBool = AtomicBool::new(false);
@@ -170,34 +160,6 @@ pub fn wanted(number: u64) -> bool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&number)
-}
-
-/// Keeps the title's frame `number` whole, as `RAVANA_CAPTURE_TARGETS`
-/// keeps a frame: its picture, every texture it draws and its calls.
-pub fn keep_whole(number: u64) {
-    WHOLE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(number);
-    WHOLE_LAST.fetch_max(number, Ordering::Release);
-    FOUND
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(number);
-}
-
-/// Whether the title's frame `number` is one the frame watch keeps whole.
-/// A frame past the latest one kept is answered with no lock, so the
-/// checks made at every call and every view readied cost one load while
-/// no frame is kept.
-pub(super) fn whole(number: u64) -> bool {
-    if number > WHOLE_LAST.load(Ordering::Acquire) {
-        return false;
-    }
-    WHOLE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(&number)
 }
 
 /// Begins the burst `RAVANA_CAPTURE_BURST` asks for at the frame after

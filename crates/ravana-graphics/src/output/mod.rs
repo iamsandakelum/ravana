@@ -5,8 +5,8 @@
 //! the game makes its picture in,
 //! the presenter and its swap chain, the first-start hold, the composer
 //! drawing planes, Ravana's
-//! logo on the start screen, Ravana's panels over the picture, the watch
-//! on each picture shown, the frames kept for checks, the frame meter
+//! logo on the start screen, Ravana's panels over the picture, the frames
+//! kept for checks, the frame meter
 //! with what submissions cost and the window's caption that follows it.
 
 pub mod caption;
@@ -21,7 +21,6 @@ pub mod draw;
 pub mod fit;
 pub mod formats;
 pub mod frame_records;
-pub mod frame_watch;
 pub mod hold;
 pub mod keepalive;
 mod logo;
@@ -33,7 +32,6 @@ pub mod present;
 pub mod route;
 pub mod scene;
 pub mod shapes;
-pub mod sky_watch;
 pub mod tally;
 pub mod vrr;
 
@@ -53,7 +51,7 @@ pub fn start_screen_seen() -> bool {
 mod tests;
 
 #[cfg(test)]
-pub(crate) mod draw_tests;
+mod draw_tests;
 
 #[cfg(test)]
 mod present_tests;
