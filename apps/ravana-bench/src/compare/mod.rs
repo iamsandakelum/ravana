@@ -33,7 +33,8 @@
 //! where the program indexes it. With `--cut-offs`, both forms report their
 //! events in a view of their own, compared with the rest, and the programs
 //! whose lanes a form cut off at a loop's limit are counted and named for
-//! each form. With `--base`, its settings, `name=value` with a comma
+//! each form, and a run whose halves of a console wave gave up a meeting
+//! tells how many. With `--base`, its settings, `name=value` with a comma
 //! between, make today's form, and the switched form where the switch
 //! settings do not name them. With `--seeds`, each program runs on that
 //! many sets of random inputs in place of the made-up ones, the same
@@ -61,7 +62,7 @@ use ravana_programs::archive::{self, Record};
 use ravana_programs::container::{Container, Tag};
 use ravana_programs::dxil::container::Kind;
 use ravana_programs::emit::binding::{
-    CUT_OFF, DIRECTORY_SLOT, EVENT_BYTES, FAULTS_SLOT, HostWord, WordKind,
+    CUT_OFF, DIRECTORY_SLOT, EVENT_BYTES, FAULTS_SLOT, GIVEN_UP, HostWord, WordKind,
 };
 use ravana_programs::emit::switches::{ladder_switches, lower_switches};
 use ravana_programs::emit::translate::{HostProgram, Options, translate};
@@ -871,14 +872,24 @@ fn compared(
     };
     let first = ran(gpu, &today, views)?;
     let other = ran(gpu, switched.as_ref().unwrap_or(&today), views)?;
-    let cut = [cut_off(&first), cut_off(&other)];
+    let cut = [counted(&first, CUT_OFF), counted(&other, CUT_OFF)];
+    let given_up = [counted(&first, GIVEN_UP), counted(&other, GIVEN_UP)];
+    if given_up.iter().any(|&meetings| meetings > 0) {
+        eprintln!(
+            "    meetings of a console wave's halves given up: today's form {}, the switched form {}",
+            given_up[0], given_up[1]
+        );
+    }
     let outcome = compared_runs(gpu, (&today, switched.as_ref()), views, (first, other))?;
     Ok((outcome, cut))
 }
 
-/// The lanes a run cut off at a loop's limit, as its events view counts
-/// them; 0 where the run reports no events.
-fn cut_off(written: &[Written]) -> u32 {
+/// What a run's events view counts at byte `field` of each program's
+/// events, summed: the lanes cut off at a loop's limit at [`CUT_OFF`], the
+/// meetings of a console wave's halves given up at [`GIVEN_UP`]; 0 where
+/// the run reports no events.
+fn counted(written: &[Written], field: u32) -> u32 {
+    let at = field as usize;
     written
         .iter()
         .filter(|view| view.view == EVENTS_VIEW)
@@ -887,7 +898,7 @@ fn cut_off(written: &[Written]) -> u32 {
                 .as_chunks::<{ EVENT_BYTES as usize }>()
                 .0
                 .iter()
-                .filter_map(|event| event.get(CUT_OFF as usize..CUT_OFF as usize + 4))
+                .filter_map(|event| event.get(at..at + 4))
                 .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
         })
         .fold(0, u32::saturating_add)
