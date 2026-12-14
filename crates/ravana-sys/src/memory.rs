@@ -1,5 +1,5 @@
-//! Physical memory and commit figures, the machine's pagefiles, and the
-//! memory tier the rules that hold memory back follow: decided once from
+//! Physical memory and commit figures, the machine's pagefiles and the
+//! room on their drives, and the memory tier the rules that hold memory back follow: decided once from
 //! the PC's physical memory, `RAVANA_SMALL_RAM` and
 //! `RAVANA_RESIDENCY_LIMITED`, with the defaults each tier sets in one
 //! table.
@@ -8,6 +8,7 @@ use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -300,6 +301,20 @@ pub fn pagefiles() -> Vec<Pagefile> {
         .collect()
 }
 
+/// The bytes free to this user on the volume whose root is `root`, as
+/// `C:\`; none where Windows refuses, or under the compatibility layer
+/// where it leaves the call unimplemented.
+pub fn volume_free(root: &str) -> Option<u64> {
+    if !crate::layer::callable("GetDiskFreeSpaceExW") {
+        return None;
+    }
+    let mut free = 0_u64;
+    let root = windows::core::HSTRING::from(root);
+    unsafe { GetDiskFreeSpaceExW(&root, Some(&raw mut free), None, None) }
+        .ok()
+        .map(|()| free)
+}
+
 /// One `PagingFiles` entry, `<path> [<initial MB> <most MB>]`: no most or
 /// a most of 0 means Windows manages its size, and the drive `?:` is
 /// `system_drive`'s.
@@ -563,6 +578,16 @@ mod tests {
         assert_eq!(parse_pagefile("", "C:"), None);
         assert_eq!(parse_pagefile("pagefile.sys", "C:"), None);
         assert_eq!(parse_pagefile(r"1:\pagefile.sys", "C:"), None);
+    }
+
+    /// The system drive has room free, and a volume that is not there has
+    /// none known.
+    #[test]
+    fn volumes_tell_their_room() {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| String::from("C:"));
+        let free = super::volume_free(&format!("{drive}\\"));
+        assert!(free.is_some_and(|free| free > 0), "{free:?}");
+        assert_eq!(super::volume_free("no such volume"), None);
     }
 
     /// The process has private memory and a working set, at most their
