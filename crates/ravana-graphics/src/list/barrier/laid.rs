@@ -37,6 +37,8 @@ use super::{BEGIN_ONLY, TRANSITION, TitleBarrier};
 use crate::list::host::HostList;
 use crate::resource::copies::{self, Ask, PcTexture};
 
+pub(crate) mod zeros;
+
 const _: () = assert!(size_of::<TitleTexture>() == size_of::<D3D12_TEXTURE_BARRIER>());
 
 /// A texture barrier's discard flag, `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`:
@@ -173,6 +175,7 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
         ..Read::default()
     };
     let mut barriers: Vec<TitleTexture> = Vec::with_capacity(entries.len());
+    let mut zeroed: Vec<zeros::Zeroing> = Vec::new();
     let mut twins: Vec<(Arc<PcTexture>, bool)> = Vec::new();
     let (mut dropped, mut made_full) = (0, 0);
     let (mut named, mut taken): (Vec<usize>, Vec<Arc<PcTexture>>) = (Vec::new(), Vec::new());
@@ -206,17 +209,19 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
         }
         let barrier = on_copy(entry, &copy);
         named.push(Arc::as_ptr(&copy).addr());
+        let mut recorded = barrier;
+        let mut written = layouts::written(entry.layout[1]);
         if taken_into_use(entry, &copy) {
             crate::resource::shared::taken_into_use(entry.flags & DISCARD != 0);
+            if let Some(zeroing) = zeros::plan(entry, entries, &copy, &barrier) {
+                recorded = zeroing.entry(&barrier);
+                written = true;
+                zeroed.push(zeroing);
+            }
             taken.push(Arc::clone(&copy));
         }
-        host.lay(
-            copy,
-            barrier.range,
-            barrier.layout,
-            layouts::written(entry.layout[1]),
-        );
-        barriers.push(barrier);
+        host.lay(copy, barrier.range, barrier.layout, written);
+        barriers.push(recorded);
     }
     give_up(host, &taken, &named);
     tally(
@@ -233,6 +238,9 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
             host.recorded_title_barrier();
             count(Frame::Recorded, 1);
         }
+    }
+    if !zeroed.is_empty() {
+        zeros::record(host.list(), &zeroed);
     }
     count(Frame::Dropped, dropped);
     count(Frame::Full, made_full);
@@ -541,10 +549,17 @@ pub enum Counted {
     /// take them, whose layout no legacy state stands for exactly: a direct
     /// queue's, or subresources in different layouts.
     NearStates = 9,
+    /// Copies in the alias pool's heaps the title took into use for its
+    /// shaders, cleared to zero as render targets.
+    ZerosCleared = 10,
+    /// Those given a copy of zeros.
+    ZerosCopied = 11,
+    /// Those left as they were, their zeros not to be written.
+    ZerosLeft = 12,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 10;
+const COUNTED: usize = 13;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -703,7 +718,10 @@ fn speak(frames: u64, _long: bool) {
         brackets = %per(Counted::Brackets),
         unknown = counts[Counted::Unknown as usize],
         near_states = counts[Counted::NearStates as usize],
-        "the title's texture barriers per frame on the layouts it states (RAVANA_TITLE_BARRIERS=2)"
+        zeros_cleared = %per(Counted::ZerosCleared),
+        zeros_copied = %per(Counted::ZerosCopied),
+        zeros_left = %per(Counted::ZerosLeft),
+        "the title's texture barriers per frame on the layouts it states (RAVANA_TITLE_BARRIERS=2), and the pool's textures it took into use for its shaders given zeros, cleared or copied into, and left (RAVANA_POOL_ZEROS)"
     );
     tell_notes();
 }

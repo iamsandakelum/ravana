@@ -4,8 +4,8 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
@@ -21,7 +21,8 @@ use super::{
 };
 use crate::list::barrier::laid::record;
 use crate::list::barrier::layouts::{
-    COPY_DEST, GENERIC_READ, RENDER_TARGET, SHADER_RESOURCE, UNDEFINED, WHOLE,
+    COPY_DEST, COPY_SOURCE, GENERIC_READ, RENDER_TARGET, SHADER_RESOURCE, UNDEFINED,
+    UNORDERED_ACCESS, WHOLE,
 };
 use crate::list::barrier::scopes::{self, LAYOUTS, SCOPES, Scope, TitleGroup, TitleTexture};
 use crate::list::handoff::{Run, Side};
@@ -499,6 +500,13 @@ fn pool_target(address: u64) -> *mut c_void {
 /// by 32 texels of four bytes in `format`, made in the render-target layout
 /// through the device, as the title makes its own.
 fn pool_target_of(address: u64, format: u32) -> *mut c_void {
+    pool_texture(address, format, (0x1, RENDER_TARGET))
+}
+
+/// The title's object at `address` of the alias pool: a texture of 64 by
+/// 32 texels of four bytes in `format` with the title's resource `flags`,
+/// made in `layout` through the device, as the title makes its own.
+fn pool_texture(address: u64, format: u32, (flags, layout): (u32, u32)) -> *mut c_void {
     let description = ResourceDescription {
         dimension: 3,
         width: 64,
@@ -507,7 +515,7 @@ fn pool_target_of(address: u64, format: u32) -> *mut c_void {
         mips: 1,
         format,
         samples: 1,
-        flags: 0x1,
+        flags,
         ..ResourceDescription::default()
     };
     let mut out = std::ptr::null_mut();
@@ -516,7 +524,7 @@ fn pool_target_of(address: u64, format: u32) -> *mut c_void {
             std::ptr::without_provenance_mut(8),
             address,
             &raw const description,
-            RENDER_TARGET,
+            layout,
             std::ptr::null(),
             &ID3D12Resource::IID,
             &raw mut out,
@@ -1055,4 +1063,180 @@ fn bytes_kept_outside_the_shared_page_read_back_as_written() {
     scopes::TESTED.store(0, Ordering::Relaxed);
     super::TESTED.set(false);
     super::UNLIMITED.set(false);
+}
+
+/// The title's entry taking the whole of `object` into use from no layout
+/// to `layout` with `access`, behind nothing, with its own discard.
+fn discarded_into(object: *mut c_void, layout: u32, access: u32) -> TitleTexture {
+    TitleTexture {
+        flags: 1,
+        ..entry(
+            object.expose_provenance(),
+            [0, 0x1],
+            [0x8000_0000, access],
+            [UNDEFINED, layout],
+        )
+    }
+}
+
+/// The title's objects of a pool at `base`, made after its pages are
+/// mapped from `section`: two render targets over the same pages, then
+/// two textures written only through unordered views over the next
+/// section's, with their copies, which lie at one offset pair by pair.
+fn pairs_sharing(base: usize, section: u64) -> ([*mut c_void; 4], [Arc<PcTexture>; 4]) {
+    ravana_watch::notices::reserved(base, 16 << 20, (0x23, 0x2404));
+    for (at, shown) in [
+        (0, section),
+        (4 << 20, section),
+        (8 << 20, section + 1),
+        (12 << 20, section + 1),
+    ] {
+        ravana_watch::notices::view_mapped(base + at, 1 << 20, shown, 0);
+    }
+    let addresses = [0, 4 << 20, 8 << 20, 12 << 20].map(|at| u64::try_from(base + at).unwrap());
+    let objects = [
+        pool_texture(addresses[0], 28, (0x1, RENDER_TARGET)),
+        pool_texture(addresses[1], 28, (0x1, RENDER_TARGET)),
+        pool_texture(addresses[2], 28, (0x4, UNORDERED_ACCESS)),
+        pool_texture(addresses[3], 28, (0x4, UNORDERED_ACCESS)),
+    ];
+    let copies = objects.map(|object| {
+        unsafe { copy_of(object.expose_provenance(), Ask::Make) }
+            .unwrap()
+            .0
+    });
+    assert!(copies.iter().all(|copy| copy.shared()));
+    let offsets = addresses.map(offset_of);
+    assert_eq!((offsets[0], offsets[2]), (offsets[1], offsets[3]));
+    (objects, copies)
+}
+
+/// Runs on `host` the first target of `objects` written from `upload`,
+/// then the second taken into use into the render-target layout with a
+/// discard, which draws write, and read back into `back`: the texels it
+/// shows.
+fn drawn_after_a_discard(
+    host: &crate::host::Host,
+    (objects, copies): (&[*mut c_void; 4], &[Arc<PcTexture>; 4]),
+    upload: &Buffer,
+    back: &Buffer,
+) -> Vec<u8> {
+    let mut list = HostList::fresh(host).unwrap();
+    write(&mut list, objects[0], &copies[0], upload);
+    run_alone(host, list);
+    let mut list = HostList::fresh(host).unwrap();
+    let drawn = discarded_into(objects[1], RENDER_TARGET, 0x8);
+    unsafe { record(&mut list, &[], &[drawn]) };
+    let readable = entry(
+        objects[1].expose_provenance(),
+        [0x40, 0x200],
+        [0x8, 0x800],
+        [RENDER_TARGET, COPY_SOURCE],
+    );
+    unsafe { record(&mut list, &[], &[readable]) };
+    copy_between(
+        &list,
+        rows_of(&back.resource),
+        first_of(copies[1].texture()),
+    );
+    run_alone(host, list);
+    landed(back)
+}
+
+/// On the card with the pool shared and the title's barriers passed with
+/// their layouts: two render targets over the same section pages lie at
+/// one offset, and so do two textures written only through unordered
+/// views over other pages. The first of each pair is written. In one call
+/// the title takes the second target into use for its shaders' reads and
+/// the second unordered texture for their writes, each from no layout
+/// with its own discard; the second unordered texture is then taken to
+/// copy-source, and both are read back. With `RAVANA_POOL_ZEROS` the
+/// target, cleared, and the unordered texture, given a copy of zeros, read
+/// zeros, as the console's discard gives them, each left in the layout the
+/// title named; with the switch at 0 both show their first's texels. Then
+/// the first target is written again and the second taken into use into
+/// the render-target layout with a discard, which draws write: it is given
+/// nothing and still shows the first's texels. The debug layer, when it is
+/// on, says nothing.
+#[test]
+fn members_taken_into_use_for_shaders_read_zeros() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    for (round, zeros) in [(0_usize, true), (1, false)] {
+        scopes::TESTED.store(LAYOUTS, Ordering::Relaxed);
+        super::TESTED.set(true);
+        crate::list::barrier::laid::zeros::TESTED.set(Some(zeros));
+        let base = 0x7761_0000_0000_usize + round * (64 << 20);
+        let section = 0x00C1_0000 + 2 * u64::try_from(round).unwrap();
+        let (objects, copies) = pairs_sharing(base, section);
+        let patterns = [0x4E_u8, 0xB1].map(|fill| {
+            (0..256 * 32_u32)
+                .map(|at| u8::try_from(at % 239).unwrap() ^ fill)
+                .collect::<Vec<u8>>()
+        });
+        let uploads = patterns.each_ref().map(|bytes| upload_of(host, bytes));
+        let back = [(); 3].map(|()| make(host, Kind::ReadBack, 256 * 32).unwrap());
+        let mut list = HostList::fresh(host).unwrap();
+        write(&mut list, objects[0], &copies[0], &uploads[0]);
+        write(&mut list, objects[2], &copies[2], &uploads[1]);
+        run_alone(host, list);
+        let mut list = HostList::fresh(host).unwrap();
+        let taken = [
+            discarded_into(objects[1], SHADER_RESOURCE, 0x80),
+            discarded_into(objects[3], UNORDERED_ACCESS, 0x10),
+        ];
+        unsafe { record(&mut list, &[], &taken) };
+        let to_read = entry(
+            objects[3].expose_provenance(),
+            [0x1, 0x200],
+            [0x10, 0x800],
+            [UNORDERED_ACCESS, COPY_SOURCE],
+        );
+        unsafe { record(&mut list, &[], &[to_read]) };
+        copy_between(
+            &list,
+            rows_of(&back[0].resource),
+            first_of(copies[1].texture()),
+        );
+        copy_between(
+            &list,
+            rows_of(&back[1].resource),
+            first_of(copies[3].texture()),
+        );
+        run_alone(host, list);
+        let zero = vec![0_u8; 256 * 32];
+        if zeros {
+            assert_eq!(landed(&back[0]), zero, "the target taken for reads");
+            assert_eq!(
+                landed(&back[1]),
+                zero,
+                "the texture taken for unordered writes"
+            );
+        } else {
+            assert_eq!(landed(&back[0]), patterns[0]);
+            assert_eq!(landed(&back[1]), patterns[1]);
+        }
+        assert_eq!(kept_layout(&copies[1]), Some(GENERIC_READ));
+        assert_eq!(kept_layout(&copies[3]), Some(COPY_SOURCE));
+        let drawn = drawn_after_a_discard(host, (&objects, &copies), &uploads[0], &back[2]);
+        assert_eq!(drawn, patterns[0], "the target taken to be drawn");
+        assert_eq!(crate::removal::layer_messages(host.device()), None);
+        drop(copies);
+        for object in objects {
+            release_last(object);
+        }
+        ravana_watch::notices::unmapping(base, 16 << 20);
+        ravana_watch::notices::freed(base, 16 << 20);
+    }
+    crate::list::barrier::laid::zeros::TESTED.set(None);
+    scopes::TESTED.store(0, Ordering::Relaxed);
+    super::TESTED.set(false);
 }
