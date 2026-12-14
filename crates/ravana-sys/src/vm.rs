@@ -7,6 +7,7 @@ mod places;
 
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -17,7 +18,7 @@ use windows::Win32::System::Memory::{
     MEM_UNMAP_WITH_TRANSIENT_BOOST, MEMORY_BASIC_INFORMATION, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
     UnmapViewOfFile2, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualAlloc2,
-    VirtualFree, VirtualProtect, VirtualQuery,
+    VirtualFree, VirtualProtect, VirtualQuery, VirtualUnlock,
 };
 use windows::Win32::System::ProcessStatus::{
     GetMappedFileNameW, K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_BLOCK,
@@ -64,6 +65,9 @@ const RESIDENT_BATCH: usize = 4096;
 
 /// `QueryWorkingSetEx`'s bit of a page that lies in the working set.
 const WORKING_SET_VALID: usize = 1;
+
+/// The bytes one step of taking pages out of the working set takes.
+const LEAVE_STEP: usize = 64 << 20;
 
 /// Where an allocation may be placed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -868,6 +872,29 @@ pub fn resident(addresses: &[usize]) -> Option<Vec<bool>> {
         }));
     }
     Some(found)
+}
+
+/// Takes the pages of `[address, address + size)` out of this process's
+/// working set, 64 MiB at a time with `pause` between steps,
+/// so no step holds the working set long: pages not locked leave it as
+/// `VirtualUnlock` is asked to unlock them, the clean pages of a file going
+/// to the standby list, from which a touch takes them back with no read.
+/// Whether it was done: not under the compatibility layer, whose Linux
+/// keeps a process's pages by rules of its own and whose `VirtualUnlock`
+/// takes none out.
+pub fn leave_working_set(address: usize, size: usize, pause: Duration) -> bool {
+    if crate::layer::layered() || !crate::layer::callable("VirtualUnlock") {
+        return false;
+    }
+    let end = address.saturating_add(size);
+    for step in (address..end).step_by(LEAVE_STEP) {
+        let bytes = LEAVE_STEP.min(end - step);
+        let _ = unsafe { VirtualUnlock(std::ptr::with_exposed_provenance(step), bytes) };
+        if !pause.is_zero() && step + bytes < end {
+            std::thread::sleep(pause);
+        }
+    }
+    true
 }
 
 /// The file name, without its folders, of what is mapped at `address` in

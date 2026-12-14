@@ -166,6 +166,9 @@ pub struct Tiered {
     /// The free small pages each thread of Ravana's heap keeps of each
     /// size; none for mimalloc's own two.
     pub heap_pages_kept: Option<i32>,
+    /// Whether the pipeline library is saved only while the title is held
+    /// for pipelines and at the run's end.
+    pub library_saves_held: bool,
 }
 
 impl Tiered {
@@ -182,6 +185,7 @@ impl Tiered {
                 stage_most_mib: None,
                 exact_pool_mib: 320,
                 heap_pages_kept: None,
+                library_saves_held: false,
             },
             Tier::Limited => Self {
                 workers: Share {
@@ -193,6 +197,7 @@ impl Tiered {
                 stage_most_mib: Some(128),
                 exact_pool_mib: 256,
                 heap_pages_kept: None,
+                library_saves_held: false,
             },
             Tier::Small => Self {
                 workers: Share {
@@ -204,6 +209,7 @@ impl Tiered {
                 stage_most_mib: Some(128),
                 exact_pool_mib: 256,
                 heap_pages_kept: Some(0),
+                library_saves_held: true,
             },
         }
     }
@@ -371,6 +377,7 @@ mod tests {
                     stage_most_mib: None,
                     exact_pool_mib: 320,
                     heap_pages_kept: None,
+                    library_saves_held: false,
                 },
             ),
             (
@@ -380,6 +387,7 @@ mod tests {
                     stage_most_mib: Some(128),
                     exact_pool_mib: 256,
                     heap_pages_kept: None,
+                    library_saves_held: false,
                 },
             ),
             (
@@ -389,6 +397,7 @@ mod tests {
                     stage_most_mib: Some(128),
                     exact_pool_mib: 256,
                     heap_pages_kept: Some(0),
+                    library_saves_held: true,
                 },
             ),
         ];

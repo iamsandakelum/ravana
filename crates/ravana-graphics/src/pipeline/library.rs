@@ -23,7 +23,17 @@
 //! `ravana warm` filled is, is saved whole by each save, so it is saved
 //! only when the build queue drains, at most every 3 minutes or as long as
 //! writing it at 16 MiB a second takes, and at the run's end: a run that
-//! crashes keeps what it made up to its last drain. A thread making a
+//! crashes keeps what it made up to its last drain. On a PC of 16 GiB or
+//! less, or with `RAVANA_LIBRARY_LEAN=1`, the library is saved only while
+//! the title is held for pipelines, on a first start, at a loading screen
+//! or as its render phases are made, and at the run's end, never while
+//! the world runs, as each save reads the library kept whole and writes
+//! the new one, a gigabyte or more of memory for seconds. Unless
+//! `RAVANA_LIBRARY_LEAN=0`, the view of the library kept leaves the
+//! working set once its loads have settled, at the first drain of the
+//! build queue, and after each save, which reads it whole: its pages go
+//! to the standby list, from which a later load takes them back with no
+//! read of the disk while the PC has the memory. A thread making a
 //! pipeline whose root signature holds static samplers the list does not
 //! place alike in every process does not use the library, as the card's
 //! table of static samplers follows the order each process makes them in,
@@ -37,7 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use ravana_core::switches::Number;
+use ravana_core::switches::{Number, Text};
 use ravana_sys::file::{MappedFile, WrittenFile};
 use ravana_sys::vm::Placement;
 use windows::Win32::Graphics::Direct3D12::{
@@ -49,6 +59,15 @@ use windows::core::{HSTRING, Interface, PCWSTR};
 /// The seconds between saves from workers while pipelines are still
 /// queued.
 static SAVE_BUSY_S: Number = Number::new("RAVANA_LIBRARY_SAVE_BUSY_S");
+
+/// Whether the library kept leaves the working set and, with `1`, is saved
+/// only while the title is held and at the run's end on any PC:
+/// `RAVANA_LIBRARY_LEAN`; `0` neither; unset, the first on every PC and the
+/// second as the PC's memory tier asks.
+static LEAN: Text = Text::new("RAVANA_LIBRARY_LEAN");
+
+/// The pause between the steps of the view's leaving the working set.
+const LEAVE_PAUSE: Duration = Duration::from_millis(2);
 
 /// Whether this process leaves the library alone, as a warm child does.
 static OFF: AtomicBool = AtomicBool::new(false);
@@ -218,7 +237,9 @@ pub struct Library {
     earlier: Option<ID3D12PipelineLibrary1>,
     /// The file the library kept before was made from, mapped for as long
     /// as it lives.
-    _blob: Option<MappedFile>,
+    blob: Option<MappedFile>,
+    /// Whether its view left the working set once its loads settled.
+    settled: AtomicBool,
     /// The folder of its files.
     folder: PathBuf,
     /// Taken shared by stores, alone by a save.
@@ -410,7 +431,8 @@ impl Library {
         Some(Self {
             driver,
             earlier,
-            _blob: blob,
+            blob,
+            settled: AtomicBool::new(false),
             folder: folder.to_path_buf(),
             stores: RwLock::new(()),
             loads: std::array::from_fn(|_| Mutex::new(())),
@@ -532,7 +554,9 @@ impl Library {
     /// library, which waits for the queue to drain. Whether a file was
     /// written.
     pub fn save_while_queued(&self) -> bool {
-        if big(self.bytes.load(Ordering::Relaxed)) {
+        if big(self.bytes.load(Ordering::Relaxed))
+            || !may_save(false, lean_saves(), super::build_queue::title_held())
+        {
             return false;
         }
         let interval = SAVE_BUSY_S
@@ -557,6 +581,12 @@ impl Library {
     /// file, so a save takes no buffer of the library's size. Whether a
     /// file was written.
     pub fn save(&self, now: bool) -> bool {
+        if !self.settled.swap(true, Ordering::Relaxed) {
+            self.leave();
+        }
+        if !may_save(now, lean_saves(), super::build_queue::title_held()) {
+            return false;
+        }
         let interval = save_interval_for(self.bytes.load(Ordering::Relaxed), self.save_interval());
         let mut saved = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
         let started = Instant::now();
@@ -614,7 +644,28 @@ impl Library {
             started.elapsed().as_millis()
         ));
         tracing::info!(target: "pipelines", added, mib = size >> 20, ms = started.elapsed().as_millis(), "the pipeline library is saved");
+        drop(saved);
+        self.leave();
         true
+    }
+
+    /// Takes the view of the library kept out of the working set, unless
+    /// `RAVANA_LIBRARY_LEAN=0`; the first time said, with its mebibytes,
+    /// or that the compatibility layer leaves it to Linux.
+    fn leave(&self) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        let Some(blob) = self.blob.as_ref().filter(|_| LEAN.get() != Some("0")) else {
+            return;
+        };
+        let left = blob.leave_working_set(LEAVE_PAUSE);
+        SAID.call_once(|| {
+            let mib = blob.bytes().len() >> 20;
+            if left {
+                tracing::info!(target: "pipelines", mib, "the view of the pipeline library kept leaves the working set after its loads and saves");
+            } else {
+                tracing::info!(target: "pipelines", mib, "the view of the pipeline library kept is left in the working set: the compatibility layer leaves a process's pages to Linux");
+            }
+        });
     }
 
     /// What it did this run.
@@ -626,6 +677,24 @@ impl Library {
             bytes: self.bytes.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Whether the library is saved only while the title is held and at the
+/// run's end: with `RAVANA_LIBRARY_LEAN=1`; never with `0`; unset, as the
+/// PC's memory tier asks, on a PC of 16 GiB or less.
+fn lean_saves() -> bool {
+    match LEAN.get() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => ravana_sys::memory::tiered().library_saves_held,
+    }
+}
+
+/// Whether a save may be tried: at once when asked `now`, at the run's
+/// end; else with saves not `lean`, or while the title is `held` for
+/// pipelines.
+pub const fn may_save(now: bool, lean: bool, held: bool) -> bool {
+    now || !lean || held
 }
 
 /// Leaves the library alone in this process, as a warm child does, which
@@ -671,9 +740,29 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        FOLDER, Gate, big, marked, name, numbered, remember_held, samplers_marked,
+        FOLDER, Gate, big, marked, may_save, name, numbered, remember_held, samplers_marked,
         save_interval_for, short_of_memory, take_held, tidy,
     };
+
+    /// With lean saves, as a PC of 16 GiB or less has, a save is tried only
+    /// while the title is held for pipelines and at the run's end, never
+    /// while the world runs; without, as before, at every drain and from
+    /// busy workers, under the intervals.
+    #[test]
+    fn no_save_while_the_world_runs() {
+        let tier = |tier| ravana_sys::memory::Tiered::of(tier).library_saves_held;
+        let lean = tier(ravana_sys::memory::Tier::Small);
+        assert!(lean);
+        assert!(!may_save(false, lean, false));
+        assert!(may_save(false, lean, true));
+        assert!(may_save(true, lean, false));
+        for big_pc in [
+            ravana_sys::memory::Tier::Large,
+            ravana_sys::memory::Tier::Limited,
+        ] {
+            assert!(may_save(false, tier(big_pc), false));
+        }
+    }
 
     /// A thread takes what the library said of its last pipeline once, and
     /// a thread it said nothing to takes nothing.

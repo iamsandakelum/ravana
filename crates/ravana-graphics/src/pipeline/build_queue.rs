@@ -752,7 +752,7 @@ pub fn hold_slow_limit(logical: usize, base: usize) -> usize {
 
 /// Whether the title is held for pipelines now: a hold until built going
 /// on, or a first start's frames held.
-fn title_held() -> bool {
+pub(super) fn title_held() -> bool {
     HOLDS.load(Ordering::Acquire) > 0 || crate::output::hold::holding()
 }
 

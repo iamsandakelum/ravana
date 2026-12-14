@@ -251,6 +251,14 @@ impl MappedFile {
         }
         unsafe { std::slice::from_raw_parts(self.view, self.len) }
     }
+
+    /// Takes the view's pages out of the working set, 64 MiB at a time
+    /// with `pause` between steps, to the standby list, from which a later
+    /// read takes them back with no read of the disk while the PC has the
+    /// memory: whether it was done, [`vm::leave_working_set`].
+    pub fn leave_working_set(&self, pause: std::time::Duration) -> bool {
+        !self.view.is_null() && vm::leave_working_set(self.view.addr(), self.len, pause)
+    }
 }
 
 impl Drop for MappedFile {
@@ -378,9 +386,48 @@ impl Drop for WrittenFile {
 #[cfg(test)]
 mod tests {
     use std::os::windows::ffi::OsStrExt;
+    use std::time::Duration;
 
     use super::{MappedFile, ReadOnlyFile, WrittenFile};
     use crate::vm::Placement;
+
+    /// A file of 96 MiB mapped and read whole lies in the working set, and
+    /// leaves it once asked, a step and a pause at a time, reading as
+    /// before after; under the compatibility layer, in the test lane on
+    /// Linux, nothing is asked and the pages stay.
+    #[test]
+    fn a_view_leaves_the_working_set() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("view.bin");
+        let bytes: Vec<u8> = (0..=255_u8).cycle().take(96 << 20).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let file = MappedFile::open(&wide, Placement::ANYWHERE).unwrap();
+        let sum: u64 = file
+            .bytes()
+            .iter()
+            .step_by(4096)
+            .map(|&byte| u64::from(byte))
+            .sum();
+        assert_eq!(sum, 0);
+        let base = file.bytes().as_ptr().addr();
+        let pages: Vec<usize> = (0..(96 << 20) / 4096)
+            .map(|page| base + page * 4096)
+            .collect();
+        let resident = |pages: &[usize]| {
+            crate::vm::resident(pages).map(|found| found.iter().filter(|&&held| held).count())
+        };
+        assert!(resident(&pages).unwrap() > pages.len() * 9 / 10);
+        let layered = crate::layer::layered();
+        assert_eq!(file.leave_working_set(Duration::from_millis(2)), !layered);
+        let after = resident(&pages).unwrap();
+        if layered {
+            assert!(after > pages.len() * 9 / 10, "{after}");
+        } else {
+            assert!(after < pages.len() / 100, "{after}");
+        }
+        assert_eq!(file.bytes()[(64 << 20) + 7], 7);
+    }
 
     /// A file written in place through its view holds the bytes written
     /// once finished, can be renamed then, and replaces a file there
