@@ -15,12 +15,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NONE,
-    D3D12_TILE_RANGE_FLAG_NULL, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
-    ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TILE_MAPPING_FLAG_NONE,
+    D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NULL, D3D12_TILE_REGION_SIZE,
+    D3D12_TILED_RESOURCE_COORDINATE, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -38,6 +38,10 @@ const LINE_SHARE: u64 = 16;
 
 /// The most bytes a buffer takes where the card tells no line.
 const UNTOLD: u64 = 256 << 20;
+
+/// The most bytes a buffer made whole takes, where no tiled resource is
+/// made: all of it is the card's from the start.
+const WHOLE_MOST: u64 = 256 << 20;
 
 /// A reserved buffer and the chunks of memory mapped into it.
 pub(super) struct Reserved {
@@ -83,12 +87,16 @@ pub(super) fn card(host: &Host) -> Option<(u64, u64)> {
 
 impl Reserved {
     /// A buffer of `most` bytes reserved on `host`, named by `name`, its
-    /// first chunk mapped.
+    /// first chunk mapped; where `host` makes no tiled resource, one made
+    /// whole of [`WHOLE_MOST`] bytes at most ([`Self::whole`]).
     ///
     /// # Errors
     ///
     /// Returns the device's refusal.
     pub(super) fn new(host: &Host, most: u64, name: &str) -> Result<Self, String> {
+        if crate::layer::no_tiles(host) {
+            return Self::whole(host, most.min(WHOLE_MOST), name);
+        }
         let description = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Alignment: 0,
@@ -128,6 +136,64 @@ impl Reserved {
             .filter(|&(_, bytes)| bytes > 0)
             .ok_or("its first chunk could not be mapped")?;
         Ok(reserved)
+    }
+
+    /// A buffer of `most` bytes, to the next chunk, made whole of the card's
+    /// own memory on `host`, resident, named by `name`: all of it mapped
+    /// from the start, so it never grows and gives nothing back, as no
+    /// chunk of it is a heap of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns the device's refusal.
+    fn whole(host: &Host, most: u64, name: &str) -> Result<Self, String> {
+        let width = most.max(CHUNK).next_multiple_of(CHUNK);
+        let properties = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..D3D12_HEAP_PROPERTIES::default()
+        };
+        let description = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: width,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        let device = host.device();
+        let mut resource: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &raw const properties,
+                crate::residency::heap_flags(D3D12_HEAP_FLAG_NONE),
+                &raw const description,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &raw mut resource,
+            )
+        }
+        .map_err(|error| error.message())?;
+        let resource = resource.ok_or("no whole buffer")?;
+        crate::removal::name(&resource, || name.to_owned());
+        let pageable = resource
+            .cast::<ID3D12Pageable>()
+            .map_err(|error| error.message())?;
+        crate::residency::make_resident(device, &pageable, crate::residency::Maker::Structure)
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            gpu: unsafe { resource.GetGPUVirtualAddress() },
+            resource,
+            most: width,
+            chunks: Mutex::new(Vec::new()),
+            mapped: AtomicU64::new(width),
+        })
     }
 
     /// Its card address.
@@ -318,7 +384,50 @@ fn heap(host: &Host) -> Option<ID3D12Heap> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHUNK, may_grow};
+    use std::sync::PoisonError;
+
+    use super::{CHUNK, Reserved, may_grow};
+
+    /// On the card, a buffer of 8 MiB made where no tiled resource is made,
+    /// as a test thread that takes the process to run under the
+    /// compatibility layer makes it on an NVIDIA card, is all mapped at
+    /// once and neither grows nor gives anything back; elsewhere it starts
+    /// with its first chunk mapped.
+    #[test]
+    fn buffers_are_made_whole_where_no_tiles_are_made_on_the_card() {
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let most = 8 << 20;
+        ravana_sys::layer::pretend(Some(true));
+        let made = Reserved::new(host, most, "a test's whole buffer");
+        ravana_sys::layer::pretend(None);
+        let made = made.unwrap();
+        if host.nvidia() {
+            assert_eq!(made.mapped(), most);
+            assert_eq!(made.grow(host, CHUNK, most), None);
+            assert_eq!(made.shrink(host, |_| 0), 0);
+            assert_eq!(made.mapped(), most);
+        } else {
+            assert_eq!(made.mapped(), CHUNK);
+        }
+        let reserved = Reserved::new(host, most, "a test's reserved buffer").unwrap();
+        assert_eq!(reserved.mapped(), CHUNK);
+        assert_eq!(crate::removal::layer_messages(host.device()), None);
+    }
+
+    /// Tiled resources are left out only under the compatibility layer, on
+    /// an NVIDIA card, with the switch on.
+    #[test]
+    fn tiles_are_left_out_only_under_the_layer_on_nvidia() {
+        assert!(crate::layer::tiles_left_out(true, true, true));
+        assert!(!crate::layer::tiles_left_out(false, true, true));
+        assert!(!crate::layer::tiles_left_out(true, false, true));
+        assert!(!crate::layer::tiles_left_out(true, true, false));
+    }
 
     /// A buffer always grows to a sixteenth of the card's line, the card
     /// over its line or not, and past that only while the card's use, with

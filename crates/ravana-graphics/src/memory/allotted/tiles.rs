@@ -90,13 +90,14 @@ static TIER: AtomicI32 = AtomicI32::new(-1);
 
 /// Whether large buffers of allotments are reserved on `host`:
 /// `RAVANA_ALLOTTED_TILES`, on unless 0, in tests only where a test turned
-/// it on, on a device of tiled resources tier 2 or above.
+/// it on, on a device of tiled resources tier 2 or above, but where it
+/// makes no tiled resource ([`crate::layer::no_tiles`]).
 pub(super) fn on(host: &Host) -> bool {
     #[cfg(test)]
     let wanted = TESTED.load(Ordering::Relaxed);
     #[cfg(not(test))]
     let wanted = ALLOTTED_TILES.on();
-    wanted && tier(host) >= LEAST_TIER
+    wanted && tier(host) >= LEAST_TIER && !crate::layer::no_tiles(host)
 }
 
 /// The tiled resources tier of `host`'s device, asked once and said; 0
