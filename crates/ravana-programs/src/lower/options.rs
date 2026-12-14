@@ -332,6 +332,23 @@ pub struct LowerSwitches {
     /// every counter is reached in one order, as the console's wave
     /// reaches them, and two counters give a lane places of one rank.
     pub counter_turns: bool,
+    /// Whether a first-lane read of a console wave run as two host waves
+    /// with no lane of either half in `EXEC` reads the console wave's lane
+    /// 0, as the console does, rather than the upper half's first lane.
+    pub first_lane_empty: bool,
+    /// Whether every lane of a compute program's console wave reads, after
+    /// a region skipped where no lane is in `EXEC`, the scalar the region
+    /// wrote once any lane ran it, as on the console: in waves of 32 lanes
+    /// the join takes the value of a lane that came the wave's way; in
+    /// waves of 64 run as two host waves it asks for the branch skipping
+    /// the region to be taken by the whole console wave, and in the last
+    /// resort takes each lane's own, the program named inexact.
+    pub skipped_scalars: bool,
+    /// Whether the raster classification's tile count and the tiled
+    /// cascade renderer that marks its tiles read the tile flags' `R32_UINT`
+    /// view through a handle of one unsigned integer, as the classifier
+    /// and its two passes do, rather than of four floats.
+    pub tile_words: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -428,6 +445,9 @@ impl Default for LowerSwitches {
             lds_zero: true,
             lane_loops: true,
             counter_turns: true,
+            first_lane_empty: true,
+            skipped_scalars: true,
+            tile_words: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             opaque_rays: true,

@@ -345,7 +345,7 @@ fn copies(program: &Program) -> HashMap<Value, Value> {
 /// The dwords `op` writes paired with those it copies, when it is an
 /// `s_mov_b32` or `s_mov_b64` reading and writing only scalar registers,
 /// as many of each.
-fn scalar_copy(op: &Op) -> Option<impl Iterator<Item = (Value, Value)> + '_> {
+pub(crate) fn scalar_copy(op: &Op) -> Option<impl Iterator<Item = (Value, Value)> + '_> {
     let scalar = |list: &[(Register, Value)]| {
         !list.is_empty() && list.iter().all(|(register, _)| register.index() < SCALARS)
     };

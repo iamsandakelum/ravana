@@ -169,6 +169,65 @@ fn halves_read_each_others_lanes() {
     }
 }
 
+/// The four dwords each thread of one group of `native`, lowered with
+/// `switches`, stores with `s0` as its first root constant, as the card
+/// gives them.
+fn stored_with(native: &native::Program, switches: LowerSwitches, s0: u32) -> Vec<Vec<[u32; 4]>> {
+    let output = validated_with(native, host(), switches);
+    let start = vec![0; 4 * THREADS as usize];
+    let mut user_data = [0; 8];
+    user_data[0] = s0;
+    gpus_of_wave(32)
+        .into_iter()
+        .map(|mut gpu| {
+            ran(&mut gpu, &output, &user_data, &start)
+                .chunks(4)
+                .map(|chunk| [chunk[0], chunk[1], chunk[2], chunk[3]])
+                .collect()
+        })
+        .collect()
+}
+
+/// A first-lane read under `EXEC` narrowed to the console lanes from `s0`
+/// on, in a block every lane runs, reads the first of them, in either
+/// half; with no lane in `EXEC` it reads the console wave's lane 0, as the
+/// console does, where without the switch it read lane 32, the upper
+/// half's first.
+#[test]
+fn a_first_lane_read_with_no_lane_reads_lane_0() {
+    let body = [
+        vopc("v_cmp_le_u32", 0, LANE),
+        sop1("s_and_saveexec_b64", 20, VCC_LOW),
+        vop1("v_readfirstlane_b32", 22, vgpr(VALUE)),
+        sop1("s_mov_b64", EXEC_LOW, 20),
+        vop1("v_mov_b32", RESULTS, 22),
+        vop1("v_mov_b32", RESULTS + 1, int(0)),
+        vop1("v_mov_b32", RESULTS + 2, int(0)),
+        vop1("v_mov_b32", RESULTS + 3, int(0)),
+    ];
+    let native = program(&words(&body), THREADS, 0);
+    let read = |thread: u32, s0: u32| {
+        let first = first_of(thread) + s0.min(WAVE) % WAVE;
+        3 * first + 1
+    };
+    for s0 in [0, 10, 40, 64] {
+        for found in stored_with(&native, LowerSwitches::default(), s0) {
+            for (thread, got) in (0..THREADS).zip(found) {
+                assert_eq!(got[0], read(thread, s0), "thread {thread}, s0 {s0}");
+            }
+        }
+    }
+    let before = LowerSwitches {
+        first_lane_empty: false,
+        ..LowerSwitches::default()
+    };
+    for found in stored_with(&native, before, WAVE) {
+        for (thread, got) in (0..THREADS).zip(found) {
+            assert_eq!(got[0], 3 * (first_of(thread) + 32) + 1, "thread {thread}");
+        }
+    }
+}
+
 /// A back-permute into `destination` of [`VALUE`] in the lane VGPR
 /// `address` names in bytes.
 fn back_permute(destination: u32, address: u32) -> Vec<u32> {
