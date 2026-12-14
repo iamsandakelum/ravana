@@ -31,6 +31,7 @@
 //! its budget's answer.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
@@ -64,6 +65,9 @@ const ARENA: &str = "streamed_arena";
 /// Whether the line tells what of each holder's committed memory lies in
 /// the working set: `RAVANA_RESIDENT_LOOK`, on unless 0.
 static RESIDENT_LOOK: Flag = Flag::new("RAVANA_RESIDENT_LOOK", Rule::OnUnlessZero);
+
+/// Whether the PC was short of memory at the last look.
+static WAS_SHORT: AtomicBool = AtomicBool::new(false);
 
 /// One page in this many of each holder's committed memory is looked at.
 const LOOK_EVERY: usize = 64;
@@ -346,10 +350,16 @@ fn name_heap() {
     }
 }
 
-/// One look: the walk, the counts beside it, the title's own memory handed
-/// to its budget's answer, Ravana's heap and the arena handed to the
-/// panels, and the line.
+/// One look: Ravana's heap made to give back what waited long enough, all
+/// it holds free when the PC turned short of memory since the last look;
+/// the walk, the counts beside it, the title's own memory handed to its
+/// budget's answer, Ravana's heap and the arena handed to the panels, and
+/// the line.
 fn look_and_tell() {
+    let short = ravana_graphics::resource::room::short();
+    let turned = short && !WAS_SHORT.load(Ordering::Relaxed);
+    WAS_SHORT.store(short, Ordering::Relaxed);
+    crate::allocator::give_back(turned);
     name_heap();
     let process = ravana_sys::memory::process();
     let names: HashMap<usize, &'static str> = ravana_sys::named::all().into_iter().collect();

@@ -163,6 +163,9 @@ pub struct Tiered {
     pub stage_most_mib: Option<u64>,
     /// The mebibytes of the pool exact copies' buffers come from.
     pub exact_pool_mib: u64,
+    /// The free small pages each thread of Ravana's heap keeps of each
+    /// size; none for mimalloc's own two.
+    pub heap_pages_kept: Option<i32>,
 }
 
 impl Tiered {
@@ -178,8 +181,9 @@ impl Tiered {
                 },
                 stage_most_mib: None,
                 exact_pool_mib: 320,
+                heap_pages_kept: None,
             },
-            Tier::Limited | Tier::Small => Self {
+            Tier::Limited => Self {
                 workers: Share {
                     taken: 3,
                     out_of: 4,
@@ -188,6 +192,18 @@ impl Tiered {
                 },
                 stage_most_mib: Some(128),
                 exact_pool_mib: 256,
+                heap_pages_kept: None,
+            },
+            Tier::Small => Self {
+                workers: Share {
+                    taken: 3,
+                    out_of: 4,
+                    least: 2,
+                    most: 8,
+                },
+                stage_most_mib: Some(128),
+                exact_pool_mib: 256,
+                heap_pages_kept: Some(0),
             },
         }
     }
@@ -354,6 +370,7 @@ mod tests {
                     workers: share(2, 3, 2, 16),
                     stage_most_mib: None,
                     exact_pool_mib: 320,
+                    heap_pages_kept: None,
                 },
             ),
             (
@@ -362,6 +379,7 @@ mod tests {
                     workers: share(3, 4, 2, 8),
                     stage_most_mib: Some(128),
                     exact_pool_mib: 256,
+                    heap_pages_kept: None,
                 },
             ),
             (
@@ -370,6 +388,7 @@ mod tests {
                     workers: share(3, 4, 2, 8),
                     stage_most_mib: Some(128),
                     exact_pool_mib: 256,
+                    heap_pages_kept: Some(0),
                 },
             ),
         ];
