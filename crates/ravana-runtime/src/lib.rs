@@ -36,6 +36,7 @@ mod levels;
 mod libraries;
 mod lock;
 mod map;
+mod mods;
 mod notices;
 mod output;
 mod pad_effects;
@@ -384,6 +385,15 @@ fn images_folder() -> Result<PathBuf, String> {
         .ok_or_else(|| String::from("the prepared executable has no folder"))
 }
 
+/// Starts the title's executable `main` as its libraries were started,
+/// then loads the player's mods from the folders under `home`, the last
+/// step before the title's own code runs.
+fn attach_main(main: Attached, home: &Path) {
+    notices::process_attach(&main);
+    notices::attached(main);
+    mods::load(home);
+}
+
 /// The notice record of the executable `image`.
 ///
 /// # Errors
@@ -555,9 +565,7 @@ fn bootstrap() -> Result<u32, String> {
         }
         notices::attached(library);
     }
-    let main = executable(image, &boot)?;
-    notices::process_attach(&main);
-    notices::attached(main);
+    attach_main(executable(image, &boot)?, &home);
     tracing::info!(target: "host", "the title starts");
     let entry = image.address(boot.entry);
     let start = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn() -> u32>(entry) };

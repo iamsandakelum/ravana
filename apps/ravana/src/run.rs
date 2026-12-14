@@ -181,7 +181,8 @@ pub(crate) fn run(config: &Config, options: Options, alone: bool) -> Result<Exit
 /// console to imitate, the `output` to make unless it makes its own, the
 /// variables of [`settings_environment`] and [`monitor_environment`] where
 /// Ravana's own environment does not set them, the folder of NVIDIA's crash dump library when it
-/// lies beside `ravana.exe`, [`aftermath_beside`], the log `log` to write,
+/// lies beside `ravana.exe`, [`aftermath_beside`], the folder of `ravana.exe`
+/// for the mods beside it, the log `log` to write,
 /// and whether its lines on the console are in `colour`.
 pub(crate) fn game_command(
     config: &Config,
@@ -213,6 +214,9 @@ pub(crate) fn game_command(
     let given = unset(asked, |variable| std::env::var_os(variable).is_some());
     command.envs(given);
     let program = std::env::current_exe().ok();
+    if let Some(folder) = program.as_deref().and_then(Path::parent) {
+        command.env("RAVANA_PROGRAM_DIR", folder);
+    }
     let environment = |name: &str| std::env::var_os(name);
     if let Some((variable, folder)) = aftermath_beside(environment, program.as_deref()) {
         command.env(variable, folder);

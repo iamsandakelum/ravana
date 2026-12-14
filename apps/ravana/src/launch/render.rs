@@ -1266,7 +1266,7 @@ fn settings_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
             format!("none found: {}", crate::words::FIX),
         )],
     };
-    vec![
+    let mut facts = vec![
         (Fact::new("graphics", card), Fact::new("display", display)),
         (
             Fact::new("", panel::glued_parts(&memory)),
@@ -1280,7 +1280,54 @@ fn settings_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
             Fact::new("settings", settings_fact(screen)),
             Fact::new("logs", logs_fact(screen)),
         ),
-    ]
+    ];
+    if !screen.mods.is_empty() {
+        facts.push((
+            Fact::new("mods", mods_fact(&screen.mods)),
+            Fact::new("", Vec::new()),
+        ));
+    }
+    facts
+}
+
+/// The mods' fact: off, or the script extender, the files a start would
+/// load by name, those a plugin host loads and those skipped for a name an
+/// earlier folder held.
+fn mods_fact(mods: &super::Mods) -> Vec<Piece> {
+    let loading = mods.loading();
+    if mods.off {
+        let found = loading.len() + mods.hosted() + usize::from(mods.extender);
+        return vec![piece(
+            Tone::Quiet,
+            format!(
+                "off (RAVANA_MODS=0): {} found",
+                panel::counted(u64::try_from(found).unwrap_or(u64::MAX), "mod", "mods")
+            ),
+        )];
+    }
+    let mut parts = Vec::new();
+    if mods.extender {
+        parts.push(piece(Tone::Plain, "script extender"));
+    }
+    if !loading.is_empty() {
+        parts.push(piece(
+            Tone::Plain,
+            format!("{} to load: {}", loading.len(), loading.join(", ")),
+        ));
+    }
+    if mods.hosted() > 0 {
+        parts.push(piece(
+            Tone::Quiet,
+            format!("{} left to their host", mods.hosted()),
+        ));
+    }
+    if mods.skipped() > 0 {
+        parts.push(piece(
+            Tone::Warning,
+            format!("{} skipped, same name", mods.skipped()),
+        ));
+    }
+    panel::glued_parts(&parts)
 }
 
 /// The saves' fact: how many and when the newest was written; or none yet,
@@ -2383,6 +2430,44 @@ mod tests {
         );
         let coloured = render(&screen, 118, 32, &COLOURED).join("\n");
         assert!(coloured.contains("\x1b[33mdriver"), "{coloured}");
+    }
+
+    /// With mods in the folders a row names them: the script extender, the
+    /// files a start loads by name, those left to their host and those
+    /// skipped; with none there is no row, and with `RAVANA_MODS=0` it says
+    /// they are off and how many were found.
+    #[test]
+    fn lists_the_mods_a_start_loads() {
+        use ravana_core::mods::Event;
+        let mut screen = designed();
+        let without = render(&screen, 118, 32, &PLAIN).join("\n");
+        assert!(!without.contains("│ mods "), "{without}");
+        screen.mods = super::super::Mods {
+            off: false,
+            planned: vec![
+                Event::Loaded(PathBuf::from(r"C:\Ravana\mods\host.dll")),
+                Event::Loaded(PathBuf::from(r"C:\Ravana\mods\camera.asi")),
+                Event::LeftToHost {
+                    file: PathBuf::from(r"C:\Ravana\mods\trainer.asi"),
+                    host: PathBuf::from(r"C:\Ravana\mods\host.dll"),
+                },
+                Event::Skipped(PathBuf::from(r"C:\Ravana\mods\camera.asi")),
+            ],
+            extender: true,
+        };
+        let text = render(&screen, 118, 40, &PLAIN).join("\n");
+        assert!(
+            text.contains(
+                "mods      script extender · 2 to load: host.dll, camera.asi · 1 left to their host · 1 skipped, same name"
+            ),
+            "{text}"
+        );
+        screen.mods.off = true;
+        let off = render(&screen, 118, 40, &PLAIN).join("\n");
+        assert!(
+            off.contains("mods      off (RAVANA_MODS=0): 4 mods found"),
+            "{off}"
+        );
     }
 
     /// Whether the line of `lines`, drawn in colour, that shows `text` is

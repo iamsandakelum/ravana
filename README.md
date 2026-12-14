@@ -74,6 +74,7 @@ You need your own legally obtained copy of the game. Ravana contains no game fil
 - [Controls](#controls)
 - [Settings](#settings)
 - [Optional extras](#optional-extras)
+- [Mods](#mods)
 - [Your files and privacy](#your-files-and-privacy)
 - [Troubleshooting](#troubleshooting)
 - [FAQ](#faq)
@@ -720,6 +721,26 @@ Ravana downloads these only when you ask, with `ravana get` or a `get` row on th
 
 Downloads go to `%LOCALAPPDATA%\Ravana\data\redist`, with each maker's licence. NVIDIA Image Scaling is built in. Aftermath is not on the launch screen, and your own `GFSDK_Aftermath_Lib.x64.dll` beside `ravana.exe` also works.
 
+## Mods
+
+Ravana loads `.asi` and `.dll` mods into the game just before the game's own code starts. Use only mods you trust: a mod runs code on your PC with your permissions.
+
+1. Make a folder named `mods` beside `ravana.exe`, or in Ravana's folder (`%LOCALAPPDATA%\Ravana\mods`).
+2. Copy the mod's `.asi` or `.dll` files into it, with any files the mod needs beside them.
+3. Start the game. The launch screen lists the mods it will load, and the log says for each one whether it loaded.
+
+| Rule | How it works |
+|---|---|
+| Order | `RAVANA_MODS_DIR` first, if set, then `mods` beside `ravana.exe`, then `mods` in Ravana's folder. Within a folder, files load by name. |
+| Same name twice | The file in the earlier folder loads. The later one is skipped. |
+| Plugin hosts | When a folder holds a plugin host Ravana knows, one that loads the `.asi` files beside it itself, Ravana loads the host first and leaves those files to it. If the host fails to load, Ravana loads them itself. |
+| Script extender | A script extender Ravana knows, started by its own `xinput1_4.dll`, goes beside `ravana.exe` with its plugin and script folders. Ravana starts it before the other mods. |
+| Turning a mod off | Move it out of the folder, or rename it so it no longer ends in `.asi` or `.dll`, such as `.asi.off`. |
+| Turning all mods off | Set `RAVANA_MODS=0`. |
+| First start | No mods load while Ravana records the game's pipelines on a first start. |
+
+Mods patch the game's code, so they must be made for build 1.0.2.1. A mod made for another build can crash the game. Ravana never writes to the mods folders or the game folder.
+
 ## Your files and privacy
 
 - **Game folder:** never written to, even with `ravana.exe` inside it. One guard stops Ravana creating folders there, and another refuses every write the game makes outside Ravana's folder.
@@ -731,6 +752,7 @@ Downloads go to `%LOCALAPPDATA%\Ravana\data\redist`, with each maker's licence. 
 | `cache` | Prepared executable, translated shaders, pipeline records, controls layout | Yes. The next start rebuilds it and takes longer. |
 | `data` | Saves and the game's stored settings (`<title ID>\saves`, `<title ID>\storage`), `save-backups`, downloads in `redist`, `bcpack-tables.bin` | Only if you no longer need your saves |
 | `logs` | Run logs and crash reports: the 10 newest game logs, up to 4 GiB | Yes |
+| `mods` | Mods you added, if you put them here | Yes. The game starts without them. |
 | `ravana.toml` | Your settings, if the launch screen created the file here | Yes. Settings return to their defaults. |
 
 To uninstall, delete `ravana.exe`, Ravana's folder and any `ravana.toml` you created.

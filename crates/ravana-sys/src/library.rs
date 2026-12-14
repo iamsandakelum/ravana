@@ -7,8 +7,8 @@ use std::path::Path;
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetModuleHandleA, GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-    LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA, LoadLibraryExW,
+    GetModuleFileNameW, GetModuleHandleA, GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA, LoadLibraryExW,
 };
 use windows::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -37,6 +37,27 @@ pub fn load_from(path: &Path) -> Option<usize> {
     let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
     let module = unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, flags) }.ok()?;
     Some(module.0.expose_provenance())
+}
+
+/// Loads a player's mod at the full `path`, what it needs looked for in its
+/// own folder, the program's folder, System32 and the folders added for
+/// the process; its handle.
+///
+/// # Errors
+///
+/// The Windows error code that refused it.
+pub fn load_mod(path: &Path) -> Result<usize, u32> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+    match unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, flags) } {
+        Ok(module) => Ok(module.0.expose_provenance()),
+        Err(error) => Err(win32_code(error.code().0)),
+    }
+}
+
+/// The Windows error code an `HRESULT` from a failed call carries.
+const fn win32_code(result: i32) -> u32 {
+    result.cast_unsigned() & 0xFFFF
 }
 
 /// The handle of DLL `name` where the process has it loaded already,

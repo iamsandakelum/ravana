@@ -9,6 +9,7 @@ pub mod graphics;
 pub mod guard;
 pub mod held;
 pub mod logging;
+pub mod mods;
 pub mod monitor;
 pub mod output;
 pub mod overlay;

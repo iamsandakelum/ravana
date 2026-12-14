@@ -22,6 +22,7 @@
 
 mod logs;
 pub(crate) mod model;
+mod mods;
 mod plan;
 mod render;
 pub(crate) mod saves;
@@ -49,6 +50,7 @@ use crate::pc::Pc;
 use crate::tables::Found;
 use logs::Logs;
 use model::{Here, Row};
+use mods::Mods;
 use saves::{Places, Shelf};
 
 /// How long the screen waits for a key before it looks for news.
@@ -194,6 +196,9 @@ pub(crate) struct Screen {
     /// Whether ray tracing on the RT cores has had its pipelines built in
     /// this home, read as the screen opens.
     pub(crate) rt_cores_warmed: bool,
+    /// The player's mods as a start would take them, read as the screen
+    /// opens.
+    pub(crate) mods: Mods,
 }
 
 impl Screen {
@@ -512,6 +517,7 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         tables,
         windows_d3d12: crate::get::windows_d3d12(),
         rt_cores_warmed: crate::warm::rt_cores_warmed(config),
+        mods: Mods::look(config),
         page: Page::Settings,
         row: opening_row(tables),
         offered: model::game_settings(),
@@ -1021,6 +1027,7 @@ pub(crate) mod tests {
     use super::logs::tests::{settle, write_log};
     use super::logs::{Count, Logs};
     use super::model::tests::{config, laptop};
+    use super::mods::Mods;
     use super::saves::{Places, Shelf};
     use super::{
         Build, Game, Next, Opening, Page, RAYS_KEPT, Row, Screen, answer, fetched, first_row,
@@ -1053,6 +1060,7 @@ pub(crate) mod tests {
             tables: true,
             windows_d3d12: None,
             rt_cores_warmed: false,
+            mods: Mods::default(),
             page: Page::Settings,
             row: first_row(),
             offered: super::model::game_settings(),

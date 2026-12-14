@@ -61,6 +61,8 @@ the game is shown, how it starts, and what is logged.
 | `RAVANA_OUTPUT` | `auto`, `2160p`, `1440p`, `1080p`, or `<width>x<height>` such as `3440x1440` | `[game] output`, else `auto` | The size the game makes its picture at. `auto` is the own size and shape of the monitor the game goes on (`RAVANA_MONITOR`), at the size its full screen shows, `RAVANA_RESOLUTION` included: each side rounded down to a whole multiple of 8, brought within 2160 lines and 3840x2160's pixels in the display's shape, from 4:3 to 32:9 and at least 720 lines; other displays get the largest of 2160p, 1440p and 1080p that fits. A size of its own needs sides on whole multiples of 8, 720 to 2160 lines, no more pixels than 3840x2160 and a shape from 4:3 to 32:9; any other is an error. Only a Series X on the supported build changes size: a Series S keeps its own 1080p |
 | `RAVANA_OUTPUT_SHAPE` | `0` | on | `0` makes `auto` the largest of 2160p, 1440p and 1080p that fits the display, as before outputs of the display's own shape, shown with bars on other shapes. The way back when the game's HUD or a screen looks wrong at a wide or tall size |
 | `RAVANA_SAVES` | a folder | `data` in Ravana's folder | Keeps the game's saves there instead, and its stored settings too, so test runs never touch your own. The launch screen lists the saves of the same folder |
+| `RAVANA_MODS` | `0` | on | Loads the player's mods into the game's process once its libraries have started and before the game's own code starts: the `.dll` and `.asi` files of the `mods` folder beside `ravana.exe` and of the `mods` folder in Ravana's home, a name an earlier folder held skipped, and the `.asi` files beside a plugin host Ravana knows left to the host once it loads. A script extender Ravana knows, laid beside `ravana.exe` with its loader `xinput1_4.dll`, starts first. A run recording the book of pipelines loads none. The log tells each file's outcome. `0` loads none |
+| `RAVANA_MODS_DIR` | a folder | none | A folder searched for mods before the others, its files winning over files of the same name in them |
 
 ### The window and the picture
 
@@ -854,6 +856,7 @@ alone.
 |---|---|
 | `RAVANA_BUILD` | The hash of the game's program, so keys and prompts find what they read in the supported build |
 | `RAVANA_LOG_FILE` | The file the game's process writes its log to |
+| `RAVANA_PROGRAM_DIR` | The folder `ravana.exe` is in, for the mods and the script extender beside it |
 | `RAVANA_LOG_COLOUR` | `1` when the console the game's lines go to takes colour |
 | `RAVANA_PANEL_PIPE` | The pipe down which the game's process sends its log lines and vitals to the launcher's panel |
 | `RAVANA_WARM` | Set by `ravana warm` on the processes it starts, which build the pipelines asked for and exit instead of running the game. `ravana run` clears it |
