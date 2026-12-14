@@ -42,7 +42,7 @@ use std::time::Instant;
 use ravana_core::switches::{Flag, Number, Rule};
 
 use super::fallback::{self, FenceHold};
-use super::line::{DOINGS, Doing, GapCounts, LineWork, Park, SubmitLine, drains_here};
+use super::line::{DOINGS, Doing, GapCounts, LineWork, Park, Standing, SubmitLine, drains_here};
 use super::pages::Mapping;
 use super::present::Present;
 use crate::fence;
@@ -540,6 +540,22 @@ impl LineWork for LineJob {
             Stand::Memory(wait, _) => crate::list::flights::waits_for_landing(wait),
             Stand::Fence(fence, value) => crate::list::flights::signals_reach(fence.at(), *value),
             Stand::Lists(_) => false,
+        }
+    }
+
+    fn brings(&self, condition: &Stand) -> bool {
+        match (&self.work, condition) {
+            (Work::Run(run) | Work::Joined { run, .. }, Stand::Memory(wait, _)) => run.writes(wait),
+            (Work::Lists { gathering, .. }, Stand::Memory(wait, _)) => {
+                gathering.gathered.writes(wait)
+            }
+            (Work::Signal { fence, value }, Stand::Fence(stood, least)) => {
+                fence.at() == stood.at() && value >= least
+            }
+            (Work::Joined { signals, .. }, Stand::Fence(stood, least)) => signals
+                .iter()
+                .any(|(fence, value)| fence.at() == stood.at() && value >= least),
+            _ => false,
         }
     }
 
@@ -1258,7 +1274,11 @@ fn speak_counts(counted: &[u64; COUNTS], frames: f64) {
 /// ask with their milliseconds from the ask to the end of the wait on
 /// average and at the longest, and the title's fence waits put into the
 /// line and the fence and memory waits run as first entries of their
-/// queues.
+/// queues; then the mixed parks split by what their queues' first entries
+/// stood at, the entries counted and the milliseconds under each, on the
+/// line and in the card's gaps, and the line's stands by what freed them,
+/// counted, with their milliseconds on the line and in the card's gaps;
+/// the card's gaps and what freed them handed to the panels too.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and microseconds are far below 2^52"
@@ -1276,13 +1296,29 @@ fn speak_gaps(gaps: &GapCounts, frames: f64) {
             .collect::<Vec<String>>()
             .join(", ")
     };
+    let named = |bins: &[u64], told: &dyn Fn(u64) -> String| {
+        bins.iter()
+            .enumerate()
+            .filter(|&(_, &count)| count > 0)
+            .map(|(slot, &count)| format!("{} {}", Standing::freed_word(slot), told(count)))
+            .collect::<Vec<String>>()
+            .join(", ")
+    };
+    let in_ms = |micros: u64| format!("{:.2}", millis(micros));
     let per = |count: u64| format!("{:.1}", count as f64 / frames);
     let woken = gaps.woken as f64 / 1_000.0 / gaps.wakes.max(1) as f64;
+    let card_gap_ms = millis(gaps.card.iter().sum());
+    crate::output::overlay::gaps_second(
+        (card_gap_ms, gaps.longest as f64 / 1_000.0),
+        gaps.freed.map(millis),
+        gaps.freed_card.map(millis),
+        gaps.mixed.map(millis),
+    );
     tracing::info!(
         target: "d3d12",
         line_ms = %split(&gaps.line),
         card_gaps = per(gaps.gaps),
-        card_gap_ms = format_args!("{:.2}", millis(gaps.card.iter().sum())),
+        card_gap_ms = format_args!("{card_gap_ms:.2}"),
         card_gap_longest_ms = format_args!("{:.2}", gaps.longest as f64 / 1_000.0),
         card_gap_line_ms = %split(&gaps.card),
         relooks = per(gaps.relooks),
@@ -1293,7 +1329,13 @@ fn speak_gaps(gaps: &GapCounts, frames: f64) {
         fences_put = per(fences_put),
         fences_run = per(fences_run),
         memory_run = per(memory_run),
-        "where the line's thread spent its time and the card's gaps between flights fell, a frame (RAVANA_LINE_GAPS): the thread's milliseconds by what it did, the card's gaps from the relay's take of the last flight in the air to the next lists sent (an estimate), their milliseconds, the longest and their milliseconds by what the thread did in them, relooks and those whose look found work, wakes by an ask with the time to the end of the wait on average and at the longest, and the title's fence waits put into the line and the fence and memory waits run first of their queues"
+        mixed_heads = %named(&gaps.mixed_heads, &per),
+        mixed_ms = %named(&gaps.mixed, &in_ms),
+        card_gap_mixed_ms = %named(&gaps.mixed_card, &in_ms),
+        freed = %named(&gaps.freed_count, &per),
+        freed_ms = %named(&gaps.freed, &in_ms),
+        card_gap_freed_ms = %named(&gaps.freed_card, &in_ms),
+        "where the line's thread spent its time and the card's gaps between flights fell, a frame (RAVANA_LINE_GAPS): the thread's milliseconds by what it did, the card's gaps from the relay's take of the last flight in the air to the next lists sent (an estimate), their milliseconds, the longest and their milliseconds by what the thread did in them, relooks and those whose look found work, wakes by an ask with the time to the end of the wait on average and at the longest, the title's fence waits put into the line and the fence and memory waits run first of their queues; the mixed parks by what their queues' first entries stood at (gathering: lists still applied; unsent: a memory wait whose writer is another queue's submission in the line, not sent; ungathered: one no submission writes while another queue's lists are still applied; landing: one only a flight's landing meets; unseen: one nothing in the line or the air writes, the processor's or work not given yet; fence), the entries counted and their milliseconds on the line and in the card's gaps, a park under each of its entries'; and the line's stands, from its first park after work to the next work found, by what freed them (the first entry's standing, or put: new work), counted, with their milliseconds on the line and in the card's gaps"
     );
 }
 

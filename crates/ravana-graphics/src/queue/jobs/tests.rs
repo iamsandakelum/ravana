@@ -18,6 +18,7 @@ use crate::list::flights;
 use crate::list::handoff::{Run, Side};
 use crate::list::host::HostList;
 use crate::output::card_times::{Program, TESTED};
+use crate::queue::line::Standing;
 
 /// A submission of `count` empty lists on `host`.
 fn empty_run(host: &Host, count: usize) -> Run {
@@ -510,6 +511,90 @@ fn a_wait_under_a_flights_writes_parks_for_its_landing() {
         (in_the_air, landed, fenced),
         (Park::Landing, Park::Writer, Park::Fence)
     );
+    assert_eq!(*place, 0);
+}
+
+/// On the card: a submission whose lists write a value behind them over a
+/// memory wait's place brings the wait, whatever the value; one writing
+/// beside the place does not. A signal brings a fence wait at its value or
+/// below and not above, and submissions prepared as one bring it through
+/// the signals they took along. A line holding the wait alone tells it
+/// unseen, and with the submission that writes it, of another queue, not
+/// sent yet, unsent.
+#[test]
+fn what_a_job_writes_brings_a_wait() {
+    use crate::list::host::Deferred;
+    use crate::queue::values::Written;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let place = Box::new(0_u64);
+    let address = u64::try_from(std::ptr::from_ref(place.as_ref()).expose_provenance()).unwrap();
+    let write_at = |at: u64, value: u64| {
+        let mut run = empty_run(host, 1);
+        if let Some(side) = run.sides.first_mut() {
+            side.host.defer(Deferred {
+                address: usize::try_from(at).unwrap(),
+                bytes: 8,
+                written: Written::Plain(value),
+            });
+        }
+        run
+    };
+    let memory = Stand::Memory(equal(address, 5), TEST_QUEUES[0]);
+    let over = LineJob::new(TEST_QUEUES[1], Work::Run(write_at(address, 3)));
+    let beside = LineJob::new(TEST_QUEUES[1], Work::Run(write_at(address + 8, 5)));
+    let writes = (over.brings(&memory), beside.brings(&memory));
+    let mut fence = std::ptr::null_mut();
+    let id = ID3D12Fence::IID;
+    let made =
+        unsafe { crate::fence::create(std::ptr::null_mut(), 1, 0, &raw const id, &raw mut fence) };
+    assert_eq!(made, crate::object::S_OK);
+    let held = unsafe { FenceHold::take(fence) };
+    let signal = LineJob::new(
+        TEST_QUEUES[1],
+        Work::Signal {
+            fence: held.clone(),
+            value: 7,
+        },
+    );
+    let joined = LineJob::new(
+        TEST_QUEUES[1],
+        Work::Joined {
+            run: empty_run(host, 1),
+            parts: Vec::new(),
+            signals: vec![(held.clone(), 7)],
+            others: Vec::new(),
+        },
+    );
+    let at = |value: u64| Stand::Fence(held.clone(), value);
+    let signals = [
+        signal.brings(&at(5)),
+        signal.brings(&at(7)),
+        signal.brings(&at(9)),
+        joined.brings(&at(7)),
+        joined.brings(&at(9)),
+        over.brings(&at(1)),
+    ];
+    let line = crate::queue::line::SubmitLine::<LineJob>::new(true);
+    line.put(
+        TEST_QUEUES[0],
+        vec![memory_job(TEST_QUEUES[0], equal(address, 5))],
+    );
+    let alone = line.standings();
+    line.put(TEST_QUEUES[1], vec![over]);
+    let written = line.standings();
+    drop((beside, signal, joined, held, line));
+    unsafe { crate::fence::let_go(fence) };
+    forget_test_queues();
+    assert_eq!(writes, (true, false));
+    assert_eq!(signals, [true, true, false, true, false, false]);
+    assert_eq!(alone, [(0, Standing::Unseen)]);
+    assert_eq!(written, [(0, Standing::Unsent)]);
     assert_eq!(*place, 0);
 }
 

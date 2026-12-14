@@ -19,7 +19,9 @@
 //! against their buffers whole, and its heap with the shaders it holds;
 //! then the submission
 //! line, a bar of its
-//! thread's time by the kind of job against the frame, and how much the
+//! thread's time by the kind of job against the frame, the card idle
+//! between flights with what most freed the line in it and what its mixed
+//! waits most stood at, and how much the
 //! questions asked ahead covered; the work off the line, the write watch's
 //! kernel calls outside the submissions' queries with the caller that
 //! took most, the heap buffer passes, the read-back objects' landings and
@@ -48,8 +50,8 @@ use super::panel::{
 };
 use super::screen::Screen;
 use super::told::{
-    Asked, Barriers, Detail, Drops, Fed, Holds, KeptHeaps, Pacing, Queued, Queues, Rays, Scratch,
-    Sends, Staged, Staging, Standing, States, Sweep, Told, WHY_NAMES,
+    Asked, Barriers, Detail, Drops, Fed, Gaps, Holds, KeptHeaps, Pacing, Queued, Queues, Rays,
+    Scratch, Sends, Staged, Staging, Standing, States, Sweep, Told, WHY_NAMES,
 };
 use crate::output::costs::PARTS;
 use crate::video::VideoMemory;
@@ -77,6 +79,10 @@ const STANDING_SHOWN: f64 = 0.05;
 /// Waiting for the line's room longer than this many milliseconds a frame
 /// is ember.
 const ROOM_LONG_MS: f64 = 1.0;
+
+/// The card idle between flights longer than this many milliseconds a
+/// frame is ember.
+const IDLE_LONG_MS: f64 = 5.0;
 
 /// Work off the line longer than this many milliseconds a frame is ember.
 const OFF_LONG_MS: f64 = 2.0;
@@ -712,17 +718,20 @@ fn detail_value(detail: Detail) -> Vec<Span> {
 /// job against the `frame`, its depth on average and at its most, its
 /// thread's working time and the processor time it had meanwhile, the
 /// time the game's threads waited for room,
-/// ember when long, and the share of the spans the questions asked ahead
-/// covered with the time waited for their answers, `asked`, where told.
-/// Then the lists queued per frame with the lead-ins among them and the
-/// queue calls, from `queued`. Then
+/// ember when long, and, from `gaps` where told, the card's idle time
+/// between flights with its longest gap, the two things that most freed
+/// the line in it and the two standings its mixed parks most stood at,
+/// as [`gaps`] adds them; then the share of the spans the questions asked
+/// ahead covered with the time waited for their answers, `asked`, where
+/// told. Then the lists queued per frame with the lead-ins among them and
+/// the queue calls, from `queued`. Then
 /// the lead-in staging time with its checks, and the checks' time in the
 /// write-log check with the longest check, from `staging`.
 fn line(
     panel: &mut Panel,
     line: &Line,
     frame: f64,
-    (asked, queued, staging): (Option<Asked>, Option<Queued>, Option<Staging>),
+    (asked, queued, staging, idle): (Option<Asked>, Option<Queued>, Option<Staging>, Option<Gaps>),
 ) {
     panel.heading("SUBMISSION LINE");
     let named: f64 = line.kinds.iter().sum();
@@ -768,6 +777,9 @@ fn line(
         VALUE
     };
     panel.row("WAITS FOR ROOM", milliseconds(line.room, colour));
+    if let Some(idle) = idle {
+        gaps(panel, &idle);
+    }
     let covered = asked.and_then(|asked| Some((asked.covered_share()?, asked.waited)));
     let right = covered.map_or_else(dash, |(share, waited)| {
         value(
@@ -805,6 +817,45 @@ fn line(
         )
     });
     panel.row("STAGING CHECKS", checks);
+}
+
+/// Adds the submission line's gaps from `idle`: the card's idle time
+/// between flights a frame with the longest gap, ember past
+/// [`IDLE_LONG_MS`]; the two things that most freed the line within the
+/// card's gaps, each with its milliseconds a frame; and the two standings
+/// the line's mixed parks most stood at, each with its milliseconds.
+fn gaps(panel: &mut Panel, idle: &Gaps) {
+    let colour = if idle.idle > IDLE_LONG_MS {
+        EMBER
+    } else {
+        VALUE
+    };
+    panel.row(
+        "GPU IDLE",
+        value(
+            &format!("{:.1}", idle.idle),
+            colour,
+            &format!(" MS · LONGEST {:.1}", idle.longest),
+        ),
+    );
+    panel.row("IDLE ENDED", most(&Gaps::most(&idle.freed_card)));
+    panel.row("LINE MIXED", most(&Gaps::most(&idle.mixed)));
+}
+
+/// The bins `named` with their milliseconds, joined, a dash for none.
+fn most(named: &[(&'static str, f64)]) -> Vec<Span> {
+    if named.is_empty() {
+        return dash();
+    }
+    let mut spans = Vec::new();
+    for (place, &(word, ms)) in named.iter().enumerate() {
+        if place > 0 {
+            spans.push(span(" · ", DIM));
+        }
+        spans.push(span(&format!("{} ", word.to_uppercase()), DIM));
+        spans.push(span(&format!("{ms:.1}"), VALUE));
+    }
+    spans
 }
 
 /// Adds the host's two queues: a bar of their runs, the runs a frame on
@@ -1220,7 +1271,7 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
             &mut panel,
             &submission,
             frame,
-            (told.asked, told.queued, told.staging),
+            (told.asked, told.queued, told.staging, told.gaps),
         );
     }
     if told.watch.is_some()
@@ -2058,6 +2109,43 @@ mod tests {
             "40.5 MS A SECOND · 3 LATE"
         );
         assert_eq!(right_of(&alone, "AUDIO WORKERS")[0].colour, EMBER);
+    }
+
+    /// The submission line shows the card idle between flights a frame,
+    /// ember past five milliseconds, with its longest gap; the two things
+    /// that most freed the line in the card's gaps; and the two standings
+    /// its mixed waits most stood at, each with its milliseconds; dashes
+    /// where nothing was told, and no such rows before the gaps are told.
+    #[test]
+    fn shows_the_card_idle_and_what_freed_the_line() {
+        let shown = panel(&told_figures(), &[]);
+        assert_eq!(
+            joined(right_of(&shown, "GPU IDLE")),
+            "24.2 MS · LONGEST 42.2"
+        );
+        assert_eq!(right_of(&shown, "GPU IDLE")[0].colour, EMBER);
+        assert_eq!(
+            joined(right_of(&shown, "IDLE ENDED")),
+            "UNGATHERED 13.4 · UNSENT 4.2"
+        );
+        assert_eq!(
+            joined(right_of(&shown, "LINE MIXED")),
+            "UNSENT 13.0 · GATHERING 11.5"
+        );
+        let mut quiet = told_figures();
+        quiet.told.gaps = Some(crate::output::overlay::told::Gaps {
+            idle: 1.0,
+            longest: 1.0,
+            ..Default::default()
+        });
+        let quiet = panel(&quiet, &[]);
+        assert_eq!(right_of(&quiet, "GPU IDLE")[0].colour, VALUE);
+        assert_eq!(joined(right_of(&quiet, "IDLE ENDED")), "-");
+        let mut untold = told_figures();
+        untold.told.gaps = None;
+        let untold = panel(&untold, &[]);
+        assert!(!rows_named(&untold, "GPU IDLE"));
+        assert!(!rows_named(&untold, "LINE MIXED"));
     }
 
     /// The submission line shows the lists queued per frame with the
