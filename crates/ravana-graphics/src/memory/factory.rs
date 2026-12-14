@@ -501,6 +501,7 @@ pub fn committed_as(
         kind.on_card(),
         size.next_multiple_of(COMMITTED_STEP),
     );
+    super::small::hold(&resource, size);
     let refused = if by_hand {
         match resource.cast::<ID3D12Pageable>() {
             Ok(pageable) => residency::make_resident(device, &pageable, maker)

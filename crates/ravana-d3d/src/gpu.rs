@@ -168,12 +168,14 @@ impl Gpu {
     }
 
     /// One direct queue, with what runs work on it, on an existing
-    /// `device`, once no other thread's device lives.
+    /// `device`, once no other thread's device lives: a device made
+    /// elsewhere, as the runtime's own, runs short work of its own beside
+    /// whatever else it runs.
     ///
     /// # Errors
     ///
     /// Returns an error when the device refuses the queue or its parts.
-    pub(crate) fn with_device(device: ID3D12Device) -> D3dResult<Self> {
+    pub fn with_device(device: ID3D12Device) -> D3dResult<Self> {
         let turn = Turn::take();
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,

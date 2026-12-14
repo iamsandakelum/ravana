@@ -297,7 +297,8 @@ pub fn look(host: &Host) -> Look {
 /// the start, the levels below the game's choice, the objects given the
 /// low and the high residency priority and the budget changes Windows told,
 /// Ravana's own memory in the PC group and what none of it names there,
-/// and both memories by maker.
+/// the committed buffers under 256 KiB alive and their bytes, and both
+/// memories by maker.
 pub fn tell(look: &Look, target: u64) {
     let mib = |bytes: u64| bytes >> 20;
     let (card_budget, card_used) = look.card;
@@ -307,7 +308,8 @@ pub fn tell(look: &Look, target: u64) {
         .spilled_bytes()
         .map_or_else(|| String::from("unknown"), |bytes| mib(bytes).to_string());
     let blocks = &look.blocks;
-    tracing::info!(target: "d3d12", card_budget_mib = mib(card_budget), card_used_mib = mib(card_used), target_mib = mib(target), over_target_mib = mib(over), under_target_mib = mib(under), pc_budget_mib = mib(look.pc.0), pc_used_mib = mib(look.pc.1), spilled_mib = %spilled, spilled_by_priority = %told_spill(look.spilled), blocks = blocks.count, blocks_mib = mib(blocks.bytes), held_mib = mib(blocks.held), free_mib = mib(blocks.free), resting_mib = mib(blocks.resting), leaving = blocks.leaving, left = blocks.left.0, stayed = blocks.left.1, moved = blocks.moved.0, moved_mib = mib(blocks.moved.1), below = look.below, low_priority = look.residency.0, high_priority = look.residency.1, budget_changes = look.residency.2, pc_own_mib = mib(look.parts.pc_own), pc_unnamed_mib = mib(look.parts.pc_unnamed), card = %told(&look.on_card), pc = %told(&look.in_pc), "the card's memory: what fills it and whether it spills");
+    let (small_buffers, small_bytes) = super::small::held();
+    tracing::info!(target: "d3d12", card_budget_mib = mib(card_budget), card_used_mib = mib(card_used), target_mib = mib(target), over_target_mib = mib(over), under_target_mib = mib(under), pc_budget_mib = mib(look.pc.0), pc_used_mib = mib(look.pc.1), spilled_mib = %spilled, spilled_by_priority = %told_spill(look.spilled), blocks = blocks.count, blocks_mib = mib(blocks.bytes), held_mib = mib(blocks.held), free_mib = mib(blocks.free), resting_mib = mib(blocks.resting), leaving = blocks.leaving, left = blocks.left.0, stayed = blocks.left.1, moved = blocks.moved.0, moved_mib = mib(blocks.moved.1), below = look.below, low_priority = look.residency.0, high_priority = look.residency.1, budget_changes = look.residency.2, pc_own_mib = mib(look.parts.pc_own), pc_unnamed_mib = mib(look.parts.pc_unnamed), small_buffers, small_buffers_kib = small_bytes >> 10, card = %told(&look.on_card), pc = %told(&look.in_pc), "the card's memory: what fills it and whether it spills");
 }
 
 #[cfg(test)]

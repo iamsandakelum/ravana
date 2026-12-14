@@ -859,7 +859,8 @@ fn made(record: &Record, result: super::record::Made) {
     };
     if peak >= TOLD_PEAK {
         let library = super::library::opened().map(super::library::Library::counts);
-        tracing::info!(target: "pipelines", made = MADE.load(Ordering::Relaxed), ?library, "the pipeline queue drained");
+        let tally = host_build::tally();
+        tracing::info!(target: "pipelines", made = MADE.load(Ordering::Relaxed), ?library, wave64 = tally.wave64, wave32 = tally.wave32, wave_any = tally.wave_any, graphics = tally.graphics, refused = tally.refused, "the pipeline queue drained");
     }
     host_build::save(false);
     super::history::save();

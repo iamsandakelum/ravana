@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule, Text};
-use ravana_d3d::probe::Vendor;
+use ravana_d3d::probe::{Capabilities, Vendor};
 use ravana_programs::emit::switches::{host_float, host_wave, rdna_float};
 use ravana_programs::lower::options::HostFacts;
 use ravana_sys::scheduling::{Scheduling, Switch};
@@ -163,6 +163,9 @@ const RDNA_WAVES: (u32, u32) = (32, 64);
 
 /// A host submission the card takes longer with is warned of.
 const SLOW_SUBMISSION: Duration = Duration::from_millis(250);
+
+/// The mesh shader tier of tier 1.
+const MESH_TIER_1: i32 = 10;
 
 /// Whether a wait of the host's for the card is cut into one-second waits,
 /// each followed by a look at whether the device was lost, said once it
@@ -873,6 +876,12 @@ impl Host {
         let amd = maker == Vendor::Amd;
         let widest = host_wave(waves, HOST_WAVE.get());
         tracing::info!(target: "d3d12", least = waves.0, most = waves.1, widest, vendor = format_args!("{vendor:#06x}"), amd, "the card's wave lanes");
+        let capabilities = ravana_d3d::probe::device_capabilities(&device);
+        tell_capabilities(&capabilities);
+        if let Some(description) = description.as_ref().filter(|_| amd) {
+            let meshes = capabilities.mesh_shader_tier >= MESH_TIER_1;
+            crate::radeon::tell(&device, (description, adapter.as_ref()), waves, meshes);
+        }
         let views = views::probe(&device, amd);
         let queue = if let Some(queue) = crate::upscale::device_made(&device) {
             queue
@@ -1130,6 +1139,15 @@ pub fn float_forms(vendor: u32, waves: (u32, u32)) -> u32 {
         NVIDIA => host_float(HOST_FLOAT.get()),
         _ => 0,
     }
+}
+
+/// Tells the log what the card's device supports, as `capabilities` says:
+/// its shader model and waves' lanes, its tiers of mesh programs, ray
+/// tracing, binding and tiled resources, the most views and samplers its
+/// heaps hold, and each feature the translated programs and Ravana lean on.
+fn tell_capabilities(capabilities: &Capabilities) {
+    let (major, minor) = capabilities.shader_model;
+    tracing::info!(target: "d3d12", model = format_args!("{major}.{minor}"), lanes = format_args!("{}-{}", capabilities.wave_lanes_min, capabilities.wave_lanes_max), mesh = capabilities.mesh_shader_tier, rays = capabilities.raytracing_tier, binding = capabilities.resource_binding_tier, tiled = capabilities.tiled_resources_tier, views = capabilities.max_view_heap, samplers = capabilities.max_sampler_heap, enhanced_barriers = capabilities.enhanced_barriers, upload_heaps = capabilities.gpu_upload_heap, typed_loads = capabilities.typed_uav_loads, int64 = capabilities.int64_ops, int64_typed_atomics = capabilities.atomic_int64_typed, int64_heap_atomics = capabilities.atomic_int64_heap, barycentrics = capabilities.barycentrics, half = capabilities.native_16_bit, relaxed_casts = capabilities.relaxed_format_casting, aniso_point_mips = capabilities.aniso_point_mip, "what the card's device supports");
 }
 
 /// Ends the run because the card cannot run the translated programs:
