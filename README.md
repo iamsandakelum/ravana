@@ -280,10 +280,13 @@ What Linux changes:
 - The game's memory keeps its bytes while Ravana maps it again: a game thread that touches it then waits a moment.
 - Ravana's own helper shaders come compiled with the build, as the layer's own compiler leaves out their root signatures.
 - The D3D12-to-Vulkan layer keeps its shader cache in Ravana's folder, never in the game folder, and compiled pipelines in Ravana's pipeline library.
+- On NVIDIA GPUs, Ravana avoids what faults are reported with under the D3D12-to-Vulkan layer: no tiled resources, ray tracing structures built for updates are never compacted, structure copies wait on every stage, raw buffer offsets stay below 2 GiB, and the layer's descriptor heap path is off.
+- On AMD GPUs, the workarounds for AMD's own Windows driver are off, as the open-source driver builds the pipelines.
+- Every ten seconds the game's log says what mapping the game's memory cost.
 
 Not done yet:
 
-- Safety settings for NVIDIA GPUs under the D3D12-to-Vulkan layer, and its own forms of the translated shaders.
+- Forms of the translated shaders made for the D3D12-to-Vulkan layer's own translator.
 - A Linux build of `ravana.exe`.
 - Frame rate, DLSS, Frame Generation and ray tracing are not measured on Linux yet.
 
