@@ -1110,6 +1110,16 @@ fn differs(module: &Module, at: u32, varying: &[bool]) -> bool {
     any
 }
 
+/// Whether the barrier called with `arguments` waits for the group: its
+/// mode is no constant, or one with the bit that waits. A fence alone,
+/// which no thread waits at, runs in each lane's run of a region.
+fn waits(module: &Module, arguments: &[Value]) -> bool {
+    arguments
+        .get(1)
+        .and_then(|&mode| module.int_value(mode))
+        .is_none_or(|mode| mode & 1 != 0)
+}
+
 /// Checks that the pairing can carry every instruction control reaches in
 /// `module`, whose regions `head` gives: no wave or thread operation it
 /// does not know, nor a wave operation or barrier inside a region;
@@ -1141,7 +1151,7 @@ fn checked(module: &Module, graph: &Graph, head: &[Option<usize>]) -> Result<(),
                     | PREFIX
             );
             if code == BARRIER {
-                if head[block].is_some() {
+                if head[block].is_some() && waits(module, arguments) {
                     return Err(BARRIER_IN_REGION);
                 }
                 continue;

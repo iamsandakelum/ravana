@@ -17,7 +17,7 @@ use super::joined::IndexJoin;
 use super::lds::lds_reach;
 use super::operand::Unchosen;
 use super::options::{AmdForms, HostFacts, LowerModes, LowerSwitches};
-use super::order::{LdsOrder, lds_order, orders};
+use super::order::{LdsOrder, lds_order, orders, wave_ordered};
 use super::packed::{HalfRows, half_rows};
 use super::slots::Early;
 use super::smem::CodeTable;
@@ -760,6 +760,7 @@ impl<'a> Attempt<'a> {
             self.close_span();
         }
         self.split_meeting(op);
+        self.wave_fence();
         self.numbers_first(op);
         let dispatched = match live {
             Some(live) => self.spanned(op, live, |attempt| attempt.dispatch(op)),
@@ -1124,7 +1125,7 @@ impl Laid {
                 console_lanes,
                 exchanges,
                 mesh_pairs,
-                order,
+                order: wave_fenced(order, input, halves.as_ref()),
                 wave,
                 halves,
                 bases,
@@ -1288,6 +1289,26 @@ fn waves(
         out.wave_size = Some(wave);
     }
     Ok((wave, halves))
+}
+
+/// `order` with the LDS accesses a fence of the memory the group shares
+/// goes before, as [`wave_ordered`] finds them, where the switch is on and
+/// the compute program `input` names shares LDS and runs each console wave
+/// as one host wave: in waves of 32 lanes, two lanes a thread, or a group
+/// of 32 threads or fewer; none where its halves meet before its LDS
+/// accesses instead.
+fn wave_fenced(mut order: LdsOrder, input: &LowerInput<'_>, halves: Option<&Halves>) -> LdsOrder {
+    let native = input.native;
+    let held = halves.is_none_or(|halves| !halves.split);
+    if input.switches.lds_wave_fence
+        && native.stage == Stage::Cs
+        && held
+        && lds_reach(native, input.switches) >= 4
+    {
+        let prepared = input.prepared;
+        order.fenced = wave_ordered(&prepared.program, &prepared.lanes.exits);
+    }
+    order
 }
 
 /// The order of the LDS accesses of `ir`, whose lane form is `lanes`, an

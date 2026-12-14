@@ -42,6 +42,9 @@ pub(super) struct LdsOrder {
     /// The atomics in loops no plain read or write leads into or stands
     /// in, which take a fence instead of a meeting.
     pub(super) looped: FastSet<Site>,
+    /// The accesses of a program whose console waves each run as one host
+    /// wave that take a fence of the memory the group shares before them.
+    pub(super) fenced: FastSet<Site>,
 }
 
 /// What a program whose halves meet around a region holding LDS atomics
@@ -219,6 +222,31 @@ pub(super) fn lds_order(program: &Program, exits: &[LaneExit]) -> LdsOrder {
         }
     }
     order
+}
+
+/// The LDS accesses of `program`, its blocks leaving by `exits`, whose
+/// order matters within a console wave, as [`lds_order`] finds it: a
+/// read or atomic with a plain write near it, a write with another access
+/// near it or in a piece that reaches itself, and a read with an atomic
+/// near it. The console runs a wave's lanes in step, so one lane's write
+/// is seen by another lane's later read with no barrier between; a host
+/// wave holding the console wave keeps that order only where a fence of
+/// the memory the group shares stands before each of them.
+pub(super) fn wave_ordered(program: &Program, exits: &[LaneExit]) -> FastSet<Site> {
+    let order = lds_order(program, exits);
+    program
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(block, body)| {
+            body.ops
+                .iter()
+                .enumerate()
+                .filter(|(_, op)| access(op).is_some())
+                .map(move |(op, _)| Site { block, op })
+        })
+        .filter(|site| !order.unordered.contains(site) || order.unstable.contains(site))
+        .collect()
 }
 
 /// Where the halves of `program` meet around the regions of blocks not

@@ -136,6 +136,7 @@ pub mod reads;
 mod reciprocal;
 #[cfg(test)]
 mod reciprocal_tests;
+pub(crate) mod rounded_points;
 mod rounds;
 #[cfg(test)]
 mod rounds_tests;
@@ -181,6 +182,8 @@ mod vector;
 mod vector_tests;
 #[cfg(test)]
 mod waterfall_tests;
+#[cfg(test)]
+mod wave_fence_tests;
 mod weights;
 #[cfg(test)]
 mod widen_tests;

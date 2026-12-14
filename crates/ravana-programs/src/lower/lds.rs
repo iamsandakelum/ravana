@@ -9,7 +9,10 @@
 //! atomic on shared memory. `ds_swizzle_b32` and
 //! `ds_bpermute_b32` read other lanes instead, a back-permute in a wave of
 //! 64 lanes within the lane's own half, as RDNA2 permutes; `s_barrier`
-//! waits for the group, fencing what it shares.
+//! waits for the group, fencing what it shares. In a compute program whose
+//! console waves each run as one host wave, an access whose order matters
+//! between the wave's lanes takes a fence of that memory first, as the
+//! console's lanes run in step and the host's need not.
 
 use super::attempt::Attempt;
 use super::halves::HALF;
@@ -741,6 +744,22 @@ impl Attempt<'_> {
     /// a meeting of the region it stands in.
     pub(super) fn group_wait(&mut self, mode: u32) {
         self.met(self.current);
+        self.barrier_call(mode);
+    }
+
+    /// Before an LDS access a fence goes before, as the order of the
+    /// program's accesses says: a fence of the memory the group shares,
+    /// which no thread waits at, in the current block, so the host keeps
+    /// the access after the accesses before it as the console's wave,
+    /// running its lanes in step, keeps them.
+    pub(super) fn wave_fence(&mut self) {
+        if self.order.fenced.contains(&self.site) {
+            self.barrier_call(SHARED_FENCE);
+        }
+    }
+
+    /// The barrier of the mode bits `mode`, in the current block.
+    fn barrier_call(&mut self, mode: u32) {
         let int = self.out.types.int;
         let void = self.out.types.void;
         let function = self

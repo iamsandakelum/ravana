@@ -20,6 +20,7 @@
 use super::attempt::Attempt;
 use super::descriptor::Samplers;
 use super::image::{DIMENSION, Shape};
+use super::rounded_points::rounds;
 use super::steps::{Change, quad_change};
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::{self, Binary, Cast, Predicate};
@@ -62,6 +63,13 @@ const HOST_OFFSETS: std::ops::RangeInclusive<i64> = -8..=7;
 
 /// The texture kind code of a 2D texture.
 const FLAT: u32 = 2;
+
+/// A 512th, as a float's bits: the part of a texel a rounded point sample
+/// moves up by.
+const TEXEL_STEP: u32 = 0x3B00_0000;
+
+/// The element of a texture's dimensions holding its count of levels.
+const LEVELS: u32 = 3;
 
 /// The texture kind code of a cube.
 const CUBE: u32 = 5;
@@ -449,6 +457,7 @@ impl Attempt<'_> {
                     }
                     Level::Bias => self.float_operand(op, memory, u8::from(form.offset), 0)?,
                 };
+                let inputs = self.rounded(memory, (shape, layout), inputs, level);
                 let texel = self.sample_level(inputs, level);
                 self.masked_channels(memory, texel)
             }
@@ -651,13 +660,97 @@ impl Attempt<'_> {
     /// being lowered samples through; none for a sampler from a heap or
     /// immediate samplers flow chooses among.
     fn immediate_static(&self) -> Option<StaticSampler> {
+        self.immediate_words()
+            .map(|words| StaticSampler::decode(words, false))
+    }
+
+    /// The console words of the one immediate sampler the instruction being
+    /// lowered samples through; none for a sampler from a heap or
+    /// immediate samplers flow chooses among.
+    fn immediate_words(&self) -> Option<[u32; 4]> {
         let Some(Source::Constant(words)) = self.descriptor(Role::Sampler) else {
             return None;
         };
-        let words = words
+        words
             .get(..4)
-            .and_then(|words| <[u32; 4]>::try_from(words).ok())?;
-        Some(StaticSampler::decode(words, false))
+            .and_then(|words| <[u32; 4]>::try_from(words).ok())
+    }
+
+    /// `inputs`, a sample at `level` of an image of `shape` whose operands
+    /// lie as `layout` says, its coordinates moved up by a 512th of a texel
+    /// of the level the host reads, as
+    /// [`rounded_points`](super::rounded_points::rounded_points) says, where the
+    /// program's point samples move so: at coordinates of the texture's
+    /// size of an image that is not a cube, through the one immediate
+    /// sampler of the console, which rounds them.
+    fn rounded(
+        &mut self,
+        memory: &Memory,
+        (shape, layout): (Shape, Layout),
+        inputs: Inputs,
+        level: dxil::Value,
+    ) -> Inputs {
+        if !self.modes.rounded_points || memory.flags.unorm || shape.kind == CUBE {
+            return inputs;
+        }
+        let Some(words) = self
+            .immediate_words()
+            .filter(|words| rounds(words[0], words[2]))
+        else {
+            return inputs;
+        };
+        let [texture, _] = inputs.handles;
+        let read = self.level_read(texture, level, &StaticSampler::decode(words, false));
+        let size = self.size_of(texture, read);
+        let float = self.out.types.float;
+        let step = self.float_constant(TEXEL_STEP);
+        let mut coordinates = inputs.coordinates;
+        for (axis, coordinate) in
+            (0..).zip(coordinates.iter_mut().take(usize::from(layout.spatial)))
+        {
+            let extent = self.out.module.extract(self.current, size, axis);
+            let texels = self
+                .out
+                .module
+                .cast(self.current, Cast::UiToFp, extent, float);
+            let moved = self.binary(Binary::FDiv, step, texels);
+            *coordinate = self.binary(Binary::FAdd, *coordinate, moved);
+        }
+        Inputs {
+            coordinates,
+            ..inputs
+        }
+    }
+
+    /// The level of the texture `texture` a point sample at `level`
+    /// through `sampler` reads on the host: the level plus the sampler's
+    /// bias, between its finest and coarsest, rounded half up, and no
+    /// further than the texture's last level.
+    fn level_read(
+        &mut self,
+        texture: dxil::Value,
+        level: dxil::Value,
+        sampler: &StaticSampler,
+    ) -> dxil::Value {
+        let bias = self.float_constant(sampler.mip_lod_bias.to_bits());
+        let biased = self.binary(Binary::FAdd, level, bias);
+        let coarsest = self.float_constant(sampler.max_lod.to_bits());
+        let finest = self.float_constant(sampler.min_lod.to_bits());
+        let capped = self.float_binary(Operation::FMin, biased, coarsest);
+        let raised = self.float_binary(Operation::FMax, capped, finest);
+        let half = self.float_constant(HALF);
+        let nearest = self.binary(Binary::FAdd, raised, half);
+        let int = self.out.types.int;
+        let whole = self
+            .out
+            .module
+            .cast(self.current, Cast::FpToUi, nearest, int);
+        let zero = self.int(0);
+        let levels = self.size_of(texture, zero);
+        let count = self.out.module.extract(self.current, levels, LEVELS);
+        let one = self.int(1);
+        let last = self.binary(Binary::Sub, count, one);
+        self.integer_binary(Operation::UMin, whole, last)
     }
 
     /// The four channels of the volume `texture` at `coordinates` filtered

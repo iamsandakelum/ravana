@@ -382,6 +382,15 @@ pub struct LowerSwitches {
     /// view through a handle of one unsigned integer, as the classifier
     /// and its two passes do, rather than of four floats.
     pub tile_words: bool,
+    /// Whether the point samples of the programs listed for it, through a
+    /// console sampler that rounds, move up by a 512th of a texel of the
+    /// level the host reads, onto the texel the console reads.
+    pub rounded_points: bool,
+    /// Whether an LDS access whose order matters, of a compute program
+    /// whose console waves each run as one host wave, takes a fence of the
+    /// memory the group shares first, as the console's wave keeps its
+    /// lanes' accesses in step.
+    pub lds_wave_fence: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -481,6 +490,8 @@ impl Default for LowerSwitches {
             first_lane_empty: true,
             skipped_scalars: true,
             tile_words: true,
+            rounded_points: true,
+            lds_wave_fence: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             opaque_rays: true,
@@ -546,6 +557,10 @@ pub struct LowerModes {
     /// user-data dword holding its table's start and its dword in that
     /// table; none where it has none.
     pub word_view: Option<(u8, u32)>,
+    /// The program's point samples at coordinates of the texture's size,
+    /// through a console sampler that rounds, move up by a 512th of a
+    /// texel of the level the host reads.
+    pub rounded_points: bool,
     /// The skips are kept: a mark whose region's loops a console wave
     /// with no lane left would walk by their own tests, as its group
     /// answers together and another wave of the group has a lane, is
