@@ -46,6 +46,7 @@ mod pad_shown;
 mod pager;
 mod phases;
 mod private;
+mod process_heaps;
 mod rain_range;
 mod ram;
 mod rays;

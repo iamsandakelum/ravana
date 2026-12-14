@@ -13,6 +13,7 @@ pub mod fault;
 pub mod file;
 pub mod folders;
 pub mod font;
+pub mod heap;
 pub mod keys;
 pub mod launch;
 pub mod layer;
