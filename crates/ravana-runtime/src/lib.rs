@@ -19,6 +19,7 @@ mod bind;
 mod blur;
 mod book;
 mod camera;
+mod caps;
 mod changes;
 mod combined;
 mod constants;
@@ -519,7 +520,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
 fn bootstrap() -> Result<u32, String> {
     init_logging();
     tell_layer();
-    ram::tell();
+    ram::start();
     ravana_core::pgo::start("runtime");
     ravana_graphics::pipeline::book::end_when_recorded(end_recording);
     recording::start();

@@ -1,6 +1,7 @@
 //! Settings of the whole process: its priority class, whether Windows may
 //! slow it down, how fine its timers are, and running it quietly on the
-//! efficiency cores; groups of the processes it
+//! efficiency cores; caps on its working set and its commit, to hold it
+//! as a PC with less memory would; groups of the processes it
 //! starts, which end with it; what a process has read and written; pipes
 //! handed down to the processes it starts; and a thread's static storage
 //! block of an image.
@@ -16,10 +17,14 @@ use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
 use windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
+use windows::Win32::System::Memory::{
+    GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE,
+    SetProcessWorkingSetSizeEx,
+};
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentProcessId, GetProcessAffinityMask,
     GetProcessDefaultCpuSets, GetProcessId, GetProcessIoCounters, IO_COUNTERS,
@@ -82,6 +87,71 @@ impl Drop for Group {
     fn drop(&mut self) {
         let _ = unsafe { CloseHandle(self.0) };
     }
+}
+
+/// Holds this process's working set to `bytes` at most, a hard limit
+/// Windows keeps by taking its oldest pages out as a PC with only that much
+/// memory for it would; its least is kept, or lowered to half the most.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses it, or under the compatibility
+/// layer, which leaves a process's memory to Linux.
+pub fn cap_working_set(bytes: u64) -> SysResult<()> {
+    if crate::layer::layered() {
+        return Err(SysError::left_to_linux("SetProcessWorkingSetSizeEx"));
+    }
+    let process = unsafe { GetCurrentProcess() };
+    let (mut least, mut most, mut flags) = (0_usize, 0_usize, 0_u32);
+    unsafe { GetProcessWorkingSetSizeEx(process, &raw mut least, &raw mut most, &raw mut flags) }
+        .ok()
+        .map_err(|source| SysError::new("GetProcessWorkingSetSizeEx", source))?;
+    let most = usize::try_from(bytes).unwrap_or(usize::MAX);
+    unsafe {
+        SetProcessWorkingSetSizeEx(
+            process,
+            least.min(most / 2),
+            most,
+            QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE,
+        )
+    }
+    .map_err(|source| SysError::new("SetProcessWorkingSetSizeEx", source))
+}
+
+/// Holds this process's commit, its private memory, to `bytes` at most, in
+/// a job of its own it joins, as a PC with only that much memory and page
+/// file for it would: an allocation past it fails as it would there.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses the job, its limit or joining it,
+/// or under the compatibility layer, which leaves a process's memory to
+/// Linux.
+pub fn cap_commit(bytes: u64) -> SysResult<()> {
+    if crate::layer::layered() {
+        return Err(SysError::left_to_linux("SetInformationJobObject"));
+    }
+    let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
+        .map_err(|source| SysError::new("CreateJobObjectW", source))?;
+    let process = unsafe { GetCurrentProcess() };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    limits.ProcessMemoryLimit = usize::try_from(bytes).unwrap_or(usize::MAX);
+    let set = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).unwrap_or(0),
+        )
+    }
+    .map_err(|source| SysError::new("SetInformationJobObject", source))
+    .and_then(|()| {
+        unsafe { AssignProcessToJobObject(job, process) }
+            .map_err(|source| SysError::new("AssignProcessToJobObject", source))
+    });
+    let _ = unsafe { CloseHandle(job) };
+    set
 }
 
 /// Runs the process above normal priority, ahead of ordinary programs that
@@ -368,6 +438,65 @@ mod tests {
     use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
 
     use super::{inheritable, inherited_pipe, io_of, own_io};
+
+    /// The child of [`caps_hold_the_process`], run only with
+    /// `RAVANA_TEST_CAPS=1`, as the caps are the whole process's: with its
+    /// working set held to 64 MiB, 256 MiB written leaves it at that, give
+    /// or take a little; with its commit then held to 256 MiB past what it
+    /// has, an allocation of 512 MiB fails and one of 64 MiB is made.
+    #[test]
+    fn caps_child() {
+        if std::env::var("RAVANA_TEST_CAPS").as_deref() != Ok("1") {
+            return;
+        }
+        let commit = |bytes: usize| {
+            crate::vm::allocate(None, bytes, 0x3000, 0x04, crate::vm::Placement::ANYWHERE)
+        };
+        super::cap_working_set(64 << 20).unwrap();
+        let written = commit(256 << 20).unwrap();
+        assert!(crate::safe::write(written, &vec![3_u8; 256 << 20]));
+        let set = crate::memory::process().working_set;
+        assert!(set <= 80 << 20, "{}", set >> 20);
+        unsafe { crate::vm::free(written, 0, 0x8000) }.unwrap();
+        let private = crate::memory::process().private;
+        super::cap_commit(private + (256 << 20)).unwrap();
+        assert!(commit(512 << 20).is_err());
+        let held = commit(64 << 20).unwrap();
+        unsafe { crate::vm::free(held, 0, 0x8000) }.unwrap();
+    }
+
+    /// A process's commit and working set are held to their caps; run in a
+    /// child of its own, ended after 60 s if it hangs. Under the
+    /// compatibility layer, in the test lane on Linux, both are left to
+    /// Linux and refused as not implemented.
+    #[test]
+    fn caps_hold_the_process() {
+        if crate::layer::layered() {
+            assert!(super::cap_commit(1 << 40).is_err());
+            assert!(super::cap_working_set(1 << 40).is_err());
+            return;
+        }
+        let program = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(program)
+            .args(["process::tests::caps_child", "--exact", "--test-threads=1"])
+            .env("RAVANA_TEST_CAPS", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let began = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if began.elapsed() > std::time::Duration::from_secs(60) {
+                let _ = child.kill();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(status.is_some_and(|status| status.success()), "{status:?}");
+    }
 
     /// This process's reads are counted, and grow with a file read.
     #[test]
