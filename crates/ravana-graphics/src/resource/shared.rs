@@ -42,7 +42,12 @@
 //! title still reads. The water's float storage and the packed float target
 //! over part of it are kept apart unless the title has them share all their
 //! bytes: even an overlap the size of the title's left a fringe of the wrong
-//! colour along the shore.
+//! colour along the shore. With `RAVANA_POOL_PACKED_APART` every packed
+//! float texture, the scene colour of the frame before that the water
+//! samples among them, shares no memory with any other member, where the
+//! card has room for what that costs: a member's bytes the title shares
+//! hold padding on the console as often as texels, and the card's copy,
+//! laid out otherwise, holds texels there.
 //!
 //! A copy placed here holds its heap as private data ([`hold`]), so a
 //! layout whose reservation the title gave up is dropped, its heaps going
@@ -93,6 +98,10 @@ static SHARED_POOL: Number = Number::new("RAVANA_SHARED_POOL");
 /// Whether two members overlap only as far as the title has them share:
 /// `RAVANA_POOL_OVERLAP_LIMIT`, on unless 0.
 static OVERLAP_LIMIT: Flag = Flag::new("RAVANA_POOL_OVERLAP_LIMIT", Rule::OnUnlessZero);
+
+/// Whether a packed float member shares no memory with any other while the
+/// card has room for it: `RAVANA_POOL_PACKED_APART`, on unless 0.
+static PACKED_APART: Flag = Flag::new("RAVANA_POOL_PACKED_APART", Rule::OnUnlessZero);
 
 /// The memory of its own under which a card shares the pool unasked.
 const SMALL_CARD: u64 = 10 << 30;
@@ -152,6 +161,20 @@ thread_local! {
     /// Whether a test on this thread lays members out overlapping as far
     /// as they share anything, whatever `RAVANA_POOL_OVERLAP_LIMIT` says.
     pub(crate) static UNLIMITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// A test's word on keeping packed float members apart, for its own
+    /// thread alone; none as `RAVANA_POOL_PACKED_APART` says.
+    pub(crate) static APART_TESTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether packed float members share no memory with others:
+/// `RAVANA_POOL_PACKED_APART`, a test's word first.
+fn packed_apart() -> bool {
+    #[cfg(test)]
+    if let Some(apart) = APART_TESTED.get() {
+        return apart;
+    }
+    PACKED_APART.on()
 }
 
 /// A title object of the pool.
@@ -754,8 +777,8 @@ impl Water {
 }
 
 /// What a layout knows of each member to bound how far two overlap: the
-/// bytes of its title memory, its size on the host and what it is to the
-/// water's rule.
+/// bytes of its title memory, its size on the host, what it is to the
+/// water's rule and whether it lies apart from every other.
 #[derive(Debug, Clone, Copy)]
 struct Bound {
     /// The bytes of its title memory.
@@ -764,6 +787,15 @@ struct Bound {
     size: u64,
     /// What it is to the water's rule.
     water: Water,
+    /// Whether it shares memory with no other member: a packed float
+    /// texture, `RAVANA_POOL_PACKED_APART`.
+    apart: bool,
+}
+
+/// Whether a member of title description `texture`, none a buffer, is a
+/// packed float texture.
+fn packed_float(texture: Option<&ResourceDescription>) -> bool {
+    texture.is_some_and(|texture| texture.format == PACKED_FLOAT)
 }
 
 /// `common` of a member's `bytes` of title memory as bytes of its `size` on
@@ -774,18 +806,22 @@ fn scaled(common: u64, bytes: u64, size: u64) -> u64 {
 }
 
 /// How many bytes the places of members `a` and `b`, of `bounds`, may
-/// overlap in a heap: none where they share none of the title's memory, as
-/// far as they like where `limit` is off, none for the water's storage and
-/// target unless they share all their bytes, else their common bytes scaled
-/// to each one's host size, the smaller.
+/// overlap in a heap: none where they share none of the title's memory or
+/// either lies apart, as far as they like where `limit` is off, none for
+/// the water's storage and target unless they share all their bytes, else
+/// their common bytes scaled to each one's host size, the smaller.
 fn allowed(shares: &Shares, bounds: &[Bound], limit: bool, (a, b): (usize, usize)) -> u64 {
     if !shares.get(a, b) {
+        return 0;
+    }
+    let (first, second) = (bounds.get(a), bounds.get(b));
+    if first.is_some_and(|bound| bound.apart) || second.is_some_and(|bound| bound.apart) {
         return 0;
     }
     if !limit {
         return u64::MAX;
     }
-    let (Some(first), Some(second)) = (bounds.get(a), bounds.get(b)) else {
+    let (Some(first), Some(second)) = (first, second) else {
         return 0;
     };
     let common = shares.common(a, b);
@@ -814,16 +850,19 @@ fn laid_out(
         .collect();
     let runs: Vec<&[Run]> = laid.iter().map(|one| one.runs.as_slice()).collect();
     let ones: Vec<One> = laid.iter().map(|one| one.one).collect();
+    let apart = packed_apart();
     let bounds: Vec<Bound> = laid
         .iter()
         .map(|one| Bound {
             bytes: one.end.saturating_sub(one.address),
             size: one.one.size,
             water: Water::of(one.texture.as_ref()),
+            apart: apart && packed_float(one.texture.as_ref()),
         })
         .collect();
     let kinds = if one_heap { 1 } else { KINDS };
     let shares = shares_of(&runs);
+    let (report, kept_apart) = apart_where_room(card_room(host), &ones, (&shares, bounds), kinds);
     let Packed {
         offsets,
         tops,
@@ -831,7 +870,7 @@ fn laid_out(
         past,
         pairs_past,
         water_apart,
-    } = packed(&ones, (&shares, &bounds), kinds, limited());
+    } = report;
     let (heaps, of_kind) = heaps_for(
         host,
         reservation,
@@ -875,7 +914,7 @@ fn laid_out(
         .filter_map(|&member| laid.get(member))
         .map(told_shape)
         .collect();
-    tracing::info!(target: "d3d12", start = format_args!("{:#x}", reservation.start), mib = (reservation.end - reservation.start) >> 20, members = figures[0], laid = figures[1], own_mib = own >> 20, heaps_mib = held >> 20, heaps = heaps.len(), heaps_unlimited_mib = unlimited >> 20, pairs_past = pairs_past, members_past = past.len(), largest_past = largest.join(", "), water_apart = water_apart, "the alias pool laid out on the card: its members, those laid out, a copy of memory of its own each against its heaps, members overlapping only where the title shares their memory and no further than it does (RAVANA_SHARED_POOL, RAVANA_POOL_OVERLAP_LIMIT); were members to overlap as far as they share anything: the heaps, the pairs overlapping past their common bytes, the members in them and the largest by shape; and the water's pairs kept apart");
+    tracing::info!(target: "d3d12", start = format_args!("{:#x}", reservation.start), mib = (reservation.end - reservation.start) >> 20, members = figures[0], laid = figures[1], own_mib = own >> 20, heaps_mib = held >> 20, heaps = heaps.len(), heaps_unlimited_mib = unlimited >> 20, pairs_past = pairs_past, members_past = past.len(), largest_past = largest.join(", "), water_apart = water_apart, packed_apart = kept_apart.members, packed_apart_mib = kept_apart.bytes >> 20, packed_apart_refused = kept_apart.refused, "the alias pool laid out on the card: its members, those laid out, a copy of memory of its own each against its heaps, members overlapping only where the title shares their memory and no further than it does (RAVANA_SHARED_POOL, RAVANA_POOL_OVERLAP_LIMIT); were members to overlap as far as they share anything: the heaps, the pairs overlapping past their common bytes, the members in them and the largest by shape; the water's pairs kept apart; and the packed float members sharing no memory, the bytes that took and whether the card had no room for them (RAVANA_POOL_PACKED_APART)");
     Some(Layout {
         reservation,
         heaps,
@@ -1147,6 +1186,60 @@ fn packed(
         pairs_past,
         water_apart,
     }
+}
+
+/// What keeping members apart came to for a layout: how many were kept
+/// apart, the bytes that took over packing them with the rest, and whether
+/// the card had no room for those, the members then packed with the rest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Apart {
+    /// The members kept apart.
+    members: usize,
+    /// The bytes keeping them apart took.
+    bytes: u64,
+    /// Whether the card had no room for them.
+    refused: bool,
+}
+
+/// `ones` packed as [`packed`] packs them, sharing as `shares` says, with
+/// `bounds`, in `kinds` heaps: its members apart kept so where the card's
+/// `room` holds the bytes that takes over packing them with the rest, else
+/// packed with the rest; with what keeping them apart came to.
+fn apart_where_room(
+    room: Option<u64>,
+    ones: &[One],
+    (shares, mut bounds): (&Shares, Vec<Bound>),
+    kinds: usize,
+) -> (Packed, Apart) {
+    let limit = limited();
+    let report = packed(ones, (shares, &bounds), kinds, limit);
+    let members = bounds.iter().filter(|bound| bound.apart).count();
+    if members == 0 {
+        return (report, Apart::default());
+    }
+    for bound in &mut bounds {
+        bound.apart = false;
+    }
+    let together = packed(ones, (shares, &bounds), kinds, limit);
+    let bytes = heap_bytes(ones, &report.tops).saturating_sub(heap_bytes(ones, &together.tops));
+    let refused = room.is_none_or(|room| room <= bytes);
+    let apart = Apart {
+        members,
+        bytes,
+        refused,
+    };
+    if refused {
+        (together, apart)
+    } else {
+        (report, apart)
+    }
+}
+
+/// The bytes the card on `host` has under its budget now; none where
+/// Windows gives no figures.
+fn card_room(host: &Host) -> Option<u64> {
+    let memory = host.adapter().and_then(crate::video::video_memory)?;
+    Some(memory.budget.saturating_sub(memory.used))
 }
 
 /// The bytes the heaps of `ones` packed to `tops` take, each heap's top on
