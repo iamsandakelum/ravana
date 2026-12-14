@@ -45,6 +45,7 @@ mod pager;
 mod phases;
 mod private;
 mod rain_range;
+mod ram;
 mod rays;
 mod recording;
 mod records;
@@ -518,6 +519,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
 fn bootstrap() -> Result<u32, String> {
     init_logging();
     tell_layer();
+    ram::tell();
     ravana_core::pgo::start("runtime");
     ravana_graphics::pipeline::book::end_when_recorded(end_recording);
     recording::start();
