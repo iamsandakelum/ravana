@@ -40,10 +40,13 @@
 //! core the two share one core's units. None is kept where the process was
 //! started held to some processors or with default sets of its own.
 //!
-//! The plan also reads where the game's threads may go: on a processor
-//! that mixes core kinds with ten or more fast logical processors left
-//! beside the line's core, those; elsewhere none, as the game's threads
-//! held to one die of two lost more than they gained. Where it places
+//! The plan also reads where the game's threads may go: ten or more fast
+//! logical processors left beside the line's core, those, on a processor
+//! that mixes core kinds, and with `RAVANA_TITLE_CACHE_DIE` (on unless 0)
+//! on one of one kind whose fast cores are one die's: the die of the
+//! largest cache, or the first of alike dies (`ravana_sys::cpu::fast_sets`),
+//! so the game's threads share one cache as on the console; elsewhere
+//! none. Where it places
 //! them, the logical processors left beside theirs and the line's core
 //! are the room the threads applying the game's list calls are counted
 //! by: the efficiency cores, sixteen on an i9-14900HX.
@@ -73,6 +76,12 @@ static THIN_ANYWHERE: Flag = Flag::new("RAVANA_THIN_ANYWHERE", Rule::OnUnlessZer
 /// it would run on when free, and for its full speed, one below normal at
 /// most so the game's threads come first on the fast cores.
 static THIN_FAST_FIRST: Flag = Flag::new("RAVANA_THIN_FAST_FIRST", Rule::OnUnlessZero);
+
+/// `0` leaves the game's threads where Windows puts them on a processor
+/// whose cores are all of one kind; on, where its fast cores are one die's,
+/// the one of the largest cache or the first of alike ones, the game's
+/// threads keep to them as on a processor that mixes core kinds.
+static TITLE_CACHE_DIE: Flag = Flag::new("RAVANA_TITLE_CACHE_DIE", Rule::OnUnlessZero);
 
 /// The stage of `RAVANA_FAST_CORES` from which the threads a frame waits
 /// for keep to the fast cores.
@@ -188,9 +197,10 @@ fn kept_for_line(
 
 /// The sets the game's threads at normal priority or above keep to, from
 /// the processor's `sets` and `fast` the fast sets less the line's core's:
-/// those, on a processor that mixes core kinds with [`TITLE_FAST`] of them
-/// or more; none otherwise.
-fn title_sets_of(sets: &[CpuSet], fast: &[u32]) -> Vec<u32> {
+/// those, where there are [`TITLE_FAST`] of them or more, on a processor
+/// that mixes core kinds or, with `die`, on one of one kind, whose fast
+/// sets are then one die's; none otherwise.
+fn title_sets_of(sets: &[CpuSet], fast: &[u32], die: bool) -> Vec<u32> {
     let mut classes: Vec<u8> = sets
         .iter()
         .filter(|set| set.group == 0)
@@ -198,7 +208,7 @@ fn title_sets_of(sets: &[CpuSet], fast: &[u32]) -> Vec<u32> {
         .collect();
     classes.sort_unstable();
     classes.dedup();
-    if classes.len() > 1 && fast.len() >= TITLE_FAST {
+    if (classes.len() > 1 || die) && fast.len() >= TITLE_FAST {
         fast.to_vec()
     } else {
         Vec::new()
@@ -239,6 +249,18 @@ fn mask_of(sets: &[CpuSet], ids: &[u32]) -> u64 {
         })
 }
 
+/// The processor's dies, each its last-level cache's MiB and logical
+/// processors, as text: `96 MiB: 0, 1, ...; 32 MiB: 16, 17, ...`; empty
+/// where Windows does not tell them.
+fn dies_told(sets: &[CpuSet]) -> String {
+    ravana_sys::cpu::cache_dies()
+        .unwrap_or_default()
+        .iter()
+        .map(|(bytes, ids)| format!("{} MiB: {}", bytes >> 20, named(sets, ids)))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// The logical processors of `sets` whose ids are in `ids`, as text.
 fn named(sets: &[CpuSet], ids: &[u32]) -> String {
     sets.iter()
@@ -273,7 +295,14 @@ fn made() -> Plan {
         }
     };
     let fast = without(&fast, &kept);
-    let title = title_sets_of(&sets, &fast);
+    let title = title_sets_of(&sets, &fast, TITLE_CACHE_DIE.on());
+    if !title.is_empty() {
+        tracing::info!(
+            processors = named(&sets, &title),
+            dies = dies_told(&sets),
+            "the game's threads keep to the fast cores (RAVANA_TITLE_CORES, RAVANA_TITLE_CACHE_DIE)"
+        );
+    }
     Plan {
         room: list_room_of(&sets, &title, &kept, whole),
         title,
@@ -755,6 +784,43 @@ mod tests {
             .collect()
     }
 
+    /// A processor of two eight-core dies of one kind, its logical
+    /// processors 0 to 15 on the first die's cache and 16 to 31 on the
+    /// second's, as a 7950X3D's.
+    fn two_dies() -> Vec<CpuSet> {
+        (0_u8..32)
+            .map(|logical| CpuSet {
+                id: 256 + u32::from(logical),
+                group: 0,
+                core: logical & !1,
+                logical,
+                cache: u8::from(logical >= 16),
+                class: 0,
+                flags: 0,
+            })
+            .collect()
+    }
+
+    /// On two dies of one kind whose fast sets are the first die's, the
+    /// line keeps the die's last core and the game's threads the fourteen
+    /// logical processors left on that die, with the cache die's rule on;
+    /// with it off they are not placed, as before.
+    #[test]
+    fn the_games_threads_keep_to_the_cache_die() {
+        let dies = two_dies();
+        let fast: Vec<u32> = (256..272).collect();
+        let kept = kept_for_line(true, &dies, &fast, true, false).unwrap();
+        assert_eq!(kept, [270, 271]);
+        let left = without(&fast, &kept);
+        let title = title_sets_of(&dies, &left, true);
+        assert_eq!(title, (256..270).collect::<Vec<u32>>());
+        assert!(
+            title.iter().all(|id| *id < 272),
+            "the second die takes none"
+        );
+        assert_eq!(title_sets_of(&dies, &left, false), [] as [u32; 0]);
+    }
+
     /// With a core kept, the line's thread runs on it alone at highest
     /// priority, held to its processors, and every other role keeps its
     /// place on the fast cores left; with none kept the line's is placed as
@@ -837,15 +903,18 @@ mod tests {
 
     /// The game's threads keep to the fast sets left beside the line's core
     /// on an i9-14900HX, fourteen of them, but to none where fewer than ten
-    /// are left or every core is of one kind.
+    /// are left; where every core is of one kind, only with the cache die's
+    /// rule on, the fast sets being one die's.
     #[test]
     fn the_games_threads_keep_to_ten_fast_processors_or_more() {
         let hx = raptor_lake_hx();
         let fast: Vec<u32> = (256..270).collect();
-        assert_eq!(title_sets_of(&hx, &fast), fast);
-        assert_eq!(title_sets_of(&hx, &fast[..9]), [] as [u32; 0]);
+        assert_eq!(title_sets_of(&hx, &fast, false), fast);
+        assert_eq!(title_sets_of(&hx, &fast[..9], false), [] as [u32; 0]);
         let uniform: Vec<CpuSet> = hx.iter().map(|set| CpuSet { class: 0, ..*set }).collect();
-        assert_eq!(title_sets_of(&uniform, &fast), [] as [u32; 0]);
+        assert_eq!(title_sets_of(&uniform, &fast, false), [] as [u32; 0]);
+        assert_eq!(title_sets_of(&uniform, &fast, true), fast);
+        assert_eq!(title_sets_of(&uniform, &fast[..9], true), [] as [u32; 0]);
     }
 
     /// An i7-12700H's CPU sets: six performance cores of two logical
@@ -869,7 +938,7 @@ mod tests {
     /// processor.
     fn room_of(sets: &[CpuSet], fast: &[u32]) -> Option<usize> {
         let kept = kept_for_line(true, sets, fast, true, false).unwrap_or_default();
-        let title = title_sets_of(sets, &without(fast, &kept));
+        let title = title_sets_of(sets, &without(fast, &kept), false);
         list_room_of(sets, &title, &kept, true)
     }
 
@@ -888,7 +957,7 @@ mod tests {
         let uniform: Vec<CpuSet> = hx.iter().map(|set| CpuSet { class: 0, ..*set }).collect();
         assert_eq!(room_of(&uniform, &fast), None);
         let kept = [270, 271];
-        let title = title_sets_of(&hx, &without(&fast, &kept));
+        let title = title_sets_of(&hx, &without(&fast, &kept), false);
         assert_eq!(title.len(), 14);
         assert_eq!(list_room_of(&hx, &title, &kept, false), None);
         assert_eq!(list_room_of(&hx, &[], &kept, true), None);

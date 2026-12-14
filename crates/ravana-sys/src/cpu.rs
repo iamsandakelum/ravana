@@ -176,12 +176,19 @@ pub fn efficiency_sets() -> SysResult<Vec<u32>> {
         .collect())
 }
 
+/// The logical processors one of several dies of equal caches must have
+/// for the fast work to keep to it alone: the fourteen the console gives
+/// the game.
+const ONE_DIE_LEAST: usize = 14;
+
 /// The CPU set ids of processor group 0's fastest cores, those of the
 /// highest efficiency class; where every core there is of one kind, those
 /// sharing the largest last-level cache when the caches differ in size,
 /// as on a processor with a die of extra cache, unless
-/// `RAVANA_LARGE_CACHE_CORES=0`; empty otherwise, where a preference would
-/// change nothing.
+/// `RAVANA_LARGE_CACHE_CORES=0`, and where two caches or more are of one
+/// size, the first die's when it has fourteen logical processors or more,
+/// so the fast work shares one cache, unless `RAVANA_ONE_CACHE_DIE=0`;
+/// empty otherwise, where a preference would change nothing.
 ///
 /// # Errors
 ///
@@ -201,7 +208,12 @@ pub fn fast_sets() -> SysResult<Vec<u32>> {
         if std::env::var("RAVANA_LARGE_CACHE_CORES").as_deref() == Ok("0") {
             return Ok(Vec::new());
         }
-        return Ok(largest(&cache_groups().unwrap_or_default()));
+        let groups = cache_groups().unwrap_or_default();
+        let larger = largest(&groups);
+        if larger.is_empty() && std::env::var("RAVANA_ONE_CACHE_DIE").as_deref() != Ok("0") {
+            return Ok(one_die(&groups));
+        }
+        return Ok(larger);
     }
     Ok(sets
         .into_iter()
@@ -244,6 +256,35 @@ pub fn largest(groups: &[(u32, Vec<u32>)]) -> Vec<u32> {
         .iter()
         .find(|&&(bytes, _)| bytes == most)
         .map_or_else(Vec::new, |(_, ids)| ids.clone())
+}
+
+/// The CPU set ids of the first die, the one holding the lowest id, among
+/// `groups`, each a cache's bytes and the CPU set ids sharing it, where
+/// there are two or more caches all of one size and that die has
+/// [`ONE_DIE_LEAST`] logical processors or more; empty otherwise.
+fn one_die(groups: &[(u32, Vec<u32>)]) -> Vec<u32> {
+    let Some(&(bytes, _)) = groups.first() else {
+        return Vec::new();
+    };
+    if groups.len() < 2 || groups.iter().any(|&(other, _)| other != bytes) {
+        return Vec::new();
+    }
+    groups
+        .iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .min_by_key(|(_, ids)| ids.iter().min().copied().unwrap_or(u32::MAX))
+        .filter(|(_, ids)| ids.len() >= ONE_DIE_LEAST)
+        .map_or_else(Vec::new, |(_, ids)| ids.clone())
+}
+
+/// Processor group 0's last-level caches, for the plan's log line: each
+/// one's bytes and the CPU set ids of the logical processors sharing it.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot report the CPU sets or the caches.
+pub fn cache_dies() -> SysResult<Vec<(u32, Vec<u32>)>> {
+    cache_groups()
 }
 
 /// Processor group 0's last-level caches: each one's bytes and the CPU set
@@ -1381,6 +1422,34 @@ mod tests {
         assert_eq!(largest(&alike), none);
         assert_eq!(largest(&[(36 << 20, vec![0, 1, 2])]), none);
         assert_eq!(largest(&[]), none);
+    }
+
+    /// Where two caches or more are of one size, the die holding the lowest
+    /// id is taken when it has fourteen logical processors or more, as on a
+    /// processor of two eight-core dies; never where it has fewer, where
+    /// the sizes differ or where there is one cache.
+    #[test]
+    fn one_die_of_alike_caches_takes_the_fast_work() {
+        use super::{ONE_DIE_LEAST, one_die};
+        let none: [u32; 0] = [];
+        let second: Vec<u32> = (16..32).collect();
+        let first: Vec<u32> = (0..16).collect();
+        let two = [(32 << 20, second.clone()), (32 << 20, first.clone())];
+        assert_eq!(one_die(&two), first);
+        let twelve = [
+            (32 << 20, (0..12).collect()),
+            (32 << 20, (12..24).collect()),
+        ];
+        assert_eq!(one_die(&twelve), none, "a die of twelve is too few");
+        let stacked = [(96 << 20, first.clone()), (32 << 20, second)];
+        assert_eq!(
+            one_die(&stacked),
+            none,
+            "unlike caches are the largest's to pick"
+        );
+        assert_eq!(one_die(&[(32 << 20, first)]), none);
+        assert_eq!(one_die(&[]), none);
+        assert_eq!(ONE_DIE_LEAST, 14);
     }
 
     /// Every logical processor is named once by its group and number, and
