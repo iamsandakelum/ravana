@@ -7,7 +7,8 @@
 //! a send takes it makes no memory in the kernel while the heaps have
 //! room, and nothing lies across two pieces. Each piece is the best fit
 //! of those given back, else made of at least 8 MiB and a power of two; at
-//! most 768 MiB of them are kept, and no sweep lets them go. A run longer
+//! most `RAVANA_UPLOAD_SPARE_MB` MiB of them are kept, 768 unless set, 128
+//! with 16 GiB of memory or less, and no sweep lets them go. A run longer
 //! than 256 bytes, or off the dword lines, lies at a 32-byte step and is
 //! copied on the card a run at a time, one longer than a piece cut at the
 //! pieces; shorter ones go as pairs of offset and word, a block of them
@@ -24,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::Instant;
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12Device, ID3D12PipelineState,
     ID3D12RootSignature,
@@ -54,8 +55,33 @@ const PAIR: u64 = 8;
 /// The least send memory made: 8 MiB.
 const LEAST: u64 = 8 << 20;
 
-/// The most send memory kept for later sends: 768 MiB.
-const KEPT: u64 = 768 << 20;
+/// The most send memory kept for later sends in MiB:
+/// `RAVANA_UPLOAD_SPARE_MB`, the PC's memory tier's unless set.
+static SPARE_MB: Number = Number::new("RAVANA_UPLOAD_SPARE_MB");
+
+/// The most send memory kept for later sends on a PC of `tier`, `asked`
+/// MiB when set: 768 MiB, or 128 MiB with 16 GiB of memory or less.
+fn kept_for(tier: ravana_sys::memory::Tier, asked: Option<i64>) -> u64 {
+    asked
+        .and_then(|mib| u64::try_from(mib).ok())
+        .unwrap_or(ravana_sys::memory::Tiered::of(tier).upload_spare.0)
+        .saturating_mul(1 << 20)
+}
+
+/// What of `spare`, pieces of the bytes `size` tells, goes for the rest to
+/// hold `most` bytes at most, the largest first; `spare` is left sorted,
+/// the largest first.
+fn over<T>(spare: &mut Vec<T>, size: impl Fn(&T) -> u64, most: u64) -> Vec<T> {
+    spare.sort_by_key(|kept| Reverse(size(kept)));
+    let mut total: u64 = spare.iter().map(&size).sum();
+    let mut gone = Vec::new();
+    while total > most && !spare.is_empty() {
+        let largest = spare.remove(0);
+        total -= size(&largest);
+        gone.push(largest);
+    }
+    gone
+}
 
 /// The most bytes of one piece of a send's memory: the most the kept heaps
 /// cut, 32 MiB.
@@ -642,20 +668,14 @@ fn piece(host: &Host, size: u64) -> Option<Buffer> {
 }
 
 /// Keeps the send memory `buffer`, its send run, for later sends: at most
-/// 768 MiB of it, the largest let go first.
+/// what the switch or the PC's memory tier keeps, 768 MiB or 128 MiB, the
+/// largest let go first.
 pub fn give_back(buffer: Buffer) {
+    let most = kept_for(ravana_sys::memory::tier(), SPARE_MB.get());
     let gone = {
         let mut spare = SPARE.lock().unwrap_or_else(PoisonError::into_inner);
         spare.push(buffer);
-        spare.sort_by_key(|kept| Reverse(kept.size));
-        let mut total: u64 = spare.iter().map(|kept| kept.size).sum();
-        let mut gone = Vec::new();
-        while total > KEPT && !spare.is_empty() {
-            let largest = spare.remove(0);
-            total -= largest.size;
-            gone.push(largest);
-        }
-        gone
+        over(&mut spare, |kept| kept.size, most)
     };
     drop(gone);
 }
@@ -680,4 +700,35 @@ fn speak(frames: u64, _long: bool) {
         return;
     }
     tracing::info!(target: "d3d12", sent_mb = format_args!("{:.1}", per_frame(bytes, frames) / f64::from(1_u32 << 20)), runs = format_args!("{:.0}", per_frame(runs, frames)), words = format_args!("{:.0}", per_frame(words, frames)), take_ms = format_args!("{:.2}", per_frame(micros, frames) / 1000.0), "what sends took to card sides a frame, out of the PC sides into memory of their own");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{kept_for, over};
+
+    /// Send memory kept for later sends holds 768 MiB at most, or 128 MiB
+    /// with 16 GiB of memory or less, a switch set winning: of 40 pieces of
+    /// 16 MiB given back, a small PC keeps eight, the largest going first.
+    #[test]
+    fn spare_held_to_its_tier() {
+        use ravana_sys::memory::Tier;
+        let mib = 1_u64 << 20;
+        assert_eq!(kept_for(Tier::Large, None), 768 * mib);
+        assert_eq!(kept_for(Tier::Limited, None), 768 * mib);
+        assert_eq!(kept_for(Tier::Small, None), 128 * mib);
+        assert_eq!(kept_for(Tier::Small, Some(256)), 256 * mib);
+        let most = kept_for(Tier::Small, None);
+        let mut spare = Vec::new();
+        let mut gone = 0;
+        for _ in 0..40 {
+            spare.push(16 * mib);
+            gone += over(&mut spare, |&size| size, most).len();
+        }
+        assert_eq!(spare.iter().sum::<u64>(), 128 * mib);
+        assert_eq!(gone, 32);
+        let mut mixed = vec![8 * mib, 64 * mib, 32 * mib, 32 * mib];
+        let let_go = over(&mut mixed, |&size| size, 80 * mib);
+        assert_eq!(let_go, vec![64 * mib]);
+        assert_eq!(mixed, vec![32 * mib, 32 * mib, 8 * mib]);
+    }
 }

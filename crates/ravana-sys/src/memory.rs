@@ -190,6 +190,9 @@ pub struct Tiered {
     /// The mebibytes of a kept heap of the PC's memory buffers are cut
     /// from, and the empty heaps each such table keeps.
     pub pc_heaps: (u64, usize),
+    /// The mebibytes of send memory kept for later sends, and whether
+    /// upload arenas idle ten seconds go, two kept.
+    pub upload_spare: (u64, bool),
 }
 
 impl Tiered {
@@ -215,6 +218,7 @@ impl Tiered {
                 dstorage_workers: 12,
                 stream_headroom_mib: 1024,
                 pc_heaps: (128, 1),
+                upload_spare: (768, false),
             },
             Tier::Limited => Self {
                 workers: Share {
@@ -235,6 +239,7 @@ impl Tiered {
                 dstorage_workers: 12,
                 stream_headroom_mib: 1024,
                 pc_heaps: (128, 1),
+                upload_spare: (768, false),
             },
             Tier::Small => Self {
                 workers: Share {
@@ -255,6 +260,7 @@ impl Tiered {
                 dstorage_workers: 6,
                 stream_headroom_mib: 0,
                 pc_heaps: (32, 0),
+                upload_spare: (128, true),
             },
         }
     }
@@ -431,6 +437,7 @@ mod tests {
                     dstorage_workers: 12,
                     stream_headroom_mib: 1024,
                     pc_heaps: (128, 1),
+                    upload_spare: (768, false),
                 },
             ),
             (
@@ -449,6 +456,7 @@ mod tests {
                     dstorage_workers: 12,
                     stream_headroom_mib: 1024,
                     pc_heaps: (128, 1),
+                    upload_spare: (768, false),
                 },
             ),
             (
@@ -467,6 +475,7 @@ mod tests {
                     dstorage_workers: 6,
                     stream_headroom_mib: 0,
                     pc_heaps: (32, 0),
+                    upload_spare: (128, true),
                 },
             ),
         ];

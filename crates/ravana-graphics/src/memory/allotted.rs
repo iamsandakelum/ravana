@@ -1420,7 +1420,38 @@ pub fn holders_filled() -> (u64, u64, u64, u64, [u64; 5]) {
     (count, bytes, used, empty, filled)
 }
 
-/// Tells once a meter second what allotments did, when anything did: the
+/// The milliseconds an upload arena of the allotments stands idle before
+/// it may go on a PC of 16 GiB of memory or less.
+const ARENA_IDLE_MS: u64 = 10_000;
+
+/// The upload arenas of the allotments kept whatever stands idle.
+const ARENAS_KEPT: usize = 2;
+
+/// On a PC of 16 GiB of memory or less, lets go of the last upload arenas
+/// of the allotments idle ten seconds, their submissions finished, two
+/// kept, on the releasing thread; the state is looked at only when no one
+/// else holds it.
+fn trim_arenas() {
+    if !ravana_sys::memory::tiered().upload_spare.1 {
+        return;
+    }
+    let gone = match STATE.try_lock() {
+        Ok(mut state) => state.as_mut().map_or_else(Vec::new, |state| {
+            state.arenas.trim(
+                copy_queue::finished(),
+                crate::resource::room::now_ms(),
+                (ARENA_IDLE_MS, ARENAS_KEPT),
+            )
+        }),
+        Err(_) => Vec::new(),
+    };
+    if !gone.is_empty() {
+        crate::resource::release::elsewhere(gone);
+    }
+}
+
+/// Lets go of idle upload arenas on a PC of 16 GiB of memory or less, then
+/// tells once a meter second what allotments did, when anything did: the
 /// allotments made and their kibibytes, those sent again after a fill and
 /// their kibibytes, those let go by a release and by their object's end
 /// and those of them resting behind a submission published and not yet
@@ -1434,6 +1465,7 @@ pub fn holders_filled() -> (u64, u64, u64, u64, [u64; 5]) {
 /// the panels handed the bytes the buffers hold in memory, a reserved
 /// one's tiles with memory, against the buffers whole.
 fn speak(_frames: u64, _long: bool) {
+    trim_arenas();
     let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     if counts.iter().all(|&amount| amount == 0) {
         return;
