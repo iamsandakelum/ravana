@@ -208,7 +208,7 @@ fn meshes(device: &ID3D12Device) -> bool {
 
 /// Whether the card behind `device` filters anisotropically with a point
 /// mip filter.
-fn anisotropic_point_mip(device: &ID3D12Device) -> bool {
+pub(crate) fn anisotropic_point_mip(device: &ID3D12Device) -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
         let mut data = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();

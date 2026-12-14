@@ -12,10 +12,36 @@
 //! anisotropic, and anisotropic point for every other, with the record's
 //! anisotropy, one for those: anisotropic point of one sample reads one
 //! texel, as point does, and is made a point filter, where the PC's
-//! anisotropic filter would blend texels the game reads apart.
+//! anisotropic filter would blend texels the game reads apart. An
+//! anisotropic sampler whose mip filter is not linear reads one level, as
+//! the console's does, where the card filters anisotropically with a
+//! point mip filter, `D3D12_OPTIONS19`, unless
+//! `RAVANA_SAMPLER_POINT_MIPS=0`; elsewhere it blends two levels. The
+//! border colour's parts are held to 0 to 1, NaN taken as 0.
 
-/// The PC's anisotropic filter.
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ravana_core::switches::{Flag, Rule};
+
+/// The PC's anisotropic filter, its mip filter linear.
 const ANISOTROPIC: u32 = 0x55;
+
+/// The PC's anisotropic filter with a point mip filter.
+const ANISOTROPIC_POINT_MIP: u32 = 0x54;
+
+/// Whether an anisotropic sampler with a point mip filter keeps it where
+/// the card takes one: `RAVANA_SAMPLER_POINT_MIPS`, on unless 0.
+static POINT_MIPS: Flag = Flag::new("RAVANA_SAMPLER_POINT_MIPS", Rule::OnUnlessZero);
+
+/// Whether the first anisotropic sampler with a point mip filter was told.
+static TOLD: AtomicBool = AtomicBool::new(false);
+
+/// Whether an anisotropic sampler keeps a point mip filter on a card that
+/// filters anisotropically with one, `supported`: unless
+/// `RAVANA_SAMPLER_POINT_MIPS=0`.
+pub fn point_mips(supported: bool) -> bool {
+    supported && POINT_MIPS.on()
+}
 
 /// The PC's clamp address mode.
 const CLAMP: u32 = 3;
@@ -56,6 +82,26 @@ const fn spreads(filter: u32, anisotropy: u32) -> bool {
     filter == 3 || (filter == 2 && anisotropy > 1)
 }
 
+/// A part of a border colour as the PC takes it: NaN 0, the rest held to
+/// 0 to 1.
+fn border(bits: u32) -> u32 {
+    let value = f32::from_bits(bits);
+    if value.is_nan() {
+        0.0_f32.to_bits()
+    } else {
+        value.clamp(0.0, 1.0).to_bits()
+    }
+}
+
+/// Tells once that a sampler the game describes as anisotropic with a
+/// point mip filter is made, and how: with one where `kept`, else with a
+/// linear one.
+fn tell_point_mips(kept: bool) {
+    if !TOLD.swap(true, Ordering::Relaxed) {
+        tracing::info!(target: "d3d12", kept, "the game's anisotropic samplers with a point mip filter read one level where the card filters anisotropically with one, else blend two (RAVANA_SAMPLER_POINT_MIPS)");
+    }
+}
+
 /// A level of detail as the PC takes it: NaN 0, infinities the largest
 /// float of their sign.
 fn level(value: f32) -> f32 {
@@ -68,12 +114,20 @@ fn level(value: f32) -> f32 {
 
 /// The PC description of the sampler the console's `words` describe:
 /// filter, three address modes, bias, anisotropy, comparison, border
-/// colour, least and most level of detail.
-pub fn pc_sampler(words: &[u32; 27]) -> [u32; 13] {
+/// colour, least and most level of detail; anisotropic with a point mip
+/// filter where the console's mip filter is not linear and `point_mips`.
+pub fn pc_sampler(words: &[u32; 27], point_mips: bool) -> [u32; 13] {
     let float = |index: usize| f32::from_bits(words[index]);
     let (magnification, minification, mip) = (words[1], words[2], words[3]);
     let anisotropic = spreads(magnification, words[13]) || spreads(minification, words[13]);
-    let mut filter = if anisotropic {
+    let mut filter = if anisotropic && mip != 2 {
+        tell_point_mips(point_mips);
+        if point_mips {
+            ANISOTROPIC_POINT_MIP
+        } else {
+            ANISOTROPIC
+        }
+    } else if anisotropic {
         ANISOTROPIC
     } else {
         u32::from(linear(minification)) << 4
@@ -124,10 +178,10 @@ pub fn pc_sampler(words: &[u32; 27]) -> [u32; 13] {
         bias.to_bits(),
         anisotropy,
         comparison,
-        words[17],
-        words[18],
-        words[19],
-        words[20],
+        border(words[17]),
+        border(words[18]),
+        border(words[19]),
+        border(words[20]),
         least.to_bits(),
         most.to_bits(),
     ]

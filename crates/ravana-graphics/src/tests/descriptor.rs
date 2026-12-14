@@ -761,19 +761,19 @@ fn console(
 /// where the game's sampler builder puts it, and never from word 11.
 #[test]
 fn samplers() {
-    let plain = pc_sampler(&console((1, 0, 2), 0, 3, (0.0, 640.0), 0));
+    let plain = pc_sampler(&console((1, 0, 2), 0, 3, (0.0, 640.0), 0), false);
     assert_eq!(
         (plain[0], plain[1], plain[6], f32::from_bits(plain[12])),
         (0x05, 3, 1, 640.0)
     );
-    let compared = pc_sampler(&console((1, 0, 2), 0, 3, (0.0, 640.0), 6));
+    let compared = pc_sampler(&console((1, 0, 2), 0, 3, (0.0, 640.0), 6), false);
     assert_eq!((compared[0], compared[6]), (0x85, 6));
-    let anisotropic = pc_sampler(&console((3, 2, 1), 0, 3, (0.0, 8.0), 0));
+    let anisotropic = pc_sampler(&console((3, 2, 1), 0, 3, (0.0, 8.0), 0), false);
     assert_eq!((anisotropic[0], anisotropic[5]), (0x55, 9));
-    let minimum = pc_sampler(&console((0, 0, 1), 1, 3, (0.0, 8.0), 4));
+    let minimum = pc_sampler(&console((0, 0, 1), 1, 3, (0.0, 8.0), 4), false);
     assert_eq!((minimum[0] >> 7, minimum[6]), (2, 1));
     let levels = |mip: u32, least: f32, most: f32| {
-        let words = pc_sampler(&console((0, 0, mip), 0, 3, (least, most), 0));
+        let words = pc_sampler(&console((0, 0, mip), 0, 3, (least, most), 0), false);
         (f32::from_bits(words[11]), f32::from_bits(words[12]))
     };
     assert_eq!(levels(0, 2.0, 7.0), (2.0, 2.0));
@@ -787,14 +787,14 @@ fn samplers() {
     );
     for (given, taken) in [(0, 3), (7, 3), (2, 2), (4, 4), (5, 5)] {
         assert_eq!(
-            pc_sampler(&console((0, 0, 1), 0, given, (0.0, 1.0), 0))[1],
+            pc_sampler(&console((0, 0, 1), 0, given, (0.0, 1.0), 0), false)[1],
             taken
         );
     }
     let bias = |word: usize, value: f32| {
         let mut words = console((0, 0, 1), 0, 1, (0.0, 1.0), 0);
         words[word] = value.to_bits();
-        f32::from_bits(pc_sampler(&words)[4])
+        f32::from_bits(pc_sampler(&words, false)[4])
     };
     assert_eq!(
         (
@@ -807,7 +807,10 @@ fn samplers() {
         (15.99, -16.0, 0.0, 2.5, -1.75)
     );
     assert_eq!((bias(11, -1.75), bias(11, 2.5)), (0.0, 0.0));
-    assert_eq!(pc_sampler(&console((0, 0, 1), 0, 1, (0.0, 1.0), 42))[6], 1);
+    assert_eq!(
+        pc_sampler(&console((0, 0, 1), 0, 1, (0.0, 1.0), 42), false)[6],
+        1
+    );
 }
 
 /// A console sampler description as the game's sampler builder writes one
@@ -844,21 +847,55 @@ fn built(flags: u32, anisotropy: u32) -> [u32; 27] {
 /// and anisotropic point past one sample stays anisotropic.
 #[test]
 fn the_games_point_samplers_stay_point() {
-    let point = pc_sampler(&built(0, 1));
+    let point = pc_sampler(&built(0, 1), false);
     assert_eq!((point[0], point[5]), (0x00, 1));
-    let none = pc_sampler(&built(0, 0));
+    let none = pc_sampler(&built(0, 0), false);
     assert_eq!((none[0], none[5]), (0x00, 1));
-    let trilinear = pc_sampler(&built(0x15, 1));
+    let trilinear = pc_sampler(&built(0x15, 1), false);
     assert_eq!((trilinear[0], trilinear[5]), (0x15, 1));
-    let bilinear = pc_sampler(&built(0x14, 1));
+    let bilinear = pc_sampler(&built(0x14, 1), false);
     assert_eq!(bilinear[0], 0x14);
-    let anisotropic = pc_sampler(&built(0x55, 8));
+    let anisotropic = pc_sampler(&built(0x55, 8), false);
     assert_eq!((anisotropic[0], anisotropic[5]), (0x55, 8));
-    let minified = pc_sampler(&built(0x11, 1));
+    let minified = pc_sampler(&built(0x11, 1), false);
     assert_eq!(minified[0], 0x11);
     let mut spread = built(0, 4);
     spread[3] = 2;
-    assert_eq!(pc_sampler(&spread)[0..6], [0x55, 1, 1, 1, 0, 4]);
+    assert_eq!(pc_sampler(&spread, false)[0..6], [0x55, 1, 1, 1, 0, 4]);
+}
+
+/// An anisotropic sampler whose mip filter is point or none keeps a point
+/// mip filter where the card filters anisotropically with one, the game's
+/// anisotropic records with no linear mip bit among them, and blends two
+/// levels where it does not; one whose mip filter is linear blends two
+/// either way, and plain filters keep their own. A border colour's parts
+/// are held to 0 to 1, NaN taken as 0.
+#[test]
+fn anisotropic_samplers_keep_point_mips_where_the_card_does() {
+    for (mip, kept, blended) in [(1, 0x54, 0x55), (0, 0x54, 0x55), (2, 0x55, 0x55)] {
+        let words = console((3, 3, mip), 0, 3, (0.0, 8.0), 0);
+        assert_eq!(pc_sampler(&words, true)[0], kept, "mip filter {mip}");
+        assert_eq!(pc_sampler(&words, false)[0], blended, "mip filter {mip}");
+    }
+    assert_eq!(
+        pc_sampler(&built(0x54, 8), true)[0..6],
+        [0x54, 1, 1, 1, 0, 8]
+    );
+    assert_eq!(pc_sampler(&built(0x55, 8), true)[0], 0x55);
+    assert_eq!(pc_sampler(&built(0x15, 1), true)[0], 0x15);
+    assert_eq!(pc_sampler(&built(0, 1), true)[0], 0x00);
+    let minimum = pc_sampler(&console((2, 2, 1), 1, 3, (0.0, 8.0), 0), true);
+    assert_eq!(minimum[0], 0x154);
+    let mut coloured = console((1, 1, 2), 0, 4, (0.0, 8.0), 0);
+    for (at, value) in [(17, f32::NAN), (18, 2.0), (19, -1.0), (20, 0.5)] {
+        coloured[at] = value.to_bits();
+    }
+    let made = pc_sampler(&coloured, true);
+    let parts: Vec<f32> = made[7..11]
+        .iter()
+        .map(|&bits| f32::from_bits(bits))
+        .collect();
+    assert_eq!(parts, [0.0, 1.0, 0.0, 0.5]);
 }
 
 /// Pouring ranges: a source range split over two destination ranges, a
@@ -1083,7 +1120,7 @@ fn card_sides_of_heaps() {
     };
     assert_eq!(card.sizing().mirrored, 16);
     assert!(card.shows(3));
-    let after = pc_sampler(&console((0, 0, 1), 0, 1, (0.0, 2.0), 0));
+    let after = pc_sampler(&console((0, 0, 1), 0, 1, (0.0, 2.0), 0), false);
     unsafe { sampler(std::ptr::null_mut(), &raw const after, start + 5 * 16) };
     assert!(card.shows(5));
     assert!(!card.shows(0));

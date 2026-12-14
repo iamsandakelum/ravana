@@ -46,7 +46,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use super::VIEWS;
 use super::heap::DescriptorHeap;
 use super::record::{self, VIEW_TAG};
-use super::sampler::pc_sampler;
+use super::sampler::{pc_sampler, point_mips};
 use super::scratch::{Patience, Scratch};
 use super::standin;
 use super::table;
@@ -2650,7 +2650,8 @@ fn make_view(
             Some(Shows { held: None })
         }
         TitleView::ConsoleSampler(words) => {
-            sampler_view(device, at, &pc_sampler(&words));
+            let point = point_mips(crate::pipeline::host_build::anisotropic_point_mip(device));
+            sampler_view(device, at, &pc_sampler(&words, point));
             Some(Shows { held: None })
         }
         TitleView::Placed {
