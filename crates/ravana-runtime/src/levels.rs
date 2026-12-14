@@ -9,12 +9,16 @@
 //! pressure byte with the pool's use, budget and starved byte. Nothing it
 //! watches changes. With `RAVANA_CARD_LEVELS=1` the functions of it that
 //! name memory are taken over (`card`), and streamed levels are held on
-//! the card under tokens.
+//! the card under tokens. With `RAVANA_LEVEL_PACE` the eligibility check
+//! is handed a job whose counts are scaled while frames run slow (`pace`),
+//! so the game's per-frame limits on its mip jobs keep up with the frame
+//! rate.
 
 mod bands;
 mod card;
 mod game;
 mod loaded;
+mod pace;
 mod reader;
 mod residency;
 mod swap;
@@ -25,10 +29,20 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
+use ravana_graphics::pacing::limits;
 use ravana_sys::patch::{self, detour};
+use ravana_title::hooks::JobCounts;
 
 /// `RAVANA_LEVEL_COUNTS`: `1` watches the game's mip streaming.
 static LEVEL_COUNTS: Flag = Flag::new("RAVANA_LEVEL_COUNTS", Rule::OnlyIfOne);
+
+/// `RAVANA_LEVEL_PACE`: the game's per-frame limits on its mip jobs scaled
+/// while frames run slow, on unless 0.
+static LEVEL_PACE: Flag = Flag::new("RAVANA_LEVEL_PACE", Rule::OnUnlessZero);
+
+/// The counts of a job the eligibility check compares, once the scale
+/// stands in front of it.
+static JOB: OnceLock<JobCounts> = OnceLock::new();
 
 /// The frames within which a swap the other way counts as a reversal.
 const REVERSAL_FRAMES: u64 = 120;
@@ -91,10 +105,14 @@ pub(crate) enum Count {
     Raised,
     /// Bands set lower.
     Lowered,
+    /// Eligibility asks of a job scaled by the pace.
+    Paced,
+    /// Of those, asks the job itself would have been refused.
+    PacedIn,
 }
 
 /// How many counts there are.
-const COUNTS: usize = 17;
+const COUNTS: usize = 19;
 
 /// The counts of the second.
 static SECOND: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
@@ -168,7 +186,22 @@ unsafe extern "system" fn add_entry(job: u64, texinfo: u64, target: u64, prio: u
     result
 }
 
-/// In the place of `eligible(class, slot, job, target, force)`.
+/// Whether an eligibility answer, the low byte, refused.
+fn refused(answer: u64) -> bool {
+    answer.trailing_zeros() >= 8
+}
+
+/// Whether the streaming is watched: its globals are set as its counts go
+/// in.
+fn watching() -> bool {
+    GLOBALS.get().is_some()
+}
+
+/// In the place of `eligible(class, slot, job, target, force)`: an ask not
+/// forced, while frames run slow, is of a copy of the job with its counts
+/// scaled (`pace`). Counted while the streaming is watched, with the asks
+/// of a scaled job and those of them the job itself would have been
+/// refused.
 unsafe extern "system" fn eligible(
     class: u64,
     slot: u64,
@@ -178,16 +211,36 @@ unsafe extern "system" fn eligible(
 ) -> u64 {
     let function =
         unsafe { original::<unsafe extern "system" fn(u64, u64, u64, u64, u64) -> u64>(1) };
-    let result = unsafe { function(class, slot, job, target, force) };
-    add(
-        if result.trailing_zeros() >= 8 {
-            Count::Refused
-        } else {
-            Count::Eligible
-        },
-        1,
-    );
-    result
+    let check = |job: usize| unsafe {
+        function(class, slot, u64::try_from(job).unwrap_or(0), target, force)
+    };
+    let at = usize::try_from(job).unwrap_or(0);
+    let quarters = if force.trailing_zeros() >= 8 {
+        limits::quarters()
+    } else {
+        None
+    };
+    let (answer, copied) = match JOB.get() {
+        Some(&counts) => pace::ask(at, counts, quarters, check),
+        None => (check(at), false),
+    };
+    if watching() {
+        add(
+            if refused(answer) {
+                Count::Refused
+            } else {
+                Count::Eligible
+            },
+            1,
+        );
+        if copied {
+            add(Count::Paced, 1);
+            if !refused(answer) && refused(check(at)) {
+                add(Count::PacedIn, 1);
+            }
+        }
+    }
+    answer
 }
 
 /// In the place of `lower_caps(&saved, shortfall, lo, hi)`.
@@ -359,6 +412,9 @@ fn speak(_frames: u64, _long: bool) {
         records = count(Count::Records),
         raised = count(Count::Raised),
         lowered = count(Count::Lowered),
+        paced = count(Count::Paced),
+        paced_in = count(Count::PacedIn),
+        pace_quarters = limits::quarters().unwrap_or(limits::OWN),
         pressure = read(pressure, 1),
         used_mib = read(used, 8) >> 20,
         budget_mib = read(budget, 8) >> 20,
@@ -398,7 +454,9 @@ pub(crate) fn whole_set_asked() -> bool {
 /// executable hashes to `build`, each start checked first; left as it was,
 /// and logged, when the build is unknown or a start differs. The starts
 /// are checked before the card levels write over any of them, and with
-/// the card levels in, the swap is counted by their own.
+/// the card levels in, the swap is counted by their own. With
+/// `RAVANA_LEVEL_PACE` the eligibility check is taken over for the pace
+/// when the counts did not take it, and the pace starts once it is.
 pub(crate) fn install(base: usize, build: Option<&str>) {
     let known = build.and_then(ravana_title::hooks::hooks);
     if let Some(hooks) = known {
@@ -413,9 +471,41 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     if carded && let Some(hooks) = known {
         loaded::install(base, hooks);
     }
-    let Some(hooks) = watched else {
-        return;
-    };
+    if let Some(hooks) = watched {
+        watch(base, hooks, carded);
+    }
+    if LEVEL_PACE.on()
+        && let Some(hooks) = known
+    {
+        pace_limits(base, hooks);
+    }
+}
+
+/// Starts the pace of the game's per-frame limits in the image at `base`
+/// of `hooks`' build: the eligibility check taken over when the counts did
+/// not take it, then the job's counts kept and the scale started; logged
+/// when the check cannot be taken over.
+fn pace_limits(base: usize, hooks: &ravana_title::hooks::Hooks) {
+    let levels = hooks.mip_levels;
+    let site = levels.eligible;
+    if ORIGINALS[1].load(Ordering::Acquire) == 0 {
+        let hook = eligible as *const () as usize;
+        let at = base + site.offset;
+        let placed = unsafe { detour::detour(at, site.start, site.moved, hook, &ORIGINALS[1]) };
+        if let Err(error) = placed {
+            tracing::warn!(target: "d3d12", %error, "the game's per-frame limits on its mip jobs keep their pace: their check could not be taken over");
+            return;
+        }
+    }
+    let _ = JOB.set(levels.job);
+    limits::start();
+    tracing::info!(target: "d3d12", "the game's per-frame limits on its mip jobs scale with slow frames (RAVANA_LEVEL_PACE)");
+}
+
+/// Puts the counting code at the start of the mip streaming's decisions
+/// and swap in the image at `base` of `hooks`' build, the swap left to the
+/// card levels when `carded`, and has the line told each second.
+fn watch(base: usize, hooks: &ravana_title::hooks::Hooks, carded: bool) {
     let levels = hooks.mip_levels;
     let pager = hooks.stream_pager;
     let _ = GLOBALS.set([

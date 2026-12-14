@@ -418,6 +418,16 @@ pub fn short() -> bool {
     SHORT.load(Ordering::Relaxed)
 }
 
+/// Whether the card's use stood past the kept textures' target at the last
+/// sweep.
+static PAST_TARGET: AtomicBool = AtomicBool::new(false);
+
+/// Whether the card's use stood past the kept textures' target at the last
+/// sweep.
+pub fn past_target() -> bool {
+    PAST_TARGET.load(Ordering::Relaxed)
+}
+
 /// The commit free at the last look, `u64::MAX` before the first.
 static COMMIT_FREE: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -1219,6 +1229,7 @@ pub fn sweep(host: &Host) {
     trim_pools(host, short, now);
     laps.lap(SweepPart::Pools);
     let over = memory.is_some_and(|memory| super::pool::over(memory.used, memory.budget));
+    PAST_TARGET.store(over, Ordering::Relaxed);
     crate::memory::heaps::sweep(host, (over, short));
     laps.lap(SweepPart::Heaps);
     if crate::output::meter::aside() {
