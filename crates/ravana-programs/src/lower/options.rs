@@ -249,6 +249,10 @@ pub struct LowerSwitches {
     /// The tessellation pass stores its mesh records as X by one by one,
     /// for the card to run them as made.
     pub mesh_records: bool,
+    /// The atmospheric fog's tile classifier appends no tile past its
+    /// grid, each lane whose tile lies past it taken out before it takes
+    /// a place in a list.
+    pub fog_tile_bounds: bool,
     /// Whether a compute program that reads its group's id works it out
     /// from a dispatch the host folded past 65,535 groups along X, through
     /// the host word holding the groups asked for, and leaves the groups
@@ -406,6 +410,7 @@ impl Default for LowerSwitches {
             firstlane_alike: true,
             wave_bases: true,
             mesh_records: true,
+            fog_tile_bounds: true,
             fold_groups: true,
             first_thread_setup: true,
             start_masks: true,

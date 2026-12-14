@@ -8,9 +8,11 @@
 //! host waves went wrong; and its class test sends every tile to the plain
 //! list, as the list with local lights never ends its loops there. With
 //! the mesh records switch, on any host, the tessellation pass stores its
-//! mesh records as X by one by one, so the card can run them as made. A
-//! program is known by its container's digest or short key and checked by
-//! its code's length, a hash or the words a patch changes.
+//! mesh records as X by one by one, so the card can run them as made. With
+//! the fog tile bounds switch, on any host, the atmospheric fog's tile
+//! classifier appends no tile past its grid. A program is known by its
+//! container's digest or short key and checked by its code's length, a
+//! hash or the words a patch changes.
 
 use crate::ShaderError;
 use crate::native::{self, Stage};
@@ -309,25 +311,25 @@ fn append_each(code: &mut [u8]) -> Option<()> {
     Some(())
 }
 
-/// A program the mesh records patch changes: its short key, its code's
+/// A compute program a patch of words changes: its short key, its code's
 /// length, and the words changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MeshRecords {
+struct KeyedWords {
     /// Its container's short key.
     key: u64,
     /// The code's bytes.
     length: usize,
     /// The words changed.
-    words: [Word; 2],
+    words: &'static [Word],
 }
 
 /// The tessellation pass, which stores each batch's mesh record as X, 0,
 /// 0, 0 at 0x24c: its two moves of inline 0 into the record's Y and Z,
 /// made moves of inline 1.
-const MESH_RECORDS: MeshRecords = MeshRecords {
+const MESH_RECORDS: KeyedWords = KeyedWords {
     key: 0x792A_F18F_4CA4_C474,
     length: 768,
-    words: [
+    words: &[
         Word {
             at: 0x1C4,
             expected: 0x7E0A_0280,
@@ -341,14 +343,86 @@ const MESH_RECORDS: MeshRecords = MeshRecords {
     ],
 };
 
+/// The atmospheric fog's tile classifier, `CS_GenerateRayCoords`: each
+/// group of 8 by 8 pixels appends the 2 by 2 tiles of 4 by 4 pixels it
+/// covers, one lane a tile, to one of two lists in one buffer, the second
+/// from the grid's tile count `w * h` on, an atomic add on the list's
+/// counter giving each its place. Where the grid's tiles are an odd number
+/// along a side, the last group along it covers tiles past the grid, which
+/// take places too: the first list can run past `w * h` into the second's
+/// places and write over its tiles, which are then never made, their fog
+/// left as the frame before's. The patch loads `w` and `h` into `s12` and
+/// `s13` where the lists' code begins, in the words of the jump over the
+/// program's end, which goes to the end itself where no lane appends; and
+/// before the add takes each lane whose tile lies past the grid out of
+/// `EXEC`: its row against `h` in place of the wait for the group's memory,
+/// which moves up in place of the move of 0 into the stored second dword;
+/// its column, packed above the row, against `w` shifted up as far, in the
+/// words of the size's reload; the move of 0 in place of the inversion of
+/// the list's choice, folded into the choice. The list's stride is then
+/// `w * h` of `s12` and `s13`. Every other word stays where it was.
+const FOG_TILES: KeyedWords = KeyedWords {
+    key: 0x022E_B453_1DA1_421B,
+    length: 2240,
+    words: &[
+        Word {
+            at: 0x708,
+            expected: 0xBF88_0001,
+            put: 0xBF88_002A,
+        },
+        Word {
+            at: 0x70C,
+            expected: 0xBF82_0002,
+            put: 0xF424_0318,
+        },
+        Word {
+            at: 0x710,
+            expected: 0xBF81_0000,
+            put: 0xFA00_0B90,
+        },
+        Word {
+            at: 0x750,
+            expected: 0x7E02_0280,
+            put: 0xBF8C_C07F,
+        },
+        Word {
+            at: 0x75C,
+            expected: 0xBF8C_C07F,
+            put: 0x7DA8_0A0D,
+        },
+        Word {
+            at: 0x770,
+            expected: 0x0011_0280,
+            put: 0x0011_0081,
+        },
+        Word {
+            at: 0x774,
+            expected: 0xF424_0118,
+            put: 0x8F0E_900C,
+        },
+        Word {
+            at: 0x778,
+            expected: 0xFA00_0B90,
+            put: 0x7DA8_000E,
+        },
+        Word {
+            at: 0x77C,
+            expected: 0x3A04_0481,
+            put: 0x7E02_0280,
+        },
+        Word {
+            at: 0x798,
+            expected: 0x9304_0405,
+            put: 0x9304_0C0D,
+        },
+    ],
+};
+
 /// Whether `program`, of the console container whose short key is `key`,
-/// is the tessellation pass and was made to store its mesh records as X
-/// by one by one, which the console's mesh dispatch reads as it reads X
-/// with Y and Z 0, so the card can run them as made: its moves of 0 into
-/// each record's Y and Z made moves of 1. Any other program, or this one
-/// with other code, is left as it is.
-pub fn whole_mesh_records(key: u64, program: &mut native::Program) -> bool {
-    let patch = MESH_RECORDS;
+/// is the compute program `patch` names with the code it expects, the
+/// patch's words then put in its code; any other program is left as it
+/// is.
+fn patched_words(patch: &KeyedWords, key: u64, program: &mut native::Program) -> bool {
     let known = key == patch.key
         && program.stage == Stage::Cs
         && program.code.len() == patch.length
@@ -362,6 +436,26 @@ pub fn whole_mesh_records(key: u64, program: &mut native::Program) -> bool {
         }
     }
     known
+}
+
+/// Whether `program`, of the console container whose short key is `key`,
+/// is the atmospheric fog's tile classifier and was made to take each lane
+/// whose tile lies past the grid out of its lists before it takes a place:
+/// the grid's size loaded where the lists' code begins, the tile's row and
+/// its packed column tested against it before the add. Any other program,
+/// or this one with other code, is left as it is.
+pub fn bounded_fog_tiles(key: u64, program: &mut native::Program) -> bool {
+    patched_words(&FOG_TILES, key, program)
+}
+
+/// Whether `program`, of the console container whose short key is `key`,
+/// is the tessellation pass and was made to store its mesh records as X
+/// by one by one, which the console's mesh dispatch reads as it reads X
+/// with Y and Z 0, so the card can run them as made: its moves of 0 into
+/// each record's Y and Z made moves of 1. Any other program, or this one
+/// with other code, is left as it is.
+pub fn whole_mesh_records(key: u64, program: &mut native::Program) -> bool {
+    patched_words(&MESH_RECORDS, key, program)
 }
 
 /// The little-endian word of `code` at byte `at`; none past its end.
