@@ -23,9 +23,9 @@ use ravana_d3d::{SamplerState, TexelFormat, TextureView};
 use super::LowerOutput;
 use super::card::{
     Entry, HeapView, Held, LOADED, STORED, gpus, lane_program, lanes_ran_sampling, lowered,
-    parameter, table_program, validated_with,
+    parameter, table_program, validated_in, validated_with,
 };
-use super::options::{HostFacts, LowerSwitches};
+use super::options::{HostFacts, LowerModes, LowerSwitches};
 use crate::container::{Container, Tag};
 use crate::emit::translate::translate;
 use crate::encode::{LITERAL, int, mimg, smem, sop1, sopc, sopp, vgpr, vop1, vop2, vopc};
@@ -1665,4 +1665,104 @@ fn uses_waves(output: &LowerOutput) -> bool {
     let features = container.part(Tag::SFI0).unwrap();
     let flags = u64::from_le_bytes(features[..8].try_into().unwrap());
     flags & WAVE_FEATURE != 0
+}
+
+/// The width of the row the rounded point samples read: level 3 of the sun
+/// shadow's minimum and maximum pyramid at the medium setting, 1,280
+/// texels wide at level 0.
+const ROW: u32 = 160;
+
+/// The words of the pyramid's immediate sampler: points within and
+/// between levels, clamping, its truncation bit clear, so the console
+/// rounds.
+const ROUNDING: [u32; 4] = [0x92, 0x00C0_0000, 0x1400_0000, 0];
+
+/// What each lane `n` of [`ROW`] reads at `n` times the reciprocal of
+/// [`ROW`], as the pyramid makes its coordinates, from a row whose texel
+/// `n` holds `n`, through [`ROUNDING`], on each card, the program lowered
+/// with its point samples moved where `rounded`.
+fn row_read(rounded: bool) -> Vec<Vec<u32>> {
+    let texels: Vec<u8> = (0..ROW)
+        .flat_map(|texel| small(texel).to_le_bytes())
+        .collect();
+    let views = [HeapView {
+        slot: TABLE,
+        writable: false,
+        held: Held::Texture(
+            TexelFormat::R32Float,
+            [ROW, 1, 1],
+            TextureView::Single,
+            &texels,
+        ),
+    }];
+    let body = [
+        loaded(1),
+        immediate(FIRST_SAMPLER, ROUNDING),
+        vec![
+            vop1("v_cvt_f32_u32", AT, vgpr(LOADED)),
+            vop1("v_mov_b32", AT + 3, LITERAL),
+            small(ROW).to_bits(),
+            vop1("v_rcp_iflag_f32", AT + 3, vgpr(AT + 3)),
+            vop2("v_mul_legacy_f32", AT, vgpr(AT + 3), AT),
+            vop1("v_mov_b32", AT + 1, INLINE_HALF),
+            vop1("v_mov_b32", AT + 2, int(0)),
+        ],
+        sample(
+            "image_sample_l",
+            [STORED, AT, 0, FIRST_SAMPLER],
+            [FLAT, 0x1],
+            (false, false),
+        ),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = sampling_program(&words, &[(ResourceKind::Srv, 0, 0)]);
+    let output = validated_in(
+        &native,
+        (HostFacts::default(), LowerSwitches::default()),
+        LowerModes {
+            rounded_points: rounded,
+            ..LowerModes::default()
+        },
+    );
+    let lanes: Vec<[u32; 4]> = (0..ROW).map(|lane| [lane, 0, 0, 0]).collect();
+    gpus()
+        .into_iter()
+        .map(|mut gpu| {
+            lanes_ran_sampling(&mut gpu, &output, &USER_DATA, (&lanes, 1), (&views, &[]))
+                .iter()
+                .map(|got| got[0])
+                .collect()
+        })
+        .collect()
+}
+
+/// A point sample through a sampler of the console that rounds, at `n`
+/// times the reciprocal of a width of 160, reads texel `n` on every card
+/// with the samples moved, as the console reads it; truncated, coordinates
+/// a few steps of a float below their texel's edge read the texel before
+/// it on the card.
+#[test]
+fn rounded_point_samples_read_the_consoles_texel() {
+    let wanted: Vec<u32> = (0..ROW).map(|texel| small(texel).to_bits()).collect();
+    for read in row_read(true) {
+        assert_eq!(read, wanted);
+    }
+    let truncated = row_read(false);
+    for read in &truncated {
+        for (lane, &got) in read.iter().enumerate() {
+            let before = lane.checked_sub(1).map(|texel| wanted[texel]);
+            assert!(
+                got == wanted[lane] || Some(got) == before,
+                "lane {lane}: a truncated sample reads its texel or the one before"
+            );
+        }
+    }
+    let card = truncated.last().unwrap();
+    let before = card
+        .iter()
+        .zip(&wanted)
+        .filter(|(got, texel)| got != texel)
+        .count();
+    assert!(before > 0, "the card truncates a coordinate below its edge");
 }

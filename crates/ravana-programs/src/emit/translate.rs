@@ -24,6 +24,7 @@ use crate::emit::switches::LadderSwitches;
 use crate::front::FrontError;
 use crate::lift::{self, Lift, Lifted, Outcome};
 use crate::lower::options::{HostFacts, LowerModes, LowerSwitches, NodeTests};
+use crate::lower::rounded_points::rounded_points;
 use crate::lower::word_views::word_view;
 use crate::lower::{LowerInput, LowerOutput, Refusal, lower};
 use crate::native::{self, Stage};
@@ -202,6 +203,10 @@ pub fn translate_lifted(
                 accc_only: container.part(Tag::DXIL).is_none(),
                 modes: LowerModes {
                     word_view: word_view(lift::key(data), options.switches.tile_words),
+                    rounded_points: rounded_points(
+                        lift::key(data),
+                        options.switches.rounded_points,
+                    ),
                     skips_kept: options.ladder.skips_kept,
                     ..LowerModes::default()
                 },

@@ -166,7 +166,9 @@ impl LoopLimit {
 /// taking lane 0 unless `RAVANA_FIRSTLANE_EMPTY` is `0`; a scalar a skipped
 /// region writes read wave-wide after it unless `RAVANA_SKIPPED_SCALARS` is
 /// `0`; the tile count and the tiled renderer reading the tile flags as
-/// words unless `RAVANA_TILE_WORDS` is `0`; first-lane reads of values alike
+/// words unless `RAVANA_TILE_WORDS` is `0`; the listed programs' point
+/// samples moved onto the console's texel unless `RAVANA_ROUNDED_POINTS` is
+/// `0`; first-lane reads of values alike
 /// in every lane taken as each lane's own unless `RAVANA_FIRSTLANE_ALIKE` is
 /// `0`; console thread numbers claimed from a counter in groups of more than
 /// 32 threads of waves of 32 lanes unless `RAVANA_WAVE_BASES` is `0`; group
@@ -243,6 +245,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         first_lane_empty: read("RAVANA_FIRSTLANE_EMPTY").as_deref() != Some("0"),
         skipped_scalars: read("RAVANA_SKIPPED_SCALARS").as_deref() != Some("0"),
         tile_words: read("RAVANA_TILE_WORDS").as_deref() != Some("0"),
+        rounded_points: read("RAVANA_ROUNDED_POINTS").as_deref() != Some("0"),
         amd: AMD_SWITCHES
             .iter()
             .fold(AmdForms::ALL, |forms, &(form, name)| {
@@ -874,6 +877,18 @@ mod tests {
         let off = lower_switches(|name| (name == "RAVANA_TILE_WORDS").then(|| String::from("0")));
         assert!(!off.tile_words);
         assert!(off.skipped_scalars);
+    }
+
+    /// The listed programs' point samples move onto the console's texel
+    /// unless `RAVANA_ROUNDED_POINTS` is `0`.
+    #[test]
+    fn rounded_points_are_on_unless_switched_off() {
+        assert!(super::LowerSwitches::default().rounded_points);
+        assert!(lower_switches(|_| None).rounded_points);
+        let off =
+            lower_switches(|name| (name == "RAVANA_ROUNDED_POINTS").then(|| String::from("0")));
+        assert!(!off.rounded_points);
+        assert!(off.tile_words);
     }
 
     /// A scalar a skipped region writes is read wave-wide after it unless

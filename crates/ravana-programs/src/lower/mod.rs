@@ -136,6 +136,7 @@ pub mod reads;
 mod reciprocal;
 #[cfg(test)]
 mod reciprocal_tests;
+pub(crate) mod rounded_points;
 mod rounds;
 #[cfg(test)]
 mod rounds_tests;
