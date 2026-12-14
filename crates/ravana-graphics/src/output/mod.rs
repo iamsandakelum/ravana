@@ -27,6 +27,7 @@ mod logo;
 pub mod lows;
 pub mod meter;
 pub mod overlay;
+pub mod paging;
 pub mod places;
 pub mod plan;
 pub mod present;

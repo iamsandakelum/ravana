@@ -494,3 +494,18 @@ fn ramp_calls_of_title_memory_are_the_games() {
 unsafe extern "system" fn level_item_layout(key: u64) -> u64 {
     key + 1
 }
+
+/// The pages in the maps' card chunks are given up with
+/// `RAVANA_LOADED_PAGES=1` on every PC, never with `0`, and unset as the
+/// memory tier asks: on a PC of 16 GiB or less.
+#[test]
+fn card_pages_follow_the_tier() {
+    use ravana_sys::memory::{Tier, Tiered};
+    let tier = |tier| Tiered::of(tier).loaded_card_pages;
+    assert!(super::card_pages(None, tier(Tier::Small)));
+    assert!(!super::card_pages(None, tier(Tier::Limited)));
+    assert!(!super::card_pages(None, tier(Tier::Large)));
+    assert!(super::card_pages(Some("1"), tier(Tier::Large)));
+    assert!(!super::card_pages(Some("0"), tier(Tier::Small)));
+    assert!(super::card_pages(Some("yes"), tier(Tier::Small)));
+}

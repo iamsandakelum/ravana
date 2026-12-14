@@ -3,7 +3,9 @@
 //! memory are detiled at their placement into textures of the card's and
 //! made at loaded tokens, so that their memory is the card's alone and,
 //! with the arena, the pages that held them are given up at the
-//! placement's end (`RAVANA_LOADED_PAGES=0` keeps them). Every function
+//! placement's end: those in their maps' processor chunks on every PC,
+//! those in the card chunks, where they lie, on a PC of 16 GiB or less or
+//! with `RAVANA_LOADED_PAGES=1` (`0` keeps them all). Every function
 //! that would read such a texture's memory on the processor is taken over
 //! with the place, all or none, every start checked first: the eight fills
 //! of the sampler views, the block and wind readback caches, the rows of
@@ -18,7 +20,7 @@ mod views;
 
 use std::sync::OnceLock;
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::{Flag, Rule, Text};
 use ravana_graphics::resource::tokens;
 use ravana_sys::patch::{self, detour};
 use ravana_title::hooks::Hooks;
@@ -41,8 +43,10 @@ pub(super) fn asked() -> bool {
 }
 
 /// `RAVANA_LOADED_PAGES`: `0` keeps the pages loaded textures were placed
-/// in with their contents.
-static LOADED_PAGES: Flag = Flag::new("RAVANA_LOADED_PAGES", Rule::OnUnlessZero);
+/// in with their contents; `1` gives up those in their maps' card chunks
+/// too on every PC; unset, those in the processor chunks on every PC and
+/// in the card chunks as the PC's memory tier asks.
+static LOADED_PAGES: Text = Text::new("RAVANA_LOADED_PAGES");
 
 /// What the loaded textures' replacements reach.
 #[derive(Debug)]
@@ -72,7 +76,27 @@ static LOADED: OnceLock<Loaded> = OnceLock::new();
 /// each placement where they are given up, and not kept by
 /// `RAVANA_LOADED_PAGES=0`.
 pub(crate) fn pages_given_up() -> bool {
-    LOADED.get().is_some() && LOADED_PAGES.on() && crate::pager::arena_placed()
+    LOADED.get().is_some() && LOADED_PAGES.get() != Some("0") && crate::pager::arena_placed()
+}
+
+/// Whether the pages given up are those in the maps' card chunks too,
+/// where loaded textures lie: with `RAVANA_LOADED_PAGES=1`, or unset on a
+/// PC of 16 GiB or less, as its memory tier asks.
+pub(crate) fn card_pages_given_up() -> bool {
+    card_pages(
+        LOADED_PAGES.get(),
+        ravana_sys::memory::tiered().loaded_card_pages,
+    )
+}
+
+/// Whether card chunks' pages are given up with the switch set to `set`
+/// and the memory tier asking `tiered`.
+fn card_pages(set: Option<&str>, tiered: bool) -> bool {
+    match set {
+        Some("1") => true,
+        Some("0") => false,
+        _ => tiered,
+    }
 }
 
 /// What the loaded textures reach in the image at `base` by `hooks`, the
@@ -239,7 +263,7 @@ pub(super) fn install(base: usize, hooks: &Hooks) -> bool {
             "the texture release could not be watched after the loaded textures' place was taken over: {error}"
         ));
     }
-    tracing::info!(target: "d3d12", pages = LOADED_PAGES.on(), "loaded textures are held on the card under tokens (RAVANA_LOADED_ON_CARD=1)");
+    tracing::info!(target: "d3d12", pages = LOADED_PAGES.get() != Some("0"), card_pages = card_pages_given_up(), "loaded textures are held on the card under tokens (RAVANA_LOADED_ON_CARD=1)");
     true
 }
 

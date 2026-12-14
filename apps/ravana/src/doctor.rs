@@ -15,7 +15,7 @@ use ravana_d3d::probe::{self, Adapter, Capabilities, Chip, Vendor};
 use ravana_formats::bcpack::{TABLES_FILE, TABLES_SHA256};
 use ravana_sys::cpu::{self, CoreLayout, Extension};
 use ravana_sys::layer::Facts as LayerFacts;
-use ravana_sys::memory::{self, MemoryStatus};
+use ravana_sys::memory::{self, MemoryStatus, Pagefile};
 use ravana_sys::os::{self, OsVersion};
 use ravana_sys::power::{self, PowerSource};
 use ravana_sys::scheduling::{Scheduling, Standing, Switch};
@@ -49,6 +49,14 @@ const RAM_COMFORTABLE: u64 = 30 << 30;
 /// city the game keeps 10 to 14 GB in memory and has 17 to 18 GB in use.
 const RAM_MINIMUM: u64 = 14 << 30;
 
+/// A page file set by hand under this size is too small for the game on a
+/// PC of 16 GiB or less, which leans on it.
+const PAGEFILE_LEAST: u64 = 16 << 30;
+
+/// A drive with less free than this may not let a page file Windows
+/// manages grow as far as the game needs on a PC of 16 GiB or less.
+const PAGEFILE_ROOM: u64 = 20 << 30;
+
 /// The mesh shader tier value of tier 1.
 const MESH_SHADER_TIER_1: i32 = 10;
 
@@ -76,6 +84,11 @@ struct Facts {
     absent: Vec<Extension>,
     /// Memory and commit, or why Windows could not say.
     memory: Result<MemoryStatus, String>,
+    /// Whether the PC's memory is of the tier of 16 GiB or less.
+    small: bool,
+    /// The page files, each with the bytes free on its drive where Windows
+    /// tells them; none under the layer.
+    pagefiles: Vec<(Pagefile, Option<u64>)>,
     /// Where the PC's power comes from.
     power: PowerSource,
     /// The playback device sound goes to, `None` without one, or why
@@ -197,6 +210,8 @@ fn probe(config: &Config) -> Facts {
             .filter(|set| !set.is_supported())
             .collect(),
         memory: memory::status().map_err(|error| error.to_string()),
+        small: memory::tier().small(),
+        pagefiles: pagefiles(),
         power: power::source(),
         sound: ravana_sys::audio::default_playback().map_err(|error| error.to_string()),
         cards,
@@ -249,6 +264,21 @@ fn struck_row(struck: usize) -> Option<Row> {
             ],
         )
     })
+}
+
+/// The page files with the bytes free on their drives; none under the
+/// layer, whose Linux pages by rules of its own.
+fn pagefiles() -> Vec<(Pagefile, Option<u64>)> {
+    if ravana_sys::layer::layered() {
+        return Vec::new();
+    }
+    memory::pagefiles()
+        .into_iter()
+        .map(|file| {
+            let free = memory::volume_free(&file.root);
+            (file, free)
+        })
+        .collect()
 }
 
 /// The functions `ravana.exe` imports that the compatibility layer leaves
@@ -343,6 +373,11 @@ fn report(facts: &Facts) -> Report {
         .and_then(|cards| preferred(cards, facts.game_card))
         .and_then(|(card, _)| card.local_budget);
     system.extend(memory_rows(&facts.memory, card_budget));
+    system.extend(pagefile_row(
+        facts.small,
+        facts.layer.is_some(),
+        &facts.pagefiles,
+    ));
     system.push(power_row(facts.power));
     system.push(sound_row(&facts.sound));
     report.block(system);
@@ -629,6 +664,71 @@ fn memory_rows(memory: &Result<MemoryStatus, String>, card_budget: Option<u64>) 
         Row::gauge(mark, "memory", fraction(used, total), text),
         Row::gauge(commit_mark, "commit", fraction(taken, limit), commit),
     ]
+}
+
+/// The page file row, on a PC of 16 GiB or less, which leans on it, and
+/// on Windows: a warning for none, for those set by hand under 16 GB in
+/// all with none Windows manages, and for those Windows manages on drives
+/// with under 20 GB free; none on larger PCs and under the `layered`
+/// Linux.
+fn pagefile_row(small: bool, layered: bool, files: &[(Pagefile, Option<u64>)]) -> Option<Row> {
+    if !small || layered {
+        return None;
+    }
+    let gib = panel::gib;
+    let managed: Vec<(&str, Option<u64>)> = files
+        .iter()
+        .filter(|(file, _)| file.most.is_none())
+        .map(|(file, free)| (file.root.as_str(), *free))
+        .collect();
+    let fixed: u64 = files.iter().filter_map(|(file, _)| file.most).sum();
+    let roomy = managed
+        .iter()
+        .find(|(_, free)| free.is_none_or(|free| free >= PAGEFILE_ROOM));
+    let row = |mark, text| Some(Row::status(mark, "page file", text));
+    if files.is_empty() {
+        return row(
+            Mark::Warning,
+            vec![plain(
+                "none: with 16 GB of memory the game stops once its memory runs out; let \
+                 Windows manage a page file",
+            )],
+        );
+    }
+    if fixed >= PAGEFILE_LEAST {
+        return row(
+            Mark::Done,
+            vec![plain(format!("{} GiB set by hand", gib(fixed)))],
+        );
+    }
+    match (roomy, managed.first()) {
+        (Some(&(root, free)), _) => {
+            let mut text = vec![plain(format!("managed by Windows on {root}"))];
+            if let Some(free) = free {
+                text.extend([dot(), plain(format!("{} GiB free", gib(free)))]);
+            }
+            row(Mark::Done, text)
+        }
+        (None, Some(&(root, free))) => row(
+            Mark::Warning,
+            vec![
+                plain(format!("managed by Windows on {root}")),
+                dot(),
+                plain(format!("{} GiB free", gib(free.unwrap_or(0)))),
+                plain(": it may not grow as far as the game needs; free 20 GB or more there"),
+            ],
+        ),
+        (None, None) => row(
+            Mark::Warning,
+            vec![
+                plain(format!("{} GiB set by hand", gib(fixed))),
+                plain(
+                    ": with 16 GB of memory the game needs 16 GB or more; let Windows manage \
+                     its size",
+                ),
+            ],
+        ),
+    }
 }
 
 /// The power row: mains, or a battery that slows the PC down.
@@ -1240,7 +1340,7 @@ pub(crate) mod tests {
     use ravana_core::sheet::{Row, Sheet};
     use ravana_d3d::probe::{Adapter, Capabilities, DriverVersion, Output, Vendor};
     use ravana_sys::cpu::{CoreLayout, Extension};
-    use ravana_sys::memory::MemoryStatus;
+    use ravana_sys::memory::{MemoryStatus, Pagefile};
     use ravana_sys::os::OsVersion;
     use ravana_sys::power::PowerSource;
     use ravana_sys::scheduling::{Scheduling, Standing, Switch};
@@ -1465,6 +1565,8 @@ pub(crate) mod tests {
                 commit_limit: gib(67.6),
                 commit_available: gib(39.2),
             }),
+            small: false,
+            pagefiles: Vec::new(),
             power: PowerSource::Mains,
             sound: Ok(Some(String::from("Speakers (Realtek(R) Audio)"))),
             cards: Ok(cards()),
@@ -1607,6 +1709,57 @@ pub(crate) mod tests {
             row(&fixture(), "commit").map(|(mark, _)| mark),
             Some(Mark::Done)
         );
+    }
+
+    /// On a PC of 16 GiB or less the page file row warns of none, of those
+    /// set by hand under 16 GB, and of one Windows manages on a drive with
+    /// under 20 GB free; larger PCs and Linux show no such row.
+    #[test]
+    fn warns_of_a_small_page_file_on_small_pcs() {
+        let managed = |root: &str, free: f64| {
+            (
+                Pagefile {
+                    root: String::from(root),
+                    most: None,
+                },
+                Some(gib(free)),
+            )
+        };
+        let fixed = |root: &str, most: f64| {
+            (
+                Pagefile {
+                    root: String::from(root),
+                    most: Some(gib(most)),
+                },
+                Some(gib(200.0)),
+            )
+        };
+        let mut facts = fixture();
+        facts.small = true;
+        let with = |facts: &mut Facts, files| {
+            facts.pagefiles = files;
+            row(facts, "page file")
+        };
+        let done = with(&mut facts, vec![managed(r"C:\", 120.0)]).unwrap();
+        assert_eq!(done.0, Mark::Done, "{}", done.1);
+        assert!(done.1.contains(r"managed by Windows on C:\"), "{}", done.1);
+        let full = with(&mut facts, vec![managed(r"C:\", 12.0)]).unwrap();
+        assert_eq!(full.0, Mark::Warning, "{}", full.1);
+        assert!(full.1.contains("12.0 GiB free"), "{}", full.1);
+        let either = vec![managed(r"C:\", 12.0), managed(r"D:\", 80.0)];
+        assert_eq!(with(&mut facts, either).map(|row| row.0), Some(Mark::Done));
+        let small = with(&mut facts, vec![fixed(r"C:\", 8.0)]).unwrap();
+        assert_eq!(small.0, Mark::Warning, "{}", small.1);
+        assert!(small.1.contains("8.0 GiB set by hand"), "{}", small.1);
+        let large = vec![fixed(r"C:\", 8.0), fixed(r"D:\", 8.0)];
+        assert_eq!(with(&mut facts, large).map(|row| row.0), Some(Mark::Done));
+        let none = with(&mut facts, Vec::new()).unwrap();
+        assert_eq!(none.0, Mark::Warning, "{}", none.1);
+        facts.small = false;
+        assert_eq!(with(&mut facts, Vec::new()), None);
+        facts.small = true;
+        facts.layer = Some(linux(None));
+        assert_eq!(with(&mut facts, Vec::new()), None);
     }
 
     /// Tables missing warn and tables that are not the ones Ravana knows

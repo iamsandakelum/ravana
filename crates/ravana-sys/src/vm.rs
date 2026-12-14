@@ -905,6 +905,21 @@ pub fn mapped_file_name(address: usize) -> Option<String> {
     mapped_name(address)
 }
 
+/// The path, as Windows names it from the volume's device, of the file
+/// mapped at `address` in this process; none where no file backs it or
+/// the name cannot be asked, under the compatibility layer where the layer
+/// leaves the query unimplemented.
+pub fn mapped_file_path(address: usize) -> Option<String> {
+    if !mapped_names_known() {
+        return None;
+    }
+    let mut buffer = [0_u16; 520];
+    let process = unsafe { GetCurrentProcess() };
+    let length = unsafe { GetMappedFileNameW(process, address as *const c_void, &mut buffer) };
+    let length = usize::try_from(length).ok().filter(|&length| length > 0)?;
+    Some(String::from_utf16_lossy(buffer.get(..length)?))
+}
+
 /// Whether the names of mapped files can be asked: not under the
 /// compatibility layer where the layer leaves the query unimplemented.
 pub(crate) fn mapped_names_known() -> bool {
@@ -914,14 +929,7 @@ pub(crate) fn mapped_names_known() -> bool {
 /// The file name, without its folders, of what is mapped at `address` in
 /// this process; none where no file backs it or the name cannot be asked.
 fn mapped_name(address: usize) -> Option<String> {
-    if !mapped_names_known() {
-        return None;
-    }
-    let mut buffer = [0_u16; 520];
-    let process = unsafe { GetCurrentProcess() };
-    let length = unsafe { GetMappedFileNameW(process, address as *const c_void, &mut buffer) };
-    let length = usize::try_from(length).ok().filter(|&length| length > 0)?;
-    let path = String::from_utf16_lossy(buffer.get(..length)?);
+    let path = mapped_file_path(address)?;
     Some(path.rsplit('\\').next().unwrap_or(&path).to_owned())
 }
 

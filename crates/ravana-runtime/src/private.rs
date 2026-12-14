@@ -359,7 +359,7 @@ fn name_heap() {
 /// it holds free when the PC turned short of memory since the last look;
 /// the walk, the counts beside it, the title's own memory handed to its
 /// budget's answer, Ravana's heap and the arena handed to the panels, and
-/// the line.
+/// the line, with the process's other heaps read at most every minute.
 fn look_and_tell() {
     let short = ravana_graphics::resource::room::short();
     let turned = short && !WAS_SHORT.load(Ordering::Relaxed);
@@ -412,11 +412,18 @@ fn look_and_tell() {
             .map_or(&[][..], |resident| &resident.mapped[..]),
     );
     let looked = resident.as_ref().map_or(0, |resident| resident.looked);
-    tracing::info!(target: "host", private_mib = mib(process.private), pc_in_use_mib = mib(in_use), card_charge_mib = mib(card), working_set_mib = mib(process.working_set), title_private_mib = mib(walked.title_private), title_mapped_mib = mib(walked.title_mapped), other_private_mib = mib(walked.other_private), other_mapped_mib = mib(walked.other_mapped), image_mib = mib(walked.image), ravana_heap_mib = mib(heap), ravana_heap_committed_mib = mib(walked.heap), mimalloc_committed_mib = mib(committed), ravana_pc_d3d12_mib = mib(pc), arena_mib = mib(arena), lists_pooled = pooled, lists_trimmed = trimmed, shader_containers = shaders.containers, shader_containers_mib = mib(shaders.container_bytes), translations = shaders.translations, translations_mib = mib(shaders.translation_bytes), containers_let_go = let_go, containers_read_back = read_back, other_private_less_heap_mib = mib(rest), largest = %told(&walked.largest), mapped = %mapped, resident_mib = %told_resident(resident.as_ref(), look), resident_looked = looked, resident_ms, "the process's private memory: who holds it");
+    let (heaps, heaps_read) = crate::process_heaps::sizes();
+    let process_heaps_mib = crate::process_heaps::Told(heaps.map(|heaps| heaps.committed));
+    let process_heaps_allocated_mib =
+        crate::process_heaps::Told(heaps.map(|heaps| heaps.allocated));
+    let process_heaps_us = heaps_read.as_micros();
+    tracing::info!(target: "host", private_mib = mib(process.private), pc_in_use_mib = mib(in_use), card_charge_mib = mib(card), working_set_mib = mib(process.working_set), title_private_mib = mib(walked.title_private), title_mapped_mib = mib(walked.title_mapped), other_private_mib = mib(walked.other_private), other_mapped_mib = mib(walked.other_mapped), image_mib = mib(walked.image), ravana_heap_mib = mib(heap), ravana_heap_committed_mib = mib(walked.heap), mimalloc_committed_mib = mib(committed), ravana_pc_d3d12_mib = mib(pc), arena_mib = mib(arena), lists_pooled = pooled, lists_trimmed = trimmed, shader_containers = shaders.containers, shader_containers_mib = mib(shaders.container_bytes), translations = shaders.translations, translations_mib = mib(shaders.translation_bytes), containers_let_go = let_go, containers_read_back = read_back, other_private_less_heap_mib = mib(rest), largest = %told(&walked.largest), mapped = %mapped, resident_mib = %told_resident(resident.as_ref(), look), resident_looked = looked, resident_ms, process_heaps_mib = %process_heaps_mib, process_heaps_allocated_mib = %process_heaps_allocated_mib, process_heaps_us, "the process's private memory: who holds it");
 }
 
-/// Starts the thread that tells the line every ten seconds.
+/// Starts the thread that tells the line every ten seconds, and the one
+/// that takes cold mapped views out of the working set.
 pub(crate) fn schedule() {
+    crate::cold::schedule();
     let started = std::thread::Builder::new()
         .name(String::from("ravana private memory"))
         .spawn(|| {

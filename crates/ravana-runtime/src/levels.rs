@@ -294,6 +294,11 @@ pub(crate) fn loaded_pages_given_up() -> bool {
     loaded::pages_given_up()
 }
 
+/// Whether the pages given up are those in the maps' card chunks too.
+pub(crate) fn loaded_card_pages_given_up() -> bool {
+    loaded::card_pages_given_up()
+}
+
 /// Whether the calling thread is making the one readback's own item,
 /// whose sizing reads the texture's token as the reader means it to.
 pub(crate) fn reading_back() -> bool {

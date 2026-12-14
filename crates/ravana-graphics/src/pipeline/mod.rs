@@ -336,6 +336,21 @@ fn container_let_go(bytes: usize) {
     KEPT.take(0, bytes);
 }
 
+/// Counts a translation's PC program of `bytes` as let go.
+pub(crate) fn translation_let_go(bytes: usize) {
+    KEPT.take(2, bytes);
+}
+
+/// Every shader met so far.
+fn shaders() -> Vec<Arc<Shader>> {
+    SHADERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect()
+}
+
 /// The shader of `stage` whose container is `bytes`: the one already met
 /// with the same bytes, else a new one, made by [`Shader::new`]; a new one
 /// waits for the book to hold its container on disk to let it go, where

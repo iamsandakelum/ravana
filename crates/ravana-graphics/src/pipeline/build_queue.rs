@@ -833,8 +833,9 @@ fn serve_hold<T>(
 }
 
 /// Publishes `result` as `record`'s and ends its slow build if it was one;
-/// when the queue drained, tells what was made and saves the library and
-/// the history, else tries the library's save for busy times.
+/// when the queue drained, tells what was made, saves the library and the
+/// history and lets the translations' program bytes go where the disk
+/// holds them, else tries the library's save for busy times.
 fn made(record: &Record, result: super::record::Made) {
     record.publish(result);
     MADE.fetch_add(1, Ordering::Relaxed);
@@ -849,6 +850,7 @@ fn made(record: &Record, result: super::record::Made) {
     }
     host_build::save(false);
     super::history::save();
+    super::translation::let_go_after_drain();
 }
 
 /// Saves the pipeline library and the play history now, whatever their

@@ -10,8 +10,10 @@
 //! that makes upload memory is made with no lock held, as the submitting
 //! thread waits for the users' locks: a cut never makes memory but says
 //! what is wanted, which the user has made with its lock let go before it
-//! takes the lock again and cuts from what was made. Arenas are only ever
-//! added: one a thread made while another's overtook it stays a spare.
+//! takes the lock again and cuts from what was made. Arenas are added as
+//! cuts want them, one a thread made while another's overtook it staying a
+//! spare; on a PC of 16 GiB of memory or less the last arenas nothing
+//! waits in, idle ten seconds, go, two kept.
 
 use super::factory::{self, Buffer, Kind};
 use crate::host::Host;
@@ -63,6 +65,9 @@ struct Arena {
     waiting: u32,
     /// The highest submission that took a piece of it.
     sent_in: u64,
+    /// When a piece was last cut from it or it was made, by the room's
+    /// clock.
+    used_at: u64,
 }
 
 /// A user's arenas.
@@ -152,6 +157,7 @@ impl Arenas {
             used: 0,
             waiting: 0,
             sent_in: 0,
+            used_at: crate::resource::room::now_ms(),
         });
         let added = self.arenas.len() - 1;
         let place = self.with_room(piece).unwrap_or(added);
@@ -193,6 +199,30 @@ impl Arenas {
         }
     }
 
+    /// Takes out the last arenas nothing waits in, whose submissions up to
+    /// `finished` are done and which were idle `idle` milliseconds at
+    /// `now`, while more than `keep` stand, none the current one: their
+    /// buffers, for the caller to let go with its lock let go. Only the last
+    /// go, so every arena's place, which pieces name, stays.
+    pub fn trim(&mut self, finished: u64, now: u64, (idle, keep): (u64, usize)) -> Vec<Buffer> {
+        let mut gone = Vec::new();
+        while self.arenas.len() > keep {
+            let last = self.arenas.len() - 1;
+            let idle_now = self.arenas.last().is_some_and(|arena| {
+                arena.waiting == 0
+                    && arena.sent_in <= finished
+                    && now.saturating_sub(arena.used_at) >= idle
+            });
+            if !idle_now || self.current == Some(last) {
+                break;
+            }
+            if let Some(arena) = self.arenas.pop() {
+                gone.push(arena.buffer);
+            }
+        }
+        gone
+    }
+
     /// The highest submission that took a piece of each arena, by place,
     /// for the tests.
     #[cfg(test)]
@@ -213,6 +243,7 @@ impl Arenas {
         let offset = arena.used;
         arena.used += piece;
         arena.waiting += 1;
+        arena.used_at = crate::resource::room::now_ms();
         Piece {
             buffer: arena.buffer.clone(),
             offset,

@@ -102,36 +102,42 @@ pub(crate) fn compiled(source: &str, profile: &str) -> Option<Vec<u8>> {
 /// The translation a program of `kind` whose PC container is `container`
 /// would have, with `samplers` static samplers it does not read.
 fn translation(kind: Kind, container: Vec<u8>, samplers: usize) -> Arc<Translation> {
+    Arc::new(Translation::held_whole(
+        program(kind, container, samplers),
+        Stores::default(),
+        [0; 3],
+        Vec::new(),
+    ))
+}
+
+/// A program of `kind` whose PC container is `container`, with `samplers`
+/// static samplers it does not read.
+fn program(kind: Kind, container: Vec<u8>, samplers: usize) -> HostProgram {
     let sampler = StaticSampler::decode([0, 0, 0x0110_0000, 0], false);
-    Arc::new(Translation {
-        program: HostProgram {
-            kind,
-            finished: Finished {
-                container,
-                user_dwords: 0,
-                samplers: u32::try_from(samplers).unwrap_or(0),
-                comparisons: 0,
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: Vec::new(),
-                structures: Vec::new(),
-                copies: Vec::new(),
-                wave_size: None,
-                inexact: Vec::new(),
-                ordered: Vec::new(),
-            },
-            user_words: Vec::new(),
-            sampler_words: Vec::new(),
-            static_samplers: vec![sampler; samplers],
-            views: Vec::new(),
+    HostProgram {
+        kind,
+        finished: Finished {
+            container,
+            user_dwords: 0,
+            samplers: u32::try_from(samplers).unwrap_or(0),
+            comparisons: 0,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
             structures: Vec::new(),
-            lift: None,
-            listed: Vec::new(),
+            copies: Vec::new(),
+            wave_size: None,
+            inexact: Vec::new(),
+            ordered: Vec::new(),
         },
-        stores: Stores::default(),
-        group: [0; 3],
-        resources: Vec::new(),
-    })
+        user_words: Vec::new(),
+        sampler_words: Vec::new(),
+        static_samplers: vec![sampler; samplers],
+        views: Vec::new(),
+        structures: Vec::new(),
+        lift: None,
+        listed: Vec::new(),
+    }
 }
 
 /// Hosts on WARP and on the card when there is one.
@@ -196,9 +202,9 @@ fn mesh_pipelines_come_from_the_library() {
         ..GraphicsState::default()
     };
     state.depth.DepthEnable = BOOL(0);
-    let assembly = Assembly {
-        shape: Shape::Mesh,
-        stages: vec![
+    let assembly = Assembly::of(
+        Shape::Mesh,
+        vec![
             (
                 intern("mesh", &[0x51; 32]),
                 translation(Kind::Mesh, mesh, 0),
@@ -208,8 +214,8 @@ fn mesh_pipelines_come_from_the_library() {
                 translation(Kind::Pixel, pixel, 0),
             ),
         ],
-        state: Some(&state),
-    };
+        Some(&state),
+    );
     let hosts = hosts();
     assert!(!hosts.is_empty());
     for host in hosts.iter().filter(|host| meshes(host.device())) {
@@ -254,9 +260,9 @@ fn depth_bounds_pipelines_come_from_the_library() {
     };
     state.depth.DepthEnable = BOOL(0);
     state.depth.DepthBoundsTestEnable = BOOL(1);
-    let assembly = Assembly {
-        shape: Shape::Vertex,
-        stages: vec![
+    let assembly = Assembly::of(
+        Shape::Vertex,
+        vec![
             (
                 intern("vertex", &[0x61; 32]),
                 translation(Kind::Vertex, vertex, 0),
@@ -266,8 +272,8 @@ fn depth_bounds_pipelines_come_from_the_library() {
                 translation(Kind::Pixel, pixel, 0),
             ),
         ],
-        state: Some(&state),
-    };
+        Some(&state),
+    );
     let hosts = hosts();
     assert!(!hosts.is_empty());
     for host in hosts {
@@ -321,11 +327,7 @@ fn every_pipeline_is_kept_and_saves_wait() {
             ),
         ]
     };
-    let assembly = |state| Assembly {
-        shape: Shape::Vertex,
-        stages: stages(),
-        state: Some(state),
-    };
+    let assembly = |state| Assembly::of(Shape::Vertex, stages(), Some(state));
     let hosts = hosts();
     assert!(!hosts.is_empty());
     for host in hosts {
@@ -385,11 +387,7 @@ fn a_library_made_again_keeps_only_what_is_made() {
             ),
         ]
     };
-    let assembly = |state| Assembly {
-        shape: Shape::Vertex,
-        stages: stages(),
-        state: Some(state),
-    };
+    let assembly = |state| Assembly::of(Shape::Vertex, stages(), Some(state));
     let hosts = hosts();
     assert!(!hosts.is_empty());
     for host in hosts {
@@ -432,9 +430,9 @@ fn static_samplers_go_around_the_library() {
         ..GraphicsState::default()
     };
     state.depth.DepthEnable = BOOL(0);
-    let assembly = Assembly {
-        shape: Shape::Vertex,
-        stages: vec![
+    let assembly = Assembly::of(
+        Shape::Vertex,
+        vec![
             (
                 intern("vertex", &[0x71; 32]),
                 translation(Kind::Vertex, vertex, 0),
@@ -444,8 +442,8 @@ fn static_samplers_go_around_the_library() {
                 translation(Kind::Pixel, pixel, 2),
             ),
         ],
-        state: Some(&state),
-    };
+        Some(&state),
+    );
     let hosts = hosts();
     assert!(!hosts.is_empty());
     for host in hosts {
@@ -486,16 +484,12 @@ fn quad_mask_variants_take_the_mask_stage() {
     );
     let stage = mask_stage(0);
     let stage_made = crate::pipeline::translation::of(&stage).clone().unwrap();
-    let plain = Assembly {
-        shape: Shape::Vertex,
-        stages: vec![first.clone()],
-        state: Some(&plain_state),
-    };
-    let masked = Assembly {
-        shape: Shape::Vertex,
-        stages: vec![first, (Arc::clone(&stage), stage_made)],
-        state: Some(&masked_state),
-    };
+    let plain = Assembly::of(Shape::Vertex, vec![first.clone()], Some(&plain_state));
+    let masked = Assembly::of(
+        Shape::Vertex,
+        vec![first, (Arc::clone(&stage), stage_made)],
+        Some(&masked_state),
+    );
     let hosts = hosts();
     assert!(!hosts.is_empty());
     for host in hosts {
@@ -535,7 +529,7 @@ fn a_pipeline_is_made_from_a_container_let_go() {
         .copied()
         .chain(std::process::id().to_le_bytes())
         .collect();
-    let program = translation(Kind::Compute, code, 0).program.clone();
+    let program = program(Kind::Compute, code, 0);
     Cache::open(&root, translator.fingerprint())
         .unwrap()
         .store(&container, &Ok(program))

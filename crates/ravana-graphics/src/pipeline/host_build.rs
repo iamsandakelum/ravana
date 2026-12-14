@@ -341,8 +341,39 @@ struct Assembly<'a> {
     shape: Shape,
     /// Its stages' shaders and translations, the first stage first.
     stages: Stages,
+    /// Its stages' PC programs' bytes, in their order.
+    codes: Vec<Arc<[u8]>>,
     /// The state of a graphics pipeline.
     state: Option<&'a GraphicsState>,
+}
+
+#[cfg(test)]
+impl<'a> Assembly<'a> {
+    /// The assembly of `stages` of `shape` with `state`, their programs'
+    /// bytes read from their translations, none where one is refused, for
+    /// tests.
+    fn of(shape: Shape, stages: Stages, state: Option<&'a GraphicsState>) -> Self {
+        let codes = codes_of(&stages).unwrap_or_default();
+        Self {
+            shape,
+            stages,
+            codes,
+            state,
+        }
+    }
+}
+
+/// The PC programs' bytes of `stages`, in their order, each made again
+/// from the translations on disk on this thread where it left memory.
+///
+/// # Errors
+///
+/// Returns why one cannot be made again.
+fn codes_of(stages: &Stages) -> Result<Vec<Arc<[u8]>>, Arc<str>> {
+    stages
+        .iter()
+        .map(|(shader, translation)| translation.code(shader))
+        .collect()
 }
 
 /// The host pipeline of `record`, made on the host device.
@@ -375,9 +406,14 @@ pub fn make(record: &Record) -> Made {
         (_, Some(state)) => Some(state),
         (_, None) => return refused(record, "a graphics pipeline made without its state"),
     };
+    let stages = stages_of(record, first, pixel)?;
+    let codes = codes_of(&stages).inspect_err(|why| {
+        tracing::warn!(target: "pipelines", %why, shaders = shaders(record), "a pipeline's program bytes cannot be made again from the disk: its draws are dropped");
+    })?;
     let assembly = Assembly {
         shape,
-        stages: stages_of(record, first, pixel)?,
+        stages,
+        codes,
         state,
     };
     let assembled = assemble(&assembly, host.device(), host.depth_bounds(), library());
@@ -414,7 +450,7 @@ fn stages_of(
         }
         return Ok(stages);
     }
-    let row = quad_mask::position_row(&first_made.program.finished.container)
+    let row = quad_mask::position_row(&first_made.code(first)?)
         .ok_or_else(|| Arc::from(NO_POSITION_ROW))?;
     if let Some(pixel) = pixel {
         stages.push((
@@ -537,11 +573,8 @@ fn assembly_key(
             .map_err(|_| "a root signature the serializer refuses")?,
         sampler_places(&layout).as_deref(),
     );
-    let first = assembly.stages[0].1.program.finished.container.as_slice();
-    let pixel = assembly
-        .stages
-        .get(1)
-        .map(|(_, translation)| translation.program.finished.container.as_slice());
+    let first = &assembly.codes[0][..];
+    let pixel = assembly.codes.get(1).map(|code| &code[..]);
     let Some(state) = assembly.state else {
         return Ok(library::name("compute", &root, &[first], &[]));
     };
@@ -587,16 +620,15 @@ pub fn host_key(record: &Record) -> Result<(String, usize), Arc<str>> {
         (_, Some(state)) => Some(state),
         (_, None) => return Err(Arc::from("a graphics pipeline made without its state")),
     };
+    let stages = stages_of(record, first, pixel)?;
+    let codes = codes_of(&stages)?;
     let assembly = Assembly {
         shape,
-        stages: stages_of(record, first, pixel)?,
+        stages,
+        codes,
         state,
     };
-    let bytes = assembly
-        .stages
-        .iter()
-        .map(|(_, translation)| translation.program.finished.container.len())
-        .sum();
+    let bytes = assembly.codes.iter().map(|code| code.len()).sum();
     assembly_key(&assembly, host.device(), host.depth_bounds())
         .map(|key| (key, bytes))
         .map_err(Arc::from)
@@ -626,11 +658,8 @@ fn assemble(
         root_bytes: &named,
     };
     let samplers = layout.has_samplers() && around_library(places.as_deref());
-    let first = &assembly.stages[0].1;
-    let pixel = assembly
-        .stages
-        .get(1)
-        .map(|(_, translation)| translation.as_ref());
+    let first = &assembly.codes[0][..];
+    let pixel = assembly.codes.get(1).map(|code| &code[..]);
     let (pipeline, rectangles, state, key) = library::marked(samplers, || match assembly.state {
         None => parts
             .compute(first)
@@ -878,12 +907,9 @@ impl Parts<'_> {
         }
     }
 
-    /// The compute pipeline of `program`, with the name it is kept under.
-    fn compute(
-        &self,
-        program: &Translation,
-    ) -> windows::core::Result<(ID3D12PipelineState, String)> {
-        let code = &program.program.finished.container;
+    /// The compute pipeline of the PC program `code`, with the name it is
+    /// kept under.
+    fn compute(&self, code: &[u8]) -> windows::core::Result<(ID3D12PipelineState, String)> {
         let mut stream = Stream::default();
         stream.push(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
@@ -895,18 +921,16 @@ impl Parts<'_> {
             .map(|made| (made, name))
     }
 
-    /// The graphics pipeline of `first`, a mesh program when `mesh`, and
-    /// `pixel`, with `state`; whether a geometry stage completes its
-    /// rectangles; and the name it is kept under.
+    /// The graphics pipeline of the PC programs `first`, a mesh program
+    /// when `mesh`, and `pixel`, with `state`; whether a geometry stage
+    /// completes its rectangles; and the name it is kept under.
     fn graphics(
         &self,
         mesh: bool,
-        first: &Translation,
-        pixel: Option<&Translation>,
+        first: &[u8],
+        pixel: Option<&[u8]>,
         state: &GraphicsState,
     ) -> windows::core::Result<(ID3D12PipelineState, bool, String)> {
-        let first = first.program.finished.container.as_slice();
-        let pixel = pixel.map(|pixel| pixel.program.finished.container.as_slice());
         let mut state_bytes = Vec::new();
         state.canonical(&mut state_bytes);
         if mesh {

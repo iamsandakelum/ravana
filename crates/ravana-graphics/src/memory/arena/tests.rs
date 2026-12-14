@@ -96,3 +96,42 @@ fn arenas_are_cut_again_once_their_submissions_finished() {
     }
     assert!(arenas.cut(MOST_IN_ARENA, u64::MAX).is_err());
 }
+
+/// On the card: of three arenas, the last ones nothing waits in, their
+/// submissions finished and idle long enough, go while more than two stand,
+/// never the current one nor one a submission still holds; their places
+/// were the last, so no other arena's place moves.
+#[test]
+fn an_idle_arena_goes() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut arenas = Arenas::new();
+    for place in 0..3_usize {
+        let want = arenas.cut(MOST_IN_ARENA, 0).unwrap_err();
+        let made = want.make(host).unwrap();
+        let piece = arenas.cut_with(MOST_IN_ARENA, made).unwrap();
+        assert_eq!(piece.arena, Some(place));
+        for _ in 0..3 {
+            assert_eq!(arenas.cut(MOST_IN_ARENA, 0).unwrap().arena, Some(place));
+        }
+    }
+    assert_eq!(arenas.trim(10, u64::MAX, (10_000, 2)).len(), 0);
+    for place in 0..3 {
+        for _ in 0..4 {
+            arenas.taken(Some(place), 5);
+        }
+    }
+    assert_eq!(arenas.trim(4, u64::MAX, (10_000, 2)).len(), 0);
+    assert_eq!(arenas.trim(5, 0, (10_000, 2)).len(), 0);
+    assert_eq!(arenas.trim(5, u64::MAX, (10_000, 2)).len(), 0);
+    let first = arenas.cut(16, 5).unwrap();
+    assert_eq!(first.arena, Some(0));
+    assert_eq!(arenas.trim(5, u64::MAX, (10_000, 2)).len(), 1);
+    assert_eq!(arenas.count(), 2);
+    assert_eq!(arenas.trim(5, u64::MAX, (10_000, 0)).len(), 1);
+    assert_eq!(arenas.count(), 1);
+}
