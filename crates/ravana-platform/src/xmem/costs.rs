@@ -1,11 +1,22 @@
 //! What mapping costs, counted while the streaming log is on and taken by
-//! its line once a second: mapping calls, their pages, time, longest
-//! call and wait for the view book; page-mapping copies, their time,
-//! pages and pages that continue a run; and the unmaps, splits, maps and
-//! commits under them, each with its time.
+//! its line once a second, or under the compatibility layer written to the
+//! log every ten seconds: mapping calls, their pages, time, longest call
+//! and wait for the view book; page-mapping copies, their time, pages and
+//! pages that continue a run; and the unmaps, splits, maps and commits
+//! under them, each with its time.
 
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use ravana_core::switches::{Flag, Rule};
+
+/// `RAVANA_LAYER_COSTS`: `0` writes no line of the mapping costs under the
+/// compatibility layer.
+static LAYER_COSTS: Flag = Flag::new("RAVANA_LAYER_COSTS", Rule::OnUnlessZero);
+
+/// How often the line of the mapping costs is written under the layer.
+const LAYER_EVERY: Duration = Duration::from_secs(10);
 
 /// Whether costs are counted.
 static ON: AtomicBool = AtomicBool::new(false);
@@ -112,6 +123,71 @@ pub struct Costs {
 /// Turns counting on, as the streaming log starts.
 pub fn count() {
     ON.store(true, Ordering::Relaxed);
+}
+
+/// Whether costs are counted.
+#[cfg(test)]
+fn counting() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// Whether the line of the mapping costs is written: under the
+/// compatibility layer, as `layered` says, with the switch on, as `switch`
+/// says, and no streaming log taking the costs, as `streaming` says.
+const fn writes_layer_line(layered: bool, switch: bool, streaming: bool) -> bool {
+    layered && switch && !streaming
+}
+
+/// Under the compatibility layer, where each map and unmap of the game's
+/// memory is a request to the layer's own server, turns counting on and
+/// starts a thread that writes the costs to the log every ten seconds,
+/// once; not where the streaming log takes them, nor with
+/// `RAVANA_LAYER_COSTS=0`.
+pub(crate) fn layer_line() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let streaming = crate::dstorage::log::on();
+        if !writes_layer_line(ravana_sys::layer::layered(), LAYER_COSTS.on(), streaming) {
+            return;
+        }
+        count();
+        let _ = std::thread::Builder::new()
+            .name(String::from("ravana-layer-costs"))
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(LAYER_EVERY);
+                    tell(&take());
+                }
+            });
+    });
+}
+
+/// Writes `costs`, ten seconds of them, to the log, where a mapping call
+/// or a copy was made, times in microseconds.
+fn tell(costs: &Costs) {
+    if costs.calls == 0 && costs.copies == 0 {
+        return;
+    }
+    let micros = |nanoseconds: u64| nanoseconds / 1_000;
+    tracing::info!(
+        target: "xmem",
+        calls = costs.calls,
+        pages = costs.pages,
+        call_us = micros(costs.call_ns),
+        longest_us = micros(costs.longest_ns),
+        book_wait_us = micros(costs.wait_ns),
+        copies = costs.copies,
+        copy_us = micros(costs.copy_ns),
+        unmaps = costs.unmaps,
+        unmap_us = micros(costs.unmap_ns),
+        splits = costs.splits,
+        split_us = micros(costs.split_ns),
+        maps = costs.maps,
+        map_us = micros(costs.map_ns),
+        commits = costs.commits,
+        commit_us = micros(costs.commit_ns),
+        "mapping of the game's memory in the last 10 s under the compatibility layer (RAVANA_LAYER_COSTS)"
+    );
 }
 
 /// The costs since the last take, the counters zeroed.
@@ -221,4 +297,26 @@ pub(crate) fn map(timing: Timing) {
 /// A commit ended.
 pub(crate) fn commit(timing: Timing) {
     add(timing, &COUNTERS.commits, &COUNTERS.commit_ns);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{counting, layer_line, writes_layer_line};
+
+    /// The line is written only under the compatibility layer, with its
+    /// switch on and no streaming log; once started under the layer, as in
+    /// the test lane, the costs are counted.
+    #[test]
+    fn the_layer_line_counts_only_under_the_layer() {
+        assert!(writes_layer_line(true, true, false));
+        assert!(!writes_layer_line(false, true, false));
+        assert!(!writes_layer_line(true, false, false));
+        assert!(!writes_layer_line(true, true, true));
+        layer_line();
+        let lane = std::env::var_os("RAVANA_LANE").is_some()
+            && std::env::var("RAVANA_LAYER_COSTS").as_deref() != Ok("0");
+        if lane {
+            assert!(counting());
+        }
+    }
 }

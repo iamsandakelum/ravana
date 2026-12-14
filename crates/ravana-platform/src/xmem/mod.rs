@@ -62,8 +62,10 @@ pub(crate) fn layered() -> bool {
     ravana_sys::layer::layered()
 }
 
-/// The module's exports, by name.
+/// The module's exports, by name; under the compatibility layer the line
+/// of mapping costs starts with them, `RAVANA_LAYER_COSTS`.
 pub fn exports() -> Vec<(&'static str, usize)> {
+    costs::layer_line();
     let mut exports = Vec::new();
     if SOFT_VIEWS.get() != Some("0") {
         exports.push(("VirtualQuery", virt::virtual_query as *const () as usize));
