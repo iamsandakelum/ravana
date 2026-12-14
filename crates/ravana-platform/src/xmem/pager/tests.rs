@@ -7,11 +7,11 @@ use std::sync::{Mutex, PoisonError};
 
 use ravana_sys::vm::{self, Placement};
 
-use super::arena::{Arena, Calls, first_fit, longest_free, slot_bits};
+use super::arena::{Arena, Calls, first_fit, given_back, longest_free, slot_bits};
 use super::budget::{CATEGORIES, asked, from_card, gpu_memory, lower_to};
 use super::{
     BREACHES, Count, Fit, GAME, Locked, ResourceMap, SECOND, Title, block_back, block_out,
-    charge_in, estimate, fit, give_up_in, headroom_for, map_chunks, unmap_chunks,
+    charge_in, estimate, fit, give_up_in, headroom_for, map_chunks, unmap_chunks, used_after,
 };
 
 /// Streamed memory may pass the game's budget by 1,024 MiB unless a PC has
@@ -155,6 +155,12 @@ impl Map {
     /// Chunk `index`'s destination.
     fn at(&self, index: usize) -> usize {
         usize::try_from(self.0[2 + 3 * index + 1]).unwrap()
+    }
+
+    /// Sets chunk `index`'s size, as a map changed under the allocator
+    /// would hold it.
+    fn set_size(&mut self, index: usize, size: u64) {
+        self.0[2 + 3 * index + 2] = size;
     }
 
     /// The map's base.
@@ -509,4 +515,69 @@ fn the_capacity_bounds_what_goes_out() {
     setup.unmap(&mut second);
     setup.unmap(&mut small);
     assert_eq!(setup.arena.held().0, 0);
+}
+
+/// A block of a map of two pages and a byte goes back only for its own
+/// size: given back with a size of four pages, two pages, 2^64 - 1 bytes or
+/// none it is refused, counted once each, the pool's use and the arena's
+/// count left at its three pages; with its size it gives all three back.
+#[test]
+fn a_block_goes_back_only_for_its_size() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let page = 64_u64 << 10;
+    let mut setup = Setup::new(16, 64 << 20);
+    let mut map = Map::new(&[], &[2 * page + 1], 0);
+    assert!(setup.map(&mut map));
+    assert_eq!(word(setup.title.used), 3 * page);
+    for wrong in [4 * page, 2 * page, u64::MAX, 0] {
+        map.set_size(0, wrong);
+        let before = BREACHES.load(Ordering::Relaxed);
+        setup.unmap(&mut map);
+        assert_eq!(BREACHES.load(Ordering::Relaxed), before + 1, "{wrong:#x}");
+        assert_eq!(word(setup.title.used), 3 * page, "{wrong:#x}");
+        assert_eq!(setup.arena.held().0, 3 * page, "{wrong:#x}");
+    }
+    map.set_size(0, 2 * page + 1);
+    setup.unmap(&mut map);
+    assert_eq!(word(setup.title.used), 0);
+    assert_eq!(setup.arena.held(), (0, 0));
+    assert_eq!(setup.arena.free_pages(), 16);
+}
+
+/// A block of four pages, three committed, matches only a size of three
+/// pages exactly, its committed bytes coming off; before, any size it had
+/// room for matched, that size coming off, none for 2^64 - 1 bytes.
+#[test]
+fn a_block_matches_its_committed_pages() {
+    let page = 64_u64 << 10;
+    let (room, committed) = (4 * page, 3 * page);
+    for (bytes, exact, old) in [
+        (2 * page + 1, Some(3 * page), Some(3 * page)),
+        (3 * page, Some(3 * page), Some(3 * page)),
+        (4 * page, None, Some(4 * page)),
+        (2 * page, None, Some(2 * page)),
+        (u64::MAX, None, Some(0)),
+        (0, None, Some(0)),
+        (4 * page + 1, None, None),
+    ] {
+        assert_eq!(
+            given_back(bytes, room, committed, true),
+            exact,
+            "{bytes:#x}"
+        );
+        assert_eq!(given_back(bytes, room, committed, false), old, "{bytes:#x}");
+    }
+}
+
+/// A release past the pool's use stops it at none, counted once; before,
+/// it wrapped the use to nearly 2^64 bytes.
+#[test]
+fn a_release_past_the_use_stops_at_none() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let page = 64_u64 << 10;
+    let before = BREACHES.load(Ordering::Relaxed);
+    assert_eq!(used_after(1, page, true), 0);
+    assert_eq!(BREACHES.load(Ordering::Relaxed), before + 1);
+    assert_eq!(used_after(3 * page, page, true), 2 * page);
+    assert_eq!(used_after(1, page, false), u64::MAX - page + 2);
 }
