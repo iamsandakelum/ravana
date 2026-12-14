@@ -172,6 +172,8 @@ pub struct Tiered {
     /// Whether the pipeline library is saved only while the title is held
     /// for pipelines and at the run's end.
     pub library_saves_held: bool,
+    /// The mebibytes of serialized ray tracing structures kept in memory.
+    pub rt_cache_mib: u64,
 }
 
 impl Tiered {
@@ -190,6 +192,7 @@ impl Tiered {
                 exact_pool_mib: 320,
                 heap_pages_kept: None,
                 library_saves_held: false,
+                rt_cache_mib: 512,
             },
             Tier::Limited => Self {
                 workers: Share {
@@ -203,6 +206,7 @@ impl Tiered {
                 exact_pool_mib: 256,
                 heap_pages_kept: None,
                 library_saves_held: false,
+                rt_cache_mib: 512,
             },
             Tier::Small => Self {
                 workers: Share {
@@ -216,6 +220,7 @@ impl Tiered {
                 exact_pool_mib: 256,
                 heap_pages_kept: Some(0),
                 library_saves_held: true,
+                rt_cache_mib: 128,
             },
         }
     }
@@ -385,6 +390,7 @@ mod tests {
                     exact_pool_mib: 320,
                     heap_pages_kept: None,
                     library_saves_held: false,
+                    rt_cache_mib: 512,
                 },
             ),
             (
@@ -396,6 +402,7 @@ mod tests {
                     exact_pool_mib: 256,
                     heap_pages_kept: None,
                     library_saves_held: false,
+                    rt_cache_mib: 512,
                 },
             ),
             (
@@ -407,6 +414,7 @@ mod tests {
                     exact_pool_mib: 256,
                     heap_pages_kept: Some(0),
                     library_saves_held: true,
+                    rt_cache_mib: 128,
                 },
             ),
         ];
