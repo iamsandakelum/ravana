@@ -798,6 +798,7 @@ fn prepare_lists(
     handed: &mut Vec<Handed>,
     late: bool,
 ) -> ((u64, u64), Option<Duration>) {
+    super::fills_after::count(lists.iter().map(|list| list.fills_after()));
     let mut pending = Pending::default();
     let mut done = (0, 0);
     let mut spent = [Duration::ZERO; costs::PARTS];

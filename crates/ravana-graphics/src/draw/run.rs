@@ -1987,6 +1987,9 @@ fn bind_call_into(
         fold,
         quad,
     };
+    if let Some(stage) = made.stages.first() {
+        pc.bind_for(&stage.shader.hash);
+    }
     let mut card = CardHeaps {
         host,
         list: pc,
