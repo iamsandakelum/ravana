@@ -24,8 +24,12 @@ pub(crate) const SCHEDULING_ON: &str =
     "turn it on in Windows Settings > System > Display > Graphics, then restart the PC";
 
 /// `path` as views show it, cleaned to one column a character: Ravana's
-/// home under the local application data folder as `%LOCALAPPDATA%`.
+/// home under the local application data folder as `%LOCALAPPDATA%`;
+/// under the compatibility layer its Linux path.
 pub(crate) fn shown_path(path: &Path) -> String {
+    if let Some(linux) = crate::shell::linux_path(path) {
+        return panel::clean(&linux);
+    }
     let text = panel::clean(&path.display().to_string());
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     match text.get(..local.len()) {

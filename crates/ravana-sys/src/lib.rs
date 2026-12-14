@@ -15,6 +15,7 @@ pub mod folders;
 pub mod font;
 pub mod keys;
 pub mod launch;
+pub mod layer;
 pub mod library;
 pub mod machine;
 pub mod memory;

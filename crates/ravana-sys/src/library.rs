@@ -96,6 +96,126 @@ pub fn procedure_ordinal(module: usize, ordinal: u16) -> Option<usize> {
     Some(function as usize)
 }
 
+/// The offset of the PE headers' offset in a module's first bytes.
+const PE_OFFSET: usize = 0x3C;
+
+/// The offset of a PE32+ image's optional header from its PE signature.
+const OPTIONAL_HEADER: usize = 24;
+
+/// The optional header's mark of a PE32+ image.
+const PE32_PLUS: u16 = 0x20B;
+
+/// The offset of the export table's entry among a PE32+ image's data
+/// directories, from its optional header.
+const EXPORT_ENTRY: usize = 112;
+
+/// The longest export name read; a longer one matches nothing.
+const LONGEST_NAME: usize = 256;
+
+/// A module the process has loaded, read by offset within its image.
+#[derive(Debug, Clone, Copy)]
+struct Image {
+    /// Its first byte.
+    base: usize,
+    /// The bytes its image spans.
+    size: usize,
+}
+
+impl Image {
+    /// The image of the module at `module`, as Windows spans it.
+    fn of(module: usize) -> Option<Self> {
+        let (base, end) = image_span(module)?;
+        Some(Self {
+            base,
+            size: end.checked_sub(base)?,
+        })
+    }
+
+    /// The `N` bytes `offset` bytes into the image; none past its end.
+    fn bytes<const N: usize>(self, offset: usize) -> Option<[u8; N]> {
+        if offset.checked_add(N)? > self.size {
+            return None;
+        }
+        let mut bytes = [0_u8; N];
+        unsafe { copy_from(self.base + offset, &mut bytes) };
+        Some(bytes)
+    }
+
+    /// The little-endian `u16` `offset` bytes into the image.
+    fn u16_at(self, offset: usize) -> Option<u16> {
+        self.bytes(offset).map(u16::from_le_bytes)
+    }
+
+    /// The little-endian `u32` `offset` bytes into the image, widened.
+    fn u32_at(self, offset: usize) -> Option<usize> {
+        self.bytes(offset)
+            .map(u32::from_le_bytes)
+            .and_then(|value| usize::try_from(value).ok())
+    }
+
+    /// The name `offset` bytes into the image, up to its NUL; none when it
+    /// runs past the image or past [`LONGEST_NAME`] bytes.
+    fn name_at(self, offset: usize) -> Option<([u8; LONGEST_NAME], usize)> {
+        let mut name = [0_u8; LONGEST_NAME];
+        for (index, slot) in name.iter_mut().enumerate() {
+            let [byte] = self.bytes::<1>(offset.checked_add(index)?)?;
+            if byte == 0 {
+                return Some((name, index));
+            }
+            *slot = byte;
+        }
+        None
+    }
+
+    /// The export table's offset and length; none for a module without
+    /// one or not PE32+.
+    fn export_table(self) -> Option<(usize, usize)> {
+        let headers = self.u32_at(PE_OFFSET)?.checked_add(OPTIONAL_HEADER)?;
+        if self.u16_at(headers)? != PE32_PLUS {
+            return None;
+        }
+        let entry = headers.checked_add(EXPORT_ENTRY)?;
+        let table = self.u32_at(entry)?;
+        let length = self.u32_at(entry.checked_add(4)?)?;
+        (table != 0 && length != 0).then_some((table, length))
+    }
+}
+
+/// Copies `bytes.len()` bytes from `address` into `bytes`.
+///
+/// # Safety
+///
+/// `[address, address + bytes.len())` lies in the image of a module the
+/// process keeps loaded while the copy runs.
+unsafe fn copy_from(address: usize, bytes: &mut [u8]) {
+    let at = std::ptr::with_exposed_provenance::<u8>(address);
+    unsafe { std::ptr::copy_nonoverlapping(at, bytes.as_mut_ptr(), bytes.len()) };
+}
+
+/// The function the module at `module` exports under the first name
+/// `wanted` takes, read from the module's own export table rather than
+/// asked of the loader, which may hide a name it holds; none when no name
+/// is taken, or when the one taken forwards to another module.
+pub(crate) fn export_where(module: usize, wanted: impl Fn(&[u8]) -> bool) -> Option<usize> {
+    let image = Image::of(module)?;
+    let (table, length) = image.export_table()?;
+    let count = image.u32_at(table.checked_add(24)?)?;
+    let functions = image.u32_at(table.checked_add(28)?)?;
+    let names = image.u32_at(table.checked_add(32)?)?;
+    let ordinals = image.u32_at(table.checked_add(36)?)?;
+    let index = (0..count).find(|&index| {
+        index
+            .checked_mul(4)
+            .and_then(|at| image.u32_at(names.checked_add(at)?))
+            .and_then(|name| image.name_at(name))
+            .is_some_and(|(name, used)| wanted(&name[..used]))
+    })?;
+    let ordinal = usize::from(image.u16_at(ordinals.checked_add(index.checked_mul(2)?)?)?);
+    let function = image.u32_at(functions.checked_add(ordinal.checked_mul(4)?)?)?;
+    let forwarded = (table..table.checked_add(length)?).contains(&function);
+    (function != 0 && !forwarded).then(|| image.base + function)
+}
+
 /// The path of the file the module at `module` was loaded from.
 pub fn file_name(module: usize) -> Option<String> {
     let mut name = [0_u16; 260];
@@ -107,8 +227,25 @@ pub fn file_name(module: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        file_name, image_span, load_from, load_system32, loaded, procedure, procedure_ordinal,
+        export_where, file_name, image_span, load_from, load_system32, loaded, procedure,
+        procedure_ordinal,
     };
+
+    /// A name in a module's export table gives the address the loader
+    /// gives for it; a forwarded name, which the loader follows into
+    /// another module, and a name not held give none.
+    #[test]
+    fn reads_export_tables() {
+        let kernel = loaded("kernel32.dll").unwrap();
+        let read = export_where(kernel, |name| name == b"GetTickCount").unwrap();
+        assert_eq!(Some(read), procedure(kernel, "GetTickCount"));
+        assert!(export_where(kernel, |name| name == b"NoSuchFunctionAnywhere").is_none());
+        let forwarded = export_where(kernel, |name| name == b"HeapAlloc");
+        assert!(forwarded.is_none(), "{forwarded:?}");
+        let ntdll = loaded("ntdll.dll").unwrap();
+        let read = export_where(ntdll, |name| name == b"NtClose").unwrap();
+        assert_eq!(Some(read), procedure(ntdll, "NtClose"));
+    }
 
     /// A DLL the process has loaded is found without loading it, and one
     /// it has not, as the AMD driver's library on another card, is not; a

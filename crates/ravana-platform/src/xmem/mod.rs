@@ -56,10 +56,10 @@ pub(crate) fn lean() -> bool {
     MAP_LEAN.on()
 }
 
-/// Whether Windows here is Wine, whose sections are committed whole.
-pub(crate) fn wine() -> bool {
-    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WINE.get_or_init(|| crate::host::procedure("ntdll.dll", "wine_get_version").is_some())
+/// Whether the process runs under the compatibility layer that runs
+/// Windows programs on Linux, whose sections are committed whole.
+pub(crate) fn layered() -> bool {
+    ravana_sys::layer::layered()
 }
 
 /// The module's exports, by name.

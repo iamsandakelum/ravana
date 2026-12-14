@@ -23,7 +23,7 @@ use ravana_sys::vm;
 use ravana_watch::notices;
 
 use super::pages::Slice;
-use super::{PAGE, books, costs, lean, virt, wine};
+use super::{PAGE, books, costs, layered, lean, virt};
 
 /// Views of more pages than this are kept apart in the shown index.
 const LONG_VIEW: usize = 64;
@@ -186,10 +186,10 @@ pub fn shown_at(book: &Book, address: usize) -> Option<Slice> {
     (address < start + view.len).then(|| view.part_at(address - start))
 }
 
-/// Commits `[at, at + len)` of a view; under Wine sections are committed
-/// whole.
+/// Commits `[at, at + len)` of a view; under the compatibility layer
+/// sections are committed whole.
 fn commit_range(at: usize, len: usize) -> bool {
-    if wine() {
+    if layered() {
         return true;
     }
     let timing = costs::start();

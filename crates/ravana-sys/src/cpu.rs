@@ -372,6 +372,9 @@ pub fn keep_current_thread_on(sets: &[u32]) -> SysResult<()> {
 ///
 /// Returns an error when Windows refuses the sets.
 pub fn keep_thread_on(thread: HANDLE, sets: &[u32]) -> SysResult<()> {
+    if crate::layer::placement_skipped() {
+        return Err(SysError::left_to_linux("SetThreadSelectedCpuSets"));
+    }
     unsafe { SetThreadSelectedCpuSets(thread, sets) }
         .ok()
         .map_err(|source| SysError::new("SetThreadSelectedCpuSets", source))
@@ -385,6 +388,9 @@ pub fn keep_thread_on(thread: HANDLE, sets: &[u32]) -> SysResult<()> {
 ///
 /// Returns an error when Windows refuses the mask.
 pub fn hold_current_thread_to(group: u16, mask: u64) -> SysResult<u64> {
+    if crate::layer::placement_skipped() {
+        return Err(SysError::left_to_linux("SetThreadGroupAffinity"));
+    }
     let thread = unsafe { GetCurrentThread() };
     let asked = GROUP_AFFINITY {
         Mask: usize::try_from(mask).unwrap_or(usize::MAX),
@@ -405,6 +411,9 @@ pub fn hold_current_thread_to(group: u16, mask: u64) -> SysResult<u64> {
 ///
 /// Returns an error when Windows does not say.
 pub fn current_thread_sets() -> SysResult<Vec<u32>> {
+    if crate::layer::placement_skipped() {
+        return Ok(Vec::new());
+    }
     let thread = unsafe { GetCurrentThread() };
     let mut needed = 0_u32;
     let none = unsafe { GetThreadSelectedCpuSets(thread, None, &raw mut needed) };
@@ -593,6 +602,9 @@ pub fn kept_core(sets: &[CpuSet], fast: &[u32]) -> Option<Vec<u32>> {
 ///
 /// Returns an error when Windows refuses it.
 pub fn set_current_thread_eco(eco: bool) -> SysResult<()> {
+    if crate::layer::placement_skipped() {
+        return Err(SysError::left_to_linux("SetThreadInformation"));
+    }
     let state = THREAD_POWER_THROTTLING_STATE {
         Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
@@ -623,6 +635,9 @@ pub fn set_current_thread_eco(eco: bool) -> SysResult<()> {
 ///
 /// Returns an error when Windows refuses it.
 pub fn set_current_thread_ideal(group: u16, number: u8) -> SysResult<()> {
+    if crate::layer::placement_skipped() {
+        return Err(SysError::left_to_linux("SetThreadIdealProcessorEx"));
+    }
     let ideal = windows::Win32::System::Kernel::PROCESSOR_NUMBER {
         Group: group,
         Number: number,
@@ -860,6 +875,9 @@ fn cpu_set_records() -> SysResult<Vec<SYSTEM_CPU_SET_INFORMATION>> {
 ///
 /// Returns an error when Windows refuses the request.
 fn cpu_set_buffer() -> SysResult<Vec<u64>> {
+    if crate::layer::placement_skipped() {
+        return Err(SysError::left_to_linux("GetSystemCpuSetInformation"));
+    }
     let mut needed = 0_u32;
     let _ = unsafe { GetSystemCpuSetInformation(None, 0, &raw mut needed, None, None) };
     let words = usize::try_from(needed).unwrap_or(0).div_ceil(8);
@@ -942,8 +960,8 @@ mod tests {
         cores, cpu_set_list, current_processor, current_thread, current_thread_id,
         current_thread_sets, efficiency_sets, fast_processors, fast_sets, hold_current_thread_to,
         keep_current_thread_on, kept_core, other_sets, set_current_thread_eco,
-        set_current_thread_level, set_current_thread_priority, set_thread_boosts, thread_boosts,
-        thread_id, times,
+        set_current_thread_ideal, set_current_thread_level, set_current_thread_priority,
+        set_thread_boosts, thread_boosts, thread_id, times,
     };
 
     /// The CPU sets of `cores` cores of class `class` in group `group`,
@@ -1079,6 +1097,9 @@ mod tests {
     /// keeps is two processors at most, all of group 0.
     #[test]
     fn reads_this_pcs_sets() {
+        if crate::layer::placement_skipped() {
+            return;
+        }
         let sets = cpu_set_list().unwrap();
         assert_eq!(sets.len(), core_layout().unwrap().logical);
         let mut ids: Vec<u32> = sets.iter().map(|set| set.id).collect();
@@ -1100,6 +1121,9 @@ mod tests {
     /// PC's.
     #[test]
     fn keeps_a_thread_and_its_boosts() {
+        if crate::layer::placement_skipped() {
+            return;
+        }
         std::thread::spawn(|| {
             let sets = cpu_set_list().unwrap();
             let last = *sets.iter().rfind(|set| set.group == 0).unwrap();
@@ -1170,7 +1194,9 @@ mod tests {
     /// cleared at the end.
     #[test]
     fn default_sets_child() {
-        if std::env::var("RAVANA_TEST_DEFAULT_SETS").as_deref() != Ok("1") {
+        if std::env::var("RAVANA_TEST_DEFAULT_SETS").as_deref() != Ok("1")
+            || crate::layer::placement_skipped()
+        {
             return;
         }
         let sets = cpu_set_list().unwrap();
@@ -1266,6 +1292,9 @@ mod tests {
     /// a processor that mixes core kinds they are its efficiency cores.
     #[test]
     fn the_other_sets_are_the_rest() {
+        if crate::layer::placement_skipped() {
+            return;
+        }
         let fast = fast_sets().unwrap();
         let other = other_sets().unwrap();
         assert!(other.iter().all(|set| !fast.contains(set)));
@@ -1278,6 +1307,65 @@ mod tests {
             assert_ne!(other, none);
             assert!(other.iter().all(|set| efficiency.contains(set)));
         }
+    }
+
+    /// Under the compatibility layer no placement call is made: the CPU
+    /// sets are not listed, a thread keeps to none, takes no ideal
+    /// processor, no power state and no mask, and the process keeps no
+    /// default sets and no throttling, each said as not supported; on its
+    /// own thread, which takes the process to run under the layer.
+    #[test]
+    fn placement_is_left_to_linux_under_the_layer() {
+        std::thread::spawn(|| {
+            crate::layer::pretend(Some(true));
+            if !crate::layer::placement_skipped() {
+                return;
+            }
+            let left = |error: crate::SysError, call: &str| {
+                assert_eq!(error.call, call);
+                assert_eq!(
+                    error.source.code(),
+                    windows::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED.to_hresult()
+                );
+            };
+            left(cpu_set_list().unwrap_err(), "GetSystemCpuSetInformation");
+            left(core_layout().unwrap_err(), "GetSystemCpuSetInformation");
+            left(fast_sets().unwrap_err(), "GetSystemCpuSetInformation");
+            left(fast_processors().unwrap_err(), "GetSystemCpuSetInformation");
+            left(
+                keep_current_thread_on(&[]).unwrap_err(),
+                "SetThreadSelectedCpuSets",
+            );
+            left(
+                hold_current_thread_to(0, 1).unwrap_err(),
+                "SetThreadGroupAffinity",
+            );
+            left(
+                set_current_thread_eco(false).unwrap_err(),
+                "SetThreadInformation",
+            );
+            left(
+                set_current_thread_ideal(0, 0).unwrap_err(),
+                "SetThreadIdealProcessorEx",
+            );
+            assert_eq!(current_thread_sets().unwrap(), [] as [u32; 0]);
+            left(
+                crate::process::set_default_sets(&[]).unwrap_err(),
+                "SetProcessDefaultCpuSets",
+            );
+            assert_eq!(crate::process::default_sets().unwrap(), [] as [u32; 0]);
+            left(
+                crate::process::keep_timers(true).unwrap_err(),
+                "SetProcessInformation",
+            );
+            left(
+                crate::process::run_quietly().unwrap_err(),
+                "SetProcessInformation",
+            );
+            crate::layer::pretend(None);
+        })
+        .join()
+        .unwrap();
     }
 
     /// The cores sharing the largest last-level cache are told apart only
@@ -1299,6 +1387,9 @@ mod tests {
     /// as many sit on the fastest cores as the layout counts.
     #[test]
     fn each_processor_knows_its_core_kind() {
+        if crate::layer::placement_skipped() {
+            return;
+        }
         let layout = core_layout().unwrap();
         let processors = fast_processors().unwrap();
         assert_eq!(processors.len(), layout.logical);
@@ -1362,6 +1453,9 @@ mod tests {
     /// The layout counts add up and include at least one performance core.
     #[test]
     fn layout_is_consistent() {
+        if crate::layer::placement_skipped() {
+            return;
+        }
         let layout = core_layout().unwrap();
         assert!(layout.logical > 0);
         assert!(layout.performance > 0);
@@ -1379,6 +1473,9 @@ mod tests {
     /// run for efficiency, and let go again.
     #[test]
     fn places_threads() {
+        if crate::layer::placement_skipped() {
+            return;
+        }
         std::thread::spawn(|| {
             keep_current_thread_on(&efficiency_sets().unwrap()).unwrap();
             set_current_thread_priority(Priority::BelowNormal).unwrap();
@@ -1395,10 +1492,12 @@ mod tests {
     /// and none on a uniform one; levels are clamped to -2..2.
     #[test]
     fn finds_fast_cores_and_sets_levels() {
-        let layout = core_layout().unwrap();
-        let fast = fast_sets().unwrap();
-        if layout.is_hybrid() {
-            assert!(!fast.is_empty() && fast.len() < layout.logical);
+        if !crate::layer::placement_skipped() {
+            let layout = core_layout().unwrap();
+            let fast = fast_sets().unwrap();
+            if layout.is_hybrid() {
+                assert!(!fast.is_empty() && fast.len() < layout.logical);
+            }
         }
         std::thread::spawn(|| {
             set_current_thread_level(7).unwrap();

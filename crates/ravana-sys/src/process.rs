@@ -28,6 +28,7 @@ use windows::Win32::System::Threading::{
     ProcessPowerThrottling, SetPriorityClass, SetProcessDefaultCpuSets, SetProcessInformation,
 };
 
+use windows::Win32::System::Environment::SetEnvironmentVariableW;
 use windows::core::PCWSTR;
 
 use crate::{SysError, SysResult};
@@ -103,6 +104,9 @@ pub fn run_above_normal() -> SysResult<()> {
 ///
 /// Returns an error when Windows refuses the setting.
 pub fn keep_timers(efficiency: bool) -> SysResult<()> {
+    if crate::layer::placement_skipped() {
+        return Err(SysError::left_to_linux("SetProcessInformation"));
+    }
     let control = if efficiency {
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
     } else {
@@ -136,6 +140,9 @@ pub fn keep_timers(efficiency: bool) -> SysResult<()> {
 /// Returns an error when Windows refuses either setting or cannot report
 /// the CPU sets.
 pub fn run_quietly() -> SysResult<()> {
+    if crate::layer::placement_skipped() {
+        return Err(SysError::left_to_linux("SetProcessInformation"));
+    }
     let state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -167,6 +174,9 @@ pub fn run_quietly() -> SysResult<()> {
 ///
 /// Returns an error when Windows refuses the sets.
 pub fn set_default_sets(sets: &[u32]) -> SysResult<()> {
+    if crate::layer::placement_skipped() {
+        return Err(SysError::left_to_linux("SetProcessDefaultCpuSets"));
+    }
     let process = unsafe { GetCurrentProcess() };
     let sets = (!sets.is_empty()).then_some(sets);
     unsafe { SetProcessDefaultCpuSets(process, sets) }
@@ -181,6 +191,9 @@ pub fn set_default_sets(sets: &[u32]) -> SysResult<()> {
 ///
 /// Returns an error when Windows does not say.
 pub fn default_sets() -> SysResult<Vec<u32>> {
+    if crate::layer::placement_skipped() {
+        return Ok(Vec::new());
+    }
     let process = unsafe { GetCurrentProcess() };
     let mut needed = 0_u32;
     let none = unsafe { GetProcessDefaultCpuSets(process, None, &raw mut needed) };
@@ -193,6 +206,20 @@ pub fn default_sets() -> SysResult<Vec<u32>> {
         .map_err(|source| SysError::new("GetProcessDefaultCpuSets", source))?;
     sets.truncate(usize::try_from(needed).unwrap_or(0));
     Ok(sets)
+}
+
+/// Sets the process's environment variable `name` to `value`, for its own
+/// readers and the processes it starts after.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses it.
+pub fn set_variable(name: &str, value: &std::ffi::OsStr) -> SysResult<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let value: Vec<u16> = value.encode_wide().chain([0]).collect();
+    unsafe { SetEnvironmentVariableW(PCWSTR(name.as_ptr()), PCWSTR(value.as_ptr())) }
+        .map_err(|source| SysError::new("SetEnvironmentVariableW", source))
 }
 
 /// Whether the process may run on every processor of its group, as no
@@ -363,13 +390,15 @@ mod tests {
         assert!(super::module_at(16).is_none());
     }
 
-    /// Stacks name their callers, and timer settings are taken.
+    /// Stacks name their callers, and timer settings are taken, except
+    /// under the compatibility layer, which leaves them to Linux.
     #[test]
     fn stacks_and_timers() {
         let callers = super::return_addresses(0, 8);
         assert_ne!(callers.len(), 0);
-        assert!(super::keep_timers(true).is_ok());
-        assert!(super::keep_timers(false).is_ok());
+        let skipped = crate::layer::placement_skipped();
+        assert_eq!(super::keep_timers(true).is_ok(), !skipped);
+        assert_eq!(super::keep_timers(false).is_ok(), !skipped);
     }
 
     /// A process's reads and writes are counted.

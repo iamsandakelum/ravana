@@ -6,10 +6,23 @@ use std::io::{IsTerminal as _, Write as _};
 
 use ravana_core::panel::{Glyphs, Mark, Surface};
 use ravana_core::sheet::{Row, Sheet};
+use ravana_core::switches::{Flag, Rule};
 use ravana_sys::console::{self, Stream};
 
 /// The code page of UTF-8, in which lines keep the rounded set.
 const UTF_8: u32 = 65_001;
+
+/// `RAVANA_LAYER_LINES`: `0` draws panels under the compatibility layer
+/// too, whose console prints their colour codes and box lines as text.
+static LAYER_LINES: Flag = Flag::new("RAVANA_LAYER_LINES", Rule::OnUnlessZero);
+
+/// Whether views are lines because Ravana runs under the compatibility
+/// layer, whose console prints colour codes and box lines as text, and
+/// whose console is a shell's, never Ravana's own: unless
+/// `RAVANA_LAYER_LINES` is `0`.
+pub(crate) fn layer_lines() -> bool {
+    ravana_sys::layer::layered() && LAYER_LINES.on()
+}
 
 /// The surface `stream` gives: a console that takes colour codes and draws
 /// box drawing one column wide, unless `plain` asks for lines; lines
@@ -125,13 +138,22 @@ pub(crate) fn result(lines: &[String], panel: &Surface, plain: bool) -> std::io:
 }
 
 /// Whether `stream` is a console that takes colour codes and draws box
-/// drawing one column wide.
+/// drawing one column wide; never under the compatibility layer's lines.
 fn takes_panels(stream: Stream) -> bool {
     let terminal = match stream {
         Stream::Output => std::io::stdout().is_terminal(),
         Stream::Error => std::io::stderr().is_terminal(),
     };
-    terminal && console::takes_colour(stream) && (windows_terminal() || !console::wide_code_page())
+    panels(terminal, layer_lines(), || {
+        console::takes_colour(stream) && (windows_terminal() || !console::wide_code_page())
+    })
+}
+
+/// Whether a stream that is a `terminal` takes panels: never with the
+/// layer's `lines`, its console then left as it is, colour codes off;
+/// else as its console `takes` them, which turns colour codes on.
+fn panels(terminal: bool, lines: bool, takes: impl FnOnce() -> bool) -> bool {
+    terminal && !lines && takes()
 }
 
 /// Whether Ravana runs in Windows Terminal, which draws every glyph its
@@ -159,4 +181,30 @@ fn error_size() -> Option<(u16, u16)> {
         console::width(Stream::Error)?,
         console::height(Stream::Error)?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{layer_lines, panels};
+
+    /// Under the compatibility layer a terminal gets lines and its console
+    /// is never asked, so no colour codes are turned on; elsewhere a
+    /// terminal whose console takes panels gets them, and a stream that is
+    /// no terminal never does.
+    #[test]
+    fn layer_consoles_get_lines() {
+        assert!(!panels(true, true, || panic!("the console was asked")));
+        assert!(panels(true, false, || true));
+        assert!(!panels(true, false, || false));
+        assert!(!panels(false, false, || panic!("the console was asked")));
+        std::thread::spawn(|| {
+            ravana_sys::layer::pretend(Some(true));
+            let switch = std::env::var("RAVANA_LAYER_LINES").as_deref() != Ok("0");
+            assert_eq!(layer_lines(), switch);
+            ravana_sys::layer::pretend(Some(false));
+            assert!(!layer_lines());
+        })
+        .join()
+        .unwrap();
+    }
 }

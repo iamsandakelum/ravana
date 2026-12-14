@@ -15,6 +15,7 @@ use windows::Win32::System::Memory::{
     VirtualFree, VirtualProtect, VirtualQuery,
 };
 use windows::Win32::System::ProcessStatus::GetMappedFileNameW;
+use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::{SysError, SysResult};
@@ -297,6 +298,17 @@ pub fn allocate(
         ));
     }
     Ok(address as usize)
+}
+
+/// The highest address a program's memory may take, as Windows tells
+/// it; found once.
+pub(crate) fn highest_user_address() -> usize {
+    static HIGHEST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *HIGHEST.get_or_init(|| {
+        let mut info = SYSTEM_INFO::default();
+        unsafe { GetSystemInfo(&raw mut info) };
+        info.lpMaximumApplicationAddress.addr()
+    })
 }
 
 /// Free address space Ravana holds, so what anyone asks for meanwhile
