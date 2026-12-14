@@ -10,10 +10,13 @@
 //! writes, one of many samples or with a clear value, and one laid out in
 //! a pipe or bank mode. A piece is the tightest free range of the
 //! fullest block with one for it at its alignment, so the emptier blocks
-//! drain as textures go; it comes back when the last reference to its
-//! texture goes, an object the texture holds telling so, and is used
-//! again once the card has finished every submission given a value by
-//! then, those published to be sent and not yet signalled among them, as
+//! drain as textures go; unless `RAVANA_POOL_INDEX=0` each block keeps its
+//! free ranges by length as well as by start, so that range is found among
+//! those near the piece's length, not by looking at every one, and a block
+//! with none long enough is passed over. A piece comes back when the last
+//! reference to its texture goes, an object the texture holds telling so,
+//! and is used again once the card has finished every submission given a
+//! value by then, those published to be sent and not yet signalled among them, as
 //! a slot or list sent before may still read it; with
 //! `RAVANA_POOL_CARD_REST=0`, 2.5 seconds later, as before. Each sweep lets go of the empty blocks past those kept:
 //! one, none while the card uses its budget, and in the PC's memory at
@@ -63,7 +66,7 @@
 //! standing in blocks some pieces still hold. The meter's longer line tells
 //! the blocks and what lies in them.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -96,6 +99,12 @@ static PACK: Flag = Flag::new("RAVANA_TEXTURE_PACK", Rule::OnUnlessZero);
 /// The empty blocks the card keeps, its blocks packed, while it uses less
 /// than its budget.
 const PACKED_KEPT: usize = 1;
+
+/// Whether each block keeps its free ranges by length as well as by start,
+/// so a piece's tightest place is found among the ranges near its length
+/// and a block with none long enough is passed over: `RAVANA_POOL_INDEX`,
+/// on unless 0.
+static POOL_INDEX: Flag = Flag::new("RAVANA_POOL_INDEX", Rule::OnUnlessZero);
 
 /// Whether a card block is made only while the card's use with it stays
 /// under its line: `RAVANA_POOL_BUDGET`, on unless 0.
@@ -500,29 +509,53 @@ static TELLING: AtomicBool = AtomicBool::new(false);
 /// given up still holding pieces, since the start.
 static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
-/// The free ranges of a block, by start, no two touching, and their bytes.
+/// The free ranges of a block, by start, no two touching, and their bytes;
+/// by length too unless `RAVANA_POOL_INDEX=0`.
 #[derive(Debug)]
 pub(crate) struct Ranges {
     /// Each free range's length by its start.
     free: BTreeMap<u64, u64>,
+    /// The same ranges by length, where kept.
+    lengths: Option<Lengths>,
     /// The bytes free.
     bytes: u64,
 }
 
 impl Ranges {
-    /// The ranges of a block of `size` bytes, all free.
+    /// The ranges of a block of `size` bytes, all free, kept by length too
+    /// unless `RAVANA_POOL_INDEX=0`.
     pub(crate) fn new(size: u64) -> Self {
-        Self {
-            free: BTreeMap::from([(0, size)]),
+        Self::kept(size, POOL_INDEX.on())
+    }
+
+    /// The ranges of a block of `size` bytes, all free, kept by length too
+    /// when `by_length`.
+    fn kept(size: u64, by_length: bool) -> Self {
+        let mut ranges = Self {
+            free: BTreeMap::new(),
+            lengths: by_length.then(Lengths::new),
             bytes: size,
-        }
+        };
+        ranges.insert(0, size);
+        ranges
     }
 
     /// The tightest place for `len` bytes at a multiple of `align`: the
-    /// free range with the least left after it, the lowest on a tie, an
-    /// exact fit ending the look; the range's start and length, and the
-    /// place.
+    /// free range with the least left after it, the lowest on a tie; the
+    /// range's start and length, and the place. Found by length where the
+    /// ranges are kept so, else by looking at each.
     fn place(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        match &self.lengths {
+            Some(lengths) => lengths.place(len, align),
+            None => self.scan(len, align),
+        }
+    }
+
+    /// The tightest place for `len` bytes at a multiple of `align`, found
+    /// by looking at every free range by start: the one with the least
+    /// left after it, the lowest on a tie, an exact fit ending the look;
+    /// the range's start and length, and the place.
+    fn scan(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
         let mut best: Option<(u64, u64, u64, u64)> = None;
         for (&start, &size) in &self.free {
             let at = start.next_multiple_of(align);
@@ -545,12 +578,12 @@ impl Ranges {
     pub(crate) fn take(&mut self, len: u64, align: u64) -> Option<u64> {
         let (start, size, at) = self.place(len, align)?;
         self.bytes -= len;
-        self.free.remove(&start);
+        self.remove(start);
         if at > start {
-            self.free.insert(start, at - start);
+            self.insert(start, at - start);
         }
         if at + len < start + size {
-            self.free.insert(at + len, start + size - at - len);
+            self.insert(at + len, start + size - at - len);
         }
         Some(at)
     }
@@ -563,13 +596,35 @@ impl Ranges {
         if let Some((&before, &size)) = self.free.range(..start).next_back()
             && before + size == start
         {
-            self.free.remove(&before);
+            self.remove(before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.free.remove(&(start + len)) {
+        if let Some(size) = self.remove(start + len) {
             len += size;
         }
-        self.free.insert(start, len);
+        self.insert(start, len);
+    }
+
+    /// Adds the free range of `len` bytes at `start`, by length too where
+    /// kept, in place of one starting there.
+    fn insert(&mut self, start: u64, len: u64) {
+        let before = self.free.insert(start, len);
+        if let Some(lengths) = &mut self.lengths {
+            if let Some(before) = before {
+                lengths.remove(start, before);
+            }
+            lengths.insert(start, len);
+        }
+    }
+
+    /// Takes out the free range at `start`, by length too where kept: its
+    /// length; none where no free range starts there.
+    fn remove(&mut self, start: u64) -> Option<u64> {
+        let len = self.free.remove(&start)?;
+        if let Some(lengths) = &mut self.lengths {
+            lengths.remove(start, len);
+        }
+        Some(len)
     }
 
     /// Whether the whole block of `size` bytes is free.
@@ -580,6 +635,122 @@ impl Ranges {
     /// The bytes free.
     pub(crate) const fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// The length of the longest free range, 0 for none: kept where the
+    /// ranges are kept by length, else found by looking at each.
+    fn longest(&self) -> u64 {
+        self.lengths.as_ref().map_or_else(
+            || self.free.values().copied().max().unwrap_or(0),
+            |lengths| lengths.longest,
+        )
+    }
+}
+
+/// A block's free ranges by length, kept beside those by start, with the
+/// longest and the low zero bits of their starts.
+#[derive(Debug)]
+struct Lengths {
+    /// Each free range as its length and start.
+    ranges: BTreeSet<(u64, u64)>,
+    /// The length of the longest free range, 0 for none.
+    longest: u64,
+    /// The free ranges whose start, not 0, has each count of trailing zero
+    /// bits.
+    zeros: [u32; 64],
+    /// A bit for each count of trailing zero bits some free range's start,
+    /// not 0, has.
+    seen: u64,
+}
+
+impl Lengths {
+    /// No ranges.
+    const fn new() -> Self {
+        Self {
+            ranges: BTreeSet::new(),
+            longest: 0,
+            zeros: [0; 64],
+            seen: 0,
+        }
+    }
+
+    /// Adds the free range of `len` bytes at `start`.
+    fn insert(&mut self, start: u64, len: u64) {
+        self.ranges.insert((len, start));
+        self.longest = self.longest.max(len);
+        if start != 0 {
+            let zeros = start.trailing_zeros();
+            self.zeros[zeros as usize] += 1;
+            self.seen |= 1 << zeros;
+        }
+    }
+
+    /// Takes out the free range of `len` bytes at `start`.
+    fn remove(&mut self, start: u64, len: u64) {
+        self.ranges.remove(&(len, start));
+        if len == self.longest {
+            self.longest = self.ranges.last().map_or(0, |&(len, _)| len);
+        }
+        if start != 0 {
+            let zeros = start.trailing_zeros();
+            self.zeros[zeros as usize] -= 1;
+            if self.zeros[zeros as usize] == 0 {
+                self.seen &= !(1 << zeros);
+            }
+        }
+    }
+
+    /// The most bytes a free range lies before the first multiple of
+    /// `align` from its start: none where `align` is a power of two every
+    /// start is a multiple of, as each start not 0 has as many trailing
+    /// zero bits as `align` or more, else under `align`.
+    const fn slack(&self, align: u64) -> u64 {
+        if align.is_power_of_two() && self.seen & (align - 1) == 0 {
+            0
+        } else {
+            align - 1
+        }
+    }
+
+    /// The tightest place for `len` bytes at a multiple of `align`, the one
+    /// [`Ranges::scan`] finds: of the ranges it fits, the one leaving the
+    /// least after it, the lowest start on a tie; its start and length, and
+    /// the place. No range shorter than `len` fits, so the walk goes by
+    /// length from `len` up, a length's ranges by start. A range lies at
+    /// most [`Self::slack`] bytes before its place, so one of `size` bytes
+    /// leaves at least `size` less `len` and the slack, its floor: at a
+    /// floor past the best's left the walk ends, as no longer range does
+    /// better; once the best's left is no more than the floor and the best
+    /// starts no later than the range just seen, the rest of that length is
+    /// passed over, as they leave no less and start later. An exact fit does
+    /// not end the walk: a longer range starting lower may fit exactly after
+    /// its padding, and the scan takes the lower. With no slack every range
+    /// of `len` bytes or more fits, at its start, leaving its length less
+    /// `len`: the first of the walk is the place.
+    fn place(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        let slack = self.slack(align);
+        let mut walk = self.ranges.range((len, 0)..);
+        if slack == 0 {
+            return walk.next().map(|&(size, start)| (start, size, start));
+        }
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        while let Some(&(size, start)) = walk.next() {
+            let floor = (size - len).saturating_sub(slack);
+            if best.is_some_and(|(least, ..)| floor > least) {
+                break;
+            }
+            let at = start.next_multiple_of(align);
+            if at + len <= start + size {
+                let left = start + size - at - len;
+                if best.is_none_or(|(least, first, ..)| (left, start) < (least, first)) {
+                    best = Some((left, start, size, at));
+                }
+            }
+            if best.is_some_and(|(least, first, ..)| least <= floor && first <= start) {
+                walk = self.ranges.range((size + 1, 0)..);
+            }
+        }
+        best.map(|(_, start, size, at)| (start, size, at))
     }
 }
 
@@ -618,11 +789,11 @@ impl Rest {
     }
 }
 
-/// A block and its free ranges.
+/// A block and its free ranges, its memory a heap but in tests.
 #[derive(Debug)]
-struct Block {
+struct Block<H = ID3D12Heap> {
     /// Its memory.
-    heap: ID3D12Heap,
+    heap: H,
     /// What lies free in it.
     free: Ranges,
     /// When it was chosen to leave the card, in milliseconds: no piece is
@@ -695,26 +866,13 @@ impl Pool {
         self.reclaim(now, kept, false);
         let found = if fresh_block() {
             None
-        } else if PACK.on() {
-            let free: Vec<Option<u64>> = self
-                .blocks
-                .iter()
-                .map(|block| {
-                    block
-                        .as_ref()
-                        .filter(|block| block.leaving.is_none())
-                        .map(|block| block.free.bytes())
-                })
-                .collect();
-            order(&free, len, true).into_iter().find_map(|at| {
-                let block = self.blocks.get_mut(at)?.as_mut()?;
-                Some((at, block.free.take(len, align)?))
-            })
         } else {
-            self.blocks.iter_mut().enumerate().find_map(|(at, block)| {
-                let block = block.as_mut().filter(|block| block.leaving.is_none())?;
-                Some((at, block.free.take(len, align)?))
-            })
+            cut(
+                &mut self.blocks,
+                (len, align),
+                false,
+                (PACK.on(), POOL_INDEX.on()),
+            )
         };
         let found = found.or_else(|| {
             if !may_make || fresh_block() {
@@ -755,20 +913,12 @@ impl Pool {
     /// counted: what no other block had room for comes back to a block
     /// leaving before one is made for it. Its place and start.
     fn take_leaving(&mut self, len: u64, align: u64) -> Option<(usize, u64)> {
-        let free: Vec<Option<u64>> = self
-            .blocks
-            .iter()
-            .map(|block| {
-                block
-                    .as_ref()
-                    .filter(|block| block.leaving.is_some())
-                    .map(|block| block.free.bytes())
-            })
-            .collect();
-        let (at, start) = order(&free, len, true).into_iter().find_map(|at| {
-            let block = self.blocks.get_mut(at)?.as_mut()?;
-            Some((at, block.free.take(len, align)?))
-        })?;
+        let (at, start) = cut(
+            &mut self.blocks,
+            (len, align),
+            true,
+            (true, POOL_INDEX.on()),
+        )?;
         if let Some(block) = self.blocks.get_mut(at).and_then(Option::as_mut) {
             block.leaving = None;
             block.stayed = now_ms();
@@ -910,6 +1060,65 @@ fn order(free: &[Option<u64>], len: u64, pack: bool) -> Vec<usize> {
         order.sort_unstable();
     }
     order.into_iter().map(|(_, at)| at).collect()
+}
+
+/// The place and start of a piece of `len` bytes at a multiple of `align`
+/// cut from `blocks`, none where a block was let go: of those chosen to
+/// leave the card when `leaving`, else of those staying, the first by
+/// place with a place for it, or with `pack` the first so in the order
+/// [`order`] gives, the fullest first, a tie by place. `indexed`, a block
+/// whose longest free range is under `len` is passed over unasked, having
+/// no place for the piece, and the next block in that order is found by a
+/// look over the blocks rather than a sort; a block that has no place
+/// for the piece is left as it was, so the block found is the one the
+/// tries in order find.
+fn cut<H>(
+    blocks: &mut [Option<Block<H>>],
+    (len, align): (u64, u64),
+    leaving: bool,
+    (pack, indexed): (bool, bool),
+) -> Option<(usize, u64)> {
+    let asked = |block: &Block<H>| {
+        block.leaving.is_some() == leaving && (!indexed || block.free.longest() >= len)
+    };
+    if !pack {
+        return blocks.iter_mut().enumerate().find_map(|(at, block)| {
+            let block = block.as_mut().filter(|block| asked(block))?;
+            Some((at, block.free.take(len, align)?))
+        });
+    }
+    if !indexed {
+        let free: Vec<Option<u64>> = blocks
+            .iter()
+            .map(|block| {
+                block
+                    .as_ref()
+                    .filter(|block| asked(block))
+                    .map(|block| block.free.bytes())
+            })
+            .collect();
+        return order(&free, len, true).into_iter().find_map(|at| {
+            let block = blocks.get_mut(at)?.as_mut()?;
+            Some((at, block.free.take(len, align)?))
+        });
+    }
+    let mut tried: Option<(u64, usize)> = None;
+    loop {
+        let next = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(at, block)| {
+                let block = block.as_ref().filter(|block| asked(block))?;
+                Some((block.free.bytes(), at))
+            })
+            .filter(|&next| tried.is_none_or(|tried| next > tried))
+            .min()?;
+        let block = blocks.get_mut(next.1)?.as_mut()?;
+        if let Some(start) = block.free.take(len, align) {
+            return Some((next.1, start));
+        }
+        tried = Some(next);
+    }
 }
 
 /// The card's pool.
@@ -1707,7 +1916,7 @@ pub fn held_by(
                 .position(|&bound| share < bound)
                 .unwrap_or(FILLED_BOUNDS.len());
             held.filled[bin] += 1;
-            let largest = block.free.free.values().copied().max().unwrap_or(0);
+            let largest = block.free.longest();
             held.largest.0 = held.largest.0.max(largest);
             held.largest.1 += largest;
             let [idle, busy, level] = owned.get(&(index, at)).copied().unwrap_or_default();
