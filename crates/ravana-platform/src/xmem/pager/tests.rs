@@ -11,7 +11,7 @@ use super::arena::{Arena, Calls, first_fit, longest_free, slot_bits};
 use super::budget::{CATEGORIES, asked, from_card, gpu_memory, lower_to};
 use super::{
     BREACHES, Count, Fit, GAME, Locked, ResourceMap, SECOND, Title, block_back, block_out,
-    charge_in, estimate, fit, headroom_for, map_chunks, unmap_chunks,
+    charge_in, estimate, fit, give_up_in, headroom_for, map_chunks, unmap_chunks,
 };
 
 /// Streamed memory may pass the game's budget by 1,024 MiB unless a PC has
@@ -187,6 +187,33 @@ fn blocks_and_slots_go_out_and_come_back() {
     assert!(!Setup::committed(block));
     assert!(!Setup::committed(slots));
     assert_eq!(setup.arena.held(), (0, 0));
+}
+
+/// The pages wholly inside a placed range of a map's card chunk, where
+/// loaded textures lie, are given up only with the card chunks asked for,
+/// discarded or reset, none kept; with the processor chunks alone they are
+/// kept, as before.
+#[test]
+fn placed_pages_in_card_chunks_are_given_up() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut setup = Setup::new(64, 64 << 20);
+    let mut map = Map::new(&[0x2000], &[256 << 10], 0);
+    assert!(setup.map(&mut map));
+    let block = map.at(1);
+    for at in (block..block + (256 << 10)).step_by(0x1000) {
+        unsafe { std::ptr::with_exposed_provenance_mut::<u8>(at).write(7) };
+    }
+    let placed = [(block + 0x800, 64 << 10)];
+    let arena = &setup.arena;
+    let in_arena = |first: usize, end: usize| arena.holds(first) && arena.holds(end - 1);
+    let processor = unsafe { give_up_in(map.view(), &placed, false, in_arena) };
+    assert_eq!(processor, (0, 0, 60 << 10));
+    let (discarded, reset, kept) = unsafe { give_up_in(map.view(), &placed, true, in_arena) };
+    assert_eq!((discarded + reset, kept), (60 << 10, 0));
+    let outside = [(setup.base + 64 * super::arena::PAGE, 64 << 10)];
+    let far = unsafe { give_up_in(map.view(), &outside, true, in_arena) };
+    assert_eq!(far, (0, 0, 64 << 10));
+    setup.unmap(&mut map);
 }
 
 /// Small chunks of one side share a page, slot after slot; the card's

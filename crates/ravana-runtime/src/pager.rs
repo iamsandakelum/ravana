@@ -156,7 +156,8 @@ pub(crate) fn arena_placed() -> bool {
 /// ends with: the card reads copies of the memory the processor wrote, so
 /// nothing is written back; the placement is told to the streamed chunks'
 /// finals first (`crate::streamed`); with loaded textures on the card, the
-/// pages of this thread's placements in the map's chunks are given up.
+/// pages of this thread's placements in the map's chunks are given up,
+/// those of its card chunks as `crate::levels` says.
 extern "system" fn write_back(map: usize) {
     crate::streamed::placed_map(map);
     if !crate::levels::loaded_pages_given_up() {
@@ -167,7 +168,8 @@ extern "system" fn write_back(map: usize) {
         return;
     }
     let at = std::ptr::with_exposed_provenance_mut::<u8>(map);
-    let (discarded, reset, kept) = unsafe { pager::give_up_pages(at, &placed) };
+    let card = crate::levels::loaded_card_pages_given_up();
+    let (discarded, reset, kept) = unsafe { pager::give_up_pages(at, &placed, card) };
     tokens::layer().pages_given(discarded, reset, kept);
 }
 

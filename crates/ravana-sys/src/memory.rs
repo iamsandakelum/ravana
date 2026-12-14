@@ -193,6 +193,10 @@ pub struct Tiered {
     /// The mebibytes of send memory kept for later sends, and whether
     /// upload arenas idle ten seconds go, two kept.
     pub upload_spare: (u64, bool),
+    /// Whether the pages loaded textures were placed in are given up in
+    /// their maps' card chunks too, where they lie, not only in the
+    /// processor ones.
+    pub loaded_card_pages: bool,
 }
 
 impl Tiered {
@@ -219,6 +223,7 @@ impl Tiered {
                 stream_headroom_mib: 1024,
                 pc_heaps: (128, 1),
                 upload_spare: (768, false),
+                loaded_card_pages: false,
             },
             Tier::Limited => Self {
                 workers: Share {
@@ -240,6 +245,7 @@ impl Tiered {
                 stream_headroom_mib: 1024,
                 pc_heaps: (128, 1),
                 upload_spare: (768, false),
+                loaded_card_pages: false,
             },
             Tier::Small => Self {
                 workers: Share {
@@ -261,6 +267,7 @@ impl Tiered {
                 stream_headroom_mib: 0,
                 pc_heaps: (32, 0),
                 upload_spare: (128, true),
+                loaded_card_pages: true,
             },
         }
     }
@@ -438,6 +445,7 @@ mod tests {
                     stream_headroom_mib: 1024,
                     pc_heaps: (128, 1),
                     upload_spare: (768, false),
+                    loaded_card_pages: false,
                 },
             ),
             (
@@ -457,6 +465,7 @@ mod tests {
                     stream_headroom_mib: 1024,
                     pc_heaps: (128, 1),
                     upload_spare: (768, false),
+                    loaded_card_pages: false,
                 },
             ),
             (
@@ -476,6 +485,7 @@ mod tests {
                     stream_headroom_mib: 0,
                     pc_heaps: (32, 0),
                     upload_spare: (128, true),
+                    loaded_card_pages: true,
                 },
             ),
         ];

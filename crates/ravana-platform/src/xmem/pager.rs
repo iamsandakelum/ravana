@@ -673,17 +673,44 @@ pub unsafe fn unmap(map: *mut u8) {
 
 /// The 4 KiB pages wholly inside each of `ranges`, each a start and its
 /// bytes, that one of the processor chunks of the resource map at `map`
-/// holds, in the arena, given up: their contents discarded where the
-/// system can, else reset. The bytes discarded, those reset, and those of
-/// the ranges' pages kept, outside the chunks or the arena or refused.
+/// holds, or with `card` one of its card chunks too, where loaded
+/// textures lie, in the arena, given up: their contents discarded where
+/// the system can, else reset. The bytes discarded, those reset, and
+/// those of the ranges' pages kept, outside the chunks or the arena or
+/// refused.
 ///
 /// # Safety
 ///
 /// As [`map`]; nothing reads the ranges' contents again before writing
 /// them.
-pub unsafe fn give_up_pages(map: *mut u8, ranges: &[(usize, usize)]) -> (u64, u64, u64) {
+pub unsafe fn give_up_pages(
+    map: *mut u8,
+    ranges: &[(usize, usize)],
+    card: bool,
+) -> (u64, u64, u64) {
     let map = unsafe { ResourceMap::new(map) };
-    let chunks: Vec<(usize, usize)> = (0..map.processor())
+    let in_arena = |first: usize, end: usize| {
+        arena()
+            .as_ref()
+            .is_some_and(|arena| arena.holds(first) && arena.holds(end - 1))
+    };
+    unsafe { give_up_in(map, ranges, card, in_arena) }
+}
+
+/// [`give_up_pages`] of `map`, `in_arena` saying whether the pages from
+/// a first byte to an end lie in the arena.
+///
+/// # Safety
+///
+/// As [`give_up_pages`].
+unsafe fn give_up_in(
+    map: ResourceMap,
+    ranges: &[(usize, usize)],
+    card: bool,
+    in_arena: impl Fn(usize, usize) -> bool,
+) -> (u64, u64, u64) {
+    let count = map.processor() + if card { map.card() } else { 0 };
+    let chunks: Vec<(usize, usize)> = (0..count)
         .map(|index| {
             (
                 map.destination(index),
@@ -702,10 +729,7 @@ pub unsafe fn give_up_pages(map: *mut u8, ranges: &[(usize, usize)]) -> (u64, u6
         let in_chunk = chunks
             .iter()
             .any(|&(at, size)| first >= at && end <= at.saturating_add(size));
-        let in_arena = arena()
-            .as_ref()
-            .is_some_and(|arena| arena.holds(first) && arena.holds(end - 1));
-        if !in_chunk || !in_arena {
+        if !in_chunk || !in_arena(first, end) {
             kept += length;
         } else if unsafe { ravana_sys::vm::discard(first, end - first) } {
             discarded += length;
