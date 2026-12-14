@@ -30,11 +30,11 @@ use super::card::{
     Around, DESCRIPTOR, HeapView, Held, LANES, MINUS_ONE, descriptor, table_program, traced_ran,
     traced_timed,
 };
-use super::options::{HostFacts, LowerModes, LowerSwitches};
+use super::options::{AmdForms, HostFacts, LowerModes, LowerSwitches};
 use super::{LowerInput, LowerOutput, lower_program};
 use crate::dxil::op::Operation;
 use crate::dxil::tests::signed;
-use crate::dxil::{Module, Op, Value};
+use crate::dxil::{Cast, Module, Op, Value};
 use crate::emit::binding::{EVENT_BYTES, EVENTS, STEPS_CAPPED, events_slot};
 use crate::emit::console_signature::ConsoleSignatures;
 use crate::encode::{LITERAL, Random, int, mubuf, smem, sop1, sop2, sopp, vgpr, vop1, vop2, vop3};
@@ -540,14 +540,29 @@ fn leaves(module: &Module, value: Value) -> Vec<i64> {
 /// each by its code, with the integer constants each argument past the code
 /// may hold, [`leaves`].
 pub(super) fn operations(shape: &Shape, way: Way) -> Vec<(u32, Vec<Vec<i64>>)> {
+    operations_with(shape, way, HostFacts::default(), AmdForms::ALL)
+}
+
+/// The DXIL operations `shape`'s program lowered `way` for a host of
+/// `host`, the AMD forms as `amd` keeps them, untidied, calls, as
+/// [`operations`] gives them.
+fn operations_with(
+    shape: &Shape,
+    way: Way,
+    host: HostFacts,
+    amd: AmdForms,
+) -> Vec<(u32, Vec<Vec<i64>>)> {
     let (native, marks) = walk_program(shape);
     let prepared = walked_form(&native, marks, shape, way.stepped());
     let input = LowerInput {
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
-        host: HostFacts::default(),
-        switches: switches_of(way),
+        host,
+        switches: LowerSwitches {
+            amd,
+            ..switches_of(way)
+        },
         modes: LowerModes::default(),
         program: KEY,
     };
@@ -1367,5 +1382,94 @@ fn stepped_walks_timed() {
                 times[0].as_secs_f64() * 1000.0
             );
         }
+    }
+}
+
+/// The constant flags each query `shape`'s program lowered `way` for a
+/// host of `host`, its AMD forms as `amd` keeps them, makes, in order.
+fn query_flags_of(shape: &Shape, way: Way, host: HostFacts, amd: AmdForms) -> Vec<i64> {
+    operations_with(shape, way, host, amd)
+        .into_iter()
+        .filter(|(code, _)| *code == Operation::AllocateRayQuery as u32)
+        .map(
+            |(_, arguments)| match arguments.first().map(Vec::as_slice) {
+                Some(&[flags]) => flags,
+                _ => panic!("a query made with flags that are no constant"),
+            },
+        )
+        .collect()
+}
+
+/// On an AMD card every query skips procedural primitives, which the
+/// host's structures never hold, its other flags those the walk gives;
+/// with `RAVANA_AMD_TRIANGLE_QUERIES=0`, and on any other card, each keeps
+/// the walk's flags as they are.
+#[test]
+fn amd_queries_skip_procedural_primitives() {
+    let amd = HostFacts {
+        amd: true,
+        ..HostFacts::default()
+    };
+    let without = AmdForms::ALL.without(AmdForms::TRIANGLE_QUERIES);
+    for shape in [recorded(), facing()] {
+        for way in [Way::Stepped, Way::Candidates, Way::Opaque] {
+            let plain = query_flags_of(&shape, way, HostFacts::default(), AmdForms::ALL);
+            let skipping = query_flags_of(&shape, way, amd, AmdForms::ALL);
+            let kept = query_flags_of(&shape, way, amd, without);
+            assert!(!plain.is_empty(), "{way:?}");
+            assert_eq!(
+                skipping,
+                plain.iter().map(|flags| flags | 0x200).collect::<Vec<_>>(),
+                "{way:?}"
+            );
+            assert_eq!(kept, plain, "{way:?}");
+        }
+    }
+}
+
+/// A ray's start below 0, -0 and minus infinity among them, is +0; a NaN
+/// start, of either sign, stays the same NaN, so the ray stays invalid; any
+/// other start is itself.
+#[test]
+fn negative_ray_starts_are_zero() {
+    let shape = recorded();
+    let (native, marks) = walk_program(&shape);
+    let prepared = walked_form(&native, marks, &shape, true);
+    let input = LowerInput {
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: HostFacts {
+            amd: true,
+            ..HostFacts::default()
+        },
+        switches: switches_of(Way::Stepped),
+        modes: LowerModes::default(),
+        program: KEY,
+    };
+    let missing = BTreeMap::new();
+    let mut attempt = Attempt::new(&input, &missing, false).unwrap();
+    let nan = 0x7FC0_0000_u32;
+    for (given, started) in [
+        ((-1.0_f32).to_bits(), 0),
+        ((-0.0_f32).to_bits(), 0),
+        (f32::NEG_INFINITY.to_bits(), 0),
+        (0, 0),
+        (2.5_f32.to_bits(), 2.5_f32.to_bits()),
+        (f32::INFINITY.to_bits(), f32::INFINITY.to_bits()),
+        (nan, nan),
+        (nan | 1 << 31, nan | 1 << 31),
+    ] {
+        let value = attempt.out.module.f32(given);
+        let made = attempt.started(value);
+        let int = attempt.out.types.int;
+        let entry = attempt.out.entry;
+        let bits = attempt.out.module.cast(entry, Cast::Bitcast, made, int);
+        let bits = attempt.out.module.int_value(bits).unwrap();
+        assert_eq!(
+            u32::try_from(bits & 0xFFFF_FFFF).unwrap(),
+            started,
+            "{given:#x}"
+        );
     }
 }

@@ -20,7 +20,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use ravana_core::switches::Text;
@@ -86,6 +86,53 @@ const NO_POSITION_ROW: &str = "a quad-mask variant whose first stage writes no p
 
 /// Depth bounds tests dropped so far.
 static DEPTH_BOUNDS_DROPPED: AtomicU32 = AtomicU32::new(0);
+
+/// The pipelines the device made this run, in the order of [`Tally`]'s
+/// fields: compute pipelines whose program asks its waves to have 64 lanes,
+/// 32 lanes or nothing, and graphics pipelines; then those it refused.
+static TALLIED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The pipelines the device made and refused this run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Tally {
+    /// Compute pipelines whose program asks for waves of 64 lanes.
+    pub(crate) wave64: u64,
+    /// Compute pipelines whose program asks for waves of 32 lanes.
+    pub(crate) wave32: u64,
+    /// Compute pipelines whose program leaves the waves' lanes to the
+    /// driver.
+    pub(crate) wave_any: u64,
+    /// Graphics pipelines, whose programs never ask.
+    pub(crate) graphics: u64,
+    /// Pipelines the device refused.
+    pub(crate) refused: u64,
+}
+
+/// Where a pipeline of `shape` whose first program asks its waves to have
+/// `wave_size` lanes is counted among [`TALLIED`], refused when `refused`.
+const fn tally_place(shape: Shape, wave_size: Option<u32>, refused: bool) -> usize {
+    match (refused, shape, wave_size) {
+        (true, ..) => 4,
+        (false, Shape::Compute, Some(64)) => 0,
+        (false, Shape::Compute, Some(32)) => 1,
+        (false, Shape::Compute, _) => 2,
+        (false, Shape::Mesh | Shape::Vertex, _) => 3,
+    }
+}
+
+/// What the device made and refused this run, as [`TALLIED`] counts it.
+pub(crate) fn tally() -> Tally {
+    let [wave64, wave32, wave_any, graphics, refused] = TALLIED
+        .each_ref()
+        .map(|count| count.load(Ordering::Relaxed));
+    Tally {
+        wave64,
+        wave32,
+        wave_any,
+        graphics,
+        refused,
+    }
+}
 
 /// The refusals said once, by reason.
 static SAID: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -325,12 +372,13 @@ pub fn make(record: &Record) -> Made {
         stages: stages_of(record, first, pixel)?,
         state,
     };
-    assemble(&assembly, host.device(), host.depth_bounds(), library())
-        .map(Arc::new)
-        .map_err(|(error, reason)| {
-            tracing::warn!(target: "pipelines", %error, shaders = shaders(record), "{reason}: its draws are dropped");
-            Arc::from(reason)
-        })
+    let assembled = assemble(&assembly, host.device(), host.depth_bounds(), library());
+    let wave_size = assembly.stages[0].1.program.finished.wave_size;
+    TALLIED[tally_place(shape, wave_size, assembled.is_err())].fetch_add(1, Ordering::Relaxed);
+    assembled.map(Arc::new).map_err(|(error, reason)| {
+        tracing::warn!(target: "pipelines", %error, shaders = shaders(record), "{reason}: its draws are dropped");
+        Arc::from(reason)
+    })
 }
 
 /// The stages `record` is made of, its first stage `first` and its pixel
@@ -995,7 +1043,7 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::{D3D12_BLEND_DESC, D3D12_BLEND_SRC_ALPHA};
     use windows::core::BOOL;
 
-    use super::{adjusted_blend, around_library, inputs, named_root, shape, state_of};
+    use super::{adjusted_blend, around_library, inputs, named_root, shape, state_of, tally_place};
     use crate::pipeline::intern;
     use crate::pipeline::record::Record;
     use crate::pipeline::state::{GraphicsState, InputElement};
@@ -1023,6 +1071,21 @@ mod tests {
     /// The offsets of the inputs of `state`.
     fn offsets(state: &GraphicsState) -> Vec<u32> {
         inputs(state).iter().map(|input| input.offset).collect()
+    }
+
+    /// A made compute pipeline counts by the lanes its program asks for, 64,
+    /// 32 or none, a made graphics pipeline as graphics whatever it asks,
+    /// and any refused pipeline as refused.
+    #[test]
+    fn pipelines_are_tallied() {
+        use super::Shape::{Compute, Mesh, Vertex};
+        assert_eq!(tally_place(Compute, Some(64), false), 0);
+        assert_eq!(tally_place(Compute, Some(32), false), 1);
+        assert_eq!(tally_place(Compute, None, false), 2);
+        assert_eq!(tally_place(Mesh, None, false), 3);
+        assert_eq!(tally_place(Vertex, Some(64), false), 3);
+        assert_eq!(tally_place(Compute, Some(64), true), 4);
+        assert_eq!(tally_place(Vertex, None, true), 4);
     }
 
     /// Spec 09 case 13: appended elements start at the running end rounded

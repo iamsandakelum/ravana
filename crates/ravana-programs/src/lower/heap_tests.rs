@@ -31,7 +31,7 @@ use super::reads::{IndexSource, PickedIndex, TableRead, ViewNeed, collected};
 use super::word_views::word_view;
 use crate::emit::binding::{HostWord, LISTS_SLOT, TABLE_CBVS, WordKind};
 use crate::emit::switches::lower_switches;
-use crate::encode::{LITERAL, int, mubuf, smem, smem_offset, sop1, sop2, vgpr, vop1, vop2};
+use crate::encode::{LITERAL, int, mubuf, smem, smem_offset, sop1, sop2, sopp, vgpr, vop1, vop2};
 use crate::native::ResourceKind;
 
 /// The heap slot the table starts at.
@@ -1602,4 +1602,168 @@ fn entries_also_read_through_a_format_are_read_as_views() {
     );
     assert_eq!(output.listed, [] as [(u8, u32); 0]);
     assert_eq!(output.finished.container, plain.finished.container);
+}
+
+/// The switches with the AMD form `name` left out, as its switch at `0`
+/// leaves it.
+fn without(name: &'static str) -> LowerSwitches {
+    lower_switches(|asked| (asked == name).then(|| String::from("0")))
+}
+
+/// Under the compatibility layer, an AMD card's compute program that
+/// writes memory, meets its group at a barrier and reads through a view
+/// for writing it never writes through is stored through that view once,
+/// past its last element: its translation differs from the one for AMD's
+/// own driver, which `RAVANA_AMD_WRITTEN_VIEWS=0` keeps under the layer
+/// too, and another card's under the layer is its plain one. Both AMD
+/// forms read what the view holds on WARP and the card, the store past
+/// the end changing nothing.
+#[test]
+fn coherent_views_only_read_are_written_too() {
+    let dwords: Vec<u32> = (0..64).map(|dword| 0xD000_0000 | dword).collect();
+    let written = vec![0; 64];
+    let views = [
+        HeapView {
+            slot: TABLE,
+            writable: true,
+            held: Held::Buffer(BufferView::Raw, &dwords),
+        },
+        HeapView {
+            slot: TABLE + 1,
+            writable: true,
+            held: Held::Buffer(BufferView::Raw, &written),
+        },
+    ];
+    let entries = [(ResourceKind::Uav, 0, 0), (ResourceKind::Uav, 8, 0)];
+    let body = [
+        loaded(2),
+        at_byte("buffer_store_dword", LOADED, None, 1, 0).to_vec(),
+        vec![sopp("s_barrier", 0)],
+        at_byte("buffer_load_dword", STORED, None, 0, 8).to_vec(),
+        (STORED + 1..STORED + 4)
+            .map(|register| vop1("v_mov_b32", register, int(0)))
+            .collect(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = table_program(&words, &entries, false);
+    let lowered = |amd: bool, layered: bool, switches: LowerSwitches| {
+        let facts = HostFacts {
+            amd,
+            layered,
+            ..HostFacts::default()
+        };
+        validated_with(&native, facts, switches)
+    };
+    let layer = lowered(true, true, LowerSwitches::default());
+    let own = lowered(true, false, LowerSwitches::default());
+    let off = lowered(true, true, without("RAVANA_AMD_WRITTEN_VIEWS"));
+    let other = lowered(false, true, LowerSwitches::default());
+    let plain = lowered(false, false, LowerSwitches::default());
+    assert_ne!(layer.finished.container, own.finished.container);
+    assert_eq!(off.finished.container, own.finished.container);
+    assert_eq!(other.finished.container, plain.finished.container);
+    let lanes = lanes();
+    for mut gpu in gpus() {
+        for output in [&layer, &own] {
+            let ran = lanes_ran_in_heap(&mut gpu, output, &USER_DATA, (&lanes, 1), &views);
+            for got in ran {
+                assert_eq!(got.as_slice(), [dwords[2], 0, 0, 0].as_slice());
+            }
+        }
+    }
+}
+
+/// On an AMD card a raw load by index through a descriptor picked from the
+/// heap reads the view of nothing where the host's stride table gives its
+/// slot 0, as for a texture's slot: zeros. Where the word gives a stride,
+/// or marks a constant buffer's slot with no stride, the slot is read as
+/// it is. Other cards, and `RAVANA_AMD_BUFFER_SLOTS=0`, keep the plain
+/// form, and a view a table holds is read as it is on every card.
+#[test]
+fn buffers_are_read_only_from_buffer_slots() {
+    let raw: Vec<u32> = (0..256).map(|dword| 0xC000_0000 | dword).collect();
+    let null_slot = 63;
+    let views = [
+        HeapView {
+            slot: 5,
+            writable: false,
+            held: Held::Buffer(BufferView::Raw, &raw),
+        },
+        HeapView {
+            slot: null_slot,
+            writable: false,
+            held: Held::Nothing,
+        },
+    ];
+    let body = [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        smem_offset("s_load_dwordx4", LOADED_DESCRIPTORS, ADDRESS, 0, 1).to_vec(),
+        vec![vop1("v_mov_b32", INDEX, vgpr(LOADED + 1))],
+        indexed("buffer_load_dwordx4", STORED, INDEX, 0).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = table_program(&words, &[], true);
+    let lowered = |amd: bool, switches: LowerSwitches| {
+        let facts = HostFacts {
+            null_slot,
+            amd,
+            ..HostFacts::default()
+        };
+        validated_with(&native, facts, switches)
+    };
+    let amd = lowered(true, LowerSwitches::default());
+    let own = lowered(true, without("RAVANA_AMD_BUFFER_SLOTS"));
+    let other = lowered(false, LowerSwitches::default());
+    assert_ne!(amd.finished.container, own.finished.container);
+    assert_ne!(amd.finished.container, other.finished.container);
+    let held = [
+        loaded(1),
+        at_byte("buffer_load_dword", STORED, None, 0, 8).to_vec(),
+    ]
+    .concat();
+    let held = table_program(
+        &lane_program(&held, &[STORED], None),
+        &[(ResourceKind::Srv, 0, 0)],
+        false,
+    );
+    let tabled = |switches: LowerSwitches| {
+        let facts = HostFacts {
+            null_slot,
+            amd: true,
+            ..HostFacts::default()
+        };
+        validated_with(&held, facts, switches).finished.container
+    };
+    assert_eq!(
+        tabled(LowerSwitches::default()),
+        tabled(without("RAVANA_AMD_BUFFER_SLOTS"))
+    );
+    let lanes = lanes();
+    for mut gpu in gpus() {
+        for (word, read) in [(16, true), (1 << 30, true), (0, false)] {
+            let mut strides = vec![0; 64];
+            strides[5] = word;
+            let ran = lanes_ran_with_strides(
+                &mut gpu,
+                &amd,
+                &[0, 5 * 32],
+                (&lanes, 1),
+                (&views, &strides),
+            );
+            for (got, &[_, lane, _, _]) in ran.iter().zip(&lanes) {
+                let first = (lane * (word & ((1 << 30) - 1)) / 4) as usize;
+                let expected = if read {
+                    raw[first..first + 4].to_vec()
+                } else {
+                    vec![0; 4]
+                };
+                assert_eq!(got, &expected, "word {word:#x} lane {lane}");
+            }
+        }
+    }
 }

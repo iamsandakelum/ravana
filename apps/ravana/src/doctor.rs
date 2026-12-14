@@ -11,7 +11,7 @@ use ravana_core::graphics::RtxSeries;
 use ravana_core::monitor::Monitor;
 use ravana_core::panel::{self, Mark, Piece, Tone};
 use ravana_core::sheet::{Row, Sheet};
-use ravana_d3d::probe::{self, Adapter, Capabilities, Vendor};
+use ravana_d3d::probe::{self, Adapter, Capabilities, Chip, Vendor};
 use ravana_formats::bcpack::{TABLES_FILE, TABLES_SHA256};
 use ravana_sys::cpu::{self, CoreLayout, Extension};
 use ravana_sys::layer::Facts as LayerFacts;
@@ -706,11 +706,7 @@ fn graphics_rows(
             }
             _ => Row::status(Mark::Done, "card", card_text(card)),
         },
-        Some((card, _)) if card.vendor == Vendor::Amd => {
-            let mut text = card_text(card);
-            text.push(plain(": AMD cards are in testing, RX 6000 or newer"));
-            Row::status(Mark::Warning, "card", text)
-        }
+        Some((card, _)) if card.vendor == Vendor::Amd => amd_card_row(card),
         Some((card, _)) => {
             let mut text = card_text(card);
             text.push(plain(": only NVIDIA cards are tested so far"));
@@ -738,6 +734,26 @@ fn graphics_rows(
     let frames = chosen.is_some_and(|(card, _)| RtxSeries::of_name(&card.name).makes_frames());
     rows.push(scheduling_row(scheduling, frames));
     rows
+}
+
+/// The card row of an AMD card, its chip and RDNA generation named where
+/// its device id or name tells them: one in testing, or failed for an RDNA
+/// 1 card, which has no mesh shaders.
+fn amd_card_row(card: &Adapter) -> Row {
+    let chip = Chip::of(card.device_id, &card.name);
+    let mut text = card_text(card);
+    text.extend([
+        dot(),
+        plain(chip.map_or_else(|| String::from("chip unknown"), |chip| chip.to_string())),
+    ]);
+    if chip.is_some_and(|chip| chip.rdna < 2) {
+        text.push(plain(
+            ": RDNA 1 has no mesh shaders, which the world is drawn with: RX 6000 or newer",
+        ));
+        return Row::status(Mark::Failed, "card", text);
+    }
+    text.push(plain(": AMD cards are in testing, RX 6000 or newer"));
+    Row::status(Mark::Warning, "card", text)
 }
 
 /// The scheduling row: Windows' hardware-accelerated GPU scheduling, as
@@ -1687,29 +1703,50 @@ pub(crate) mod tests {
         );
     }
 
-    /// An AMD card is told as one in testing, RX 6000 or newer, and its
-    /// waves of 32 to 64 lanes run programs written for 64 lanes whole.
+    /// An AMD card is told as one in testing, RX 6000 or newer, with its
+    /// chip and RDNA generation by its device id, or by its name where a
+    /// Vulkan driver names the chip, or as unknown; its waves of 32 to 64
+    /// lanes run programs written for 64 lanes whole. An RDNA 1 card, with
+    /// no mesh shaders, fails.
     #[test]
     fn tells_an_amd_card_in_testing() {
-        let mut facts = fixture();
-        if let Ok(cards) = facts.cards.as_mut() {
-            cards[0].name = String::from("AMD Radeon RX 7900 XTX");
-            cards[0].vendor = Vendor::Amd;
-            cards[0].driver = Some(DriverVersion([32, 0, 21_045, 29_003]));
-            if let Some(capabilities) = cards[0].capabilities.as_mut() {
-                (capabilities.wave_lanes_min, capabilities.wave_lanes_max) = (32, 64);
+        let amd = |name: &str, device_id: u32| {
+            let mut facts = fixture();
+            if let Ok(cards) = facts.cards.as_mut() {
+                cards[0].name = String::from(name);
+                cards[0].vendor = Vendor::Amd;
+                cards[0].device_id = device_id;
+                cards[0].driver = Some(DriverVersion([32, 0, 21_045, 29_003]));
+                if let Some(capabilities) = cards[0].capabilities.as_mut() {
+                    (capabilities.wave_lanes_min, capabilities.wave_lanes_max) = (32, 64);
+                }
             }
-        }
+            facts
+        };
+        let facts = amd("AMD Radeon RX 7900 XTX", 0x744C);
         let (mark, text) = row(&facts, "card").unwrap();
         assert_eq!(mark, Mark::Warning);
         assert!(
-            text.ends_with(": AMD cards are in testing, RX 6000 or newer"),
+            text.ends_with(" · RDNA 3, Navi 31: AMD cards are in testing, RX 6000 or newer"),
             "{text}"
         );
         let (_, waves) = row(&facts, "waves").unwrap();
         assert_eq!(
             waves,
             "32 to 64 lanes · programs written for 64 lanes run whole"
+        );
+        let (_, named) = row(&amd("AMD Radeon RX 6600 XT (ABCD NAVI23)", 0), "card").unwrap();
+        assert!(named.contains(" · RDNA 2, Navi 23: "), "{named}");
+        let (mark, unknown) = row(&amd("AMD Radeon Graphics", 0x15BF), "card").unwrap();
+        assert_eq!(mark, Mark::Warning);
+        assert!(unknown.contains(" · chip unknown: "), "{unknown}");
+        let (mark, old) = row(&amd("AMD Radeon RX 5700 XT", 0x731F), "card").unwrap();
+        assert_eq!(mark, Mark::Failed);
+        assert!(
+            old.ends_with(
+                " · RDNA 1, Navi 10: RDNA 1 has no mesh shaders, which the world is drawn with: RX 6000 or newer"
+            ),
+            "{old}"
         );
     }
 

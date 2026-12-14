@@ -692,7 +692,7 @@ impl<'a> Attempt<'a> {
     /// as the element at `index` of the typed buffer `handle`, every
     /// channel in the write mask as a typed store needs, in the current
     /// block.
-    fn store_typed(
+    pub(super) fn store_typed(
         &mut self,
         handle: dxil::Value,
         index: dxil::Value,

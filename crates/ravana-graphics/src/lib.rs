@@ -34,6 +34,7 @@ pub mod pacing;
 pub mod phase;
 pub mod pipeline;
 pub mod queue;
+mod radeon;
 pub mod rays;
 pub mod reflex;
 pub mod removal;

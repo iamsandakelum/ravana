@@ -61,6 +61,17 @@ pub(crate) fn tell_rdna() {
     RDNA_CARD.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether translations are told that the card runs under the
+/// compatibility layer that runs Windows programs on Linux, as `--layer`
+/// asks.
+static LAYERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has every later translation told that the card runs under the
+/// compatibility layer, as a game run there tells it.
+pub(crate) fn tell_layer() {
+    LAYERED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The null slot of a view heap on a card that caps its heaps at a million
 /// views, as NVIDIA's do.
 const CAPPED_NULL: u32 = 999_999;
@@ -399,7 +410,8 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 /// its float forms, waves of 32 lanes and graphics stages that read their
 /// user data at rows the driver cannot know unless `RAVANA_USER_ZERO` is
 /// `0`, or with `--rdna` an AMD RDNA
-/// card's float forms and waves of up to 64 lanes, with `--capped` its view heap's
+/// card's float forms and waves of up to 64 lanes, with `--layer` under the
+/// compatibility layer, with `--capped` its view heap's
 /// null slot and the title slots it keeps as a game run's are, with
 /// `--reports` besides the first title slot whose reads are reported and
 /// with `--events` that programs report their events, tables read through
@@ -427,6 +439,7 @@ pub(crate) fn card_options() -> Options {
             widest_wave,
             amd,
             nvidia: !amd,
+            layered: LAYERED.load(std::sync::atomic::Ordering::Relaxed),
             null_slot: if capped { CAPPED_NULL } else { 0 },
             title_slots: if capped {
                 ravana_programs::emit::binding::title_slots(CAPPED_NULL, None)

@@ -60,8 +60,8 @@ use super::trail::{self, Note, What};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc::{
-    PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, make_slot_staged,
-    readied_by_list, rebuild_slot, stride_word, view_address,
+    PcHeap, constant_view, constants_marked, heaps_bound, make_slot_at, make_slot_kept,
+    make_slot_staged, readied_by_list, rebuild_slot, slot_word, view_address,
 };
 use crate::descriptor::pc::{Rests, memory_span, readable_decoded, readable_kept, readable_staged};
 use crate::descriptor::record::{self, VIEW_TAG};
@@ -559,7 +559,10 @@ impl CardHeaps<'_> {
             .map(|description| &raw const *description);
         let device = self.host.device();
         unsafe { device.CreateConstantBufferView(described, pc.cpu(pc_slot)) };
-        let stride = stride_word(Some(&TitleView::Constant { address, size }));
+        let stride = slot_word(
+            Some(&TitleView::Constant { address, size }),
+            constants_marked(),
+        );
         pc.set_stride(pc_slot, stride);
         pc.note_null(
             pc_slot,
@@ -1286,7 +1289,10 @@ impl CardHeaps<'_> {
             return None;
         };
         let device = self.host.device();
-        let stride = stride_word(Some(&TitleView::Constant { address, size }));
+        let stride = slot_word(
+            Some(&TitleView::Constant { address, size }),
+            constants_marked(),
+        );
         let slot = region.take(
             key,
             (&mut self.list.live, frame, answers, gpu),

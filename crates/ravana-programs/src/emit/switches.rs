@@ -12,7 +12,7 @@ use crate::lift::{SeeThrough, Steps};
 use crate::lower::options::{AmdForms, LowerSwitches, NodeTests};
 
 /// The AMD card's forms by the switch that leaves each out with `0`.
-const AMD_SWITCHES: [(AmdForms, &str); 7] = [
+const AMD_SWITCHES: [(AmdForms, &str); 11] = [
     (AmdForms::SIZE_HANDLES, "RAVANA_AMD_SIZE_HANDLES"),
     (AmdForms::HEAP_FIRST_LANE, "RAVANA_AMD_HEAP_FIRST_LANE"),
     (AmdForms::COHERENT_VIEWS, "RAVANA_AMD_COHERENT_VIEWS"),
@@ -20,6 +20,10 @@ const AMD_SWITCHES: [(AmdForms, &str); 7] = [
     (AmdForms::BVH_FENCES, "RAVANA_AMD_BVH_FENCES"),
     (AmdForms::JOIN_EDGES, "RAVANA_AMD_JOIN_EDGES"),
     (AmdForms::HALF_WAVES, "RAVANA_AMD_HALF_WAVES"),
+    (AmdForms::WRITTEN_VIEWS, "RAVANA_AMD_WRITTEN_VIEWS"),
+    (AmdForms::BUFFER_SLOTS, "RAVANA_AMD_BUFFER_SLOTS"),
+    (AmdForms::RAY_START, "RAVANA_AMD_RAY_START"),
+    (AmdForms::TRIANGLE_QUERIES, "RAVANA_AMD_TRIANGLE_QUERIES"),
 ];
 
 /// The float forms an NVIDIA host takes by default, and the bits that

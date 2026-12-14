@@ -33,6 +33,7 @@ pub mod pieces;
 pub mod readbacks;
 pub mod sender;
 pub mod shelf;
+mod small;
 pub mod span;
 pub mod spill;
 pub mod streamed;

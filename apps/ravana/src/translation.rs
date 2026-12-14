@@ -197,6 +197,7 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
             && raw_twins == 0,
         amd,
         nvidia,
+        layered: ravana_sys::layer::layered(),
         events: SHADER_EVENTS.on(),
         bounded_offsets: ravana_sys::layer::layered()
             && nvidia

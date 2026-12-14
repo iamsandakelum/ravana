@@ -27,15 +27,18 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG3_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
     DXGI_ERROR_NOT_FOUND, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter4, IDXGIDevice, IDXGIFactory6, IDXGIOutput,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter, IDXGIAdapter4, IDXGIDevice, IDXGIFactory6,
+    IDXGIOutput,
 };
 use windows::core::Interface;
 
 use crate::{D3dError, D3dResult};
 
 mod monitors;
+mod radeon;
 
 pub use monitors::monitors;
+pub use radeon::{Chip, Driver};
 
 /// A graphics vendor, identified by its PCI vendor id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,6 +489,12 @@ fn luid_number(luid: windows::Win32::Foundation::LUID) -> u64 {
 
 /// The user-mode driver version DXGI reports for `adapter`.
 fn driver_version(adapter: &IDXGIAdapter4) -> Option<DriverVersion> {
+    driver_of(adapter)
+}
+
+/// The user-mode driver version DXGI reports for `adapter`, if it reports
+/// one.
+pub fn driver_of(adapter: &IDXGIAdapter) -> Option<DriverVersion> {
     unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
         .ok()
         .map(DriverVersion::from_packed)
