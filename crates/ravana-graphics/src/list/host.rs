@@ -135,12 +135,12 @@ static IDLE_LOW: AtomicU64 = AtomicU64::new(u64::MAX);
 /// before the first.
 static TRIM_BEGAN: AtomicU64 = AtomicU64::new(0);
 
-/// The window over which lists no submission took are found, in
-/// milliseconds.
-const TRIM_WINDOW_MS: u64 = 10_000;
-
-/// The lists the pool keeps whatever its trim finds.
-const TRIM_FLOOR: usize = 32;
+/// The lists the pool keeps whatever its trim finds, and the window over
+/// which lists no submission took are found, in milliseconds: 32 and ten
+/// seconds, or 16 and five with 16 GiB of memory or less.
+fn trim_rule() -> (usize, u64) {
+    ravana_sys::memory::tiered().list_trim
+}
 
 /// Lists let go by the pool's trim since the start.
 static TRIMMED: AtomicU64 = AtomicU64::new(0);
@@ -167,10 +167,10 @@ pub fn lists_made() -> u64 {
 /// The lists of the pool to let go at the end of a window in which it held
 /// `low` lists at its fewest and holds `now`: those no submission took the
 /// whole window, the oldest, as many as it never went below, keeping
-/// `TRIM_FLOOR`.
-pub const fn surplus(low: usize, now: usize) -> usize {
+/// `floor`.
+pub const fn surplus(low: usize, now: usize, floor: usize) -> usize {
     let spare = if low < now { low } else { now };
-    spare.saturating_sub(TRIM_FLOOR)
+    spare.saturating_sub(floor)
 }
 
 /// Whether the pool's trim lets lists go: while the PC is `short` of
@@ -179,21 +179,23 @@ pub const fn trims(short: bool, always: bool) -> bool {
     short || always
 }
 
-/// Once every ten seconds at `now`, whether or not the PC is `short` of
-/// memory, or with `RAVANA_LIST_TRIM=0` only while it is: lets go of the
-/// pool's lists no submission took in that time, the least recently used,
-/// keeping 32, as each list's allocator keeps the memory of the largest
-/// list it ever recorded until it goes, and the pool held 176 to 333 lists
-/// through a city drive with none let go; dropped on the releasing thread.
-/// The lists in the pool have run and were reset, so nothing the card runs
-/// names them. The lists let go.
+/// Once every ten seconds at `now`, five with 16 GiB of memory or less,
+/// whether or not the PC is `short` of memory, or with
+/// `RAVANA_LIST_TRIM=0` only while it is: lets go of the pool's lists no
+/// submission took in that time, the least recently used, keeping 32, or
+/// 16 with 16 GiB of memory or less, as each list's allocator keeps the
+/// memory of the largest list it ever recorded until it goes, and the pool
+/// held 176 to 333 lists through a city drive with none let go; dropped on
+/// the releasing thread. The lists in the pool have run and were reset, so
+/// nothing the card runs names them. The lists let go.
 pub fn trim_pool(short: bool, now: u64) -> usize {
+    let (floor, window) = trim_rule();
     let began = TRIM_BEGAN.load(Ordering::Relaxed);
     if began == 0 {
         TRIM_BEGAN.store(now.max(1), Ordering::Relaxed);
         return 0;
     }
-    if now < began.saturating_add(TRIM_WINDOW_MS) {
+    if now < began.saturating_add(window) {
         return 0;
     }
     TRIM_BEGAN.store(now.max(1), Ordering::Relaxed);
@@ -205,7 +207,7 @@ pub fn trim_pool(short: bool, now: u64) -> usize {
     if !trims(short, LIST_TRIM.on()) {
         return 0;
     }
-    let gone: Vec<HostList> = idle.drain(..surplus(low, held)).collect();
+    let gone: Vec<HostList> = idle.drain(..surplus(low, held, floor)).collect();
     drop(idle);
     let count = gone.len();
     if count > 0 {

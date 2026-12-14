@@ -177,9 +177,6 @@ const AFTER_EVERY_LIST: u8 = 2;
 /// The words at which a list's chunk goes to the threads.
 const CHUNK_WORDS: usize = 1024;
 
-/// The chunks kept for use again at most.
-const SPARE_CHUNKS: usize = 256;
-
 /// The words a chunk kept for use again may hold room for at most.
 const SPARE_WORDS: usize = 16 * CHUNK_WORDS;
 
@@ -530,12 +527,13 @@ fn spare() -> Chunk {
     locked(&SPARE).pop().unwrap_or_default()
 }
 
-/// Keeps `chunk`, emptied, for use again, while few are kept and its room
-/// is not out of the ordinary.
+/// Keeps `chunk`, emptied, for use again, while few are kept, 256 at most
+/// or 64 with 16 GiB of memory or less, and its room is not out of the
+/// ordinary.
 fn give_spare(chunk: Chunk) {
     if chunk.is_empty() && chunk.words.capacity() <= SPARE_WORDS {
         let mut spare = locked(&SPARE);
-        if spare.len() < SPARE_CHUNKS {
+        if spare.len() < ravana_sys::memory::tiered().thin_spare_chunks {
             spare.push(chunk);
         }
     }
