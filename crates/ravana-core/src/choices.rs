@@ -178,7 +178,7 @@ impl Setting {
                 "DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler is the one the console uses."
             }
             Self::DlssModel => {
-                "The model DLSS rebuilds the picture with. M, the sharpest, is cheap on RTX 40 and 50 cards; auto keeps DLSS's own on RTX 20 and 30, where M costs more."
+                "The model DLSS rebuilds the picture with; each says what it suits. Auto picks M on RTX 40 and 50 cards and DLSS's own on RTX 20 and 30, where M costs more."
             }
             Self::Sharpening => {
                 "NVIDIA Image Scaling sharpens DLSS's picture; higher brings out more detail. Auto leaves it unsharpened, like the console's upscaler."
@@ -976,8 +976,8 @@ fn model_choices() -> Vec<Option<DlssModel>> {
 
 /// How DLSS's model reads with `config` against `context`: auto, with the
 /// model it comes to and why, M on an RTX 40 or 50 and DLSS's own on any
-/// other card; a model set as itself, M on an RTX 20 or 30 saying what it
-/// costs there.
+/// other card; a model set as itself, with what kind of model it is and
+/// what it suits, M on an RTX 20 or 30 saying first what it costs there.
 fn model_shown(config: &Config, context: Context<'_>) -> Shown {
     match config.graphics.dlss_preset {
         None => {
@@ -990,9 +990,33 @@ fn model_shown(config: &Config, context: Context<'_>) -> Shown {
             Shown::parts("auto", &[runs, why], runs)
         }
         Some(DlssModel::M) if context.series == RtxSeries::Older => {
-            Shown::parts("M", &["costs more on RTX 20 and 30"], "")
+            Shown::parts("M", &["costs more on RTX 20 and 30", NEWEST], "")
         }
-        Some(model) => Shown::new(model.name(), ""),
+        Some(model) => {
+            let (kind, suits) = model_words(model);
+            let parts: Vec<&str> = [kind, suits]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect();
+            Shown::parts(model.name(), &parts, kind)
+        }
+    }
+}
+
+/// The kind of the newest DLSS models.
+const NEWEST: &str = "newest transformer";
+
+/// What kind of model `model` is and what it suits, as NVIDIA describes
+/// its presets.
+const fn model_words(model: DlssModel) -> (&'static str, &'static str) {
+    match model {
+        DlssModel::Default => ("DLSS picks for each mode", ""),
+        DlssModel::E => ("older CNN model", "steady, with some ghosting"),
+        DlssModel::F => ("older CNN model", "for 4K, Ultra Performance, DLAA"),
+        DlssModel::J => ("transformer", "sharper, less steady than K"),
+        DlssModel::K => ("transformer", "steadier, a little softer than J"),
+        DlssModel::L => (NEWEST, "for 4K, Ultra Performance, DLAA"),
+        DlssModel::M => (NEWEST, "for Performance, Balanced, Quality"),
     }
 }
 
@@ -3809,11 +3833,30 @@ mod tests {
             read(&config, thirty),
             (
                 String::from("M"),
-                String::from("costs more on RTX 20 and 30"),
+                String::from("costs more on RTX 20 and 30 · newest transformer"),
                 String::new()
             )
         );
-        assert_eq!(read(&config, fifty).1, "");
+        assert_eq!(
+            read(&config, fifty).1,
+            "newest transformer · for Performance, Balanced, Quality"
+        );
+        config.graphics.dlss_preset = Some(DlssModel::K);
+        assert_eq!(
+            read(&config, fifty),
+            (
+                String::from("K"),
+                String::from("transformer · steadier, a little softer than J"),
+                String::from("transformer")
+            )
+        );
+        config.graphics.dlss_preset = Some(DlssModel::Default);
+        assert_eq!(read(&config, fifty).1, "DLSS picks for each mode");
+        for model in DlssModel::ALL {
+            config.graphics.dlss_preset = Some(model);
+            assert!(!read(&config, fifty).1.is_empty(), "{model:?}");
+        }
+        config.graphics.dlss_preset = Some(DlssModel::M);
         assert_eq!(step(Setting::DlssModel, &mut config, fifty, false), NONE);
         config.graphics.dlss_preset = Some(DlssModel::Default);
         let changes = step(Setting::DlssModel, &mut config, fifty, true);
