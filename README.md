@@ -93,7 +93,7 @@ You need your own legally obtained copy of the game. Ravana contains no game fil
 | | Minimum | Recommended |
 |---|---|---|
 | **Windows** | Windows 11 64-bit, build 22000 or later | Current updates |
-| **Linux** (in testing) | A 64-bit distribution with a compatibility layer that runs Windows programs, such as the one Steam uses for Windows games, and its D3D12-to-Vulkan layer. Linux 6.7 or later, and `vm.max_map_count` of 1048576 or more | Linux 6.14 or later. NVIDIA's own driver, or the open-source AMD driver 26.1 or later |
+| **Linux** (in testing) | A 64-bit distribution with a compatibility layer that runs Windows programs, and its D3D12-to-Vulkan layer. Linux 6.7 or later, and `vm.max_map_count` of 1048576 or more | Linux 6.14 or later. NVIDIA's own driver, or the open-source AMD driver 26.1 or later |
 | **GPU** | Direct3D 12 with shader model 6.6, mesh shaders and resource binding tier 3 | NVIDIA GeForce RTX 40 or 50 series |
 | **VRAM** | 8 GB, with the Series S profile | 10 GB or more for the Series X profile |
 | **GPU driver** | NVIDIA 621.47 or later | Current Game Ready driver |
@@ -247,7 +247,7 @@ Double-clicking `ravana.exe` also opens the [launch screen](#launch-screen). Pre
 
 ### On Linux
 
-Linux is in testing. The same `ravana.exe` runs through a compatibility layer that runs Windows programs, such as the one Steam uses for Windows games. Direct3D 12 runs on that layer's D3D12-to-Vulkan layer. There is no Linux build of `ravana.exe` yet: build it on Windows as [step 1](#1-build-ravanaexe) says, then copy it to the Linux PC.
+Linux is in testing. The same `ravana.exe` runs through a compatibility layer that runs Windows programs. Direct3D 12 runs on that layer's D3D12-to-Vulkan layer. There is no Linux build of `ravana.exe` yet: build it on Windows as [step 1](#1-build-ravanaexe) says, then copy it to the Linux PC.
 
 1. Put `ravana.exe` beside `linux/ravana.sh` from the release's source code, or name it with [`RAVANA_EXE`](FLAGS.md#linux).
 2. Name the command that runs Windows programs, and the game's folder, in the script's settings file. Settings the layer itself needs go in the same file.

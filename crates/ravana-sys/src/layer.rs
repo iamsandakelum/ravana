@@ -85,7 +85,7 @@ const DOS_PATH: Known = Known {
 
 /// The names of the Linux tools that can show in what the layer tells of
 /// itself, each with the words shown in its place: the layer's own, its
-/// build for Steam's, the D3D12-to-Vulkan layer's and the launcher's.
+/// store build's, the D3D12-to-Vulkan layer's and the launcher's.
 const TOOLS: [(Known, &str); 4] = [
     (
         Known {
@@ -99,7 +99,7 @@ const TOOLS: [(Known, &str); 4] = [
             length: 6,
             hash: 0x1c0a_01e6_2020_976d,
         },
-        "steam layer",
+        "store layer",
     ),
     (
         Known {
@@ -383,8 +383,8 @@ const OPEN_AMD_TESTED: Known = Known {
 };
 
 /// The Linux folders the Vulkan loader finds drivers' manifests in: the
-/// system's, the local ones, and the host's as a container of Steam's
-/// runtime shows them.
+/// system's, the local ones, and the host's as a container runtime shows
+/// them.
 const MANIFEST_FOLDERS: [&str; 6] = [
     "/usr/share/vulkan/icd.d",
     "/usr/local/share/vulkan/icd.d",
