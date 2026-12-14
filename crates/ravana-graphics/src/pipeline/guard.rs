@@ -9,8 +9,8 @@
 //! dropped, and starts a worker in the parked one's place. A fifth fault in
 //! a run, or no pipeline made for two minutes after one while pipelines
 //! wait, ends the run plainly, as the parked thread may hold the driver's
-//! locks. Only where the driver's library is loaded, on an AMD card,
-//! unless `RAVANA_AMD_COMPILER_GUARD=0`.
+//! locks. Only where the driver's library is loaded, on an AMD card run by
+//! AMD's own driver, unless `RAVANA_AMD_COMPILER_GUARD=0`.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -81,7 +81,7 @@ thread_local! {
 pub fn place(replace: fn()) -> bool {
     PLACED
         .get_or_init(|| {
-            if !GUARD.on() || !crate::host::amd_card() {
+            if !GUARD.on() || !crate::host::amd_own_driver() {
                 return None;
             }
             let module = ravana_sys::library::loaded(DRIVER)?;

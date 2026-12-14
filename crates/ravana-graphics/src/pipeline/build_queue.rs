@@ -549,10 +549,11 @@ pub const fn amd_held(count: usize, amd: bool) -> usize {
     }
 }
 
-/// Whether the workers are held to [`AMD_MOST`]: on an AMD card whose
-/// worker count no switch sets, unless `RAVANA_AMD_WORKERS=0`.
+/// Whether the workers are held to [`AMD_MOST`]: on an AMD card run by
+/// AMD's own driver whose worker count no switch sets, unless
+/// `RAVANA_AMD_WORKERS=0`.
 fn amd_bound() -> bool {
-    WORKERS.get().is_none() && AMD_WORKERS.on() && crate::host::amd_card()
+    WORKERS.get().is_none() && AMD_WORKERS.on() && crate::host::amd_own_driver()
 }
 
 /// The most slow records made at once by `logical` processors: unlimited

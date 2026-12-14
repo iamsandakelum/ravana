@@ -8,7 +8,8 @@ use std::collections::HashSet;
 
 use super::{
     AMD_DEFAULT, Again, DEFAULT, GLASS_PREPASS, HEAP_RELOCATION, LISTED, MIST, NAME_WINDOW, Named,
-    Rules, WITHOUT_MIST, defaults, fnv1a, listed, listed_reason, name_windows, named_in, names,
+    Rules, WITHOUT_MIST, amd_defaults, defaults, fnv1a, listed, listed_reason, name_windows,
+    named_in, names,
 };
 use crate::pipeline::{Shader, intern};
 
@@ -154,6 +155,26 @@ fn an_amd_card_leaves_out_the_glass_prepass() {
         ..amd
     };
     assert_eq!(every.reason(&[glass], true), None);
+}
+
+/// Where the workarounds for AMD's own driver do not apply, as under the
+/// compatibility layer, an AMD card makes the glass prepass by default;
+/// where they apply it leaves it out.
+#[test]
+fn the_glass_prepass_is_made_without_amds_own_driver() {
+    assert_eq!(amd_defaults(true), &AMD_DEFAULT[..]);
+    assert_eq!(amd_defaults(false), [""; 0]);
+    let glass = std::sync::Arc::new(Shader::new("pixel", GLASS_PREPASS.to_owned(), &[]));
+    let own = rules(&[], (true, true), b"CS_Test_Resolve", b"CS_Test_Rays");
+    let layered = Rules {
+        amd_listed: amd_defaults(false)
+            .iter()
+            .map(|&short| short.to_owned())
+            .collect(),
+        ..own.clone()
+    };
+    assert!(own.reason(std::slice::from_ref(&glass), true).is_some());
+    assert_eq!(layered.reason(&[glass], true), None);
 }
 
 /// The sets and short hashes a run-again list gives: the heap compaction
