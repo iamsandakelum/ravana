@@ -1,0 +1,380 @@
+//! Which of the game's inputs read the right stick now: from the game's
+//! table of sources, the mappings on the stick's two sources that are
+//! live, of inputs the game has on. A minigame's lock, dial or reel, or a
+//! script that turns the camera's look off while an input of its own
+//! reads the stick, wants the stick; the camera then must not take the
+//! mouse.
+
+use ravana_sys::probe;
+use ravana_title::sites::{
+    INPUT_ENABLED, INPUT_FLAGS_AT, INPUT_HASH_AT, INPUT_VALUE_SIZE, MAPPING_INPUT_AT,
+    MAPPING_LIVE_AT, RIGHT_STICK_SOURCES, SOURCE_GROUP_SIZE, SOURCE_RECORD_SIZE, SOURCE_RECORDS_AT,
+};
+
+use super::{Live, address, pointer};
+
+/// The hashes of the names of the minigames' inputs that read the right
+/// stick: locks picked, doors and cars broken into and wired, safes,
+/// reels and stick turns.
+const MINIGAME: [u32; 58] = [
+    0xbd20_44f6,
+    0x1aaa_e62a,
+    0xf525_c202,
+    0x1246_294e,
+    0x74ff_6e36,
+    0x4673_111e,
+    0x156a_1e83,
+    0x3fbc_7327,
+    0x29a1_5842,
+    0x3b5f_fbbf,
+    0x70ca_58f7,
+    0xbe62_6eee,
+    0x3a2a_3a0d,
+    0x328a_1525,
+    0x1555_ec63,
+    0x2707_8fc6,
+    0x8a09_db13,
+    0x648c_8cc1,
+    0x5fde_e1b1,
+    0xd3f0_d40b,
+    0xdad4_75f7,
+    0x52b7_edf0,
+    0x4801_9021,
+    0x726d_559c,
+    0x037a_c5a7,
+    0xb280_9c20,
+    0x4f5d_818e,
+    0x18a0_89ed,
+    0xd14e_8d49,
+    0xeb1e_b4a7,
+    0xb136_57f0,
+    0xe3a8_b753,
+    0x501a_5fa9,
+    0xf018_e9cd,
+    0x44b8_ec6b,
+    0x1d64_1655,
+    0xfeb4_fa26,
+    0x5b38_b6f0,
+    0x2734_34c8,
+    0xcfb8_8c0f,
+    0x8fa2_9715,
+    0xb720_b269,
+    0x4fd4_e558,
+    0x95f2_f193,
+    0x39ce_21f8,
+    0x4b91_c57f,
+    0xd9f7_aa42,
+    0xec39_4ec5,
+    0xc8fc_9e85,
+    0xc10a_564f,
+    0x9d36_c09c,
+    0x6a0b_5a46,
+    0x5313_2d09,
+    0x9d7d_c1dd,
+    0xf24f_0cbc,
+    0xb848_8108,
+    0x8ca2_e22a,
+    0xbba2_a415,
+];
+
+/// The hashes of the names of the inputs that look around with the right
+/// stick: on foot, each way alone, in a vehicle, at its guns, turrets and
+/// under water, and while aiming.
+const LOOK: [u32; 16] = [
+    0xa987_235f,
+    0xd204_7988,
+    0xc065_1d40,
+    0x8ed9_2e16,
+    0x08f8_bc6d,
+    0xa1eb_1353,
+    0x3c38_ce23,
+    0x1859_7a71,
+    0xb6f3_e4fe,
+    0x4825_60ee,
+    0xb716_0a72,
+    0x4525_d09f,
+    0x627c_4619,
+    0x469c_e271,
+    0xea26_7869,
+    0x0972_b621,
+];
+
+/// The bits of the source table's first word that count its groups.
+const GROUP_COUNT_BITS: u32 = 0x0FFF_FFFF;
+
+/// The most groups the source table is read for.
+const MOST_GROUPS: usize = 4096;
+
+/// The records a source group holds.
+const RECORDS: usize = 16;
+
+/// A record's kind byte at or past this: no source.
+const NO_SOURCE: u8 = 0x80;
+
+/// A source record's two lists of mappings: where each keeps its count,
+/// and where its pointer.
+const LISTS: [(usize, usize); 2] = [(0x0C, 0x10), (0x1C, 0x20)];
+
+/// The most mappings one list is read for.
+const MOST_MAPPINGS: usize = 256;
+
+/// The most inputs the input table is taken to hold.
+const MOST_INPUTS: usize = 100_000;
+
+/// The inputs that read the right stick, as live mappings of inputs the
+/// game has on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Readers {
+    /// The first minigame input, by its name's hash.
+    pub minigame: Option<u32>,
+    /// An input that looks around reads it.
+    pub look: bool,
+    /// The first other input, by its name's hash.
+    pub other: Option<u32>,
+}
+
+impl Readers {
+    /// The input the stick is the game's for, by its name's hash, while it
+    /// is the game's for something other than its camera: a minigame's
+    /// input that reads it, or another input that does while none looks
+    /// around.
+    #[must_use]
+    pub(crate) const fn given_to(self) -> Option<u32> {
+        match (self.minigame, self.other) {
+            (Some(hash), _) => Some(hash),
+            (None, Some(hash)) if !self.look => Some(hash),
+            _ => None,
+        }
+    }
+
+    /// Counts the input named by `hash`.
+    fn note(&mut self, hash: u32) {
+        if MINIGAME.contains(&hash) {
+            self.minigame.get_or_insert(hash);
+        } else if LOOK.contains(&hash) {
+            self.look = true;
+        } else {
+            self.other.get_or_insert(hash);
+        }
+    }
+}
+
+impl Live {
+    /// The game's inputs: where their values start, and how many; `None`
+    /// while it has none.
+    fn inputs(&self) -> Option<(usize, usize)> {
+        let values = self.global_pointer(self.sites.input_values)?;
+        let count = usize::try_from(probe::read_u32(
+            self.base + self.sites.input_values.checked_sub(4)?,
+        )?)
+        .ok()?;
+        if values == 0 || count == 0 || count >= MOST_INPUTS {
+            return None;
+        }
+        Some((address(values)?, count))
+    }
+
+    /// The inputs that read the right stick now; `None` when the game's
+    /// tables cannot be read.
+    pub(crate) fn stick_readers(&self) -> Option<Readers> {
+        let inputs = self.inputs()?;
+        let table = self.base + self.sites.input_sources;
+        let groups = usize::try_from(probe::read_u32(table)? & GROUP_COUNT_BITS).ok()?;
+        let first = probe::read_u64(table + 8)?;
+        if groups == 0 || groups >= MOST_GROUPS || !pointer(first, 8) {
+            return None;
+        }
+        let first = address(first)?;
+        let mut readers = Readers::default();
+        for group in 0..groups {
+            let at = first + group * SOURCE_GROUP_SIZE;
+            for record in 0..RECORDS {
+                if probe::read_u8(at + record)? >= NO_SOURCE {
+                    continue;
+                }
+                let record = at + SOURCE_RECORDS_AT + record * SOURCE_RECORD_SIZE;
+                if RIGHT_STICK_SOURCES.contains(&probe::read_u32(record)?) {
+                    note_mappings(record, inputs, &mut readers)?;
+                }
+            }
+        }
+        Some(readers)
+    }
+}
+
+/// The hash of the name of input `input` of the inputs whose values
+/// start at `values`, `count` of them, when the game has it on.
+fn input_on((values, count): (usize, usize), input: usize) -> Option<u32> {
+    if input >= count {
+        return None;
+    }
+    let value = values + input * INPUT_VALUE_SIZE;
+    let on = probe::read_u8(value + INPUT_FLAGS_AT)? & INPUT_ENABLED != 0;
+    on.then(|| probe::read_u32(value + INPUT_HASH_AT)).flatten()
+}
+
+/// Counts in `readers` the inputs, of `inputs`, the live mappings of the
+/// source record at `record` feed.
+fn note_mappings(record: usize, inputs: (usize, usize), readers: &mut Readers) -> Option<()> {
+    for (count_at, list_at) in LISTS {
+        let count = usize::try_from(probe::read_u32(record + count_at)?).ok()?;
+        let list = probe::read_u64(record + list_at)?;
+        if count == 0 || count > MOST_MAPPINGS || !pointer(list, 8) {
+            continue;
+        }
+        let list = address(list)?;
+        for index in 0..count {
+            let mapping = probe::read_u64(list + index * 8)?;
+            if !pointer(mapping, 8) {
+                continue;
+            }
+            let mapping = address(mapping)?;
+            if probe::read_u8(mapping + MAPPING_LIVE_AT)? != 1 {
+                continue;
+            }
+            let input = usize::from(probe::read_u16(mapping + MAPPING_INPUT_AT)?);
+            if let Some(hash) = input_on(inputs, input) {
+                readers.note(hash);
+            }
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LOOK, MINIGAME, Readers};
+    use crate::game::Live;
+    use ravana_title::sites::{
+        INPUT_ENABLED, INPUT_FLAGS_AT, INPUT_HASH_AT, INPUT_VALUE_SIZE, InputSites,
+        MAPPING_INPUT_AT, MAPPING_LIVE_AT, RIGHT_STICK_SOURCES, SOURCE_RECORDS_AT,
+    };
+
+    /// Where the made-up game keeps its input values.
+    const VALUES: usize = 0x1000;
+
+    /// Where the made-up game keeps its mappings, `0x50` bytes each.
+    const MAPPINGS: usize = 0x3800;
+
+    /// The made-up game's inputs 1 to 3: one that looks around, one of a
+    /// minigame, and another.
+    const HASHES: [u32; 4] = [0, LOOK[0], MINIGAME[40], 0x1234_5678];
+
+    /// Writes `bytes` at byte `at` of `memory`.
+    fn put(memory: &mut [u64], at: usize, bytes: &[u8]) {
+        for (offset, byte) in bytes.iter().enumerate() {
+            let word = &mut memory[(at + offset) / 8];
+            let mut le = word.to_le_bytes();
+            le[(at + offset) % 8] = *byte;
+            *word = u64::from_le_bytes(le);
+        }
+    }
+
+    /// The sites of the made-up game.
+    fn sites() -> &'static InputSites {
+        Box::leak(Box::new(InputSites {
+            frontend: 0x10,
+            local_player: 0x18,
+            pauses: [0x20, 0x21, 0x22],
+            extra_pause: 0x28,
+            modal: 0x30,
+            hud: 0x38,
+            hud_state: 0x40,
+            ped_components: [0x48, 0x50, 0x58],
+            registry: 0x60,
+            ped_pools: [0x68, 0x70],
+            engine_clock: 0x78,
+            input_clock: 0x80,
+            input_slots: 0x88,
+            input_values: 0x98,
+            input_owner: 0xA0,
+            input_sources: 0xA8,
+        }))
+    }
+
+    /// The made-up game in `memory`, at `base`: its inputs 1 to 3 on, each
+    /// read by a live mapping on both of the right stick's sources.
+    fn made_up(memory: &mut [u64], base: usize) {
+        let address = |at: usize| u64::try_from(base + at).unwrap().to_le_bytes();
+        let (groups, lists) = (0x2000, 0x3000);
+        put(memory, 0x94, &4_u32.to_le_bytes());
+        put(memory, 0x98, &address(VALUES));
+        put(memory, 0xA8, &1_u32.to_le_bytes());
+        put(memory, 0xB0, &address(groups));
+        for (input, hash) in HASHES.into_iter().enumerate() {
+            let value = VALUES + input * INPUT_VALUE_SIZE;
+            put(memory, value + INPUT_HASH_AT, &hash.to_le_bytes());
+            put(memory, value + INPUT_FLAGS_AT, &[INPUT_ENABLED]);
+        }
+        for record in 2..16 {
+            put(memory, groups + record, &[0x80]);
+        }
+        for (record, source) in RIGHT_STICK_SOURCES.into_iter().enumerate() {
+            let at = groups + SOURCE_RECORDS_AT + record * 0x78;
+            let list = lists + record * 0x20;
+            put(memory, at, &source.to_le_bytes());
+            put(memory, at + 0x0C, &3_u32.to_le_bytes());
+            put(memory, at + 0x10, &address(list));
+            for input in 1..4_u16 {
+                let mapping = MAPPINGS + (record * 4 + usize::from(input)) * 0x50;
+                put(memory, list + usize::from(input - 1) * 8, &address(mapping));
+                put(memory, mapping + MAPPING_INPUT_AT, &input.to_le_bytes());
+                put(memory, mapping + MAPPING_LIVE_AT, &[1]);
+            }
+        }
+    }
+
+    /// Makes input `input`'s mappings in `memory` live or not.
+    fn set_live(memory: &mut [u64], input: usize, live: bool) {
+        for record in 0..2 {
+            let mapping = MAPPINGS + (record * 4 + input) * 0x50;
+            put(memory, mapping + MAPPING_LIVE_AT, &[u8::from(live)]);
+        }
+    }
+
+    /// Turns input `input` in `memory` off.
+    fn turn_off(memory: &mut [u64], input: usize) {
+        put(
+            memory,
+            VALUES + input * INPUT_VALUE_SIZE + INPUT_FLAGS_AT,
+            &[0],
+        );
+    }
+
+    /// The stick is given while a minigame's input or another input with
+    /// no look is live and on, and not otherwise; a table past its bounds
+    /// reads as nothing.
+    #[test]
+    fn gives_the_stick_to_minigames_and_inputs_without_look() {
+        assert!(ravana_sys::probe::install());
+        let mut memory = vec![0_u64; 0x2000];
+        let base = memory.as_mut_ptr().addr();
+        made_up(&mut memory, base);
+        let live = Live::new(base, sites());
+        let readers = live.stick_readers().unwrap();
+        let all = Readers {
+            minigame: Some(MINIGAME[40]),
+            look: true,
+            other: Some(0x1234_5678),
+        };
+        assert_eq!(readers, all);
+        assert_eq!(readers.given_to(), Some(MINIGAME[40]));
+        set_live(&mut memory, 2, false);
+        assert!(
+            live.stick_readers().unwrap().given_to().is_none(),
+            "the camera keeps it while it looks"
+        );
+        set_live(&mut memory, 1, false);
+        assert_eq!(live.stick_readers().unwrap().given_to(), Some(0x1234_5678));
+        turn_off(&mut memory, 3);
+        assert!(
+            live.stick_readers().unwrap().given_to().is_none(),
+            "an input turned off reads nothing"
+        );
+        set_live(&mut memory, 2, true);
+        turn_off(&mut memory, 2);
+        assert!(live.stick_readers().unwrap().given_to().is_none());
+        put(&mut memory, 0xA8, &5000_u32.to_le_bytes());
+        assert_eq!(live.stick_readers(), None);
+    }
+}

@@ -49,6 +49,10 @@ pub struct InputSites {
     pub input_values: usize,
     /// The byte naming the owner whose slots are live.
     pub input_owner: usize,
+    /// The table of input sources: a word whose low 28 bits count its
+    /// groups, then at 8 a pointer to them, [`SOURCE_GROUP_SIZE`] bytes
+    /// each.
+    pub input_sources: usize,
 }
 
 /// Where the modal manager counts its open screens.
@@ -68,6 +72,37 @@ pub const REGISTRY_STRIDE: usize = 0x238;
 
 /// Bytes per input value.
 pub const INPUT_VALUE_SIZE: usize = 352;
+
+/// Where an input value keeps the hash of its input's name.
+pub const INPUT_HASH_AT: usize = 0x128;
+
+/// Where an input value keeps its flags, whose [`INPUT_ENABLED`] bit the
+/// game clears while a script turns the input off.
+pub const INPUT_FLAGS_AT: usize = 0x158;
+
+/// The flag of an input the game reads.
+pub const INPUT_ENABLED: u8 = 2;
+
+/// Bytes per group of the source table: sixteen kind bytes, then sixteen
+/// records of [`SOURCE_RECORD_SIZE`] bytes from [`SOURCE_RECORDS_AT`].
+pub const SOURCE_GROUP_SIZE: usize = 0x790;
+
+/// Where a source group's records start.
+pub const SOURCE_RECORDS_AT: usize = 0x10;
+
+/// Bytes per source record: the source's number, then two lists of the
+/// mappings that read it, each a word count at 0x0C and 0x1C and a
+/// pointer at 0x10 and 0x20.
+pub const SOURCE_RECORD_SIZE: usize = 0x78;
+
+/// The right stick's two sources, across and up.
+pub const RIGHT_STICK_SOURCES: [u32; 2] = [0x3012, 0x3013];
+
+/// Where a mapping keeps the number of the input it feeds, a halfword.
+pub const MAPPING_INPUT_AT: usize = 0x18;
+
+/// Where a mapping keeps its byte, 1 while it is live.
+pub const MAPPING_LIVE_AT: usize = 0x41;
 
 /// The name hashes of the screens the input system watches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +151,7 @@ const RETAIL_1_0_2_1: InputSites = InputSites {
     input_slots: 0xAB7_A320,
     input_values: 0xAB7_7BD8,
     input_owner: 0xAB7_A315,
+    input_sources: 0xAB7_7E80,
 };
 
 /// A call or jump in a build's code and the function it goes to, as

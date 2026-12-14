@@ -11,6 +11,10 @@ use ravana_title::sites::{
 
 use crate::context::{Seat, Signals, Vehicle};
 
+mod stick;
+
+pub use stick::Readers;
+
 /// What the keys need of the game, read at once.
 pub trait GameView {
     /// The signals now; `None` when they cannot be read.
@@ -500,6 +504,7 @@ mod tests {
             input_slots: 0x88,
             input_values: 0x90,
             input_owner: 0x98,
+            input_sources: 0xA0,
         }));
         memory[global(0x10)] = 1;
         let manager = 0x200;

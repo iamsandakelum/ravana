@@ -169,8 +169,14 @@ struct Input {
     buffer: Vec<u64>,
     /// The last pad the keys made.
     keys_pad: Pad,
-    /// The wheel overlay was up last read.
+    /// The pointer led the stick at the last motion: a wheel showed, or
+    /// the game gave the right stick away.
     wheel_up: bool,
+    /// The input the game gives the right stick to, by its name's hash,
+    /// as last read.
+    stick: Option<u32>,
+    /// When the inputs on the right stick were last read.
+    stick_read: Micros,
     /// Whether the player aimed at the last read: the aim key held or
     /// latched, or the aim trigger pulled at least halfway.
     aiming: bool,
@@ -232,6 +238,8 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         buffer: vec![0; 2048],
         keys_pad: Pad::default(),
         wheel_up: false,
+        stick: None,
+        stick_read: 0,
         aiming: false,
         watched: 0,
         unread: None,
@@ -559,6 +567,11 @@ impl Input {
             (Some(unknown), None)
         };
         self.unarmed = signals.and_then(|signals| signals.unarmed);
+        if open {
+            self.stick = None;
+        } else {
+            self.read_stick(now);
+        }
         self.note_unread(wanted.is_some(), now);
         let first = !self.read_yet && wanted.is_some();
         self.read_yet |= first;
@@ -586,6 +599,25 @@ impl Input {
         self.context.current()
     }
 
+    /// Reads at `now`, at most every [`STICK_EVERY`], which input the game
+    /// gives the right stick to, while `RAVANA_MINIGAME_STICK` is on and
+    /// the game's build is known; a change is logged.
+    fn read_stick(&mut self, now: Micros) {
+        if !minigame_stick() || now.saturating_sub(self.stick_read) < STICK_EVERY {
+            return;
+        }
+        self.stick_read = now;
+        let given = crate::game_view().and_then(|game| game.stick_readers()?.given_to());
+        if given != self.stick {
+            if let Some(input) = given {
+                tracing::info!(target: "input", input = format_args!("{input:#010x}"), "an input other than the camera's look reads the right stick; the mouse points the stick (RAVANA_MINIGAME_STICK)");
+            } else {
+                tracing::info!(target: "input", "the camera looks with the right stick again");
+            }
+            self.stick = given;
+        }
+    }
+
     /// Logs when the game's state has not read for a while, `read` saying
     /// whether it read at `now`, and when it reads again: keys stay as they
     /// were meanwhile.
@@ -610,7 +642,9 @@ impl Input {
     /// Hands the mouse's `motion` on where the situation gives it a place,
     /// the situation being `context`, whether the player aims, and the
     /// stick the game looks with, `looks_with`: on the wheels the pointer on
-    /// that stick; in play the game's camera while it takes the motion,
+    /// that stick; in play, while the game gives the right stick to an input
+    /// other than its camera's look, the pointer on the right stick; else
+    /// the game's camera while it takes the motion,
     /// else that stick by the mouse's speed over the frame the game is in;
     /// in menus whose pointer is hidden that stick by the mouse's speed too,
     /// so it scrolls and turns previews; on the map and in soft menus
@@ -625,19 +659,29 @@ impl Input {
     ) {
         let mouse = table.settings().mouse;
         let wheel = matches!(context.stack, Stack::Base(_, Some(Layer::Wheel)));
+        let given = self.stick.is_some()
+            && matches!(context.stack, Stack::Base(_, None))
+            && !context.soft_menu;
         let steering = match context.stack {
-            Stack::Base(base, overlay) if overlay != Some(Layer::Wheel) && !context.soft_menu => {
+            Stack::Base(base, overlay)
+                if overlay != Some(Layer::Wheel) && !context.soft_menu && !given =>
+            {
                 motion::steers(&mouse, base, self.mapper.free_look())
             }
             _ => false,
         };
-        if wheel != self.wheel_up {
+        if (wheel || given) != self.wheel_up {
             self.pointer.reset();
-            self.wheel_up = wheel;
+            self.wheel_up = wheel || given;
         }
         let (x, y) = match context.stack {
             Stack::Base(_, Some(Layer::Wheel)) => {
                 camera::clear();
+                self.pointer.step(motion, mouse.wheel_cursor)
+            }
+            Stack::Base(_, _) if given => {
+                camera::clear();
+                self.speed.reset();
                 self.pointer.step(motion, mouse.wheel_cursor)
             }
             Stack::Base(base, _) if !context.soft_menu => {
@@ -669,7 +713,13 @@ impl Input {
             }
         };
         let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
-        let driven = if steering { Stick::Left } else { looks_with };
+        let driven = if given {
+            Stick::Right
+        } else if steering {
+            Stick::Left
+        } else {
+            looks_with
+        };
         let (stick_x, stick_y) = match driven {
             Stick::Left => (&mut keys.left_x, &mut keys.left_y),
             Stick::Right => (&mut keys.right_x, &mut keys.right_y),
@@ -677,6 +727,19 @@ impl Input {
         *stick_x = further(*stick_x, x);
         *stick_y = further(*stick_y, y);
     }
+}
+
+/// How often the inputs on the right stick are read: twenty times a
+/// second.
+const STICK_EVERY: Micros = 50_000;
+
+/// Whether the mouse points the right stick while the game gives it to an
+/// input other than the camera's look, `RAVANA_MINIGAME_STICK`, on unless
+/// 0: a minigame's lock, dial or reel, which the camera would otherwise
+/// take the mouse from.
+fn minigame_stick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_MINIGAME_STICK").is_none_or(|value| value != "0"))
 }
 
 /// Whether this run records the book of pipelines,
