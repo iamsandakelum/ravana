@@ -842,9 +842,10 @@ fn line(
 
 /// Adds the submission line's gaps from `idle`: the card's idle time
 /// between flights a frame with the longest gap, ember past
-/// [`IDLE_LONG_MS`]; the two things that most freed the line within the
-/// card's gaps, each with its milliseconds a frame; and the two standings
-/// the line's mixed parks most stood at, each with its milliseconds.
+/// [`IDLE_LONG_MS`], and the two things that most freed the line within
+/// the card's gaps, each with its milliseconds a frame. What the line's
+/// mixed parks stood at is in the log only, as the panel has no room for
+/// it beside the memory rows.
 fn gaps(panel: &mut Panel, idle: &Gaps) {
     let colour = if idle.idle > IDLE_LONG_MS {
         EMBER
@@ -860,7 +861,6 @@ fn gaps(panel: &mut Panel, idle: &Gaps) {
         ),
     );
     panel.row("IDLE ENDED", most(&Gaps::most(&idle.freed_card)));
-    panel.row("LINE MIXED", most(&Gaps::most(&idle.mixed)));
 }
 
 /// The bins `named` with their milliseconds, joined, a dash for none.
@@ -2133,10 +2133,10 @@ mod tests {
     }
 
     /// The submission line shows the card idle between flights a frame,
-    /// ember past five milliseconds, with its longest gap; the two things
-    /// that most freed the line in the card's gaps; and the two standings
-    /// its mixed waits most stood at, each with its milliseconds; dashes
-    /// where nothing was told, and no such rows before the gaps are told.
+    /// ember past five milliseconds, with its longest gap, and the two
+    /// things that most freed the line in the card's gaps, each with its
+    /// milliseconds; dashes where nothing was told, no row of the mixed
+    /// waits, and no such rows before the gaps are told.
     #[test]
     fn shows_the_card_idle_and_what_freed_the_line() {
         let shown = panel(&told_figures(), &[]);
@@ -2149,10 +2149,7 @@ mod tests {
             joined(right_of(&shown, "IDLE ENDED")),
             "UNGATHERED 13.4 · UNSENT 4.2"
         );
-        assert_eq!(
-            joined(right_of(&shown, "LINE MIXED")),
-            "UNSENT 13.0 · GATHERING 11.5"
-        );
+        assert!(!rows_named(&shown, "LINE MIXED"));
         let mut quiet = told_figures();
         quiet.told.gaps = Some(crate::output::overlay::told::Gaps {
             idle: 1.0,
@@ -2166,7 +2163,7 @@ mod tests {
         untold.told.gaps = None;
         let untold = panel(&untold, &[]);
         assert!(!rows_named(&untold, "GPU IDLE"));
-        assert!(!rows_named(&untold, "LINE MIXED"));
+        assert!(!rows_named(&untold, "IDLE ENDED"));
     }
 
     /// The submission line shows the lists queued per frame with the
