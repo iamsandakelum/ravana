@@ -134,6 +134,11 @@ pub(crate) fn tally() -> Tally {
     }
 }
 
+/// Why a pipeline AMD's own driver failed to compile in two runs is not
+/// made.
+const STRUCK: &str =
+    "never built: AMD's driver failed to compile it in two runs (RAVANA_AMD_BAD_PIPELINES)";
+
 /// The refusals said once, by reason.
 static SAID: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -350,6 +355,9 @@ struct Assembly<'a> {
 pub fn make(record: &Record) -> Made {
     if let Some(why) = record.left_out() {
         return Err(Arc::from(format!("never built, by choice: {why}")));
+    }
+    if super::struck::left_out(&record.key_hex()) {
+        return Err(Arc::from(STRUCK));
     }
     let (shape, first, pixel) = match shape(record.stages()) {
         Ok(shape) => shape,

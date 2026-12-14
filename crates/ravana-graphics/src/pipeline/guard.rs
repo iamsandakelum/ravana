@@ -166,6 +166,7 @@ fn watch(replace: fn()) {
             let faults = FAULTS.fetch_add(1, Ordering::AcqRel) + 1;
             tracing::error!(target: "pipelines", faults, key = %record.key_hex(), "AMD's driver failed inside its compiler making a pipeline: its draws are dropped and a worker takes the stopped one's place");
             super::build_queue::refused_by_driver(&record);
+            super::struck::strike(&record.key_hex());
             if faults > MOST_REPLACED {
                 crate::failure::fail(
                     "AMD's driver failed inside its compiler making pipelines five times in this run",
