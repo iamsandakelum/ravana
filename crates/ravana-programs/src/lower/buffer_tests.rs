@@ -11,8 +11,11 @@ use ravana_d3d::Gpu;
 
 use super::LowerOutput;
 use super::card::{
-    Around, DESCRIPTOR, Reading, SLOT, descriptor, gpus, lowered, validated, viewing,
+    Around, DESCRIPTOR, Reading, SLOT, descriptor, gpus, lowered, validated, validated_for, viewing,
 };
+use super::options::{HostFacts, LowerSwitches};
+use super::slots_tests::calls;
+use crate::dxil::op::Operation;
 use crate::emit::binding::{HostWord, UserWord, WordKind};
 use crate::emit::named::whole_mesh_records;
 use crate::encode::{LITERAL, int, mubuf, sop1, sopp, vop1, vop2};
@@ -195,6 +198,38 @@ fn copies_through_a_root_view() {
             dword: 0,
         });
         assert_eq!(output.user_data, words, "{copy:?}");
+        for gpu in &mut gpus {
+            assert_eq!(
+                ran(gpu, &output, &copy.user_data()),
+                copy.expected(),
+                "{copy:?}"
+            );
+        }
+    }
+}
+
+/// Where the host asks for bounded offsets, as under the compatibility
+/// layer on an NVIDIA card, the raw load and store of every copy each hold
+/// their byte below 2 GiB, one unsigned least more apiece, and the program
+/// validates and moves the same dwords on WARP and on the card; for any
+/// other host neither holds its byte.
+#[test]
+fn raw_bytes_are_held_below_2_gib_where_the_host_asks() {
+    let bounded = HostFacts {
+        bounded_offsets: true,
+        ..HostFacts::default()
+    };
+    let mut gpus = gpus();
+    for copy in COPIES {
+        let native = viewing(&copy.words(), Some((ResourceKind::Uav, 1)), 1);
+        let plain = (HostFacts::default(), LowerSwitches::default());
+        let held = (bounded, LowerSwitches::default());
+        assert_eq!(
+            calls(&native, held, Operation::UMin),
+            calls(&native, plain, Operation::UMin) + 2,
+            "{copy:?}"
+        );
+        let output = validated_for(&native, bounded);
         for gpu in &mut gpus {
             assert_eq!(
                 ran(gpu, &output, &copy.user_data()),

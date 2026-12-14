@@ -137,7 +137,8 @@ impl<'a> Attempt<'a> {
     /// The old value of the element of `handle` at `at`, of the type of
     /// `value`, made in the current block as the operation `code` of
     /// `value`, or where `comparand` is given a swap of `value` in where
-    /// the comparand is there.
+    /// the comparand is there; a raw byte held where the host asks
+    /// ([`Attempt::bounded_byte`]).
     pub(super) fn atomic_call(
         &mut self,
         handle: dxil::Value,
@@ -145,6 +146,7 @@ impl<'a> Attempt<'a> {
         (code, comparand): (u32, Option<dxil::Value>),
         value: dxil::Value,
     ) -> dxil::Value {
+        let first = self.bounded_byte(first, second);
         let types = self.out.types;
         let int = types.int;
         let ty = self.out.module.type_of(value);

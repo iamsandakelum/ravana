@@ -406,8 +406,10 @@ impl Host {
     /// `RAVANA_PAST_READS=1`, the raw twins' base, whether tables are read
     /// through lists, `RAVANA_TABLE_LISTS`, and their constant buffers as
     /// root constant views, `RAVANA_LISTS_BY_ADDRESS`, with no raw twins,
-    /// whether it is an AMD card or an NVIDIA card, and whether programs
-    /// report their events, `RAVANA_SHADER_EVENTS=1`.
+    /// whether it is an AMD card or an NVIDIA card, whether programs
+    /// report their events, `RAVANA_SHADER_EVENTS=1`, and whether they hold
+    /// raw accesses' bytes below 2 GiB, under the compatibility layer on an
+    /// NVIDIA card unless `RAVANA_LAYER_BOUNDED_OFFSETS` is 0.
     pub fn facts(&self) -> HostFacts {
         HostFacts {
             null_slot: self.views.null_slot(),
@@ -423,6 +425,7 @@ impl Host {
             amd: self.amd(),
             nvidia: self.nvidia(),
             events: crate::draw::shader_events::on(),
+            bounded_offsets: crate::layer::bounded_offsets(self),
         }
     }
 

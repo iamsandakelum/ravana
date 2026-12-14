@@ -1050,8 +1050,7 @@ pub(super) fn settle(host: &Host, list: &mut HostList) {
         return;
     };
     let list4: &ID3D12GraphicsCommandList4 = &newest;
-    let wait = [crate::list::barrier::every_access()];
-    unsafe { list4.ResourceBarrier(&wait) };
+    super::copy_wait(host, list4);
     for (built, range) in &steps.compact {
         unsafe {
             list4.CopyRaytracingAccelerationStructure(
@@ -1065,7 +1064,7 @@ pub(super) fn settle(host: &Host, list: &mut HostList) {
         list.keep_alive(Arc::clone(range) as super::Kept);
     }
     if !steps.compact.is_empty() {
-        unsafe { list4.ResourceBarrier(&wait) };
+        super::copy_wait(host, list4);
     }
     for (range, sizes) in &steps.measure {
         let asked = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
@@ -1097,7 +1096,7 @@ pub(super) fn settle(host: &Host, list: &mut HostList) {
         list.keep_alive(Arc::clone(&range) as super::Kept);
         list.keep_alive(Arc::new(Serializing { key, buffer, len }) as super::Kept);
     }
-    unsafe { list4.ResourceBarrier(&wait) };
+    super::copy_wait(host, list4);
 }
 
 /// Counts a copy of `bytes` against the frame's share and as `list`'s

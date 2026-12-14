@@ -26,6 +26,14 @@ const UNREACHABLE: i32 = 10_051;
 /// `WSASERVICE_NOT_FOUND`.
 const SERVICE_NOT_FOUND: i32 = 10_108;
 
+/// `WSAEOPNOTSUPP`: the call is not supported.
+const NOT_SUPPORTED: i32 = 10_045;
+
+/// The socket functions the compatibility layer may lack, whose calls
+/// fail as not supported there.
+#[cfg(test)]
+pub(crate) const MAY_LACK: [&str; 2] = ["WSAConnectByList", "GetAddrInfoExA"];
+
 /// `WSAHOST_NOT_FOUND`.
 const HOST_NOT_FOUND: i32 = 11_001;
 
@@ -392,7 +400,8 @@ unsafe fn list_vetted(list: *const u8) -> bool {
 }
 
 /// `WSAConnectByList(socket, addresses, local length, local address,
-/// remote length, remote address, timeout, reserved)`.
+/// remote length, remote address, timeout, reserved)`; where the host
+/// lacks it, false with the error of a call not supported.
 ///
 /// # Safety
 ///
@@ -411,7 +420,7 @@ unsafe extern "system" fn connect_by_list(
         fail(UNREACHABLE);
         return 0;
     }
-    let host = system!(
+    let Some(host) = system_or_lacking!(
         "ws2_32.dll",
         "WSAConnectByList",
         unsafe extern "system" fn(
@@ -424,7 +433,10 @@ unsafe extern "system" fn connect_by_list(
             *const c_void,
             *mut c_void,
         ) -> i32
-    );
+    ) else {
+        fail(NOT_SUPPORTED);
+        return 0;
+    };
     unsafe {
         host(
             socket,
@@ -836,7 +848,8 @@ type InfoExRest = (
 );
 
 /// `GetAddrInfoExA(name, service, name space, provider, hints, result,
-/// timeout, overlapped, routine, handle)`.
+/// timeout, overlapped, routine, handle)`; where the host lacks it, the
+/// error of a call not supported, with no result.
 ///
 /// # Safety
 ///
@@ -860,7 +873,7 @@ unsafe extern "system" fn get_address_info_ex_narrow(
     let rest: InfoExRest = (
         provider, hints, result, timeout, overlapped, routine, handle,
     );
-    let host = system!(
+    let Some(host) = system_or_lacking!(
         "ws2_32.dll",
         "GetAddrInfoExA",
         unsafe extern "system" fn(
@@ -875,7 +888,13 @@ unsafe extern "system" fn get_address_info_ex_narrow(
             *const c_void,
             *mut c_void,
         ) -> i32
-    );
+    ) else {
+        if !result.is_null() {
+            unsafe { result.write_unaligned(std::ptr::null_mut()) };
+        }
+        fail(NOT_SUPPORTED);
+        return NOT_SUPPORTED;
+    };
     unsafe {
         host(
             name, service, space, rest.0, rest.1, rest.2, rest.3, rest.4, rest.5, rest.6,

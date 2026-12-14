@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::Once;
 
 use super::exports;
-use super::sockets::ORDINALS;
+use super::sockets::{MAY_LACK, ORDINALS};
 use crate::host;
 
 /// The guard's export `name`, as the title binds it.
@@ -116,6 +116,72 @@ type LookupEx<T> = unsafe extern "system" fn(
 /// A non-null result pointer, to see it cleared.
 fn preset() -> *mut c_void {
     std::ptr::NonNull::<c_void>::dangling().as_ptr()
+}
+
+/// A connect call by a list of addresses.
+type ConnectByList = unsafe extern "system" fn(
+    usize,
+    *const u8,
+    *mut u32,
+    *mut u8,
+    *mut u32,
+    *mut u8,
+    *const c_void,
+    *mut c_void,
+) -> i32;
+
+/// A call of a socket function the host lacks fails as not supported under
+/// the compatibility layer, unless its switch is off, and ends the process
+/// elsewhere; where the host lacks one, as the test lane's layer does, the
+/// guard's call fails so: a connect by an empty list is false and a lookup
+/// of this machine gives the error and clears its result, the last error
+/// told either way. On Windows, which has both, neither is called.
+#[test]
+fn lacking_socket_functions_fail_as_not_supported() {
+    assert!(crate::ffi::soft(true, true));
+    assert!(!crate::ffi::soft(true, false));
+    assert!(!crate::ffi::soft(false, true));
+    started();
+    let last: unsafe extern "system" fn() -> i32 = theirs("ws2_32.dll", "WSAGetLastError");
+    let (none, null): (*const c_void, *mut c_void) = (std::ptr::null(), std::ptr::null_mut());
+    if host::procedure("ws2_32.dll", "WSAConnectByList").is_none() {
+        let connect: ConnectByList = ours("WSAConnectByList");
+        let empty = [0_u8; 8];
+        let (local, remote) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let made = unsafe {
+            connect(
+                usize::MAX,
+                empty.as_ptr(),
+                local,
+                remote,
+                local,
+                remote,
+                none,
+                null,
+            )
+        };
+        assert_eq!((made, unsafe { last() }), (0, 10_045));
+    }
+    if host::procedure("ws2_32.dll", "GetAddrInfoExA").is_none() {
+        let lookup: LookupEx<c_char> = ours("GetAddrInfoExA");
+        let mut slot = preset();
+        let found = unsafe {
+            lookup(
+                c"localhost".as_ptr(),
+                none.cast(),
+                0,
+                none,
+                none,
+                &raw mut slot,
+                none,
+                null,
+                none,
+                null,
+            )
+        };
+        assert_eq!((found, unsafe { last() }), (10_045, 10_045));
+        assert!(slot.is_null());
+    }
 }
 
 /// Case 8.8.1: lookups of a name fail with host not found, clear a result
@@ -474,7 +540,10 @@ fn exports_match_windows() {
         );
     }
     for (name, _) in exports() {
-        if name.starts_with('#') || name == "WinHttpGetProxySettingsEx" {
+        if name.starts_with('#')
+            || name == "WinHttpGetProxySettingsEx"
+            || (ravana_sys::layer::layered() && MAY_LACK.contains(&name))
+        {
             continue;
         }
         let dll = if name.starts_with("WinHttp") {

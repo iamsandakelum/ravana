@@ -14,7 +14,29 @@ macro_rules! system {
     }};
 }
 
+/// Windows' own function `$name` of `$dll` as `$type`, looked up in
+/// System32 once; none where the host lacks it and the call may fail
+/// instead ([`ffi::fails_softly`](crate::ffi::fails_softly)), said once
+/// for each place it is asked for; a missing one ends the process at its
+/// first call anywhere else.
+macro_rules! system_or_lacking {
+    ($dll:expr, $name:expr, $type:ty) => {{
+        static ADDRESS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        let address = *ADDRESS.get_or_init(|| crate::host::procedure($dll, $name).unwrap_or(0));
+        if address == 0 {
+            if !crate::ffi::fails_softly() {
+                crate::ffi::missing($dll, $name);
+            }
+            TOLD.call_once(|| crate::ffi::lacking($dll, $name));
+        }
+        (address != 0).then(|| unsafe { std::mem::transmute::<usize, $type>(address) })
+    }};
+}
+
 use std::ffi::{CStr, c_char};
+
+use ravana_core::switches::{Flag, Rule};
 
 use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
 
@@ -141,6 +163,34 @@ pub(crate) fn callers() -> String {
         })
         .collect::<Vec<_>>()
         .join(" < ")
+}
+
+/// `RAVANA_LAYER_LACKING_SOCKETS`: `0` ends the process at a call of a
+/// socket function the compatibility layer lacks, as anywhere else.
+static LACKING_SOCKETS: Flag = Flag::new("RAVANA_LAYER_LACKING_SOCKETS", Rule::OnUnlessZero);
+
+/// Whether a call of a function the host lacks fails as one the host does
+/// not support, where the process runs under the compatibility layer as
+/// `layered` says, with the switch as `switch` says.
+pub(crate) const fn soft(layered: bool, switch: bool) -> bool {
+    layered && switch
+}
+
+/// Whether a call of a socket function the host lacks fails as one it
+/// does not support: under the compatibility layer, which lacks some,
+/// unless `RAVANA_LAYER_LACKING_SOCKETS` is 0.
+pub(crate) fn fails_softly() -> bool {
+    soft(ravana_sys::layer::layered(), LACKING_SOCKETS.on())
+}
+
+/// Says that the host lacks `name` of `dll`, whose calls fail as not
+/// supported.
+pub(crate) fn lacking(dll: &str, name: &str) {
+    tracing::warn!(
+        dll,
+        name,
+        "the compatibility layer lacks a function the game calls: its calls fail as not supported"
+    );
 }
 
 /// Ends the process: Windows lacks a function the game needs.
