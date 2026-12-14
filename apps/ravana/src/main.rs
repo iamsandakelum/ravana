@@ -15,6 +15,7 @@ mod get;
 mod guard;
 mod help;
 mod launch;
+mod layer_settings;
 mod locate;
 mod paths;
 mod pc;

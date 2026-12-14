@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapFree};
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use crate::library;
 
@@ -333,6 +334,248 @@ fn mask_with(text: &str, tools: &[(Known, &str)]) -> String {
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
+/// The D3D12-to-Vulkan layer's setting of its options, a list.
+const D3D12_OPTIONS: Known = Known {
+    length: 12,
+    hash: 0xd1de_fd0f_2f69_c144,
+};
+
+/// The D3D12-to-Vulkan layer's setting of the folder its shader cache is
+/// kept in.
+const D3D12_CACHE_FOLDER: Known = Known {
+    length: 23,
+    hash: 0x039e_bff6_1015_3884,
+};
+
+/// The D3D12-to-Vulkan layer's setting of the Vulkan extensions it leaves
+/// unused, a list.
+const D3D12_UNUSED_EXTENSIONS: Known = Known {
+    length: 24,
+    hash: 0x7aa5_1bf1_453c_1ba9,
+};
+
+/// The D3D12-to-Vulkan layer's libraries in System32, which read its
+/// settings.
+const D3D12_LIBRARIES: [&str; 2] = ["d3d12core.dll", "d3d12.dll"];
+
+/// The open-source AMD driver's library, by its file name.
+const OPEN_AMD_LIBRARY: Known = Known {
+    length: 19,
+    hash: 0xac45_798e_ec84_2eed,
+};
+
+/// The open-source AMD driver's own name, in lower case.
+const OPEN_AMD_NAME: Known = Known {
+    length: 4,
+    hash: 0x6dc8_131f_d1fd_7e3a,
+};
+
+/// The open-source AMD driver's setting of experimental features, a list.
+const OPEN_AMD_EXPERIMENTAL: Known = Known {
+    length: 17,
+    hash: 0xca0c_7d7d_80c5_fc61,
+};
+
+/// The open-source AMD driver's setting of features under test, a list.
+const OPEN_AMD_TESTED: Known = Known {
+    length: 13,
+    hash: 0x2cbe_9ae1_b996_53fc,
+};
+
+/// The Linux folders the Vulkan loader finds drivers' manifests in: the
+/// system's, the local ones, and the host's as a container of Steam's
+/// runtime shows them.
+const MANIFEST_FOLDERS: [&str; 6] = [
+    "/usr/share/vulkan/icd.d",
+    "/usr/local/share/vulkan/icd.d",
+    "/etc/vulkan/icd.d",
+    "/run/host/usr/share/vulkan/icd.d",
+    "/run/host/usr/local/share/vulkan/icd.d",
+    "/run/host/etc/vulkan/icd.d",
+];
+
+/// The Linux folders a library a manifest names by its file name alone is
+/// looked for in, as the system's loader looks.
+const LIBRARY_FOLDERS: [&str; 6] = [
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib64",
+    "/usr/lib",
+    "/run/host/usr/lib/x86_64-linux-gnu",
+    "/run/host/usr/lib64",
+    "/run/host/usr/lib",
+];
+
+/// The longest text [`names_in`] looks at.
+const LONGEST_TEXT: usize = 64;
+
+/// For each of `wanted`, the first text of `bytes` that stands alone
+/// between NULs and is that name; none for a name `bytes` holds no such
+/// text of.
+pub(crate) fn names_in(bytes: &[u8], wanted: &[Known]) -> Vec<Option<String>> {
+    let mut found = vec![None; wanted.len()];
+    let longest = wanted
+        .iter()
+        .map(|name| name.length)
+        .max()
+        .unwrap_or(0)
+        .min(LONGEST_TEXT);
+    for text in bytes.split(|&byte| byte == 0) {
+        if text.is_empty() || text.len() > longest {
+            continue;
+        }
+        for (slot, name) in found.iter_mut().zip(wanted) {
+            if slot.is_none() && name.is(text) {
+                *slot = std::str::from_utf8(text).ok().map(str::to_owned);
+            }
+        }
+    }
+    found
+}
+
+/// The names the D3D12-to-Vulkan layer's settings that Ravana sets go by,
+/// as its libraries hold them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct D3d12Names {
+    /// Its options' setting.
+    pub options: Option<String>,
+    /// The setting of its shader cache's folder.
+    pub cache_folder: Option<String>,
+    /// The setting of the Vulkan extensions it leaves unused.
+    pub unused_extensions: Option<String>,
+}
+
+/// The folder Windows' own libraries are in, System32.
+fn system_folder() -> Option<PathBuf> {
+    let mut wide = [0_u16; 520];
+    let length = unsafe { GetSystemDirectoryW(Some(&mut wide)) };
+    let length = usize::try_from(length)
+        .ok()
+        .filter(|&length| length > 0 && length < wide.len())?;
+    Some(PathBuf::from(String::from_utf16_lossy(&wide[..length])))
+}
+
+/// The D3D12-to-Vulkan layer's settings' names, read once from its
+/// libraries in System32; none on Windows, and where those libraries name
+/// none of them, as the layer's own D3D12 does not.
+pub fn d3d12_names() -> Option<&'static D3d12Names> {
+    static NAMES: OnceLock<Option<D3d12Names>> = OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            if !layered() {
+                return None;
+            }
+            let system = system_folder()?;
+            let wanted = [D3D12_OPTIONS, D3D12_CACHE_FOLDER, D3D12_UNUSED_EXTENSIONS];
+            let mut found = vec![None; wanted.len()];
+            for library in D3D12_LIBRARIES {
+                let Ok(bytes) = std::fs::read(system.join(library)) else {
+                    continue;
+                };
+                for (slot, name) in found.iter_mut().zip(names_in(&bytes, &wanted)) {
+                    if slot.is_none() {
+                        *slot = name;
+                    }
+                }
+            }
+            let [options, cache_folder, unused_extensions] =
+                <[Option<String>; 3]>::try_from(found).ok()?;
+            let names = D3d12Names {
+                options,
+                cache_folder,
+                unused_extensions,
+            };
+            (names != D3d12Names::default()).then_some(names)
+        })
+        .as_ref()
+}
+
+/// The library a Vulkan driver's manifest `text` names, as it names it;
+/// none where it names none.
+pub(crate) fn manifest_library(text: &str) -> Option<&str> {
+    let after = &text[text.find("\"library_path\"")? + "\"library_path\"".len()..];
+    let after = after
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    Some(&after[..after.find('"')?])
+}
+
+/// The file name of a library `path` names, after its last slash.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The Windows path of the open-source AMD driver's library, as the
+/// Vulkan loader's manifests name it; none where none does or it cannot
+/// be found.
+fn open_amd_library() -> Option<PathBuf> {
+    for folder in MANIFEST_FOLDERS {
+        let Some(entries) = dos_path(folder).and_then(|folder| std::fs::read_dir(folder).ok())
+        else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Some(named) = manifest_library(&text) else {
+                continue;
+            };
+            if !OPEN_AMD_LIBRARY.is(file_name(named).as_bytes()) {
+                continue;
+            }
+            let found = if named.starts_with('/') {
+                dos_path(named).filter(|path| path.is_file())
+            } else {
+                LIBRARY_FOLDERS
+                    .iter()
+                    .filter_map(|folder| dos_path(&format!("{folder}/{named}")))
+                    .find(|path| path.is_file())
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
+    None
+}
+
+/// The names the open-source AMD driver goes by and reads its settings
+/// by, as its library holds them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenAmd {
+    /// Its own name, in lower case.
+    pub name: Option<String>,
+    /// Its setting of experimental features.
+    pub experimental: Option<String>,
+    /// Its setting of features under test.
+    pub tested: Option<String>,
+}
+
+/// The open-source AMD driver's names, read once from its library as the
+/// Vulkan loader's manifests name it; none on Windows, and where it is not
+/// installed.
+pub fn open_amd() -> Option<&'static OpenAmd> {
+    static FOUND: OnceLock<Option<OpenAmd>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            if !layered() {
+                return None;
+            }
+            let bytes = std::fs::read(open_amd_library()?).ok()?;
+            let wanted = [OPEN_AMD_NAME, OPEN_AMD_EXPERIMENTAL, OPEN_AMD_TESTED];
+            let [name, experimental, tested] =
+                <[Option<String>; 3]>::try_from(names_in(&bytes, &wanted)).ok()?;
+            Some(OpenAmd {
+                name,
+                experimental,
+                tested,
+            })
+        })
+        .as_ref()
+}
+
 /// What the layer and the Linux under it tell of themselves, each `None`
 /// where it is not told.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -414,9 +657,90 @@ pub fn facts() -> Option<Facts> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Known, TOOLS, dos_path, facts, fnv1a, layered, linux_rooted, mask, mask_with,
-        nvidia_version, placement_skipped, pretend, skips, unix_path, windows_path,
+        D3D12_CACHE_FOLDER, D3D12_OPTIONS, D3D12_UNUSED_EXTENSIONS, Known, OPEN_AMD_EXPERIMENTAL,
+        OPEN_AMD_NAME, OPEN_AMD_TESTED, TOOLS, d3d12_names, dos_path, facts, fnv1a, layered,
+        linux_rooted, manifest_library, mask, mask_with, names_in, nvidia_version, open_amd,
+        placement_skipped, pretend, skips, unix_path, windows_path,
     };
+
+    /// A name is found where it stands alone between NULs, exactly, and
+    /// not inside a longer text; the first of each is kept.
+    #[test]
+    fn finds_names_between_nuls() {
+        let zork = Known {
+            length: 4,
+            hash: fnv1a(b"zork"),
+        };
+        let qix = Known {
+            length: 3,
+            hash: fnv1a(b"qix"),
+        };
+        let gone = Known {
+            length: 5,
+            hash: fnv1a(b"gonee"),
+        };
+        let bytes = b"\0pre-zork\0zork2\0zork\0x\0qix\0zork\0";
+        assert_eq!(
+            names_in(bytes, &[zork, qix, gone]),
+            [Some(String::from("zork")), Some(String::from("qix")), None]
+        );
+        assert_eq!(names_in(b"zork", &[zork]), [Some(String::from("zork"))]);
+        assert_eq!(names_in(b"", &[zork]), [None]);
+    }
+
+    /// A driver's manifest names its library as it stands, by its file
+    /// name alone or by a whole path, spaces around the colon or none.
+    #[test]
+    fn reads_driver_manifests() {
+        let bare = r#"{ "ICD": { "api_version": "1.4.335", "library_path": "libvulkan_x.so" } }"#;
+        assert_eq!(manifest_library(bare), Some("libvulkan_x.so"));
+        let whole = "{\"ICD\":{\"library_path\" :  \"/usr/lib64/libvulkan_y.so\"}}";
+        assert_eq!(manifest_library(whole), Some("/usr/lib64/libvulkan_y.so"));
+        assert_eq!(manifest_library(r#"{ "ICD": {} }"#), None);
+    }
+
+    /// The D3D12-to-Vulkan layer's and the open-source AMD driver's
+    /// settings are named only under the layer; in the test lane, which
+    /// installs both, every one of the layer's is found, and the driver's
+    /// own name and one of its lists of features.
+    #[test]
+    fn finds_the_settings_names() {
+        if !layered() {
+            assert!(d3d12_names().is_none());
+            assert!(open_amd().is_none());
+            return;
+        }
+        if std::env::var_os("RAVANA_LANE").is_none() {
+            return;
+        }
+        let names = d3d12_names().unwrap();
+        for (found, known) in [
+            (&names.options, D3D12_OPTIONS),
+            (&names.cache_folder, D3D12_CACHE_FOLDER),
+            (&names.unused_extensions, D3D12_UNUSED_EXTENSIONS),
+        ] {
+            assert!(
+                found.as_ref().is_some_and(|name| known.is(name.as_bytes())),
+                "{found:?}"
+            );
+        }
+        let amd = open_amd().unwrap();
+        assert!(
+            amd.name
+                .as_ref()
+                .is_some_and(|name| OPEN_AMD_NAME.is(name.as_bytes()))
+        );
+        let lists = [
+            (&amd.experimental, OPEN_AMD_EXPERIMENTAL),
+            (&amd.tested, OPEN_AMD_TESTED),
+        ];
+        assert!(
+            lists
+                .iter()
+                .any(|(found, known)| found.as_ref().is_some_and(|name| known.is(name.as_bytes()))),
+            "{amd:?}"
+        );
+    }
 
     /// Linux paths from the root are told from Windows paths, relative
     /// paths and shares; on Windows every path is kept, and under the

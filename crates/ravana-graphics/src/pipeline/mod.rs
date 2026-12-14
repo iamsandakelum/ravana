@@ -75,6 +75,39 @@ static UNKNOWN_PART_SAID: AtomicBool = AtomicBool::new(false);
 /// it: `RAVANA_CONTAINERS_ON_DISK`, on unless 0.
 static ON_DISK: Flag = Flag::new("RAVANA_CONTAINERS_ON_DISK", Rule::OnUnlessZero);
 
+/// `RAVANA_LAYER_PIPELINE_STACK`: `0` gives the threads that make
+/// pipelines under the compatibility layer the stack threads have on
+/// Windows.
+static LAYER_PIPELINE_STACK: Flag = Flag::new("RAVANA_LAYER_PIPELINE_STACK", Rule::OnUnlessZero);
+
+/// The stack of a thread that makes pipelines under the compatibility
+/// layer: the D3D12-to-Vulkan layer translates each program on the thread
+/// that makes its pipeline, and deep programs outrun the 2 MiB a thread
+/// starts with.
+const LAYER_STACK: usize = 64 << 20;
+
+/// The stack a thread that makes pipelines is given, where it is not the
+/// one threads start with: [`LAYER_STACK`] under the compatibility layer,
+/// with `switch` on.
+const fn pipeline_stack(layered: bool, switch: bool) -> Option<usize> {
+    if layered && switch {
+        Some(LAYER_STACK)
+    } else {
+        None
+    }
+}
+
+/// A builder of a thread named `name` that makes pipelines: under the
+/// compatibility layer with a stack of [`LAYER_STACK`], unless
+/// `RAVANA_LAYER_PIPELINE_STACK` is `0`; on Windows as any thread.
+pub(crate) fn pipeline_thread(name: String) -> std::thread::Builder {
+    let builder = std::thread::Builder::new().name(name);
+    match pipeline_stack(ravana_sys::layer::layered(), LAYER_PIPELINE_STACK.on()) {
+        Some(bytes) => builder.stack_size(bytes),
+        None => builder,
+    }
+}
+
 /// A shader container the title passed, once per distinct one.
 #[derive(Debug)]
 pub struct Shader {
@@ -614,6 +647,21 @@ pub unsafe extern "system" fn create_stream(
     }
     let (root, stages, state) = unsafe { walk(head.at, head.size) };
     unsafe { give(root, stages, Some(state), iid, out) }
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::{LAYER_STACK, pipeline_stack};
+
+    /// Threads that make pipelines take the larger stack under the
+    /// compatibility layer with the switch on, and the one threads start
+    /// with elsewhere.
+    #[test]
+    fn the_layer_gives_pipeline_threads_room() {
+        assert_eq!(pipeline_stack(true, true), Some(LAYER_STACK));
+        assert_eq!(pipeline_stack(true, false), None);
+        assert_eq!(pipeline_stack(false, true), None);
+    }
 }
 
 #[cfg(test)]

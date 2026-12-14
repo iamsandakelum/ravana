@@ -24,6 +24,7 @@ pub mod features;
 pub mod fence;
 mod helpers;
 pub mod host;
+mod layer;
 pub mod list;
 pub mod made;
 pub mod memory;

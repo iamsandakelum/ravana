@@ -442,29 +442,33 @@ fn keep(again: bool) -> u32 {
     let heard = AtomicBool::new(true);
     let threads = (std::thread::available_parallelism().map_or(2, usize::from) / 2).max(1);
     std::thread::scope(|scope| {
-        for _ in 0..threads.min(wanted.len()) {
-            scope.spawn(|| {
-                while heard.load(Ordering::Relaxed) {
-                    let Some(&(named, number)) = wanted.get(next.fetch_add(1, Ordering::Relaxed))
-                    else {
-                        break;
-                    };
-                    let Some((place, entries, shaders)) = books.get(&named) else {
-                        continue;
-                    };
-                    let outcome = match build(place, entries.get(number), shaders) {
-                        Ok(_) => "built",
-                        Err(_) => "refused",
-                    };
-                    let name = named.unwrap_or(OWN_BOOK);
-                    if !say(
-                        &mut stdout.lock(),
-                        format_args!("kept {name} {number} {outcome}"),
-                    ) {
-                        heard.store(false, Ordering::Relaxed);
+        for worker in 0..threads.min(wanted.len()) {
+            let _ = super::pipeline_thread(format!("ravana warm pipelines {worker}")).spawn_scoped(
+                scope,
+                || {
+                    while heard.load(Ordering::Relaxed) {
+                        let Some(&(named, number)) =
+                            wanted.get(next.fetch_add(1, Ordering::Relaxed))
+                        else {
+                            break;
+                        };
+                        let Some((place, entries, shaders)) = books.get(&named) else {
+                            continue;
+                        };
+                        let outcome = match build(place, entries.get(number), shaders) {
+                            Ok(_) => "built",
+                            Err(_) => "refused",
+                        };
+                        let name = named.unwrap_or(OWN_BOOK);
+                        if !say(
+                            &mut stdout.lock(),
+                            format_args!("kept {name} {number} {outcome}"),
+                        ) {
+                            heard.store(false, Ordering::Relaxed);
+                        }
                     }
-                }
-            });
+                },
+            );
         }
     });
     if !heard.load(Ordering::Relaxed) {

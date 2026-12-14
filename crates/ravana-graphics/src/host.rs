@@ -847,6 +847,8 @@ impl Host {
         };
         crate::aftermath::initialize(&device);
         crate::removal::tell_kept(&device);
+        let rays = crate::effective::asked().0 == ravana_core::graphics::RayTracing::Hardware;
+        crate::layer::tell(&device, rays);
         let adapter = adapter_of(&device);
         let description = adapter
             .as_ref()
