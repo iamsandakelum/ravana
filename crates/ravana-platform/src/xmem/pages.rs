@@ -1,6 +1,7 @@
 //! Physical pages. Each `XMemAllocatePhysicalPages` call becomes one
 //! pagefile section of its pages, reserved, its pages committed through
-//! the first view that shows them; the game names each 64 KiB page by a
+//! the first view that shows them, or under the compatibility layer
+//! committed whole at once; the game names each 64 KiB page by a
 //! number counting 4 KiB frames, so a multiple of 16, keeps it as a 21-bit
 //! `number >> 4` and rebuilds it with `<< 4`. Numbers start at
 //! `0x10_0000` and are never reused, and 0 never names a page: the game
@@ -27,6 +28,95 @@ const FRAMES: u64 = 16;
 /// own; every page write then maps a view of its own.
 static SECTION_WINDOW: Flag = Flag::new("RAVANA_SECTION_WINDOW", Rule::OnUnlessZero);
 
+/// `RAVANA_LAYER_VIEWS`: `0` makes page sections committed under the
+/// compatibility layer, whose views then open zero pages for a moment
+/// while they are mapped.
+static LAYER_VIEWS: Flag = Flag::new("RAVANA_LAYER_VIEWS", Rule::OnUnlessZero);
+
+/// How a page section's pages are committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Making {
+    /// Reserved, each page committed through the first view that shows
+    /// it: on Windows.
+    AsShown,
+    /// Reserved, then committed whole at once through a view of our own:
+    /// under the compatibility layer. The layer maps a view of a reserved
+    /// section closed until the section's pages are in it, so a thread
+    /// touching a view mapped again faults and waits for the change.
+    Whole,
+    /// Committed as it is made: under the layer with `RAVANA_LAYER_VIEWS`
+    /// at `0`. The layer maps a view of a committed section in two steps,
+    /// opening the placeholder's own zero pages first, so a thread that
+    /// touches a view mapped again reads zeros and loses its writes for a
+    /// moment.
+    Committed,
+}
+
+/// How a page section is committed: under the layer (`layered`), whole
+/// at once where `views` is on, as it is made where it is off; on
+/// Windows as views show its pages.
+fn making(layered: bool, views: bool) -> Making {
+    match (layered, views) {
+        (false, _) => Making::AsShown,
+        (true, true) => Making::Whole,
+        (true, false) => Making::Committed,
+    }
+}
+
+/// The bytes past its pages that a section committed whole carries, which
+/// no view shows: some builds of the compatibility layer refuse to commit
+/// a range that reaches the end of the view it is asked through, and say
+/// nothing, so the last page of a section could be committed through no
+/// view of it.
+const TAIL: usize = 0x1000;
+
+/// Commits the first `bytes` bytes of `section` through a view of our own
+/// of all of it, unmapped again; whether they are committed and show so
+/// through another view.
+fn commit_whole(section: &Section, bytes: usize) -> bool {
+    let committed = match section.map() {
+        Ok(view) => virt::commit(view.as_ptr().addr(), bytes),
+        Err(error) => {
+            tracing::warn!(target: "xmem", bytes, %error, "no view to commit physical pages through");
+            false
+        }
+    };
+    committed && last_page_committed(section, bytes)
+}
+
+/// Whether the last page of the first `bytes` bytes of `section` reads as
+/// committed through a new view of our own: the layer tells a view's pages
+/// committed by what was committed through any view of its section.
+fn last_page_committed(section: &Section, bytes: usize) -> bool {
+    let Some(offset) = bytes.checked_sub(PAGE) else {
+        return false;
+    };
+    let Ok(offset) = u64::try_from(offset) else {
+        return false;
+    };
+    section
+        .map_part(offset, PAGE)
+        .is_ok_and(|view| ravana_sys::vm::readable(view.as_ptr().addr(), PAGE))
+}
+
+/// A section of `bytes` bytes made as `making` says, one committed whole
+/// with [`TAIL`] past them; a section that could not be committed whole is
+/// made committed instead.
+fn made(bytes: usize, making: Making) -> ravana_sys::SysResult<Section> {
+    match making {
+        Making::AsShown => Section::reserved(bytes),
+        Making::Committed => Section::new(bytes),
+        Making::Whole => {
+            let section = Section::reserved(bytes + TAIL)?;
+            if commit_whole(&section, bytes) {
+                return Ok(section);
+            }
+            tracing::warn!(target: "xmem", bytes, "physical pages made committed: not committed whole");
+            Section::new(bytes)
+        }
+    }
+}
+
 /// The next section's id, for the GPU side.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -51,12 +141,7 @@ impl PageSection {
     /// layer, else reserved, its pages committed as views show them.
     fn new(pages: usize) -> Option<Self> {
         let bytes = pages.checked_mul(PAGE)?;
-        let made = if layered() {
-            Section::new(bytes)
-        } else {
-            Section::reserved(bytes)
-        };
-        let section = match made {
+        let section = match made(bytes, making(layered(), LAYER_VIEWS.on())) {
             Ok(section) => Arc::new(section),
             Err(error) => {
                 tracing::warn!(target: "xmem", pages, %error, "Windows refused physical pages");
@@ -386,4 +471,38 @@ pub unsafe extern "system" fn free_physical_pages(count: usize, pages: *const us
     };
     drop(removed);
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Making, PAGE, TAIL, last_page_committed, made, making};
+
+    /// On Windows a section's pages are committed as views show them;
+    /// under the layer the whole section at once, or as it is made with
+    /// the switch at `0`.
+    #[test]
+    fn sections_are_made_as_the_host_needs() {
+        assert_eq!(making(false, true), Making::AsShown);
+        assert_eq!(making(false, false), Making::AsShown);
+        assert_eq!(making(true, true), Making::Whole);
+        assert_eq!(making(true, false), Making::Committed);
+    }
+
+    /// A section committed whole carries a tail past its pages and reads
+    /// and writes through a new view of its own at once, to its last byte
+    /// and through a view of its last page alone; one committed as views
+    /// show it reads through none before.
+    #[test]
+    fn whole_sections_are_committed_at_once() {
+        let bytes = 4 * PAGE;
+        let whole = made(bytes, Making::Whole).unwrap();
+        assert_eq!(whole.size(), bytes + TAIL);
+        let view = whole.map().unwrap();
+        assert!(ravana_sys::vm::readable(view.as_ptr().addr(), bytes));
+        assert!(view.write(bytes - 4, b"last"));
+        assert!(last_page_committed(&whole, bytes));
+        let shown = made(bytes, Making::AsShown).unwrap();
+        let bare = shown.map().unwrap();
+        assert!(!ravana_sys::vm::readable(bare.as_ptr().addr(), 1));
+    }
 }

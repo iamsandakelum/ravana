@@ -277,12 +277,12 @@ What Linux changes:
 
 - The console shows plain lines, not panels. The launch screen does not show; `ravana` starts the game at once.
 - Linux places Ravana's threads on the CPU's cores.
+- The game's memory keeps its bytes while Ravana maps it again: a game thread that touches it then waits a moment.
 - Ravana's own helper shaders come compiled with the build, as the layer's own compiler leaves out their root signatures.
 - The D3D12-to-Vulkan layer keeps its shader cache in Ravana's folder, never in the game folder, and compiled pipelines in Ravana's pipeline library.
 
 Not done yet:
 
-- A fix for a rare race while the game's memory is mapped again, which can lose a write.
 - Safety settings for NVIDIA GPUs under the D3D12-to-Vulkan layer, and its own forms of the translated shaders.
 - A Linux build of `ravana.exe`, and the launch screen on Linux.
 - Frame rate, DLSS, Frame Generation and ray tracing are not measured on Linux yet.
