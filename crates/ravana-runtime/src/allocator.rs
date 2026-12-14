@@ -7,9 +7,10 @@
 //! the process heap, so the title's blocks and Ravana's never share one.
 //! The bytes of Ravana's blocks alive are counted, in sixteen counters a
 //! thread picks by its id, so the line on the process's private memory
-//! names them.
+//! names them, with the bytes mimalloc holds committed from Windows.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 
 use mimalloc::MiMalloc;
@@ -28,6 +29,76 @@ const PROCESS_HEAP: u8 = 2;
 
 /// The allocator chosen at the first allocation.
 static CHOSEN: AtomicU8 = AtomicU8::new(UNCHOSEN);
+
+/// The version of mimalloc whose statistics this reads: 3.3.2.
+pub(crate) const MIMALLOC_VERSION: c_int = 30302;
+
+/// The version of mimalloc's statistics this reads.
+const STATS_VERSION: usize = 5;
+
+/// The bytes of mimalloc's statistics of that version.
+const STATS_BYTES: usize = 4368;
+
+/// The words of mimalloc's statistics past their size and version.
+const STATS_WORDS: usize = (STATS_BYTES - 2 * size_of::<usize>()) / size_of::<i64>();
+
+/// The word of mimalloc's statistics past their size and version that
+/// holds the bytes it has committed now: the third word of its third
+/// count, after the pages' and the reserved bytes'.
+const COMMITTED_NOW: usize = 8;
+
+/// mimalloc's statistics of the version it was written against: their
+/// size and version, then counts of three words and counters of one.
+#[repr(C)]
+struct Stats {
+    /// Their bytes.
+    size: usize,
+    /// Their version.
+    version: usize,
+    /// The counts and counters.
+    words: [i64; STATS_WORDS],
+}
+
+/// mimalloc's group of heaps, as it names one.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Group {
+    /// Its id.
+    id: *mut c_void,
+}
+
+unsafe extern "C" {
+    /// mimalloc's version, as major, two digits of minor and two of patch.
+    safe fn mi_version() -> c_int;
+
+    /// The group of heaps the process starts with, which every thread's
+    /// heap belongs to.
+    safe fn mi_subproc_main() -> Group;
+
+    /// Copies `group`'s own statistics, those of the memory it takes from
+    /// Windows, into `stats`, whose size and version must be mimalloc's;
+    /// whether they were.
+    fn mi_subproc_stats_get_exclusive(group: Group, stats: *mut Stats) -> bool;
+}
+
+/// The bytes mimalloc holds committed from Windows now, in its arenas and
+/// outside them; 0 with the process heap chosen, or where mimalloc's
+/// statistics are not of the shape this reads.
+pub(crate) fn heap_committed() -> u64 {
+    if CHOSEN.load(Ordering::Acquire) != MIMALLOC || mi_version() != MIMALLOC_VERSION {
+        return 0;
+    }
+    let mut stats = Stats {
+        size: STATS_BYTES,
+        version: STATS_VERSION,
+        words: [0; STATS_WORDS],
+    };
+    let copied = unsafe { mi_subproc_stats_get_exclusive(mi_subproc_main(), &raw mut stats) };
+    if !copied {
+        return 0;
+    }
+    u64::try_from(stats.words[COMMITTED_NOW]).unwrap_or(0)
+}
 
 /// A counter alone on its cache line.
 #[repr(align(64))]
@@ -145,7 +216,19 @@ unsafe impl GlobalAlloc for Chosen {
 
 #[cfg(test)]
 mod counted_tests {
-    use super::alive;
+    use super::{MIMALLOC_VERSION, alive, heap_committed, mi_version};
+
+    /// The mimalloc linked is the one whose statistics and options this
+    /// reads, so a new version fails here before the words read go stale;
+    /// a block of 64 MiB held counts in its committed bytes.
+    #[test]
+    fn mimalloc_is_the_version_read() {
+        assert_eq!(mi_version(), MIMALLOC_VERSION);
+        let block = vec![7_u8; 64 << 20];
+        let committed = heap_committed();
+        assert!(committed >= 64 << 20, "{committed}");
+        drop(block);
+    }
 
     /// A block of 64 MiB counts as alive while it is held and no more once
     /// it goes, within what the other tests' threads allocate meanwhile.

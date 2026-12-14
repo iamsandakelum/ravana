@@ -12,7 +12,7 @@ use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapFree};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -167,6 +167,29 @@ pub fn layered() -> bool {
                 || export("kernel32.dll", DOS_PATH).is_some()
         })
     })
+}
+
+/// The functions asked of [`callable`] under the layer, each with whether
+/// it may be called.
+static CALLABLE: Mutex<Vec<(&'static str, bool)>> = Mutex::new(Vec::new());
+
+/// Whether this process may call `name`, a function the module holding
+/// this code imports by name: always on Windows; under the layer only
+/// where the import is bound to the layer's own code, not to a stub of its
+/// own that ends the process at the call, as one for a function it lacks
+/// or leaves unimplemented, nor where the module imports no function of
+/// that name. Found once a name.
+pub(crate) fn callable(name: &'static str) -> bool {
+    if !layered() {
+        return true;
+    }
+    let mut known = CALLABLE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&(_, callable)) = known.iter().find(|(asked, _)| *asked == name) {
+        return callable;
+    }
+    let callable = library::own_import_unimplemented(name.as_bytes()) == Some(false);
+    known.push((name, callable));
+    callable
 }
 
 /// Whether the switch's text `text` (none when unset) skips the calls.
@@ -658,10 +681,31 @@ pub fn facts() -> Option<Facts> {
 mod tests {
     use super::{
         D3D12_CACHE_FOLDER, D3D12_OPTIONS, D3D12_UNUSED_EXTENSIONS, Known, OPEN_AMD_EXPERIMENTAL,
-        OPEN_AMD_NAME, OPEN_AMD_TESTED, TOOLS, d3d12_names, dos_path, facts, fnv1a, layered,
-        linux_rooted, manifest_library, mask, mask_with, names_in, nvidia_version, open_amd,
-        placement_skipped, pretend, skips, unix_path, windows_path,
+        OPEN_AMD_NAME, OPEN_AMD_TESTED, TOOLS, callable, d3d12_names, dos_path, facts, fnv1a,
+        layered, linux_rooted, manifest_library, mask, mask_with, names_in, nvidia_version,
+        open_amd, placement_skipped, pretend, skips, unix_path, windows_path,
     };
+
+    /// Every function may be called on Windows; under the layer, as a test
+    /// thread takes it on Windows, one the test imports that is bound to
+    /// Windows' own code may, and one it never imports may not. In the
+    /// test lane on Linux the working set's query is the layer's own code.
+    #[test]
+    fn callable_functions_are_those_bound_to_code() {
+        let _ = crate::vm::resident(&[]);
+        let lane = std::env::var_os("RAVANA_LANE").is_some();
+        if !lane {
+            assert!(callable("NoFunctionHasThisName"));
+        }
+        std::thread::spawn(|| {
+            pretend(Some(true));
+            assert!(callable("K32QueryWorkingSetEx"));
+            assert!(!callable("NoFunctionHasThisName"));
+            pretend(None);
+        })
+        .join()
+        .unwrap();
+    }
 
     /// A name is found where it stands alone between NULs, exactly, and
     /// not inside a longer text; the first of each is kept.

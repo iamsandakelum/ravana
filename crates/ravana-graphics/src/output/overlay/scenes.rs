@@ -418,12 +418,18 @@ pub(super) const fn applied() -> Applied {
 }
 
 /// Ravana's heap and the streamed arena of a 31-minute run, with the
-/// shaders its heap held.
+/// shaders its heap held, what it held committed, and the working set of a
+/// 23-minute one.
 const fn ram() -> Ram {
     Ram {
         alive: 1_778.0,
         arena: 2_295.0,
         shaders: 212.0,
+        committed: 4_541.0,
+        resident: 13_849.0,
+        resident_heap: 4_210.0,
+        resident_pc: 3_308.0,
+        resident_arena: 1_957.0,
     }
 }
 

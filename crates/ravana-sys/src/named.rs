@@ -44,9 +44,14 @@ pub fn name_of(base: usize) -> Option<&'static str> {
         .map(|&(_, name)| name)
 }
 
+/// Every name given, each with its allocation's base, the newest last.
+pub fn all() -> Vec<(usize, &'static str)> {
+    NAMES.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{name_base, name_holder, name_of};
+    use super::{all, name_base, name_holder, name_of};
 
     /// A base named takes its latest name; an allocation is named by any
     /// address it holds, its base found as the system gives it; a base
@@ -62,5 +67,9 @@ mod tests {
         let base = crate::vm::query(inside).unwrap().allocation_base;
         assert_eq!(name_of(base), Some("probe"));
         assert_eq!(name_of(0x10), None);
+        let every = all();
+        assert!(every.contains(&(base, "probe")));
+        assert!(every.contains(&(0x7000_1000_0000, "second")));
+        assert!(!every.contains(&(0x7000_1000_0000, "first")));
     }
 }

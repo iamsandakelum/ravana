@@ -649,9 +649,11 @@ fn upkeep(panel: &mut Panel, sweep: Option<Sweep>, heaps: Option<KeptHeaps>) {
 /// streamed arena handed out against the pool's budget, crimson over it,
 /// and the game's own budget after it, dim, where the pool was lowered;
 /// the memory the streamed buffers' allotments hold against their buffers
-/// whole; and
-/// Ravana's heap's blocks alive with the shader containers and
-/// translations among them, dim.
+/// whole;
+/// Ravana's heap's blocks alive, what it holds committed where known, and
+/// the shader containers and translations among them, dim; and the
+/// process's working set with what of Ravana's heap, its kept heaps of the
+/// PC's memory and the arena lies in it, where it was looked at.
 fn pc_memory(panel: &mut Panel, told: &Told) {
     match (told.pool, told.ram) {
         (Some(pool), ram) => {
@@ -681,8 +683,27 @@ fn pc_memory(panel: &mut Panel, told: &Told) {
     }
     if let Some(ram) = told.ram {
         let mut right = value(&gigabytes(ram.alive), VALUE, " GB");
+        if ram.committed > 0.0 {
+            right.push(span(
+                &format!(" · {} COMMITTED", gigabytes(ram.committed)),
+                DIM,
+            ));
+        }
         right.push(span(&format!(" · SHADERS {:.0} MB", ram.shaders), DIM));
         panel.row("RAVANA HEAP", right);
+        if ram.resident > 0.0 {
+            let mut right = value(&gigabytes(ram.resident), VALUE, " GB");
+            right.push(span(
+                &format!(
+                    " · HEAP {} · PC {} · ARENA {}",
+                    gigabytes(ram.resident_heap),
+                    gigabytes(ram.resident_pc),
+                    gigabytes(ram.resident_arena)
+                ),
+                DIM,
+            ));
+            panel.row("RESIDENT", right);
+        }
     }
 }
 

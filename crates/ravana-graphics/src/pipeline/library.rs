@@ -385,6 +385,9 @@ impl Library {
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
             MappedFile::open(&wide, VIEW_PLACEMENT).ok()
         });
+        if let Some(first) = mapped.as_ref().and_then(|blob| blob.bytes().first()) {
+            ravana_sys::named::name_base(std::ptr::from_ref(first).addr(), "pipeline_library");
+        }
         let (kept, blob) = match mapped {
             Some(blob) => match driver(&device, blob.bytes()) {
                 Ok(driver) => {
