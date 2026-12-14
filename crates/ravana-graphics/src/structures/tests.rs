@@ -36,8 +36,9 @@ use super::{
     ALLOW_COMPACTION, ALLOW_UPDATE, BLOCKS, BOOK, BUILDS, COMPACTED, COPIED_FLOATS, COPIED_INDICES,
     COUNTS, Calling, GIVEN, Inputs, Instances, Job, PAST, Positions, Ready, Refusal, TOP_ALIKE,
     TOP_BUILDS, TOP_INSTANCES, TOP_UPDATES, Triangles, UNCOMPACTED, UNPACKED_INDICES,
-    UNPACKED_POSITIONS, UPDATE, UPDATES, at, block_made, bounded_transform, called_shape,
-    given_back, keeping, overlapping, record_copy, record_given, record_jobs, refits, shape_of,
+    UNPACKED_POSITIONS, UPDATE, UPDATES, WHOLE_COPY_WAITS, at, block_made, bounded_transform,
+    called_shape, given_back, keeping, overlapping, record_copy, record_given, record_jobs, refits,
+    shape_of,
 };
 use crate::host::HostQueue;
 use crate::list::host::HostList;
@@ -2344,6 +2345,85 @@ fn structures_are_compacted_on_the_card() {
     }
     let sizes = sizes_on_the_card(host, list, &[compacted]);
     assert!(sizes[0] > 0 && sizes[0] <= size, "{sizes:?} {size}");
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: a bottom level built for updates and to be compacted,
+/// copied where the title asks it compacted once the card wrote its
+/// compacted size, is cloned whole into a range as long as its own, with a
+/// full barrier on each side, on a test thread that takes the process to
+/// run under the compatibility layer on an NVIDIA card, and compacted
+/// with no full barrier on any other card or with the layer not taken; the
+/// copies stand and the debug layer, when it is on, says nothing.
+#[test]
+fn updatable_structures_are_copied_whole_under_the_layer_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, kept, compacted) = (0x7E3A_0000_0000_u64, 0x7E3A_0010_0000, 0x7E3A_0020_0000);
+    let mut list = HostList::fresh(host).unwrap();
+    let triangles = Inputs::Bottom(vec![triangle(&vertices, &indices)]);
+    recorded(
+        host,
+        &mut list,
+        &[job(bottom, ALLOW_UPDATE | ALLOW_COMPACTION, 0, triangles)],
+        false,
+    );
+    brought_up(
+        host,
+        vertices.as_ptr().expose_provenance(),
+        size_of_val(&vertices),
+    );
+    brought_up(
+        host,
+        indices.as_ptr().expose_provenance(),
+        size_of_val(&indices),
+    );
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    assert_eq!(host.removed(), None);
+    list.recycle();
+    let (size, len) = {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        let standing = book.get(&bottom).unwrap();
+        (
+            standing.compacted.as_ref().unwrap().read(),
+            standing.range.len(),
+        )
+    };
+    assert!(size > 0 && size <= len, "{size} {len}");
+    let mut list = HostList::fresh(host).unwrap();
+    let waits = WHOLE_COPY_WAITS.load(Ordering::Relaxed);
+    ravana_sys::layer::pretend(Some(true));
+    copied_now(host, &mut list, (kept, bottom), true);
+    ravana_sys::layer::pretend(None);
+    let whole_waits = if host.nvidia() { 2 } else { 0 };
+    assert_eq!(
+        WHOLE_COPY_WAITS.load(Ordering::Relaxed),
+        waits + whole_waits
+    );
+    copied_now(host, &mut list, (compacted, bottom), true);
+    assert_eq!(
+        WHOLE_COPY_WAITS.load(Ordering::Relaxed),
+        waits + whole_waits
+    );
+    let fitted = size.div_ceil(256) * 256;
+    {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        let whole = if host.nvidia() { len } else { fitted };
+        assert_eq!(book.get(&kept).unwrap().range.len(), whole);
+        assert_eq!(book.get(&compacted).unwrap().range.len(), fitted);
+    }
+    let sizes = sizes_on_the_card(host, list, &[kept, compacted]);
+    assert!(sizes.iter().all(|&size| size > 0), "{sizes:?}");
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 

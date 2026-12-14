@@ -170,6 +170,41 @@ static STRUCTURES: Flag = Flag::new("RAVANA_HOST_STRUCTURES", Rule::OnlyIfOne);
 /// unless 0.
 static OWN_COMPACTION: Flag = Flag::new("RAVANA_RT_OWN_COMPACTION", Rule::OnUnlessZero);
 
+/// Whether structures built for updates are copied whole where the title
+/// asks them compacted, under the compatibility layer on an NVIDIA card:
+/// `RAVANA_LAYER_KEEP_UPDATABLE`, on unless 0.
+static LAYER_KEEP_UPDATABLE: Flag = Flag::new("RAVANA_LAYER_KEEP_UPDATABLE", Rule::OnUnlessZero);
+
+/// Whether structure copies get a full barrier on each side under the
+/// compatibility layer on an NVIDIA card:
+/// `RAVANA_LAYER_STRUCTURE_COPY_WAITS`, on unless 0.
+static LAYER_COPY_WAITS: Flag = Flag::new("RAVANA_LAYER_STRUCTURE_COPY_WAITS", Rule::OnUnlessZero);
+
+/// The full barriers recorded around structure copies, for the tests.
+#[cfg(test)]
+pub(crate) static WHOLE_COPY_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether structure copies on `host` get a full barrier on each side:
+/// under the compatibility layer on an NVIDIA card, unless
+/// `RAVANA_LAYER_STRUCTURE_COPY_WAITS` is 0.
+fn copies_waited_whole(host: &Host) -> bool {
+    ravana_sys::layer::layered() && host.nvidia() && LAYER_COPY_WAITS.on()
+}
+
+/// Records on `list` of `host`, on one side of structure copies, a wait
+/// for every unordered access, and where [`copies_waited_whole`] a full
+/// barrier too: the D3D12-to-Vulkan layer gives that wait the stages of
+/// builds, traces and shaders but not the stage its structure copies run
+/// in.
+pub(super) fn copy_wait(host: &Host, list: &ID3D12GraphicsCommandList4) {
+    unsafe { list.ResourceBarrier(&[crate::list::barrier::every_access()]) };
+    if copies_waited_whole(host) {
+        crate::list::barrier::everything(host.device(), list);
+        #[cfg(test)]
+        WHOLE_COPY_WAITS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Whether host structures' memory is bound by the card's:
 /// `RAVANA_RT_MEMORY_BOUND`, on unless 0.
 static MEMORY_BOUND: Flag = Flag::new("RAVANA_RT_MEMORY_BOUND", Rule::OnUnlessZero);
@@ -3331,8 +3366,7 @@ fn compact_own(host: &Host, list: &mut HostList) {
     };
     list.time_work(host, crate::output::card_times::Program::Own(STAMPED));
     let list4: &ID3D12GraphicsCommandList4 = &newest;
-    let wait = [crate::list::barrier::every_access()];
-    unsafe { list4.ResourceBarrier(&wait) };
+    copy_wait(host, list4);
     let items = ready
         .iter()
         .map(|(at, built, _)| chunks::Item {
@@ -3365,7 +3399,7 @@ fn compact_own(host: &Host, list: &mut HostList) {
         }
     }
     chunks::end(list4);
-    unsafe { list4.ResourceBarrier(&wait) };
+    copy_wait(host, list4);
     stamps::record(host, list, &stamped);
 }
 
@@ -3412,11 +3446,19 @@ fn source_for_copy(host: &Host, list: &mut HostList, from: u64, asked: Option<&R
     }
 }
 
+/// Whether a structure built for updates is copied whole where the title
+/// asks it compacted on `host`: under the compatibility layer on an NVIDIA
+/// card, unless `RAVANA_LAYER_KEEP_UPDATABLE` is 0.
+fn keeps_updatable_whole(host: &Host) -> bool {
+    ravana_sys::layer::layered() && host.nvidia() && LAYER_KEEP_UPDATABLE.on()
+}
+
 /// Records on `list` of `host` a copy of the structure at title address
 /// `from` to `to`: where `compact` asks it and the card wrote the
 /// structure's compacted size as its build ended, a compaction into a
 /// range of that size, which takes updates as its source did and is not
-/// compacted again; else a clone in a range of its size, which keeps where
+/// compacted again, but for a structure built for updates where
+/// [`keeps_updatable_whole`]; else a clone in a range of its size, which keeps where
 /// its source's compacted size is written. A top level is cloned while top
 /// levels are built in place, not counted as uncompacted: one built in its
 /// source's range before the card runs the copy may compact larger, or not
@@ -3445,7 +3487,8 @@ fn record_copy(
     };
     #[cfg(test)]
     ledger::note(list.number(), false, (source.range.slot(), source.stamp));
-    let compacts = compact && !(source.top && tops_in_place());
+    let whole = source.flags & ALLOW_UPDATE != 0 && keeps_updatable_whole(host);
+    let compacts = compact && !(source.top && tops_in_place()) && !whole;
     let compacted = compacts.then(|| compacted_len(&source)).flatten();
     if compacts && compacted.is_none() {
         COUNTS[UNCOMPACTED].fetch_add(1, Ordering::Relaxed);
@@ -3454,13 +3497,12 @@ fn record_copy(
         return;
     };
     let list4: &ID3D12GraphicsCommandList4 = &newest;
-    let wait = [crate::list::barrier::every_access()];
     let mode = if compacted.is_some() {
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
     } else {
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
     };
-    unsafe { list4.ResourceBarrier(&wait) };
+    copy_wait(host, list4);
     let item = chunks::Item {
         destination: to,
         source: from,
@@ -3485,7 +3527,7 @@ fn record_copy(
         Some(into)
     });
     chunks::end(list4);
-    unsafe { list4.ResourceBarrier(&wait) };
+    copy_wait(host, list4);
     let stamp = stamps::next();
     stamps::record(host, list, &[(range.slot(), stamp)]);
     COUNTS[COPIES].fetch_add(1, Ordering::Relaxed);
