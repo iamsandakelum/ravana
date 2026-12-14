@@ -4,12 +4,14 @@
 //! joins filled once every block is lowered.
 
 use super::attempt::{Attempt, DataJoin, Failure, Form, refused};
+use super::origins::Origins;
 use super::rounds::{counted_out, stated_rounds};
 use super::sized::stale;
 use crate::dxil::container::Kind;
+use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Block, Predicate};
 use crate::emit::binding::CUT_OFF;
-use crate::front::ir::{Def, Site, Value};
+use crate::front::ir::{Def, Exit, Op, Site, Value};
 use crate::hash::FastSet;
 use crate::lanes::bdd::Node;
 use crate::lanes::form::LaneExit;
@@ -33,6 +35,20 @@ const MISMATCHED: &str = "a join of mismatched values";
 
 /// Why a lane mask read as a number is missing.
 pub(super) const MASK_AS_DATA: &str = "a lane mask read as data";
+
+/// What a join of a scalar a region skipped where no lane runs writes
+/// takes in the last resort: each lane's value as its own way brings it,
+/// where the console's whole wave takes the region's once any lane ran it.
+pub(super) const SKIPPED_SCALAR: &str =
+    "a scalar a skipped region writes joined for each lane by its own way";
+
+/// The last SGPR that holds a dword rather than a condition register.
+const LAST_DWORD_SGPR: u16 = 105;
+
+/// The lanes of a console wave of 32, which a host wave holds whole where
+/// the program runs with its console's lanes or the host's waves have no
+/// more.
+const NARROW_WAVE: u32 = 32;
 
 /// What an SCC join takes, with the last resort's bounded regions, where
 /// lanes may come by an edge their console wave did not take, though no
@@ -441,6 +457,23 @@ impl Attempt<'_> {
             numbers,
         };
         let compute = self.kind == Kind::Compute;
+        if shape.read
+            && compute
+            && shape.numbers
+            && join.places.is_none()
+            && self.skipped_scalar(join.block, join.index)
+        {
+            if self.modes.last_resort {
+                self.out.inexact.insert(SKIPPED_SCALAR);
+            } else {
+                let sources = self.sources(join.block);
+                self.needs.extend(sources.iter().map(|&(_, from)| from));
+                return Err(Failure::Retry {
+                    join: phi.value,
+                    reason: MASK_AS_DATA,
+                });
+            }
+        }
         if shape.bit && shape.read && compute && self.parted_join(join.block, &phi.arguments) {
             return Err(Failure::Retry {
                 join: phi.value,
@@ -456,6 +489,11 @@ impl Attempt<'_> {
                     })?;
             let arrival = self.arrival(from, join.block);
             self.out.module.incoming(join.phi, brought, arrival);
+            if let Some(places) = join.places {
+                let place = u32::try_from(self.place[from]).unwrap_or(u32::MAX);
+                let place = self.int(place);
+                self.out.module.incoming(places, place, arrival);
+            }
         }
         Ok(())
     }
@@ -520,6 +558,128 @@ impl Attempt<'_> {
             Some(Form::Missing(reason)) => reason,
             Some(Form::Number(_)) | None => MISMATCHED,
         })
+    }
+
+    /// Whether, with the switch on, join `index` of block `block` is of an
+    /// SGPR holding a number that a region skipped where no lane runs
+    /// writes, its edges bringing values of more than one origin, a copy, a
+    /// parked save, the same computation or a load of the same constant
+    /// again bringing its original's ([`Origins`]): an edge comes from a
+    /// block ending in `s_cbranch_execz` that takes it here, past the
+    /// region, which a branch each lane takes its own way opens. The
+    /// console's wave runs the region's scalar code once any lane is in
+    /// `EXEC`, so every lane of the wave reads the region's value after the
+    /// join, where a lane that skipped the region on its own would read the
+    /// one from before it.
+    fn skipped_scalar(&mut self, block: usize, index: usize) -> bool {
+        if !self.switches.skipped_scalars {
+            return false;
+        }
+        let ir = self.ir;
+        let phi = &ir.blocks[block].phis[index];
+        let dword_sgpr = phi.register.0 <= LAST_DWORD_SGPR;
+        if !dword_sgpr || Origins::new(ir, &self.defs).one(&phi.arguments) {
+            return false;
+        }
+        self.sources(block).iter().any(|&(_, from)| {
+            let body = &ir.blocks[from];
+            let skipping = body
+                .ops
+                .last()
+                .is_some_and(|op| op.machine.name() == "s_cbranch_execz");
+            let past = matches!(body.exit, Exit::Branch { taken, .. } if taken == block);
+            skipping
+                && past
+                && self
+                    .lane_regions()
+                    .is_some_and(|regions| regions.branches_at(from))
+        })
+    }
+
+    /// Whether the console wave takes join `index` of block `block` as a
+    /// whole: a dword join of numbers of a compute program in waves of 32
+    /// lanes whose host wave holds the console wave whole ([`NARROW_WAVE`]),
+    /// no edge bringing it back from later in the program, of a scalar a
+    /// skipped region writes ([`Attempt::skipped_scalar`]), that something
+    /// reads. Its value is then the one the lane that came the wave's way
+    /// brings ([`Attempt::wave_way`]), with no branch taken by the whole
+    /// wave.
+    pub(super) fn wave_join(&mut self, block: usize, index: usize) -> bool {
+        let ir = self.ir;
+        let phi = &ir.blocks[block].phis[index];
+        let held = self.console_lanes || self.host.widest_wave == NARROW_WAVE;
+        let whole_wave = self.kind == Kind::Compute && !ir.wave64 && self.halves.is_none() && held;
+        if !whole_wave || self.followed_mask(phi.value) {
+            return false;
+        }
+        let place = self.place[block];
+        let forward = self
+            .sources(block)
+            .iter()
+            .all(|&(_, from)| self.place[from] < place);
+        let numbers = phi
+            .arguments
+            .iter()
+            .any(|&argument| matches!(self.known(argument), Some(Form::Number(_))));
+        forward && numbers && self.skipped_scalar(block, index) && self.read_somewhere(phi.value)
+    }
+
+    /// Whether an instruction reads `value`, or the value of a join it
+    /// feeds, through joins.
+    fn read_somewhere(&self, value: Value) -> bool {
+        let ir = self.ir;
+        let mut seen = FastSet::default();
+        let mut pending = vec![value];
+        while let Some(at) = pending.pop() {
+            if !seen.insert(at) {
+                continue;
+            }
+            for body in &ir.blocks {
+                let reads = |op: &Op| op.reads.iter().any(|&(_, read)| read == at);
+                if body.ops.iter().any(reads) {
+                    return true;
+                }
+                let joined = body.phis.iter().filter(|phi| phi.arguments.contains(&at));
+                pending.extend(joined.map(|phi| phi.value));
+            }
+        }
+        false
+    }
+
+    /// The phi of the place each edge of the join `made` comes from, to
+    /// fill with the join, and the value of the join the console wave
+    /// reads: the one the edge the wave came by brings, read from a lane
+    /// that came by it. The wave runs the blocks a lane does in program
+    /// order, a region once any lane enters it, so it comes in by the edge
+    /// of the latest block any lane came from, in reverse postorder; the
+    /// first lane that came by it brings what the wave's scalar code made.
+    pub(super) fn wave_way(&mut self, made: dxil::Value) -> (dxil::Value, dxil::Value) {
+        let places = self.out.module.phi(self.current, self.out.types.int);
+        let latest = self.wave_latest(places);
+        let came = self.compare(Predicate::Eq, places, latest);
+        let lanes = self.ballot(came);
+        let lane = self.unary(Operation::FirstbitLo, lanes);
+        (places, self.read_at(made, lane))
+    }
+
+    /// The largest of the unsigned dword `value` over the lanes of the
+    /// wave running, in the current block.
+    fn wave_latest(&mut self, value: dxil::Value) -> dxil::Value {
+        let types = self.out.types;
+        let function = self.out.module.operation(
+            Operation::WaveActiveOp,
+            types.int,
+            types.int,
+            &[types.int, types.byte, types.byte],
+        );
+        let largest = self.out.module.i8(3);
+        let unsigned = self.out.module.i8(1);
+        self.out.module.call_operation(
+            self.current,
+            function,
+            Operation::WaveActiveOp,
+            &[value, largest, unsigned],
+        )
     }
 
     /// Whether the SCC join of block `block`, whose arguments by edge are

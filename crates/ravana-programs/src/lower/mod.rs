@@ -111,6 +111,7 @@ mod order;
 mod ordered;
 #[cfg(test)]
 mod ordered_tests;
+mod origins;
 mod own_bits;
 #[cfg(test)]
 mod own_bits_tests;
@@ -154,6 +155,8 @@ mod shuffle_tests;
 mod sized;
 #[cfg(test)]
 mod sized_tests;
+#[cfg(test)]
+mod skipped_tests;
 mod slots;
 #[cfg(test)]
 mod slots_tests;
@@ -212,6 +215,7 @@ pub const INEXACT: &[&str] = &[
     crate::emit::ladder::LOCAL_APPROXIMATE,
     crate::emit::ladder::ANY_MASK,
     halves::COUNTERS_EITHER_ORDER,
+    flow::SKIPPED_SCALAR,
 ];
 
 /// Why a program fails when a join it declared missing is found missing

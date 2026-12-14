@@ -890,11 +890,12 @@ impl Attempt<'_> {
     /// console wave's first lane under the guard; unguarded, with the
     /// first-lane shortcut, the lower half's first lane, which runs; else
     /// the lower half's where it has a lane under the guard, the upper
-    /// half's where not, both answers exchanged at one meeting where the
-    /// halves meet on their own. Where not every lane runs, the host wave's
-    /// own first lane, named inexact, when the switch says so or only
-    /// first-lane reads tie the halves. In local waves, or where the halves
-    /// do not exchange, the host wave's own.
+    /// half's where only it has one, lane 0's where neither has one, both
+    /// answers exchanged at one meeting where the halves meet on their own
+    /// ([`Attempt::first_of_halves`]). Where not every lane runs, the host
+    /// wave's own first lane, named inexact, when the switch says so or
+    /// only first-lane reads tie the halves. In local waves, or where the
+    /// halves do not exchange, the host wave's own.
     ///
     /// # Errors
     ///
@@ -924,16 +925,37 @@ impl Attempt<'_> {
             let has = self.widen(any);
             let pairs = self.halves.as_ref().and_then(|halves| halves.pairs);
             let numbers = self.numbers();
-            let [[lower_has, _], [lower, upper]] = match (pairs, numbers) {
+            let [held, firsts] = match (pairs, numbers) {
                 (Some(pairs), Some(numbers)) => self.pair_exchange(pairs, numbers, [has, mine]),
                 _ => [self.exchange(has), self.exchange(mine)],
             };
-            let zero = self.int(0);
-            let held = self.compare(Predicate::Ne, lower_has, zero);
-            self.select(held, lower, upper)
+            self.first_of_halves(held, firsts)
         };
         self.write_scalars(op, read);
         Ok(())
+    }
+
+    /// The console wave's first lane under the guard, from whether each of
+    /// its halves has a lane under it, `held`, and each half's first lane,
+    /// `firsts`, lower first: the lower half's where it has one, and the
+    /// upper half's where only it has one; where neither has one, the
+    /// lower half's first lane, the console wave's lane 0, as the console
+    /// reads lane 0 with no lane in `EXEC`, or with the switch off the upper
+    /// half's.
+    pub(super) fn first_of_halves(
+        &mut self,
+        [lower_has, upper_has]: [dxil::Value; 2],
+        [lower, upper]: [dxil::Value; 2],
+    ) -> dxil::Value {
+        let zero = self.int(0);
+        let lower_held = self.compare(Predicate::Ne, lower_has, zero);
+        let lower_read = if self.switches.first_lane_empty {
+            let upper_empty = self.compare(Predicate::Eq, upper_has, zero);
+            self.binary(Binary::Or, lower_held, upper_empty)
+        } else {
+            lower_held
+        };
+        self.select(lower_read, lower, upper)
     }
 
     /// The value `value` holds in the host wave's first lane under

@@ -158,7 +158,11 @@ impl LoopLimit {
 /// lane of a console wave leaves on its own taken as one not every lane
 /// runs unless `RAVANA_LANE_LOOPS` is `0`; the halves of a console wave
 /// alone in its group taking turns at its LDS counters unless
-/// `RAVANA_COUNTER_TURNS` is `0`; first-lane reads of values alike
+/// `RAVANA_COUNTER_TURNS` is `0`; a first-lane read with no lane in `EXEC`
+/// taking lane 0 unless `RAVANA_FIRSTLANE_EMPTY` is `0`; a scalar a skipped
+/// region writes read wave-wide after it unless `RAVANA_SKIPPED_SCALARS` is
+/// `0`; the tile count and the tiled renderer reading the tile flags as
+/// words unless `RAVANA_TILE_WORDS` is `0`; first-lane reads of values alike
 /// in every lane taken as each lane's own unless `RAVANA_FIRSTLANE_ALIKE` is
 /// `0`; console thread numbers claimed from a counter in groups of more than
 /// 32 threads of waves of 32 lanes unless `RAVANA_WAVE_BASES` is `0`; group
@@ -232,6 +236,9 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         lds_zero: read("RAVANA_LDS_ZERO").as_deref() != Some("0"),
         lane_loops: read("RAVANA_LANE_LOOPS").as_deref() != Some("0"),
         counter_turns: read("RAVANA_COUNTER_TURNS").as_deref() != Some("0"),
+        first_lane_empty: read("RAVANA_FIRSTLANE_EMPTY").as_deref() != Some("0"),
+        skipped_scalars: read("RAVANA_SKIPPED_SCALARS").as_deref() != Some("0"),
+        tile_words: read("RAVANA_TILE_WORDS").as_deref() != Some("0"),
         amd: AMD_SWITCHES
             .iter()
             .fold(AmdForms::ALL, |forms, &(form, name)| {
@@ -852,6 +859,41 @@ mod tests {
         assert!(lower_switches(|_| None).lane_loops);
         let off = lower_switches(|name| (name == "RAVANA_LANE_LOOPS").then(|| String::from("0")));
         assert!(!off.lane_loops);
+    }
+
+    /// The tile count and the tiled renderer read the tile flags as words
+    /// unless `RAVANA_TILE_WORDS` is `0`.
+    #[test]
+    fn tile_words_are_on_unless_switched_off() {
+        assert!(super::LowerSwitches::default().tile_words);
+        assert!(lower_switches(|_| None).tile_words);
+        let off = lower_switches(|name| (name == "RAVANA_TILE_WORDS").then(|| String::from("0")));
+        assert!(!off.tile_words);
+        assert!(off.skipped_scalars);
+    }
+
+    /// A scalar a skipped region writes is read wave-wide after it unless
+    /// `RAVANA_SKIPPED_SCALARS` is `0`.
+    #[test]
+    fn skipped_scalars_are_on_unless_switched_off() {
+        assert!(super::LowerSwitches::default().skipped_scalars);
+        assert!(lower_switches(|_| None).skipped_scalars);
+        let off =
+            lower_switches(|name| (name == "RAVANA_SKIPPED_SCALARS").then(|| String::from("0")));
+        assert!(!off.skipped_scalars);
+        assert!(off.first_lane_empty);
+    }
+
+    /// A first-lane read with no lane in `EXEC` takes the console wave's
+    /// lane 0 unless `RAVANA_FIRSTLANE_EMPTY` is `0`.
+    #[test]
+    fn first_lane_empty_is_on_unless_switched_off() {
+        assert!(super::LowerSwitches::default().first_lane_empty);
+        assert!(lower_switches(|_| None).first_lane_empty);
+        let off =
+            lower_switches(|name| (name == "RAVANA_FIRSTLANE_EMPTY").then(|| String::from("0")));
+        assert!(!off.first_lane_empty);
+        assert!(off.counter_turns);
     }
 
     /// The fog's tile classifier keeps its tiles inside the grid unless

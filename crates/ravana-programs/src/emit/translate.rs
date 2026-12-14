@@ -201,7 +201,7 @@ pub fn translate_lifted(
                 key: lift::key(data),
                 accc_only: container.part(Tag::DXIL).is_none(),
                 modes: LowerModes {
-                    word_view: word_view(lift::key(data)),
+                    word_view: word_view(lift::key(data), options.switches.tile_words),
                     skips_kept: options.ladder.skips_kept,
                     ..LowerModes::default()
                 },

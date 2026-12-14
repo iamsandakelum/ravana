@@ -294,8 +294,8 @@ impl Attempt<'_> {
     /// thread of the group runs the block alike and the halves have dwords
     /// to meet in: each half's first lane under the guard, and whether it
     /// has one, exchanged at one meeting of the two on their own, the lower
-    /// half's value where it has a lane and the upper's where not; none
-    /// elsewhere.
+    /// half's value where it has a lane, the upper's where only it has one
+    /// and lane 0's where neither has one; none elsewhere.
     pub(super) fn mesh_first_lane(&mut self, op: &Op) -> Option<Result<(), &'static str>> {
         let pairs = self.mesh_pairs?;
         if !self.group_runs_alike(self.site.block) {
@@ -316,10 +316,8 @@ impl Attempt<'_> {
         let (mine, any) = self.first_under(value, guard);
         let has = self.widen(any);
         let numbers = self.mesh_numbers(pairs);
-        let [[lower_has, _], [lower, upper]] = self.pair_exchange(pairs, numbers, [has, mine]);
-        let zero = self.int(0);
-        let held = self.compare(Predicate::Ne, lower_has, zero);
-        let read = self.select(held, lower, upper);
+        let [held, firsts] = self.pair_exchange(pairs, numbers, [has, mine]);
+        let read = self.first_of_halves(held, firsts);
         self.write_scalars(op, read);
         Ok(())
     }

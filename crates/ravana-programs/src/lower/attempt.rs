@@ -115,6 +115,10 @@ pub(super) struct DataJoin {
     pub(super) phi: dxil::Value,
     /// Whether it joins SCC bits rather than dwords.
     pub(super) bit: bool,
+    /// For a join the console wave takes as a whole
+    /// ([`Attempt::wave_join`]), the phi of the place in reverse postorder
+    /// of the block each edge comes from.
+    pub(super) places: Option<dxil::Value>,
 }
 
 /// The entries of a program's tables, by root slot and number, read
@@ -693,9 +697,12 @@ impl<'a> Attempt<'a> {
 
     /// Makes `block`'s joins: an EXEC join is missing, one declared
     /// missing too, an SCC join a bit phi and any other a dword phi, each
-    /// filled at the end.
+    /// filled at the end; a dword join the console wave takes as a whole
+    /// ([`Attempt::wave_join`]) the value of the lane that came the
+    /// wave's way, read after the phis.
     fn phis(&mut self, block: usize) {
         let ir = self.ir;
+        let mut whole = Vec::new();
         for (index, phi) in ir.blocks[block].phis.iter().enumerate() {
             let exec = [EXEC, EXEC + 1].map(|code| Register::scalar(u16::from(code)));
             let form = if exec.contains(&phi.register) {
@@ -710,11 +717,15 @@ impl<'a> Attempt<'a> {
                     self.out.types.int
                 };
                 let made = self.out.module.phi(self.current, ty);
+                if !bit && self.wave_join(block, index) {
+                    whole.push((phi.value, made, self.data_joins.len()));
+                }
                 self.data_joins.push(DataJoin {
                     block,
                     index,
                     phi: made,
                     bit,
+                    places: None,
                 });
                 if bit {
                     Form::Bit(made)
@@ -723,6 +734,11 @@ impl<'a> Attempt<'a> {
                 }
             };
             self.set(phi.value, form);
+        }
+        for (value, made, at) in whole {
+            let (places, joined) = self.wave_way(made);
+            self.data_joins[at].places = Some(places);
+            self.set(value, Form::Number(joined));
         }
     }
 

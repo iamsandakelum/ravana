@@ -311,12 +311,19 @@ fn word_view_body() -> Vec<u32> {
 /// lowering told the view's place: each lane's word comes back bit for
 /// bit, NaNs and subnormals included, and the channels past the first as
 /// the format gives them, 0, 0 and 1. The shadow tile classifier's view
-/// lies at that dword of the table in user data 4, and no other program's
-/// is taken so.
+/// lies at that dword of the table in user data 4, so do the tile count's
+/// and the tiled renderer's while their switch is on, and no other
+/// program's is taken so.
 #[test]
 fn word_views_pass_words_bit_for_bit() {
-    assert_eq!(word_view(CLASSIFIER), Some((4, WORD_DWORD)));
-    assert_eq!(word_view(0x3C19_6D81_ECA7_FF15), None);
+    for more in [false, true] {
+        assert_eq!(word_view(CLASSIFIER, more), Some((4, WORD_DWORD)));
+        assert_eq!(word_view(0x3C19_6D81_ECA7_FF15, more), None);
+    }
+    for counted in [0xEAE3_498E_6553_AFA8, 0x191E_CAED_66EE_A3B1] {
+        assert_eq!(word_view(counted, true), Some((4, WORD_DWORD)));
+        assert_eq!(word_view(counted, false), None);
+    }
     let written = vec![0; 32];
     let views = [HeapView {
         slot: TABLE + WORD_DWORD / 8,
