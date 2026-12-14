@@ -75,6 +75,39 @@ const fn up_on_grid(side: u32, output: u32) -> u32 {
     if up <= most { up } else { most }
 }
 
+/// The most tiles of [`GRID`] pixels a side of the scene the game's
+/// lighting lists: it holds a tile's place in a byte each way.
+const MOST_TILES: u32 = 256;
+
+/// The longest side of a scene the game's lighting reaches, 4096 pixels.
+pub const MOST_SIDE: u32 = MOST_TILES * GRID;
+
+/// `RAVANA_RENDER_TILES`, on unless 0: a scene DLSS or FSR takes is held
+/// to [`MOST_SIDE`] a side.
+static RENDER_TILES: Flag = Flag::new("RAVANA_RENDER_TILES", Rule::OnUnlessZero);
+
+/// Whether a scene DLSS or FSR takes is held to [`MOST_SIDE`] a side:
+/// unless `RAVANA_RENDER_TILES=0`.
+pub fn tiles_held() -> bool {
+    RENDER_TILES.on()
+}
+
+/// `size` held to [`MOST_SIDE`] a side, its shape kept: where its longest
+/// side is past it, each side scaled by the same share, truncated, and
+/// down to [`GRID`]'s last line at or below it, so the longest is
+/// [`MOST_SIDE`]; a size within it as it is.
+fn within_tiles(size: (u32, u32)) -> (u32, u32) {
+    let longest = size.0.max(size.1);
+    if longest <= MOST_SIDE {
+        return size;
+    }
+    let held = |side: u32| {
+        let scaled = u64::from(side) * u64::from(MOST_SIDE) / u64::from(longest);
+        on_grid(u32::try_from(scaled).unwrap_or(MOST_SIDE))
+    };
+    (held(size.0), held(size.1))
+}
+
 /// `RAVANA_SCENE_CAP`, on unless 0: on an output of more pixels than the
 /// console's scene, the game's own upscaler draws no more than it.
 static SCENE_CAP: Flag = Flag::new("RAVANA_SCENE_CAP", Rule::OnUnlessZero);
@@ -643,15 +676,36 @@ impl Upscaling {
     /// [`Upscaling::on_grid_lines`] names under `grid`, down to [`GRID`]'s
     /// last line at or below it, which keeps it within the mode's own size,
     /// or for DLSS Performance up to its first line at or above it, within
-    /// the output; none for the game's own. DLSS's own answer for a mode
-    /// rounds instead, 1707x960 for Quality at 2560x1440, and its context
-    /// takes any size within the range it answers.
+    /// the output; held to [`MOST_SIDE`] a side unless
+    /// `RAVANA_RENDER_TILES=0`, its shape kept; none for the game's own.
+    /// DLSS's own answer for a mode rounds instead, 1707x960 for Quality at
+    /// 2560x1440, and its context takes any size within the range it
+    /// answers.
+    pub fn render_size_on(self, output: (u32, u32), grid: Grid) -> Option<(u32, u32)> {
+        let size = self.lined_size_on(output, grid)?;
+        Some(if tiles_held() {
+            within_tiles(size)
+        } else {
+            size
+        })
+    }
+
+    /// The size the game's own sizing works out for an output of `output`
+    /// pixels, each side times the mode's scale in 32-bit floats,
+    /// truncated, on no lines and held to no tiles; none for the game's
+    /// own.
+    pub fn game_size_on(self, output: (u32, u32)) -> Option<(u32, u32)> {
+        self.lined_size_on(output, Grid::Off)
+    }
+
+    /// [`Upscaling::render_size_on`] before its scene is held to the
+    /// lighting's tiles.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "a side times a scale of at most 1 truncates to a side no longer"
     )]
-    pub fn render_size_on(self, output: (u32, u32), grid: Grid) -> Option<(u32, u32)> {
+    fn lined_size_on(self, output: (u32, u32), grid: Grid) -> Option<(u32, u32)> {
         let scale = self.scale()?;
         let lined = self.on_grid_lines(grid);
         let up = lined && self.up_to_a_line();
@@ -1279,8 +1333,9 @@ impl Graphics {
 mod tests {
     use super::{
         CONSOLE_SCENE, CardFacts, DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode, GRID,
-        Graphics, Grid, RayTracing, RtxSeries, SERIES_S_MOST, Sharpening, TextureDetail, Upscaling,
-        VramLimit, amd_card, auto_upscaling, on_grid, own_scene, small_card, up_on_grid,
+        Graphics, Grid, MOST_TILES, RayTracing, RtxSeries, SERIES_S_MOST, Sharpening,
+        TextureDetail, Upscaling, VramLimit, amd_card, auto_upscaling, on_grid, own_scene,
+        small_card, up_on_grid, within_tiles,
     };
 
     /// Limits parse from `auto` and numbers of gigabytes in range only.
@@ -1952,6 +2007,61 @@ mod tests {
             let lined = performance.render_size_on(output, Grid::All).unwrap();
             assert!(lined.0 >= own.0 && lined.0 < own.0 + GRID, "{output:?}");
             assert!(lined.1 >= own.1 && lined.1 < own.1 + GRID, "{output:?}");
+        }
+    }
+
+    /// A scene with a side past the 4096 pixels the game's lighting lists
+    /// is drawn at the largest size of its shape within them, on the grid's
+    /// lines: DLAA's at 5120x1440 at 4096x1152 and at 1440x5120 at
+    /// 1152x4096, DLSS Quality's at 7680x2160 at 4096x1152; a scene within
+    /// them, DLAA's at 3840x2160, is drawn as before. At every output up to
+    /// 7680x4320 and in every mode, no tile of the scene lies past the
+    /// 256th of a side, and the game's own sizing is left as it works it
+    /// out.
+    #[test]
+    fn scenes_are_held_to_the_lightings_tiles() {
+        let dlaa = Upscaling::Dlss(DlssMode::Dlaa);
+        assert_eq!(
+            dlaa.render_size_on((5120, 1440), Grid::All),
+            Some((4096, 1152))
+        );
+        assert_eq!(
+            dlaa.render_size_on((1440, 5120), Grid::Off),
+            Some((1152, 4096))
+        );
+        assert_eq!(
+            Upscaling::Dlss(DlssMode::Quality).render_size_on((7680, 2160), Grid::All),
+            Some((4096, 1152))
+        );
+        assert_eq!(
+            dlaa.render_size_on((3840, 2160), Grid::All),
+            Some((3840, 2160))
+        );
+        assert_eq!(dlaa.game_size_on((5120, 1440)), Some((5120, 1440)));
+        assert_eq!(within_tiles((4096, 4096)), (4096, 4096));
+        assert_eq!(within_tiles((4097, 100)), (4096, 96));
+        for output in [
+            (5120, 1440),
+            (5120, 2160),
+            (5120, 2880),
+            (7680, 2160),
+            (7680, 4320),
+            (2160, 5120),
+            (4500, 1900),
+        ] {
+            for setting in Upscaling::ALL {
+                for grid in [Grid::Off, Grid::Lines, Grid::All] {
+                    let Some((width, height)) = setting.render_size_on(output, grid) else {
+                        continue;
+                    };
+                    let tiles = [width.div_ceil(GRID), height.div_ceil(GRID)];
+                    assert!(
+                        tiles.iter().all(|&tile| tile <= MOST_TILES),
+                        "{setting} at {output:?}: {width}x{height}"
+                    );
+                    assert!(width <= output.0 && height <= output.1);
+                }
+            }
         }
     }
 

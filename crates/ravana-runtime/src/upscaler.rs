@@ -20,7 +20,11 @@
 //! Performance's scene goes up to its next line, 960x544 at a 1920x1080
 //! output in place of 960x540, whose sixteenth is no whole number of rows,
 //! and DLSS takes it with Balanced's feature, from Performance's size up to
-//! Balanced's own. With DLSS, on either console, the level-of-detail
+//! Balanced's own. Unless `RAVANA_RENDER_TILES=0`, Ravana's code follows
+//! the sizing in every mode, and a scene with a side past the 4096 pixels
+//! the game's tiled lighting lists, DLAA's at 5120x1440, is drawn at the
+//! largest size of its shape within them, 4096x1152, where the lighting
+//! left all past x = 4096 dark. With DLSS, on either console, the level-of-detail
 //! bias the FidelityFX path gives the game's samplers becomes the one DLSS
 //! asks for, the log2 of the scene's width over the output's, where the
 //! game takes one more off it, as FSR asks: -0.8 in place of -1.8 for DLSS
@@ -87,7 +91,7 @@ pub(crate) fn apply(image: LoadedImage, console: Console) {
         unbias(image, known);
     }
     let grid = graphics::render_grid();
-    if upscaling.on_grid_lines(grid) {
+    if upscaling.on_grid_lines(grid) || graphics::tiles_held() {
         follow_sizing(image, upscaling, grid);
     }
 }
@@ -191,8 +195,9 @@ fn unbias(image: LoadedImage, known: bool) {
 }
 
 /// Puts Ravana's code after the upscaler's sizing function in `image`, so
-/// the scene `upscaling` draws lies on `grid`'s lines; said either way, a
-/// refusal leaving the game's own size.
+/// the scene `upscaling` draws lies on `grid`'s lines, within the tiles
+/// the game's lighting lists; said either way, a refusal leaving the
+/// game's own size.
 fn follow_sizing(image: LoadedImage, upscaling: Upscaling, grid: Grid) {
     let _ = LINED.set((upscaling, grid));
     let Ok(offset) = u32::try_from(SIZING_FUNCTION.offset) else {
@@ -209,7 +214,7 @@ fn follow_sizing(image: LoadedImage, upscaling: Upscaling, grid: Grid) {
     };
     match placed {
         Ok(()) => {
-            tracing::info!(target: "display", grid = graphics::GRID, ?upscaling, all = grid == Grid::All, "the game's scene for Ravana's upscaler goes on lines of this many pixels (RAVANA_RENDER_GRID, and DLSS Performance's up to its next line, RAVANA_RENDER_GRID_ALL)");
+            tracing::info!(target: "display", grid = graphics::GRID, ?upscaling, all = grid == Grid::All, most_side = ?graphics::tiles_held().then_some(graphics::MOST_SIDE), "the game's scene for Ravana's upscaler goes on lines of this many pixels where its mode has them (RAVANA_RENDER_GRID, and DLSS Performance's up to its next line, RAVANA_RENDER_GRID_ALL), and no side past the most the game's lighting lists (RAVANA_RENDER_TILES)");
         }
         Err(error) => {
             tracing::warn!(target: "display", %error, "the upscaler's sizing could not be followed; the scene keeps the game's size");
@@ -224,15 +229,15 @@ fn packed(output: (u32, u32), drawn: (u32, u32)) -> u64 {
 }
 
 /// The size to write over `wrote`, what the game's sizing wrote for an
-/// output of `output`, for `upscaling`: its size on `grid`'s lines, when
-/// the game's matches the size Ravana works out for it; none otherwise, or
-/// when they are one.
+/// output of `output`, for `upscaling`: its size on `grid`'s lines, held
+/// to the tiles the game's lighting lists, when the game's matches the
+/// size Ravana works out for it; none otherwise, or when they are one.
 fn lined_size(
     (upscaling, grid): (Upscaling, Grid),
     output: (u32, u32),
     wrote: (u32, u32),
 ) -> Option<(u32, u32)> {
-    let game = upscaling.render_size_on(output, Grid::Off)?;
+    let game = upscaling.game_size_on(output)?;
     let drawn = upscaling.render_size_on(output, grid)?;
     (game == wrote && drawn != wrote).then_some(drawn)
 }
@@ -275,7 +280,7 @@ extern "system" fn sizing(upscaler: u64, width: u64, height: u64, across: i32, d
     }
     let told = packed((across, down), drawn);
     if TOLD.swap(told, Ordering::Relaxed) != told {
-        tracing::info!(target: "display", output = ?[across, down], game = ?[wrote.0, wrote.1], drawn = ?[drawn.0, drawn.1], "the game's scene is drawn on the grid's lines (RAVANA_RENDER_GRID, RAVANA_RENDER_GRID_ALL)");
+        tracing::info!(target: "display", output = ?[across, down], game = ?[wrote.0, wrote.1], drawn = ?[drawn.0, drawn.1], "the game's scene is drawn on the grid's lines and within the lighting's tiles (RAVANA_RENDER_GRID, RAVANA_RENDER_GRID_ALL, RAVANA_RENDER_TILES)");
     }
     i32::try_from(drawn.1).unwrap_or(asked)
 }
@@ -344,6 +349,36 @@ mod tests {
         assert_ne!(
             packed((2560, 1440), (1472, 832)),
             packed((1920, 1080), (1472, 832))
+        );
+    }
+
+    /// DLAA's scene at 5120x1440, which the game sizes as the whole output,
+    /// is written over with 4096x1152, the largest of its shape within the
+    /// tiles the game's lighting lists, and so is DLSS Quality's 5120x1440
+    /// at 7680x2160; DLAA at 3840x2160, within them, is left as it is.
+    #[test]
+    fn the_sizing_is_held_to_the_lightings_tiles() {
+        let dlaa = (Upscaling::Dlss(DlssMode::Dlaa), Grid::All);
+        assert_eq!(
+            lined_size(dlaa, (5120, 1440), (5120, 1440)),
+            Some((4096, 1152))
+        );
+        assert_eq!(
+            lined_size(
+                (Upscaling::Dlss(DlssMode::Quality), Grid::All),
+                (7680, 2160),
+                (5120, 1440)
+            ),
+            Some((4096, 1152))
+        );
+        assert_eq!(lined_size(dlaa, (3840, 2160), (3840, 2160)), None);
+        assert_eq!(
+            lined_size(
+                (Upscaling::Fsr(FsrMode::Native), Grid::Off),
+                (1440, 5120),
+                (1440, 5120)
+            ),
+            Some((1152, 4096))
         );
     }
 }
