@@ -18,6 +18,7 @@ use ravana_d3d::probe::Vendor;
 use ravana_programs::emit::switches::{host_float, host_wave, rdna_float};
 use ravana_programs::lower::options::HostFacts;
 use ravana_sys::scheduling::{Scheduling, Switch};
+use windows::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_1, D3D_SHADER_MODEL_6_6,
@@ -162,6 +163,32 @@ const RDNA_WAVES: (u32, u32) = (32, 64);
 
 /// A host submission the card takes longer with is warned of.
 const SLOW_SUBMISSION: Duration = Duration::from_millis(250);
+
+/// Whether a wait of the host's for the card is cut into one-second waits,
+/// each followed by a look at whether the device was lost, said once it
+/// passes [`WAIT_TOLD`] and ending the run past [`WAIT_HANG`]:
+/// `RAVANA_CARD_WAIT_LIMIT`, on unless 0.
+static CARD_WAIT_LIMIT: Flag = Flag::new("RAVANA_CARD_WAIT_LIMIT", Rule::OnUnlessZero);
+
+/// How long one wait of a bounded card wait lasts, in milliseconds.
+const WAIT_STEP_MS: u32 = 1_000;
+
+/// A card wait longer than this is said, with what it waits for.
+const WAIT_TOLD: Duration = Duration::from_secs(5);
+
+/// A card wait longer than this is taken as the card hung.
+const WAIT_HANG: Duration = Duration::from_secs(60);
+
+/// How a bounded wait for the card ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waited {
+    /// The card got there.
+    Done,
+    /// The device was lost meanwhile, with its reason.
+    Removed(i32),
+    /// The card did not get there within the time given.
+    Hung,
+}
 
 /// How long the launcher's relay is given to take the last lines.
 const RELAY_DEADLINE: Duration = Duration::from_secs(1);
@@ -637,9 +664,53 @@ impl Host {
             if unsafe { fence.SetEventOnCompletion(target, event.0) }.is_err() {
                 return false;
             }
-            let _ = unsafe { WaitForSingleObject(event.0, INFINITE) };
+            self.wait_card(event.0, "a submission waited for", WAIT_HANG);
         }
         true
+    }
+
+    /// Waits for `event`, set by the card as it finishes `what`: at once
+    /// with `RAVANA_CARD_WAIT_LIMIT=0`; else a second at a time, the device
+    /// looked at between, the wait said once it passes [`WAIT_TOLD`], and the
+    /// run ended, saying so, when the device was lost or the card has not
+    /// got there within `hang`.
+    fn wait_card(&self, event: HANDLE, what: &str, hang: Duration) {
+        match self.bounded_wait(event, what, hang) {
+            Waited::Done => {}
+            Waited::Removed(reason) => failure::fail(&format!(
+                "the device was lost ({reason:#x}) while Ravana waited for the card to finish {what}"
+            )),
+            Waited::Hung => failure::fail(&format!(
+                "the card did not finish {what} in {} s: it hangs, or nothing will ever signal the value waited for",
+                hang.as_secs()
+            )),
+        }
+    }
+
+    /// Waits for `event` as [`Host::wait_card`] says, `what` naming what it
+    /// waits for in the line said past [`WAIT_TOLD`]: how the wait ended.
+    pub(crate) fn bounded_wait(&self, event: HANDLE, what: &str, hang: Duration) -> Waited {
+        if !CARD_WAIT_LIMIT.on() {
+            let _ = unsafe { WaitForSingleObject(event, INFINITE) };
+            return Waited::Done;
+        }
+        let started = Instant::now();
+        let mut told = false;
+        loop {
+            if unsafe { WaitForSingleObject(event, WAIT_STEP_MS) } != WAIT_TIMEOUT {
+                return Waited::Done;
+            }
+            if let Some(reason) = self.removed() {
+                return Waited::Removed(reason);
+            }
+            let waited = started.elapsed();
+            if waited >= hang {
+                return Waited::Hung;
+            }
+            if waited >= WAIT_TOLD && !std::mem::replace(&mut told, true) {
+                tracing::warn!(target: "d3d12", what, seconds = waited.as_secs(), "a wait of Ravana's for the card stands: the game is held until the card finishes (RAVANA_CARD_WAIT_LIMIT)");
+            }
+        }
     }
 
     /// The highest number of the one count of submissions below which the
@@ -709,7 +780,7 @@ impl Host {
                 self.submit_fence
                     .SetEventOnCompletion(value, self.submit_event.0)
             })?;
-            let _ = unsafe { WaitForSingleObject(self.submit_event.0, INFINITE) };
+            self.wait_card(self.submit_event.0, "a host submission", WAIT_HANG);
         }
         drop(submitted);
         let took = started.elapsed();
