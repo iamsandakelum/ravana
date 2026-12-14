@@ -602,27 +602,15 @@ fn lows_after(second: &Second, draws: f64) {
     }
 }
 
-/// Speaks `second`: its frame times and frame rate with the card's last
-/// reading, what its submissions cost a frame and their preparing in
-/// parts, handed to Ravana's panels too while one shows, then every other
-/// part's line, and parks the caption of `window` (an address; 0 for
-/// none). The frame line also gives the present age, as `present_age`
-/// takes it, and what NVIDIA Reflex comes to, whose own line follows the
-/// upscaler's.
-pub fn speak(second: &Second, window: usize) {
-    let mut figures = FIGURES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .map_or_else(Figures::default, |source| source(second.presents));
-    super::costs::take().fill(&mut figures, second.presents);
-    let (fps, milliseconds) = (second.fps(), second.milliseconds());
-    if super::overlay::showing() {
-        super::overlay::second(&figures, milliseconds);
-    }
+/// Says the frame line of `second` at `fps`: its frame times with the
+/// card's last reading, the present age, as `present_age` takes it, what
+/// NVIDIA Reflex comes to, and how hard the game pages, as
+/// `super::paging` reads it.
+fn frames_line(second: &Second, fps: f64) {
     let times = &second.times;
-    let sets = state_sets(second.presents);
     let card = super::card_state::told(super::card_state::latest());
     let (mean_ms, most_ms) = present_age();
+    let (faults, reads) = super::paging::per_second();
     tracing::info!(
         target: "frame_times",
         frames = times.frames,
@@ -643,8 +631,31 @@ pub fn speak(second: &Second, window: usize) {
         present_age_ms = format_args!("{mean_ms:.1}"),
         present_age_max_ms = format_args!("{most_ms:.1}"),
         reflex = crate::reflex::standing().name(),
+        page_faults_per_s = %faults,
+        hard_reads_per_s = %reads,
         "frames presented"
     );
+}
+
+/// Speaks `second`: its frame times and frame rate with the card's last
+/// reading, what its submissions cost a frame and their preparing in
+/// parts, handed to Ravana's panels too while one shows, then every other
+/// part's line, and parks the caption of `window` (an address; 0 for
+/// none). The frame line also gives the present age, as `present_age`
+/// takes it, what NVIDIA Reflex comes to, whose own line follows the
+/// upscaler's, and how hard the game pages, as `super::paging` reads it.
+pub fn speak(second: &Second, window: usize) {
+    let mut figures = FIGURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .map_or_else(Figures::default, |source| source(second.presents));
+    super::costs::take().fill(&mut figures, second.presents);
+    let (fps, milliseconds) = (second.fps(), second.milliseconds());
+    if super::overlay::showing() {
+        super::overlay::second(&figures, milliseconds);
+    }
+    let sets = state_sets(second.presents);
+    frames_line(second, fps);
     lows_after(second, figures.draws);
     tracing::info!(
         target: "host",

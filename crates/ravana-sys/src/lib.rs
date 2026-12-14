@@ -25,6 +25,7 @@ pub mod net;
 pub mod nvapi;
 pub mod nvml;
 pub mod os;
+pub mod paging;
 pub mod patch;
 pub mod power;
 pub mod probe;

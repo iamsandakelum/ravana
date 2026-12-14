@@ -380,6 +380,9 @@ pub struct ProcessMemory {
     pub peak_private: u64,
     /// The most of its pages in physical memory so far.
     pub peak_working_set: u64,
+    /// Its page faults so far, those met in memory and those read from
+    /// disk alike.
+    pub page_faults: u64,
 }
 
 /// This process's memory figures; zero where Windows does not give them.
@@ -420,6 +423,7 @@ fn figures(process: HANDLE) -> ProcessMemory {
         working_set: bytes(counters.WorkingSetSize),
         peak_private: bytes(counters.PeakPagefileUsage),
         peak_working_set: bytes(counters.PeakWorkingSetSize),
+        page_faults: u64::from(counters.PageFaultCount),
     }
 }
 
@@ -590,14 +594,15 @@ mod tests {
         assert_eq!(super::volume_free("no such volume"), None);
     }
 
-    /// The process has private memory and a working set, at most their
-    /// peaks; asked through a handle, the same.
+    /// The process has private memory, a working set at most its peak and
+    /// page faults; asked through a handle, the same.
     #[test]
     fn process_figures() {
         let memory = process();
         assert!(memory.private > 0);
         assert!(memory.working_set > 0);
         assert!(memory.peak_working_set >= memory.working_set);
+        assert!(memory.page_faults > 0);
         let child = std::process::Command::new("cmd.exe")
             .args(["/c", "exit"])
             .spawn()
