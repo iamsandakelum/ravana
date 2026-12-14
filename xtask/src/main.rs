@@ -11,6 +11,7 @@ mod ci;
 mod comments;
 mod dist;
 mod lexer;
+mod linux;
 mod pgo;
 mod policy;
 mod stale;
@@ -38,6 +39,7 @@ fn main() -> ExitCode {
         }
         Some("stale") => stale::run(&root),
         Some("switches") => switches::run(&root),
+        Some("linux") => linux::run(&root),
         Some("ci") => ci::run(&root),
         Some("dist") => dist::run(&root, &flags),
         Some("pgo-merge") => pgo::merge(&root, &flags),
@@ -55,7 +57,7 @@ fn main() -> ExitCode {
 /// The usage text shown for an unknown or missing command.
 fn usage() -> String {
     String::from(
-        "usage: cargo xtask <policy [--staged] | comments | stale [--list] | switches | ci \
+        "usage: cargo xtask <policy [--staged] | comments | stale [--list] | switches | linux | ci \
          | dist [--pgo-generate | --pgo-use FILE] | pgo-merge [--from FOLDER] [--to FILE]>",
     )
 }

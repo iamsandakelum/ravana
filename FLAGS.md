@@ -56,7 +56,7 @@ the game is shown, how it starts, and what is logged.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_GAME_DIR` | a folder | the folder `ravana.exe` is in, then the current folder, then `[paths] game_dir` | The game folder, as `--game-dir` names it. Tests that read the game's own files run only when it is set |
-| `RAVANA_HOME` | a folder | `[paths] home`, else `%LOCALAPPDATA%\Ravana` | Ravana's own folder for caches, saves and logs, as `--home` names it |
+| `RAVANA_HOME` | a folder | `[paths] home`, else `%LOCALAPPDATA%\Ravana`; on Linux the script's `~/.local/share/ravana/home` | Ravana's own folder for caches, saves and logs, as `--home` names it |
 | `RAVANA_CONFIG` | a file | the first `ravana.toml` found | The settings file, as `--config` names it. The game is handed the file read, for its keys |
 | `RAVANA_CONSOLE` | `series-x`, `series-s` | `[game] console`, else `series-x` | The console the game is told it runs on, as `--console` names it: its memory budget, output size and texture layouts follow. An unknown name is refused |
 | `RAVANA_OUTPUT` | `auto`, `2160p`, `1440p`, `1080p`, or `<width>x<height>` such as `3440x1440` | `[game] output`, else `auto` | The size the game makes its picture at. `auto` is the own size and shape of the monitor the game goes on (`RAVANA_MONITOR`), at the size its full screen shows, `RAVANA_RESOLUTION` included: each side rounded down to a whole multiple of 8, brought within 2160 lines and 3840x2160's pixels in the display's shape, from 4:3 to 32:9 and at least 720 lines; other displays get the largest of 2160p, 1440p and 1080p that fits. A size of its own needs sides on whole multiples of 8, 720 to 2160 lines, no more pixels than 3840x2160 and a shape from 4:3 to 32:9; any other is an error. Only a Series X on the supported build changes size: a Series S keeps its own 1080p |
@@ -177,10 +177,15 @@ the game is shown, how it starts, and what is logged.
 ### Linux
 
 Read under the compatibility layer that runs Windows programs on Linux. On
-Windows they change nothing.
+Windows they change nothing. Set them in the shell you start
+`linux/ravana.sh` from, or in its settings file,
+`~/.config/ravana/linux.env`; one set in the shell wins over the file.
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
+| `RAVANA_LAYER` | a command | none | The command that runs Windows programs on Linux, which `linux/ravana.sh` starts `ravana.exe` with: its words split at spaces, then `ravana.exe` and the script's own arguments. The script stops and says so where none is set |
+| `RAVANA_EXE` | a file | `ravana.exe` beside the script | The `ravana.exe` the Linux script starts |
+| `RAVANA_LINUX_CONFIG` | a file | `~/.config/ravana/linux.env` | The Linux script's settings file, read as shell assignments, every setting in it handed on to the layer and to Ravana |
 | `RAVANA_LAYER_SKIPS_PLACEMENT` | `0` | on | Windows' calls that place threads on processors are not made, and the processors are left to Linux: the CPU sets of the process and of each thread, a thread's ideal processor and processor mask, and the power throttling of a thread or of the process. The layer lacks some of these calls, and the first call of one it lacks ends the process, the game's at its start. `0` makes the calls under the layer too |
 | `RAVANA_LAYER_PATCH_ROOM` | `0` | on | The executable room that Ravana's changes to code jump to is asked for no higher than the top of a program's memory. The layer refuses a request that runs past the top, which code it places just under the top meets, and the change is then left out. `0` asks for the room's full reach |
 | `RAVANA_LAYER_LINES` | `0` | on | Views and the launch screen print as plain lines: the layer's console prints colour codes and box lines as text. A bare `ravana` starts the game at once, as on a console that cannot show the launch screen, and a failure never waits for a key, as the console is a shell's. `0` draws panels as on Windows |

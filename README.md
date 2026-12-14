@@ -10,12 +10,13 @@
   <img alt="Project Ravana" src=".github/logo-ink.png" width="520">
 </picture>
 
-<h3>Play your own Xbox Series copy of a supported game, natively on Windows.</h3>
+<h3>Play your own Xbox Series copy of a supported game, natively on Windows, and on Linux in testing.</h3>
 
 No virtual machine and no streaming: one program, <code>ravana.exe</code>, runs the
 game's own code on your PC.
 
 <img alt="Windows 11, native" src="https://img.shields.io/badge/Windows%2011-native-0078D4?style=flat-square&logo=windows11&logoColor=white">
+<img alt="Linux, in testing" src="https://img.shields.io/badge/Linux-in%20testing-FCC624?style=flat-square&logo=linux&logoColor=black">
 <img alt="Direct3D 12, shader model 6.6" src="https://img.shields.io/badge/Direct3D%2012-shader%20model%206.6-107C10?style=flat-square">
 <img alt="NVIDIA RTX 40 and 50 series" src="https://img.shields.io/badge/NVIDIA%20RTX-40%20%C2%B7%2050%20series-76B900?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="AMD Radeon RX 6000, 7000 and 9000 series, in testing" src="https://img.shields.io/badge/AMD%20Radeon-RX%206000%20%C2%B7%207000%20%C2%B7%209000%20%C2%B7%20in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
@@ -61,6 +62,8 @@ game's own code on your PC.
 
 Ravana runs the Xbox Series version of a supported game on Windows. The game's own x86-64 code runs directly on your CPU. Ravana handles everything around it. It implements the console's system services, translates Direct3D 12 calls and shaders for your GPU, and adds keyboard and mouse support.
 
+On Linux, the same `ravana.exe` runs through a compatibility layer that runs Windows programs, with Direct3D 12 on its D3D12-to-Vulkan layer. Linux is in testing: see [On Linux](#on-linux).
+
 You need your own legally obtained copy of the game. Ravana contains no game files and never will. It works offline and never writes to the game folder.
 
 > [!IMPORTANT]
@@ -70,6 +73,7 @@ You need your own legally obtained copy of the game. Ravana contains no game fil
 
 - [What you need](#what-you-need)
 - [Getting started](#getting-started)
+  - [On Linux](#on-linux)
 - [Using Ravana](#using-ravana)
 - [Controls](#controls)
 - [Settings](#settings)
@@ -89,6 +93,7 @@ You need your own legally obtained copy of the game. Ravana contains no game fil
 | | Minimum | Recommended |
 |---|---|---|
 | **Windows** | Windows 11 64-bit, build 22000 or later | Current updates |
+| **Linux** (in testing) | A 64-bit distribution with a compatibility layer that runs Windows programs, such as the one Steam uses for Windows games, and its D3D12-to-Vulkan layer. Linux 6.7 or later, and `vm.max_map_count` of 1048576 or more | Linux 6.14 or later. NVIDIA's own driver, or the open-source AMD driver 26.1 or later |
 | **GPU** | Direct3D 12 with shader model 6.6, mesh shaders and resource binding tier 3 | NVIDIA GeForce RTX 40 or 50 series |
 | **VRAM** | 8 GB, with the Series S profile | 10 GB or more for the Series X profile |
 | **GPU driver** | NVIDIA 621.47 or later | Current Game Ready driver |
@@ -239,6 +244,48 @@ Double-clicking `ravana.exe` also opens the [launch screen](#launch-screen). Pre
 
 > [!TIP]
 > If graphics look corrupted or textures are missing, run `ravana warm` once, then start again.
+
+### On Linux
+
+Linux is in testing. The same `ravana.exe` runs through a compatibility layer that runs Windows programs, such as the one Steam uses for Windows games. Direct3D 12 runs on that layer's D3D12-to-Vulkan layer. There is no Linux build of `ravana.exe` yet: build it on Windows as [step 1](#1-build-ravanaexe) says, then copy it to the Linux PC.
+
+1. Put `ravana.exe` beside `linux/ravana.sh` from the release's source code, or name it with [`RAVANA_EXE`](FLAGS.md#linux).
+2. Name the command that runs Windows programs, and the game's folder, in the script's settings file. Settings the layer itself needs go in the same file.
+
+    ```bash
+    mkdir -p ~/.config/ravana
+    cat > ~/.config/ravana/linux.env <<'EOF'
+    RAVANA_LAYER="/path/to/the/command/that/runs/windows/programs"
+    RAVANA_GAME_DIR="/path/to/the/game"
+    EOF
+    ```
+
+3. Check the PC, import your BCPack tables, build the pipelines and start:
+
+    ```bash
+    ./linux/ravana.sh doctor
+    ./linux/ravana.sh get bcpack ~/bcpack-tables.bin
+    ./linux/ravana.sh warm
+    ./linux/ravana.sh run
+    ```
+
+For the first runs, turn ray tracing off with `ray_tracing = "off"` under `[graphics]`, then try it on the RT cores.
+
+The script keeps Ravana's folder in `~/.local/share/ravana/home`, hands on your shell's folder so `./file` arguments are found, and returns `ravana.exe`'s exit code.
+
+What Linux changes:
+
+- The console shows plain lines, not panels. The launch screen does not show; `ravana` starts the game at once.
+- Linux places Ravana's threads on the CPU's cores.
+- Ravana's own helper shaders come compiled with the build, as the layer's own compiler leaves out their root signatures.
+- The D3D12-to-Vulkan layer keeps its shader cache in Ravana's folder, never in the game folder, and compiled pipelines in Ravana's pipeline library.
+
+Not done yet:
+
+- A fix for a rare race while the game's memory is mapped again, which can lose a write.
+- Safety settings for NVIDIA GPUs under the D3D12-to-Vulkan layer, and its own forms of the translated shaders.
+- A Linux build of `ravana.exe`, and the launch screen on Linux.
+- Frame rate, DLSS, Frame Generation and ray tracing are not measured on Linux yet.
 
 ## Using Ravana
 
@@ -746,6 +793,7 @@ Mods patch the game's code, so they must be made for build 1.0.2.1. A mod made f
 - **Game folder:** never written to, even with `ravana.exe` inside it. One guard stops Ravana creating folders there, and another refuses every write the game makes outside Ravana's folder.
 - **Network:** Ravana works offline, and the game's network calls fail. Only `ravana get` and the launch screen's `get` rows download anything.
 - **Ravana's folder:** everything else goes to `%LOCALAPPDATA%\Ravana`, or the folder set with `--home` or `[paths] home`.
+- **On Linux:** the script keeps Ravana's folder in `~/.local/share/ravana/home`, outside the compatibility layer's own folders, so your saves stay when those are made again. NVIDIA's shader cache goes to `cache/nvidia` in it, and the D3D12-to-Vulkan layer's to `cache/layer`.
 
 | Path | Contents | Safe to delete |
 |---|---|---|
@@ -792,6 +840,29 @@ ravana run
 
 Reproduce the crash, then send the log with the `.nv-gpudmp`, `.json` and `.nvdbg` files from that folder. Close that Command Prompt afterwards, because Aftermath slows pipeline builds.
 
+### Reporting a problem on Linux
+
+Send the newest game log from `~/.local/share/ravana/home/logs`. Its first lines say what the compatibility layer and Linux report: the layer's version, the kernel, the memory map limit, the fast cores and NVIDIA's driver. Lines after them name:
+
+- any Windows function Ravana or the game imports that the layer leaves unimplemented, as a call of one ends the game;
+- the D3D12-to-Vulkan layer's device: the GPU, the Vulkan driver and its version, and the layer's settings;
+- warnings about known driver problems.
+
+After a crash or a lost GPU, send the kernel log too:
+
+```bash
+journalctl -k -b | grep -iE "xid|nvrm|amdgpu|gpuvm|ring"
+```
+
+| Problem | Fix |
+|---|---|
+| *RAVANA_LAYER is not set* | Name the command that runs Windows programs in `~/.config/ravana/linux.env`. |
+| `ravana doctor` warns in the `memory maps` row | Raise the limit, then keep it in a file under `/etc/sysctl.d`: `sudo sysctl -w vm.max_map_count=1048576` |
+| AMD: the GPU is lost after 10 to 90 minutes, with a compute ring timeout in the kernel log | Add `memory_allocator_skip_clear` to the D3D12-to-Vulkan layer's options. |
+| AMD RDNA 4 with ray tracing on the open-source driver 26.2 | Update the driver to 26.3, or turn ray tracing off. |
+| Corruption or a hang only on starts after the first | Start with [`RAVANA_PIPELINE_LIBRARY=0`](FLAGS.md#pipelines-1). |
+| Crashes at once with the open-source AMD driver | Use the newest build of the compatibility layer: older builds crash it. |
+
 ## FAQ
 
 ### Do I need an Xbox?
@@ -809,6 +880,10 @@ AMD Radeon RX 6000, 7000 and 9000 GPUs are supported and in testing. They are no
 To test an AMD GPU, run `ravana doctor`, press <kbd>D</kbd> on the launch screen to get FSR, then play with the defaults. If the GPU is lost or the picture is wrong, send the newest log, the output of `ravana doctor`, the GPU model and the AMD Software version. Setting one `RAVANA_AMD_*` switch to `0` at a time, or `RAVANA_HOST_WAVE=32`, shows which change is at fault.
 
 Intel GPUs with the required Direct3D 12 features should work, but are not tested. `ravana doctor` warns on GPUs other than NVIDIA.
+
+### Does it work on Linux?
+
+In testing. The same `ravana.exe` runs through a compatibility layer that runs Windows programs, with Direct3D 12 on its D3D12-to-Vulkan layer. A tester's AMD Radeon RX 6600 XT built all 28,184 pipelines there with the open-source AMD driver. The first reports' crash at the game's start, the garbled console and the files not found by `./` paths are fixed. The game has not been played end to end on Linux yet. See [On Linux](#on-linux).
 
 ### Does the game look the same as on the console?
 
