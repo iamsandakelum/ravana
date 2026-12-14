@@ -262,7 +262,17 @@ pub fn look(host: &Host) -> Look {
     let pc_pools = [
         ("upload heaps", heap_bytes(Place::Upload)),
         ("read-back heaps", heap_bytes(Place::ReadBack)),
-        ("write-back heaps", heap_bytes(Place::WriteBack)),
+        (
+            "write-back heaps",
+            heaps::kept_bytes_of(
+                Place::WriteBack,
+                &[heaps::Group::Lists, heaps::Group::Named],
+            ),
+        ),
+        (
+            "window heaps",
+            heaps::kept_bytes_of(Place::WriteBack, &[heaps::Group::Windows]),
+        ),
         ("texture blocks", crate::resource::pool::pc_blocks()),
     ];
     let in_pc = in_pc(&sites, &pc_pools);

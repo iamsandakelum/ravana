@@ -176,16 +176,23 @@ impl Kind {
     }
 }
 
-/// Names the PC memory of `heap`, a kept heap of `place`, for the line on
-/// the process's private memory: the allocation a buffer of 64 KiB placed
-/// at its start is mapped in, the buffer let go at once. Nothing for the
-/// card's memory, which the processor does not reach.
-pub(super) fn name_heap(device: &ID3D12Device, heap: &ID3D12Heap, place: heaps::Place) {
-    let (kind, name) = match place {
-        heaps::Place::Upload => (Kind::Upload, "upload_heap"),
-        heaps::Place::ReadBack => (Kind::ReadBack, "read_back_heap"),
-        heaps::Place::WriteBack => (Kind::WriteBack, "write_back_heap"),
-        heaps::Place::Card => return,
+/// Names the PC memory of `heap`, a kept heap of `place` of a table of
+/// `group`, for the line on the process's private memory: the allocation a
+/// buffer of 64 KiB placed at its start is mapped in, the buffer let go at
+/// once; a heap of windows on the game's memory as a window heap. Nothing
+/// for the card's memory, which the processor does not reach.
+pub(super) fn name_heap(
+    device: &ID3D12Device,
+    heap: &ID3D12Heap,
+    place: heaps::Place,
+    group: heaps::Group,
+) {
+    let (kind, name) = match (place, group) {
+        (heaps::Place::Card, _) => return,
+        (heaps::Place::Upload, _) => (Kind::Upload, "upload_heap"),
+        (heaps::Place::ReadBack, _) => (Kind::ReadBack, "read_back_heap"),
+        (heaps::Place::WriteBack, heaps::Group::Windows) => (Kind::WriteBack, "window_heap"),
+        (heaps::Place::WriteBack, _) => (Kind::WriteBack, "write_back_heap"),
     };
     let (_, flags, state) = kind.shape();
     let description = description(64 << 10, flags);
@@ -336,18 +343,25 @@ pub fn cut(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
 }
 
 /// A named buffer of `kind` of `size` bytes cut from a named heap of its
-/// memory, made resident with its mappings waited for long before and its
-/// piece cleared since its last buffer (`super::keeper`): no allocation in
-/// the kernel, no residency call and no wait for the card's mappings, and
-/// zeros in it as in a committed buffer. Its piece is counted in the
-/// ledger as `what` at the line that asked for it, as a committed buffer
-/// is. None past 32 MiB, for the card's mapped memory, for a device other
-/// than the run's host, in a refused memory or with no cleared room; its
-/// caller then commits it.
+/// memory of `group`, the named buffers' or the windows', made resident
+/// with its mappings waited for long before and its piece cleared since
+/// its last buffer (`super::keeper`): no allocation in the kernel, no
+/// residency call and no wait for the card's mappings, and zeros in it as
+/// in a committed buffer. Its piece is counted in the ledger as `what` at
+/// the line that asked for it, as a committed buffer is. None past 32 MiB,
+/// for the card's mapped memory, for a device other than the run's host,
+/// in a refused memory or with no cleared room; its caller then commits
+/// it.
 #[track_caller]
-fn cut_named(host: &Host, kind: Kind, size: u64, what: &'static str) -> Option<Buffer> {
+fn cut_named(
+    host: &Host,
+    kind: Kind,
+    size: u64,
+    what: &'static str,
+    group: heaps::Group,
+) -> Option<Buffer> {
     let size = size.max(1);
-    let taken = heaps::take_named(host, kind.place()?, size)?;
+    let taken = heaps::take_named(host, kind.place()?, size, group)?;
     placed(host, kind, size, taken, Some(what))
 }
 
@@ -405,7 +419,13 @@ fn placed(
 fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
     if named
         && super::keeper::on()
-        && let Some(buffer) = cut_named(host, kind, size, maker_name(residency::Maker::Named))
+        && let Some(buffer) = cut_named(
+            host,
+            kind,
+            size,
+            maker_name(residency::Maker::Named),
+            heaps::Group::Named,
+        )
     {
         return Some(buffer);
     }
@@ -420,11 +440,17 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
 /// A buffer as [`make`] makes it, its residency counted under `maker` in
 /// the line a second: for makers the line tells apart from other named
 /// memory, windows on title memory among them; cut from a named heap
-/// first with the memory keeper on.
+/// first with the memory keeper on, a window's from the windows' own
+/// tables unless `RAVANA_WINDOWS_APART=0`.
 #[track_caller]
 pub fn make_for(host: &Host, kind: Kind, size: u64, maker: residency::Maker) -> Option<Buffer> {
+    let group = if maker == residency::Maker::Window && heaps::windows_apart() {
+        heaps::Group::Windows
+    } else {
+        heaps::Group::Named
+    };
     if super::keeper::on()
-        && let Some(buffer) = cut_named(host, kind, size, maker_name(maker))
+        && let Some(buffer) = cut_named(host, kind, size, maker_name(maker), group)
     {
         return Some(buffer);
     }

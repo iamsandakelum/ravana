@@ -14,9 +14,11 @@
 //! processor reads ([`settle`]), and as the list holding that copy is let
 //! go after the card ran it, the bytes are checked and kept in memory and
 //! written to Ravana's cache folder by that thread. Memory keeps
-//! [`MEMORY`] bytes and the disk `RAVANA_RT_CACHE_MIB` MiB, 4,096 unless
+//! `RAVANA_RT_CACHE_MEMORY_MB` MiB, 512 unless set, or 128 on a PC of
+//! 16 GiB or less, and the disk `RAVANA_RT_CACHE_MIB` MiB, 4,096 unless
 //! set, the least lately used going first; at its start the thread reads
-//! the folder and the newest files into memory. A serialized structure
+//! the folder and the newest files into memory, half of what memory
+//! keeps. A serialized structure
 //! holds the driver's matching identifier, which the device is asked about
 //! before one is kept or restored: a driver change refuses them, and any
 //! mismatch goes to a build as before, counted by why.
@@ -69,8 +71,24 @@ fn disk_limit() -> u64 {
         .saturating_mul(1 << 20)
 }
 
-/// The bytes the cache keeps in memory.
-const MEMORY: u64 = 512 << 20;
+/// The MiB the cache keeps in memory: `RAVANA_RT_CACHE_MEMORY_MB`, the
+/// PC's memory tier's unless set.
+static MEMORY_LIMIT: Number = Number::new("RAVANA_RT_CACHE_MEMORY_MB");
+
+/// The bytes the cache keeps in memory on a PC of `tier`, `asked` MiB when
+/// set.
+fn memory_most_for(tier: ravana_sys::memory::Tier, asked: Option<i64>) -> u64 {
+    asked
+        .and_then(|mib| u64::try_from(mib).ok())
+        .unwrap_or(ravana_sys::memory::Tiered::of(tier).rt_cache_mib)
+        .saturating_mul(1 << 20)
+}
+
+/// The bytes the cache keeps in memory, as the switch or the PC's memory
+/// tier says.
+fn memory_most() -> u64 {
+    memory_most_for(ravana_sys::memory::tier(), MEMORY_LIMIT.get())
+}
 
 /// The bytes of a serialized structure, and of the inputs a key reads,
 /// past which nothing is kept.
@@ -289,8 +307,9 @@ impl Memory {
         Some(Arc::clone(blob))
     }
 
-    /// Keeps `blob` at `key`, the least lately used let go past [`MEMORY`].
-    fn remember(&mut self, key: Key, blob: Arc<Blob>) {
+    /// Keeps `blob` at `key`, the least lately used let go past `most`
+    /// bytes.
+    fn remember(&mut self, key: Key, blob: Arc<Blob>, most: u64) {
         if self.blobs.contains_key(&key) {
             return;
         }
@@ -298,7 +317,7 @@ impl Memory {
         self.bytes += blob.len();
         self.order.insert(self.tick, key);
         self.blobs.insert(key, (blob, self.tick));
-        while self.bytes > MEMORY {
+        while self.bytes > most {
             let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
@@ -395,19 +414,20 @@ fn folder() -> Option<PathBuf> {
 }
 
 /// The thread keeping the files in `folder`: it finds them, reads the
-/// newest into memory up to half of [`MEMORY`], then does what `receive`
-/// asks until nothing more can be asked.
+/// newest into memory up to half of what memory keeps, then does what
+/// `receive` asks until nothing more can be asked.
 fn keep_files(folder: &Path, receive: &Receiver<Work>) {
     found(folder);
     let newest: Vec<Key> = disk(|disk| disk.order.values().rev().copied().collect());
+    let most = memory_most();
     let mut read = 0;
     for key in newest {
-        if read > MEMORY / 2 {
+        if read > most / 2 {
             break;
         }
         if let Some(blob) = read_file(folder, &key) {
             read += blob.len();
-            memory(|memory| memory.remember(key, blob));
+            memory(|memory| memory.remember(key, blob, most));
         }
     }
     while let Ok(work) = receive.recv() {
@@ -415,7 +435,7 @@ fn keep_files(folder: &Path, receive: &Receiver<Work>) {
             Work::Write(key, blob) => write_file(folder, key, &blob),
             Work::Read(key) => {
                 if let Some(blob) = read_file(folder, &key) {
-                    memory(|memory| memory.remember(key, blob));
+                    memory(|memory| memory.remember(key, blob, most));
                 }
                 disk(|disk| disk.reading.remove(&key));
             }
@@ -1023,7 +1043,7 @@ impl Drop for Serializing {
             Ok(blob) => {
                 let blob = Arc::new(blob);
                 COUNTS[SERIALIZED].fetch_add(1, Ordering::Relaxed);
-                memory(|memory| memory.remember(self.key, Arc::clone(&blob)));
+                memory(|memory| memory.remember(self.key, Arc::clone(&blob), memory_most()));
                 ask(Work::Write(self.key, blob));
             }
             Err(Why::Damaged) => {}

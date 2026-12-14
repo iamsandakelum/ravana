@@ -415,16 +415,24 @@ fn idle_lists_go_though_the_pc_is_not_short() {
 }
 
 /// The pool's trim lets go of the lists no submission took the whole
-/// window, as many as the pool never went below, keeping 32: none when the
-/// pool went down to the floor or below, and none of those taken since.
+/// window, as many as the pool never went below, keeping its floor, 32 or
+/// 16 with 16 GiB of memory or less: none when the pool went down to the
+/// floor or below, and none of those taken since.
 #[test]
 fn the_pool_lets_go_of_lists_no_submission_took() {
     use super::surplus;
-    assert_eq!(surplus(200, 300), 168);
-    assert_eq!(surplus(400, 300), 268);
-    assert_eq!(surplus(32, 300), 0);
-    assert_eq!(surplus(10, 300), 0);
-    assert_eq!(surplus(0, 0), 0);
+    use ravana_sys::memory::{Tier, Tiered};
+    let (floor, window) = Tiered::of(Tier::Large).list_trim;
+    assert_eq!((floor, window), (32, 10_000));
+    assert_eq!(surplus(200, 300, floor), 168);
+    assert_eq!(surplus(400, 300, floor), 268);
+    assert_eq!(surplus(32, 300, floor), 0);
+    assert_eq!(surplus(10, 300, floor), 0);
+    assert_eq!(surplus(0, 0, floor), 0);
+    let (small, small_window) = Tiered::of(Tier::Small).list_trim;
+    assert_eq!((small, small_window), (16, 5_000));
+    assert_eq!(surplus(200, 300, small), 184);
+    assert_eq!(surplus(20, 300, small), 4);
 }
 
 /// On the card, with the card's clock stamped by program: the clamps' pass

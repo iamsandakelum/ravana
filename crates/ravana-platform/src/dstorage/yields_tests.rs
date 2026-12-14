@@ -10,18 +10,26 @@ use zlib_rs::{DeflateConfig, InflateConfig, compress_bound, compress_slice, deco
 
 use super::scheduler::{Placing, place, placing_for, workers_for};
 
-/// Yielding, the workers are twelve at most unless the count is set, and
-/// placed as streaming work unless the priority is; without, they are as
-/// many as the logical processors, below normal.
+/// Yielding, the workers are twelve at most unless the count is set, six
+/// with 16 GiB of memory or less, and placed as streaming work unless the
+/// priority is; without, they are as many as the logical processors,
+/// below normal.
 #[test]
 fn workers_and_their_placing() {
-    assert_eq!(workers_for(None, 32, true), 12);
-    assert_eq!(workers_for(None, 32, false), 32);
-    assert_eq!(workers_for(None, 8, true), 8);
-    assert_eq!(workers_for(None, 0, true), 1);
-    assert_eq!(workers_for(Some(20), 32, true), 20);
-    assert_eq!(workers_for(Some(0), 32, true), 12);
-    assert_eq!(workers_for(Some(-3), 4, false), 4);
+    use ravana_sys::memory::Tier;
+    let large = Tier::Large;
+    assert_eq!(workers_for(None, 32, true, large), 12);
+    assert_eq!(workers_for(None, 32, false, large), 32);
+    assert_eq!(workers_for(None, 8, true, large), 8);
+    assert_eq!(workers_for(None, 0, true, large), 1);
+    assert_eq!(workers_for(Some(20), 32, true, large), 20);
+    assert_eq!(workers_for(Some(0), 32, true, large), 12);
+    assert_eq!(workers_for(Some(-3), 4, false, large), 4);
+    assert_eq!(workers_for(None, 32, true, Tier::Limited), 12);
+    assert_eq!(workers_for(None, 32, true, Tier::Small), 6);
+    assert_eq!(workers_for(None, 4, true, Tier::Small), 4);
+    assert_eq!(workers_for(Some(10), 32, true, Tier::Small), 10);
+    assert_eq!(workers_for(None, 32, false, Tier::Small), 32);
     assert_eq!(placing_for(None, true), Placing::Streaming);
     assert_eq!(placing_for(None, false), Placing::Level(-1));
     assert_eq!(placing_for(Some(0), true), Placing::Level(0));
@@ -297,13 +305,13 @@ fn streaming_burst_against_frames() {
     let processors = super::read::processors();
     let before = Burst {
         name: "below normal, anywhere",
-        workers: workers_for(None, processors, false),
+        workers: workers_for(None, processors, false, ravana_sys::memory::Tier::Large),
         placing: placing_for(None, false),
         paced: None,
     };
     let yielding = Burst {
         name: "yielding",
-        workers: workers_for(None, processors, true),
+        workers: workers_for(None, processors, true, ravana_sys::memory::Tier::Large),
         placing: placing_for(None, true),
         paced: None,
     };

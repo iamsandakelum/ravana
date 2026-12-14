@@ -172,6 +172,24 @@ pub struct Tiered {
     /// Whether the pipeline library is saved only while the title is held
     /// for pipelines and at the run's end.
     pub library_saves_held: bool,
+    /// The mebibytes of serialized ray tracing structures kept in memory.
+    pub rt_cache_mib: u64,
+    /// The mebibytes of snapshot buffers kept for the next snapshots, and
+    /// whether the sweep drains them while the PC is short of memory.
+    pub snapshots_kept: (u64, bool),
+    /// The lists the pool's trim keeps whatever it finds, and its window
+    /// in milliseconds.
+    pub list_trim: (usize, u64),
+    /// The chunks of the threads applying the game's lists kept for use
+    /// again.
+    pub thin_spare_chunks: usize,
+    /// The most DirectStorage workers while they yield to the game.
+    pub dstorage_workers: usize,
+    /// The mebibytes streamed memory may take past the game's pool budget.
+    pub stream_headroom_mib: u64,
+    /// The mebibytes of a kept heap of the PC's memory buffers are cut
+    /// from, and the empty heaps each such table keeps.
+    pub pc_heaps: (u64, usize),
 }
 
 impl Tiered {
@@ -190,6 +208,13 @@ impl Tiered {
                 exact_pool_mib: 320,
                 heap_pages_kept: None,
                 library_saves_held: false,
+                rt_cache_mib: 512,
+                snapshots_kept: (512, false),
+                list_trim: (32, 10_000),
+                thin_spare_chunks: 256,
+                dstorage_workers: 12,
+                stream_headroom_mib: 1024,
+                pc_heaps: (128, 1),
             },
             Tier::Limited => Self {
                 workers: Share {
@@ -203,6 +228,13 @@ impl Tiered {
                 exact_pool_mib: 256,
                 heap_pages_kept: None,
                 library_saves_held: false,
+                rt_cache_mib: 512,
+                snapshots_kept: (512, false),
+                list_trim: (32, 10_000),
+                thin_spare_chunks: 256,
+                dstorage_workers: 12,
+                stream_headroom_mib: 1024,
+                pc_heaps: (128, 1),
             },
             Tier::Small => Self {
                 workers: Share {
@@ -213,9 +245,16 @@ impl Tiered {
                 },
                 hold_most: Some(6),
                 stage_most_mib: Some(128),
-                exact_pool_mib: 256,
+                exact_pool_mib: 64,
                 heap_pages_kept: Some(0),
                 library_saves_held: true,
+                rt_cache_mib: 128,
+                snapshots_kept: (64, true),
+                list_trim: (16, 5_000),
+                thin_spare_chunks: 64,
+                dstorage_workers: 6,
+                stream_headroom_mib: 0,
+                pc_heaps: (32, 0),
             },
         }
     }
@@ -385,6 +424,13 @@ mod tests {
                     exact_pool_mib: 320,
                     heap_pages_kept: None,
                     library_saves_held: false,
+                    rt_cache_mib: 512,
+                    snapshots_kept: (512, false),
+                    list_trim: (32, 10_000),
+                    thin_spare_chunks: 256,
+                    dstorage_workers: 12,
+                    stream_headroom_mib: 1024,
+                    pc_heaps: (128, 1),
                 },
             ),
             (
@@ -396,6 +442,13 @@ mod tests {
                     exact_pool_mib: 256,
                     heap_pages_kept: None,
                     library_saves_held: false,
+                    rt_cache_mib: 512,
+                    snapshots_kept: (512, false),
+                    list_trim: (32, 10_000),
+                    thin_spare_chunks: 256,
+                    dstorage_workers: 12,
+                    stream_headroom_mib: 1024,
+                    pc_heaps: (128, 1),
                 },
             ),
             (
@@ -404,9 +457,16 @@ mod tests {
                     workers: share(3, 4, 2, 4),
                     hold_most: Some(6),
                     stage_most_mib: Some(128),
-                    exact_pool_mib: 256,
+                    exact_pool_mib: 64,
                     heap_pages_kept: Some(0),
                     library_saves_held: true,
+                    rt_cache_mib: 128,
+                    snapshots_kept: (64, true),
+                    list_trim: (16, 5_000),
+                    thin_spare_chunks: 64,
+                    dstorage_workers: 6,
+                    stream_headroom_mib: 0,
+                    pc_heaps: (32, 0),
                 },
             ),
         ];

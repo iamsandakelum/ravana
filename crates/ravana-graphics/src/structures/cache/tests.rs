@@ -31,7 +31,9 @@ use windows::core::Interface;
 
 use super::super::book::submitted;
 use super::super::{Inputs, Instances, Job, Triangles, at, called, record_jobs};
-use super::{COUNTS, READ, REFUSED, RESTORED, SERIALIZED, WHYS, Why};
+use super::{
+    Blob, COUNTS, Memory, READ, REFUSED, RESTORED, SERIALIZED, WHYS, Why, memory_most_for,
+};
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::factory::{Buffer, Kind, make};
@@ -566,7 +568,7 @@ fn info_of(
 
 /// The structure built at `structure` on `host`, compacted and then
 /// serialized as the cache keeps it.
-fn kept(host: &Host, structure: u64) -> super::Blob {
+fn kept(host: &Host, structure: u64) -> Blob {
     let compacted_len = written_size(
         host,
         structure,
@@ -597,7 +599,7 @@ fn kept(host: &Host, structure: u64) -> super::Blob {
     let bytes = unsafe {
         std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(serialized.cpu), len)
     };
-    super::Blob::checked(bytes.to_vec().into_boxed_slice()).unwrap()
+    Blob::checked(bytes.to_vec().into_boxed_slice()).unwrap()
 }
 
 /// What a bottom level of a grid of `side` by `side` vertices costs on
@@ -723,4 +725,34 @@ fn a_restore_costs_a_fraction_of_a_build_on_the_card() {
         assert!(costs.restore < costs.build, "{costs:?}");
     }
     assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// Kept in memory past what the PC's memory tier keeps, the least lately
+/// used go first: of 300 blobs of 1 MiB a PC of 16 GiB or less keeps the
+/// newest 128 MiB, a larger one all of them, and a switch set wins.
+#[test]
+fn memory_held_to_its_tier() {
+    use ravana_sys::memory::Tier;
+    for (tier, asked, kept) in [
+        (Tier::Small, None, 128_u64 << 20),
+        (Tier::Limited, None, 300 << 20),
+        (Tier::Large, None, 300 << 20),
+        (Tier::Large, Some(64), 64 << 20),
+    ] {
+        let most = memory_most_for(tier, asked);
+        let mut memory = Memory::default();
+        for at in 0..300_u32 {
+            let mut key = [0_u8; 32];
+            key[..4].copy_from_slice(&at.to_le_bytes());
+            let blob = Blob {
+                bytes: vec![0_u8; 1 << 20].into_boxed_slice(),
+                restored: 1,
+            };
+            memory.remember(key, std::sync::Arc::new(blob), most);
+        }
+        assert_eq!(memory.bytes, kept, "{tier:?} {asked:?}");
+        let mut newest = [0_u8; 32];
+        newest[..4].copy_from_slice(&299_u32.to_le_bytes());
+        assert!(memory.recall(&newest).is_some());
+    }
 }

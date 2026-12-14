@@ -64,9 +64,27 @@ const RESULTS: u64 = 1 << 20;
 /// The step the fetch buffer grows by.
 const FETCH_STEP: u64 = 16 << 20;
 
-/// The most bytes the snapshot buffers kept for the next submissions
-/// hold, spec 01 3.18.
-const SNAPSHOTS_KEPT: usize = 512 << 20;
+/// The most MiB the snapshot buffers kept for the next submissions hold,
+/// spec 01 3.18: `RAVANA_SNAPSHOTS_KEPT_MB`, the PC's memory tier's unless
+/// set.
+static SNAPSHOTS_KEPT_MB: Number = Number::new("RAVANA_SNAPSHOTS_KEPT_MB");
+
+/// The most bytes the snapshot buffers kept hold on a PC of `tier`, `asked`
+/// MiB when set: 512 MiB, or 64 MiB with 16 GiB of memory or less.
+fn snapshots_most_for(tier: ravana_sys::memory::Tier, asked: Option<i64>) -> usize {
+    let mib = asked
+        .and_then(|mib| u64::try_from(mib).ok())
+        .unwrap_or(ravana_sys::memory::Tiered::of(tier).snapshots_kept.0);
+    usize::try_from(mib)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(1 << 20)
+}
+
+/// Whether a buffer of `adding` bytes is kept beside kept ones `holding`
+/// bytes, `most` kept at most.
+const fn keeps(holding: usize, adding: usize, most: usize) -> bool {
+    holding.saturating_add(adding) <= most
+}
 
 /// Whether the snapshots of what copies without a card side hold under
 /// their declared ranges are taken, and compared once the lists have run,
@@ -202,13 +220,26 @@ fn snapshot_buffer(len: usize) -> Vec<u8> {
 }
 
 /// Keeps `buffer` for the next snapshots while the kept ones stay within
-/// 512 MiB; else it goes.
+/// what the switch or the PC's memory tier keeps, 512 MiB or 64 MiB; else
+/// it goes.
 fn give_back_snapshot(buffer: Vec<u8>) {
+    let most = snapshots_most_for(ravana_sys::memory::tier(), SNAPSHOTS_KEPT_MB.get());
     let mut kept = SNAPSHOTS.lock().unwrap_or_else(PoisonError::into_inner);
     let holding: usize = kept.iter().map(Vec::capacity).sum();
-    if holding + buffer.capacity() <= SNAPSHOTS_KEPT {
+    if keeps(holding, buffer.capacity(), most) {
         kept.push(buffer);
     }
+}
+
+/// Lets go of the snapshot buffers kept while the PC is `short` of memory,
+/// on a PC whose memory tier asks for it, 16 GiB or less: the bytes let
+/// go.
+pub fn drain_snapshots(short: bool) -> usize {
+    if !short || !ravana_sys::memory::tiered().snapshots_kept.1 {
+        return 0;
+    }
+    let gone = std::mem::take(&mut *SNAPSHOTS.lock().unwrap_or_else(PoisonError::into_inner));
+    gone.iter().map(Vec::capacity).sum()
 }
 
 /// `bytes` in megabytes.

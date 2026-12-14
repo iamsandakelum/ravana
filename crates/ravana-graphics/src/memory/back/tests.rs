@@ -1,7 +1,29 @@
 //! Wide snapshots and compares, and the order landings merge their pieces
 //! in, with values of our own.
 
-use super::{WIDE_PIECE, move_wide, pieces_of_range};
+use super::{WIDE_PIECE, keeps, move_wide, pieces_of_range, snapshots_most_for};
+
+/// The snapshot buffers kept hold 512 MiB at most, or 64 MiB with 16 GiB
+/// of memory or less, a switch set winning; a buffer is kept only while
+/// the kept ones and it stay within that.
+#[test]
+fn snapshots_held_to_tier() {
+    use ravana_sys::memory::Tier;
+    let mib = 1_usize << 20;
+    assert_eq!(snapshots_most_for(Tier::Large, None), 512 * mib);
+    assert_eq!(snapshots_most_for(Tier::Limited, None), 512 * mib);
+    assert_eq!(snapshots_most_for(Tier::Small, None), 64 * mib);
+    assert_eq!(snapshots_most_for(Tier::Small, Some(256)), 256 * mib);
+    let small = snapshots_most_for(Tier::Small, None);
+    let held = (0..40).fold(0, |holding, _| {
+        if keeps(holding, 16 * mib, small) {
+            holding + 16 * mib
+        } else {
+            holding
+        }
+    });
+    assert_eq!(held, 64 * mib);
+}
 use crate::memory::pieces::PIECE;
 
 /// Moves land whole however they are cut into work: one of two and a half

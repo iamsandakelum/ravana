@@ -11,8 +11,22 @@ use super::arena::{Arena, Calls, first_fit, longest_free, slot_bits};
 use super::budget::{CATEGORIES, asked, from_card, gpu_memory, lower_to};
 use super::{
     BREACHES, Count, Fit, GAME, Locked, ResourceMap, SECOND, Title, block_back, block_out,
-    charge_in, estimate, fit, map_chunks, unmap_chunks,
+    charge_in, estimate, fit, headroom_for, map_chunks, unmap_chunks,
 };
+
+/// Streamed memory may pass the game's budget by 1,024 MiB unless a PC has
+/// 16 GiB of memory or less, where it has none, as on the console; a
+/// switch set wins either way.
+#[test]
+fn no_headroom_on_small_pcs() {
+    use ravana_sys::memory::Tier;
+    assert_eq!(headroom_for(Tier::Small, None), 0);
+    assert_eq!(headroom_for(Tier::Limited, None), 1_024 << 20);
+    assert_eq!(headroom_for(Tier::Large, None), 1_024 << 20);
+    assert_eq!(headroom_for(Tier::Small, Some(512)), 512 << 20);
+    assert_eq!(headroom_for(Tier::Large, Some(0)), 0);
+    assert_eq!(headroom_for(Tier::Large, Some(-3)), 0);
+}
 
 /// One test at a time: the counts are the process's.
 static TURN: Mutex<()> = Mutex::new(());

@@ -1308,7 +1308,9 @@ fn leave(
 }
 
 /// Trims the exact copies' pool on `host`, drained while the PC is `short`
-/// of memory, at `now` the spare scratch no list took in ten seconds,
+/// of memory, as the kept snapshot buffers are on a PC of 16 GiB or less,
+/// told when any went; at `now` the spare scratch no list took in ten
+/// seconds,
 /// `crate::draw::scratch::trim_spare`, told when any went, and then lets
 /// go of the pooled lists no submission
 /// took in ten seconds, `crate::list::host::trim_pool`, told when any went
@@ -1316,6 +1318,10 @@ fn leave(
 /// show, and whether the PC was short.
 fn trim_pools(host: &Host, short: bool, now: u64) {
     crate::memory::exact::trim(host, short);
+    let snapshots = crate::memory::back::drain_snapshots(short);
+    if snapshots > 0 {
+        tracing::info!(target: "d3d12", let_go_mib = snapshots >> 20, "kept snapshot buffers let go while the PC is short of memory");
+    }
     let scratch = crate::draw::scratch::trim_spare(now);
     if scratch > 0 {
         let (spare, total) = crate::draw::scratch::spare_figures();

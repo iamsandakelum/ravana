@@ -41,16 +41,12 @@ static WORKERS: Number = Number::new("RAVANA_DSTORAGE_WORKERS");
 /// them at normal.
 static PRIORITY: Number = Number::new("RAVANA_DSTORAGE_PRIORITY");
 
-/// `RAVANA_STREAMING_YIELDS`: on unless 0, the workers are
-/// [`YIELDING_WORKERS`] at most and placed as streaming work, below the
-/// threads applying the game's list calls and on the efficiency cores,
+/// `RAVANA_STREAMING_YIELDS`: on unless 0, the workers are as many at
+/// most as the PC's memory tier gives and placed as streaming work, below
+/// the threads applying the game's list calls and on the efficiency cores,
 /// unless `RAVANA_DSTORAGE_WORKERS` and `RAVANA_DSTORAGE_PRIORITY` say
 /// otherwise.
 static YIELDS: Flag = Flag::new("RAVANA_STREAMING_YIELDS", Rule::OnUnlessZero);
-
-/// The most workers when they yield and `RAVANA_DSTORAGE_WORKERS` is
-/// unset.
-const YIELDING_WORKERS: usize = 12;
 
 /// The workers' priority without a switch and without yielding: below
 /// normal.
@@ -65,15 +61,21 @@ pub(crate) enum Placing {
     Streaming,
 }
 
-/// How many workers run, of `processors` logical processors: as many as
-/// `asked`, a number above 0, else `processors`, at most
-/// [`YIELDING_WORKERS`] when they `yield_`.
-pub(crate) fn workers_for(asked: Option<i64>, processors: usize, yield_: bool) -> usize {
+/// How many workers run, of `processors` logical processors on a PC of
+/// the memory `tier`: as many as `asked`, a number above 0, else
+/// `processors`, at most twelve when they `yield_`, six with 16 GiB of
+/// memory or less, as each holds its requests' buffers.
+pub(crate) fn workers_for(
+    asked: Option<i64>,
+    processors: usize,
+    yield_: bool,
+    tier: ravana_sys::memory::Tier,
+) -> usize {
     asked
         .and_then(|count| usize::try_from(count).ok())
         .filter(|&count| count > 0)
         .unwrap_or(if yield_ {
-            processors.clamp(1, YIELDING_WORKERS)
+            processors.clamp(1, ravana_sys::memory::Tiered::of(tier).dstorage_workers)
         } else {
             processors
         })
@@ -776,7 +778,12 @@ fn scheduler() -> &'static Scheduler {
     });
     if started {
         let yield_ = YIELDS.on();
-        let workers = workers_for(WORKERS.get(), read::processors(), yield_);
+        let workers = workers_for(
+            WORKERS.get(),
+            read::processors(),
+            yield_,
+            ravana_sys::memory::tier(),
+        );
         let placing = placing_for(PRIORITY.get(), yield_);
         let running = (0..workers)
             .filter(|number| {
