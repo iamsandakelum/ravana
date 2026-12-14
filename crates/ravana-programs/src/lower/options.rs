@@ -112,6 +112,12 @@ pub struct HostFacts {
     /// walk capped; never in a pixel program whose depth test does not come
     /// before it. Off, a program carries none of it.
     pub events: bool,
+    /// Whether the byte of each raw access is held below 2 GiB, as the
+    /// host adds a raw view's byte to the view's address without bounding
+    /// it, where a byte the program computes that wraps below zero reads or
+    /// writes memory no view holds: under the compatibility layer on an
+    /// NVIDIA card. Accesses into structured views are left as they are.
+    pub bounded_offsets: bool,
 }
 
 impl HostFacts {

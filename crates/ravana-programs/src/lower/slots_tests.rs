@@ -112,7 +112,7 @@ fn listed() -> HostFacts {
 
 /// The calls of `operation` that `native`, lowered untidied for a host of
 /// `host` with `switches`, makes.
-fn calls(
+pub(super) fn calls(
     native: &native::Program,
     (host, switches): (HostFacts, LowerSwitches),
     operation: Operation,

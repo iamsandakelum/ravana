@@ -35,6 +35,22 @@ pub(crate) fn no_tiles(host: &Host) -> bool {
     tiles_left_out(ravana_sys::layer::layered(), host.nvidia(), NO_TILES.on())
 }
 
+/// `RAVANA_LAYER_BOUNDED_OFFSETS`: `0` leaves the bytes of raw accesses
+/// unbounded under the compatibility layer on an NVIDIA card.
+static BOUNDED_OFFSETS: Flag = Flag::new("RAVANA_LAYER_BOUNDED_OFFSETS", Rule::OnUnlessZero);
+
+/// Whether the programs translated for `host` hold the byte of each raw
+/// access below 2 GiB: under the compatibility layer on an NVIDIA card,
+/// whose driver adds a raw view's byte to the view's address unbounded
+/// there, unless `RAVANA_LAYER_BOUNDED_OFFSETS` is 0.
+pub(crate) fn bounded_offsets(host: &Host) -> bool {
+    tiles_left_out(
+        ravana_sys::layer::layered(),
+        host.nvidia(),
+        BOUNDED_OFFSETS.on(),
+    )
+}
+
 /// The layer's interop interface on its devices.
 const INTEROP: GUID = GUID::from_u128(0x39da_4e09_bd1c_4198_9fae_86bb_e3be_41fd);
 

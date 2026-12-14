@@ -110,6 +110,10 @@ struct Access {
 /// or a byte and nothing.
 type At = [dxil::Value; 2];
 
+/// The last byte a raw access starts at where the host asks for bounded
+/// offsets: below 2 GiB, room kept for the widest access.
+const OFFSET_CEILING: u32 = 0x7fff_ffc0;
+
 impl<'a> Attempt<'a> {
     /// Lowers the buffer instruction `op`: a cache invalidation emits
     /// nothing; a raw load or store of one to four dwords, or a typed one
@@ -759,9 +763,25 @@ impl<'a> Attempt<'a> {
         Ok((index, offset))
     }
 
+    /// `byte`, the first place of an access whose second place is
+    /// `second`, held to [`OFFSET_CEILING`] where the host asks for bounded
+    /// offsets ([`super::options::HostFacts::bounded_offsets`]) and the
+    /// access is a raw one, whose second place is undefined; as it is
+    /// otherwise.
+    pub(super) fn bounded_byte(&mut self, byte: dxil::Value, second: dxil::Value) -> dxil::Value {
+        let undefined = self.out.module.undef(self.out.types.int);
+        if !self.host.bounded_offsets || second != undefined {
+            return byte;
+        }
+        let ceiling = self.int(OFFSET_CEILING);
+        self.integer_binary(Operation::UMin, byte, ceiling)
+    }
+
     /// The `count` dwords at `at` of the buffer `handle`, loaded in the
-    /// current block.
+    /// current block, a raw byte held where the host asks
+    /// ([`Attempt::bounded_byte`]).
     pub(super) fn load_raw(&mut self, handle: dxil::Value, at: At, count: u8) -> Vec<dxil::Value> {
+        let at = [self.bounded_byte(at[0], at[1]), at[1]];
         let types = self.out.types;
         let words = self.out.module.result_type(types.int);
         let function = self.out.module.operation(
@@ -784,8 +804,10 @@ impl<'a> Attempt<'a> {
     }
 
     /// Stores `words`, one to four, at `at` of the buffer `handle`, in the
-    /// current block.
+    /// current block, a raw byte held where the host asks
+    /// ([`Attempt::bounded_byte`]).
     pub(super) fn store_raw(&mut self, handle: dxil::Value, at: At, words: &[dxil::Value]) {
+        let at = [self.bounded_byte(at[0], at[1]), at[1]];
         let types = self.out.types;
         let function = self.out.module.operation(
             Operation::RawBufferStore,
