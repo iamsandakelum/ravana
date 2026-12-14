@@ -812,6 +812,7 @@ Ravana works out from the light the visible surfaces send out.
 |---|---|---|---|
 | `RAVANA_GAMERTAG` | letters, digits and spaces, 15 at most | `Player` | The name the game shows for its signed-in player |
 | `RAVANA_AUDIO_WORKERS` | `0` | on | Opus decoding and DSP convolution run on two to four worker threads instead of the game's audio mixer thread. Each stream keeps its order. Results reach the game in command order, and a DSP block completes once its output is written. F3 shows the workers' busy time per second and the blocks that completed later than one block length (21.3 ms). `0` runs the work on the game's thread, as before |
+| `RAVANA_XMA_FIELDS` | `0` | on | Ravana writes its fields of an XMA voice's context, the write block, the loops left, the valid inputs and output writable, by compare and exchange, as the game writes other fields of the same words: a write of the game's that comes between Ravana's read and write, an input refilled and marked valid among them, is kept, where it was lost and the voice ran dry or cut out. The audio line's `xma_kept` counts the writes that met one. `0` writes with a plain read and write, as before |
 
 ### Reports and diagnosis
 

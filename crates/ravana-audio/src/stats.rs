@@ -4,7 +4,8 @@
 //! when the game's mixer fell behind. Waits the game had for a lock of
 //! Ravana's are timed, XMA passes are timed, the XMA voices started and
 //! the blocks the game read are counted, with the reads that left a ring
-//! with nothing written, the DSP streams open are kept, and the first call
+//! with nothing written and the XMA field writes a write of the game's met,
+//! the DSP streams open are kept, and the first call
 //! of each kind from a thread names the thread, its priority and its
 //! processors. Nothing is logged per call.
 
@@ -83,6 +84,10 @@ static PASSES: Histogram = Histogram::new();
 
 /// Reads that left an XMA ring with no written block unread.
 static RAN_DRY: AtomicU64 = AtomicU64::new(0);
+
+/// XMA field writes that met a write of the game's to the same word and
+/// kept it.
+static FIELDS_KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// XMA voices started.
 static VOICES_STARTED: AtomicU64 = AtomicU64::new(0);
@@ -183,6 +188,11 @@ pub(crate) fn ran_dry() {
     RAN_DRY.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Counts an XMA field write that met a write of the game's and kept it.
+pub(crate) fn field_kept() {
+    FIELDS_KEPT.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Counts an XMA voice started.
 pub(crate) fn voice_started() {
     VOICES_STARTED.fetch_add(1, Ordering::Relaxed);
@@ -229,6 +239,7 @@ fn report() {
     let passes = PASSES.take();
     let waits = WAITS.take();
     let ran_dry = RAN_DRY.swap(0, Ordering::Relaxed);
+    let kept = FIELDS_KEPT.swap(0, Ordering::Relaxed);
     let started = VOICES_STARTED.swap(0, Ordering::Relaxed);
     let blocks = BLOCKS.swap(0, Ordering::Relaxed);
     if opus.count + commands.count + dsp.count + passes.count == 0 {
@@ -255,6 +266,7 @@ fn report() {
         xma_pass_us_p99 = passes.p99,
         xma_pass_us_max = passes.largest,
         xma_ran_dry = ran_dry,
+        xma_kept = kept,
         waits = waits.count,
         wait_us_max = waits.largest,
         "audio work done"

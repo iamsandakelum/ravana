@@ -20,6 +20,12 @@
 //! 3: the loop start in bits (0-25); 4: the loop end in bits (0-25), the
 //!    current input (31); 5 and 6: the inputs' device addresses; 7: the
 //!    ring's; 8: the overlap buffer's; 9: the read block (0-4).
+//!
+//! Ravana's fields share words with the game's: the write block and the
+//! loops left with the valid inputs, output writable with input 1's
+//! packets. With `RAVANA_XMA_FIELDS` a field is written by compare and
+//! exchange, so a write the game makes to the word between Ravana's read
+//! and write, an input refilled and marked valid among them, is kept.
 
 mod decoder;
 mod stream;
@@ -29,6 +35,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
+
+use ravana_core::switches::{Flag, Rule};
 
 use crate::{heap, stats};
 use decoder::{Carry, Decoder, FRAME_SAMPLES};
@@ -88,19 +96,22 @@ static CARRIES: Mutex<BTreeMap<u32, Carry>> = Mutex::new(BTreeMap::new());
 /// The key of the next carry kept.
 static NEXT_CARRY: AtomicU32 = AtomicU32::new(1);
 
-/// A voice's context words in audio memory.
+/// `RAVANA_XMA_FIELDS`, on unless 0.
+static FIELDS: Flag = Flag::new("RAVANA_XMA_FIELDS", Rule::OnUnlessZero);
+
+/// A voice's context words in audio memory, 64-byte aligned.
 #[derive(Debug, Clone, Copy)]
 struct Context(*mut u32);
 
 impl Context {
-    /// Word `index`.
-    fn get(self, index: usize) -> u32 {
-        unsafe { self.0.wrapping_add(index).read_volatile() }
+    /// Word `index`, which the game writes too.
+    fn word<'a>(self, index: usize) -> &'a AtomicU32 {
+        unsafe { AtomicU32::from_ptr(self.0.wrapping_add(index)) }
     }
 
-    /// Sets word `index`.
-    fn set(self, index: usize, value: u32) {
-        unsafe { self.0.wrapping_add(index).write_volatile(value) };
+    /// Word `index`.
+    fn get(self, index: usize) -> u32 {
+        self.word(index).load(Ordering::Acquire)
     }
 
     /// The `bits` bits of word `index` from bit `shift` on.
@@ -108,10 +119,14 @@ impl Context {
         (self.get(index) >> shift) & ((1 << bits) - 1)
     }
 
-    /// Sets the `bits` bits of word `index` from bit `shift` on.
+    /// Sets the `bits` bits of word `index` from bit `shift` on, keeping
+    /// the others as the game left them, `RAVANA_XMA_FIELDS`.
     fn set_field(self, index: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1_u32 << bits) - 1) << shift;
-        self.set(index, (self.get(index) & !mask) | ((value << shift) & mask));
+        let put = |old: u32| (old & !mask) | ((value << shift) & mask);
+        if update(self.word(index), FIELDS.on(), put) {
+            stats::field_kept();
+        }
     }
 
     /// Channels: 1 or 2.
@@ -262,6 +277,29 @@ fn unread(read: u32, write: u32, size: u32, writable: bool) -> u32 {
         size
     } else {
         (write + size - read) % size
+    }
+}
+
+/// Writes `change` of `word` into it; true when a write of the game's came
+/// between the read and the write. With `exchange` by compare and
+/// exchange, changing the word as it then stands until none comes between,
+/// so the game's write is kept; without, by a plain read and write, which
+/// loses it.
+fn update(word: &AtomicU32, exchange: bool, mut change: impl FnMut(u32) -> u32) -> bool {
+    let mut old = word.load(Ordering::Acquire);
+    if !exchange {
+        word.store(change(old), Ordering::Release);
+        return false;
+    }
+    let mut met = false;
+    loop {
+        match word.compare_exchange_weak(old, change(old), Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return met,
+            Err(now) => {
+                met |= now != old;
+                old = now;
+            }
+        }
     }
 }
 
@@ -487,7 +525,12 @@ fn carried(context: Context) -> Option<Box<Decoder>> {
 
 #[cfg(test)]
 mod tests {
-    use super::unread;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use super::{unread, update};
+
+    /// The write block's bits in word 0.
+    const WRITE_BLOCK: u32 = 0x1F << 27;
 
     /// A ring holds what was written past the read block, all of it when
     /// it takes no more, and none when the game read up to the write block.
@@ -498,5 +541,53 @@ mod tests {
         assert_eq!(unread(3, 3, 8, true), 0);
         assert_eq!(unread(3, 3, 8, false), 8);
         assert_eq!(unread(0, 0, 1, true), 0);
+    }
+
+    /// The write block is written over a valid input the game marks between
+    /// the read and the write: by exchange the mark stays and the write is
+    /// told met; by a plain read and write the mark is lost.
+    #[test]
+    fn a_field_write_keeps_a_mark_made_meanwhile() {
+        for exchange in [true, false] {
+            let word = AtomicU32::new(3 << 27);
+            let mut first = true;
+            let met = update(&word, exchange, |old| {
+                if std::mem::take(&mut first) {
+                    word.fetch_or(1 << 20, Ordering::Relaxed);
+                }
+                (old & !WRITE_BLOCK) | (5 << 27)
+            });
+            let now = word.load(Ordering::Relaxed);
+            assert_eq!(now >> 27, 5);
+            assert_eq!(now & (1 << 20) != 0, exchange);
+            assert_eq!(met, exchange);
+        }
+    }
+
+    /// A thread flipping input 1's valid bit 100,000 times while another
+    /// writes the write block over and over loses none of its flips.
+    #[test]
+    fn field_writes_lose_no_flip() {
+        let word = AtomicU32::new(0);
+        let done = AtomicBool::new(false);
+        let lost = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut block = 0;
+                while !done.load(Ordering::Relaxed) {
+                    block = (block + 1) % 32;
+                    update(&word, true, |old| (old & !WRITE_BLOCK) | (block << 27));
+                }
+            });
+            let mut set = false;
+            let mut lost = 0;
+            for _ in 0..100_000 {
+                let before = word.fetch_xor(1 << 21, Ordering::AcqRel) & (1 << 21) != 0;
+                lost += u32::from(before != set);
+                set = !before;
+            }
+            done.store(true, Ordering::Relaxed);
+            lost
+        });
+        assert_eq!(lost, 0);
     }
 }
