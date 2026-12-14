@@ -57,10 +57,12 @@ static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
 /// Whether a person types at this console: standard input and output are
 /// both the console, as in a shell's window, where a bare `ravana` shows
-/// the launch screen as a double click does.
+/// the launch screen as a double click does, or the shell's terminal
+/// reached through pipes under the compatibility layer.
 fn typed_at() -> bool {
     use std::io::IsTerminal as _;
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    (std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+        || ravana_sys::terminal::passed_through()
 }
 
 /// Parses the command line, runs the chosen command, `run` when none is

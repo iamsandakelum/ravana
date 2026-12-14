@@ -275,7 +275,7 @@ The script keeps Ravana's folder in `~/.local/share/ravana/home`, hands on your 
 
 What Linux changes:
 
-- The console shows plain lines, not panels. The launch screen does not show; `ravana` starts the game at once.
+- In a terminal, the launch screen and Ravana's panels show as on Windows: the script hands the layer pipes in place of the terminal, and passes on your keys and the terminal's size. Run elsewhere, as from another program, Ravana prints plain lines and `ravana` starts the game at once.
 - Linux places Ravana's threads on the CPU's cores.
 - The game's memory keeps its bytes while Ravana maps it again: a game thread that touches it then waits a moment.
 - Ravana's own helper shaders come compiled with the build, as the layer's own compiler leaves out their root signatures.
@@ -284,7 +284,7 @@ What Linux changes:
 Not done yet:
 
 - Safety settings for NVIDIA GPUs under the D3D12-to-Vulkan layer, and its own forms of the translated shaders.
-- A Linux build of `ravana.exe`, and the launch screen on Linux.
+- A Linux build of `ravana.exe`.
 - Frame rate, DLSS, Frame Generation and ray tracing are not measured on Linux yet.
 
 ## Using Ravana

@@ -33,6 +33,7 @@ pub mod registry;
 pub mod safe;
 pub mod scheduling;
 pub mod section;
+pub mod terminal;
 pub mod trust;
 pub mod vm;
 mod wide;
