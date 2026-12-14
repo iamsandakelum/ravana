@@ -42,21 +42,7 @@ static ASIDE: Flag = Flag::new("RAVANA_CARD_AWAKE_ASIDE", Rule::OnUnlessZero);
 
 /// The counting program: each of 64 threads steps a number 400,000 times
 /// and stores it, about 2 ms at full clocks.
-const SOURCE: &str = r#"
-#define ROOT "UAV(u0)"
-RWByteAddressBuffer tally : register(u0);
-[RootSignature(ROOT)]
-[numthreads(64, 1, 1)]
-void main(uint3 thread : SV_DispatchThreadID)
-{
-    uint number = thread.x;
-    [loop] for (uint step = 0; step < 400000u; step++)
-    {
-        number = number * 1664525u + 1013904223u;
-    }
-    tally.Store(thread.x * 4u, number);
-}
-"#;
+const SOURCE: &str = include_str!("keepalive.hlsl");
 
 /// The bytes of the buffer the threads store into.
 const TALLY_BYTES: u64 = 256;
@@ -212,7 +198,7 @@ struct Counting {
 fn program() -> Result<&'static [u8], String> {
     static CODE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
     CODE.get_or_init(|| {
-        ravana_d3d::compile_hlsl(SOURCE, "main", "cs_5_1").map_err(|error| error.to_string())
+        crate::helpers::code(SOURCE, "main", "cs_5_1").map_err(|error| error.to_string())
     })
     .as_deref()
     .map_err(Clone::clone)

@@ -25,29 +25,7 @@ const LINEAR_FORMAT: u32 = 10;
 /// a pixel entry that reads the panel's texel under the pixel, made linear
 /// when the target is, with its root signature: the panel's place and
 /// whether to make linear as constants, and the panel's view in a table.
-const SOURCE: &str = r#"
-#define LAYOUT "RootConstants(num32BitConstants = 3, b0, visibility = SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
-cbuffer Place : register(b0) { int2 origin; uint linear_light; };
-Texture2D<float4> panel : register(t0);
-[RootSignature(LAYOUT)]
-float4 corner(uint id : SV_VertexID) : SV_Position {
-    float2 uv = float2((id << 1) & 2, id & 2);
-    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
-}
-float3 made_linear(float3 shown) {
-    float3 low = shown / 12.92;
-    float3 high = pow((shown + 0.055) / 1.055, 2.4);
-    return lerp(high, low, step(shown, 0.04045));
-}
-[RootSignature(LAYOUT)]
-float4 lay(float4 at : SV_Position) : SV_Target {
-    float4 texel = panel.Load(int3(int2(at.xy) - origin, 0));
-    if (linear_light != 0 && texel.a > 0) {
-        texel.rgb = made_linear(texel.rgb / texel.a) * texel.a;
-    }
-    return texel;
-}
-"#;
+const SOURCE: &str = include_str!("blend.hlsl");
 
 /// The program and its pipelines for one output format.
 #[derive(Debug)]
@@ -120,7 +98,7 @@ impl Blender {
     /// The compiler's or the device's message.
     pub(super) fn new(device: &ID3D12Device, format: u32) -> Result<Self, String> {
         let compiled = |entry: &str, target: &str| {
-            ravana_d3d::compile_hlsl(SOURCE, entry, target).map_err(|error| error.to_string())
+            crate::helpers::code(SOURCE, entry, target).map_err(|error| error.to_string())
         };
         let vertex = compiled("corner", "vs_5_1")?;
         let pixel = compiled("lay", "ps_5_1")?;

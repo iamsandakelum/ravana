@@ -52,7 +52,10 @@ impl Places {
 
 /// The configuration, with the game looked for in this process's
 /// [`Places`], and its folders made absolute so that the processes Ravana
-/// starts in the game folder read them as this one does.
+/// starts in the game folder read them as this one does. Under the
+/// compatibility layer the settings of the D3D12-to-Vulkan layer and the
+/// card's driver go into this process's environment first, before any
+/// device is made ([`crate::layer_settings::settle`]).
 ///
 /// # Errors
 ///
@@ -60,6 +63,8 @@ impl Places {
 /// cannot be made absolute.
 pub(crate) fn load(overrides: &ConfigOverrides) -> Result<Config> {
     let mut config = Config::load(overrides)?;
+    let home = std::path::absolute(&config.home).unwrap_or_else(|_| config.home.clone());
+    crate::layer_settings::settle(&home, config.game_dir.as_deref());
     if !ravana_core::config::console_chosen(overrides, config.source.as_deref()) {
         config.console = console_for(crate::pc::Pc::look().card_gigabytes());
     }

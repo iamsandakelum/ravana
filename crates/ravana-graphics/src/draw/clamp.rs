@@ -310,10 +310,10 @@ const NVIDIA: u32 = 0x10DE;
 
 /// The widest dispatch along X on a card whose dispatch counts are 32
 /// bits, as the console's are.
-const WIDEST_WIDE: u32 = 1 << 20;
+pub(super) const WIDEST_WIDE: u32 = 1 << 20;
 
 /// The widest dispatch along X on other cards.
-const WIDEST: u32 = 65_535;
+pub(super) const WIDEST: u32 = 65_535;
 
 /// The records a group of the clamp takes.
 const GROUP: u32 = 64;
@@ -348,6 +348,12 @@ const BUDGET_WORDS: u64 = BUDGET_LENGTH as u64;
 /// Whether a clamp that could not be made was said.
 static UNMADE_SAID: AtomicBool = AtomicBool::new(false);
 
+/// The clamp's program for a card whose dispatches reach `widest` groups
+/// along X.
+pub(super) fn source(widest: u32) -> String {
+    format!("#define WIDEST {widest}u\n{SOURCE}")
+}
+
 /// The clamp's pipeline and root signature.
 #[derive(Debug)]
 pub struct Clamp {
@@ -365,8 +371,7 @@ impl Clamp {
     ///
     /// Returns the compiler's or the device's refusal.
     pub fn new(device: &ID3D12Device, widest: u32) -> Result<Self, String> {
-        let source = format!("#define WIDEST {widest}u\n{SOURCE}");
-        let code = ravana_d3d::compile_hlsl(&source, "main", "cs_5_1")
+        let code = crate::helpers::code(&source(widest), "main", "cs_5_1")
             .map_err(|error| error.to_string())?;
         let root: ID3D12RootSignature =
             unsafe { device.CreateRootSignature(0, &code) }.map_err(|error| error.message())?;

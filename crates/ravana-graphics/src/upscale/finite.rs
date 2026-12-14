@@ -80,39 +80,11 @@ static LEFT_SAID: [AtomicBool; INPUTS] = [const { AtomicBool::new(false) }; INPU
 /// The pass's program: a thread a texel, its components among those
 /// checked, a bit each from x's, that are not finite replaced by the fill,
 /// the texel counted at its input's place; the others copied as they are.
-const SOURCE: &str = "cbuffer Constants : register(b0)
-{
-    uint width;
-    uint height;
-    uint place;
-    float fill;
-    uint components;
-};
-Texture2D<float4> source : register(t0);
-RWTexture2D<float4> target : register(u0);
-RWByteAddressBuffer counts : register(u1);
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= width || id.y >= height)
-    {
-        return;
-    }
-    float4 value = source.Load(int3(id.xy, 0));
-    bool4 kept = isfinite(value) || (components & uint4(1, 2, 4, 8)) == 0;
-    if (!all(kept))
-    {
-        value = kept ? value : fill.xxxx;
-        uint before;
-        counts.InterlockedAdd(place * 4, 1, before);
-    }
-    target[id.xy] = value;
-}
-";
+const SOURCE: &str = include_str!("finite.hlsl");
 
 /// The pass's root signature: its five constants, the input's view and its
 /// copy's, and the counts.
-const SIGNATURE: &str = "#define SIGNATURE \"RootConstants(num32BitConstants = 5, b0), DescriptorTable(SRV(t0), UAV(u0)), UAV(u1)\"\n";
+const SIGNATURE: &str = include_str!("finite_signature.hlsl");
 
 /// The components the pass checks of an input, a bit each from x's: all
 /// four.
@@ -279,9 +251,9 @@ struct Kit {
 impl Kit {
     /// Makes the pass's objects on `device`; why not when one is refused.
     fn make(device: &ID3D12Device) -> Result<Self, String> {
-        let code = ravana_d3d::compile_hlsl(SOURCE, "main", "cs_5_1")
+        let code = crate::helpers::code(SOURCE, "main", "cs_5_1")
             .map_err(|error| format!("its program did not compile: {error}"))?;
-        let signature = ravana_d3d::compile_hlsl(SIGNATURE, "SIGNATURE", "rootsig_1_1")
+        let signature = crate::helpers::code(SIGNATURE, "SIGNATURE", "rootsig_1_1")
             .map_err(|error| format!("its root signature did not compile: {error}"))?;
         let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &signature) }
             .map_err(|error| format!("its root signature was refused: {error}"))?;

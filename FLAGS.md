@@ -56,7 +56,7 @@ the game is shown, how it starts, and what is logged.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_GAME_DIR` | a folder | the folder `ravana.exe` is in, then the current folder, then `[paths] game_dir` | The game folder, as `--game-dir` names it. Tests that read the game's own files run only when it is set |
-| `RAVANA_HOME` | a folder | `[paths] home`, else `%LOCALAPPDATA%\Ravana` | Ravana's own folder for caches, saves and logs, as `--home` names it |
+| `RAVANA_HOME` | a folder | `[paths] home`, else `%LOCALAPPDATA%\Ravana`; on Linux the script's `~/.local/share/ravana/home` | Ravana's own folder for caches, saves and logs, as `--home` names it |
 | `RAVANA_CONFIG` | a file | the first `ravana.toml` found | The settings file, as `--config` names it. The game is handed the file read, for its keys |
 | `RAVANA_CONSOLE` | `series-x`, `series-s` | `[game] console`, else `series-x` | The console the game is told it runs on, as `--console` names it: its memory budget, output size and texture layouts follow. An unknown name is refused |
 | `RAVANA_OUTPUT` | `auto`, `2160p`, `1440p`, `1080p`, or `<width>x<height>` such as `3440x1440` | `[game] output`, else `auto` | The size the game makes its picture at. `auto` is the own size and shape of the monitor the game goes on (`RAVANA_MONITOR`), at the size its full screen shows, `RAVANA_RESOLUTION` included: each side rounded down to a whole multiple of 8, brought within 2160 lines and 3840x2160's pixels in the display's shape, from 4:3 to 32:9 and at least 720 lines; other displays get the largest of 2160p, 1440p and 1080p that fits. A size of its own needs sides on whole multiples of 8, 720 to 2160 lines, no more pixels than 3840x2160 and a shape from 4:3 to 32:9; any other is an error. Only a Series X on the supported build changes size: a Series S keeps its own 1080p |
@@ -177,16 +177,28 @@ the game is shown, how it starts, and what is logged.
 ### Linux
 
 Read under the compatibility layer that runs Windows programs on Linux. On
-Windows they change nothing.
+Windows they change nothing. Set them in the shell you start
+`linux/ravana.sh` from, or in its settings file,
+`~/.config/ravana/linux.env`; one set in the shell wins over the file.
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
+| `RAVANA_LAYER` | a command | none | The command that runs Windows programs on Linux, which `linux/ravana.sh` starts `ravana.exe` with: its words split at spaces, then `ravana.exe` and the script's own arguments. The script stops and says so where none is set |
+| `RAVANA_EXE` | a file | `ravana.exe` beside the script | The `ravana.exe` the Linux script starts |
+| `RAVANA_LINUX_CONFIG` | a file | `~/.config/ravana/linux.env` | The Linux script's settings file, read as shell assignments, every setting in it handed on to the layer and to Ravana |
 | `RAVANA_LAYER_SKIPS_PLACEMENT` | `0` | on | Windows' calls that place threads on processors are not made, and the processors are left to Linux: the CPU sets of the process and of each thread, a thread's ideal processor and processor mask, and the power throttling of a thread or of the process. The layer lacks some of these calls, and the first call of one it lacks ends the process, the game's at its start. `0` makes the calls under the layer too |
 | `RAVANA_LAYER_PATCH_ROOM` | `0` | on | The executable room that Ravana's changes to code jump to is asked for no higher than the top of a program's memory. The layer refuses a request that runs past the top, which code it places just under the top meets, and the change is then left out. `0` asks for the room's full reach |
 | `RAVANA_LAYER_LINES` | `0` | on | Views and the launch screen print as plain lines: the layer's console prints colour codes and box lines as text. A bare `ravana` starts the game at once, as on a console that cannot show the launch screen, and a failure never waits for a key, as the console is a shell's. `0` draws panels as on Windows |
 | `RAVANA_LAYER_PATHS` | `0` | on | The shell's folder, as `RAVANA_SHELL_DIR` names it, or else a `PWD` the layer passes on, is Ravana's current folder, as the layer's launcher may start Ravana elsewhere: a file named `./bcpack-tables.bin` is found where the shell is. A Linux path from the root, on the command line or in a switch that names a folder or a file, is taken as the layer's Windows path for it, and the paths Ravana shows are Linux paths. `0` leaves the folder where the launcher started Ravana and takes paths as Windows does |
 | `RAVANA_SHELL_DIR` | a Linux folder | none | The folder of the shell Ravana was started from, which Ravana's Linux script sets, as the layer does not pass the shell's own on. Relative paths on the command line are found from it |
 | `RAVANA_LAYER_TITLE_USED` | `0` | on | The game reads its own committed memory, as Ravana's walk of the process's memory every ten seconds finds it, as its memory in use when it asks its memory budget, which it sizes its streaming by: the layer counts no private commit for a process, so the game read nothing in use. `0` reads the private commit as on Windows |
+| `RAVANA_LAYER_BUILT_PROGRAMS` | `0` | on | The helper programs Ravana runs on the card beside the game's are taken from the build, which compiles them as Windows' own compiler does, and the runtime compiles none: the picture's composition, the overlay and the logo, the copy-back, the clamps of indirect work, the fill light, the upscalers' passes and the builders of the ray tracing's structures. The layer's own compiler leaves out the root signatures these programs declare, and without them none of them could be made. `0` has the layer's compiler compile them |
+| `RAVANA_LAYER_D3D12_SETTINGS` | `0` | on | The launcher sets two of the D3D12-to-Vulkan layer's settings for its own devices and the game's and the warm's processes, where the player set them not: its shader cache is kept in `cache\layer` of Ravana's home, as the layer would otherwise write it where the process starts, the game's folder; and its options gain the mode that keeps compiled pipelines in Ravana's pipeline library, where the layer would otherwise keep names only and compile each pipeline again. Their names are found in the layer's own library. `0` sets neither |
+| `RAVANA_LAYER_RAW_ACCESS_OFF` | `0` | on | On an NVIDIA card the D3D12-to-Vulkan layer leaves the Vulkan extension of raw access chains unused, as NVIDIA's driver reads 4 GiB past a buffer where a 32-bit offset wraps there, unless the player set the list of extensions it leaves unused. `0` leaves the extension to the layer |
+| `RAVANA_LAYER_NVIDIA_CACHE` | `0` | on | On an NVIDIA card NVIDIA's driver keeps its shader disk cache in `cache\nvidia` of Ravana's home, up to 4 GB, never cleared, each setting only where the player set it not. `0` leaves the cache as the driver keeps it |
+| `RAVANA_LAYER_OPEN_AMD` | `0` | on | On an AMD card the open-source Vulkan driver is chosen where AMD's own is installed beside it, unless the player chose one. Its name is found in its own library. `0` leaves the choice to the system |
+| `RAVANA_LAYER_AMD_COPY_QUEUE` | `0` | on | On an AMD card the open-source Vulkan driver gives the D3D12-to-Vulkan layer a copy queue, added to the driver's lists of features where it reads them; measured at about half the frame time on an RX 7900 XTX. `0` leaves it off |
+| `RAVANA_LAYER_PIPELINE_STACK` | `0` | on | The threads that make pipelines get 64 MiB of stack: the D3D12-to-Vulkan layer translates each program on the thread that makes its pipeline, and deep programs outrun the 2 MiB a thread starts with. `0` gives them the stack they have on Windows |
 
 ## The runtime
 
@@ -869,6 +881,7 @@ The tools that check the programs Ravana writes:
 |---|---|---|---|
 | `RAVANA_DXIL` | the path of a `dxil.dll` | the newest Windows SDK's, then the one Windows finds | The DXIL validator that checks and signs the programs Ravana writes, for `ravana shaders --check`, tests and tools |
 | `RAVANA_PC_DXC` | the path of a `dxc.exe` | the newest Windows SDK's | The PC shader compiler that tests and `ravana-bench` compile HLSL with, and the build compiles Ravana's replacement programs with |
+| `RAVANA_PC_FXC` | the path of an `fxc.exe` | the newest Windows SDK's | The PC shader compiler for shader model 5.1 that the build compiles Ravana's helper programs with, as Windows' own compiler does |
 | `RAVANA_BENCH_DIGESTS` | a file | none | `ravana-bench corpus` writes there each program's own digest, the one its lowered bytes digest folds in, a line each by its short hash: `corpus` or `builder`, the short hash, the digest, the translation's size in bytes and the rung of the ladder that gave it. Two runs' files name the programs whose translations changed |
 | `RAVANA_BENCH_WORKERS` | a number of threads | all of the machine's | How many threads `ravana-bench corpus` and `ravana-bench compare` read and translate the corpus on, to leave the rest of the machine to other work |
 | `RAVANA_BENCH_LIST` | a folder | none | `ravana-bench lift` writes there the console listing of each program it translates, and of each `RAVANA_BENCH_KEYS` names, as `<key>.txt` |

@@ -332,7 +332,7 @@ impl Passes {
         let codes = ENTRIES
             .iter()
             .map(|entry| {
-                ravana_d3d::compile_hlsl(SOURCE, entry, "cs_5_1")
+                crate::helpers::code(SOURCE, entry, "cs_5_1")
                     .map_err(|error| format!("{entry}: {error}"))
             })
             .collect::<Result<Vec<_>, String>>()?;

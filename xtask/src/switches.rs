@@ -3,7 +3,8 @@
 //! table row whose first cell names it, and every name the file holds must
 //! still be quoted, so it neither misses a switch nor keeps one that is
 //! gone. A name counts where a string literal holds
-//! it in a file a crate root reaches through `mod` declarations. Tests are
+//! it in a file a crate root reaches through `mod` declarations, or where
+//! the Linux script in `linux/` uses it. Tests are
 //! left out: the roots in `tests` and `benches`, modules declared under
 //! `#[cfg(test)]`, and every item marked `#[cfg(test)]` or `#[test]`.
 
@@ -19,6 +20,9 @@ const FLAGS: &str = "FLAGS.md";
 
 /// What every switch's name starts with.
 const PREFIX: &str = "RAVANA_";
+
+/// The folder of the Linux script, whose switches count beside the code's.
+const LINUX: &str = "linux";
 
 /// The folders of a member whose crate roots are tests.
 const TEST_FOLDERS: [&str; 2] = ["tests", "benches"];
@@ -144,7 +148,35 @@ fn quoted(root: &Path) -> BTreeMap<String, String> {
             }
         }
     }
+    linux_names(root, &mut found);
     found
+}
+
+/// Adds to `found` every name the Linux script in `linux/` uses, with the
+/// first line using it, as the script reads switches the code does not.
+fn linux_names(root: &Path, found: &mut BTreeMap<String, String>) {
+    let folder = root.join(LINUX);
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return;
+    };
+    let mut scripts: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "sh"))
+        .collect();
+    scripts.sort();
+    for script in scripts {
+        let Ok(text) = std::fs::read_to_string(&script) else {
+            continue;
+        };
+        for (index, line) in text.lines().enumerate() {
+            for name in names(line) {
+                found
+                    .entry(name.to_owned())
+                    .or_insert_with(|| format!("{}:{}", relative(root, &script), index + 1));
+            }
+        }
+    }
 }
 
 /// Whether `file`, a crate root of the member in `folder`, sits directly

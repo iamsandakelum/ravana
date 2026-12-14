@@ -178,9 +178,10 @@ fn init_logging() {
 /// programs on Linux, what the layer and the Linux under it tell of
 /// themselves: the layer's version and build, the kernel, the memory map
 /// limit, the synchronisation device, the fast cores, the power profile,
-/// the processor's governor and preference, and NVIDIA's driver; and any
+/// the processor's governor and preference, and NVIDIA's driver; any
 /// function the runtime imports that the layer leaves unimplemented, as a
-/// call of one ends the process.
+/// call of one ends the process; and the D3D12-to-Vulkan layer's settings
+/// as the launcher left them.
 fn tell_layer() {
     let Some(facts) = ravana_sys::layer::facts() else {
         return;
@@ -191,6 +192,14 @@ fn tell_layer() {
         });
     if !stubs.is_empty() {
         tracing::warn!(target: "host", ?stubs, "the compatibility layer leaves these functions the runtime imports unimplemented; a call of one ends the process");
+    }
+    if let Some(names) = ravana_sys::layer::d3d12_names() {
+        let read = |name: &Option<String>| {
+            name.as_deref()
+                .and_then(|name| std::env::var(name).ok())
+                .unwrap_or_else(|| String::from("-"))
+        };
+        tracing::info!(target: "host", options = %read(&names.options), cache_folder = %read(&names.cache_folder), unused_extensions = %read(&names.unused_extensions), "the D3D12-to-Vulkan layer's settings");
     }
     tracing::info!(
         target: "host",

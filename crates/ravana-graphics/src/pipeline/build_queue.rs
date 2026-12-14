@@ -600,8 +600,7 @@ fn workers() -> usize {
             .chain((0..screens).map(|number| (number, true)))
         {
             let kind = if screens_only { "screen pipelines" } else { "pipelines" };
-            let spawned = std::thread::Builder::new()
-                .name(format!("ravana {kind} {number}"))
+            let spawned = super::pipeline_thread(format!("ravana {kind} {number}"))
                 .spawn(move || {
                     let level = if screens_only { -1 } else { level };
                     let _ = ravana_sys::cpu::set_current_thread_level(level);
@@ -704,9 +703,8 @@ fn replace_worker() {
     let slow = slow_limit(logical, SLOW.on());
     let level = if LOWEST.on() { -2 } else { -1 };
     let number = REPLACED.fetch_add(1, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new()
-        .name(format!("ravana pipelines again {number}"))
-        .spawn(move || {
+    let spawned =
+        super::pipeline_thread(format!("ravana pipelines again {number}")).spawn(move || {
             let _ = ravana_sys::cpu::set_current_thread_level(level);
             work(false, slow);
         });
@@ -744,9 +742,8 @@ fn add_burst() -> bool {
     }
     let number = BURSTS_STARTED.fetch_add(1, Ordering::Relaxed);
     let level = if LOWEST.on() { -2 } else { -1 };
-    let spawned = std::thread::Builder::new()
-        .name(format!("ravana pipelines burst {number}"))
-        .spawn(move || {
+    let spawned =
+        super::pipeline_thread(format!("ravana pipelines burst {number}")).spawn(move || {
             let _ = ravana_sys::cpu::set_current_thread_level(level);
             burst();
         });
@@ -803,9 +800,8 @@ fn raise_for_hold() {
         .is_ok()
     {
         let number = HOLD_STARTED.fetch_add(1, Ordering::Relaxed);
-        let spawned = std::thread::Builder::new()
-            .name(format!("ravana pipelines hold {number}"))
-            .spawn(move || {
+        let spawned =
+            super::pipeline_thread(format!("ravana pipelines hold {number}")).spawn(move || {
                 let _ = ravana_sys::cpu::set_current_thread_level(level);
                 serve_hold(
                     title_held,

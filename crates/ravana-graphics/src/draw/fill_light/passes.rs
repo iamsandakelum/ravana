@@ -364,6 +364,11 @@ pub struct Passes {
     grid: Buffer,
 }
 
+/// The passes' program with the pass `define` names chosen.
+fn source(define: &str) -> String {
+    format!("#define {define}\n{SOURCE}")
+}
+
 /// The compute pipeline of `code` over `root` on `device`.
 fn pipeline(
     device: &ID3D12Device,
@@ -397,8 +402,7 @@ impl Passes {
         let mut pipelines = Vec::with_capacity(Step::ALL.len());
         for step in Step::ALL {
             let (define, entry) = step.part();
-            let source = format!("#define {define}\n{SOURCE}");
-            let code = ravana_d3d::compile_hlsl(&source, entry, "cs_5_1")
+            let code = crate::helpers::code(&source(define), entry, "cs_5_1")
                 .map_err(|error| format!("{entry}: {error}"))?;
             if root.is_none() {
                 let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code) }
@@ -811,5 +815,23 @@ pub fn record(
         unsafe { list.SetPipelineState(pipeline) };
         unsafe { list.Dispatch(x, y, z) };
         unsafe { list.ResourceBarrier(&done) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Step, source};
+
+    /// Each pass's program is one the build compiled, which the runtime
+    /// takes under the compatibility layer.
+    #[test]
+    fn every_pass_is_built() {
+        for step in Step::ALL {
+            let (define, entry) = step.part();
+            assert!(
+                crate::helpers::built(&source(define), entry, "cs_5_1").is_some(),
+                "{entry}"
+            );
+        }
     }
 }

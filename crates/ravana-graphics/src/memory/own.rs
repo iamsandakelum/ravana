@@ -96,23 +96,7 @@ static SPEAKING: AtomicBool = AtomicBool::new(false);
 
 /// The pairs' program: each thread stores one word of the pairs from byte
 /// `first` of the memory into the card side at the word's offset.
-const PAIRS: &str = r#"
-#define SIGNATURE "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
-cbuffer Words : register(b0) {
-    uint first;
-    uint count;
-};
-ByteAddressBuffer pairs : register(t0);
-RWByteAddressBuffer side : register(u0);
-[RootSignature(SIGNATURE)]
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x < count) {
-        uint2 pair = pairs.Load2(first + id.x * 8);
-        side.Store(pair.x, pair.y);
-    }
-}
-"#;
+const PAIRS: &str = include_str!("own.hlsl");
 
 /// The pairs' program's root signature and pipeline.
 type Program = (ID3D12RootSignature, ID3D12PipelineState);
@@ -154,8 +138,7 @@ pub fn prepare(host: &'static Host) {
 
 /// Builds the pairs' program on `device`.
 fn build(device: &ID3D12Device) -> Result<Program, String> {
-    let code =
-        ravana_d3d::compile_hlsl(PAIRS, "main", "cs_5_1").map_err(|error| error.to_string())?;
+    let code = crate::helpers::code(PAIRS, "main", "cs_5_1").map_err(|error| error.to_string())?;
     let root: ID3D12RootSignature =
         unsafe { device.CreateRootSignature(0, &code) }.map_err(|error| error.message())?;
     let mut description = D3D12_COMPUTE_PIPELINE_STATE_DESC {

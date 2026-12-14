@@ -390,13 +390,15 @@ pub(super) fn serve(folder: PathBuf) -> u32 {
     let over = AtomicBool::new(false);
     let understood = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..count)
-            .map(|slot| {
+            .filter_map(|slot| {
                 let served = &served;
-                scope.spawn(move || {
-                    while let Some(job) = served.next() {
-                        served.answer(slot, job);
-                    }
-                })
+                crate::pipeline::pipeline_thread(format!("ravana warm serving {slot}"))
+                    .spawn_scoped(scope, move || {
+                        while let Some(job) = served.next() {
+                            served.answer(slot, job);
+                        }
+                    })
+                    .ok()
             })
             .collect();
         scope.spawn(|| watch(&served, &over));
