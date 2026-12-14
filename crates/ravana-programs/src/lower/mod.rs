@@ -182,6 +182,8 @@ mod vector;
 mod vector_tests;
 #[cfg(test)]
 mod waterfall_tests;
+#[cfg(test)]
+mod wave_fence_tests;
 mod weights;
 #[cfg(test)]
 mod widen_tests;

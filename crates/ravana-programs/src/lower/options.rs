@@ -386,6 +386,11 @@ pub struct LowerSwitches {
     /// console sampler that rounds, move up by a 512th of a texel of the
     /// level the host reads, onto the texel the console reads.
     pub rounded_points: bool,
+    /// Whether an LDS access whose order matters, of a compute program
+    /// whose console waves each run as one host wave, takes a fence of the
+    /// memory the group shares first, as the console's wave keeps its
+    /// lanes' accesses in step.
+    pub lds_wave_fence: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -486,6 +491,7 @@ impl Default for LowerSwitches {
             skipped_scalars: true,
             tile_words: true,
             rounded_points: true,
+            lds_wave_fence: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             opaque_rays: true,
