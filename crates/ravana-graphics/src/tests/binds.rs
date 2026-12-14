@@ -544,15 +544,15 @@ pub(super) fn pipeline_with(
     let stage = StageBinding {
         shader: intern("compute", &[0xC5; 32]),
         plan,
-        translation: Arc::new(Translation {
+        translation: Arc::new(Translation::held_whole(
             program,
-            stores: Stores {
+            Stores {
                 any: true,
                 by_address: false,
             },
-            group: [64, 1, 1],
+            [64, 1, 1],
             resources,
-        }),
+        )),
         roots: StageRoots {
             user: Some((0, 8)),
             cbvs: vec![view(5, 1, false)],

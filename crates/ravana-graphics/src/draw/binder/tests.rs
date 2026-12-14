@@ -373,12 +373,7 @@ fn stage_storing(
     StageBinding {
         shader: intern("pixel", &[0xB1; 32]),
         plan: TablePlan::of(&resources, &program.views),
-        translation: Arc::new(Translation {
-            program,
-            stores,
-            group: [0; 3],
-            resources,
-        }),
+        translation: Arc::new(Translation::held_whole(program, stores, [0; 3], resources)),
         roots: StageRoots {
             user: Some((0, 4)),
             cbvs,
@@ -1226,12 +1221,12 @@ fn binds_host_top_levels() {
     let base = Arc::clone(&stage.translation);
     let mut program = base.program.clone();
     program.structures = traced.to_vec();
-    stage.translation = Arc::new(Translation {
+    stage.translation = Arc::new(Translation::held_whole(
         program,
-        stores: base.stores,
-        group: base.group,
-        resources: base.resources.clone(),
-    });
+        base.stores,
+        base.group,
+        base.resources.clone(),
+    ));
     stage.roots.structures = vec![view(248, 3, false), view(249, 4, false)];
     let mut roots = roots();
     roots[1] = Root::Table(HEAP);
@@ -1274,12 +1269,12 @@ fn binds_copies_of_the_triangles() {
             dword: 24,
         },
     ];
-    stage.translation = Arc::new(Translation {
+    stage.translation = Arc::new(Translation::held_whole(
         program,
-        stores: base.stores,
-        group: base.group,
-        resources: base.resources.clone(),
-    });
+        base.stores,
+        base.group,
+        base.resources.clone(),
+    ));
     stage.roots.structures = vec![view(248, 3, false), view(249, 4, false)];
     stage.roots.copies = vec![
         view(240, 5, false),

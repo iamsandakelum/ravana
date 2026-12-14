@@ -17,11 +17,17 @@
 //! to some pixels of each quad, discards the others besides; a pipeline
 //! without a pixel stage takes a stage of Ravana's own for such draws. A
 //! pixel program whose form for its targets is refused hands them four
-//! 32-bit values, as its plain translation does.
+//! 32-bit values, as its plain translation does. Unless
+//! `RAVANA_TRANSLATIONS_ON_DISK=0`, a translation's PC program bytes leave
+//! memory once the build queue drains, at most every ten seconds, where
+//! the translations on disk hold them; what draws ask of it stays, and the
+//! next build that needs the bytes makes them again from the disk, on its
+//! own thread.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use ravana_core::config::{Config, ConfigOverrides};
 use ravana_core::switches::{Flag, Rule, Text};
@@ -45,6 +51,18 @@ static SAVE: Text = Text::new("RAVANA_SHADER_SAVE");
 /// Lifts the listed programs' walks while host structures are built: on
 /// unless `0`.
 static RAY_LIFT: Flag = Flag::new("RAVANA_RAY_LIFT", Rule::OnUnlessZero);
+
+/// Whether translations' PC program bytes leave memory once the
+/// translations on disk hold them: `RAVANA_TRANSLATIONS_ON_DISK`, on
+/// unless 0.
+static LEAVE: Flag = Flag::new("RAVANA_TRANSLATIONS_ON_DISK", Rule::OnUnlessZero);
+
+/// The shortest time between two lettings go.
+const LEAVE_EVERY: Duration = Duration::from_secs(10);
+
+/// Translations whose program bytes were let go and their bytes, and those
+/// made again from the disk, since the start.
+static LEFT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Why a shader is not translated when there is no host device.
 const NO_HOST: &str = "no host graphics device";
@@ -73,7 +91,8 @@ static PROGRAM_BYTES: AtomicU64 = AtomicU64::new(0);
 /// A container's translation and what draws ask of it.
 #[derive(Debug)]
 pub struct Translation {
-    /// The PC program and what the host binds for it.
+    /// What the host binds for the PC program, its bytes kept apart in
+    /// [`Translation::code`].
     pub program: HostProgram,
     /// What its code, as the console ships it, can store to.
     pub stores: Stores,
@@ -83,6 +102,116 @@ pub struct Translation {
     /// The descriptors its program reads: those of its first vertex,
     /// pixel, mesh or compute program.
     pub resources: Vec<Binding>,
+    /// The PC program's bytes while they are in memory.
+    code: Mutex<Option<Arc<[u8]>>>,
+    /// How it was asked for, so the translations on disk make it again;
+    /// none where they do not hold it, as for a stage of Ravana's own.
+    again: Option<Asked>,
+}
+
+/// How a translation was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// The shader's plain translation.
+    Plain,
+    /// One of a pixel shader's forms.
+    Form(Form),
+}
+
+impl Translation {
+    /// A translation of `program`, with what draws ask of it, made again
+    /// as `again` says where its bytes leave memory: the program's bytes
+    /// taken out of it and counted as held.
+    fn new(
+        mut program: HostProgram,
+        (stores, group, resources): (Stores, [u32; 3], Vec<Binding>),
+        again: Option<Asked>,
+    ) -> Self {
+        let code: Arc<[u8]> = Arc::from(std::mem::take(&mut program.finished.container));
+        super::translation_kept(code.len());
+        Self {
+            program,
+            stores,
+            group,
+            resources,
+            code: Mutex::new(Some(code)),
+            again,
+        }
+    }
+
+    /// A translation of `program` with what draws ask of it, its bytes
+    /// held for good, for tests.
+    #[cfg(test)]
+    pub(crate) fn held_whole(
+        program: HostProgram,
+        stores: Stores,
+        group: [u32; 3],
+        resources: Vec<Binding>,
+    ) -> Self {
+        Self::new(program, (stores, group, resources), None)
+    }
+
+    /// Its program's bytes, locked.
+    fn held(&self) -> MutexGuard<'_, Option<Arc<[u8]>>> {
+        self.code.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The PC program's bytes: those in memory, else made again from the
+    /// translations on disk through `shader`'s container, on this thread,
+    /// a pipeline builder's, and kept until the next letting go.
+    ///
+    /// # Errors
+    ///
+    /// Returns why they cannot be made again: no host device, or the
+    /// container could not be read back.
+    pub fn code(&self, shader: &Shader) -> Result<Arc<[u8]>, Arc<str>> {
+        self.code_or(|asked| {
+            let translator = translator().ok_or_else(|| Arc::<str>::from(NO_HOST))?;
+            let container = shader
+                .container()
+                .ok_or_else(|| Arc::<str>::from(NOT_READ_BACK))?;
+            translator
+                .program_again(shader.stage, &shader.short, &container, asked)
+                .map(|program| Arc::from(program.finished.container))
+                .map_err(Arc::from)
+        })
+    }
+
+    /// The PC program's bytes, those in memory or what `again` makes of how
+    /// it was asked for, kept and counted as made again.
+    ///
+    /// # Errors
+    ///
+    /// Returns what `again` refuses with, or that nothing makes the bytes
+    /// again.
+    fn code_or(
+        &self,
+        again: impl FnOnce(Asked) -> Result<Arc<[u8]>, Arc<str>>,
+    ) -> Result<Arc<[u8]>, Arc<str>> {
+        let mut held = self.held();
+        if let Some(code) = held.as_ref() {
+            return Ok(Arc::clone(code));
+        }
+        let asked = self.again.ok_or_else(|| Arc::<str>::from(NOT_READ_BACK))?;
+        let code = again(asked)?;
+        super::translation_kept(code.len());
+        LEFT[2].fetch_add(1, Ordering::Relaxed);
+        *held = Some(Arc::clone(&code));
+        Ok(code)
+    }
+
+    /// Lets its program's bytes go where the translations on disk make them
+    /// again: the bytes let go.
+    fn let_go(&self) -> usize {
+        if self.again.is_none() {
+            return 0;
+        }
+        let gone = self.held().take();
+        gone.map_or(0, |code| {
+            super::translation_let_go(code.len());
+            code.len()
+        })
+    }
 }
 
 /// A translation, or why the container has none.
@@ -254,13 +383,11 @@ pub fn mask_stage(row: u32) -> Arc<Shader> {
     let mut bytes = MASK_STAGE.to_vec();
     bytes.extend(row.to_le_bytes());
     let program = quad_mask::mask_stage(row);
-    super::translation_kept(program.finished.container.len());
-    let translation = Arc::new(Translation {
+    let translation = Arc::new(Translation::new(
         program,
-        stores: Stores::default(),
-        group: [0; 3],
-        resources: Vec::new(),
-    });
+        (Stores::default(), [0; 3], Vec::new()),
+        None,
+    ));
     let short = blake3::hash(&bytes).to_hex()[..16].to_string();
     let shader = Arc::new(Shader {
         translation: Slot(OnceLock::from(Ok(translation))),
@@ -412,7 +539,8 @@ impl Translator {
                 let bytes = program.finished.container.len() as u64;
                 PROGRAM_BYTES.fetch_add(bytes, Ordering::Relaxed);
                 tracing::info!(target: "pipelines", stage, hash = short, kept, user = program.finished.user_dwords, samplers = program.finished.samplers, "a shader is translated");
-                Ok(translation_of(data, program))
+                let again = self.cache.as_ref().map(|_| Asked::Plain);
+                Ok(translation_of(data, program, again))
             }
             Err(reason) => {
                 REFUSED.fetch_add(1, Ordering::Relaxed);
@@ -443,14 +571,15 @@ impl Translator {
         options.switches.colour_exports = form.exports;
         let (made, kept) = self.made_with(data, &options, lift_mode());
         let exports = format!("{:08x}", form.exports.word());
+        let again = self.cache.as_ref().map(|_| Asked::Form(form));
         match (made, form.quad) {
             (Ok(program), Some(row)) => {
                 tracing::info!(target: "pipelines", stage, hash = short, kept, row, exports, user = program.finished.user_dwords, "a shader's quad-mask form is translated");
-                Ok(translation_of(data, program))
+                Ok(translation_of(data, program, again))
             }
             (Ok(program), None) => {
                 tracing::info!(target: "pipelines", stage, hash = short, kept, exports, user = program.finished.user_dwords, "a pixel shader is translated for its targets' formats");
-                Ok(translation_of(data, program))
+                Ok(translation_of(data, program, again))
             }
             (Err(reason), Some(row)) => {
                 tracing::warn!(target: "pipelines", stage, hash = short, kept, row, exports, %reason, "a shader has no quad-mask form: its draws under a quad sample mask are drawn whole");
@@ -461,6 +590,34 @@ impl Translator {
                 Err(Arc::from(reason))
             }
         }
+    }
+
+    /// The PC program of the container `data` of a shader of `stage` whose
+    /// short hash is `short`, asked for as `asked`, made again as it was
+    /// first made, from the translations on disk where they hold it: the
+    /// plain one with its replacement where one takes its code, or a
+    /// pixel form.
+    ///
+    /// # Errors
+    ///
+    /// Returns why it is refused.
+    fn program_again(
+        &self,
+        stage: &str,
+        short: &str,
+        data: &[u8],
+        asked: Asked,
+    ) -> Result<HostProgram, String> {
+        let mut options = self.options_of(short);
+        if let Asked::Form(form) = asked {
+            options.switches.quad_mask = form.quad;
+            options.switches.colour_exports = form.exports;
+        }
+        let (made, _) = self.made_with(data, &options, lift_mode());
+        made.map(|program| match asked {
+            Asked::Plain => super::replace::apply(stage, short, program, &self.options.host),
+            Asked::Form(_) => program,
+        })
     }
 
     /// The translation of the container `data` with `options` and `lift`,
@@ -485,16 +642,68 @@ impl Translator {
 }
 
 /// The translation of the container `data` as `program`, with what draws
-/// ask of it.
-fn translation_of(data: &[u8], program: HostProgram) -> Arc<Translation> {
+/// ask of it, made again as `again` says where its bytes leave memory.
+fn translation_of(data: &[u8], program: HostProgram, again: Option<Asked>) -> Arc<Translation> {
     let (group, resources) = native_facts(data);
-    super::translation_kept(program.finished.container.len());
-    Arc::new(Translation {
-        stores: container_stores(data),
-        group,
-        resources,
+    Arc::new(Translation::new(
         program,
-    })
+        (container_stores(data), group, resources),
+        again,
+    ))
+}
+
+/// Lets go of the program bytes of `shader`'s translation and its forms
+/// where the translations on disk make them again: how many and their
+/// bytes.
+pub(super) fn let_go_of(shader: &Shader) -> (u64, u64) {
+    let forms: Vec<Arc<Slot>> = shader
+        .forms
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|(_, slot)| Arc::clone(slot))
+        .collect();
+    std::iter::once(shader.translation.0.get())
+        .chain(forms.iter().map(|slot| slot.0.get()))
+        .flatten()
+        .filter_map(|made| made.as_ref().ok())
+        .map(|translation| translation.let_go())
+        .filter(|&bytes| bytes > 0)
+        .fold((0, 0), |(count, total), bytes| {
+            (count + 1, total + u64::try_from(bytes).unwrap_or(0))
+        })
+}
+
+/// Once the build queue drained, at most every ten seconds, lets go of the
+/// program bytes of every shader's translations the translations on disk
+/// make again, unless `RAVANA_TRANSLATIONS_ON_DISK=0`; said when any went,
+/// with those made again since the start.
+pub fn let_go_after_drain() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if !LEAVE.on() || translator().is_none() {
+        return;
+    }
+    {
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|last| last.elapsed() < LEAVE_EVERY) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let (count, bytes) = super::shaders()
+        .iter()
+        .map(|shader| let_go_of(shader))
+        .fold((0, 0), |(count, total), (more, bytes)| {
+            (count + more, total + bytes)
+        });
+    if count > 0 {
+        LEFT[0].fetch_add(count, Ordering::Relaxed);
+        LEFT[1].fetch_add(bytes, Ordering::Relaxed);
+        let [let_go, let_go_bytes, made_again] =
+            LEFT.each_ref().map(|left| left.load(Ordering::Relaxed));
+        tracing::info!(target: "pipelines", count, mib = bytes >> 20, let_go, let_go_mib = let_go_bytes >> 20, made_again, "translations' program bytes left memory, the translations on disk holding them");
+    }
 }
 
 /// Whether translations lift the listed programs' walks: with host
@@ -581,9 +790,55 @@ fn save(folder: &Path, stage: &str, short: &str, data: &[u8], program: Option<&H
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use ravana_programs::lower::options::HostFacts;
+    use std::sync::Arc;
 
-    use super::{Translator, cache_root};
+    use ravana_programs::emit::quad_mask;
+    use ravana_programs::lower::options::HostFacts;
+    use ravana_programs::picked::Stores;
+
+    use super::{Asked, Translation, Translator, cache_root};
+
+    /// A translation of the mask stage's program, made again as `again`
+    /// says.
+    fn masked(again: Option<Asked>) -> Translation {
+        Translation::new(
+            quad_mask::mask_stage(0),
+            (Stores::default(), [0; 3], Vec::new()),
+            again,
+        )
+    }
+
+    /// A translation's program bytes, held apart from the rest of it, are
+    /// let go where the translations on disk make them again, the bytes
+    /// told, and made again once by the next ask, then held; one the disk
+    /// does not hold keeps its bytes, and one let go with nothing to make
+    /// it again is refused.
+    #[test]
+    fn a_translation_let_go_is_read_back() {
+        let translation = masked(Some(Asked::Plain));
+        assert_eq!(translation.program.finished.container, Vec::<u8>::new());
+        let first = translation.code_or(|_| Err(Arc::from("asked"))).unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(translation.let_go(), first.len());
+        assert_eq!(translation.let_go(), 0);
+        let mut made = 0;
+        let again = translation
+            .code_or(|asked| {
+                made += 1;
+                assert_eq!(asked, Asked::Plain);
+                Ok(Arc::clone(&first))
+            })
+            .unwrap();
+        assert_eq!((made, &again[..]), (1, &first[..]));
+        let held = translation.code_or(|_| Err(Arc::from("asked"))).unwrap();
+        assert_eq!(&held[..], &first[..]);
+        let own = masked(None);
+        assert_eq!(own.let_go(), 0);
+        assert!(own.code_or(|_| Err(Arc::from("asked"))).is_ok());
+        let refused = masked(Some(Asked::Plain));
+        assert!(refused.let_go() > 0);
+        assert!(refused.code_or(|_| Err(Arc::from("no disk"))).is_err());
+    }
 
     /// A folder of this test's own under the system's temporary folder.
     fn folder(name: &str) -> std::path::PathBuf {
