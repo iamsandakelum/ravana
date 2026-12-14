@@ -93,8 +93,8 @@ You need your own legally obtained copy of the game. Ravana contains no game fil
 | **VRAM** | 8 GB, with the Series S profile | 10 GB or more for the Series X profile |
 | **GPU driver** | NVIDIA 621.47 or later | Current Game Ready driver |
 | **CPU** | x86-64 with AVX2, FMA3, BMI2, F16C and MOVBE | 8 or more fast cores |
-| **RAM** | 24 GB | 32 GB |
-| **Page file** | System-managed. The game commits about 15 GB by the start screen. | System-managed, on an SSD |
+| **RAM** | 16 GB. Below 32 GB, Windows moves parts of the game to the page file, which can cause hitches | 32 GB |
+| **Page file** | System-managed. The game commits about 15 GB by the start screen and up to 24 GB in the city | System-managed, on an SSD |
 | **Storage** | 209 GB for the dump, about 4 GB for Ravana's cache, several GB for the driver's shader cache | NVMe SSD |
 | **Display** | Any | A refresh rate that is a multiple of 30 Hz, or variable refresh |
 | **Laptop** | Plugged in | MUX switch or Advanced Optimus |
