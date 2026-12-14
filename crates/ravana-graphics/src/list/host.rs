@@ -302,6 +302,8 @@ struct FillUses {
     /// The title copies done on the card at this submission, by their
     /// place among the steps, which the processor leaves.
     copies: HashSet<usize>,
+    /// What it knows of its fills against its own writes.
+    own: super::fills_after::Own,
 }
 
 /// The scratch slots a list takes of a heap at a time, which its tables
@@ -504,6 +506,9 @@ pub struct HostList {
     /// The ranges declared since the last title copy, by copy serial and
     /// offsets.
     declaring: HashSet<(u64, u64, u64)>,
+    /// The short hash, as a number, of the program whose call is being
+    /// bound, which the fills taken for it are counted under.
+    reading: u64,
     /// The spans of read-back objects its commands' shaders write, copied
     /// behind its submission, `memory::readbacks`.
     read_back: Vec<memory::readbacks::Span>,
@@ -921,6 +926,7 @@ impl HostList {
             refreshing: HashMap::new(),
             declared: Vec::new(),
             declaring: HashSet::new(),
+            reading: 0,
             read_back: Vec::new(),
             open_uses: Vec::new(),
             opened_seen: 0,
@@ -1947,6 +1953,10 @@ impl HostList {
     /// where what shaders write stays; in a read-back object, kept for the
     /// copy behind its submission.
     pub fn declare_written(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
+        self.fills
+            .own
+            .written
+            .add(address, address.saturating_add(length));
         if copy.is_fed() {
             if let Some(span) = memory::readbacks::declared(copy, address, length) {
                 self.read_back.push(span);
@@ -1971,6 +1981,30 @@ impl HostList {
     /// The ranges its commands' shaders write.
     pub fn declared(&self) -> &[memory::back::Declared] {
         &self.declared
+    }
+
+    /// Notes the program whose container hashes to `hash` as the one whose
+    /// call is being bound, which the fills taken for it are counted under
+    /// by its short hash.
+    pub fn bind_for(&mut self, hash: &[u8; 32]) {
+        self.reading = super::fills_after::short_number(hash);
+    }
+
+    /// Its fills, each as its title address, the bytes what reads it
+    /// reads and its piece's processor address, and what it knows of them
+    /// against its own writes.
+    pub fn fills_after(&self) -> (Vec<(u64, u64, usize)>, &super::fills_after::Own) {
+        let fills = self
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Fill { from, into, length } => {
+                    Some((*from, self.fill_read(*into, *length), *into))
+                }
+                _ => None,
+            })
+            .collect();
+        (fills, &self.fills.own)
     }
 
     /// The spans of read-back objects its commands' shaders write.
@@ -2353,6 +2387,7 @@ impl HostList {
         let gpu = self.fill_piece(host, from, length)?;
         if let Some(&into) = self.fills.into.get(&gpu) {
             self.fills.plain.insert(into);
+            self.fills.own.filled((from, length), into, self.reading);
         }
         Some(gpu)
     }
@@ -2369,6 +2404,7 @@ impl HostList {
     ) -> Option<u64> {
         let gpu = self.fill_piece(host, from, length)?;
         if let Some(&into) = self.fills.into.get(&gpu) {
+            self.fills.own.filled((from, length), into, self.reading);
             self.fills.slots.entry(into).or_default().push((slot, size));
             let read = u64::from(read).min(length);
             self.fills
