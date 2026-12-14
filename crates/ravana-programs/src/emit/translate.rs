@@ -16,7 +16,7 @@ use crate::emit::console_signature::{self, ConsoleSignatures};
 use crate::emit::early_depth::{EARLY_DEPTH, EarlyDepth};
 use crate::emit::exports::by_export;
 use crate::emit::ladder::{Emitted, Ladder, Rung};
-use crate::emit::named::whole_mesh_records;
+use crate::emit::named::{bounded_fog_tiles, whole_mesh_records};
 use crate::emit::program::Finished;
 use crate::emit::quad_mask::give_position;
 use crate::emit::samplers::StaticSampler;
@@ -278,7 +278,8 @@ fn form_run(
 
 /// The container `data` holds, its program, the program readied by the
 /// front end and its signatures; where `options` take mesh records whole,
-/// the tessellation pass stores them so, a pixel program's exports take
+/// the tessellation pass stores them so, where they bound the fog's tiles,
+/// its tile classifier appends none past its grid, a pixel program's exports take
 /// the forms `options` give the render targets they write, and where they
 /// ask for a pixel program's quad-mask form, its signature reads the
 /// position in the row they give where it reads none.
@@ -307,6 +308,9 @@ fn readied<'a>(
         })?;
     if options.switches.mesh_records {
         whole_mesh_records(lift::key(data), &mut program);
+    }
+    if options.switches.fog_tile_bounds {
+        bounded_fog_tiles(lift::key(data), &mut program);
     }
     let exports = options.switches.colour_exports;
     if program.stage == Stage::Ps

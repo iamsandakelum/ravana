@@ -16,6 +16,7 @@ use crate::lower::Refusal;
 use crate::native::Stage;
 use crate::native::tests::{fssm, part};
 
+mod fog_tiles;
 mod mist;
 
 /// The root parameter slot of the root view a test program writes.

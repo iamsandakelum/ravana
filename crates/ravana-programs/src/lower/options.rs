@@ -249,6 +249,10 @@ pub struct LowerSwitches {
     /// The tessellation pass stores its mesh records as X by one by one,
     /// for the card to run them as made.
     pub mesh_records: bool,
+    /// The atmospheric fog's tile classifier appends no tile past its
+    /// grid, each lane whose tile lies past it taken out before it takes
+    /// a place in a list.
+    pub fog_tile_bounds: bool,
     /// Whether a compute program that reads its group's id works it out
     /// from a dispatch the host folded past 65,535 groups along X, through
     /// the host word holding the groups asked for, and leaves the groups
@@ -321,6 +325,13 @@ pub struct LowerSwitches {
     /// never meet or exchange in it: such a loop that reads other lanes
     /// goes round with its whole console wave instead.
     pub lane_loops: bool,
+    /// Whether the two host waves of a console wave whose group is that
+    /// wave alone take turns at its LDS adds and subtracts that give back
+    /// what they found, where its code holds two or more: the lower half's
+    /// lanes first, the halves meeting before the upper half's go, so that
+    /// every counter is reached in one order, as the console's wave
+    /// reaches them, and two counters give a lane places of one rank.
+    pub counter_turns: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -399,6 +410,7 @@ impl Default for LowerSwitches {
             firstlane_alike: true,
             wave_bases: true,
             mesh_records: true,
+            fog_tile_bounds: true,
             fold_groups: true,
             first_thread_setup: true,
             start_masks: true,
@@ -415,6 +427,7 @@ impl Default for LowerSwitches {
             lds_inside: true,
             lds_zero: true,
             lane_loops: true,
+            counter_turns: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             opaque_rays: true,

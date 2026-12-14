@@ -11,7 +11,7 @@ use super::cross::{crosses_halves, reads_console_lanes, reads_lanes};
 use super::exchange::{reserve_exchanges, reserve_mesh_pairs};
 use super::gone::{Marked, Marks, reserve_answers};
 use super::halves::{
-    HALF, Halves, Numbers, Pairs, WIDE, WaveBases, Weighed, decide, reserve_bases,
+    HALF, Halves, Numbers, Pairs, WIDE, WaveBases, Weighed, decide, reserve_bases, takes_turns,
 };
 use super::joined::IndexJoin;
 use super::lds::lds_reach;
@@ -1256,6 +1256,7 @@ fn waves(
             own_barriers: input.modes.local && input.modes.own_barriers.is_some(),
             last_resort: input.modes.last_resort,
             bounded: input.modes.bounded,
+            counters: takes_turns(ir, &input.switches),
         };
         halves = decide(out, &weighed, needs)?;
         if halves.is_some() {

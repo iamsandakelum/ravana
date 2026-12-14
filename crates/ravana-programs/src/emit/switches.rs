@@ -149,13 +149,16 @@ impl LoopLimit {
 /// `RAVANA_WIDE_LOADS` is `0` and without constant rows where
 /// `RAVANA_CONSTANT_ROWS` is; `RAVANA_STRICT_JOINS` and `RAVANA_MESH_OUTPUT_STRICT` on at any
 /// value; `RAVANA_F16_NEAREST`, `RAVANA_FILTER_3D` and `RAVANA_FIRSTLANE_OWN`
-/// on at `1`; `RAVANA_MESH_RECORDS` and `RAVANA_EARLY_DEPTH` on unless `0`;
+/// on at `1`; `RAVANA_MESH_RECORDS`, `RAVANA_FOG_TILE_BOUNDS` and
+/// `RAVANA_EARLY_DEPTH` on unless `0`;
 /// gathers at a level by hand addressing past the level's edges as their
 /// immediate sampler says unless `RAVANA_GATHER_EDGES` is `0`;
 /// `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops fenced
 /// unless `RAVANA_LDS_LOOP_ATOMICS` is `0`; the block closing a loop each
 /// lane of a console wave leaves on its own taken as one not every lane
-/// runs unless `RAVANA_LANE_LOOPS` is `0`; first-lane reads of values alike
+/// runs unless `RAVANA_LANE_LOOPS` is `0`; the halves of a console wave
+/// alone in its group taking turns at its LDS counters unless
+/// `RAVANA_COUNTER_TURNS` is `0`; first-lane reads of values alike
 /// in every lane taken as each lane's own unless `RAVANA_FIRSTLANE_ALIKE` is
 /// `0`; console thread numbers claimed from a counter in groups of more than
 /// 32 threads of waves of 32 lanes unless `RAVANA_WAVE_BASES` is `0`; group
@@ -211,6 +214,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         firstlane_alike: read("RAVANA_FIRSTLANE_ALIKE").as_deref() != Some("0"),
         wave_bases: read("RAVANA_WAVE_BASES").as_deref() != Some("0"),
         mesh_records: read("RAVANA_MESH_RECORDS").as_deref() != Some("0"),
+        fog_tile_bounds: read("RAVANA_FOG_TILE_BOUNDS").as_deref() != Some("0"),
         fold_groups: read("RAVANA_INDIRECT_FOLD").as_deref() != Some("0"),
         first_thread_setup: read("RAVANA_LDS_FIRST_THREAD").as_deref() != Some("0"),
         start_masks: read("RAVANA_START_MASKS").as_deref() != Some("0"),
@@ -227,6 +231,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         lds_inside: read("RAVANA_LDS_INSIDE").as_deref() != Some("0"),
         lds_zero: read("RAVANA_LDS_ZERO").as_deref() != Some("0"),
         lane_loops: read("RAVANA_LANE_LOOPS").as_deref() != Some("0"),
+        counter_turns: read("RAVANA_COUNTER_TURNS").as_deref() != Some("0"),
         amd: AMD_SWITCHES
             .iter()
             .fold(AmdForms::ALL, |forms, &(form, name)| {
@@ -847,6 +852,30 @@ mod tests {
         assert!(lower_switches(|_| None).lane_loops);
         let off = lower_switches(|name| (name == "RAVANA_LANE_LOOPS").then(|| String::from("0")));
         assert!(!off.lane_loops);
+    }
+
+    /// The fog's tile classifier keeps its tiles inside the grid unless
+    /// `RAVANA_FOG_TILE_BOUNDS` is `0`.
+    #[test]
+    fn fog_tile_bounds_are_on_unless_switched_off() {
+        assert!(super::LowerSwitches::default().fog_tile_bounds);
+        assert!(lower_switches(|_| None).fog_tile_bounds);
+        let off =
+            lower_switches(|name| (name == "RAVANA_FOG_TILE_BOUNDS").then(|| String::from("0")));
+        assert!(!off.fog_tile_bounds);
+        assert!(off.mesh_records);
+    }
+
+    /// The halves of a console wave alone in its group take turns at its
+    /// LDS counters unless `RAVANA_COUNTER_TURNS` is `0`.
+    #[test]
+    fn counter_turns_are_on_unless_switched_off() {
+        assert!(super::LowerSwitches::default().counter_turns);
+        assert!(lower_switches(|_| None).counter_turns);
+        let off =
+            lower_switches(|name| (name == "RAVANA_COUNTER_TURNS").then(|| String::from("0")));
+        assert!(!off.counter_turns);
+        assert!(off.lane_loops);
     }
 
     /// An NVIDIA card's graphics stages read their user data at rows the

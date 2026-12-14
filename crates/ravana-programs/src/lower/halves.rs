@@ -15,12 +15,18 @@
 //! waves of a group take wave-wide branches each its own way, each console
 //! wave's halves meet on their own, on a counter of their console wave,
 //! and exchange through two buffers of four dwords taken in turn, one
-//! meeting an exchange.
+//! meeting an exchange. Where a console wave alone in its group adds to or
+//! subtracts from two or more counters in LDS for the places their old
+//! values give, its halves take turns at each, the lower half first: two
+//! host waves racing reach two counters in different orders, so one lane
+//! would get places of different ranks, where the console's wave reaches
+//! every counter in one order.
 
 use std::collections::BTreeSet;
 
 use super::attempt::Attempt;
 use super::lds::{SHARED_FENCE, WAIT};
+use super::options::LowerSwitches;
 use super::order::{ATOMICS_AS_WRITES, Atomics, MeetingPlan, meeting_plan, orders};
 use super::scalar::field;
 use crate::dxil::op::Operation;
@@ -40,6 +46,21 @@ pub(super) const HALF: u32 = 32;
 
 /// The dwords of memory the host gives a thread group to share.
 const SHARED_DWORDS: u32 = 8192;
+
+/// The LDS atomics that give back what they found and count: the old
+/// value each lane gets is what the lanes before it added.
+const COUNTERS: [&str; 2] = ["ds_add_rtn_u32", "ds_sub_rtn_u32"];
+
+/// The fewest of [`COUNTERS`] in a program whose halves take turns at
+/// them: one counter alone gives each lane a place of some order.
+const TURNS_FROM: usize = 2;
+
+/// What a program whose halves take turns at its LDS counters may give a
+/// lane otherwise than the console where a counter lies in a block not
+/// every lane runs: its halves cannot meet there, and reach it in either
+/// order.
+pub(super) const COUNTERS_EITHER_ORDER: &str =
+    "LDS counters a console wave's halves reach in either order where not every lane runs";
 
 /// The shared dwords each console wave's halves meeting on their own take:
 /// a counter and two buffers of four.
@@ -89,6 +110,10 @@ pub(crate) const FLAT_NUMBERS: &str =
 
 /// How a console wave of 64 lanes runs as two host waves of 32.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about how the halves run"
+)]
 pub(super) struct Halves {
     /// The first of the shared dwords the halves exchange values through,
     /// two a console wave, or where they meet on their own the first of
@@ -117,6 +142,10 @@ pub(super) struct Halves {
     pub(super) split: bool,
     /// Where they meet around the regions of blocks not every lane runs.
     pub(super) plan: Option<MeetingPlan>,
+    /// Whether they take turns at the LDS counters, the lower half first:
+    /// the group is one console wave whose halves share LDS, and its code
+    /// holds two or more of them.
+    pub(super) turns: bool,
     /// The thread's console thread number, its console lane, its console
     /// wave and its half, made in the entry block once asked for.
     pub(super) numbers: Option<Numbers>,
@@ -215,6 +244,9 @@ pub(super) struct Weighed<'a> {
     pub(super) last_resort: bool,
     /// Whether a region ends where the lanes of its branch join again.
     pub(super) bounded: bool,
+    /// Whether its halves would take turns at its LDS counters where they
+    /// share LDS: their switch is on and its code holds two or more.
+    pub(super) counters: bool,
 }
 
 /// The form a program in waves of 64 lanes takes on a host whose waves
@@ -315,8 +347,23 @@ pub(super) fn decide(
         group: weighed.group,
         split,
         plan,
+        turns: weighed.counters && split && weighed.group <= WIDE,
         numbers: None,
     }))
+}
+
+/// Whether the halves of a program of `ir` would take turns at its LDS
+/// counters where they share LDS, as `switches` say: their switch is on
+/// and its code holds at least [`TURNS_FROM`] of [`COUNTERS`].
+pub(super) fn takes_turns(ir: &Program, switches: &LowerSwitches) -> bool {
+    switches.counter_turns
+        && ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .filter(|op| COUNTERS.contains(&op.machine.name()))
+            .count()
+            >= TURNS_FROM
 }
 
 /// The first of `dwords` shared dwords reserved in `out` past those it has.
@@ -1042,6 +1089,34 @@ impl Attempt<'_> {
         backward
             || Regions::of(self.ir, self.lanes, variant)
                 .is_none_or(|regions| !regions.every_lane(block))
+    }
+
+    /// Where the halves take turns at the LDS counter `op`: the bit of the
+    /// lower half, whose lanes go first, made in the current block; none
+    /// where they do not. The lower half is the host wave holding the
+    /// console wave's lanes 0 to 31 as the program numbers its threads: by
+    /// the console numbers its host waves claimed where it takes them, else
+    /// by the flat id of the host wave's first lane. Where they would take
+    /// turns but not every lane runs the counter's block, they cannot meet
+    /// there, and the program is named inexact for it.
+    pub(super) fn counter_turn(&mut self, op: &Op) -> Option<dxil::Value> {
+        let turns = self.halves.as_ref().is_some_and(|halves| halves.turns);
+        if !turns || !COUNTERS.contains(&op.machine.name()) {
+            return None;
+        }
+        if !self.every_lane(self.site.block) {
+            self.out.inexact.insert(COUNTERS_EITHER_ORDER);
+            return None;
+        }
+        let half = if self.console_lanes {
+            self.numbers()?.half
+        } else {
+            let flat = self.system(Operation::FlattenedThreadIdInGroup, None);
+            let first = self.wave_value_in(self.current, Operation::WaveReadLaneFirst, &[flat]);
+            self.masked(first, HALF)
+        };
+        let zero = self.int(0);
+        Some(self.compare(Predicate::Eq, half, zero))
     }
 
     /// Whether the meeting plan has the halves meet at the start of
