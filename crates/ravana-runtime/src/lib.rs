@@ -178,11 +178,20 @@ fn init_logging() {
 /// programs on Linux, what the layer and the Linux under it tell of
 /// themselves: the layer's version and build, the kernel, the memory map
 /// limit, the synchronisation device, the fast cores, the power profile,
-/// the processor's governor and preference, and NVIDIA's driver.
+/// the processor's governor and preference, and NVIDIA's driver; and any
+/// function the runtime imports that the layer leaves unimplemented, as a
+/// call of one ends the process.
 fn tell_layer() {
     let Some(facts) = ravana_sys::layer::facts() else {
         return;
     };
+    let stubs = ravana_sys::process::module_at(tell_layer as *const () as usize)
+        .map_or_else(Vec::new, |(_, base)| {
+            ravana_sys::library::unimplemented_imports(base)
+        });
+    if !stubs.is_empty() {
+        tracing::warn!(target: "host", ?stubs, "the compatibility layer leaves these functions the runtime imports unimplemented; a call of one ends the process");
+    }
     tracing::info!(
         target: "host",
         version = facts.version.as_deref().unwrap_or("?"),

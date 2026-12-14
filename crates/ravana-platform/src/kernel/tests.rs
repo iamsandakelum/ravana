@@ -166,9 +166,13 @@ fn own_boosts() -> Option<bool> {
 
 /// The game's turning off of wake boosts reaches its own live threads and
 /// those it starts after, and turning them on gives them back; the process
-/// and a thread of Ravana's keep theirs.
+/// and a thread of Ravana's keep theirs. The compatibility layer keeps no
+/// wake boosts to turn off, so there it is not asked.
 #[test]
 fn the_games_boosts_stay_its_own() {
+    if ravana_sys::layer::layered() {
+        return;
+    }
     let (to_game, game_waits) = std::sync::mpsc::channel::<()>();
     let (told, heard) = std::sync::mpsc::channel::<Option<bool>>();
     let game = std::thread::spawn(move || {
@@ -201,10 +205,11 @@ fn the_games_boosts_stay_its_own() {
 }
 
 /// The child of [`boosts_pass_with_the_switch_off`], run only with
-/// `RAVANA_KEEP_BOOSTS=0`: the game's call turns the process's boosts off.
+/// `RAVANA_KEEP_BOOSTS=0`: the game's call turns the process's boosts off;
+/// not under the compatibility layer, which keeps none.
 #[test]
 fn boosts_passed_child() {
-    if std::env::var("RAVANA_KEEP_BOOSTS").as_deref() != Ok("0") {
+    if std::env::var("RAVANA_KEEP_BOOSTS").as_deref() != Ok("0") || ravana_sys::layer::layered() {
         return;
     }
     let process = unsafe { GetCurrentProcess() };
@@ -226,9 +231,13 @@ fn boosts_pass_with_the_switch_off() {
 /// `RAVANA_TEST_TITLE_CORES` set: after the plan, a thread of the game's
 /// keeps to the plan's sets for the game's threads, ten or more on a
 /// hybrid processor with twelve fast logical processors, or none with it
-/// `0`, and a priority below normal lets it go.
+/// `0`, and a priority below normal lets it go; not under the
+/// compatibility layer, which leaves the processors to Linux.
 #[test]
 fn title_cores_child() {
+    if ravana_sys::layer::layered() {
+        return;
+    }
     let Ok(placed) = std::env::var("RAVANA_TEST_TITLE_CORES") else {
         return;
     };

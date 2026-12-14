@@ -186,6 +186,7 @@ Windows they change nothing.
 | `RAVANA_LAYER_LINES` | `0` | on | Views and the launch screen print as plain lines: the layer's console prints colour codes and box lines as text. A bare `ravana` starts the game at once, as on a console that cannot show the launch screen, and a failure never waits for a key, as the console is a shell's. `0` draws panels as on Windows |
 | `RAVANA_LAYER_PATHS` | `0` | on | The shell's folder, as `RAVANA_SHELL_DIR` names it, or else a `PWD` the layer passes on, is Ravana's current folder, as the layer's launcher may start Ravana elsewhere: a file named `./bcpack-tables.bin` is found where the shell is. A Linux path from the root, on the command line or in a switch that names a folder or a file, is taken as the layer's Windows path for it, and the paths Ravana shows are Linux paths. `0` leaves the folder where the launcher started Ravana and takes paths as Windows does |
 | `RAVANA_SHELL_DIR` | a Linux folder | none | The folder of the shell Ravana was started from, which Ravana's Linux script sets, as the layer does not pass the shell's own on. Relative paths on the command line are found from it |
+| `RAVANA_LAYER_TITLE_USED` | `0` | on | The game reads its own committed memory, as Ravana's walk of the process's memory every ten seconds finds it, as its memory in use when it asks its memory budget, which it sizes its streaming by: the layer counts no private commit for a process, so the game read nothing in use. `0` reads the private commit as on Windows |
 
 ## The runtime
 

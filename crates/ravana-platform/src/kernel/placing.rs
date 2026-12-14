@@ -254,9 +254,13 @@ mod tests {
 
     /// A thread of the game's keeps to the sets from its start at normal
     /// priority, leaves them below normal and takes them again above; its
-    /// end takes it out of the live threads.
+    /// end takes it out of the live threads. Not under the compatibility
+    /// layer, which leaves the processors to Linux.
     #[test]
     fn the_games_threads_follow_their_priority() {
+        if ravana_sys::layer::layered() {
+            return;
+        }
         let sets = sets();
         std::thread::spawn(move || {
             let thread = unsafe { GetCurrentThread() };
@@ -281,9 +285,13 @@ mod tests {
 
     /// A thread whose priority went below normal before its start was told
     /// starts on any processor, and a thread not of the game's is never
-    /// moved by its priority.
+    /// moved by its priority. Not under the compatibility layer, which
+    /// leaves the processors to Linux.
     #[test]
     fn placing_reads_the_priority_the_thread_has() {
+        if ravana_sys::layer::layered() {
+            return;
+        }
         let sets = sets();
         let early = sets.clone();
         std::thread::spawn(move || {

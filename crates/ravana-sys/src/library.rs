@@ -153,6 +153,11 @@ impl Image {
             .and_then(|value| usize::try_from(value).ok())
     }
 
+    /// The little-endian `u64` `offset` bytes into the image.
+    fn u64_at(self, offset: usize) -> Option<u64> {
+        self.bytes(offset).map(u64::from_le_bytes)
+    }
+
     /// The name `offset` bytes into the image, up to its NUL; none when it
     /// runs past the image or past [`LONGEST_NAME`] bytes.
     fn name_at(self, offset: usize) -> Option<([u8; LONGEST_NAME], usize)> {
@@ -167,18 +172,164 @@ impl Image {
         None
     }
 
-    /// The export table's offset and length; none for a module without
-    /// one or not PE32+.
-    fn export_table(self) -> Option<(usize, usize)> {
+    /// The offset and length of the table data directory `index` names;
+    /// none for a module without one or not PE32+.
+    fn table(self, index: usize) -> Option<(usize, usize)> {
         let headers = self.u32_at(PE_OFFSET)?.checked_add(OPTIONAL_HEADER)?;
         if self.u16_at(headers)? != PE32_PLUS {
             return None;
         }
-        let entry = headers.checked_add(EXPORT_ENTRY)?;
+        let entry = headers
+            .checked_add(EXPORT_ENTRY)?
+            .checked_add(index.checked_mul(8)?)?;
         let table = self.u32_at(entry)?;
         let length = self.u32_at(entry.checked_add(4)?)?;
         (table != 0 && length != 0).then_some((table, length))
     }
+
+    /// The export table's offset and length; none for a module without
+    /// one or not PE32+.
+    fn export_table(self) -> Option<(usize, usize)> {
+        self.table(0)
+    }
+
+    /// Every function the module imports by name: its library's name, its
+    /// own, and the address the loader bound it to.
+    fn imports(self) -> Vec<(String, Vec<u8>, usize)> {
+        let mut found = Vec::new();
+        let Some((table, _)) = self.table(IMPORT_TABLE) else {
+            return found;
+        };
+        for descriptor in (table..).step_by(IMPORT_DESCRIPTOR) {
+            let Some(library) = self.u32_at(descriptor + 12).filter(|&name| name != 0) else {
+                break;
+            };
+            let (Some(names), Some(bound)) =
+                (self.u32_at(descriptor), self.u32_at(descriptor + 16))
+            else {
+                break;
+            };
+            let library = self
+                .name_at(library)
+                .map_or_else(String::new, |(name, used)| {
+                    String::from_utf8_lossy(&name[..used]).into_owned()
+                });
+            for slot in (0..).map(|index: usize| index * 8) {
+                let Some(entry) = self.u64_at(names + slot).filter(|&entry| entry != 0) else {
+                    break;
+                };
+                let Some(address) = self.u64_at(bound + slot) else {
+                    break;
+                };
+                if entry & BY_ORDINAL != 0 {
+                    continue;
+                }
+                let Some((name, used)) = usize::try_from(entry & NAME_OFFSET)
+                    .ok()
+                    .and_then(|offset| self.name_at(offset + 2))
+                else {
+                    continue;
+                };
+                found.push((
+                    library.clone(),
+                    name[..used].to_vec(),
+                    usize::try_from(address).unwrap_or(0),
+                ));
+            }
+        }
+        found
+    }
+}
+
+/// The data directory of the import descriptors.
+const IMPORT_TABLE: usize = 1;
+
+/// The bytes of one import descriptor.
+const IMPORT_DESCRIPTOR: usize = 20;
+
+/// A PE32+ import entry's mark of an import by ordinal.
+const BY_ORDINAL: u64 = 1 << 63;
+
+/// The bits of a PE32+ import entry by name that hold its name's offset.
+const NAME_OFFSET: u64 = 0x7FFF_FFFF;
+
+/// `lea rdx, [rip + offset]`'s first bytes: a stub the compatibility layer
+/// builds for a function it does not implement loads its own name so.
+const LOAD_NAME: [u8; 3] = [0x48, 0x8D, 0x15];
+
+/// The bytes a function's first instructions are read for.
+const FIRST_CODE: usize = 24;
+
+/// Whether `bytes`, read at an address, are the first of the NUL-ended
+/// `name`.
+fn names(bytes: &[u8], name: &[u8]) -> bool {
+    bytes.len() > name.len() && bytes.starts_with(name) && bytes[name.len()] == 0
+}
+
+/// Whether the NUL-ended text at `address` of this process is `name`, read
+/// through the kernel so a stray address cannot fault.
+fn text_is(address: usize, name: &[u8]) -> bool {
+    let mut read = vec![0_u8; name.len() + 1];
+    crate::vm::read_own(address, &mut read) == read.len() && names(&read, name)
+}
+
+/// Whether the code `code`, read at `at`, is a stub that does not
+/// implement the function `name`: one of the compatibility layer's that
+/// loads the function's own name for its report, as its builder writes
+/// one for each function a library lists but leaves unimplemented, or as
+/// its loader writes one for a function a library lacks; and whether its
+/// name is where the stub points, by `text_is`.
+fn stub_shape(code: &[u8], at: usize, name: &[u8], text_is: impl Fn(usize, &[u8]) -> bool) -> bool {
+    let loads_name = (0..code.len().saturating_sub(7)).any(|position| {
+        code[position..].starts_with(&LOAD_NAME)
+            && code
+                .get(position + 3..position + 7)
+                .and_then(|offset| offset.try_into().ok())
+                .map(i32::from_le_bytes)
+                .and_then(|offset| {
+                    (at + position + 7).checked_add_signed(isize::try_from(offset).ok()?)
+                })
+                .is_some_and(|target| text_is(target, name))
+    });
+    let moved = |at: usize| {
+        code.get(at..at + 8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u64::from_le_bytes)
+            .and_then(|pointer| usize::try_from(pointer).ok())
+            .is_some_and(|pointer| text_is(pointer, name))
+    };
+    let moves_name = code.len() >= 20
+        && code[0] == 0x48
+        && (0xB8..=0xBF).contains(&code[1])
+        && code[10] == 0x48
+        && (0xB8..=0xBF).contains(&code[11])
+        && (moved(2) || moved(12));
+    loads_name || moves_name
+}
+
+/// Whether the function at `function`, imported as `name`, is a stub of
+/// the compatibility layer's that ends the process when called, where the
+/// layer leaves it unimplemented or lacks it.
+pub fn unimplemented(function: usize, name: &[u8]) -> bool {
+    let mut code = [0_u8; FIRST_CODE];
+    function != 0
+        && crate::vm::read_own(function, &mut code) == code.len()
+        && stub_shape(&code, function, name, text_is)
+}
+
+/// The functions the module at `module` imports that are bound to stubs
+/// of the compatibility layer's that end the process when called, each as
+/// `library!function`; none on Windows.
+pub fn unimplemented_imports(module: usize) -> Vec<String> {
+    let Some(image) = Image::of(module) else {
+        return Vec::new();
+    };
+    image
+        .imports()
+        .into_iter()
+        .filter(|(_, name, address)| unimplemented(*address, name))
+        .map(|(library, name, _)| format!("{library}!{}", String::from_utf8_lossy(&name)))
+        .collect()
 }
 
 /// Copies `bytes.len()` bytes from `address` into `bytes`.
@@ -227,9 +378,64 @@ pub fn file_name(module: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        export_where, file_name, image_span, load_from, load_system32, loaded, procedure,
-        procedure_ordinal,
+        export_where, file_name, image_span, load_from, load_system32, loaded, names, procedure,
+        procedure_ordinal, stub_shape, unimplemented_imports,
     };
+
+    /// Both of the layer's stub shapes are told by the name they load, the
+    /// spec stub's `lea` and the loader's moves, the name in either; code
+    /// that loads another name, or none, is no stub.
+    #[test]
+    fn tells_stubs_by_their_name() {
+        let named =
+            |want: usize| move |address: usize, name: &[u8]| address == want && name == b"Gone";
+        let mut spec = vec![0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x15];
+        spec.extend_from_slice(&0x100_i32.to_le_bytes());
+        spec.extend_from_slice(&[0x48, 0x8D, 0x0D, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xCC]);
+        assert!(stub_shape(
+            &spec,
+            0x1000,
+            b"Gone",
+            named(0x1000 + 4 + 7 + 0x100)
+        ));
+        assert!(!stub_shape(&spec, 0x1000, b"Gone", named(0x5000)));
+        let mut moves = vec![0x48, 0xBF];
+        moves.extend_from_slice(&0x7000_u64.to_le_bytes());
+        moves.extend_from_slice(&[0x48, 0xBE]);
+        moves.extend_from_slice(&0x8000_u64.to_le_bytes());
+        moves.extend_from_slice(&[0xFF, 0xE0, 0, 0]);
+        assert!(stub_shape(&moves, 0x2000, b"Gone", named(0x8000)));
+        assert!(stub_shape(&moves, 0x2000, b"Gone", named(0x7000)));
+        assert!(!stub_shape(&moves, 0x2000, b"Gone", named(0x9000)));
+        let plain = [
+            0x48, 0x8D, 0x41, 0x01, 0xC3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert!(!stub_shape(&plain, 0x3000, b"Gone", |_, _| true));
+        assert!(names(b"Gone\0x", b"Gone"));
+        assert!(!names(b"Gonex", b"Gone"));
+        assert!(!names(b"Gon", b"Gone"));
+    }
+
+    /// No import of this test program is a stub on Windows; under the
+    /// layer, run by the test lane, the CPU sets of the process, which the
+    /// lane's layer lacks, are bound to its loader's stub and found.
+    #[test]
+    fn finds_unimplemented_imports() {
+        let program = crate::process::module_at(tells_stubs_by_their_name as *const () as usize)
+            .map(|(_, base)| base)
+            .unwrap();
+        let stubs = unimplemented_imports(program);
+        if std::env::var_os("RAVANA_LANE").is_some() {
+            assert!(
+                stubs
+                    .iter()
+                    .any(|stub| stub.ends_with("!GetProcessDefaultCpuSets")),
+                "{stubs:?}"
+            );
+        } else if !crate::layer::layered() {
+            assert_eq!(stubs, Vec::<String>::new());
+        }
+    }
 
     /// A name in a module's export table gives the address the loader
     /// gives for it; a forwarded name, which the loader follows into

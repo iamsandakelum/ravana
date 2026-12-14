@@ -281,8 +281,9 @@ mod tests {
         );
         assert!(!words.contains("Downloads"), "{words}");
         assert!(!words.contains("ravana.exe"), "{words}");
+        let wide = 100.max(folder.chars().count() + 60);
         let drawn = refusal(&settings, false)
-            .framed(100, &ravana_core::panel::PLAIN)
+            .framed(wide, &ravana_core::panel::PLAIN)
             .join("\n");
         assert!(
             drawn.contains("not here: the game's streamed textures"),

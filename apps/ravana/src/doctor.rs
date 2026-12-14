@@ -14,6 +14,7 @@ use ravana_core::sheet::{Row, Sheet};
 use ravana_d3d::probe::{self, Adapter, Capabilities, Vendor};
 use ravana_formats::bcpack::{TABLES_FILE, TABLES_SHA256};
 use ravana_sys::cpu::{self, CoreLayout, Extension};
+use ravana_sys::layer::Facts as LayerFacts;
 use ravana_sys::memory::{self, MemoryStatus};
 use ravana_sys::os::{self, OsVersion};
 use ravana_sys::power::{self, PowerSource};
@@ -30,6 +31,10 @@ const MIN_SHADER_MODEL: (u32, u32) = ravana_programs::dxil::container::MODEL;
 
 /// The first Windows 11 build.
 const WINDOWS_11_FIRST_BUILD: u32 = 22_000;
+
+/// The memory maps a Linux process may hold below which the game's views
+/// and guards may run out: what current distributions set.
+const MAP_COUNT_LEAST: u64 = 1_048_576;
 
 /// The PC memory Ravana plans for the game and itself together; less
 /// commit left than this and the card's charge is a warning.
@@ -95,6 +100,12 @@ struct Facts {
     home_refused: Option<String>,
     /// The BCPack tables.
     tables: Tables,
+    /// What the compatibility layer that runs Windows programs on Linux and
+    /// the Linux under it tell of themselves; none on Windows.
+    layer: Option<LayerFacts>,
+    /// The functions `ravana.exe` imports that the layer leaves
+    /// unimplemented, each as `library!function`.
+    stubs: Vec<String>,
 }
 
 /// What the checks found of the game.
@@ -195,7 +206,21 @@ fn probe(config: &Config) -> Facts {
             .err()
             .map(|error| error.to_string()),
         tables: tables(&config.data_dir().join(TABLES_FILE)),
+        layer: ravana_sys::layer::facts(),
+        stubs: own_stubs(),
     }
+}
+
+/// The functions `ravana.exe` imports that the compatibility layer leaves
+/// unimplemented; none on Windows, where nothing is looked at.
+fn own_stubs() -> Vec<String> {
+    if !ravana_sys::layer::layered() {
+        return Vec::new();
+    }
+    ravana_sys::process::module_at(own_stubs as *const () as usize)
+        .map_or_else(Vec::new, |(_, base)| {
+            ravana_sys::library::unimplemented_imports(base)
+        })
 }
 
 /// Where the game is, whether its folder holds it, and its build.
@@ -258,12 +283,19 @@ fn tables(path: &Path) -> Tables {
 /// game and Ravana's home, a block each.
 fn report(facts: &Facts) -> Report {
     let mut report = Report::default();
-    let mut system = vec![
-        windows(&facts.windows),
-        processor(facts.processor.as_deref(), &facts.cores),
-        extensions(&facts.missing),
-        amd_only(&facts.absent),
-    ];
+    let mut system = match &facts.layer {
+        Some(layer) => vec![
+            linux_row(layer),
+            layer_processor(facts.processor.as_deref(), layer),
+            maps_row(layer.map_count),
+        ],
+        None => vec![
+            windows(&facts.windows),
+            processor(facts.processor.as_deref(), &facts.cores),
+        ],
+    };
+    system.extend(stubs_row(&facts.stubs));
+    system.extend([extensions(&facts.missing), amd_only(&facts.absent)]);
     let card_budget = facts
         .cards
         .as_deref()
@@ -274,11 +306,8 @@ fn report(facts: &Facts) -> Report {
     system.push(power_row(facts.power));
     system.push(sound_row(&facts.sound));
     report.block(system);
-    report.block(graphics_rows(
-        &facts.cards,
-        facts.game_card,
-        facts.scheduling,
-    ));
+    let scheduling = facts.layer.is_none().then_some(facts.scheduling);
+    report.block(graphics_rows(&facts.cards, facts.game_card, scheduling));
     report.block(display_rows(&facts.cards, facts.game_card, &facts.monitors));
     report.block(game_rows(&facts.game));
     report.block(vec![
@@ -360,6 +389,79 @@ fn windows(version: &OsVersion) -> Row {
         text.push(plain(": Ravana is made for Windows 11"));
         Row::status(Mark::Warning, "windows", text)
     }
+}
+
+/// The Linux row, under the compatibility layer: the kernel's release and
+/// the layer's version, with NVIDIA's kernel driver where it is loaded.
+fn linux_row(layer: &LayerFacts) -> Row {
+    let system = layer.system.as_deref().unwrap_or("Linux");
+    let release = layer.release.as_deref().unwrap_or("of an unknown release");
+    let mut text = vec![
+        plain(panel::clean(&format!("{system} {release}"))),
+        dot(),
+        quiet("compatibility layer "),
+        plain(panel::clean(
+            layer.version.as_deref().unwrap_or("of an unknown version"),
+        )),
+    ];
+    if let Some(driver) = &layer.nvidia {
+        text.extend([dot(), quiet("NVIDIA driver "), plain(panel::clean(driver))]);
+    }
+    Row::status(Mark::Done, "linux", text)
+}
+
+/// The processor row under the compatibility layer: its name, its threads
+/// placed by Linux, and the fast cores Linux lists on a hybrid processor.
+fn layer_processor(name: Option<&str>, layer: &LayerFacts) -> Row {
+    let name = name.map_or_else(|| String::from("a processor without a name"), panel::clean);
+    let mut text = vec![plain(name), dot(), plain("threads placed by Linux")];
+    if let Some(fast) = &layer.fast_cores {
+        text.extend([dot(), quiet("fast cores "), plain(panel::clean(fast))]);
+    }
+    Row::status(Mark::Info, "processor", text)
+}
+
+/// The memory maps row under the compatibility layer: how many a Linux
+/// process may hold, a warning below [`MAP_COUNT_LEAST`].
+fn maps_row(count: Option<u64>) -> Row {
+    match count {
+        Some(count) if count >= MAP_COUNT_LEAST => Row::status(
+            Mark::Done,
+            "memory maps",
+            vec![plain(format!(
+                "{} a process may hold",
+                panel::grouped(count)
+            ))],
+        ),
+        Some(count) => Row::status(
+            Mark::Warning,
+            "memory maps",
+            vec![plain(format!(
+                "{} a process may hold: the game's memory needs {}; raise vm.max_map_count",
+                panel::grouped(count),
+                panel::grouped(MAP_COUNT_LEAST)
+            ))],
+        ),
+        None => Row::status(
+            Mark::Info,
+            "memory maps",
+            vec![quiet("Linux does not say how many a process may hold")],
+        ),
+    }
+}
+
+/// The row naming the functions `ravana.exe` imports that the
+/// compatibility layer leaves unimplemented, a failure as a call of one
+/// ends Ravana; none when there are none.
+fn stubs_row(stubs: &[String]) -> Option<Row> {
+    if stubs.is_empty() {
+        return None;
+    }
+    let mut text = listed(stubs.iter().map(String::as_str));
+    text.push(plain(
+        ": the compatibility layer leaves these unimplemented, and a call of one ends Ravana",
+    ));
+    Some(Row::status(Mark::Failed, "layer", text))
 }
 
 /// The processor row: its name, and how its threads divide into core
@@ -576,7 +678,7 @@ fn card_text(card: &Adapter) -> Vec<Piece> {
 fn graphics_rows(
     cards: &Result<Vec<Adapter>, String>,
     game: Option<u64>,
-    scheduling: Scheduling,
+    scheduling: Option<Scheduling>,
 ) -> Vec<Row> {
     let cards = match cards {
         Ok(cards) => cards,
@@ -636,6 +738,20 @@ fn graphics_rows(
     let frames = chosen.is_some_and(|(card, _)| RtxSeries::of_name(&card.name).makes_frames());
     rows.push(scheduling_row(scheduling, frames));
     rows
+}
+
+/// The scheduling row: Windows' hardware-accelerated GPU scheduling, as
+/// [`windows_scheduling_row`] words it; under the compatibility layer,
+/// with no Windows scheduling to tell (`None`), the card's Linux driver's.
+fn scheduling_row(scheduling: Option<Scheduling>, frames: bool) -> Row {
+    match scheduling {
+        Some(scheduling) => windows_scheduling_row(scheduling, frames),
+        None => Row::status(
+            Mark::Info,
+            "scheduling",
+            vec![plain("the card's work is scheduled by its Linux driver")],
+        ),
+    }
 }
 
 /// What the card's device supports against what the translated shaders
@@ -738,15 +854,15 @@ fn budget_row(card: &Adapter) -> Option<Row> {
     ))
 }
 
-/// The scheduling row: hardware-accelerated GPU scheduling on the card the
-/// game runs on as its driver reports it, or as Windows' switch alone says
+/// Windows' scheduling row: hardware-accelerated GPU scheduling on the card
+/// the game runs on as its driver reports it, or as Windows' switch alone says
 /// where the driver does not. Off, it is a warning where the card makes
 /// DLSS's frames (`frames`), which need it, with how to turn it on, and
 /// elsewhere AMD's advice for its frame generation; a switch turned since
 /// the PC started is a restart to come, a warning there too; a switch set
 /// before the PC started that Windows did not follow is told as such; a
 /// card or driver without it, or the switch not set, is told as it is.
-fn scheduling_row(scheduling: Scheduling, frames: bool) -> Row {
+fn windows_scheduling_row(scheduling: Scheduling, frames: bool) -> Row {
     let needed = if frames { Mark::Warning } else { Mark::Info };
     let dlss = if frames {
         ", and DLSS Frame Generation needs it"
@@ -1071,7 +1187,7 @@ pub(crate) mod tests {
     use ravana_sys::power::PowerSource;
     use ravana_sys::scheduling::{Scheduling, Standing, Switch};
 
-    use super::{Build, Facts, Game, Tables, context, memory_rows, report};
+    use super::{Build, Facts, Game, LayerFacts, Tables, context, memory_rows, report};
 
     /// Bytes in a gibibyte.
     const GIB: f64 = 1_073_741_824.0;
@@ -1306,7 +1422,67 @@ pub(crate) mod tests {
             home: String::from(r"%LOCALAPPDATA%\Ravana"),
             home_refused: None,
             tables: Tables::Known,
+            layer: None,
+            stubs: Vec::new(),
         }
+    }
+
+    /// What a Linux PC under the compatibility layer tells, the maps
+    /// limit `map_count`.
+    fn linux(map_count: Option<u64>) -> LayerFacts {
+        LayerFacts {
+            version: Some(String::from("10.0")),
+            build: Some(String::from("layer-10.0")),
+            system: Some(String::from("Linux")),
+            release: Some(String::from("6.18.2-arch1-1")),
+            map_count,
+            sync_device: true,
+            fast_cores: Some(String::from("0-15")),
+            profile: Some(String::from("performance")),
+            governor: Some(String::from("powersave")),
+            preference: Some(String::from("balance_performance")),
+            nvidia: Some(String::from("590.44.01")),
+        }
+    }
+
+    /// Under the compatibility layer the Linux row takes the Windows row's
+    /// place, the processor is placed by Linux even where Windows' calls
+    /// tell no cores, the maps limit warns below a million, a function the
+    /// layer leaves unimplemented fails, and scheduling is the Linux
+    /// driver's.
+    #[test]
+    fn words_linux_rows() {
+        let mut facts = fixture();
+        facts.layer = Some(linux(Some(1_048_576)));
+        facts.cores = Err(String::from("not supported"));
+        assert!(row(&facts, "windows").is_none());
+        let (mark, text) = row(&facts, "linux").unwrap();
+        assert_eq!(mark, Mark::Done);
+        assert!(text.contains("Linux 6.18.2-arch1-1"), "{text}");
+        assert!(text.contains("compatibility layer 10.0"), "{text}");
+        assert!(text.contains("NVIDIA driver 590.44.01"), "{text}");
+        let (mark, text) = row(&facts, "processor").unwrap();
+        assert_eq!(mark, Mark::Info);
+        assert!(text.contains("threads placed by Linux"), "{text}");
+        assert!(text.contains("fast cores 0-15"), "{text}");
+        let (mark, text) = row(&facts, "memory maps").unwrap();
+        assert_eq!(mark, Mark::Done, "{text}");
+        assert!(row(&facts, "layer").is_none());
+        let (mark, text) = row(&facts, "scheduling").unwrap();
+        assert_eq!(mark, Mark::Info);
+        assert!(text.contains("Linux driver"), "{text}");
+        facts.layer = Some(linux(Some(65_530)));
+        facts.stubs = vec![String::from("kernel32.dll!GetProcessDefaultCpuSets")];
+        let (mark, text) = row(&facts, "memory maps").unwrap();
+        assert_eq!(mark, Mark::Warning);
+        assert!(text.contains("vm.max_map_count"), "{text}");
+        let (mark, text) = row(&facts, "layer").unwrap();
+        assert_eq!(mark, Mark::Failed);
+        assert!(text.contains("GetProcessDefaultCpuSets"), "{text}");
+        let windows = fixture();
+        assert!(row(&windows, "linux").is_none());
+        assert!(row(&windows, "windows").is_some());
+        assert!(row(&windows, "memory maps").is_none());
     }
 
     /// The lines of the report `facts` make, for scripts.

@@ -192,11 +192,17 @@ mod tests {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
         if !local.is_empty() {
             let home = Path::new(&local).join("Ravana");
-            assert_eq!(shown_path(&home), r"%LOCALAPPDATA%\Ravana");
+            match crate::shell::linux_path(&home) {
+                Some(linux) => {
+                    assert!(linux.starts_with('/'), "{linux}");
+                    assert_eq!(shown_path(&home), linux);
+                }
+                None => assert_eq!(shown_path(&home), r"%LOCALAPPDATA%\Ravana"),
+            }
         }
-        assert_eq!(
-            shown_path(Path::new(r"D:\Games\MyDump")),
-            r"D:\Games\MyDump"
-        );
+        let dump = Path::new(r"D:\Games\MyDump");
+        let expected =
+            crate::shell::linux_path(dump).unwrap_or_else(|| String::from(r"D:\Games\MyDump"));
+        assert_eq!(shown_path(dump), expected);
     }
 }
