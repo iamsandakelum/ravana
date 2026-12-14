@@ -7,7 +7,12 @@
 //! on the card from the texture the token shows, its texture becomes the
 //! token's, and it enters the store when it holds every piece of its
 //! levels. A change the store answered reads nothing and shows the store's
-//! texture in its turn.
+//! texture in its turn. With `RAVANA_WHOLE_LEVELS_STAY` a change that
+//! misses pieces of its levels, a read that failed or brought part of an
+//! array's slices or of a volume, or kept levels the texture shown lacks,
+//! never takes the place of a complete texture: the token's texture stays
+//! as it was, at the detail it had, rather than showing levels or slices
+//! never uploaded.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -15,7 +20,7 @@ use std::sync::Arc;
 use super::detile::{self, Levels, Shape};
 use super::ops::{Op, Showing};
 use super::record::{Hashes, Name, Record};
-use super::{Count, Premise, Reach};
+use super::{Count, Missing, Premise, Reach};
 
 /// A change of a token's level set.
 #[derive(Debug)]
@@ -135,7 +140,8 @@ pub(super) fn advance(token: u64, record: &mut Record, reach: &mut Reach<'_>) {
 /// piece of its levels, and the texture shown before is let go. A change
 /// that brings nothing and keeps the first level shown changes nothing; one
 /// that brings nothing and drops levels has its texture made by the drops'
-/// thread when the layer makes them so, `super::drops`.
+/// thread when the layer makes them so, `super::drops`. One missing pieces
+/// changes nothing either where [`stays_back`] says, counted.
 fn complete(token: u64, record: &mut Record, reach: &mut Reach<'_>, change: &Change) {
     let Some(levels) = change.levels.clone() else {
         return;
@@ -161,8 +167,14 @@ fn complete(token: u64, record: &mut Record, reach: &mut Reach<'_>, change: &Cha
     {
         return;
     }
-    let (ops, kept_whole) = kept_copies(token, record, reach, change, &levels);
+    let (ops, kept_whole, copied) = kept_copies(token, record, reach, change, &levels);
     let whole = missing == 0 && kept_whole;
+    if !whole && stays_back(record, reach) {
+        reach.counts.add(Count::KeptBack, 1);
+        return;
+    }
+    reach.counts.add(Count::CardCopies, copied.0);
+    reach.counts.add(Count::CardBytes, copied.1);
     exchange(token, reach, change.first, &levels, ops);
     if nothing_new && reach.drops {
         super::drops::make_ahead(&levels);
@@ -263,6 +275,13 @@ fn show_found(
     record.shown_hashes = reach.store.hashes(name).unwrap_or_default();
 }
 
+/// Whether a change of `record` missing pieces of its levels leaves the
+/// texture shown as it is, `RAVANA_WHOLE_LEVELS_STAY`: the one shown is
+/// complete.
+fn stays_back(record: &Record, reach: &Reach<'_>) -> bool {
+    reach.missing == Missing::LeftBack && record.shown_whole
+}
+
 /// The pieces of the levels `change` brings that none of its buffers
 /// brought.
 fn missing_pieces(shape: &Shape, change: &Change) -> usize {
@@ -275,29 +294,29 @@ fn missing_pieces(shape: &Shape, change: &Change) -> usize {
 }
 
 /// The card copies of the levels `change` keeps, from the texture `token`
-/// shows into `levels`, as one [`Op::Copy`], and whether its texture holds
-/// every piece of them from a texture that held every piece of its own:
-/// a kept piece that either texture lacks, or no texture shown at all,
-/// stays zero (said).
+/// shows into `levels`, as one [`Op::Copy`], whether its texture holds
+/// every piece of them from a texture that held every piece of its own,
+/// and the subresources and bytes they copy: a kept piece that either
+/// texture lacks, or no texture shown at all, stays zero (said).
 fn kept_copies(
     token: u64,
     record: &Record,
     reach: &Reach<'_>,
     change: &Change,
     levels: &Arc<Levels>,
-) -> (Vec<Op>, bool) {
+) -> (Vec<Op>, bool, (u64, u64)) {
     let shape = levels.shape();
     let kept: Vec<u32> = (change.first..shape.layout().desc.mips)
         .filter(|level| !(change.new.0..change.new.1).contains(level))
         .collect();
     if kept.is_empty() {
-        return (Vec::new(), true);
+        return (Vec::new(), true, (0, 0));
     }
     let Some(shown) = record.shown.as_ref() else {
         reach.counts.premise(Premise::Misplaced, || {
             format!("token {token:#x} keeps levels {kept:?} it never held: not uploaded")
         });
-        return (Vec::new(), false);
+        return (Vec::new(), false, (0, 0));
     };
     let old = shown.levels.shape();
     let mut pairs = Vec::new();
@@ -328,11 +347,7 @@ fn kept_copies(
             )
         });
     }
-    reach.counts.add(
-        Count::CardCopies,
-        u64::try_from(pairs.len()).unwrap_or(u64::MAX),
-    );
-    reach.counts.add(Count::CardBytes, bytes);
+    let copied = (u64::try_from(pairs.len()).unwrap_or(u64::MAX), bytes);
     let ops = if pairs.is_empty() {
         Vec::new()
     } else {
@@ -342,7 +357,7 @@ fn kept_copies(
             pairs,
         }]
     };
-    (ops, record.shown_whole && lacking == 0)
+    (ops, record.shown_whole && lacking == 0, copied)
 }
 
 /// `levels`, from title level `first`, is `token`'s texture from now on,

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::{COUNTS, Count, Premise, drops, layer};
 
 /// The counts the line tells, in its order.
-const TOLD: [Count; 21] = [
+const TOLD: [Count; 22] = [
     Count::HandedWhole,
     Count::HandedInPlace,
     Count::Grown,
@@ -33,6 +33,7 @@ const TOLD: [Count; 21] = [
     Count::MadeByDrain,
     Count::OpsAhead,
     Count::OpsAtDrain,
+    Count::KeptBack,
 ];
 
 /// The counts the kept textures' line tells, in its order.
@@ -125,8 +126,9 @@ pub fn speak(_frames: u64, _long: bool) {
 /// textures whose slots were made again, the textures made by the workers
 /// that detiled their levels and those the drains made, the ops recorded
 /// ahead by the drains' thread and those the drains recorded themselves,
-/// and the level drops' textures made ahead on the drops' thread and left
-/// to the drain,
+/// the changes missing pieces that left the complete texture shown, and
+/// the level drops' textures made ahead on the drops' thread and left to
+/// the drain,
 /// `drops`, in that second; the views of
 /// another description since the start; and the tokens alive, the buffers
 /// not landed, those waiting for upload memory and the textures waiting
@@ -158,6 +160,7 @@ fn tell_tokens((drops_ahead, drops_left): (u64, u64)) {
         made_by_drain,
         ops_ahead,
         ops_at_drain,
+        kept_back,
     ] = second;
     let layer = layer();
     let gauges = layer.gauges();
@@ -185,6 +188,7 @@ fn tell_tokens((drops_ahead, drops_left): (u64, u64)) {
         made_by_drain,
         ops_ahead,
         ops_at_drain,
+        kept_back,
         drops_ahead,
         drops_left,
         live = gauges.tokens,

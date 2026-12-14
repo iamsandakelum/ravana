@@ -340,6 +340,56 @@ fn changes_complete_in_order() {
     assert_eq!(layer.broken(Premise::Misplaced), 0);
 }
 
+/// A growth of an in-place texture of two slices whose read brings levels
+/// 0 and 1 of the first slice alone misses the second's: with whole levels
+/// staying, the complete texture of the first residency stays the token's,
+/// no texture shown in its place and the growth counted; without, the
+/// incomplete one shows once a drain sends it, as before.
+#[test]
+fn incomplete_growths_leave_the_complete_texture_shown() {
+    for stays in [true, false] {
+        let layer = Layer::new(false).staying_whole(stays);
+        let key = description(256, 256, 2, 9);
+        let full = shape(&key, 0).unwrap();
+        let layout = full.layout();
+        let bytes = image(layout, 0);
+        let token = layer.hand_out(&range(Kind::InPlace, key, 2, layout.size));
+        let first = read(&layer, token, 0, &bytes);
+        land(&layer, first);
+        layer.issued(token);
+        let complete = layer.shown(token).unwrap();
+        assert_eq!(complete.first, 2);
+        drop(layer.take());
+        layer.set_levels(token, 0);
+        let start = usize::try_from(place(layout, 1, 0).unwrap().0).unwrap();
+        let end = usize::try_from(place(layout, 0, 0).unwrap().1).unwrap();
+        let growth = read(
+            &layer,
+            token,
+            u64::try_from(start).unwrap(),
+            &bytes[start..end],
+        );
+        land(&layer, growth);
+        layer.issued(token);
+        let exchanged: Vec<Arc<Levels>> = layer
+            .take()
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::Shows { levels, .. } => Some(levels),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exchanged.is_empty(), stays);
+        assert_eq!(layer.count(Count::KeptBack), u64::from(stays));
+        for levels in &exchanged {
+            layer.sent(token, levels, 2);
+        }
+        let now = layer.shown(token).unwrap();
+        assert_eq!(Arc::ptr_eq(&now.levels, &complete.levels), stays);
+        assert_eq!(now.first, if stays { 2 } else { 0 });
+    }
+}
+
 /// A token's first texture shows at once; the textures after it, sent by
 /// no drain yet, wait behind it, and the drain that sends one makes it the
 /// token's, those that waited before it passed over.

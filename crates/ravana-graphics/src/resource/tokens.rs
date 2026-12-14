@@ -85,6 +85,11 @@ static KEPT_LET_GO: Flag = Flag::new("RAVANA_KEPT_LET_GO", Rule::OnUnlessZero);
 /// as the trim would drop it within the second.
 static KEPT_UNDER_TARGET: Flag = Flag::new("RAVANA_KEPT_UNDER_TARGET", Rule::OnUnlessZero);
 
+/// `RAVANA_WHOLE_LEVELS_STAY`, on unless `0`: a change that misses pieces
+/// of its levels never takes the place of a complete texture a token
+/// shows.
+static WHOLE_LEVELS_STAY: Flag = Flag::new("RAVANA_WHOLE_LEVELS_STAY", Rule::OnUnlessZero);
+
 /// `RAVANA_LEVELS_AHEAD`, on unless `0`: the texture a token's levels are
 /// uploaded into is made on the worker that detiled them, while the card has room,
 /// so the drain on the submitting thread only records copies and barriers;
@@ -283,10 +288,13 @@ pub enum Count {
     LetGoBytes,
     /// Of those, the ones let go as the card's use stood over the target.
     LetGoOver,
+    /// Changes missing pieces of their levels that left the complete
+    /// texture shown, `RAVANA_WHOLE_LEVELS_STAY`.
+    KeptBack,
 }
 
 /// How many counts there are.
-const COUNTS: usize = Count::LetGoOver as usize + 1;
+const COUNTS: usize = Count::KeptBack as usize + 1;
 
 /// What the design takes from the title and could be wrong, counted and
 /// said once each.
@@ -382,6 +390,19 @@ struct Reach<'a> {
     pub(super) check: bool,
     /// Whether a level drop's texture is made by the drops' thread.
     pub(super) drops: bool,
+    /// What a change missing pieces of its levels does to a complete
+    /// texture the token shows.
+    pub(super) missing: Missing,
+}
+
+/// What a change missing pieces of its levels does to a complete texture
+/// its token shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Missing {
+    /// It takes the texture's place, as any change does.
+    Shown,
+    /// It leaves the texture shown, `RAVANA_WHOLE_LEVELS_STAY`.
+    LeftBack,
 }
 
 impl Reach<'_> {
@@ -476,6 +497,9 @@ pub struct Layer {
     check: bool,
     /// Which textures are made ahead of the drain.
     ahead: Ahead,
+    /// What a change missing pieces of its levels does to a complete
+    /// texture a token shows.
+    missing: Missing,
     /// The ops recorded ahead of the next drain into the list it sends.
     recorded: Mutex<drain::Recorded>,
 }
@@ -503,8 +527,21 @@ impl Layer {
             keep,
             check: false,
             ahead: Ahead::default(),
+            missing: Missing::Shown,
             recorded: Mutex::new(drain::Recorded::default()),
         }
+    }
+
+    /// The layer, a change missing pieces of its levels leaving the
+    /// complete texture a token shows when `stays`.
+    #[must_use]
+    pub fn staying_whole(mut self, stays: bool) -> Self {
+        self.missing = if stays {
+            Missing::LeftBack
+        } else {
+            Missing::Shown
+        };
+        self
     }
 
     /// The layer, the levels a texture of the store answered still read,
@@ -601,6 +638,7 @@ impl Layer {
             keep: self.keep,
             check: self.check,
             drops: self.ahead.drops,
+            missing: self.missing,
         }
     }
 
@@ -1475,6 +1513,7 @@ static LAYER: LazyLock<Layer> = LazyLock::new(|| {
         .checking(KEPT_CHECK.on())
         .making_ahead(LEVELS_AHEAD.on())
         .making_drops_ahead(drops::switched_on())
+        .staying_whole(WHOLE_LEVELS_STAY.on())
 });
 
 /// The run's layer.
