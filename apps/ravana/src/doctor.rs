@@ -44,10 +44,10 @@ const RAM_BUDGET: u64 = 12 << 30;
 /// of a 32 GB machine, after the hardware's own reservations.
 const RAM_COMFORTABLE: u64 = 30 << 30;
 
-/// Installed memory below which the game and Windows do not fit together:
-/// what Windows reports of a 24 GB machine. The game uses about 14 GB on
-/// Ravana today.
-const RAM_MINIMUM: u64 = 22 << 30;
+/// Installed memory below which the game and Windows do not fit together,
+/// even with the page file: what Windows reports of a 16 GB machine. In the
+/// city the game keeps 10 to 14 GB in memory and has 17 to 18 GB in use.
+const RAM_MINIMUM: u64 = 14 << 30;
 
 /// The mesh shader tier value of tier 1.
 const MESH_SHADER_TIER_1: i32 = 10;
@@ -553,10 +553,10 @@ fn memory_rows(memory: &Result<MemoryStatus, String>, card_budget: Option<u64>) 
     let mark = if total >= RAM_COMFORTABLE {
         Mark::Done
     } else if total >= RAM_MINIMUM {
-        text.push(plain(": the game and Windows only just fit in under 32 GB"));
+        text.push(plain(": under 32 GB, Windows pages parts of the game out"));
         Mark::Warning
     } else {
-        text.push(plain(": the game and Windows need 24 GB or more"));
+        text.push(plain(": the game and Windows need 16 GB or more"));
         Mark::Failed
     };
     let limit = figures.commit_limit;
