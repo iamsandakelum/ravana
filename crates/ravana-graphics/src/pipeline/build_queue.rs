@@ -523,8 +523,8 @@ impl Queue {
 
 /// The general workers for `logical` processors: `asked` clamped to 1 to
 /// 64 when given; else the share the PC's memory `tier` gives, three
-/// quarters of them, 2 to 8, with 32 GiB of memory or less, two thirds of
-/// them, 2 to 16, with more.
+/// quarters of them, 2 to 4, with 16 GiB of memory or less, 2 to 8 with
+/// 32 GiB or less, two thirds of them, 2 to 16, with more.
 pub fn general_workers(logical: usize, asked: Option<i64>, tier: Tier) -> usize {
     if let Some(asked) = asked {
         return usize::try_from(asked.clamp(1, 64)).unwrap_or(1);
@@ -737,10 +737,16 @@ fn add_burst() -> bool {
 }
 
 /// Workers a hold of the title adds to `general` ones on `logical`
-/// processors: as many as bring them to three quarters of the processors,
-/// none where the general workers are as many already.
-pub const fn hold_workers_wanted(logical: usize, general: usize) -> usize {
-    (logical * 3 / 4).saturating_sub(general)
+/// processors on a PC of the memory `tier`: as many as bring them to three
+/// quarters of the processors, six at most with 16 GiB of memory or less,
+/// as each cold compile takes the driver's memory; none where the general
+/// workers are as many already.
+pub fn hold_workers_wanted(logical: usize, general: usize, tier: Tier) -> usize {
+    let total = logical * 3 / 4;
+    Tiered::of(tier)
+        .hold_most
+        .map_or(total, |most| total.min(most))
+        .saturating_sub(general)
 }
 
 /// The most slow records the workers added for a hold make at once on
@@ -767,7 +773,7 @@ fn raise_for_hold() {
     }
     let logical = std::thread::available_parallelism().map_or(1, usize::from);
     let general = GENERAL.load(Ordering::Acquire);
-    let wanted = hold_workers_wanted(logical, general);
+    let wanted = hold_workers_wanted(logical, general, ravana_sys::memory::tier());
     let wanted = if amd_bound() {
         wanted.min(AMD_MOST.saturating_sub(general))
     } else {
@@ -1450,6 +1456,9 @@ mod tests {
         assert_eq!(general_workers(24, None, limited), 8);
         assert_eq!(general_workers(8, Some(12), limited), 12);
         assert_eq!(general_workers(32, None, limited), 8);
+        assert_eq!(general_workers(32, None, Tier::Small), 4);
+        assert_eq!(general_workers(8, None, Tier::Small), 4);
+        assert_eq!(general_workers(4, None, Tier::Small), 3);
         assert_eq!(amd_held(general_workers(24, None, large), true), 8);
         assert_eq!(amd_held(general_workers(24, None, large), false), 16);
         assert_eq!(amd_held(general_workers(8, None, large), true), 5);
@@ -1464,10 +1473,15 @@ mod tests {
     /// a quarter of the processors are, never fewer than the general rule.
     #[test]
     fn counts_workers_added_for_a_hold() {
-        assert_eq!(hold_workers_wanted(32, 8), 16);
-        assert_eq!(hold_workers_wanted(16, 8), 4);
-        assert_eq!(hold_workers_wanted(8, 6), 0);
-        assert_eq!(hold_workers_wanted(4, 20), 0);
+        let (large, limited, small) = (Tier::Large, Tier::Limited, Tier::Small);
+        assert_eq!(hold_workers_wanted(32, 8, large), 16);
+        assert_eq!(hold_workers_wanted(32, 8, limited), 16);
+        assert_eq!(hold_workers_wanted(16, 8, limited), 4);
+        assert_eq!(hold_workers_wanted(8, 6, limited), 0);
+        assert_eq!(hold_workers_wanted(4, 20, large), 0);
+        assert_eq!(hold_workers_wanted(32, 4, small), 2);
+        assert_eq!(hold_workers_wanted(8, 4, small), 2);
+        assert_eq!(hold_workers_wanted(4, 3, small), 0);
         assert_eq!(hold_slow_limit(32, slow_limit(32, true)), 8);
         assert_eq!(hold_slow_limit(8, 4), 4);
         assert_eq!(hold_slow_limit(32, usize::MAX), usize::MAX);

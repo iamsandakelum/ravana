@@ -1,19 +1,51 @@
 //! Memory admission for making host pipelines: a worker starts making one
 //! only while the PC's free commit, less what the makings already running
 //! are expected to take, stays above 4 GB, so cold compiles running
-//! together do not run commit out while the title holds most of it. A
-//! making that does not fit waits for room, never refused, and one making
-//! always runs. What a making takes is learnt from the most private bytes
-//! the process held over it, as a thread looking every 10 ms sees them,
-//! starting from a guess of 1 GB; makings running together each count the
-//! others' growth too, which errs on the side of room.
+//! together do not run commit out while the title holds most of it, and
+//! while its free physical memory stays at or above
+//! `RAVANA_COMPILE_RAM_FLOOR_MB`, 1,536 MiB unless set, under which
+//! makings run one at a time, as each cold compile takes the driver's
+//! memory while the PC pages. A making that does not fit waits for room,
+//! never refused, and one making always runs. What a making takes is
+//! learnt from the most private bytes the process held over it, as a
+//! thread looking every 10 ms sees them, starting from a guess of 1 GB;
+//! makings running together each count the others' growth too, which errs
+//! on the side of room.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
+use ravana_core::switches::Number;
+
 /// The free commit kept beside the makings.
 pub const FLOOR: u64 = 4 << 30;
+
+/// The free physical memory under which makings run one at a time, in
+/// MiB: `RAVANA_COMPILE_RAM_FLOOR_MB`, [`RAM_FLOOR_MIB`] unless set.
+static RAM_FLOOR_MB: Number = Number::new("RAVANA_COMPILE_RAM_FLOOR_MB");
+
+/// The free physical memory under which makings run one at a time unless
+/// set, in MiB.
+const RAM_FLOOR_MIB: u64 = 1536;
+
+/// What the PC has free for makings, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// Commit.
+    pub commit: u64,
+    /// Physical memory.
+    pub physical: u64,
+}
+
+/// What a gate keeps free, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Floors {
+    /// The free commit kept beside the makings.
+    pub commit: u64,
+    /// The free physical memory under which one making runs at a time.
+    pub physical: u64,
+}
 
 /// What a making is taken to cost before any was measured.
 pub const FIRST_GUESS: u64 = 1 << 30;
@@ -24,10 +56,13 @@ const LOOK_EVERY: Duration = Duration::from_millis(10);
 /// How long a deferred making waits before it looks at the room again.
 const RETRY: Duration = Duration::from_millis(50);
 
-/// Whether a making fits with `free` commit while `running` others are
-/// expected to take `expected` each, `floor` kept: always when none runs.
-pub const fn fits(free: u64, running: u64, expected: u64, floor: u64) -> bool {
-    running == 0 || free.saturating_sub(expected.saturating_mul(running)) >= floor
+/// Whether a making fits with `free` room while `running` others are
+/// expected to take `expected` each, the commit floor kept beside them and
+/// the physical memory at or above its floor: always when none runs.
+pub const fn fits(free: Room, running: u64, expected: u64, floors: Floors) -> bool {
+    running == 0
+        || (free.commit.saturating_sub(expected.saturating_mul(running)) >= floors.commit
+            && free.physical >= floors.physical)
 }
 
 /// What a making is expected to take after one that took `cost`, from
@@ -47,11 +82,11 @@ struct Counts {
     deferred: u64,
 }
 
-/// The gate makings pass, with the commit it keeps free.
+/// The gate makings pass, with the memory it keeps free.
 #[derive(Debug)]
 pub struct Gate {
-    /// The free commit kept.
-    floor: u64,
+    /// The memory kept free.
+    floors: Floors,
     /// What it counts.
     counts: Mutex<Counts>,
     /// Woken as a making ends.
@@ -75,11 +110,10 @@ pub struct Ticket<'a> {
 }
 
 impl Gate {
-    /// A gate keeping `floor` of commit free, a making first taken to cost
-    /// `guess`.
-    pub const fn new(floor: u64, guess: u64) -> Self {
+    /// A gate keeping `floors`, a making first taken to cost `guess`.
+    pub const fn new(floors: Floors, guess: u64) -> Self {
         Self {
-            floor,
+            floors,
             counts: Mutex::new(Counts {
                 running: 0,
                 expected: guess,
@@ -90,19 +124,19 @@ impl Gate {
         }
     }
 
-    /// Lets a making through once it fits with the free commit `free`
+    /// Lets a making through once it fits with the free room `free`
     /// gives, none when unknown counting as room, with the process's
     /// private bytes `private` at that moment; waits for room meanwhile,
     /// said the first time.
-    pub fn admit(&self, free: impl Fn() -> Option<u64>, private: u64) -> Ticket<'_> {
+    pub fn admit(&self, free: impl Fn() -> Option<Room>, private: u64) -> Ticket<'_> {
         let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
         let mut said = false;
-        while !free().is_none_or(|free| fits(free, counts.running, counts.expected, self.floor)) {
+        while !free().is_none_or(|free| fits(free, counts.running, counts.expected, self.floors)) {
             if !said {
                 said = true;
                 counts.deferred += 1;
                 if counts.deferred == 1 {
-                    tracing::info!(target: "pipelines", running = counts.running, expected_mib = counts.expected >> 20, floor_mib = self.floor >> 20, "a pipeline waits for free commit before it is made");
+                    tracing::info!(target: "pipelines", running = counts.running, expected_mib = counts.expected >> 20, floor_mib = self.floors.commit >> 20, ram_floor_mib = self.floors.physical >> 20, "a pipeline waits for free memory before it is made");
                 }
             }
             counts = self
@@ -205,17 +239,28 @@ static GATE: LazyLock<Gate> = LazyLock::new(|| {
                 }
             }
         });
-    Gate::new(FLOOR, FIRST_GUESS)
+    Gate::new(
+        Floors {
+            commit: FLOOR,
+            physical: RAM_FLOOR_MB
+                .get()
+                .and_then(|mib| u64::try_from(mib).ok())
+                .unwrap_or(RAM_FLOOR_MIB)
+                << 20,
+        },
+        FIRST_GUESS,
+    )
 });
 
-/// Lets a worker's making through the run's gate once the PC's free commit
+/// Lets a worker's making through the run's gate once the PC's free memory
 /// has room for it.
 pub fn admit() -> Ticket<'static> {
     GATE.admit(
         || {
-            ravana_sys::memory::status()
-                .ok()
-                .map(|status| status.commit_available)
+            ravana_sys::memory::status().ok().map(|status| Room {
+                commit: status.commit_available,
+                physical: status.available_physical,
+            })
         },
         ravana_sys::memory::process().private,
     )

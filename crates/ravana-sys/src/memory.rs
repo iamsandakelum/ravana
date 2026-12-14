@@ -158,6 +158,9 @@ impl Share {
 pub struct Tiered {
     /// The general pipeline workers.
     pub workers: Share,
+    /// The most pipeline workers in all while the title is held for
+    /// pipelines; none past three quarters of the processors.
+    pub hold_most: Option<usize>,
     /// The most mebibytes texture uploads stage in a window, past the
     /// card's own; none without such a cap.
     pub stage_most_mib: Option<u64>,
@@ -182,6 +185,7 @@ impl Tiered {
                     least: 2,
                     most: 16,
                 },
+                hold_most: None,
                 stage_most_mib: None,
                 exact_pool_mib: 320,
                 heap_pages_kept: None,
@@ -194,6 +198,7 @@ impl Tiered {
                     least: 2,
                     most: 8,
                 },
+                hold_most: None,
                 stage_most_mib: Some(128),
                 exact_pool_mib: 256,
                 heap_pages_kept: None,
@@ -204,8 +209,9 @@ impl Tiered {
                     taken: 3,
                     out_of: 4,
                     least: 2,
-                    most: 8,
+                    most: 4,
                 },
+                hold_most: Some(6),
                 stage_most_mib: Some(128),
                 exact_pool_mib: 256,
                 heap_pages_kept: Some(0),
@@ -374,6 +380,7 @@ mod tests {
                 Tier::Large,
                 Tiered {
                     workers: share(2, 3, 2, 16),
+                    hold_most: None,
                     stage_most_mib: None,
                     exact_pool_mib: 320,
                     heap_pages_kept: None,
@@ -384,6 +391,7 @@ mod tests {
                 Tier::Limited,
                 Tiered {
                     workers: share(3, 4, 2, 8),
+                    hold_most: None,
                     stage_most_mib: Some(128),
                     exact_pool_mib: 256,
                     heap_pages_kept: None,
@@ -393,7 +401,8 @@ mod tests {
             (
                 Tier::Small,
                 Tiered {
-                    workers: share(3, 4, 2, 8),
+                    workers: share(3, 4, 2, 4),
+                    hold_most: Some(6),
                     stage_most_mib: Some(128),
                     exact_pool_mib: 256,
                     heap_pages_kept: Some(0),
