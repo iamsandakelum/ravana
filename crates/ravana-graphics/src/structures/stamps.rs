@@ -96,7 +96,7 @@ fn stamps(host: &Host) -> Option<&'static Stamps> {
 /// Returns the compiler's or the device's refusal.
 fn made(host: &Host) -> Result<Stamps, String> {
     let device = host.device();
-    let code = ravana_d3d::compile_hlsl(SOURCE, "write_stamps", "cs_5_1")
+    let code = crate::helpers::code(SOURCE, "write_stamps", "cs_5_1")
         .map_err(|error| format!("write_stamps: {error}"))?;
     let root: ID3D12RootSignature =
         unsafe { device.CreateRootSignature(0, &code) }.map_err(|error| error.message())?;

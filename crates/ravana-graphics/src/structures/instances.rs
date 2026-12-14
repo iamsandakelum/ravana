@@ -383,7 +383,7 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 /// Returns the compiler's or the device's refusal.
 fn made(host: &Host) -> Result<Pass, String> {
     let device = host.device();
-    let code = ravana_d3d::compile_hlsl(SOURCE, "make_instances", "cs_5_1")
+    let code = crate::helpers::code(SOURCE, "make_instances", "cs_5_1")
         .map_err(|error| format!("make_instances: {error}"))?;
     let root: ID3D12RootSignature =
         unsafe { device.CreateRootSignature(0, &code) }.map_err(|error| error.message())?;

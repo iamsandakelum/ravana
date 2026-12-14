@@ -24,22 +24,7 @@ use crate::list::host::HostList;
 use crate::resource::copies::{self, Ask};
 
 /// The pass: the colour's corner sampled over the output.
-const SOURCE: &str = r#"
-#define SIGNATURE "RootConstants(num32BitConstants = 6, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_LINEAR, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP)"
-cbuffer Sizes : register(b0) { uint2 drawn; uint2 shown; uint2 whole; };
-Texture2D<float4> colour : register(t0);
-RWTexture2D<float4> picture : register(u0);
-SamplerState smooth : register(s0);
-[RootSignature(SIGNATURE)]
-[numthreads(8, 8, 1)]
-void main(uint3 at : SV_DispatchThreadID) {
-    if (any(at.xy >= shown)) { return; }
-    float2 corner = float2(drawn) / float2(whole);
-    float2 inside = 0.5 / float2(whole);
-    float2 place = (float2(at.xy) + 0.5) / float2(shown) * corner;
-    picture[at.xy] = colour.SampleLevel(smooth, clamp(place, inside, corner - inside), 0);
-}
-"#;
+const SOURCE: &str = include_str!("scale.hlsl");
 
 /// Slot pairs in the pass's descriptor heap, used in turn.
 const PAIRS: u32 = 64;
@@ -71,7 +56,7 @@ fn kit(host: &Host) -> Option<&'static Kit> {
 /// Makes the kit: the pass compiled, its root signature, its pipeline and
 /// its heap; none when one is refused, said once.
 fn make(host: &Host) -> Option<Kit> {
-    let code = match ravana_d3d::compile_hlsl(SOURCE, "main", "cs_5_1") {
+    let code = match crate::helpers::code(SOURCE, "main", "cs_5_1") {
         Ok(code) => code,
         Err(error) => {
             tracing::warn!(target: "d3d12", %error, "the plain scale did not compile");

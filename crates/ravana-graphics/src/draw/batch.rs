@@ -139,6 +139,27 @@ pub struct BatchClamp {
     pipeline: ID3D12PipelineState,
 }
 
+/// The pass's program for a card whose dispatches reach `widest` groups
+/// along X, the record's layout put in front of it as defines.
+fn source(widest: u32) -> String {
+    let defines = [
+        ("WIDEST", widest),
+        ("COUNT_BYTE", COUNT_BYTE),
+        ("RUN_RECORD", RUN_RECORD),
+        ("RUN_HEAD", RUN_HEAD),
+        ("RUN_TRIM", RUN_TRIM),
+        ("PREFIX_SHIFT", PREFIX_SHIFT),
+        ("PREFIX_FIRST", PREFIX_FIRST),
+        ("RUN_HEADER_BYTES", crate::draw::runs::RUN_HEADER_BYTES),
+    ];
+    let mut source = String::new();
+    for (name, value) in defines {
+        let _ = writeln!(source, "#define {name} {value}u");
+    }
+    source.push_str(SOURCE);
+    source
+}
+
 impl BatchClamp {
     /// The pass made on `device` for a card whose dispatches reach
     /// `widest` groups along X.
@@ -147,22 +168,7 @@ impl BatchClamp {
     ///
     /// Returns the compiler's or the device's refusal.
     pub fn new(device: &ID3D12Device, widest: u32) -> Result<Self, String> {
-        let defines = [
-            ("WIDEST", widest),
-            ("COUNT_BYTE", COUNT_BYTE),
-            ("RUN_RECORD", RUN_RECORD),
-            ("RUN_HEAD", RUN_HEAD),
-            ("RUN_TRIM", RUN_TRIM),
-            ("PREFIX_SHIFT", PREFIX_SHIFT),
-            ("PREFIX_FIRST", PREFIX_FIRST),
-            ("RUN_HEADER_BYTES", crate::draw::runs::RUN_HEADER_BYTES),
-        ];
-        let mut source = String::new();
-        for (name, value) in defines {
-            let _ = writeln!(source, "#define {name} {value}u");
-        }
-        source.push_str(SOURCE);
-        let code = ravana_d3d::compile_hlsl(&source, "main", "cs_5_1")
+        let code = crate::helpers::code(&source(widest), "main", "cs_5_1")
             .map_err(|error| error.to_string())?;
         let root: ID3D12RootSignature =
             unsafe { device.CreateRootSignature(0, &code) }.map_err(|error| error.message())?;

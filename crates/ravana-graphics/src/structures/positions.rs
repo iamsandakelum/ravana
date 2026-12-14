@@ -189,9 +189,9 @@ fn pool_bytes() -> u64 {
 /// Returns the compiler's or the device's refusal.
 fn made(host: &Host) -> Result<Pool, String> {
     let device = host.device();
-    let triangles = ravana_d3d::compile_hlsl(SOURCE, "write_triangles", "cs_5_1")
+    let triangles = crate::helpers::code(SOURCE, "write_triangles", "cs_5_1")
         .map_err(|error| format!("write_triangles: {error}"))?;
-    let moves = ravana_d3d::compile_hlsl(SOURCE, "move_quads", "cs_5_1")
+    let moves = crate::helpers::code(SOURCE, "move_quads", "cs_5_1")
         .map_err(|error| format!("move_quads: {error}"))?;
     let root: ID3D12RootSignature =
         unsafe { device.CreateRootSignature(0, &triangles) }.map_err(|error| error.message())?;

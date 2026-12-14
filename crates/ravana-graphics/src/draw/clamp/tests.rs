@@ -1124,3 +1124,16 @@ fn kept_once_either_way() {
         assert_eq!(held, [2, 1], "once {once}");
     }
 }
+
+/// The clamp's program for each widest dispatch a card is given is one the
+/// build compiled, which the runtime takes under the compatibility layer.
+#[test]
+fn every_widest_is_built() {
+    for widest in [super::WIDEST, super::WIDEST_WIDE] {
+        let text = super::source(widest);
+        assert!(
+            crate::helpers::built(&text, "main", "cs_5_1").is_some(),
+            "{widest}"
+        );
+    }
+}

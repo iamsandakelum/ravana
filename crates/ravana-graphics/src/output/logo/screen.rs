@@ -135,90 +135,13 @@ impl Constants {
 /// picture, the tile adds what it found once, and a single thread then
 /// writes the verdict, keeps whether the start screen was seen and clears
 /// the counts for the next picture.
-pub(super) const LOOK: &str = r"
-cbuffer Splash : register(b0) {
-    uint4 area;
-    uint band;
-    uint need;
-    uint field;
-    uint slack;
-    uint white;
-    uint2 at;
-    float fade;
-};
-Texture2D<float4> picture : register(t0);
-RWByteAddressBuffer tally : register(u0);
-groupshared uint stray;
-groupshared uint lit;
-[numthreads(16, 16, 1)]
-void look(uint3 id : SV_DispatchThreadID, uint flat : SV_GroupIndex) {
-    if (flat == 0) {
-        stray = 0;
-        lit = 0;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (id.x < area.z && id.y < area.w) {
-        float3 shown = saturate(picture.Load(int3(area.xy + id.xy, 0)).rgb);
-        int3 level = int3(round(shown * 255.0));
-        if (id.y < band) {
-            int3 slate = int3(field & 255, (field >> 8) & 255, (field >> 16) & 255);
-            if (any(abs(level - slate) > int(slack))) {
-                stray = 1;
-            }
-        } else if (id.x >= area.z / 2 && all(level >= int(white))) {
-            InterlockedAdd(lit, 1);
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (flat == 0) {
-        if (stray != 0) {
-            tally.InterlockedAdd(0, 1);
-        }
-        if (lit != 0) {
-            tally.InterlockedAdd(4, lit);
-        }
-    }
-}
-[numthreads(1, 1, 1)]
-void judge() {
-    uint2 counts = tally.Load2(0);
-    uint seen = tally.Load(24);
-    uint start = (counts.x == 0 && counts.y >= need) ? 1 : 0;
-    uint shows = (counts.x == 0 && (start | seen) != 0) ? 1 : 0;
-    tally.Store4(0, uint4(0, 0, shows, 0));
-    tally.Store2(16, counts);
-    tally.Store(24, seen | start);
-}
-";
+pub(super) const LOOK: &str = include_str!("look.hlsl");
 
 /// The logo: one triangle over the viewport, each pixel loading the
 /// coverage the logo's texture holds for it, which reads as white
 /// premultiplied by it, scaled by the fade; pixels the ink misses are
 /// left alone.
-pub(super) const DRAW: &str = r"
-cbuffer Splash : register(b0) {
-    uint4 area;
-    uint band;
-    uint need;
-    uint field;
-    uint slack;
-    uint white;
-    uint2 at;
-    float fade;
-};
-Texture2D<float4> art : register(t0);
-float4 vs(uint id : SV_VertexID) : SV_Position {
-    float2 corner = float2((id << 1) & 2, id & 2);
-    return float4(corner * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-}
-float4 ps(float4 position : SV_Position) : SV_Target {
-    float4 ink = art.Load(int3(int2(position.xy) - int2(at), 0)) * fade;
-    if (ink.a <= 0.0) {
-        discard;
-    }
-    return ink;
-}
-";
+pub(super) const DRAW: &str = include_str!("draw.hlsl");
 
 #[cfg(test)]
 mod tests {

@@ -25,10 +25,8 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
 };
 
-use super::{
-    BLOCK, BOUNDED, Config, FIRST_FUNCTION, INCLUDE, Kept, MAIN, Mode, SCALER, between, config,
-    first_of, record_on, source, strength_of,
-};
+use super::text::{BOUNDED, FIRST_FUNCTION, INCLUDE, MAIN, SCALER};
+use super::{BLOCK, Config, Kept, Mode, between, config, first_of, record_on, source, strength_of};
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer, Kind};
@@ -648,4 +646,18 @@ fn unstorable_formats_give_the_pass_up() {
         assert!(kept.held.is_none());
         list.close().unwrap();
     }
+}
+
+/// The pass's program in every mode, and its root signature, are ones the
+/// build compiled, which the runtime takes under the compatibility layer.
+#[test]
+fn every_mode_is_built() {
+    for mode in Mode::ALL {
+        let text = source(mode).unwrap();
+        assert!(
+            crate::helpers::built(&text, "main", "cs_5_1").is_some(),
+            "{mode:?}"
+        );
+    }
+    assert!(crate::helpers::built(super::SIGNATURE, "SIGNATURE", "rootsig_1_1").is_some());
 }

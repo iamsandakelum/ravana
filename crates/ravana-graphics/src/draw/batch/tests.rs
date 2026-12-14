@@ -341,3 +341,16 @@ fn counts_never_skip_work() {
         assert_eq!(empty, MOST_JOBS - ran);
     }
 }
+
+/// The pass's program for each widest dispatch a card is given is one the
+/// build compiled, which the runtime takes under the compatibility layer.
+#[test]
+fn every_widest_is_built() {
+    for widest in [crate::draw::clamp::WIDEST, crate::draw::clamp::WIDEST_WIDE] {
+        let text = super::source(widest);
+        assert!(
+            crate::helpers::built(&text, "main", "cs_5_1").is_some(),
+            "{widest}"
+        );
+    }
+}

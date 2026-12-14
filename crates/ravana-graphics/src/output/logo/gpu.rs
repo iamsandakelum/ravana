@@ -223,7 +223,7 @@ fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 
 /// Program `entry` of `source` for `target`.
 fn compiled(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, String> {
-    ravana_d3d::compile_hlsl(source, entry, target).map_err(|error| error.to_string())
+    crate::helpers::code(source, entry, target).map_err(|error| error.to_string())
 }
 
 /// The bytecode of `program`.

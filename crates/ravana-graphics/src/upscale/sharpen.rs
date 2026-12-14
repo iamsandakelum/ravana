@@ -58,51 +58,9 @@ use crate::resource::copies::PcTexture;
 #[cfg(test)]
 mod tests;
 
-/// NVIDIA's shader, unchanged.
-const MAIN: &str = include_str!("nis/NIS_Main.hlsl");
+mod text;
 
-/// NVIDIA's header, which the shader includes, unchanged.
-const SCALER: &str = include_str!("nis/NIS_Scaler.h");
-
-/// The shader's line that includes the header.
-const INCLUDE: &str = "#include \"NIS_Scaler.h\"";
-
-/// The header's first function, which the bounded mode's reads and writes
-/// go in front of, after the header's own texture macros.
-const FIRST_FUNCTION: &str = "NVF getY(NVF3 rgba)";
-
-/// The bounded mode's reads and writes: every value the pass samples
-/// bounded to 0 to 1, each channel x / (1 + x) of the value held to the
-/// largest half float, and every value it stores opened again, y / (1 -
-/// y), held first between the least and the most of the bounded picture in
-/// the three by three pixels around it, which keeps it below 1.
-const BOUNDED: &str = "#undef NVTEX_SAMPLE
-#define NVTEX_SAMPLE(x, sampler, pos) BoundedTexel(x.SampleLevel(sampler, pos, 0))
-#undef NVTEX_STORE
-#define NVTEX_STORE(x, pos, v) x[pos] = OpenedTexel(v, pos)
-float4 BoundedTexel(float4 c)
-{
-    float3 v = clamp(c.rgb, 0.0f, 65504.0f);
-    return float4(v / (1.0f + v), c.a);
-}
-float4 OpenedTexel(float4 v, float2 at)
-{
-    float3 least = 1.0f;
-    float3 most = 0.0f;
-    [unroll] for (int dy = -1; dy <= 1; ++dy)
-    {
-        [unroll] for (int dx = -1; dx <= 1; ++dx)
-        {
-            float2 uv = (at + float2(dx, dy) + 0.5f) * float2(kSrcNormX, kSrcNormY);
-            float3 seen = BoundedTexel(in_texture.SampleLevel(samplerLinearClamp, uv, 0)).rgb;
-            least = min(least, seen);
-            most = max(most, seen);
-        }
-    }
-    float3 held = clamp(v.rgb, least, most);
-    return float4(held / (1.0f - held), v.a);
-}
-";
+use text::{BLOCK, SIGNATURE};
 
 /// What NIS is built for: the values of the picture it sees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,19 +109,6 @@ impl Mode {
 /// `RAVANA_SHARPENING_LINEAR`, on only at 1: a picture of high dynamic
 /// range is sharpened in NVIDIA's linear HDR mode as DLSS made it.
 static LINEAR: Flag = Flag::new("RAVANA_SHARPENING_LINEAR", Rule::OnlyIfOne);
-
-/// The pixels a block of the pass covers on a side, as NVIDIA's optimizer
-/// gives NVIDIA cards for sharpening alone.
-pub const BLOCK: u32 = 32;
-
-/// The threads of a group of the pass, as NVIDIA's optimizer gives NVIDIA
-/// cards.
-const THREADS: u32 = 128;
-
-/// The pass's root signature, compiled on its own: NIS's constants, the
-/// copy's view and the output's, and a linear sampler clamping at the
-/// edges.
-const SIGNATURE: &str = "#define SIGNATURE \"RootConstants(num32BitConstants = 28, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_LINEAR, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP, addressW = TEXTURE_ADDRESS_CLAMP)\"\n";
 
 /// The 32-bit words of NIS's constants.
 pub const WORDS: usize = 28;
@@ -404,39 +349,12 @@ pub fn sharpened_since() -> u64 {
     SHARPENED.swap(0, Ordering::Relaxed)
 }
 
-/// NVIDIA's header as the pass in `mode` takes it: whole, or for the
-/// bounded mode with [`BOUNDED`] in front of its first function, the line
-/// after numbered as in the header; none when the header has no such
-/// function.
-fn header(mode: Mode) -> Option<String> {
-    if mode != Mode::Bounded {
-        return Some(String::from(SCALER));
-    }
-    let at = SCALER.find(FIRST_FUNCTION)?;
-    let (before, after) = SCALER.split_at(at);
-    let line = before.lines().count() + 1;
-    Some(format!(
-        "{before}{BOUNDED}#line {line} \"NIS_Scaler.h\"\n{after}"
-    ))
-}
-
 /// The pass's source in `mode`: the settings it is built with, NVIDIA's
 /// linear HDR mode unclamped or its SDR mode clamped, then NVIDIA's shader
 /// with its header where it includes it, lines numbered as in each file;
-/// none when the shader does not include the header.
+/// none when the shader does not include the header ([`text::source`]).
 fn source(mode: Mode) -> Option<String> {
-    let (before, after) = MAIN.split_once(INCLUDE)?;
-    let line = before.lines().count() + 2;
-    let header = header(mode)?;
-    let linear = mode == Mode::Linear;
-    Some(format!(
-        "#define NIS_SCALER 0\n#define NIS_HDR_MODE {}\n#define NIS_CLAMP_OUTPUT {}\n\
-         #define NIS_BLOCK_WIDTH {BLOCK}\n#define NIS_BLOCK_HEIGHT {BLOCK}\n\
-         #define NIS_THREAD_GROUP_SIZE {THREADS}\n#line 1 \"NIS_Main.hlsl\"\n{before}\
-         #line 1 \"NIS_Scaler.h\"\n{header}\n#line {line} \"NIS_Main.hlsl\"{after}",
-        u8::from(linear),
-        u8::from(!linear),
-    ))
+    text::source(mode == Mode::Linear, mode == Mode::Bounded)
 }
 
 /// The pass's objects on a device, for one mode.
@@ -459,9 +377,9 @@ impl Kit {
     /// refused.
     fn make(device: &ID3D12Device, mode: Mode) -> Result<Self, String> {
         let source = source(mode).ok_or("NVIDIA's shader does not include its header")?;
-        let code = ravana_d3d::compile_hlsl(&source, "main", "cs_5_1")
+        let code = crate::helpers::code(&source, "main", "cs_5_1")
             .map_err(|error| format!("NVIDIA's shader did not compile: {error}"))?;
-        let signature = ravana_d3d::compile_hlsl(SIGNATURE, "SIGNATURE", "rootsig_1_1")
+        let signature = crate::helpers::code(SIGNATURE, "SIGNATURE", "rootsig_1_1")
             .map_err(|error| format!("its root signature did not compile: {error}"))?;
         let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &signature) }
             .map_err(|error| format!("its root signature was refused: {error}"))?;
