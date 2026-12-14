@@ -24,6 +24,7 @@ pub mod routes;
 pub mod settings;
 pub mod sheet;
 pub mod stats;
+pub mod struck;
 pub mod switches;
 pub mod vitals;
 

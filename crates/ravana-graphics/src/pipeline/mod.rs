@@ -42,6 +42,7 @@ pub mod samplers;
 pub mod scratch;
 pub mod shipped;
 pub mod state;
+mod struck;
 pub mod translation;
 pub mod warm;
 

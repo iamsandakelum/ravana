@@ -106,6 +106,9 @@ struct Facts {
     /// The functions `ravana.exe` imports that the layer leaves
     /// unimplemented, each as `library!function`.
     stubs: Vec<String>,
+    /// The pipelines AMD's own driver, as it is now, failed to compile in
+    /// two runs, which runs leave out.
+    struck: usize,
 }
 
 /// What the checks found of the game.
@@ -208,7 +211,44 @@ fn probe(config: &Config) -> Facts {
         tables: tables(&config.data_dir().join(TABLES_FILE)),
         layer: ravana_sys::layer::facts(),
         stubs: own_stubs(),
+        struck: struck(config),
     }
+}
+
+/// How many pipelines AMD's own driver, as it is now, failed to compile in
+/// two runs: those the home's strikes leave out, where they were struck
+/// under the driver of the card the game runs on; 0 without strikes.
+fn struck(config: &Config) -> usize {
+    let Ok(text) = std::fs::read_to_string(ravana_core::struck::file_in(&config.cache_dir()))
+    else {
+        return 0;
+    };
+    let struck = ravana_core::struck::Struck::parse(&text);
+    let driver = probe::preferred_card()
+        .ok()
+        .and_then(|card| card.driver)
+        .map(|version| version.to_string());
+    let current = driver
+        .is_some_and(|driver| struck.under.split_whitespace().next() == Some(driver.as_str()));
+    if current { struck.left_out_count() } else { 0 }
+}
+
+/// The row of pipelines AMD's driver failed to compile in two runs, which
+/// runs leave out until the driver changes; none without any.
+fn struck_row(struck: usize) -> Option<Row> {
+    (struck > 0).then(|| {
+        Row::status(
+            Mark::Warning,
+            "pipelines",
+            vec![
+                plain(format!(
+                    "{struck} left out: AMD's driver failed to compile them in two runs"
+                )),
+                dot(),
+                plain("update the driver"),
+            ],
+        )
+    })
 }
 
 /// The functions `ravana.exe` imports that the compatibility layer leaves
@@ -307,7 +347,9 @@ fn report(facts: &Facts) -> Report {
     system.push(sound_row(&facts.sound));
     report.block(system);
     let scheduling = facts.layer.is_none().then_some(facts.scheduling);
-    report.block(graphics_rows(&facts.cards, facts.game_card, scheduling));
+    let mut graphics = graphics_rows(&facts.cards, facts.game_card, scheduling);
+    graphics.extend(struck_row(facts.struck));
+    report.block(graphics);
     report.block(display_rows(&facts.cards, facts.game_card, &facts.monitors));
     report.block(game_rows(&facts.game));
     report.block(vec![
@@ -1440,6 +1482,7 @@ pub(crate) mod tests {
             tables: Tables::Known,
             layer: None,
             stubs: Vec::new(),
+            struck: 0,
         }
     }
 
@@ -1700,6 +1743,24 @@ pub(crate) mod tests {
                 .lines()
                 .iter()
                 .all(|line| !line.contains("the title") && !line.contains("7952987A"))
+        );
+    }
+
+    /// Pipelines AMD's driver failed to compile in two runs are a warning
+    /// asking for a driver update; none, no row.
+    #[test]
+    fn tells_pipelines_struck_twice() {
+        let mut facts = fixture();
+        assert_eq!(row(&facts, "pipelines"), None);
+        facts.struck = 3;
+        assert_eq!(
+            row(&facts, "pipelines"),
+            Some((
+                Mark::Warning,
+                String::from(
+                    "3 left out: AMD's driver failed to compile them in two runs · update the driver"
+                )
+            ))
         );
     }
 
