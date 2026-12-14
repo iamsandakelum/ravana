@@ -1,5 +1,6 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
 
 use super::tests::{
     COMMITTED, RESERVED, allocate, free, map_at, peek, placeholder, poke, release, scatter, state,
@@ -32,6 +33,30 @@ fn poke_word(at: usize, value: u32) {
 /// The game joins the placeholders over `[at, at + pages)`.
 fn join(at: usize, pages: usize) -> bool {
     unsafe { virt::virtual_free(super::tests::pointer(at), pages * PAGE, JOIN) != 0 }
+}
+
+/// Spins for a time below `most` drawn from `state`, a xorshift's, as a
+/// thread that works between its touches of the game's memory does.
+fn think(state: &mut u64, most: Duration) {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    let span = u64::try_from(most.as_nanos()).unwrap_or(u64::MAX).max(1);
+    let until = Instant::now() + Duration::from_nanos(*state % span);
+    while Instant::now() < until {
+        std::hint::spin_loop();
+    }
+}
+
+/// Sets its flag when dropped, so threads that run until the flag is set
+/// end even when the test fails first.
+struct Ends<'a>(&'a AtomicBool);
+
+impl Drop for Ends<'_> {
+    /// Sets the flag.
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 /// Case 8.5.1: numbers survive the game's 21-bit form; pages mapped at
@@ -192,6 +217,109 @@ fn pages_kept_stay_usable_through_changes() {
     assert_eq!(peek_word(a), count);
     release(a, 4);
     release(source, 4);
+    free(&pages);
+}
+
+/// Two threads reading marked words of pages 1 to 14 and one counting in
+/// the first word of page 0 of a 16-page view read no wrong word and lose
+/// no count while, 4,000 rounds, the pages are shown as one view again by
+/// a copy with runs and the view's last page is unmapped and mapped again,
+/// which maps pages 0 to 14 again as a view of their own: each round shows
+/// the pages in use twice more, where the console never stops showing
+/// them. Under the compatibility layer a view of a committed section first
+/// opened its placeholder's own zero pages, so a thread that touched them
+/// then, not having faulted while they were unmapped, read zeros and lost
+/// its writes: the threads think for up to 200 µs between touches, as the
+/// game's do. Each must run in the rounds' second half.
+#[test]
+fn pages_in_use_keep_their_words_while_shown_again() {
+    const PAGES: usize = 16;
+    const ROUNDS: usize = 4_000;
+    const MARK: u32 = 0x5a3c_c3a5;
+    const THINKING: Duration = Duration::from_micros(200);
+    let _serial = serial();
+    let pages = allocate(PAGES);
+    let (a, source) = (placeholder(PAGES), placeholder(PAGES));
+    assert!(map_at(source, &pages));
+    assert!(map_at(a, &pages));
+    let word = size_of::<u32>();
+    let marked = (PAGES - 2) * PAGE / word;
+    for index in 0..marked {
+        poke_word(a + PAGE + index * word, MARK);
+    }
+    poke_word(a, 0);
+    let final_page = a + (PAGES - 1) * PAGE;
+    let done = AtomicBool::new(false);
+    let (wrong, lost) = (AtomicU64::new(0), AtomicU64::new(0));
+    let looked = [const { AtomicU64::new(0) }; 3];
+    let start = Barrier::new(4);
+    let mut failed = 0_u32;
+    std::thread::scope(|scope| {
+        for (reader, looks) in looked[..2].iter().enumerate() {
+            let (done, wrong, start) = (&done, &wrong, &start);
+            scope.spawn(move || {
+                let mut index = reader * 997;
+                let mut state = 0x9e37_79b9_7f4a_7c15 ^ (reader as u64 + 1);
+                start.wait();
+                while !done.load(Ordering::Acquire) {
+                    think(&mut state, THINKING);
+                    index = (index + 509) % marked;
+                    let read = peek_word(a + PAGE + index * word);
+                    wrong.fetch_add(u64::from(read != MARK), Ordering::Relaxed);
+                    looks.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        scope.spawn(|| {
+            let mut count = 0_u32;
+            let mut state = 0x2545_f491_4f6c_dd1d_u64;
+            start.wait();
+            while !done.load(Ordering::Acquire) {
+                think(&mut state, THINKING);
+                lost.fetch_add(u64::from(peek_word(a) != count), Ordering::Relaxed);
+                count = count.wrapping_add(1);
+                poke_word(a, count);
+                looked[2].fetch_add(1, Ordering::Relaxed);
+            }
+            lost.fetch_add(u64::from(peek_word(a) != count), Ordering::Relaxed);
+        });
+        let ends = Ends(&done);
+        let len = (PAGES * PAGE) as u64;
+        let mut round = || {
+            let joined = map::copy_locked(a as u64, source as u64, len, true, false);
+            unmap(final_page, 1);
+            let again = map_at(final_page, &pages[PAGES - 1..]);
+            failed += u32::from(!joined) + u32::from(!again);
+        };
+        start.wait();
+        (0..ROUNDS / 2).for_each(|_| round());
+        let halfway = looked.each_ref().map(|looks| looks.load(Ordering::Relaxed));
+        (0..ROUNDS / 2).for_each(|_| round());
+        let moved = || {
+            looked
+                .iter()
+                .zip(halfway)
+                .all(|(looks, then)| looks.load(Ordering::Relaxed) > then)
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !moved() && Instant::now() < deadline {
+            round();
+        }
+        let all_moved = moved();
+        drop(ends);
+        assert!(
+            all_moved,
+            "a thread did not run in the second half: {looked:?}"
+        );
+    });
+    assert_eq!(failed, 0, "copies or maps that failed");
+    assert_eq!(
+        (wrong.into_inner(), lost.into_inner()),
+        (0, 0),
+        "wrong reads and lost counts in {ROUNDS} rounds"
+    );
+    release(a, PAGES);
+    release(source, PAGES);
     free(&pages);
 }
 
