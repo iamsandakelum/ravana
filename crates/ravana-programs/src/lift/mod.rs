@@ -91,9 +91,12 @@ const CULL_OPAQUE: u32 = 0x40;
 /// The ray flag that skips triangles not opaque.
 const CULL_NON_OPAQUE: u32 = 0x80;
 
+/// The ray flag that skips triangles.
+pub(crate) const SKIP_TRIANGLES: u32 = 0x100;
+
 /// The ray flag that skips procedural primitives, which no title structure
 /// holds.
-const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+pub(crate) const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 
 /// The ray flags of a triangle's opacity, of which D3D12 takes one a query.
 pub(crate) const OPACITY: u32 = FORCE_OPAQUE | FORCE_NON_OPAQUE | CULL_OPAQUE | CULL_NON_OPAQUE;

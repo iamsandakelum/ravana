@@ -932,6 +932,32 @@ const UNSIGNED_FORMATS: [u32; 11] = [3, 7, 12, 17, 25, 30, 36, 42, 50, 57, 62];
 /// The signed integer formats.
 const SIGNED_FORMATS: [u32; 10] = [4, 8, 14, 18, 32, 38, 43, 52, 59, 64];
 
+/// The stride word of a constant buffer's slot where constant buffers'
+/// slots are marked ([`constants_marked`]): bit 30 alone, which no buffer
+/// view's word holds without bit 31, its stride bits 0 as an unmarked
+/// constant buffer's are.
+pub const CONSTANT_MARK: u32 = 1 << 30;
+
+/// Whether constant buffers' slots are marked in the stride table, so a
+/// program reading buffers only from buffer slots tells them from those of
+/// textures, samplers and nothing: on an AMD card, unless
+/// `RAVANA_AMD_BUFFER_SLOTS` is `0`. Read once.
+pub fn constants_marked() -> bool {
+    static MARKED: OnceLock<bool> = OnceLock::new();
+    *MARKED.get_or_init(|| {
+        crate::host::amd_card() && std::env::var("RAVANA_AMD_BUFFER_SLOTS").as_deref() != Ok("0")
+    })
+}
+
+/// The stride table's word for `view`: [`stride_word`]'s, or
+/// [`CONSTANT_MARK`] for a constant buffer's where `marked`.
+pub fn slot_word(view: Option<&TitleView>, marked: bool) -> u32 {
+    match view {
+        Some(TitleView::Constant { .. }) if marked => CONSTANT_MARK,
+        _ => stride_word(view),
+    }
+}
+
 /// The stride table's word for the view `view`, spec 05 3.14.7: for a
 /// buffer view, the bytes of an element (the title's stride, 1 for raw
 /// dwords, else its format's, 0 when unknown), with bit 31 for a typed
@@ -1599,7 +1625,14 @@ fn make_slot_in(
     );
     unsafe { device.CopyDescriptorsSimple(1, pc.cpu(pc_slot), staging, pc.kind) };
     if pc.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
-        pc.set_stride(pc_slot, if made { stride_word(view.as_ref()) } else { 0 });
+        pc.set_stride(
+            pc_slot,
+            if made {
+                slot_word(view.as_ref(), constants_marked())
+            } else {
+                0
+            },
+        );
         pc.note_null(
             pc_slot,
             crate::draw::null_reads::why(made, view.is_some(), waits),

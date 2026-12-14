@@ -968,9 +968,11 @@ const MEMORY_READS: [&str; 4] = ["buffer_load", "tbuffer_load", "image_load", "g
 /// How the program `input` gives is written for an AMD card: whether a
 /// pixel program's heap index is the wave's first lane's, not in lane
 /// pairs, whether a compute program writing memory, meeting at a barrier
-/// and reading memory takes every view for writing globally coherent, and
-/// whether blocks that only jump on are left out; none on any other card.
-fn amd_heaps(input: &LowerInput<'_>) -> (bool, bool, bool) {
+/// and reading memory takes every view for writing globally coherent,
+/// whether blocks that only jump on are left out, and whether such a
+/// coherent program under the compatibility layer stores through every
+/// view for writing once; none on any other card.
+fn amd_heaps(input: &LowerInput<'_>) -> (bool, bool, bool, bool) {
     let stage = input.native.stage;
     let first_lane = stage == Stage::Ps
         && !input.modes.lane_pairs
@@ -979,7 +981,10 @@ fn amd_heaps(input: &LowerInput<'_>) -> (bool, bool, bool) {
         && input.host.takes(&input.switches, AmdForms::COHERENT_VIEWS)
         && meets_over_memory(&input.prepared.program);
     let edges = input.host.takes(&input.switches, AmdForms::JOIN_EDGES);
-    (first_lane, coherent, edges)
+    let written = coherent
+        && input.host.layered
+        && input.host.takes(&input.switches, AmdForms::WRITTEN_VIEWS);
+    (first_lane, coherent, edges, written)
 }
 
 /// Whether `ir` writes memory, meets its group at a barrier and reads

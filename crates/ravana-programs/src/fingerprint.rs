@@ -227,6 +227,8 @@ mod tests {
         forced.switches.steps_bounded = false;
         let mut first_lanes = options;
         first_lanes.switches.steps_own_lanes = false;
+        let mut layered = options;
+        layered.host.layered = true;
         let mut nvidia = options;
         nvidia.host.nvidia = true;
         let mut plain_rows = nvidia;
@@ -255,6 +257,7 @@ mod tests {
             ("bounded walks forced opaque", forced),
             ("stepped walks' first lanes", first_lanes),
             ("nvidia", nvidia),
+            ("layered", layered),
             ("rows as named", plain_rows),
         ] {
             assert_ne!(fingerprint_with(&changed, unset), plain, "{label}");

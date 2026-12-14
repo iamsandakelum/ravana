@@ -77,6 +77,7 @@
 
 use super::LowerInput;
 use super::attempt::{Attempt, Form};
+use super::options::AmdForms;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Cast, Predicate};
 use crate::emit::binding::{COPIES_POOL, FIRST_ARRAY, FIRST_STRUCTURE, STEPS_CAPPED};
@@ -84,9 +85,9 @@ use crate::front::ir::{Op, Site};
 use crate::isa::effects::Register;
 use crate::lift::query::{QueryOp, Step};
 use crate::lift::{
-    Commit, Mask, Meaning, Minimum, OPACITY, STEP_CAP, STEP_DONE, STRUCTURE_VIEWS, Walk,
-    back_flags, both_facings, bound_flags, bounded, front_flags, made_flags, pair_view,
-    query_flags, step_flags, vector, view_slot,
+    Commit, Mask, Meaning, Minimum, OPACITY, SKIP_PROCEDURAL_PRIMITIVES, SKIP_TRIANGLES, STEP_CAP,
+    STEP_DONE, STRUCTURE_VIEWS, Walk, back_flags, both_facings, bound_flags, bounded, front_flags,
+    made_flags, pair_view, query_flags, step_flags, vector, view_slot,
 };
 use crate::native::RootKind;
 use crate::trace::Base;
@@ -394,9 +395,18 @@ impl Attempt<'_> {
             .call_operation(self.current, function, operation, arguments)
     }
 
-    /// A query with `flags`, made in the current block.
+    /// A query with `flags`, made in the current block: on an AMD card
+    /// keeping queries to triangles, with procedural primitives skipped
+    /// unless `flags` skip triangles, as the host's structures hold none.
     fn allocate_query(&mut self, flags: u32) -> dxil::Value {
         let (void, int) = (self.out.types.void, self.out.types.int);
+        let flags = if flags & SKIP_TRIANGLES == 0
+            && self.host.takes(&self.switches, AmdForms::TRIANGLE_QUERIES)
+        {
+            flags | SKIP_PROCEDURAL_PRIMITIVES
+        } else {
+            flags
+        };
         let flags = self.int(flags);
         self.ray_operation(Operation::AllocateRayQuery, (void, int), &[int], &[flags])
     }
@@ -502,6 +512,22 @@ impl Attempt<'_> {
         })
     }
 
+    /// `minimum`, a ray's least distance, as +0 where it is negative or
+    /// -0, a NaN left as it is, in the current block.
+    pub(super) fn started(&mut self, minimum: dxil::Value) -> dxil::Value {
+        let int = self.out.types.int;
+        let bits = self
+            .out
+            .module
+            .cast(self.current, Cast::Bitcast, minimum, int);
+        let zero = self.int(0);
+        let signed = self.compare(Predicate::SLt, bits, zero);
+        let ordered = self.compare(Predicate::Ord, minimum, minimum);
+        let negative = self.binary(Binary::And, signed, ordered);
+        let start = self.out.module.f32(0);
+        self.select(negative, start, minimum)
+    }
+
     /// Whether a ray is valid: every input ordered and the least distance
     /// not past the extent, in the current block.
     fn ray_valid(&mut self, ray: &Ray) -> dxil::Value {
@@ -575,6 +601,11 @@ impl Attempt<'_> {
                 let bits = self.query_read(op, register)?;
                 self.float_of(bits)
             }
+        };
+        let minimum = if self.host.takes(&self.switches, AmdForms::RAY_START) {
+            self.started(minimum)
+        } else {
+            minimum
         };
         let mask = match walk.mask {
             Mask::Bits(bits) => self.int(bits),

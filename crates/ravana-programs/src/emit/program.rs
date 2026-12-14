@@ -20,6 +20,7 @@ use crate::dxil::{
     Binary, Block, Bound, Cast, Counter, Entry, GeometryState, MeshOutputs, Metadata, Module, Need,
     Passes, Predicate, Signatures, Type, Usage, Value,
 };
+use crate::hash::FastSet;
 
 /// The address space of the memory a thread group shares.
 const GROUP_SHARED: u32 = 3;
@@ -283,6 +284,11 @@ pub struct Program {
     /// globally coherent, as an AMD card's compute program that writes
     /// memory, meets at a barrier and reads memory takes them.
     pub coherent_views: bool,
+    /// Where every view for writing the lowering takes from the heaps is
+    /// also stored through once, past its last element, as an AMD card's
+    /// coherent compute program under the compatibility layer takes them,
+    /// the handles stored through so far; none where they are not.
+    pub(crate) written: Option<FastSet<Value>>,
     /// The view heap's slot of a view of nothing, which indices past the
     /// heap read; 0 for none.
     null_slot: u32,
@@ -339,6 +345,7 @@ impl Program {
             inexact: BTreeSet::new(),
             heap_first_lane: false,
             coherent_views: false,
+            written: None,
             null_slot,
             user_dwords: 0,
             user_data: None,
@@ -358,13 +365,18 @@ impl Program {
 
     /// The same, in the forms an AMD card's compiler is given: a heap
     /// index from the wave's first lane, every view for writing globally
-    /// coherent, and blocks that only jump on left out as the program is
-    /// written, as `first_lane`, `coherent` and `edges` say.
+    /// coherent, blocks that only jump on left out as the program is
+    /// written, and every view for writing stored through once, as
+    /// `first_lane`, `coherent`, `edges` and `written` say.
     #[must_use]
-    pub fn with_heaps(mut self, (first_lane, coherent, edges): (bool, bool, bool)) -> Self {
+    pub fn with_heaps(
+        mut self,
+        (first_lane, coherent, edges, written): (bool, bool, bool, bool),
+    ) -> Self {
         self.heap_first_lane = first_lane;
         self.coherent_views = coherent;
         self.module.fold_edges = edges;
+        self.written = written.then(FastSet::default);
         self
     }
 

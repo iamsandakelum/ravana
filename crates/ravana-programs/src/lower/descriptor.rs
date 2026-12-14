@@ -7,7 +7,7 @@
 
 use super::attempt::Attempt;
 use super::operand::inline;
-use super::options::HostFacts;
+use super::options::{AmdForms, HostFacts};
 use super::reads::{self, IndexSource, PickedIndex, PickedRead, TableRead, ViewNeed};
 use super::slots::HeapSlot;
 use crate::dxil::op::{Operation, properties};
@@ -574,6 +574,7 @@ impl<'a> Attempt<'a> {
             return Ok(made);
         }
         let slot = self.heap_slot(load, first, Pick::Reported)?;
+        let slot = self.buffer_slot(load, first, slot, need)?;
         let non_uniform = self.per_lane_load(load);
         if let Need::Texture { ordered: true, .. } = need {
             reads::unseen(ORDERED_READ);
@@ -600,9 +601,97 @@ impl<'a> Attempt<'a> {
             bounded: false,
         };
         let handle = self.slot_handle(slot, access, twinned);
+        if self.out.written.is_some() && described[0] & properties::WRITABLE != 0 {
+            self.written_too(handle, need);
+        }
         self.heap_handles.insert(key, handle);
         self.note_read(load, first, ViewNeed::of(need));
         Ok(handle)
+    }
+
+    /// `slot`, the heap slot of the view a descriptor loaded by `load` from
+    /// its dword `first` names, for a buffer access needing `need` through a
+    /// view picked from the heap on an AMD card that keeps such accesses to
+    /// buffer slots: the view of nothing where the host's stride table
+    /// gives the slot 0, as for a texture, a sampler or an empty slot, made
+    /// in the current block. Constant buffers' slots have a word of their
+    /// own there. A view a table holds, which the table's entry declares a
+    /// buffer, any other access, card or heap without a slot of nothing
+    /// keeps `slot`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Attempt::heap_index`].
+    fn buffer_slot(
+        &mut self,
+        load: Site,
+        first: u32,
+        slot: HeapSlot,
+        need: Need,
+    ) -> Result<HeapSlot, &'static str> {
+        let buffer = matches!(
+            need,
+            Need::Raw { .. }
+                | Need::Typed { .. }
+                | Need::TypedWord { .. }
+                | Need::Structured { .. }
+        );
+        let null_slot = self.host.null_slot;
+        if !buffer
+            || null_slot == 0
+            || !self.host.takes(&self.switches, AmdForms::BUFFER_SLOTS)
+            || !self.heap_loaded(load)
+        {
+            return Ok(slot);
+        }
+        let word = self.view_word(load, first)?;
+        let zero = self.int(0);
+        let empty = self.compare(Predicate::Eq, word, zero);
+        let nothing = self.int(null_slot);
+        Ok(HeapSlot {
+            index: self.select(empty, nothing, slot.index),
+            early: None,
+            bounded: slot.bounded,
+        })
+    }
+
+    /// Stores through `handle`, a heap handle of a view for writing taken
+    /// for an access needing `need`, past the view's last element, where
+    /// the card drops the store, once a handle, in the current block: the
+    /// D3D12-to-Vulkan layer's translator then counts the view as written,
+    /// as it is, rather than as one the program only reads. Textures are
+    /// left as they are.
+    fn written_too(&mut self, handle: dxil::Value, need: Need) {
+        if !self
+            .out
+            .written
+            .as_mut()
+            .is_some_and(|written| written.insert(handle))
+        {
+            return;
+        }
+        let past = self.int(u32::MAX);
+        let zero = self.int(0);
+        match need {
+            Need::Raw { unordered: true } => {
+                let undefined = self.out.module.undef(self.out.types.int);
+                let byte = self.int(!3);
+                self.store_raw(handle, [byte, undefined], &[zero]);
+            }
+            Need::Structured {
+                unordered: true, ..
+            } => self.store_raw(handle, [past, zero], &[zero]),
+            Need::Typed { unordered: true } => {
+                let float = self.out.types.float;
+                let nought = self.out.module.f32(0);
+                self.store_typed(handle, past, &[nought; 4], float);
+            }
+            Need::TypedWord { unordered: true } => {
+                let int = self.out.types.int;
+                self.store_typed(handle, past, &[zero; 4], int);
+            }
+            _ => {}
+        }
     }
 
     /// A handle of its own for the size of the buffer whose descriptor a

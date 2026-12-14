@@ -79,12 +79,18 @@ use std::process::ExitCode;
 /// `--reports` besides, they report the views they pick past its title
 /// slots as a game run's do with `RAVANA_PAST_READS=1`, and with
 /// `--events` their events as with `RAVANA_SHADER_EVENTS=1`; with `--rdna`
-/// anywhere, they are told of an RDNA card.
+/// anywhere, they are told of an RDNA card, and with `--layer` that the
+/// card runs under the compatibility layer that runs Windows programs on
+/// Linux.
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--rdna") {
         args.retain(|arg| arg != "--rdna");
         lowering::tell_rdna();
+    }
+    if args.iter().any(|arg| arg == "--layer") {
+        args.retain(|arg| arg != "--layer");
+        lowering::tell_layer();
     }
     if args.iter().any(|arg| arg == "--capped") {
         let reports = args.iter().any(|arg| arg == "--reports");

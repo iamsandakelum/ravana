@@ -105,6 +105,11 @@ pub struct HostFacts {
     /// [`LowerSwitches::user_zero`] keeps them
     /// ([`crate::emit::binding::HostWord::Zero`]).
     pub nvidia: bool,
+    /// Whether the host runs under the compatibility layer that runs
+    /// Windows programs on Linux, its programs given to the card's Vulkan
+    /// driver by the D3D12-to-Vulkan layer's translator, which an AMD card's
+    /// forms [`AmdForms::WRITTEN_VIEWS`] answers.
+    pub layered: bool,
     /// Whether a program reports its events at its place in the raw view
     /// at [`crate::emit::binding::events_slot`] of the null slot: each lane
     /// cut off at a loop's limit, each meeting of a console wave's halves
@@ -179,8 +184,30 @@ impl AmdForms {
     /// lane numbers those within the half, and the lanes it reads its
     /// half's, as the driver may run such programs in waves of 64.
     pub const HALF_WAVES: Self = Self(64);
+    /// Under the compatibility layer, every view for writing a compute
+    /// program [`Self::COHERENT_VIEWS`] takes from the heaps is stored
+    /// through once, past its last element, where the card drops the
+    /// store: the D3D12-to-Vulkan layer's translator marks a view the
+    /// program only reads as never written, and AMD's open-source driver
+    /// then kept such a view's loads in a compute unit's cache across the
+    /// group's barrier, missing what the group's waves on the other compute
+    /// unit wrote.
+    pub const WRITTEN_VIEWS: Self = Self(128);
+    /// A buffer access through a view picked from the heap reads the view
+    /// of nothing where the host's stride table says the slot holds no
+    /// buffer view and no constant buffer: AMD's cards can fault reading a
+    /// texture's descriptor as a buffer's.
+    pub const BUFFER_SLOTS: Self = Self(256);
+    /// A ray query's least distance below 0, or -0, is +0, a NaN left to
+    /// make the ray invalid: a negative start is undefined in Direct3D 12,
+    /// and AMD's walk of the structures is given none.
+    pub const RAY_START: Self = Self(512);
+    /// Every ray query skips procedural primitives, which the host's
+    /// structures never hold, unless it skips triangles: the driver's walk
+    /// then tests triangles alone.
+    pub const TRIANGLE_QUERIES: Self = Self(1024);
     /// Every form.
-    pub const ALL: Self = Self(127);
+    pub const ALL: Self = Self(2047);
 
     /// Whether every form of `forms` is kept.
     pub const fn keeps(self, forms: Self) -> bool {

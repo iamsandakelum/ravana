@@ -18,9 +18,9 @@ use crate::descriptor::copy::{many, poured};
 use crate::descriptor::fit::fit as texture_fit;
 use crate::descriptor::heap::{DescriptorHeap, create, follow, follow_range, gpu_table, heap_of};
 use crate::descriptor::pc::{
-    BufferView, Held, SHADER_READ, TESTED, UNORDERED_ACCESS, constant_view, fallback_heaps,
-    heaps_for, make_slot_at, placed_in_copy, readable, rebuild_slot, stride_word, view_address,
-    view_format, view_sizing,
+    BufferView, CONSTANT_MARK, Held, SHADER_READ, TESTED, UNORDERED_ACCESS, constant_view,
+    fallback_heaps, heaps_for, make_slot_at, placed_in_copy, readable, rebuild_slot, slot_word,
+    stride_word, view_address, view_format, view_sizing,
 };
 use crate::descriptor::record::{
     self, DEPTH_TAG, Named, TARGET_TAG, VIEW_TAG, size_code, size_of_code,
@@ -1493,6 +1493,25 @@ fn stride_words() {
         view,
     };
     assert_eq!(stride_word(Some(&placed)), 8 | 1 << 31);
+}
+
+/// A constant buffer's slot is marked where constant buffers are marked,
+/// with no stride and no integer format, and 0 where they are not; any
+/// other view's word is its stride word either way.
+#[test]
+fn constant_slots_are_marked() {
+    let constant = TitleView::Constant {
+        address: 0x1000,
+        size: 256,
+    };
+    assert_eq!(slot_word(Some(&constant), true), CONSTANT_MARK);
+    assert_eq!(slot_word(Some(&constant), false), 0);
+    assert_eq!(CONSTANT_MARK & (((1 << 30) - 1) | (1 << 31)), 0);
+    let typed = buffer_of([12, 1, 0x1688, 0, 0, 0, 4, 0, 0, 0]);
+    assert_eq!(slot_word(Some(&typed), true), stride_word(Some(&typed)));
+    let texture = buffer_of([28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(slot_word(Some(&texture), true), 0);
+    assert_eq!(slot_word(None, true), 0);
 }
 
 /// Words of a placed raw view of 16 dwords at `address`, and of the
