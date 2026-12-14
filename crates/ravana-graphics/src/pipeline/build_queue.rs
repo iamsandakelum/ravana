@@ -58,7 +58,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use ravana_core::switches::{Flag, Number, Rule, Text};
+use ravana_core::switches::{Flag, Number, Rule};
+use ravana_sys::memory::{Tier, Tiered};
 
 use super::host_build::{self, HostPipeline};
 use super::record::{EARLY, MAKING, NOT_QUEUED, REQUESTED, Record};
@@ -70,9 +71,6 @@ static WORKERS: Number = Number::new("RAVANA_PIPELINE_WORKERS");
 /// Logs every pipeline built while the game runs, a line each:
 /// `RAVANA_LOG_PIPELINES=1`.
 static LOG_PIPELINES: Flag = Flag::new("RAVANA_LOG_PIPELINES", Rule::OnlyIfOne);
-
-/// `1` or `0` force the rules of a PC with little memory on or off.
-static LIMITED: Text = Text::new("RAVANA_RESIDENCY_LIMITED");
 
 /// General workers at the lowest priority unless `0`.
 static LOWEST: Flag = Flag::new("RAVANA_PIPELINE_LOWEST", Rule::OnUnlessZero);
@@ -119,9 +117,6 @@ const PIPELINE_WAIT_DEFAULT: i64 = 500;
 /// The longest waits hold a frame: none waits past it, under the title's
 /// own 30-second watchdog.
 const MOST_HELD: Duration = Duration::from_secs(20);
-
-/// The memory at or under which a PC has little of it.
-const LIMITED_RAM: u64 = 32 << 30;
 
 /// The workers that take screen passes only.
 const SCREEN_WORKERS: usize = 2;
@@ -527,17 +522,14 @@ impl Queue {
 }
 
 /// The general workers for `logical` processors: `asked` clamped to 1 to
-/// 64 when given; else three quarters of them, 2 to 8, on a PC with
-/// `limited` memory, two thirds of them, 2 to 16, on others.
-pub fn general_workers(logical: usize, asked: Option<i64>, limited: bool) -> usize {
+/// 64 when given; else the share the PC's memory `tier` gives, three
+/// quarters of them, 2 to 4, with 16 GiB of memory or less, 2 to 8 with
+/// 32 GiB or less, two thirds of them, 2 to 16, with more.
+pub fn general_workers(logical: usize, asked: Option<i64>, tier: Tier) -> usize {
     if let Some(asked) = asked {
         return usize::try_from(asked.clamp(1, 64)).unwrap_or(1);
     }
-    if limited {
-        (logical * 3 / 4).clamp(2, 8)
-    } else {
-        (logical * 2 / 3).clamp(2, 16)
-    }
+    Tiered::of(tier).workers.of(logical)
 }
 
 /// `count` workers held to `AMD_MOST`, eight, where `amd`.
@@ -567,16 +559,6 @@ pub fn slow_limit(logical: usize, throttled: bool) -> usize {
     }
 }
 
-/// Whether the PC has little memory: as `RAVANA_RESIDENCY_LIMITED` forces
-/// it, else 32 GiB or less.
-fn limited() -> bool {
-    match LIMITED.get() {
-        Some("1") => true,
-        Some("0") => false,
-        _ => ravana_sys::memory::status().is_ok_and(|status| status.total_physical <= LIMITED_RAM),
-    }
-}
-
 /// Whether screen passes have their own list, workers and wait.
 pub fn screen_waits() -> bool {
     SCREEN_WAIT_MS.or(SCREEN_WAIT_DEFAULT) != 0
@@ -591,7 +573,7 @@ fn workers() -> usize {
     *STARTED.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(1, usize::from);
         let amd = amd_bound();
-        let general = amd_held(general_workers(logical, WORKERS.get(), limited()), amd);
+        let general = amd_held(general_workers(logical, WORKERS.get(), ravana_sys::memory::tier()), amd);
         let slow = slow_limit(logical, SLOW.on());
         let level = if LOWEST.on() { -2 } else { -1 };
         let screens = if screen_waits() { SCREEN_WORKERS } else { 0 };
@@ -755,10 +737,16 @@ fn add_burst() -> bool {
 }
 
 /// Workers a hold of the title adds to `general` ones on `logical`
-/// processors: as many as bring them to three quarters of the processors,
-/// none where the general workers are as many already.
-pub const fn hold_workers_wanted(logical: usize, general: usize) -> usize {
-    (logical * 3 / 4).saturating_sub(general)
+/// processors on a PC of the memory `tier`: as many as bring them to three
+/// quarters of the processors, six at most with 16 GiB of memory or less,
+/// as each cold compile takes the driver's memory; none where the general
+/// workers are as many already.
+pub fn hold_workers_wanted(logical: usize, general: usize, tier: Tier) -> usize {
+    let total = logical * 3 / 4;
+    Tiered::of(tier)
+        .hold_most
+        .map_or(total, |most| total.min(most))
+        .saturating_sub(general)
 }
 
 /// The most slow records the workers added for a hold make at once on
@@ -770,7 +758,7 @@ pub fn hold_slow_limit(logical: usize, base: usize) -> usize {
 
 /// Whether the title is held for pipelines now: a hold until built going
 /// on, or a first start's frames held.
-fn title_held() -> bool {
+pub(super) fn title_held() -> bool {
     HOLDS.load(Ordering::Acquire) > 0 || crate::output::hold::holding()
 }
 
@@ -785,7 +773,7 @@ fn raise_for_hold() {
     }
     let logical = std::thread::available_parallelism().map_or(1, usize::from);
     let general = GENERAL.load(Ordering::Acquire);
-    let wanted = hold_workers_wanted(logical, general);
+    let wanted = hold_workers_wanted(logical, general, ravana_sys::memory::tier());
     let wanted = if amd_bound() {
         wanted.min(AMD_MOST.saturating_sub(general))
     } else {
@@ -1360,9 +1348,9 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        Held, Kind, MOST_HELD, Queue, Spent, amd_held, burst_wanted, general_workers, hold_left,
-        hold_slow_limit, hold_with, hold_workers_wanted, per_frame, reserve, serve_hold, settle,
-        slow_limit, within,
+        Held, Kind, MOST_HELD, Queue, Spent, Tier, amd_held, burst_wanted, general_workers,
+        hold_left, hold_slow_limit, hold_with, hold_workers_wanted, per_frame, reserve, serve_hold,
+        settle, slow_limit, within,
     };
     use crate::list::object::{List, make_list};
     use crate::list::state::{draw, set_pipeline};
@@ -1457,19 +1445,23 @@ mod tests {
     /// Spec 09 case 6: worker counts; an AMD card's held to eight.
     #[test]
     fn counts_workers() {
-        assert_eq!(general_workers(1, None, false), 2);
-        assert_eq!(general_workers(24, None, false), 16);
-        assert_eq!(general_workers(64, None, false), 16);
-        assert_eq!(general_workers(8, Some(0), false), 1);
-        assert_eq!(general_workers(8, Some(20), false), 20);
-        assert_eq!(general_workers(8, None, true), 6);
-        assert_eq!(general_workers(16, None, true), 8);
-        assert_eq!(general_workers(24, None, true), 8);
-        assert_eq!(general_workers(8, Some(12), true), 12);
-        assert_eq!(general_workers(32, None, true), 8);
-        assert_eq!(amd_held(general_workers(24, None, false), true), 8);
-        assert_eq!(amd_held(general_workers(24, None, false), false), 16);
-        assert_eq!(amd_held(general_workers(8, None, false), true), 5);
+        let (large, limited) = (Tier::Large, Tier::Limited);
+        assert_eq!(general_workers(1, None, large), 2);
+        assert_eq!(general_workers(24, None, large), 16);
+        assert_eq!(general_workers(64, None, large), 16);
+        assert_eq!(general_workers(8, Some(0), large), 1);
+        assert_eq!(general_workers(8, Some(20), large), 20);
+        assert_eq!(general_workers(8, None, limited), 6);
+        assert_eq!(general_workers(16, None, limited), 8);
+        assert_eq!(general_workers(24, None, limited), 8);
+        assert_eq!(general_workers(8, Some(12), limited), 12);
+        assert_eq!(general_workers(32, None, limited), 8);
+        assert_eq!(general_workers(32, None, Tier::Small), 4);
+        assert_eq!(general_workers(8, None, Tier::Small), 4);
+        assert_eq!(general_workers(4, None, Tier::Small), 3);
+        assert_eq!(amd_held(general_workers(24, None, large), true), 8);
+        assert_eq!(amd_held(general_workers(24, None, large), false), 16);
+        assert_eq!(amd_held(general_workers(8, None, large), true), 5);
         assert_eq!(slow_limit(32, true), 4);
         assert_eq!(slow_limit(2, true), 1);
         assert_eq!(slow_limit(2, false), usize::MAX);
@@ -1481,10 +1473,15 @@ mod tests {
     /// a quarter of the processors are, never fewer than the general rule.
     #[test]
     fn counts_workers_added_for_a_hold() {
-        assert_eq!(hold_workers_wanted(32, 8), 16);
-        assert_eq!(hold_workers_wanted(16, 8), 4);
-        assert_eq!(hold_workers_wanted(8, 6), 0);
-        assert_eq!(hold_workers_wanted(4, 20), 0);
+        let (large, limited, small) = (Tier::Large, Tier::Limited, Tier::Small);
+        assert_eq!(hold_workers_wanted(32, 8, large), 16);
+        assert_eq!(hold_workers_wanted(32, 8, limited), 16);
+        assert_eq!(hold_workers_wanted(16, 8, limited), 4);
+        assert_eq!(hold_workers_wanted(8, 6, limited), 0);
+        assert_eq!(hold_workers_wanted(4, 20, large), 0);
+        assert_eq!(hold_workers_wanted(32, 4, small), 2);
+        assert_eq!(hold_workers_wanted(8, 4, small), 2);
+        assert_eq!(hold_workers_wanted(4, 3, small), 0);
         assert_eq!(hold_slow_limit(32, slow_limit(32, true)), 8);
         assert_eq!(hold_slow_limit(8, 4), 4);
         assert_eq!(hold_slow_limit(32, usize::MAX), usize::MAX);

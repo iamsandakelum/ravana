@@ -99,7 +99,7 @@ pub use figures::{line_second, lists_second, memory_told, second};
 pub(crate) use sheets::Output;
 pub(crate) use shown::{Recorded, Shown};
 pub use told::{
-    Pad, ages_second, allotments_second, asked_second, audio_second, barrier_gpu_second,
+    Pad, RamTold, ages_second, allotments_second, asked_second, audio_second, barrier_gpu_second,
     barriers_second, checks_second, clamps_kept, closes_second, console_second, detail_second,
     drops_second, fed_second, gaps_second, heaps_second, holds_second, landings_second,
     made_second, moves_second, pacing_second, pad_told, passes_second, pool_told, promised_second,

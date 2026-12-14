@@ -317,6 +317,19 @@ pub fn unimplemented(function: usize, name: &[u8]) -> bool {
         && stub_shape(&code, function, name, text_is)
 }
 
+/// Whether the function `name` that the module holding this code imports
+/// by name is bound to a stub of the compatibility layer's that ends the
+/// process when called; none where the module imports no function of that
+/// name.
+pub(crate) fn own_import_unimplemented(name: &[u8]) -> Option<bool> {
+    let (_, module) = crate::process::module_at(own_import_unimplemented as *const () as usize)?;
+    Image::of(module)?
+        .imports()
+        .into_iter()
+        .find(|(_, imported, _)| imported == name)
+        .map(|(_, _, address)| unimplemented(address, name))
+}
+
 /// The functions the module at `module` imports that are bound to stubs
 /// of the compatibility layer's that end the process when called, each as
 /// `library!function`; none on Windows.

@@ -4346,8 +4346,9 @@ impl Default for Spent {
 /// The bytes uploads may stage in a window, spec 07 3.13's texture budget:
 /// `RAVANA_UPLOAD_STAGE_MB` when set; else by the card's `line`, 96 MiB
 /// up to 6 GiB, 384 MiB from 20 GiB, 256 MiB over 12 GiB, and 192 MiB
-/// otherwise or with none known; at most 128 MiB with limited host RAM.
-pub fn stage_bytes(line: u64, limited: bool) -> u64 {
+/// otherwise or with none known; at most what the PC's memory `tier`
+/// allows, 128 MiB with limited host RAM.
+pub fn stage_bytes(line: u64, tier: ravana_sys::memory::Tier) -> u64 {
     if let Some(mib) = STAGE_MB.get() {
         return u64::try_from(mib.max(1)).unwrap_or(1) << 20;
     }
@@ -4358,8 +4359,8 @@ pub fn stage_bytes(line: u64, limited: bool) -> u64 {
         line if line > 12 << 30 => 256,
         _ => 192,
     };
-    let mib = if limited { mib.min(128) } else { mib };
-    mib << 20
+    let most = ravana_sys::memory::Tiered::of(tier).stage_most_mib;
+    most.map_or(mib, |most| mib.min(most)) << 20
 }
 
 /// Whether the bytes uploads may stage in a window are set by hand.
@@ -4370,7 +4371,7 @@ pub fn window_set() -> bool {
 /// The bytes uploads may stage in a window now, by the card's line and
 /// the PC's memory.
 pub fn window_bytes() -> u64 {
-    stage_bytes(super::room::accounts()[0].1, super::room::limited_ram())
+    stage_bytes(super::room::accounts()[0].1, ravana_sys::memory::tier())
 }
 
 /// The bytes and microseconds uploads may stage in a window.

@@ -498,8 +498,9 @@ pub fn detail_second(quarters: u32, earned: u64) {
 
 /// Ravana's own holders of the PC's memory, in mebibytes, as the line on
 /// the process's private memory tells them every ten seconds: its heap's
-/// blocks alive and the streamed arena handed out.
-static RAM: Whole<2> = Whole::new();
+/// blocks alive, the streamed arena handed out, and the rest of
+/// [`RamTold`] in its order.
+static RAM: Whole<7> = Whole::new();
 
 /// The streamed memory's pool in mebibytes: the game's own budget and the
 /// budget it was given, set once before the game hands anything out.
@@ -566,11 +567,39 @@ fn one(flag: bool) -> f64 {
     f64::from(u8::from(flag))
 }
 
-/// Takes the bytes of Ravana's heap's blocks `alive` and of the streamed
-/// arena handed out, `arena`, as the line on the process's private memory
-/// tells them.
-pub fn ram_told(alive: u64, arena: u64) {
-    RAM.write(&[mib(alive), mib(arena)]);
+/// Ravana's own holders of the PC's memory as the line on the process's
+/// private memory tells them, in bytes; what lies in the working set is 0
+/// where it was not looked at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RamTold {
+    /// Its heap's blocks alive.
+    pub alive: u64,
+    /// The streamed arena handed out.
+    pub arena: u64,
+    /// What its heap holds committed.
+    pub committed: u64,
+    /// The process's working set.
+    pub resident: u64,
+    /// What of its heap lies in the working set.
+    pub resident_heap: u64,
+    /// What of its kept heaps of the PC's memory does.
+    pub resident_pc: u64,
+    /// What of the streamed arena does.
+    pub resident_arena: u64,
+}
+
+/// Takes Ravana's own holders of the PC's memory, `told`, as the line on
+/// the process's private memory tells them.
+pub fn ram_told(told: RamTold) {
+    RAM.write(&[
+        mib(told.alive),
+        mib(told.arena),
+        mib(told.committed),
+        mib(told.resident),
+        mib(told.resident_heap),
+        mib(told.resident_pc),
+        mib(told.resident_arena),
+    ]);
 }
 
 /// Takes the streamed memory's pool: the game's `own` budget and the
@@ -638,6 +667,16 @@ pub(super) struct Ram {
     pub arena: f64,
     /// The shader containers and translations its heap holds.
     pub shaders: f64,
+    /// What its heap holds committed; 0 where unknown.
+    pub committed: f64,
+    /// The process's working set; 0 where it was not looked at.
+    pub resident: f64,
+    /// What of its heap lies in the working set.
+    pub resident_heap: f64,
+    /// What of its kept heaps of the PC's memory does.
+    pub resident_pc: f64,
+    /// What of the streamed arena does.
+    pub resident_arena: f64,
 }
 
 /// The streamed memory's pool, in mebibytes.
@@ -661,11 +700,26 @@ pub(super) struct Allotments {
 /// Ravana's own holders as last told, with the shader table's holding now.
 fn read_ram() -> Option<Ram> {
     let kept = crate::pipeline::kept();
-    RAM.read().map(|[alive, arena]| Ram {
-        alive,
-        arena,
-        shaders: mib(kept.container_bytes.saturating_add(kept.translation_bytes)),
-    })
+    RAM.read().map(
+        |[
+            alive,
+            arena,
+            committed,
+            resident,
+            resident_heap,
+            resident_pc,
+            resident_arena,
+        ]| Ram {
+            alive,
+            arena,
+            shaders: mib(kept.container_bytes.saturating_add(kept.translation_bytes)),
+            committed,
+            resident,
+            resident_heap,
+            resident_pc,
+            resident_arena,
+        },
+    )
 }
 
 /// The questions asked ahead of submissions, a frame.

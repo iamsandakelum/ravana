@@ -1508,15 +1508,18 @@ fn the_upload_pool_keeps_its_floor() {
 #[test]
 fn staging_budget() {
     use crate::resource::copies::{Spent, stage_bytes};
+    use ravana_sys::memory::Tier;
     let gib = 1_u64 << 30;
     let mib = 1_u64 << 20;
-    assert_eq!(stage_bytes(0, false), 192 * mib);
-    assert_eq!(stage_bytes(6 * gib, false), 96 * mib);
-    assert_eq!(stage_bytes(8 * gib, false), 192 * mib);
-    assert_eq!(stage_bytes(13 * gib, false), 256 * mib);
-    assert_eq!(stage_bytes(20 * gib, false), 384 * mib);
-    assert_eq!(stage_bytes(8 * gib, true), 128 * mib);
-    assert_eq!(stage_bytes(4 * gib, true), 96 * mib);
+    let (large, limited) = (Tier::Large, Tier::Limited);
+    assert_eq!(stage_bytes(0, large), 192 * mib);
+    assert_eq!(stage_bytes(6 * gib, large), 96 * mib);
+    assert_eq!(stage_bytes(8 * gib, large), 192 * mib);
+    assert_eq!(stage_bytes(13 * gib, large), 256 * mib);
+    assert_eq!(stage_bytes(20 * gib, large), 384 * mib);
+    assert_eq!(stage_bytes(8 * gib, limited), 128 * mib);
+    assert_eq!(stage_bytes(4 * gib, limited), 96 * mib);
+    assert_eq!(stage_bytes(8 * gib, Tier::Small), 128 * mib);
     let budget = (100, 1_000);
     let mut spent = Spent::new();
     assert!(spent.allows(1, 0, budget));

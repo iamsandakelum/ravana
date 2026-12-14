@@ -7,6 +7,7 @@ mod places;
 
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -17,9 +18,12 @@ use windows::Win32::System::Memory::{
     MEM_UNMAP_WITH_TRANSIENT_BOOST, MEMORY_BASIC_INFORMATION, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
     UnmapViewOfFile2, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualAlloc2,
-    VirtualFree, VirtualProtect, VirtualQuery,
+    VirtualFree, VirtualProtect, VirtualQuery, VirtualUnlock,
 };
-use windows::Win32::System::ProcessStatus::GetMappedFileNameW;
+use windows::Win32::System::ProcessStatus::{
+    GetMappedFileNameW, K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_BLOCK,
+    PSAPI_WORKING_SET_EX_INFORMATION,
+};
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::GetCurrentProcess;
 
@@ -54,6 +58,16 @@ const MEM_IMAGE_KIND: u32 = 0x100_0000;
 
 /// `VirtualAlloc2`'s flag that takes the highest suitable address.
 const MEM_TOP_DOWN: u32 = 0x10_0000;
+
+/// The most pages one ask of Windows whether they lie in the working set
+/// looks at.
+const RESIDENT_BATCH: usize = 4096;
+
+/// `QueryWorkingSetEx`'s bit of a page that lies in the working set.
+const WORKING_SET_VALID: usize = 1;
+
+/// The bytes one step of taking pages out of the working set takes.
+const LEAVE_STEP: usize = 64 << 20;
 
 /// Where an allocation may be placed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -831,9 +845,78 @@ pub fn holders(lowest: usize, highest: usize) -> Vec<(String, usize)> {
     held
 }
 
+/// Whether each page holding one of `addresses` lies in this process's
+/// working set, asked of Windows 4,096 pages at a time, so no ask holds
+/// the working set up for long; the pages of a batch Windows refuses
+/// count as out of it. Each page is looked at alone, never the
+/// whole working set. None where it cannot be asked: under the
+/// compatibility layer where the layer leaves the query unimplemented.
+pub fn resident(addresses: &[usize]) -> Option<Vec<bool>> {
+    if !crate::layer::callable("K32QueryWorkingSetEx") {
+        return None;
+    }
+    let process = unsafe { GetCurrentProcess() };
+    let mut entries =
+        vec![PSAPI_WORKING_SET_EX_INFORMATION::default(); RESIDENT_BATCH.min(addresses.len())];
+    let mut found = Vec::with_capacity(addresses.len());
+    for batch in addresses.chunks(RESIDENT_BATCH) {
+        let entries = &mut entries[..batch.len()];
+        for (entry, &address) in entries.iter_mut().zip(batch) {
+            entry.VirtualAddress = std::ptr::with_exposed_provenance_mut(address);
+            entry.VirtualAttributes = PSAPI_WORKING_SET_EX_BLOCK::default();
+        }
+        let bytes = u32::try_from(size_of_val(entries)).unwrap_or(u32::MAX);
+        let asked = unsafe { K32QueryWorkingSetEx(process, entries.as_mut_ptr().cast(), bytes) };
+        found.extend(entries.iter().map(|entry| {
+            asked.as_bool() && unsafe { entry.VirtualAttributes.Flags } & WORKING_SET_VALID != 0
+        }));
+    }
+    Some(found)
+}
+
+/// Takes the pages of `[address, address + size)` out of this process's
+/// working set, 64 MiB at a time with `pause` between steps,
+/// so no step holds the working set long: pages not locked leave it as
+/// `VirtualUnlock` is asked to unlock them, the clean pages of a file going
+/// to the standby list, from which a touch takes them back with no read.
+/// Whether it was done: not under the compatibility layer, whose Linux
+/// keeps a process's pages by rules of its own and whose `VirtualUnlock`
+/// takes none out.
+pub fn leave_working_set(address: usize, size: usize, pause: Duration) -> bool {
+    if crate::layer::layered() || !crate::layer::callable("VirtualUnlock") {
+        return false;
+    }
+    let end = address.saturating_add(size);
+    for step in (address..end).step_by(LEAVE_STEP) {
+        let bytes = LEAVE_STEP.min(end - step);
+        let _ = unsafe { VirtualUnlock(std::ptr::with_exposed_provenance(step), bytes) };
+        if !pause.is_zero() && step + bytes < end {
+            std::thread::sleep(pause);
+        }
+    }
+    true
+}
+
 /// The file name, without its folders, of what is mapped at `address` in
-/// this process; none where no file backs it.
+/// this process; none where no file backs it, as for a section of the
+/// pagefile, or where the name cannot be asked, under the compatibility
+/// layer where the layer leaves the query unimplemented.
+pub fn mapped_file_name(address: usize) -> Option<String> {
+    mapped_name(address)
+}
+
+/// Whether the names of mapped files can be asked: not under the
+/// compatibility layer where the layer leaves the query unimplemented.
+pub(crate) fn mapped_names_known() -> bool {
+    crate::layer::callable("GetMappedFileNameW")
+}
+
+/// The file name, without its folders, of what is mapped at `address` in
+/// this process; none where no file backs it or the name cannot be asked.
 fn mapped_name(address: usize) -> Option<String> {
+    if !mapped_names_known() {
+        return None;
+    }
     let mut buffer = [0_u16; 520];
     let process = unsafe { GetCurrentProcess() };
     let length = unsafe { GetMappedFileNameW(process, address as *const c_void, &mut buffer) };
@@ -883,7 +966,7 @@ pub fn protection(flags: u32) -> PAGE_PROTECTION_FLAGS {
 mod tests {
     use super::{
         MEM_FREE_STATE, Placement, WRITE_WATCH, allocate, coalesce_placeholders, free, hold_free,
-        holders, is_placeholder, map_view, protect, query, readable, reserve_placeholder,
+        holders, is_placeholder, map_view, protect, query, readable, reserve_placeholder, resident,
         split_placeholder, unmap_view, writable, written_pages,
     };
     use crate::section::Section;
@@ -991,6 +1074,30 @@ mod tests {
         let address = allocate(None, 0x2_0000, MEM_COMMIT_RESERVE, 0x04, placement).unwrap();
         assert!(address < 1 << 32 && address.is_multiple_of(2 << 20));
         unsafe { free(address, 0, 0x8000) }.unwrap();
+    }
+
+    /// Pages written lie in the working set and pages committed but never
+    /// touched do not, more pages than one ask of Windows takes included.
+    #[test]
+    fn tells_resident_pages() {
+        let pages = 5000;
+        let size = pages * 4096;
+        let touched = allocate(None, size, MEM_COMMIT_RESERVE, 0x04, Placement::ANYWHERE).unwrap();
+        assert!(crate::safe::write(touched, &vec![1; size]));
+        let untouched =
+            allocate(None, size, MEM_COMMIT_RESERVE, 0x04, Placement::ANYWHERE).unwrap();
+        let each = |base: usize| {
+            (0..pages)
+                .map(|page| base + page * 4096)
+                .collect::<Vec<_>>()
+        };
+        let found = resident(&each(touched)).unwrap();
+        assert_eq!(found.len(), pages);
+        assert!(found.iter().filter(|&&held| held).count() > pages * 9 / 10);
+        assert!(!resident(&each(untouched)).unwrap().contains(&true));
+        assert_eq!(resident(&[]), Some(Vec::new()));
+        unsafe { free(touched, 0, RELEASE) }.unwrap();
+        unsafe { free(untouched, 0, RELEASE) }.unwrap();
     }
 
     /// An allocation honours its placement below 4 GiB, and queries see it.

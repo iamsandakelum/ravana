@@ -165,17 +165,11 @@ pub const fn fits(address: u64, length: u64) -> bool {
     length > 0 && length <= MOST && address.is_multiple_of(4)
 }
 
-/// The pool's bytes: `RAVANA_EXACT_POOL_MB` MiB when set, else 256 MiB
-/// with limited host RAM and 320 MiB without.
+/// The pool's bytes: `RAVANA_EXACT_POOL_MB` MiB when set, else the PC's
+/// memory tier's, 256 MiB with limited host RAM and 320 MiB without.
 fn limit() -> u64 {
     POOL_MB.get().map_or_else(
-        || {
-            if crate::resource::room::limited_ram() {
-                256 << 20
-            } else {
-                320 << 20
-            }
-        },
+        || ravana_sys::memory::tiered().exact_pool_mib << 20,
         |mib| u64::try_from(mib).unwrap_or(0) << 20,
     )
 }
