@@ -575,6 +575,22 @@ pub struct HostList {
     /// The constants its binds read in place in the fed heap, and their
     /// bytes at its submission, with `RAVANA_RACED_CONSTANTS=1`.
     pub raced: crate::list::raced::Held,
+    /// What it notes for the textures the game reads on the processor,
+    /// `RAVANA_READBACKS_WHOLE`.
+    textures_read: TexturesRead,
+}
+
+/// What a list notes for the textures the game reads on the processor that
+/// are copied back behind its submission, `RAVANA_READBACKS_WHOLE`.
+#[derive(Debug, Default)]
+struct TexturesRead {
+    /// For a part of a game submission cut at its waits, the textures read
+    /// back its parts hold for the last, and whether its run is the last;
+    /// none for a submission taken whole.
+    held: Option<(Arc<crate::resource::read_backs::Held>, bool)>,
+    /// The copies laid out by the title's barriers and read back that calls
+    /// of the title's in it write, each once.
+    title_wrote: Vec<Arc<PcTexture>>,
 }
 
 /// A placed copy a list filled from its writer by alias copies
@@ -928,6 +944,7 @@ impl HostList {
             structures: crate::structures::book::Pending::default(),
             structure_work: (0, false),
             raced: crate::list::raced::Held::default(),
+            textures_read: TexturesRead::default(),
         })
     }
 
@@ -1028,6 +1045,9 @@ impl HostList {
         crate::output::capture::at::seen(copy);
         if wanted & crate::resource::read_backs::WRITE_STATES != 0 {
             self.wrote(copy);
+            if copy.by_title() {
+                self.title_writes_read_back(copy);
+            }
         }
         if copy.by_title() {
             return;
@@ -1751,6 +1771,45 @@ impl HostList {
     /// The copies this list moves.
     pub fn noted(&self) -> &[Noted] {
         &self.states
+    }
+
+    /// Notes that a call of the title's in it writes `copy`, one the
+    /// title's barriers keep, where the game reads it on the processor and
+    /// `RAVANA_READBACKS_WHOLE` is on: its read-back is copied behind the
+    /// list's submission as for a copy the list moves into a state that
+    /// writes it.
+    fn title_writes_read_back(&mut self, copy: &Arc<PcTexture>) {
+        let wrote = &mut self.textures_read.title_wrote;
+        if !copy.is_read_back()
+            || !crate::resource::read_backs::whole()
+            || wrote.iter().any(|known| Arc::ptr_eq(known, copy))
+        {
+            return;
+        }
+        wrote.push(Arc::clone(copy));
+    }
+
+    /// The copies laid out by the title's barriers and read back on the
+    /// processor that calls of the title's in it write.
+    pub fn title_wrote(&self) -> &[Arc<PcTexture>] {
+        &self.textures_read.title_wrote
+    }
+
+    /// Notes it as a part of a game submission cut at its waits whose
+    /// textures read back are held in `held` for its last part, `last`
+    /// telling whether its run is that part.
+    pub fn hold_read_backs(&mut self, held: Arc<crate::resource::read_backs::Held>, last: bool) {
+        self.textures_read.held = Some((held, last));
+    }
+
+    /// The textures read back held for the last part of the game
+    /// submission cut at its waits that it is a part of, and whether its
+    /// run is that part; none for a submission taken whole.
+    pub fn read_backs_held(&self) -> Option<(&Arc<crate::resource::read_backs::Held>, bool)> {
+        self.textures_read
+            .held
+            .as_ref()
+            .map(|(held, last)| (held, *last))
     }
 
     /// Whether its lead-in makes a transition of the title's own: a call of
@@ -2750,6 +2809,7 @@ impl HostList {
         self.sent_under = 0;
         self.put = 0;
         self.after = 0;
+        self.textures_read = TexturesRead::default();
         let marks = std::mem::take(&mut self.left_open);
         let untouched = marks != (0, 0)
             && marks == (self.title_calls + 1, self.epoch + 1)

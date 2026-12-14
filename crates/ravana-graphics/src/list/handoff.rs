@@ -1047,11 +1047,32 @@ impl Run {
     /// The list on `host` copying behind its lists `spans` of read-back
     /// objects and the textures its lists wrote that the game reads on the
     /// processor, as their lead-ins leave them, and the copies to land once
-    /// it has run.
+    /// it has run. Where its lists are parts of game submissions cut at
+    /// their waits, the textures go as [`crate::resource::read_backs::through`]
+    /// says: held for a last part still to come, or copied with those the
+    /// parts before held for it.
     fn read_back(&self, host: &Host, spans: &[crate::memory::readbacks::Span]) -> Option<Behind> {
         let lists: Vec<&HostList> = self.sides.iter().map(|side| &side.host).collect();
         let textures = crate::resource::read_backs::written(&lists);
+        let textures = crate::resource::read_backs::through(&self.read_back_parts(), textures);
         crate::memory::readbacks::behind(host, spans, textures)
+    }
+
+    /// The game submissions cut at their waits its lists are parts of, each
+    /// once, with whether it holds the last part.
+    fn read_back_parts(&self) -> Vec<(Arc<crate::resource::read_backs::Held>, bool)> {
+        let mut parts: Vec<(Arc<crate::resource::read_backs::Held>, bool)> = Vec::new();
+        for (held, last) in self
+            .sides
+            .iter()
+            .filter_map(|side| side.host.read_backs_held())
+        {
+            match parts.iter_mut().find(|(known, _)| Arc::ptr_eq(known, held)) {
+                Some((_, known_last)) => *known_last |= last,
+                None => parts.push((Arc::clone(held), last)),
+            }
+        }
+        parts
     }
 
     /// Brings what the card wrote into buffers taken as the card's into the
@@ -3067,6 +3088,30 @@ fn in_parts_from(
     }
     entries.retain(|(waits, run)| !waits.is_empty() || !run.is_empty());
     entries
+}
+
+/// Takes `runs`, the runs of one game submission cut at its waits in the
+/// order they go, as one for the textures read back behind them, with
+/// read-backs and `RAVANA_READBACKS_WHOLE` on: the lists of each run but
+/// the last hold what they wrote for the last, which copies it behind
+/// itself with its own. Nothing for fewer than two runs with lists. Whether
+/// the runs were taken as one.
+pub fn read_backs_together<'a>(runs: impl IntoIterator<Item = &'a mut Run>) -> bool {
+    if !crate::resource::read_backs::wanted() || !crate::resource::read_backs::whole() {
+        return false;
+    }
+    let mut runs: Vec<&mut Run> = runs.into_iter().filter(|run| !run.is_empty()).collect();
+    if runs.len() < 2 {
+        return false;
+    }
+    let held = Arc::new(crate::resource::read_backs::Held::default());
+    let last = runs.len() - 1;
+    for (place, run) in runs.iter_mut().enumerate() {
+        for side in &mut run.sides {
+            side.host.hold_read_backs(Arc::clone(&held), place == last);
+        }
+    }
+    true
 }
 
 /// What a list gives a submission once the calls before it are applied:

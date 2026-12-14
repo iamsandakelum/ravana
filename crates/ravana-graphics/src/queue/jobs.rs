@@ -460,12 +460,17 @@ fn joins() -> (usize, usize) {
 /// The jobs of a submission to the queue at `queue` made of `run`, the
 /// lists before the first one cut at a wait, and `parts`, the rest part by
 /// part, each behind its waits, which were put in at `put`; the uploads
-/// each run's lists ask handed to be read ahead of its lead-ins.
+/// each run's lists ask handed to be read ahead of its lead-ins, and the
+/// runs taken as one for the textures read back behind them
+/// ([`handoff::read_backs_together`]).
 fn jobs_of(
     queue: usize,
-    (run, parts): (Run, Vec<(Vec<ValueWait>, Run)>),
+    (mut run, mut parts): (Run, Vec<(Vec<ValueWait>, Run)>),
     put: Instant,
 ) -> Vec<LineJob> {
+    handoff::read_backs_together(
+        std::iter::once(&mut run).chain(parts.iter_mut().map(|(_, part)| part)),
+    );
     let mut jobs = Vec::new();
     if !run.is_empty() {
         run.read_uploads_ahead();
