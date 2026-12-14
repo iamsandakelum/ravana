@@ -1,8 +1,13 @@
 //! Keys pressed on this process's console, read one at a time with a
 //! wait: the arrows, the keys that move by pages and to the ends, Enter,
 //! Escape, Tab and the keys that type a character; and the console
-//! changing size.
+//! changing size. Where the terminal is reached through pipes under the
+//! compatibility layer, the same keys from the bytes it sends.
 
+use std::collections::VecDeque;
+use std::io::Read as _;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
@@ -12,6 +17,8 @@ use windows::Win32::System::Console::{
     SetConsoleMode, WINDOW_BUFFER_SIZE_EVENT,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
+
+use crate::terminal::{Decoder, Sent};
 
 /// A key pressed, or the console changing size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,56 +72,178 @@ const NAMED: [(u16, Key); 11] = [
 const TAB_CODE: u16 = 0x09;
 
 /// This console's input, read key by key; its mode is put back when it is
-/// dropped.
+/// dropped. Where the terminal is reached through pipes, the keys it sends
+/// on standard input instead ([`crate::terminal`]).
 #[derive(Debug)]
 pub struct Keys {
-    /// The console's input.
-    input: HANDLE,
-    /// Its mode before.
-    mode: CONSOLE_MODE,
+    /// Where the keys come from.
+    source: Source,
 }
+
+/// Where keys come from.
+#[derive(Debug)]
+enum Source {
+    /// The console's input, and its mode before.
+    Console(HANDLE, CONSOLE_MODE),
+    /// The bytes the terminal sends on standard input.
+    Terminal(Mutex<Stream>),
+}
+
+/// The bytes a terminal sends, as they come, decoded.
+#[derive(Debug)]
+struct Stream {
+    /// The bytes standard input's reader hands on.
+    bytes: Receiver<Vec<u8>>,
+    /// Their decoder.
+    decoder: Decoder,
+    /// Keys decoded and not taken yet.
+    waiting: VecDeque<Key>,
+}
+
+/// How long the terminal is given to send the rest of a sequence an Escape
+/// began before the Escape counts as the key.
+const SEQUENCE_WAIT: Duration = Duration::from_millis(30);
+
+/// Standard input's bytes from its reader, held here while no keys are
+/// open.
+static READER: Mutex<Option<Receiver<Vec<u8>>>> = Mutex::new(None);
 
 impl Keys {
     /// The console's input, with keys pressed before discarded and size
-    /// changes reported; `None` when standard input is not a console.
+    /// changes reported; where the terminal is reached through pipes, the
+    /// keys it sends on standard input; `None` when standard input is
+    /// neither.
     pub fn open() -> Option<Self> {
+        if crate::terminal::passed_through() {
+            let stream = Stream {
+                bytes: standard_input()?,
+                decoder: Decoder::default(),
+                waiting: VecDeque::new(),
+            };
+            return Some(Self {
+                source: Source::Terminal(Mutex::new(stream)),
+            });
+        }
         let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) }.ok()?;
         let mut mode = CONSOLE_MODE(0);
         unsafe { GetConsoleMode(input, &raw mut mode) }.ok()?;
         let wanted = (mode | ENABLE_WINDOW_INPUT) & !ENABLE_MOUSE_INPUT;
         let _ = unsafe { SetConsoleMode(input, wanted) };
         let _ = unsafe { FlushConsoleInputBuffer(input) };
-        Some(Self { input, mode })
+        Some(Self {
+            source: Source::Console(input, mode),
+        })
     }
 
     /// The next key pressed within `wait`; `None` when none was, or the
     /// console could not be read.
     pub fn next(&self, wait: Duration) -> Option<Key> {
-        let deadline = Instant::now() + wait;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let milliseconds = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
-            if unsafe { WaitForSingleObject(self.input, milliseconds) } != WAIT_OBJECT_0 {
-                return None;
-            }
-            let mut events = [INPUT_RECORD::default(); 1];
-            let mut read = 0_u32;
-            if unsafe { ReadConsoleInputW(self.input, &mut events, &raw mut read) }.is_err()
-                || read == 0
-            {
-                return None;
-            }
-            if let Some(key) = events.first().and_then(key_of) {
-                return Some(key);
-            }
+        match &self.source {
+            Source::Console(input, _) => console_key(*input, wait),
+            Source::Terminal(stream) => terminal_key(
+                &mut stream.lock().unwrap_or_else(PoisonError::into_inner),
+                wait,
+            ),
         }
     }
 }
 
 impl Drop for Keys {
-    /// Puts the console's input mode back as it was.
+    /// Puts the console's input mode back as it was; hands standard input's
+    /// bytes back for the next keys opened.
     fn drop(&mut self) {
-        let _ = unsafe { SetConsoleMode(self.input, self.mode) };
+        match &mut self.source {
+            Source::Console(input, mode) => {
+                let _ = unsafe { SetConsoleMode(*input, *mode) };
+            }
+            Source::Terminal(stream) => {
+                let stream = stream.get_mut().unwrap_or_else(PoisonError::into_inner);
+                let (_, none) = std::sync::mpsc::channel();
+                let bytes = std::mem::replace(&mut stream.bytes, none);
+                *READER.lock().unwrap_or_else(PoisonError::into_inner) = Some(bytes);
+            }
+        }
+    }
+}
+
+/// The next key pressed on the console `input` within `wait`; `None` when
+/// none was, or the console could not be read.
+fn console_key(input: HANDLE, wait: Duration) -> Option<Key> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let milliseconds = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+        if unsafe { WaitForSingleObject(input, milliseconds) } != WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut events = [INPUT_RECORD::default(); 1];
+        let mut read = 0_u32;
+        if unsafe { ReadConsoleInputW(input, &mut events, &raw mut read) }.is_err() || read == 0 {
+            return None;
+        }
+        if let Some(key) = events.first().and_then(key_of) {
+            return Some(key);
+        }
+    }
+}
+
+/// Standard input's bytes as they come, from a reader thread started at
+/// the first ask; none while other keys hold them, or where no reader
+/// could be started.
+fn standard_input() -> Option<Receiver<Vec<u8>>> {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("ravana-terminal-keys"))
+            .spawn(move || read_input(&sender));
+        if spawned.is_ok() {
+            *READER.lock().unwrap_or_else(PoisonError::into_inner) = Some(receiver);
+        }
+    });
+    READER.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+/// Hands each read of standard input's bytes to `sender` until standard
+/// input ends or nothing takes them.
+fn read_input(sender: &Sender<Vec<u8>>) {
+    let mut input = std::io::stdin().lock();
+    let mut buffer = [0_u8; 256];
+    while let Ok(read) = input.read(&mut buffer) {
+        if read == 0 || sender.send(buffer[..read].to_vec()).is_err() {
+            return;
+        }
+    }
+}
+
+/// The next key the terminal sent within `wait`, its size reports taken as
+/// they come; `None` when none was, or standard input ended.
+fn terminal_key(stream: &mut Stream, wait: Duration) -> Option<Key> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(key) = stream.waiting.pop_front() {
+            return Some(key);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let holding = stream.decoder.holding();
+        let pause = if holding { SEQUENCE_WAIT } else { left };
+        let sent = match stream.bytes.recv_timeout(pause) {
+            Ok(bytes) => stream.decoder.feed(&bytes),
+            Err(RecvTimeoutError::Timeout) if holding => stream.decoder.idle(),
+            Err(_) => return None,
+        };
+        for one in sent {
+            match one {
+                Sent::Key(key) => stream.waiting.push_back(key),
+                Sent::Size(columns, rows) => {
+                    crate::terminal::note_size(columns, rows);
+                    stream.waiting.push_back(Key::Resized);
+                }
+            }
+        }
+        if stream.waiting.is_empty() && !stream.decoder.holding() && Instant::now() >= deadline {
+            return None;
+        }
     }
 }
 

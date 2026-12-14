@@ -34,6 +34,9 @@ fresh() {
 	printf 'shell=%s\n' "$RAVANA_SHELL_DIR"
 	printf 'home=%s\n' "$RAVANA_HOME"
 	printf 'extra=%s\n' "${RAVANA_STANDIN_EXTRA:-}"
+	printf 'terminal=%s\n' "${RAVANA_TERMINAL:-}"
+	printf 'size=%s\n' "${RAVANA_TERMINAL_SIZE:-}"
+	if [ -t 0 ]; then printf 'stdin=terminal\n'; else printf 'stdin=pipe\n'; fi
 } >"$RAVANA_STANDIN_TOLD"
 exit "${RAVANA_STANDIN_EXIT:-0}"
 STANDIN
@@ -96,6 +99,25 @@ printf 'RAVANA_LAYER="%s/layer.sh"\n' "$world" >"$world/config/ravana/linux.env"
 rm "$world/ravana.exe"
 run bash "$script" run 2>/dev/null
 equals "no ravana.exe: exit code" "$?" 2
+
+# Away from a terminal the layer gets the shell's own input and output, and no word of a terminal.
+fresh
+printf 'RAVANA_LAYER="%s/layer.sh"\n' "$world" >"$world/config/ravana/linux.env"
+run bash "$script" run </dev/null
+holds "no terminal: no word of one" "$world/told" "terminal="
+
+# At a terminal, which script(1) makes where it is installed, the layer gets pipes, the word vt
+# and the terminal's size; the exit code is the script's and the terminal's settings come back.
+if command -v script >/dev/null 2>&1 && script -qec true /dev/null </dev/null >/dev/null 2>&1; then
+	fresh
+	printf 'RAVANA_LAYER="%s/layer.sh"\n' "$world" >"$world/config/ravana/linux.env"
+	run env RAVANA_STANDIN_EXIT=5 script -qec "stty cols 120 rows 40; stty -g >'$world/before'; bash '$script' run; echo exit=\$? >'$world/code'; stty -g >'$world/after'" /dev/null </dev/null >/dev/null 2>&1
+	holds "terminal: the word" "$world/told" "terminal=vt"
+	holds "terminal: its size" "$world/told" "size=40 120"
+	holds "terminal: pipes" "$world/told" "stdin=pipe"
+	holds "terminal: exit code" "$world/code" "exit=5"
+	equals "terminal: settings put back" "$(cat "$world/after")" "$(cat "$world/before")"
+fi
 
 if [ "$failures" -eq 0 ]; then
 	printf 'linux script: all checks passed\n'

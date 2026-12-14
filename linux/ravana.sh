@@ -35,6 +35,37 @@ nvidia_cache() {
 	mkdir -p "$__GL_SHADER_DISK_CACHE_PATH"
 }
 
+# Whether to hand the layer pipes in place of the terminal: standard input and output are one, unless RAVANA_LAYER_TERMINAL is 0.
+passes_terminal() {
+	[ -t 0 ] && [ -t 1 ] && [ "${RAVANA_LAYER_TERMINAL:-1}" != 0 ] && [ -z "${RAVANA_TERMINAL:-}" ]
+}
+
+# Runs this command with pipes in place of the terminal, which sends keys as typed, its size passed as it changes; puts the terminal back.
+through_terminal() {
+	local reader runner code
+	keys_fifo=$(mktemp -u "${TMPDIR:-/tmp}/ravana-keys.XXXXXX")
+	mkfifo -m 600 "$keys_fifo" || fail "cannot make a pipe for the terminal's keys"
+	saved_terminal=$(stty -g)
+	export RAVANA_TERMINAL=vt RAVANA_TERMINAL_SIZE
+	RAVANA_TERMINAL_SIZE=$(stty size)
+	trap 'stty "$saved_terminal"; rm -f "$keys_fifo"' EXIT
+	stty -icanon -echo min 1 time 0
+	cat </dev/tty >"$keys_fifo" &
+	reader=$!
+	set -o pipefail
+	"$@" <"$keys_fifo" 2>&1 | cat &
+	runner=$!
+	trap 'printf "\033[8;%s;%st" $(stty size) >"$keys_fifo"' WINCH
+	while :; do
+		wait "$runner"
+		code=$?
+		kill -0 "$runner" 2>/dev/null || break
+	done
+	trap - WINCH
+	kill "$reader" 2>/dev/null
+	return "$code"
+}
+
 # Reads the settings, sets Ravana's folders and starts ravana.exe through the layer with these arguments.
 main() {
 	local from_shell="${RAVANA_LAYER-}" config exe
@@ -56,6 +87,10 @@ main() {
 	mkdir -p "$RAVANA_HOME" || fail "cannot make $RAVANA_HOME"
 	nvidia_cache
 	read -r -a layer <<<"$RAVANA_LAYER"
+	if passes_terminal; then
+		through_terminal "${layer[@]}" "$exe" "$@"
+		exit $?
+	fi
 	exec "${layer[@]}" "$exe" "$@"
 }
 

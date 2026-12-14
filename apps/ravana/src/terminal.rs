@@ -19,16 +19,26 @@ static LAYER_LINES: Flag = Flag::new("RAVANA_LAYER_LINES", Rule::OnUnlessZero);
 /// Whether views are lines because Ravana runs under the compatibility
 /// layer, whose console prints colour codes and box lines as text, and
 /// whose console is a shell's, never Ravana's own: unless
-/// `RAVANA_LAYER_LINES` is `0`.
+/// `RAVANA_LAYER_LINES` is `0`, or the shell's terminal is reached through
+/// pipes, which draws panels itself.
 pub(crate) fn layer_lines() -> bool {
-    ravana_sys::layer::layered() && LAYER_LINES.on()
+    ravana_sys::layer::layered() && LAYER_LINES.on() && !ravana_sys::terminal::passed_through()
 }
 
 /// The surface `stream` gives: a console that takes colour codes and draws
 /// box drawing one column wide, unless `plain` asks for lines; lines
 /// otherwise, in the ASCII set unless the console reads output as UTF-8.
-/// It changes nothing but turning colour codes on for `stream`.
+/// It changes nothing but turning colour codes on for `stream`. A terminal
+/// reached through pipes under the compatibility layer takes panels in
+/// the rounded set, its size as it reports it.
 pub(crate) fn surface(stream: Stream, plain: bool) -> Surface {
+    if !plain && ravana_sys::terminal::passed_through() {
+        return Surface::Console {
+            colour: colour(),
+            glyphs: Glyphs::Rounded,
+            size: ravana_sys::terminal::size,
+        };
+    }
     if !plain && takes_panels(stream) {
         Surface::Console {
             colour: colour(),
