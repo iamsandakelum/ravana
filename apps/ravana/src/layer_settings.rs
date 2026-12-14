@@ -16,7 +16,9 @@
 //!   game's folder.
 //! - On an NVIDIA card: the layer leaves the Vulkan extension of raw access
 //!   chains unused (`RAVANA_LAYER_RAW_ACCESS_OFF`), which reads 4 GiB past a
-//!   buffer where a 32-bit offset wraps; and NVIDIA's driver keeps its
+//!   buffer where a 32-bit offset wraps; its options gain the mode that
+//!   leaves its descriptor heaps' path off (`RAVANA_LAYER_DESCRIPTOR_HEAP_OFF`);
+//!   and NVIDIA's driver keeps its
 //!   shader disk cache in Ravana's home, up to 4 GB and never cleared
 //!   (`RAVANA_LAYER_NVIDIA_CACHE`).
 //! - On an AMD card: the open-source driver is chosen where AMD's own is
@@ -37,6 +39,11 @@ static D3D12_SETTINGS: Flag = Flag::new("RAVANA_LAYER_D3D12_SETTINGS", Rule::OnU
 /// access chains to the layer on an NVIDIA card.
 static RAW_ACCESS_OFF: Flag = Flag::new("RAVANA_LAYER_RAW_ACCESS_OFF", Rule::OnUnlessZero);
 
+/// `RAVANA_LAYER_DESCRIPTOR_HEAP_OFF`: `0` leaves the layer's path of
+/// descriptor heaps to the layer on an NVIDIA card.
+static DESCRIPTOR_HEAP_OFF: Flag =
+    Flag::new("RAVANA_LAYER_DESCRIPTOR_HEAP_OFF", Rule::OnUnlessZero);
+
 /// `RAVANA_LAYER_NVIDIA_CACHE`: `0` leaves NVIDIA's shader disk cache as
 /// its driver keeps it.
 static NVIDIA_CACHE: Flag = Flag::new("RAVANA_LAYER_NVIDIA_CACHE", Rule::OnUnlessZero);
@@ -55,6 +62,10 @@ const PIPELINE_LIBRARY_MODE: &str = "pipeline_library_app_cache";
 
 /// The Vulkan extension of raw access chains.
 const RAW_ACCESS: &str = "VK_NV_raw_access_chains";
+
+/// The layer's option that leaves its path of Vulkan descriptor heaps off,
+/// so it keeps descriptors in descriptor buffers.
+const NO_DESCRIPTOR_HEAP: &str = "no_descriptor_heap";
 
 /// The open-source AMD driver's option that gives it a copy queue.
 const COPY_QUEUE: &str = "transfer_queue";
@@ -97,6 +108,8 @@ pub(crate) struct Allowed {
     pub(crate) d3d12: bool,
     /// Raw access chains left unused on an NVIDIA card.
     pub(crate) raw_access_off: bool,
+    /// The layer's path of descriptor heaps left off on an NVIDIA card.
+    pub(crate) descriptor_heap_off: bool,
     /// NVIDIA's shader disk cache.
     pub(crate) nvidia_cache: bool,
     /// The open-source AMD driver chosen.
@@ -111,6 +124,7 @@ impl Allowed {
         Self {
             d3d12: D3D12_SETTINGS.on(),
             raw_access_off: RAW_ACCESS_OFF.on(),
+            descriptor_heap_off: DESCRIPTOR_HEAP_OFF.on(),
             nvidia_cache: NVIDIA_CACHE.on(),
             open_amd: OPEN_AMD.on(),
             copy_queue: AMD_COPY_QUEUE.on(),
@@ -145,16 +159,36 @@ fn joined(list: Option<&str>, item: &str) -> Option<String> {
     }
 }
 
+/// `list`, the player's, with each of `items` it lacks added after a
+/// comma, in order; none where it holds them all.
+fn joined_all(list: Option<&str>, items: &[&str]) -> Option<String> {
+    let mut value: Option<String> = None;
+    for item in items {
+        if let Some(next) = joined(value.as_deref().or(list), item) {
+            value = Some(next);
+        }
+    }
+    value
+}
+
+/// Adds `item` to the items for the list setting `name` in `lists`.
+fn add_item(lists: &mut Vec<(String, Vec<&'static str>)>, name: &str, item: &'static str) {
+    match lists.iter_mut().find(|(held, _)| held == name) {
+        Some((_, items)) => items.push(item),
+        None => lists.push((name.to_owned(), vec![item])),
+    }
+}
+
 /// The settings to put into the environment, each a name and its value,
 /// with `existing` the player's own: those `inputs` call for that the
-/// player left unset, and the layer's options with its pipeline library's
-/// mode added.
+/// player left unset, and the lists with their items added, the layer's
+/// options among them, each list once.
 pub(crate) fn settings(
     inputs: &Inputs<'_>,
     existing: impl Fn(&str) -> Option<String>,
 ) -> Vec<(String, String)> {
     let mut wanted: Vec<(String, String)> = Vec::new();
-    let mut lists: Vec<(String, String)> = Vec::new();
+    let mut lists: Vec<(String, Vec<&'static str>)> = Vec::new();
     if let (Some(names), true) = (inputs.names, inputs.allowed.d3d12) {
         if let Some(cache) = &names.cache_folder {
             wanted.push((cache.clone(), inputs.layer_cache.to_owned()));
@@ -183,7 +217,7 @@ pub(crate) fn settings(
         }
         if inputs.allowed.copy_queue {
             for list in [&amd.experimental, &amd.tested].into_iter().flatten() {
-                lists.push((list.clone(), COPY_QUEUE.to_owned()));
+                add_item(&mut lists, list, COPY_QUEUE);
             }
         }
     }
@@ -191,14 +225,20 @@ pub(crate) fn settings(
         inputs.names.and_then(|names| names.options.as_ref()),
         inputs.allowed.d3d12,
     ) {
-        lists.push((options.clone(), PIPELINE_LIBRARY_MODE.to_owned()));
+        add_item(&mut lists, options, PIPELINE_LIBRARY_MODE);
+        if inputs.card == Card::Nvidia && inputs.allowed.descriptor_heap_off {
+            add_item(&mut lists, options, NO_DESCRIPTOR_HEAP);
+        }
     }
     let mut set: Vec<(String, String)> = wanted
         .into_iter()
         .filter(|(name, _)| existing(name).is_none())
         .collect();
-    set.extend(lists.into_iter().filter_map(|(name, item)| {
-        Some((name.clone(), joined(existing(&name).as_deref(), &item)?))
+    set.extend(lists.into_iter().filter_map(|(name, items)| {
+        Some((
+            name.clone(),
+            joined_all(existing(&name).as_deref(), &items)?,
+        ))
     }));
     set
 }
@@ -254,12 +294,13 @@ pub(crate) fn settle(home: &Path, game: Option<&Path>) {
 mod tests {
     use ravana_sys::layer::{D3d12Names, OpenAmd};
 
-    use super::{Allowed, Card, Inputs, joined, settings};
+    use super::{Allowed, Card, Inputs, joined, joined_all, settings};
 
     /// Every setting allowed.
     const ALL: Allowed = Allowed {
         d3d12: true,
         raw_access_off: true,
+        descriptor_heap_off: true,
         nvidia_cache: true,
         open_amd: true,
         copy_queue: true,
@@ -319,10 +360,21 @@ mod tests {
         assert_eq!(joined(Some("a"), "x"), Some(String::from("a,x")));
         assert_eq!(joined(Some("a; x"), "x"), None);
         assert_eq!(joined(Some("x,b"), "x"), None);
+        assert_eq!(
+            joined_all(Some("a"), &["x", "y"]),
+            Some(String::from("a,x,y"))
+        );
+        assert_eq!(joined_all(None, &["x", "y"]), Some(String::from("x,y")));
+        assert_eq!(
+            joined_all(Some("y"), &["x", "y"]),
+            Some(String::from("y,x"))
+        );
+        assert_eq!(joined_all(Some("x;y"), &["x", "y"]), None);
     }
 
     /// On an NVIDIA card the layer keeps its cache in the home, leaves raw
-    /// access chains unused and keeps pipelines in Ravana's library, and the
+    /// access chains unused, keeps pipelines in Ravana's library and leaves
+    /// its descriptor heaps' path off, the options set once, and the
     /// driver's disk cache is kept in the home; nothing of AMD's is set.
     #[test]
     fn nvidia_cards_get_their_settings() {
@@ -331,6 +383,20 @@ mod tests {
         assert_eq!(value(&set, "LAYER_UNUSED"), Some("VK_NV_raw_access_chains"));
         assert_eq!(
             value(&set, "LAYER_OPTIONS"),
+            Some("pipeline_library_app_cache,no_descriptor_heap")
+        );
+        assert_eq!(
+            set.iter()
+                .filter(|(name, _)| name == "LAYER_OPTIONS")
+                .count(),
+            1
+        );
+        let kept = Allowed {
+            descriptor_heap_off: false,
+            ..ALL
+        };
+        assert_eq!(
+            value(&made(Card::Nvidia, kept, &[]), "LAYER_OPTIONS"),
             Some("pipeline_library_app_cache")
         );
         assert_eq!(value(&set, "__GL_SHADER_DISK_CACHE"), Some("1"));
@@ -388,11 +454,12 @@ mod tests {
         assert_eq!(value(&set, "__GL_SHADER_DISK_CACHE_SIZE"), None);
         assert_eq!(
             value(&set, "LAYER_OPTIONS"),
-            Some("no_upload_hvv,pipeline_library_app_cache")
+            Some("no_upload_hvv,pipeline_library_app_cache,no_descriptor_heap")
         );
         let none = Allowed {
             d3d12: false,
             raw_access_off: false,
+            descriptor_heap_off: false,
             nvidia_cache: false,
             open_amd: false,
             copy_queue: false,

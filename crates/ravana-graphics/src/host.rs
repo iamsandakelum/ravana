@@ -1209,6 +1209,33 @@ pub fn amd_card() -> bool {
     })
 }
 
+/// `RAVANA_LAYER_NO_AMD_WORKAROUNDS`: `0` applies the workarounds for
+/// AMD's own Windows driver under the compatibility layer too.
+static LAYER_NO_AMD_WORKAROUNDS: Flag =
+    Flag::new("RAVANA_LAYER_NO_AMD_WORKAROUNDS", Rule::OnUnlessZero);
+
+/// Whether the workarounds for AMD's own Windows driver apply, where the
+/// process runs under the compatibility layer as `layered` says and the
+/// switch that leaves them out there is as `switch` says: everywhere but
+/// under the layer, where the D3D12-to-Vulkan layer and a Vulkan driver
+/// build the pipelines, unless the switch is off.
+pub(crate) const fn own_driver_workarounds(layered: bool, switch: bool) -> bool {
+    !(layered && switch)
+}
+
+/// Whether the workarounds for AMD's own Windows driver apply to this
+/// run: everywhere but under the compatibility layer, unless
+/// `RAVANA_LAYER_NO_AMD_WORKAROUNDS=0`.
+pub fn amd_workarounds() -> bool {
+    own_driver_workarounds(ravana_sys::layer::layered(), LAYER_NO_AMD_WORKAROUNDS.on())
+}
+
+/// Whether the run's card is an AMD card run by AMD's own Windows driver,
+/// whose workarounds apply: [`amd_card`] where [`amd_workarounds`].
+pub fn amd_own_driver() -> bool {
+    amd_workarounds() && amd_card()
+}
+
 /// Whether the run's card is an NVIDIA card: the host's, once it is made;
 /// before then the card the host will be made on, as its adapter's
 /// description says, found once. Never makes the host.

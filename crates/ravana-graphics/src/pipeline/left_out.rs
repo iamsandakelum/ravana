@@ -9,7 +9,8 @@
 //! set, empty or `none` included, names those it lists instead; on an
 //! AMD card, a stage named by its short hash in `RAVANA_AMD_LEAVE_OUT`,
 //! which by default names the breakable glass's depth prepass, whose
-//! pipeline AMD's driver fails to compile on RDNA 3 and 4 cards; a
+//! pipeline AMD's own driver fails to compile on RDNA 2 and 4 cards, and
+//! names none under the compatibility layer, whose Vulkan driver builds it; a
 //! program that resolves the hits of traced rays while no structures are
 //! built, neither the console builder, `RAVANA_BVH_BUILDER=1`, nor host
 //! structures, unless `RAVANA_RT_RESOLVE` is set to anything but 0; and
@@ -78,12 +79,20 @@ fn defaults(mist: bool) -> &'static [&'static str] {
     if mist { &DEFAULT } else { &WITHOUT_MIST }
 }
 
-/// The short hashes left out by default on an AMD card: the breakable
-/// glass's depth prepass.
+/// The short hashes left out by default on an AMD card run by AMD's own
+/// driver: the breakable glass's depth prepass.
 pub const AMD_DEFAULT: [&str; 1] = [GLASS_PREPASS];
 
+/// The short hashes left out by default on an AMD card: [`AMD_DEFAULT`]
+/// where the workarounds for AMD's own driver apply (`workarounds`), none
+/// where they do not, as under the compatibility layer.
+pub fn amd_defaults(workarounds: bool) -> &'static [&'static str] {
+    if workarounds { &AMD_DEFAULT } else { &[] }
+}
+
 /// The breakable glass's depth prepass, a pixel program whose pipeline
-/// AMD's driver fails to compile on RDNA 3 and 4 cards, ending the run.
+/// AMD's own driver fails to compile on RDNA 2 and 4 cards, ending the
+/// run.
 pub const GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// A program known by the length of its name and the name's FNV-1a 64.
@@ -246,7 +255,8 @@ impl Rules {
     /// The rules the switches choose: the short hashes `RAVANA_LEAVE_OUT`
     /// lists when set, else the defaults, the mist pass among them with
     /// `RAVANA_MIST_PASS=0`; on an AMD card those `RAVANA_AMD_LEAVE_OUT`
-    /// lists when set, else its defaults; hit resolves kept with the
+    /// lists when set, else its defaults, none under the compatibility
+    /// layer unless its switch is 0; hit resolves kept with the
     /// builder, host structures or `RAVANA_RT_RESOLVE`; the probes' rays
     /// unless 0; what `RAVANA_RUN_LEFT_OUT` lets run again.
     fn chosen() -> &'static Self {
@@ -261,7 +271,12 @@ impl Rules {
                 listed,
             ),
             amd_listed: AMD_LEAVE_OUT.get().map_or_else(
-                || AMD_DEFAULT.iter().map(|&short| short.to_owned()).collect(),
+                || {
+                    amd_defaults(crate::host::amd_workarounds())
+                        .iter()
+                        .map(|&short| short.to_owned())
+                        .collect()
+                },
                 listed,
             ),
             keep_resolves: super::builder::on() || crate::structures::wanted() || RT_RESOLVE.on(),

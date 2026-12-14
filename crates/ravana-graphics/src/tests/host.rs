@@ -26,7 +26,7 @@ use windows::core::Interface;
 
 use crate::adapter;
 use crate::failure::{self, policy_warning, shown};
-use crate::host::{Host, float_forms};
+use crate::host::{Host, amd_workarounds, float_forms, own_driver_workarounds};
 use crate::views::{CAPPED, TWINNED, ViewLimit, WHOLE, limit};
 use crate::{residency, video};
 
@@ -43,6 +43,26 @@ pub(crate) fn pc_held_by(maker: &str) -> u64 {
         .iter()
         .find(|&&(name, _)| name == maker)
         .map_or(0, |&(_, bytes)| bytes)
+}
+
+/// The workarounds for AMD's own driver apply on Windows, and under the
+/// compatibility layer only with its switch at 0; a test thread that
+/// takes the process to run under the layer gets none unless the switch
+/// is 0.
+#[test]
+fn amd_workarounds_need_amds_own_driver() {
+    assert!(own_driver_workarounds(false, true));
+    assert!(own_driver_workarounds(false, false));
+    assert!(!own_driver_workarounds(true, true));
+    assert!(own_driver_workarounds(true, false));
+    ravana_sys::layer::pretend(Some(true));
+    let layered = amd_workarounds();
+    ravana_sys::layer::pretend(Some(false));
+    let windows = amd_workarounds();
+    ravana_sys::layer::pretend(None);
+    let switch = std::env::var("RAVANA_LAYER_NO_AMD_WORKAROUNDS");
+    assert_eq!(layered, switch.as_deref() == Ok("0"));
+    assert!(windows);
 }
 
 /// The card the device is made on is the one the launch screen, the
