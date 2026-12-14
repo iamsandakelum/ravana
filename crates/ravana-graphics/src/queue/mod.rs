@@ -500,7 +500,9 @@ const CUT_SUBMISSIONS_TOLD: u32 = 8;
 /// With the line off and lists cut at their waits: when the queue holds
 /// nothing, the lists before the first one cut at a wait run at once and
 /// are waited for; the rest go behind what the queue holds, part by part,
-/// each part behind its waits, and the queues release what they hold.
+/// each part behind its waits, and the queues release what they hold; the
+/// runs are taken as one for the textures read back behind them
+/// (`handoff::read_backs_together`).
 /// Without a host device nothing runs, said once. While frame generation
 /// runs, a submission may end the simulation of the frame the latency
 /// markers await (`crate::upscale::markers`).
@@ -559,15 +561,21 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
             .position(|list| handoff::is_cut(list))
             .unwrap_or(titles.len())
     };
-    if first > 0 {
-        let mut run = handoff::whole(&titles[..first], host);
-        if !run.is_empty() {
-            run.sent_on(this.addr());
-            run.run(host);
-        }
+    let mut run = (first > 0).then(|| handoff::whole(&titles[..first], host));
+    let mut entries = if first < titles.len() {
+        handoff::in_parts(&titles[first..], host)
+    } else {
+        Vec::new()
+    };
+    handoff::read_backs_together(
+        run.iter_mut()
+            .chain(entries.iter_mut().map(|(_, part)| part)),
+    );
+    if let Some(mut run) = run.filter(|run| !run.is_empty()) {
+        run.sent_on(this.addr());
+        run.run(host);
     }
     if first < titles.len() {
-        let entries = handoff::in_parts(&titles[first..], host);
         if CUT_SUBMISSIONS_LOGGED.fetch_add(1, Ordering::Relaxed) < CUT_SUBMISSIONS_TOLD {
             let waits: usize = entries.iter().map(|(waits, _)| waits.len()).sum();
             tracing::debug!(target: "d3d12", lists = titles.len() - first, parts = entries.len(), waits, "a submission goes behind its waits");

@@ -16,8 +16,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use super::{
-    Bound, One, PAGE, Refusal, Shares, Water, allowed, buffer_shape, offset_of, pack, packed,
-    refuses, same, scaled, shares_of,
+    APART_TESTED, Apart, Bound, One, PAGE, Refusal, Shares, Water, allowed, apart_where_room,
+    buffer_shape, offset_of, pack, packed, packed_float, refuses, same, scaled, shares_of,
 };
 use crate::list::barrier::laid::record;
 use crate::list::barrier::layouts::{
@@ -193,12 +193,13 @@ fn members_count_the_bytes_they_share() {
 }
 
 /// A member of `size` bytes on the host over as many of the title's, of
-/// no part of the water's.
+/// no part of the water's, apart from none.
 const fn bound(bytes: u64, size: u64) -> Bound {
     Bound {
         bytes,
         size,
         water: Water::Other,
+        apart: false,
     }
 }
 
@@ -305,11 +306,13 @@ fn the_waters_storage_and_target_lie_apart() {
             bytes: 4 * MIB,
             size: 4 * MIB,
             water: storage,
+            apart: false,
         },
         Bound {
             bytes: MIB,
             size: MIB,
             water: target,
+            apart: false,
         },
     ];
     let mut shares = Shares::new(2);
@@ -323,16 +326,67 @@ fn the_waters_storage_and_target_lie_apart() {
             bytes: MIB,
             size: 4 * MIB,
             water: storage,
+            apart: false,
         },
         Bound {
             bytes: MIB,
             size: MIB,
             water: target,
+            apart: false,
         },
     ];
     let mut all = Shares::new(2);
     all.add(0, 1, MIB);
     assert_eq!(allowed(&all, &whole, true, (0, 1)), MIB);
+}
+
+/// A packed float member shares memory with no other, whatever bytes they
+/// share and with the limit or without, where the card has room for the
+/// bytes that takes; with too little room, no figures or none apart, the
+/// members lie over each other as far as the limit lets them, and the
+/// bytes it would have taken are told.
+#[test]
+fn packed_float_members_lie_apart_where_the_card_has_room() {
+    assert!(packed_float(Some(&texture_of(26, 0x1))));
+    assert!(packed_float(Some(&texture_of(26, 0x5))));
+    assert!(!packed_float(Some(&texture_of(28, 0x1))));
+    assert!(!packed_float(None));
+    let ones = [one(2 * MIB, PAGE, 0), one(2 * MIB, PAGE, 0)];
+    let member = |apart| Bound {
+        apart,
+        ..bound(2 * MIB, 2 * MIB)
+    };
+    let mut shares = Shares::new(2);
+    shares.add(0, 1, 2 * MIB);
+    let bounds = vec![member(false), member(true)];
+    assert_eq!(allowed(&shares, &bounds, true, (0, 1)), 0);
+    assert_eq!(allowed(&shares, &bounds, false, (1, 0)), 0);
+    let (report, apart) = apart_where_room(Some(64 * MIB), &ones, (&shares, bounds.clone()), 1);
+    assert_eq!(report.offsets, [0, 2 * MIB]);
+    assert_eq!(
+        apart,
+        Apart {
+            members: 1,
+            bytes: 2 * MIB,
+            refused: false
+        }
+    );
+    for room in [Some(2 * MIB), None] {
+        let (crowded, refused) = apart_where_room(room, &ones, (&shares, bounds.clone()), 1);
+        assert_eq!(crowded.offsets, [0, 0]);
+        assert_eq!(
+            refused,
+            Apart {
+                members: 1,
+                bytes: 2 * MIB,
+                refused: true
+            }
+        );
+    }
+    let together = vec![member(false), member(false)];
+    let (plain, none) = apart_where_room(Some(64 * MIB), &ones, (&shares, together), 1);
+    assert_eq!(plain.offsets, [0, 0]);
+    assert_eq!(none, Apart::default());
 }
 
 /// However members share, two placed with the limit overlap by no more
@@ -438,13 +492,20 @@ fn calls_tell_the_textures_they_name() {
 /// by 32 texels of R8G8B8A8, made in the render-target layout through the
 /// device, as the title makes its own.
 fn pool_target(address: u64) -> *mut c_void {
+    pool_target_of(address, 28)
+}
+
+/// The title's object at `address` of the alias pool: a render target of 64
+/// by 32 texels of four bytes in `format`, made in the render-target layout
+/// through the device, as the title makes its own.
+fn pool_target_of(address: u64, format: u32) -> *mut c_void {
     let description = ResourceDescription {
         dimension: 3,
         width: 64,
         height: 32,
         depth_or_array: 1,
         mips: 1,
-        format: 28,
+        format,
         samples: 1,
         flags: 0x1,
         ..ResourceDescription::default()
@@ -489,6 +550,16 @@ const fn entry(
 /// bytes of `upload` copied into it, and its barrier from there to shader
 /// resource.
 fn write(list: &mut HostList, object: *mut c_void, copy: &PcTexture, upload: &Buffer) {
+    write_in(list, (object, 28), copy, upload);
+}
+
+/// [`write`] of `object`, a texture of four bytes a texel in `format`.
+fn write_in(
+    list: &mut HostList,
+    (object, format): (*mut c_void, u32),
+    copy: &PcTexture,
+    upload: &Buffer,
+) {
     let resource = object.expose_provenance();
     let copies = Scope {
         sync: [0x200, 0x200],
@@ -501,7 +572,11 @@ fn write(list: &mut HostList, object: *mut c_void, copy: &PcTexture, upload: &Bu
         [UNDEFINED, COPY_DEST],
     );
     unsafe { record(list, &[copies], &[into]) };
-    copy_between(list, first_of(copy.texture()), rows_of(&upload.resource));
+    copy_between(
+        list,
+        first_of(copy.texture()),
+        rows_in(&upload.resource, format),
+    );
     let read = entry(
         resource,
         [0x200, 0x1],
@@ -514,6 +589,12 @@ fn write(list: &mut HostList, object: *mut c_void, copy: &PcTexture, upload: &Bu
 /// The place of the first level of a 64 by 32 texture of R8G8B8A8 in
 /// `buffer`, at a 256-byte pitch.
 fn rows_of(buffer: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
+    rows_in(buffer, 28)
+}
+
+/// The place of the first level of a 64 by 32 texture of four bytes a texel
+/// in `format` in `buffer`, at a 256-byte pitch.
+fn rows_in(buffer: &ID3D12Resource, format: u32) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION {
         pResource: ManuallyDrop::new(Some(buffer.clone())),
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -521,7 +602,7 @@ fn rows_of(buffer: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
             PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: DXGI_FORMAT(28),
+                    Format: DXGI_FORMAT(format.cast_signed()),
                     Width: 64,
                     Height: 32,
                     Depth: 1,
@@ -696,6 +777,90 @@ fn members_sharing_memory_read_only_what_they_wrote() {
         ravana_watch::notices::unmapping(base, 16 << 20);
         ravana_watch::notices::freed(base, 16 << 20);
     }
+    scopes::TESTED.store(0, Ordering::Relaxed);
+    super::TESTED.set(false);
+}
+
+/// On the card with the pool shared and the title's barriers passed with
+/// their layouts: a packed float target and a target of R8G8B8A8 over the
+/// same section pages lie apart with `RAVANA_POOL_PACKED_APART`, so the
+/// packed float target, written first, keeps its texels after the other is
+/// taken into use over it and written, and is never given up; with the
+/// switch at 0 they lie at one offset and the packed float target is given
+/// up as the other is taken into use, as before. The debug layer, when it
+/// is on, says nothing.
+#[test]
+fn packed_float_targets_keep_their_texels_beside_members_sharing_them() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    for (round, apart) in [(0_usize, true), (1, false)] {
+        scopes::TESTED.store(LAYOUTS, Ordering::Relaxed);
+        super::TESTED.set(true);
+        APART_TESTED.set(Some(apart));
+        let base = 0x7751_0000_0000_usize + round * (64 << 20);
+        let section = 0x00B1_0000 + 2 * u64::try_from(round).unwrap();
+        ravana_watch::notices::reserved(base, 16 << 20, (0x23, 0x2404));
+        for at in [0, 4 << 20] {
+            ravana_watch::notices::view_mapped(base + at, 1 << 20, section, 0);
+        }
+        let addresses = [0, 4 << 20].map(|at| u64::try_from(base + at).unwrap());
+        let objects = [
+            pool_target_of(addresses[0], 26),
+            pool_target_of(addresses[1], 28),
+        ];
+        let copies = objects.map(|object| {
+            unsafe { copy_of(object.expose_provenance(), Ask::Make) }
+                .unwrap()
+                .0
+        });
+        assert!(copies.iter().all(|copy| copy.shared()));
+        let offsets = addresses.map(offset_of);
+        assert_eq!(offsets[0] == offsets[1], !apart);
+        let patterns = [0x6B_u8, 0xD2].map(|fill| {
+            (0..256 * 32_u32)
+                .map(|at| u8::try_from(at % 241).unwrap() ^ fill)
+                .collect::<Vec<u8>>()
+        });
+        let uploads = patterns.each_ref().map(|bytes| upload_of(host, bytes));
+        let back = make(host, Kind::ReadBack, 256 * 32).unwrap();
+        let [scene, other] = &copies;
+        let mut list = HostList::fresh(host).unwrap();
+        write_in(&mut list, (objects[0], 26), scene, &uploads[0]);
+        run_alone(host, list);
+        let mut list = HostList::fresh(host).unwrap();
+        write(&mut list, objects[1], other, &uploads[1]);
+        assert_eq!(list.given_up(scene), !apart);
+        run_alone(host, list);
+        if apart {
+            let list = HostList::fresh(host).unwrap();
+            copy_between(
+                &list,
+                rows_in(&back.resource, 26),
+                first_of(scene.texture()),
+            );
+            run_alone(host, list);
+            assert_eq!(landed(&back), patterns[0]);
+            assert_eq!(kept_layout(scene), Some(GENERIC_READ));
+        } else {
+            assert_eq!(kept_layout(scene), Some(UNDEFINED));
+        }
+        assert_eq!(crate::removal::layer_messages(host.device()), None);
+        drop(copies);
+        for object in objects {
+            release_last(object);
+        }
+        ravana_watch::notices::unmapping(base, 16 << 20);
+        ravana_watch::notices::freed(base, 16 << 20);
+    }
+    APART_TESTED.set(None);
     scopes::TESTED.store(0, Ordering::Relaxed);
     super::TESTED.set(false);
 }

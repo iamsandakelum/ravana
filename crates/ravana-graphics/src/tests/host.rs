@@ -1394,3 +1394,30 @@ fn budget_changes_are_asked_without_waiting() {
         u64::try_from(told).unwrap()
     );
 }
+
+/// On the card: a bounded wait of the host's for a fence value nothing
+/// signals ends as a hang once its time is past, rather than holding its
+/// thread for good, as a wait with no bound did; once the value is
+/// signalled the same wait ends done, and a device that is not lost is
+/// never taken as lost between the steps.
+#[test]
+fn card_waits_end_as_hangs_past_their_bound() {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+    use windows::Win32::System::Threading::CreateEventW;
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let fence: ID3D12Fence =
+        unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    unsafe { fence.SetEventOnCompletion(1, event) }.unwrap();
+    let started = Instant::now();
+    let waited = host.bounded_wait(event, "a value nothing signals", Duration::from_secs(2));
+    assert_eq!(waited, crate::host::Waited::Hung);
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    unsafe { fence.Signal(1) }.unwrap();
+    let waited = host.bounded_wait(event, "a value signalled", Duration::from_secs(2));
+    assert_eq!(waited, crate::host::Waited::Done);
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+}

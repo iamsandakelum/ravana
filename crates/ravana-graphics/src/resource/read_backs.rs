@@ -30,9 +30,22 @@
 //! the game records it, fills from the texture's copy, [`item_copy`], and
 //! which goes with the item, [`item_free`].
 //!
+//! With `RAVANA_READBACKS_WHOLE` the runs of a submission of the game's
+//! that the line cuts at its waits are taken as one for the textures read
+//! back, [`Held`]: those an earlier part wrote are copied behind the last
+//! part, with the last part's own. Copied behind an earlier part, a
+//! texture could be one the later parts had still to write, half written
+//! or not at all, and a laid texture the last part wrote with no barrier
+//! into a layout that writes was not copied again, so its buffer held the
+//! unwritten texture until the next write. A laid texture also counts as
+//! written by a list whose calls write it, as one Ravana moves does, and
+//! not only by one whose barrier takes it into a layout that writes.
+//!
 //! A line a frame counts the textures kept, the copies and their
 //! kibibytes, the Maps answered and those left with title memory, by why,
-//! and the items' blocks, their copies and those that found no copy.
+//! the items' blocks, their copies and those that found no copy, and the
+//! textures held for a submission's last part, taken there, and copied as
+//! the game's calls wrote them.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -66,7 +79,17 @@ thread_local! {
     /// Whether a test on this thread reads textures back whatever the
     /// switch says.
     pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// A test's word on [`whole`], for its own thread alone; none as the
+    /// switch says.
+    pub(crate) static WHOLE_TESTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
+
+/// Whether a submission of the game's cut at its waits copies the textures
+/// read back behind its last part alone, and a laid texture counts as
+/// written by the lists whose calls write it: `RAVANA_READBACKS_WHOLE`, on
+/// unless 0.
+static READBACKS_WHOLE: Flag = Flag::new("RAVANA_READBACKS_WHOLE", Rule::OnUnlessZero);
 
 /// The copy-source state.
 const COPY_SOURCE: u32 = 0x800;
@@ -160,10 +183,18 @@ enum Counted {
     /// Items whose pitch a copy cannot write, their blocks' rows at the
     /// card's.
     ItemPitches = 15,
+    /// Textures an earlier part of a cut submission wrote, held for its
+    /// last part.
+    HeldForLast = 16,
+    /// Held textures a last part copied that its own lists did not write.
+    TakenAtLast = 17,
+    /// Laid textures copied as the game's calls wrote them, where no
+    /// barrier of the run took them into a layout that writes.
+    CallWrites = 18,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 16;
+const COUNTED: usize = 19;
 
 /// Where the game's lock of a texture keeps what a Map of it reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +260,18 @@ pub fn wanted() -> bool {
     {
         TEXTURE_READBACKS.on()
     }
+}
+
+/// Whether a submission cut at its waits copies the textures read back
+/// behind its last part alone, and a laid texture counts as written by the
+/// lists whose calls write it: `RAVANA_READBACKS_WHOLE`, a test's word
+/// first.
+pub fn whole() -> bool {
+    #[cfg(test)]
+    if let Some(whole) = WHOLE_TESTED.get() {
+        return whole;
+    }
+    READBACKS_WHOLE.on()
 }
 
 /// Lets the buffer of the texture whose resource object is at `resource`
@@ -310,6 +353,7 @@ pub unsafe fn buffer_of(host: &Host, resource: usize) -> Option<usize> {
         format!("the read-back of the texture at {resource:#x}, {total} bytes")
     });
     let cpu = buffer.cpu;
+    copy.mark_read_back();
     let kept = Arc::new(Kept {
         copy: Mutex::new(Arc::downgrade(&copy)),
         shape: shape_of(&copy),
@@ -415,11 +459,36 @@ pub struct Behind {
     kept: Arc<Kept>,
 }
 
+/// Whether `lists` write `copy`: one took it in a state that writes it, or
+/// a barrier of the game's into a layout that writes it; and, with
+/// [`whole`], whether only the game's calls in one wrote it, the copy laid
+/// out by the game's barriers.
+fn wrote_by(lists: &[&HostList], copy: &Arc<PcTexture>) -> (bool, bool) {
+    let by_states = lists.iter().any(|list| {
+        list.noted()
+            .iter()
+            .any(|noted| noted.written && Arc::ptr_eq(&noted.copy, copy))
+            || list
+                .laid()
+                .iter()
+                .any(|lay| lay.written && Arc::ptr_eq(&lay.copy, copy))
+    });
+    let by_calls = !by_states
+        && whole()
+        && lists.iter().any(|list| {
+            list.title_wrote()
+                .iter()
+                .any(|written| Arc::ptr_eq(written, copy))
+        });
+    (by_states, by_calls)
+}
+
 /// The kept textures to copy behind a submission whose lists are `lists`:
-/// those a list wrote, and those pending; the copies of textures whose
-/// copies went are let go, and a texture's copy made again is copied from.
-/// The textures' objects are asked for under the lock their release takes
-/// to let them go, so none is asked for once released.
+/// those a list wrote, as `wrote_by` says, and those pending; the copies
+/// of textures whose copies went are let go, and a texture's copy made
+/// again is copied from. The textures' objects are asked for under the
+/// lock their release takes to let them go, so none is asked for once
+/// released.
 pub fn written(lists: &[&HostList]) -> Vec<Behind> {
     if !ANY.load(Ordering::Acquire) {
         return Vec::new();
@@ -437,6 +506,7 @@ pub fn written(lists: &[&HostList]) -> Vec<Behind> {
                 (Some(now), _) if shape_of(&now) == kept.shape => {
                     *seen = Arc::downgrade(&now);
                     kept.pending.store(true, Ordering::Release);
+                    now.mark_read_back();
                     now
                 }
                 _ => {
@@ -445,16 +515,11 @@ pub fn written(lists: &[&HostList]) -> Vec<Behind> {
                 }
             }
         };
-        let wrote = lists.iter().any(|list| {
-            list.noted()
-                .iter()
-                .any(|noted| noted.written && Arc::ptr_eq(&noted.copy, &copy))
-                || list
-                    .laid()
-                    .iter()
-                    .any(|lay| lay.written && Arc::ptr_eq(&lay.copy, &copy))
-        });
-        if wrote || kept.pending.swap(false, Ordering::AcqRel) {
+        let (by_states, by_calls) = wrote_by(lists, &copy);
+        if by_calls {
+            tally(Counted::CallWrites, 1);
+        }
+        if by_states || by_calls || kept.pending.swap(false, Ordering::AcqRel) {
             behind.push(Behind { copy, kept });
         }
     }
@@ -467,6 +532,65 @@ pub fn written(lists: &[&HostList]) -> Vec<Behind> {
         tally(Counted::Gone, u64::try_from(gone.len()).unwrap_or(0));
     }
     behind
+}
+
+/// The textures read back that the parts of a game submission cut at its
+/// waits wrote before its last part, held for that part to copy behind
+/// it, with `RAVANA_READBACKS_WHOLE`.
+#[derive(Debug, Default)]
+pub struct Held {
+    /// The textures, each kept texture once, with its newest copy.
+    behind: Mutex<Vec<Behind>>,
+}
+
+impl Held {
+    /// The textures held, locked.
+    fn behind(&self) -> MutexGuard<'_, Vec<Behind>> {
+        self.behind.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What a run holding parts of game submissions cut at their waits copies
+/// behind it of `textures`, those its own lists wrote, `parts` naming each
+/// such submission's held textures, once, and whether the run holds its
+/// last part: with a submission whose last part is still to come, nothing,
+/// every texture held for that part, each kept texture once with its
+/// newest copy; else `textures` and the held textures of each submission
+/// whose last part it holds that its own lists did not write. Counted.
+pub fn through(parts: &[(Arc<Held>, bool)], mut textures: Vec<Behind>) -> Vec<Behind> {
+    for (held, _) in parts.iter().filter(|(_, last)| *last) {
+        let taken = std::mem::take(&mut *held.behind());
+        for texture in taken {
+            if !textures
+                .iter()
+                .any(|own| Arc::ptr_eq(&own.kept, &texture.kept))
+            {
+                tally(Counted::TakenAtLast, 1);
+                textures.push(texture);
+            }
+        }
+    }
+    let later = parts.iter().find(|(held, last)| {
+        !*last
+            && !parts
+                .iter()
+                .any(|(other, done)| *done && Arc::ptr_eq(other, held))
+    });
+    let Some((held, _)) = later else {
+        return textures;
+    };
+    let mut kept = held.behind();
+    for texture in textures {
+        tally(Counted::HeldForLast, 1);
+        match kept
+            .iter()
+            .position(|known| Arc::ptr_eq(&known.kept, &texture.kept))
+        {
+            Some(at) => kept[at] = texture,
+            None => kept.push(texture),
+        }
+    }
+    Vec::new()
 }
 
 /// Where a copy location names: a subresource of a texture, by index, or
@@ -775,7 +899,9 @@ pub fn item_free(block: usize) -> bool {
 }
 
 /// Tells the textures read back of the last second, when any are kept,
-/// and the read-back items' blocks.
+/// the read-back items' blocks, and the textures held for a cut
+/// submission's last part, taken there and copied as the game's calls
+/// wrote them.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
@@ -808,7 +934,10 @@ fn speak(frames: u64, _long: bool) {
         items_uncopied = counts[Counted::ItemsUncopied as usize],
         items_freed = counts[Counted::ItemsFreed as usize],
         item_pitches = counts[Counted::ItemPitches as usize],
-        "textures read back per frame (RAVANA_TEXTURE_READBACKS)"
+        held_for_last = counts[Counted::HeldForLast as usize],
+        taken_at_last = counts[Counted::TakenAtLast as usize],
+        call_writes = counts[Counted::CallWrites as usize],
+        "textures read back per frame (RAVANA_TEXTURE_READBACKS); a cut submission's held for its last part and taken there, and laid ones written by the game's calls alone (RAVANA_READBACKS_WHOLE)"
     );
 }
 

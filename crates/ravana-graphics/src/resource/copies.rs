@@ -193,6 +193,9 @@ pub struct PcTexture {
     /// The format outside its family its views may read it in, its copy
     /// made castable to it (`super::casts`); 0 for none.
     cast_to: u32,
+    /// Whether the game reads it on the processor through a read-back
+    /// buffer (`super::read_backs`).
+    read_back: AtomicBool,
 }
 
 /// Where a copy's memory lies: its own, a piece of a block of one of the
@@ -362,6 +365,18 @@ impl PcTexture {
     /// Whether the card wrote it.
     pub fn is_written(&self) -> bool {
         self.written.load(Ordering::Acquire)
+    }
+
+    /// Marks it as read by the game on the processor through a read-back
+    /// buffer.
+    pub fn mark_read_back(&self) {
+        self.read_back.store(true, Ordering::Release);
+    }
+
+    /// Whether the game reads it on the processor through a read-back
+    /// buffer.
+    pub fn is_read_back(&self) -> bool {
+        self.read_back.load(Ordering::Acquire)
     }
 
     /// Takes it as never uploaded, so its next upload reads its memory
@@ -1296,11 +1311,9 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             taken_out: AtomicBool::new(false),
             spot,
             cast_to,
+            read_back: AtomicBool::new(false),
         };
-        let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
-        if made.is_power_of_two() {
-            tracing::info!(target: "d3d12", made, "PC copies of the title's textures made");
-        }
+        count_made();
         let copy = Arc::new(copy);
         if shared {
             super::shared::note_copy(state.address(), &copy);
@@ -1317,6 +1330,14 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         copy.touch(super::room::now_ms(), crate::queue::presents());
     }
     slot.clone()
+}
+
+/// Counts a copy made by [`copy_of`], the count said at each power of two.
+fn count_made() {
+    let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+    if made.is_power_of_two() {
+        tracing::info!(target: "d3d12", made, "PC copies of the title's textures made");
+    }
 }
 
 /// The host texture of a copy of the texture `state` from level `base`,
@@ -2205,6 +2226,7 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         taken_out: AtomicBool::new(false),
         spot: None,
         cast_to: 0,
+        read_back: AtomicBool::new(false),
     }))
 }
 
@@ -2281,6 +2303,7 @@ pub fn card_levels(
         taken_out: AtomicBool::new(false),
         spot,
         cast_to: 0,
+        read_back: AtomicBool::new(false),
     });
     CARD_LEVELS
         .lock()
