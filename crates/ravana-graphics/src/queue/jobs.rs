@@ -247,10 +247,21 @@ enum Count {
     OnSignals,
     /// Microseconds spent inside `ExecuteCommandLists`.
     Executing,
+    /// Submissions whose lists' calls were applied after they were put,
+    /// counted as the line turns each into its parts.
+    Gathered,
+    /// Microseconds from each one's put to the last of its lists giving
+    /// what it gives, summed.
+    Gathering,
+    /// The longest of them.
+    GatheringLongest,
+    /// Microseconds from that to the line turning it into its parts,
+    /// summed.
+    GatheredWaiting,
 }
 
 /// The kinds counted.
-const COUNTS: usize = 19;
+const COUNTS: usize = 23;
 
 /// Counts a call that put lists on the queue that draws, for the line.
 pub fn note_queue_call() {
@@ -680,6 +691,7 @@ impl LineWork for LineJob {
                 entered,
             }];
         };
+        note_gathered(&gathering.gathered, put);
         let jobs = jobs_of(queue, gathering.runs(), put);
         let runs = jobs.iter().filter(|job| job.is_submission()).count();
         let runs = u64::try_from(runs).unwrap_or(u64::MAX);
@@ -789,6 +801,23 @@ fn tally_since(kind: Count, since: Instant) {
         kind,
         u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX),
     );
+}
+
+/// Counts a submission put into the line at `put` whose lists, `gathered`,
+/// all gave what they give, as the line turns it into its parts now: the
+/// time from the put to the last list given, the longest of them, and the
+/// time since; nothing for one not done.
+fn note_gathered(gathered: &Gathered, put: Instant) {
+    let Some(done) = gathered.done_at() else {
+        return;
+    };
+    let micros =
+        |elapsed: std::time::Duration| u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    let took = micros(done.saturating_duration_since(put));
+    tally(Count::Gathered, 1);
+    tally(Count::Gathering, took);
+    COUNTED[Count::GatheringLongest as usize].fetch_max(took, Ordering::Relaxed);
+    tally(Count::GatheredWaiting, micros(done.elapsed()));
 }
 
 /// The queues' last jobs done, locked.
@@ -1205,7 +1234,10 @@ fn speak_second(
 /// others were joined to and those joined to them, of those the ones of
 /// another queue than their group's first, the depth and the times handed
 /// to Ravana's extended figures while they show. It also logs the time
-/// spent inside `ExecuteCommandLists`.
+/// spent inside `ExecuteCommandLists`, and of the submissions whose lists'
+/// calls were applied after they were put, those turned into their parts,
+/// with the time from the put to the last list given on average and at the
+/// longest, and the time from that to their turn on average.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and microseconds are far below 2^52"
@@ -1215,12 +1247,17 @@ fn speak_counts(counted: &[u64; COUNTS], frames: f64) {
     let per = |kind: Count| of(kind) as f64 / frames;
     let ms = |kind: Count| of(kind) as f64 / 1_000.0 / frames;
     let depth = of(Count::Depth) as f64 / of(Count::Submissions).max(1) as f64;
+    let gathered = of(Count::Gathered).max(1) as f64;
     let on_processor = LINE_CLOCK
         .get()
         .and_then(ravana_sys::cpu::ThreadClock::spent)
         .map_or(0.0, |spent| {
             processor_ms(spent, LINE_SPENT.swap(spent, Ordering::Relaxed), frames)
         });
+    let gathering = (
+        of(Count::Gathering) as f64 / 1_000.0 / gathered,
+        of(Count::GatheringLongest) as f64 / 1_000.0,
+    );
     crate::output::overlay::line_second(
         (depth, of(Count::Deepest)),
         (ms(Count::Working), on_processor),
@@ -1261,7 +1298,11 @@ fn speak_counts(counted: &[u64; COUNTS], frames: f64) {
         across = format_args!("{:.1}", per(Count::Across)),
         queue_calls = format_args!("{:.1}", per(Count::QueueCalls)),
         execute_ms = format_args!("{:.2}", ms(Count::Executing)),
-        "the submission line, a frame"
+        gathered = format_args!("{:.1}", per(Count::Gathered)),
+        gathering_ms = format_args!("{:.2}", gathering.0),
+        gathering_longest_ms = format_args!("{:.2}", gathering.1),
+        gathered_waiting_ms = format_args!("{:.2}", of(Count::GatheredWaiting) as f64 / 1_000.0 / gathered),
+        "the submission line, a frame; of the submissions whose lists' calls were applied after they were put, those turned into their parts, the milliseconds from the put to the last list given on average and at the longest, and from that to their turn on average"
     );
 }
 

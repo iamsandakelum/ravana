@@ -7,13 +7,16 @@
 //! every list's calls before it, and closures of every size and alignment
 //! are applied and dropped once; the kind of core a thread runs on is
 //! told; the threads are counted by the switch where set, else by the
-//! room the run's placement leaves them, eight at least.
+//! room the run's placement leaves them, eight at least; and with streams
+//! due first a thread takes a stream holding calls of a submitted
+//! recording before streams recorded ahead that came first.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{Chunk, Cost, Stream, core_kind, count_of, top, trimmed};
+use super::{Chunk, Cost, Stream, core_kind, count_of, take_next, top, trimmed};
 
 /// A stream and what its calls added as they were applied.
 type Written = (Arc<Stream>, Arc<Mutex<Vec<u32>>>);
@@ -29,6 +32,97 @@ fn write_down(stream: &Arc<Stream>, seen: &Arc<Mutex<Vec<u32>>>, count: u32) {
                 .push(number);
         });
     }
+}
+
+/// A stream in line, holding calls of a submitted recording when `due`.
+fn in_line(due: bool) -> Arc<Stream> {
+    let stream = Arc::new(Stream::default());
+    stream.due.store(due, Ordering::Release);
+    stream
+}
+
+/// The threads take the streams in line in the order they came; with
+/// streams due first, those holding calls of a submitted recording first,
+/// in the order they came, then the rest in theirs.
+#[test]
+fn streams_due_go_first_when_asked() {
+    let streams: Vec<Arc<Stream>> = [false, false, true, false, true]
+        .into_iter()
+        .map(in_line)
+        .collect();
+    let order = |due_first: bool| {
+        let mut waiting: VecDeque<Arc<Stream>> = streams.iter().cloned().collect();
+        let mut taken = Vec::new();
+        while let Some(stream) = take_next(&mut waiting, due_first) {
+            let at = streams.iter().position(|known| Arc::ptr_eq(known, &stream));
+            taken.push(at.unwrap_or(usize::MAX));
+        }
+        taken
+    };
+    assert_eq!(order(false), [0, 1, 2, 3, 4]);
+    assert_eq!(order(true), [2, 4, 0, 1, 3]);
+}
+
+/// Waits until `gate` opens.
+fn wait_gate(gate: &(Mutex<bool>, Condvar)) {
+    let (open, wake) = gate;
+    let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
+    while !*open {
+        open = wake.wait(open).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// Opens `gate`.
+fn open_gate(gate: &(Mutex<bool>, Condvar)) {
+    let (open, wake) = gate;
+    *open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    wake.notify_all();
+}
+
+/// With every thread held, a stream recorded ahead for each thread handed
+/// over, each held in its first call, then a stream holding a submitted
+/// recording: let go with streams due first, a thread takes the submitted
+/// one first, its call running while the threads that took streams
+/// recorded ahead are held; in the order they came, the threads take the
+/// streams recorded ahead and the submitted one stays in line until one of
+/// them is done. Each stream's calls run in their order either way.
+#[test]
+fn a_submitted_stream_goes_before_streams_recorded_ahead() {
+    let mut early = Vec::new();
+    for due_first in [true, false] {
+        super::force_due_first(Some(due_first));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let hold = super::hold_every_thread();
+        let ahead: Vec<Written> = (0..super::threads())
+            .map(|_| {
+                let (stream, seen) = (Arc::new(Stream::default()), Arc::default());
+                let shut = Arc::clone(&gate);
+                stream.defer(move || wait_gate(&shut));
+                write_down(&stream, &seen, 3);
+                stream.flush();
+                (stream, seen)
+            })
+            .collect();
+        let submitted = Arc::new(Stream::default());
+        let ran = Arc::new(AtomicBool::new(false));
+        let marked = Arc::clone(&ran);
+        submitted.defer_submitted(move || marked.store(true, Ordering::Release));
+        hold.release();
+        let started = Instant::now();
+        while !ran.load(Ordering::Acquire) && started.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        early.push(ran.load(Ordering::Acquire));
+        open_gate(&gate);
+        submitted.settle();
+        for (stream, seen) in &ahead {
+            stream.settle();
+            let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(*seen, [0, 1, 2]);
+        }
+    }
+    super::force_due_first(None);
+    assert_eq!(early, [true, false]);
 }
 
 /// A stream applies 5,000 calls in the order they were written down, over

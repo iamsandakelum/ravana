@@ -16,7 +16,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12Resource};
@@ -3152,6 +3152,8 @@ pub struct Gathered {
     /// The write log's stamp of the game's submit, each list's side given
     /// it; 0 when questions are not asked ahead.
     put: u64,
+    /// When the last list gave what it gives; none before.
+    done_at: OnceLock<Instant>,
 }
 
 impl std::fmt::Debug for Gathered {
@@ -3173,12 +3175,14 @@ impl Gathered {
             slots: Mutex::new(((0..count).map(|_| None).collect(), count)),
             filled: Condvar::new(),
             put,
+            done_at: OnceLock::new(),
         }
     }
 
     /// Fills slot `index` with what its list gives, each side given the
-    /// submit's stamp; the last asks ahead what the lists refresh when none
-    /// was cut at a wait, before it wakes those waiting and the line.
+    /// submit's stamp; the last is timed, and asks ahead what the lists
+    /// refresh when none was cut at a wait, before it wakes those waiting
+    /// and the line.
     fn fill(&self, index: usize, mut given: Given) {
         if self.put != 0 {
             for (_, side) in &mut given.1 {
@@ -3193,6 +3197,9 @@ impl Gathered {
                 *slot = Some(given);
             }
             let last = *left == 0;
+            if last {
+                let _ = self.done_at.set(Instant::now());
+            }
             let whole = filled.iter().flatten().all(|(cut, _)| !cut);
             let asked = (last && self.put != 0 && whole).then(|| {
                 let lists: Vec<&HostList> = filled
@@ -3216,6 +3223,12 @@ impl Gathered {
     /// Whether every list has given what it gives.
     pub fn done(&self) -> bool {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner).1 == 0
+    }
+
+    /// When the last list gave what it gives; none while any is still to
+    /// come.
+    pub fn done_at(&self) -> Option<Instant> {
+        self.done_at.get().copied()
     }
 
     /// Whether every list has given what it gives and one of the parts
@@ -3357,5 +3370,23 @@ mod tests {
         let (none, no_repeats) = once_each(std::iter::empty::<&Arc<u32>>());
         assert_eq!(none.len(), 0);
         assert_eq!(no_repeats, 0);
+    }
+
+    /// A submission's lists tell when the last of them gave what it gives:
+    /// nothing while one is still to come, then an instant no earlier than
+    /// the first list's, which a list given again does not move.
+    #[test]
+    fn the_last_list_given_is_timed() {
+        let gathered = super::Gathered::new(2, 0);
+        let before = std::time::Instant::now();
+        gathered.fill(0, (false, Vec::new()));
+        let one = gathered.done_at();
+        gathered.fill(1, (false, Vec::new()));
+        let done = gathered.done_at();
+        gathered.fill(1, (false, Vec::new()));
+        assert!(one.is_none());
+        assert!(done.is_some_and(|at| at >= before));
+        assert_eq!(gathered.done_at(), done);
+        assert!(gathered.done());
     }
 }
