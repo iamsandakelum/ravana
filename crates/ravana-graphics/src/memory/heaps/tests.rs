@@ -17,7 +17,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::Interface;
 
 use super::{
-    Cut, HEAP, LEAN_ROOM, LET_GO_ROOM, MOST, Place, RESERVE, STEP, Table, piece_len, spares_for,
+    Cut, Group, HEAP, LEAN_ROOM, LET_GO_ROOM, MOST, Place, RESERVE, STEP, Table, heap_bytes_for,
+    piece_len, spares_for,
 };
 use crate::host::Host;
 use crate::memory::factory::{self, Buffer, Kind};
@@ -40,6 +41,96 @@ fn named_table(heaps: u32) -> Table<u32> {
         table.add(heap);
     }
     table
+}
+
+/// A piece of `len` bytes cut from `table`, stand-in heaps numbered from
+/// `next` added as the keeper would until one has room.
+fn cut_adding(table: &mut Table<u32>, len: u64, next: &mut u32) -> Cut {
+    loop {
+        if let Some((cut, _)) = table.cut(Place::WriteBack, len) {
+            return cut;
+        }
+        table.add(*next);
+        *next += 1;
+    }
+}
+
+/// The free room left in the write-back named tables, heaps of `heap`
+/// bytes keeping `spares` empty ones, after 64 windows of 4 MiB were cut
+/// between 16 long-lived named pieces of 1 MiB, every fourth window
+/// followed by one, the windows in tables of their own when `apart`, and
+/// the windows given back, cleared and swept twice.
+fn room_after_windows(apart: bool, heap: u64, spares: usize) -> u64 {
+    let mut named = Table::<u32>::sized(true, heap);
+    let mut windows = Table::<u32>::of(Group::Windows, heap);
+    let mut next = 1;
+    let mut given = Vec::new();
+    for at in 0..64 {
+        let table = if apart { &mut windows } else { &mut named };
+        given.push(cut_adding(table, 4 << 20, &mut next));
+        if at % 4 == 3 {
+            cut_adding(&mut named, 1 << 20, &mut next);
+        }
+    }
+    for cut in given {
+        let table = if apart { &mut windows } else { &mut named };
+        table.give(cut, 1);
+    }
+    for table in [&mut named, &mut windows] {
+        for _ in 0..2 {
+            let (waiting, _) = table.take_uncleared(1);
+            let cuts: Vec<Cut> = waiting.iter().map(|(cut, _)| *cut).collect();
+            table.cleared(&cuts);
+            table.rest_keeping(1, spares, None);
+        }
+    }
+    named.figures().free + windows.figures().free
+}
+
+/// Windows cut from tables of their own empty their heaps once they go,
+/// and the sweep lets those heaps go, so the write-back named tables keep
+/// at most two heaps of free room: with a small PC's heaps of 32 MiB and no
+/// spare, and with heaps of 128 MiB and one; in one table with heaps of
+/// 128 MiB, as before, the long-lived pieces kept three heaps holding
+/// 368 MiB free.
+#[test]
+fn windows_leave_their_heaps() {
+    let mib = 1_u64 << 20;
+    let together = room_after_windows(false, HEAP, 1);
+    assert_eq!(together, 368 * mib);
+    let small = room_after_windows(true, 32 * mib, 0);
+    assert!(small <= 2 * 32 * mib, "{}", small >> 20);
+    let large = room_after_windows(true, HEAP, 1);
+    assert!(large <= 2 * HEAP, "{}", large >> 20);
+}
+
+/// The heaps of the PC's memory hold 128 MiB, or 32 MiB with 16 GiB of
+/// memory or less, a switch set winning down to the most a piece takes;
+/// the card's hold 128 MiB whatever the tier.
+#[test]
+fn pc_heaps_follow_the_tier() {
+    use ravana_sys::memory::Tier;
+    let mib = 1_u64 << 20;
+    assert_eq!(
+        heap_bytes_for(Place::WriteBack, Tier::Large, None),
+        128 * mib
+    );
+    assert_eq!(
+        heap_bytes_for(Place::Upload, Tier::Limited, None),
+        128 * mib
+    );
+    assert_eq!(
+        heap_bytes_for(Place::WriteBack, Tier::Small, None),
+        32 * mib
+    );
+    assert_eq!(heap_bytes_for(Place::ReadBack, Tier::Small, None), 32 * mib);
+    assert_eq!(heap_bytes_for(Place::Card, Tier::Small, None), HEAP);
+    assert_eq!(
+        heap_bytes_for(Place::Upload, Tier::Large, Some(64)),
+        64 * mib
+    );
+    assert_eq!(heap_bytes_for(Place::Upload, Tier::Large, Some(8)), MOST);
+    assert_eq!(heap_bytes_for(Place::Card, Tier::Large, Some(64)), HEAP);
 }
 
 /// In a named buffers' table, a piece the card is done with waits to be
@@ -376,8 +467,8 @@ fn an_empty_upload_heap_goes_while_the_room_holds() {
         return;
     };
     let (Some(first), Some(second)) = (
-        super::make(host, Place::Upload, false),
-        super::make(host, Place::Upload, false),
+        super::make(host, Place::Upload, Group::Lists),
+        super::make(host, Place::Upload, Group::Lists),
     ) else {
         return;
     };
@@ -462,16 +553,19 @@ fn the_lean_line_lets_the_measured_spare_go() {
 
 /// Past the kept textures' target a table of the card's keeps one empty
 /// heap with the card's spare and none without it, and one under the
-/// target; a table of the PC's keeps none while the PC is short and one
-/// otherwise, whatever the card's spare.
+/// target; a table of the PC's keeps none while the PC is short and its
+/// tier's otherwise, one or none with 16 GiB of memory or less, whatever
+/// the card's spare.
 #[test]
 fn the_card_keeps_a_spare_past_its_target() {
-    assert_eq!(spares_for(Place::Card, (true, false), true), 1);
-    assert_eq!(spares_for(Place::Card, (true, false), false), 0);
-    assert_eq!(spares_for(Place::Card, (false, true), false), 1);
-    assert_eq!(spares_for(Place::Upload, (true, true), true), 0);
-    assert_eq!(spares_for(Place::WriteBack, (true, false), true), 1);
-    assert_eq!(spares_for(Place::ReadBack, (false, false), false), 1);
+    assert_eq!(spares_for(Place::Card, (true, false), true, 1), 1);
+    assert_eq!(spares_for(Place::Card, (true, false), false, 1), 0);
+    assert_eq!(spares_for(Place::Card, (false, true), false, 1), 1);
+    assert_eq!(spares_for(Place::Upload, (true, true), true, 1), 0);
+    assert_eq!(spares_for(Place::WriteBack, (true, false), true, 1), 1);
+    assert_eq!(spares_for(Place::ReadBack, (false, false), false, 1), 1);
+    assert_eq!(spares_for(Place::WriteBack, (false, false), true, 0), 0);
+    assert_eq!(spares_for(Place::Card, (false, false), true, 0), 1);
 }
 
 /// The card's named table of a 31-minute run, its pieces standing at
@@ -501,7 +595,7 @@ fn the_card_spare_ends_the_remaking() {
                 made += 1;
             }
             let over = table.figures().heaps > 8;
-            let spares = spares_for(Place::Card, (over, false), card_spare);
+            let spares = spares_for(Place::Card, (over, false), card_spare, 1);
             gone += table.rest_keeping(0, spares, None).len();
         }
         (made, gone)

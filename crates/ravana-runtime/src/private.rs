@@ -57,7 +57,12 @@ const PROBES: [usize; 3] = [64, 64 << 10, 4 << 20];
 const HEAP: &str = "ravana_heap";
 
 /// The names given to Ravana's kept heaps in the PC's memory.
-const PC_HEAPS: [&str; 3] = ["upload_heap", "read_back_heap", "write_back_heap"];
+const PC_HEAPS: [&str; 4] = [
+    "upload_heap",
+    "read_back_heap",
+    "write_back_heap",
+    "window_heap",
+];
 
 /// The name given to the streamed arena.
 const ARENA: &str = "streamed_arena";

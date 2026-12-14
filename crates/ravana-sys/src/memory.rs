@@ -187,6 +187,9 @@ pub struct Tiered {
     pub dstorage_workers: usize,
     /// The mebibytes streamed memory may take past the game's pool budget.
     pub stream_headroom_mib: u64,
+    /// The mebibytes of a kept heap of the PC's memory buffers are cut
+    /// from, and the empty heaps each such table keeps.
+    pub pc_heaps: (u64, usize),
 }
 
 impl Tiered {
@@ -211,6 +214,7 @@ impl Tiered {
                 thin_spare_chunks: 256,
                 dstorage_workers: 12,
                 stream_headroom_mib: 1024,
+                pc_heaps: (128, 1),
             },
             Tier::Limited => Self {
                 workers: Share {
@@ -230,6 +234,7 @@ impl Tiered {
                 thin_spare_chunks: 256,
                 dstorage_workers: 12,
                 stream_headroom_mib: 1024,
+                pc_heaps: (128, 1),
             },
             Tier::Small => Self {
                 workers: Share {
@@ -249,6 +254,7 @@ impl Tiered {
                 thin_spare_chunks: 64,
                 dstorage_workers: 6,
                 stream_headroom_mib: 0,
+                pc_heaps: (32, 0),
             },
         }
     }
@@ -424,6 +430,7 @@ mod tests {
                     thin_spare_chunks: 256,
                     dstorage_workers: 12,
                     stream_headroom_mib: 1024,
+                    pc_heaps: (128, 1),
                 },
             ),
             (
@@ -441,6 +448,7 @@ mod tests {
                     thin_spare_chunks: 256,
                     dstorage_workers: 12,
                     stream_headroom_mib: 1024,
+                    pc_heaps: (128, 1),
                 },
             ),
             (
@@ -458,6 +466,7 @@ mod tests {
                     thin_spare_chunks: 64,
                     dstorage_workers: 6,
                     stream_headroom_mib: 0,
+                    pc_heaps: (32, 0),
                 },
             ),
         ];

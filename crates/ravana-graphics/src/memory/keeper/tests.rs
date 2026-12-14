@@ -100,7 +100,7 @@ fn fill(host: &Host, kind: Kind, buffer: &Buffer, source: &Buffer) {
 fn named_buffers_come_cleared(host: &Host) {
     let mut clearer = None;
     for (_, place) in KINDS {
-        assert!(heaps::take_named(host, place, BYTES).is_none());
+        assert!(heaps::take_named(host, place, BYTES, heaps::Group::Named).is_none());
     }
     let made = super::pass(host, &mut clearer);
     assert!(made.heaps >= 4, "{made:?}");
@@ -350,7 +350,7 @@ fn placed_child() {
         .unwrap_or_else(PoisonError::into_inner);
     let host = crate::host::host().unwrap();
     let mut clearer = None;
-    assert!(heaps::take_named(host, Place::Card, BYTES).is_none());
+    assert!(heaps::take_named(host, Place::Card, BYTES, heaps::Group::Named).is_none());
     super::pass(host, &mut clearer);
     let low = factory::make(host, Kind::Unordered, STEP).unwrap();
     let high = factory::make(host, Kind::Unordered, STEP).unwrap();

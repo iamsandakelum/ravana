@@ -198,8 +198,8 @@ pub fn pass(host: &Host, clearer: &mut Option<Clearer>) -> Pass {
         done.cleared_bytes += bytes;
     }
     for place in heaps::ALL {
-        for named in [false, true] {
-            if heaps::keep_room(host, place, named) {
+        for group in heaps::GROUPS_ALL {
+            if heaps::keep_room(host, place, group) {
                 done.heaps += 1;
             }
         }

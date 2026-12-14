@@ -41,12 +41,20 @@
 //! and have it made again once the card stands under the target
 //! (`RAVANA_CARD_SPARE`; with it 0 the sweep lets them all go), and for
 //! the PC's while it is short, whose empty heaps the sweep lets go.
+//!
+//! Windows on the game's memory, named buffers of 4 MiB that come and go
+//! in bursts, are cut from named tables of their own, unless
+//! `RAVANA_WINDOWS_APART=0`, so the heaps a burst filled empty as its
+//! windows go and leave, where among the long-lived named pieces they
+//! kept heaps of free room made resident. The heaps of the PC's memory
+//! hold `RAVANA_PC_HEAP_MB` MiB, 128 unless set, 32 with 16 GiB of memory
+//! or less, where its tables keep no empty heap; the card's hold 128 MiB.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM,
@@ -64,7 +72,8 @@ use crate::resource::room::now_ms;
 /// `RAVANA_PLACED_BUFFERS`, on unless 0.
 static PLACED: Flag = Flag::new("RAVANA_PLACED_BUFFERS", Rule::OnUnlessZero);
 
-/// The bytes of a heap: 128 MiB.
+/// The bytes of a heap of the card's memory, and of the PC's unless the
+/// PC's memory tier or `RAVANA_PC_HEAP_MB` says otherwise: 128 MiB.
 pub const HEAP: u64 = 128 << 20;
 
 /// What pieces are cut on: 64 KiB.
@@ -73,12 +82,55 @@ pub const STEP: u64 = 64 << 10;
 /// The most bytes a piece takes: 32 MiB; a larger buffer is committed.
 pub const MOST: u64 = 32 << 20;
 
-/// The free bytes the keeper keeps in every table in use: half a heap, a
-/// heap made ahead once the room falls under it.
+/// The free bytes the keeper keeps in every table in use of the card's
+/// memory: half a heap, a heap made ahead once the room falls under it;
+/// a table of the PC's keeps half of its own heap.
 pub const RESERVE: u64 = HEAP / 2;
 
-/// The empty heaps each memory keeps.
+/// The empty heaps each memory of the card's keeps.
 const SPARES: usize = 1;
+
+/// The least bytes of a heap of the PC's memory: the most a piece takes.
+const PC_HEAP_LEAST: u64 = MOST;
+
+/// Whether windows on the game's memory are cut from named tables of their
+/// own: `RAVANA_WINDOWS_APART`, on unless 0.
+static WINDOWS_APART: Flag = Flag::new("RAVANA_WINDOWS_APART", Rule::OnUnlessZero);
+
+/// The MiB of a heap of the PC's memory: `RAVANA_PC_HEAP_MB`, the PC's
+/// memory tier's unless set.
+static PC_HEAP_MB: Number = Number::new("RAVANA_PC_HEAP_MB");
+
+/// The bytes of a heap of `place` on a PC of `tier`, `asked` MiB for the
+/// PC's memory when set: 128 MiB for the card's; for the PC's the tier's,
+/// 128 MiB or 32 MiB with 16 GiB of memory or less, at least the most a
+/// piece takes, in whole MiB.
+pub fn heap_bytes_for(place: Place, tier: ravana_sys::memory::Tier, asked: Option<i64>) -> u64 {
+    if place == Place::Card {
+        return HEAP;
+    }
+    asked
+        .and_then(|mib| u64::try_from(mib).ok())
+        .unwrap_or(ravana_sys::memory::Tiered::of(tier).pc_heaps.0)
+        .saturating_mul(1 << 20)
+        .max(PC_HEAP_LEAST)
+}
+
+/// The bytes of a heap of `place` for this run.
+pub fn heap_bytes(place: Place) -> u64 {
+    heap_bytes_for(place, ravana_sys::memory::tier(), PC_HEAP_MB.get())
+}
+
+/// The empty heaps each table of the PC's memory keeps: one, or none with
+/// 16 GiB of memory or less.
+fn pc_spares() -> usize {
+    ravana_sys::memory::tiered().pc_heaps.1
+}
+
+/// Whether windows on the game's memory are cut from tables of their own.
+pub fn windows_apart() -> bool {
+    WINDOWS_APART.on()
+}
 
 /// Whether each table of the card's memory keeps its empty heap while the
 /// card's use stands past the kept textures' target, as it does under it:
@@ -114,14 +166,15 @@ pub const LET_GO_ROOM: u64 = HEAP + RESERVE;
 /// grew by 29 MiB in five seconds at the most.
 pub const LEAN_ROOM: u64 = HEAP;
 
-/// The free room of a PC memory's heaps holding pieces from which the
-/// sweep lets its empty heap go: [`LEAN_ROOM`], or [`LET_GO_ROOM`] with
-/// `RAVANA_PC_HEAPS_LEAN=0`.
-fn let_go_room() -> u64 {
+/// The free room of a PC memory's heaps of `heap` bytes holding pieces
+/// from which the sweep lets its empty heap go: a heap, [`LEAN_ROOM`] for
+/// heaps of 128 MiB, or with `RAVANA_PC_HEAPS_LEAN=0` a heap and a half,
+/// [`LET_GO_ROOM`].
+fn let_go_room(heap: u64) -> u64 {
     if PC_HEAPS_LEAN.on() {
-        LEAN_ROOM
+        heap
     } else {
-        LET_GO_ROOM
+        heap + heap / 2
     }
 }
 
@@ -198,15 +251,47 @@ impl Place {
     }
 }
 
-/// A piece of a heap: its memory, whether it is a named buffer's, its
-/// heap's place in the table, its first byte in the heap and its bytes.
+/// The tables of each memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    /// Buffers for lists.
+    Lists,
+    /// Named buffers, cleared before they are cut again.
+    Named,
+    /// Windows on the game's memory, named buffers of tables of their own.
+    Windows,
+}
+
+/// The groups of tables.
+const GROUPS: usize = 3;
+
+/// The groups of tables in [`Group`]'s order.
+pub const GROUPS_ALL: [Group; GROUPS] = [Group::Lists, Group::Named, Group::Windows];
+
+impl Group {
+    /// Whether its pieces are cleared before they are cut again.
+    pub const fn clears(self) -> bool {
+        !matches!(self, Self::Lists)
+    }
+
+    /// Its word in lines, after the memory's.
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Lists => "",
+            Self::Named => " named",
+            Self::Windows => " windows",
+        }
+    }
+}
+
+/// A piece of a heap: its memory, the group of its table, its heap's place
+/// in the table, its first byte in the heap and its bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cut {
     /// Its memory.
     place: Place,
-    /// Whether it lies in a table of named buffers, cleared before it is
-    /// cut again.
-    named: bool,
+    /// The group of its table.
+    group: Group,
     /// Its heap's place in the table.
     heap: usize,
     /// Its first byte in the heap.
@@ -229,6 +314,11 @@ impl Cut {
     /// Its memory.
     pub const fn place(&self) -> Place {
         self.place
+    }
+
+    /// The group of its table.
+    pub const fn group(&self) -> Group {
+        self.group
     }
 }
 
@@ -259,9 +349,9 @@ struct Table<H> {
     retry_at: u64,
     /// Whether the device refused a buffer placed in this memory.
     refused: bool,
-    /// Whether a piece the card is done with is cleared before it is cut
-    /// again: a named buffers' table.
-    clears: bool,
+    /// The group of tables it is of; a piece the card is done with in a
+    /// group that clears waits to be cleared before it is cut again.
+    group: Group,
     /// The pieces the card is done with that wait to be cleared.
     uncleared: Vec<Cut>,
     /// The bytes of the pieces waiting to be cleared or being cleared.
@@ -273,6 +363,10 @@ struct Table<H> {
     added_at: u64,
     /// The heaps that came to it and those let go, so far.
     churn: [u64; 2],
+    /// The bytes of each of its heaps.
+    heap: u64,
+    /// Whether its heaps' bytes were set for the run's memory.
+    sized: bool,
 }
 
 /// What a memory's table holds: heaps, the bytes buffers hold, those
@@ -292,9 +386,21 @@ pub struct Figures {
 }
 
 impl<H: Clone> Table<H> {
-    /// An empty table, whose pieces are cleared before they are cut again
-    /// when `clears`.
+    /// An empty table of heaps of [`HEAP`] bytes, whose pieces are
+    /// cleared before they are cut again when `clears`.
     const fn new(clears: bool) -> Self {
+        Self::sized(clears, HEAP)
+    }
+
+    /// An empty table of heaps of `heap` bytes, whose pieces are cleared
+    /// before they are cut again when `clears`.
+    const fn sized(clears: bool, heap: u64) -> Self {
+        let group = if clears { Group::Named } else { Group::Lists };
+        Self::of(group, heap)
+    }
+
+    /// An empty table of `group`, heaps of `heap` bytes.
+    const fn of(group: Group, heap: u64) -> Self {
         Self {
             heaps: Vec::new(),
             resting: VecDeque::new(),
@@ -302,13 +408,31 @@ impl<H: Clone> Table<H> {
             held: 0,
             retry_at: 0,
             refused: false,
-            clears,
+            group,
             uncleared: Vec::new(),
             uncleared_bytes: 0,
             wanted: false,
             added_at: 0,
             churn: [0, 0],
+            heap,
+            sized: false,
         }
+    }
+
+    /// Sets its heaps' bytes to `heap` the first time, before it holds a
+    /// heap.
+    fn size_once(&mut self, heap: u64) {
+        if !self.sized {
+            self.sized = true;
+            if self.heaps.iter().all(Option::is_none) {
+                self.heap = heap;
+            }
+        }
+    }
+
+    /// The free bytes the keeper keeps in it: half a heap.
+    const fn reserve(&self) -> u64 {
+        self.heap / 2
     }
 
     /// Joins the resting pieces the card is done with, every submission up
@@ -328,7 +452,7 @@ impl<H: Clone> Table<H> {
         {
             self.resting.pop_front();
             self.resting_bytes = self.resting_bytes.saturating_sub(cut.len);
-            if self.clears {
+            if self.clears() {
                 self.uncleared_bytes += cut.len;
                 self.uncleared.push(cut);
             } else if let Some(kept) = self.heaps.get_mut(cut.heap).and_then(Option::as_mut) {
@@ -339,7 +463,7 @@ impl<H: Clone> Table<H> {
             .heaps
             .iter()
             .flatten()
-            .filter(|kept| !kept.free.whole(HEAP))
+            .filter(|kept| !kept.free.whole(self.heap))
             .map(|kept| kept.free.bytes())
             .sum();
         let spares = match reserve {
@@ -349,7 +473,7 @@ impl<H: Clone> Table<H> {
         let mut empty = 0;
         let mut gone = Vec::new();
         for slot in &mut self.heaps {
-            if slot.as_ref().is_some_and(|kept| kept.free.whole(HEAP)) {
+            if slot.as_ref().is_some_and(|kept| kept.free.whole(self.heap)) {
                 empty += 1;
                 if empty > spares
                     && let Some(kept) = slot.take()
@@ -390,13 +514,14 @@ impl<H: Clone> Table<H> {
     /// A piece of `len` bytes of `place` from the heap at `at`: the piece
     /// and its heap; none when it has no room for it.
     fn cut_in(&mut self, place: Place, at: usize, len: u64) -> Option<(Cut, H)> {
+        let group = self.group;
         let kept = self.heaps.get_mut(at)?.as_mut()?;
         let start = kept.free.take(len, STEP)?;
         self.held += len;
         Some((
             Cut {
                 place,
-                named: self.clears,
+                group,
                 heap: at,
                 start,
                 len,
@@ -412,7 +537,7 @@ impl<H: Clone> Table<H> {
         self.added_at = now_ms().max(1);
         let kept = Some(Kept {
             heap,
-            free: Ranges::new(HEAP),
+            free: Ranges::new(self.heap),
         });
         if let Some(at) = self.heaps.iter().position(Option::is_none) {
             self.heaps[at] = kept;
@@ -484,28 +609,36 @@ impl<H: Clone> Table<H> {
     }
 
     /// Whether the keeper makes it a heap now: it is in use, holding a heap
-    /// or wanted by a taker, takes heaps, and has less than [`RESERVE`]
+    /// or wanted by a taker, takes heaps, and has less than half a heap
     /// free.
     fn short_of_room(&self, now: u64) -> bool {
         let figures = self.figures();
         (figures.heaps > 0 || self.wanted)
             && !self.refused
             && now >= self.retry_at
-            && figures.free < RESERVE
+            && figures.free < self.reserve()
+    }
+
+    /// Whether a piece the card is done with waits to be cleared before it
+    /// is cut again.
+    const fn clears(&self) -> bool {
+        self.group.clears()
     }
 }
 
-/// Each memory's table of buffers for lists.
-static TABLES: [Mutex<Table<ID3D12Heap>>; PLACES] =
-    [const { Mutex::new(Table::new(false)) }; PLACES];
+/// Each memory's tables, by [`Group`]: of buffers for lists; of named
+/// buffers, cleared before they are cut again; and of windows on the
+/// game's memory, named buffers too. Their heaps' bytes are set for the
+/// run's memory at their first lock.
+static TABLES: [[Mutex<Table<ID3D12Heap>>; PLACES]; GROUPS] = [
+    [const { Mutex::new(Table::new(false)) }; PLACES],
+    [const { Mutex::new(Table::new(true)) }; PLACES],
+    [const { Mutex::new(Table::of(Group::Windows, HEAP)) }; PLACES],
+];
 
-/// Each memory's table of named buffers, cleared before they are cut
-/// again.
-static NAMED: [Mutex<Table<ID3D12Heap>>; PLACES] = [const { Mutex::new(Table::new(true)) }; PLACES];
-
-/// Each memory's maker lock, held by the one thread making a heap of it,
-/// for buffers for lists and for named buffers.
-static MAKERS: [[Mutex<()>; PLACES]; 2] = [const { [const { Mutex::new(()) }; PLACES] }; 2];
+/// Each table's maker lock, held by the one thread making a heap of it.
+static MAKERS: [[Mutex<()>; PLACES]; GROUPS] =
+    [const { [const { Mutex::new(()) }; PLACES] }; GROUPS];
 
 /// Heaps made, heaps let go, buffers the device refused to place, and
 /// pieces given back while a submission given a value before was not yet
@@ -532,23 +665,24 @@ static ZEROED: AtomicBool = AtomicBool::new(false);
 /// Gives the long line to the meter, once.
 static TELLING: std::sync::Once = std::sync::Once::new();
 
-/// The table of `place` of buffers for lists, or of named buffers when
-/// `named`, locked.
-fn lock_in(place: Place, named: bool) -> MutexGuard<'static, Table<ID3D12Heap>> {
-    let tables = if named { &NAMED } else { &TABLES };
-    tables[place as usize]
+/// The table of `place` of `group`, locked, its heaps' bytes set for the
+/// run's memory the first time.
+fn lock_in(place: Place, group: Group) -> MutexGuard<'static, Table<ID3D12Heap>> {
+    let mut table = TABLES[group as usize][place as usize]
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner);
+    table.size_once(heap_bytes(place));
+    table
 }
 
 /// The table of buffers for lists of `place`, locked.
 fn lock(place: Place) -> MutexGuard<'static, Table<ID3D12Heap>> {
-    lock_in(place, false)
+    lock_in(place, Group::Lists)
 }
 
-/// The maker lock of the table of `place`, for named buffers when `named`.
-fn maker(place: Place, named: bool) -> MutexGuard<'static, ()> {
-    MAKERS[usize::from(named)][place as usize]
+/// The maker lock of the table of `place` of `group`.
+fn maker(place: Place, group: Group) -> MutexGuard<'static, ()> {
+    MAKERS[group as usize][place as usize]
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
@@ -584,7 +718,7 @@ fn the_host(host: &Host) -> bool {
 /// found the last one full. None past 32 MiB, in a refused memory, for a
 /// device other than the run's host, whose heaps the tables hold, or when
 /// no heap has room and none is made. With the keeper on, a cut that
-/// leaves less than [`RESERVE`] free wakes it, and a heap made here is
+/// leaves less than half a heap free wakes it, and a heap made here is
 /// counted as made while it ran.
 pub fn take(host: &Host, place: Place, size: u64) -> Option<(Cut, ID3D12Heap)> {
     let len = piece_len(size)?;
@@ -599,7 +733,7 @@ pub fn take(host: &Host, place: Place, size: u64) -> Option<(Cut, ID3D12Heap)> {
         }
         let gone = table.rest(finished);
         let found = table.cut(place, len);
-        let low = table.figures().free < RESERVE;
+        let low = table.figures().free < table.reserve();
         (found, gone, now_ms() >= table.retry_at, low)
     };
     let_go(gone);
@@ -610,7 +744,7 @@ pub fn take(host: &Host, place: Place, size: u64) -> Option<(Cut, ID3D12Heap)> {
     if found.is_some() || !may_make {
         return found;
     }
-    let _making = maker(place, false);
+    let _making = maker(place, Group::Lists);
     {
         let mut table = lock(place);
         if let Some(found) = table.cut(place, len) {
@@ -620,7 +754,7 @@ pub fn take(host: &Host, place: Place, size: u64) -> Option<(Cut, ID3D12Heap)> {
             return None;
         }
     }
-    let Some(heap) = make(host, place, false) else {
+    let Some(heap) = make(host, place, Group::Lists) else {
         lock(place).retry_at = now_ms() + RETRY_MS;
         return None;
     };
@@ -635,20 +769,20 @@ pub fn take(host: &Host, place: Place, size: u64) -> Option<(Cut, ID3D12Heap)> {
 }
 
 /// A cleared piece for a named buffer of `size` bytes in `place` on `host`
-/// and the heap it lies in, from the fullest named heap with room; never a
-/// heap made here. None past 32 MiB, in a refused memory, for a device
-/// other than the run's host, or with no cleared room, the keeper then
-/// woken to make some and the miss counted, the caller committing its
-/// buffer as before; a cut that leaves less than [`RESERVE`] free wakes the
-/// keeper too.
-pub fn take_named(host: &Host, place: Place, size: u64) -> Option<(Cut, ID3D12Heap)> {
+/// and the heap it lies in, from the fullest heap with room of the table of
+/// `group`, a window's own or the named buffers'; never a heap made here.
+/// None past 32 MiB, in a refused memory, for a device other than the
+/// run's host, or with no cleared room, the keeper then woken to make some
+/// and the miss counted, the caller committing its buffer as before; a cut
+/// that leaves less than half a heap free wakes the keeper too.
+pub fn take_named(host: &Host, place: Place, size: u64, group: Group) -> Option<(Cut, ID3D12Heap)> {
     let len = piece_len(size)?;
     if !the_host(host) {
         return None;
     }
     let finished = host.finished();
     let (found, gone, low) = {
-        let mut table = lock_in(place, true);
+        let mut table = lock_in(place, group);
         if table.refused {
             return None;
         }
@@ -657,7 +791,7 @@ pub fn take_named(host: &Host, place: Place, size: u64) -> Option<(Cut, ID3D12He
         if found.is_none() {
             table.wanted = true;
         }
-        (found, gone, table.figures().free < RESERVE)
+        (found, gone, table.figures().free < table.reserve())
     };
     let_go(gone);
     if found.is_none() || low {
@@ -670,7 +804,7 @@ pub fn take_named(host: &Host, place: Place, size: u64) -> Option<(Cut, ID3D12He
 
 /// The table `cut` came from, locked.
 fn table_of(cut: Cut) -> MutexGuard<'static, Table<ID3D12Heap>> {
-    lock_in(cut.place, cut.named)
+    lock_in(cut.place, cut.group)
 }
 
 /// Makes `buffer`, placed at `cut`, give its piece back once the runtime
@@ -709,34 +843,36 @@ pub fn refuse(cut: Cut) {
         "a buffer could not be placed in a heap of {} memory; its buffers are committed from now on",
         cut.place.name()
     ));
-    tracing::warn!(target: "d3d12", place = cut.place.name(), named = cut.named, refused, "a buffer could not be placed in a kept heap; that memory's buffers are committed from now on");
+    tracing::warn!(target: "d3d12", place = cut.place.name(), group = cut.group.word(), refused, "a buffer could not be placed in a kept heap; that memory's buffers are committed from now on");
 }
 
 /// Joins the resting pieces the card on `host` is done with, and lets go
-/// of the empty heaps past one in each memory, and of the PC's memory the
-/// one too while the others' free room holds the let-go line,
-/// [`LEAN_ROOM`] or with `RAVANA_PC_HEAPS_LEAN=0` [`LET_GO_ROOM`], and no
+/// of the empty heaps past the spares of each table, and of the PC's
+/// memory the spare too while the others' free room holds the let-go
+/// line, a heap or with `RAVANA_PC_HEAPS_LEAN=0` a heap and a half, and no
 /// heap came to its table in the last five seconds, and every empty heap
 /// of the PC's memory while the PC is `short` of it, as the sweep does
-/// once a second, the named tables' among them, keeping whether the card's
-/// use stands past the kept textures' target, `over`, and `short` for the
-/// keeper, which makes no heap ahead for those memories then; past the
-/// target the card's tables keep one empty heap too, or none with
-/// `RAVANA_CARD_SPARE=0`. A table another thread holds is left for the
-/// next.
+/// once a second, the named and windows' tables among them, keeping
+/// whether the card's use stands past the kept textures' target, `over`,
+/// and `short` for the keeper, which makes no heap ahead for those
+/// memories then; past the target the card's tables keep one empty heap
+/// too, or none with `RAVANA_CARD_SPARE=0`. A table another thread holds
+/// is left for the next.
 pub fn sweep(host: &Host, (over, short): (bool, bool)) {
     OVER.store(over, Ordering::Relaxed);
     SHORT.store(short, Ordering::Relaxed);
     let finished = host.finished();
     let now = now_ms();
-    for named in [false, true] {
-        let tables = if named { &NAMED } else { &TABLES };
+    let pc = pc_spares();
+    for group in GROUPS_ALL {
         for place in ALL {
-            let spares = spares_for(place, (over, short), CARD_SPARE.on());
-            let reserve = (place != Place::Card && PC_HEAPS_TRIM.on()).then(let_go_room);
-            let gone = match tables[place as usize].try_lock() {
+            let spares = spares_for(place, (over, short), CARD_SPARE.on(), pc);
+            let trims = place != Place::Card && PC_HEAPS_TRIM.on();
+            let gone = match TABLES[group as usize][place as usize].try_lock() {
                 Ok(mut table) => {
-                    let reserve = reserve.filter(|_| table.settled(now));
+                    let reserve = trims
+                        .then(|| let_go_room(table.heap))
+                        .filter(|_| table.settled(now));
                     table.rest_keeping(finished, spares, reserve)
                 }
                 Err(_) => Vec::new(),
@@ -749,13 +885,19 @@ pub fn sweep(host: &Host, (over, short): (bool, bool)) {
 /// The empty heaps the sweep leaves a table of `place` with the card past
 /// the kept textures' target, `over`, and the PC `short` of memory: none
 /// of the PC's while it is short, none of the card's while it is over
-/// unless `card_spare` keeps one there, else [`SPARES`].
-const fn spares_for(place: Place, (over, short): (bool, bool), card_spare: bool) -> usize {
+/// unless `card_spare` keeps one there, else [`SPARES`] of the card's and
+/// `pc` of the PC's, its memory tier's.
+const fn spares_for(
+    place: Place,
+    (over, short): (bool, bool),
+    card_spare: bool,
+    pc: usize,
+) -> usize {
     match place {
         Place::Card if over && !card_spare => 0,
         Place::Card => SPARES,
         _ if short => 0,
-        _ => SPARES,
+        _ => pc,
     }
 }
 
@@ -770,53 +912,78 @@ fn may_keep(place: Place) -> bool {
     }
 }
 
-/// Makes the table of `place`, of named buffers when `named`, on `host` a
-/// heap when it is in use and has less than [`RESERVE`] free, and the
-/// memory may grow: the keeper's turn on it; whether a heap was made. A
-/// heap of named buffers is made zeroed. The table is looked at again
-/// under its maker lock, so a taker making a heap meanwhile is not doubled.
-pub fn keep_room(host: &Host, place: Place, named: bool) -> bool {
-    if !the_host(host) || !may_keep(place) || !lock_in(place, named).short_of_room(now_ms()) {
+/// Makes the table of `place` of `group` on `host` a heap when it is in
+/// use and has less than half a heap free, and the memory may grow: the
+/// keeper's turn on it; whether a heap was made. A heap of a table that
+/// clears its pieces is made zeroed. The table is looked at again under
+/// its maker lock, so a taker making a heap meanwhile is not doubled.
+pub fn keep_room(host: &Host, place: Place, group: Group) -> bool {
+    if !the_host(host) || !may_keep(place) || !lock_in(place, group).short_of_room(now_ms()) {
         return false;
     }
-    let _making = maker(place, named);
-    if !lock_in(place, named).short_of_room(now_ms()) {
+    let _making = maker(place, group);
+    if !lock_in(place, group).short_of_room(now_ms()) {
         return false;
     }
-    let Some(heap) = make(host, place, named) else {
-        lock_in(place, named).retry_at = now_ms() + RETRY_MS;
+    let Some(heap) = make(host, place, group) else {
+        lock_in(place, group).retry_at = now_ms() + RETRY_MS;
         return false;
     };
-    let mut table = lock_in(place, named);
+    let mut table = lock_in(place, group);
     table.add(heap);
     table.wanted = false;
     AHEAD[0].fetch_add(1, Ordering::Relaxed);
     true
 }
 
-/// The named pieces of `place` on `host` waiting to be cleared, each with
-/// its heap, taken out of their table for the keeper to clear with no lock
-/// held, the pieces the card is done with joined first; the empty heaps
-/// past one let go meanwhile.
+/// The groups whose tables clear their pieces before they are cut again.
+const CLEARING: [Group; 2] = [Group::Named, Group::Windows];
+
+/// The named pieces of `place` on `host` waiting to be cleared, the named
+/// buffers' and the windows', each with its heap, taken out of their
+/// tables for the keeper to clear with no lock held, the pieces the card
+/// is done with joined first; the empty heaps past one let go meanwhile.
 pub fn uncleared(host: &Host, place: Place) -> Vec<(Cut, ID3D12Heap)> {
     if !the_host(host) {
         return Vec::new();
     }
-    let (waiting, gone) = lock_in(place, true).take_uncleared(host.finished());
-    let_go(gone);
+    let finished = host.finished();
+    let mut waiting = Vec::new();
+    for group in CLEARING {
+        let (found, gone) = lock_in(place, group).take_uncleared(finished);
+        let_go(gone);
+        waiting.extend(found);
+    }
     waiting
 }
 
 /// Takes back the named pieces `cuts` of `place`, cleared, free to be cut
-/// again.
+/// again, each in its own table.
 pub fn cleared(place: Place, cuts: &[Cut]) {
-    lock_in(place, true).cleared(cuts);
+    for group in CLEARING {
+        let mine: Vec<Cut> = cuts
+            .iter()
+            .filter(|cut| cut.group == group)
+            .copied()
+            .collect();
+        if !mine.is_empty() {
+            lock_in(place, group).cleared(&mine);
+        }
+    }
 }
 
 /// Puts the named pieces `cuts` of `place`, taken out to be cleared and
-/// not cleared yet, back among those waiting, for the keeper's next pass.
+/// not cleared yet, back among those waiting in their own tables, for the
+/// keeper's next pass.
 pub fn put_uncleared(place: Place, cuts: Vec<Cut>) {
-    lock_in(place, true).uncleared.extend(cuts);
+    let (windows, named): (Vec<Cut>, Vec<Cut>) = cuts
+        .into_iter()
+        .partition(|cut| cut.group == Group::Windows);
+    for (group, mine) in [(Group::Named, named), (Group::Windows, windows)] {
+        if !mine.is_empty() {
+            lock_in(place, group).uncleared.extend(mine);
+        }
+    }
 }
 
 /// Lets go of the heaps `gone`, empty and out of their tables, on the
@@ -837,19 +1004,40 @@ pub fn figures(place: Place) -> Figures {
 
 /// What the table of named buffers of `place` holds.
 pub fn named_figures(place: Place) -> Figures {
-    lock_in(place, true).figures()
+    lock_in(place, Group::Named).figures()
 }
 
-/// The bytes of the kept heaps of `place` the ledger does not count: every
-/// heap for lists whole, and the named heaps less the pieces named buffers
-/// hold, which the ledger counts at the lines that asked for them.
+/// What the table of windows on the game's memory of `place` holds.
+pub fn window_figures(place: Place) -> Figures {
+    lock_in(place, Group::Windows).figures()
+}
+
+/// The bytes of the kept heaps of `place` the ledger does not count, those
+/// of the tables of `groups`: every heap for lists whole, and the named
+/// and windows' heaps less the pieces their buffers hold, which the ledger
+/// counts at the lines that asked for them.
+pub fn kept_bytes_of(place: Place, groups: &[Group]) -> u64 {
+    groups
+        .iter()
+        .map(|&group| {
+            let table = lock_in(place, group);
+            let figures = table.figures();
+            let whole = u64::try_from(figures.heaps)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(table.heap);
+            if group.clears() {
+                whole.saturating_sub(figures.held)
+            } else {
+                whole
+            }
+        })
+        .sum()
+}
+
+/// The bytes of the kept heaps of `place` the ledger does not count, every
+/// table's.
 pub fn kept_bytes(place: Place) -> u64 {
-    let lists = figures(place);
-    let named = named_figures(place);
-    u64::try_from(lists.heaps + named.heaps)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(HEAP)
-        .saturating_sub(named.held)
+    kept_bytes_of(place, &GROUPS_ALL)
 }
 
 /// Heaps made and let go so far, buffers the device refused to place, and
@@ -866,16 +1054,19 @@ pub fn ahead_counts() -> [u64; 4] {
     AHEAD.each_ref().map(|count| count.load(Ordering::Relaxed))
 }
 
-/// A heap of 128 MiB of `place` on `host` for buffers only, made resident
-/// with the card's mappings waited for, as the buffers placed in it may be
-/// named once they are; none, warned of, when the device refuses it. A heap
-/// for buffers for lists is asked for not zeroed, as every buffer cut from
-/// it is written before it is read, so memory the process gave back is used
-/// again without being cleared; a device that refuses that is asked for
-/// zeroed heaps from then on. A heap for named buffers, `zeroed`, is always
-/// asked for zeroed.
-fn make(host: &Host, place: Place, zeroed: bool) -> Option<ID3D12Heap> {
+/// A heap of `place` on `host` for buffers only, of the bytes its memory's
+/// heaps hold, made resident with the card's mappings waited for, as the
+/// buffers placed in it may be named once they are; none, warned of, when
+/// the device refuses it. A heap for buffers for lists is asked for not
+/// zeroed, as every buffer cut from it is written before it is read, so
+/// memory the process gave back is used again without being cleared; a
+/// device that refuses that is asked for zeroed heaps from then on. A heap
+/// for a table of `group` that clears its pieces is always asked for
+/// zeroed.
+fn make(host: &Host, place: Place, group: Group) -> Option<ID3D12Heap> {
     let device = host.device();
+    let zeroed = group.clears();
+    let bytes = heap_bytes(place);
     let plain = zeroed || ZEROED.load(Ordering::Relaxed);
     let flags = if plain {
         D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS
@@ -883,7 +1074,7 @@ fn make(host: &Host, place: Place, zeroed: bool) -> Option<ID3D12Heap> {
         D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
     };
     let description = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: bytes,
         Properties: place.properties(),
         Alignment: 0,
         Flags: residency::heap_flags(flags),
@@ -893,7 +1084,7 @@ fn make(host: &Host, place: Place, zeroed: bool) -> Option<ID3D12Heap> {
     if created.is_err() && !plain && host.removed().is_none() {
         ZEROED.store(true, Ordering::Relaxed);
         tracing::info!(target: "d3d12", place = place.name(), "the device makes no heap left unzeroed: heaps for buffers are zeroed from now on");
-        return make(host, place, zeroed);
+        return make(host, place, group);
     }
     let heap = created.ok().and(heap);
     let ready = heap.as_ref().is_some_and(|heap| {
@@ -904,7 +1095,8 @@ fn make(host: &Host, place: Place, zeroed: bool) -> Option<ID3D12Heap> {
     if !ready {
         crate::failure::if_lost(|| {
             format!(
-                "making a heap of 128 MiB of {} memory for buffers",
+                "making a heap of {} MiB of {} memory for buffers",
+                bytes >> 20,
                 place.name()
             )
         });
@@ -912,18 +1104,23 @@ fn make(host: &Host, place: Place, zeroed: bool) -> Option<ID3D12Heap> {
         return None;
     }
     let made = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
-    let what = if zeroed { "named buffers" } else { "buffers" };
+    let what = match group {
+        Group::Lists => "buffers",
+        Group::Named => "named buffers",
+        Group::Windows => "windows",
+    };
     if let Some(heap) = &heap {
-        super::factory::name_heap(device, heap, place);
+        super::factory::name_heap(device, heap, place, group);
         crate::removal::name(heap, || {
             format!(
-                "Ravana's heap {made} of 128 MiB of {} memory for {what}",
+                "Ravana's heap {made} of {} MiB of {} memory for {what}",
+                bytes >> 20,
                 place.name()
             )
         });
     }
     if made.is_power_of_two() {
-        tracing::info!(target: "d3d12", made, place = place.name(), named = zeroed, "heaps made for buffers");
+        tracing::info!(target: "d3d12", made, place = place.name(), group = what, mib = bytes >> 20, "heaps made for buffers");
     }
     TELLING.call_once(|| crate::output::meter::add_speaker(speak));
     heap
@@ -934,8 +1131,9 @@ static SPOKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Hands Ravana's panels the heaps made and let go in the meter's second
 /// while one shows, and says on its longer lines what each memory's heaps
-/// hold, the named buffers' apart with what waits to be cleared, with the
-/// heaps that came to it and those let go, with the heaps made and let go
+/// hold, the named buffers' and the windows' apart with what waits to be
+/// cleared, with the heaps that came to it and those let go, and the bytes
+/// of each heap where they are not 128 MiB, with the heaps made and let go
 /// so far, the pieces that rested behind a submission published and not
 /// yet signalled, and with the keeper on the heaps it made ahead, those
 /// takers made while it ran, the named pieces cut and the named buffers
@@ -953,30 +1151,34 @@ fn speak(_frames: u64, long: bool) {
     if !long {
         return;
     }
-    let rows: Vec<String> = [false, true]
+    let rows: Vec<String> = GROUPS_ALL
         .into_iter()
-        .flat_map(|named| ALL.iter().map(move |&place| (named, place)))
-        .filter_map(|(named, place)| {
-            let tables = if named { &NAMED } else { &TABLES };
-            let (figures, churn) = {
-                let table = tables[place as usize].try_lock().ok()?;
-                (table.figures(), table.churn)
+        .flat_map(|group| ALL.iter().map(move |&place| (group, place)))
+        .filter_map(|(group, place)| {
+            let (figures, churn, heap) = {
+                let table = TABLES[group as usize][place as usize].try_lock().ok()?;
+                (table.figures(), table.churn, table.heap)
             };
             (figures.heaps > 0).then(|| {
                 format!(
-                    "{}{}: heaps {} came {} let_go {} held_mib {} resting_mib {} free_mib {}{}",
+                    "{}{}: heaps {} came {} let_go {} held_mib {} resting_mib {} free_mib {}{}{}",
                     place.name(),
-                    if named { " named" } else { "" },
+                    group.word(),
                     figures.heaps,
                     churn[0],
                     churn[1],
                     figures.held >> 20,
                     figures.resting >> 20,
                     figures.free >> 20,
-                    if named {
+                    if group.clears() {
                         format!(" uncleared_mib {}", figures.uncleared >> 20)
                     } else {
                         String::new()
+                    },
+                    if heap == HEAP {
+                        String::new()
+                    } else {
+                        format!(" heap_mib {}", heap >> 20)
                     }
                 )
             })
