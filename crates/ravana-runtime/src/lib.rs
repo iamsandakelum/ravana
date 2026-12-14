@@ -21,6 +21,7 @@ mod book;
 mod camera;
 mod caps;
 mod changes;
+mod cold;
 mod combined;
 mod constants;
 mod copy_back;
