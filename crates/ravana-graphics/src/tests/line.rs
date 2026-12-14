@@ -1302,6 +1302,108 @@ fn a_gathered_writer_not_yet_turned_into_parts_is_unsent() {
     assert_eq!(line.standings(), [(0, Standing::Unseen)]);
 }
 
+/// Works on the processor for `micros` microseconds, as a list call
+/// applied does.
+fn busy_for(micros: u64) {
+    let until = Instant::now() + Duration::from_micros(micros);
+    while Instant::now() < until {
+        std::hint::spin_loop();
+    }
+}
+
+/// A stream of `calls` calls of 8 microseconds each, as a list's applied
+/// calls take, handed over to the threads.
+fn recorded(calls: u32) -> Arc<crate::list::thin::Stream> {
+    let stream = Arc::new(crate::list::thin::Stream::default());
+    for _ in 0..calls {
+        stream.defer(|| busy_for(8));
+    }
+    stream
+}
+
+/// The median of `values`, sorted in place.
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values.get(values.len() / 2).copied().unwrap_or(0.0)
+}
+
+/// Bench of a queue's wait for a value another queue's submission writes,
+/// that submission's lists still being applied by the threads applying
+/// list calls, which hold two lists recorded ahead of any submission for
+/// each thread, 250 calls of 8 microseconds each, as a busy frame holds
+/// them; the submitted list, 100 such calls, sets what the line's
+/// gathering stands at and wakes the line, as a gathering's last list
+/// does. Nine rounds with streams taken in the order they came and nine
+/// with streams due first, by turns: the medians of the milliseconds from
+/// the put to the waiting queue's run, and of the line's stands freed by
+/// the gathering; the writer runs before the waiter every round.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release"]
+#[expect(
+    clippy::print_stdout,
+    clippy::cast_precision_loss,
+    reason = "a bench tells its figures, microseconds far below 2^52"
+)]
+fn a_wait_on_a_submission_gathered_behind_lists_recorded_ahead() {
+    let line = Arc::new(SubmitLine::new(true).measured(true));
+    let server = Arc::clone(&line);
+    std::thread::spawn(move || server.serve());
+    let mut waited: [Vec<f64>; 2] = Default::default();
+    let mut freed: [Vec<f64>; 2] = Default::default();
+    for _ in 0..9 {
+        for (slot, due_first) in [false, true].into_iter().enumerate() {
+            crate::list::thin::force_due_first(Some(due_first));
+            let record = Arc::new(Record::default());
+            let [gathered, written]: [Fence; 2] = Default::default();
+            let hold = crate::list::thin::hold_every_thread();
+            let ahead: Vec<_> = (0..2 * crate::list::thin::threads())
+                .map(|_| {
+                    let stream = recorded(250);
+                    stream.flush();
+                    stream
+                })
+                .collect();
+            let submitted = recorded(100);
+            let (done, woken) = (Arc::clone(&gathered), Arc::clone(&line));
+            submitted.defer_submitted(move || {
+                done.store(1, Ordering::Release);
+                woken.wake();
+            });
+            let parts = vec![writer("w", &written, 1, &record)];
+            line.put(2, vec![Fake::Gathering(gathered, parts)]);
+            line.put(1, vec![value(&written, 1, &record), run("a", &record)]);
+            let _ = line.take_gaps();
+            let put = Instant::now();
+            hold.release();
+            within(Duration::from_secs(10), || record.ran().len() == 2);
+            let took = put.elapsed().as_secs_f64() * 1_000.0;
+            let gaps = line.take_gaps();
+            submitted.settle();
+            for stream in &ahead {
+                stream.settle();
+            }
+            assert_eq!(record.ran(), ["w", "a"]);
+            waited[slot].push(took);
+            freed[slot].push(under(&gaps.freed, Standing::Gathering) as f64 / 1_000.0);
+        }
+    }
+    crate::list::thin::force_due_first(None);
+    for (slot, told) in ["in the order they came", "due first"]
+        .into_iter()
+        .enumerate()
+    {
+        println!(
+            "a wait on a submission gathered behind lists recorded ahead, streams {told}: waiter ran after {:.2} ms (median of {:?}), stands freed by the gathering {:.2} ms",
+            median(&mut waited[slot].clone()),
+            waited[slot]
+                .iter()
+                .map(|ms| (ms * 100.0).round() / 100.0)
+                .collect::<Vec<f64>>(),
+            median(&mut freed[slot])
+        );
+    }
+}
+
 /// A line whose gaps are not asked for counts nothing, whatever its thread
 /// waits for and whatever it is told of the card.
 #[test]
