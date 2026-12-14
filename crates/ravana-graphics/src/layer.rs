@@ -588,7 +588,7 @@ mod tests {
     /// tracing on the RT cores; other drivers, releases and cards are not.
     #[test]
     fn warns_of_open_amd_releases() {
-        assert_eq!(release("Mesa 26.0.3"), Some((26, 0)));
+        assert_eq!(release("driver 26.0.3"), Some((26, 0)));
         assert_eq!(release("26.2.1 (git-1a2b3c)"), Some((26, 2)));
         assert_eq!(release("no release"), None);
         let facts = |id, info: &str, device| Facts {
