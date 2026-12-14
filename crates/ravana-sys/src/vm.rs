@@ -1,7 +1,12 @@
 //! Virtual memory: allocations within an address range, placeholders, and
-//! section views mapped into placeholders.
+//! section views mapped into placeholders. Under the compatibility layer,
+//! whose query of a region tells no placeholder, Ravana keeps a record of
+//! the placeholders it makes and answers from it.
+
+mod places;
 
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -239,12 +244,49 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// `RAVANA_LAYER_PLACEHOLDERS`: `0` asks the compatibility layer whether
+/// memory is a placeholder, which it cannot tell, and unmaps views with
+/// the transient boost it ignores, as on Windows.
+const LAYER_PLACEHOLDERS: &str = "RAVANA_LAYER_PLACEHOLDERS";
+
+/// Ravana's record of the placeholder memory it makes, kept under the
+/// compatibility layer.
+static PLACES: Mutex<places::Places> = Mutex::new(places::Places::new());
+
+/// Whether placeholders are known from Ravana's own record: under the
+/// compatibility layer, unless `RAVANA_LAYER_PLACEHOLDERS` is `0`.
+fn recorded() -> bool {
+    static SWITCH: OnceLock<bool> = OnceLock::new();
+    crate::layer::layered()
+        && *SWITCH.get_or_init(|| std::env::var(LAYER_PLACEHOLDERS).ok().as_deref() != Some("0"))
+}
+
+/// Changes Ravana's record of placeholder memory with `change`, where it
+/// is kept.
+fn record(change: impl FnOnce(&mut places::Places)) {
+    if recorded() {
+        change(&mut PLACES.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+/// Notes that `[start, end)` was released through a call that is not
+/// Ravana's own, so no placeholder is left there.
+pub fn note_released(start: usize, end: usize) {
+    record(|places| places.released(start, end));
+}
+
 /// Whether `address` lies in a placeholder reservation, where only a view
-/// mapped in its place can put pages; `None` when Windows does not say.
+/// mapped in its place can put pages: under the compatibility layer, which
+/// cannot tell, from Ravana's record of the placeholders it made; `None`
+/// when Windows does not say.
 pub fn is_placeholder(address: usize) -> Option<bool> {
     const REGION_INFORMATION_EX: u32 = 7;
     const PLACEHOLDER: u32 = 0x100;
     const CURRENT_PROCESS: isize = -1;
+    if recorded() {
+        let places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+        return Some(places.holds(address));
+    }
     let mut information = RegionInformation::default();
     let status = unsafe {
         NtQueryVirtualMemory(
@@ -297,13 +339,20 @@ pub fn allocate(
             windows::core::Error::from_thread(),
         ));
     }
-    Ok(address as usize)
+    let start = address as usize;
+    let end = start.saturating_add(size);
+    if kind.0 & MEM_RESERVE_PLACEHOLDER.0 != 0 {
+        record(|places| places.add(start, end));
+    } else if kind.0 & MEM_REPLACE_PLACEHOLDER.0 != 0 {
+        record(|places| places.released(start, end));
+    }
+    Ok(start)
 }
 
 /// The highest address a program's memory may take, as Windows tells
 /// it; found once.
 pub(crate) fn highest_user_address() -> usize {
-    static HIGHEST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static HIGHEST: OnceLock<usize> = OnceLock::new();
     *HIGHEST.get_or_init(|| {
         let mut info = SYSTEM_INFO::default();
         unsafe { GetSystemInfo(&raw mut info) };
@@ -458,8 +507,30 @@ pub fn query(address: usize) -> SysResult<Region> {
 ///
 /// Nothing may use the freed range afterwards.
 pub unsafe fn free(address: usize, size: usize, kind: u32) -> SysResult<()> {
+    let released = (kind == MEM_RELEASE.0)
+        .then(|| recorded_extent(address))
+        .flatten();
     unsafe { VirtualFree(address as *mut c_void, size, VIRTUAL_FREE_TYPE(kind)) }
-        .map_err(|source| SysError::new("VirtualFree", source))
+        .map_err(|source| SysError::new("VirtualFree", source))?;
+    if let Some((start, end)) = released {
+        record(|places| places.released(start, end));
+    }
+    Ok(())
+}
+
+/// The region at `address`, start and end, where Ravana's record holds it
+/// as a placeholder: a release there frees that placeholder.
+fn recorded_extent(address: usize) -> Option<(usize, usize)> {
+    if !recorded()
+        || !PLACES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .holds(address)
+    {
+        return None;
+    }
+    let region = query(address).ok()?;
+    Some((region.base, region.base.saturating_add(region.size)))
 }
 
 /// Splits the placeholder that contains `[address, address + size)` so that
@@ -521,6 +592,7 @@ pub fn map_view(section: HANDLE, address: usize, offset: u64, size: usize) -> Sy
             windows::core::Error::from_thread(),
         ));
     }
+    record(|places| places.mapped(address, size));
     Ok(())
 }
 
@@ -591,7 +663,9 @@ pub fn map_read_only(mapping: HANDLE, placement: Placement) -> SysResult<usize> 
     Ok(view.Value as usize)
 }
 
-/// Unmaps the view at `address`, leaving a placeholder in its place.
+/// Unmaps the view at `address`, leaving a placeholder in its place;
+/// with a transient boost of the thread on Windows, which the
+/// compatibility layer ignores and says so at each unmap.
 ///
 /// # Errors
 ///
@@ -604,12 +678,19 @@ pub unsafe fn unmap_view(address: usize) -> SysResult<()> {
     let view = windows::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
         Value: address as *mut c_void,
     };
+    let boost = if recorded() {
+        0
+    } else {
+        MEM_UNMAP_WITH_TRANSIENT_BOOST.0
+    };
     let flags = windows::Win32::System::Memory::UNMAP_VIEW_OF_FILE_FLAGS(
-        MEM_PRESERVE_PLACEHOLDER.0 | MEM_UNMAP_WITH_TRANSIENT_BOOST.0,
+        MEM_PRESERVE_PLACEHOLDER.0 | boost,
     );
     let process = unsafe { GetCurrentProcess() };
     unsafe { UnmapViewOfFile2(process, view, flags) }
-        .map_err(|source| SysError::new("UnmapViewOfFile2", source))
+        .map_err(|source| SysError::new("UnmapViewOfFile2", source))?;
+    record(|places| places.unmapped(address));
+    Ok(())
 }
 
 /// Changes the protection of the pages holding `[address, address + size)`
@@ -986,6 +1067,39 @@ mod tests {
         assert_eq!(seen, 0xA5A5_5A5A);
         unsafe { unmap_view(base) }.unwrap();
         unsafe { unmap_view(base + PAGE) }.unwrap();
+    }
+
+    /// Under the compatibility layer placeholders are known from Ravana's
+    /// record: a reservation is one to its last byte, a view mapped into a
+    /// piece of it cuts that piece out until it is unmapped, a release
+    /// takes its piece out, and plain memory is none; an unmap leaves the
+    /// layer's ignored boost out and works.
+    #[test]
+    fn records_placeholders_under_the_layer() {
+        const PAGE: usize = 1 << 16;
+        crate::layer::pretend(Some(true));
+        let section = Section::new(PAGE).unwrap();
+        let base = reserve_placeholder(2 * PAGE, Placement::ANYWHERE).unwrap();
+        assert_eq!(is_placeholder(base + 2 * PAGE - 1), Some(true));
+        unsafe { split_placeholder(base, PAGE) }.unwrap();
+        map_view(section.raw_handle(), base, 0, PAGE).unwrap();
+        assert_eq!(
+            (is_placeholder(base), is_placeholder(base + PAGE)),
+            (Some(false), Some(true))
+        );
+        unsafe { unmap_view(base) }.unwrap();
+        assert_eq!(is_placeholder(base), Some(true));
+        unsafe { free(base, 0, RELEASE) }.unwrap();
+        assert_eq!(
+            (is_placeholder(base), is_placeholder(base + PAGE)),
+            (Some(false), Some(true))
+        );
+        unsafe { free(base + PAGE, 0, RELEASE) }.unwrap();
+        assert_eq!(is_placeholder(base + PAGE), Some(false));
+        let plain = allocate(None, PAGE, MEM_COMMIT_RESERVE, 0x04, Placement::ANYWHERE).unwrap();
+        assert_eq!(is_placeholder(plain), Some(false));
+        unsafe { free(plain, 0, RELEASE) }.unwrap();
+        crate::layer::pretend(None);
     }
 
     /// A reservation is told among the holders of its own range as private

@@ -407,6 +407,7 @@ pub unsafe extern "system" fn virtual_free(address: *mut c_void, size: usize, ki
         && let Some((start, end)) = released
     {
         views::forget_holes(start, end);
+        vm::note_released(start, end);
     }
     freed
 }
