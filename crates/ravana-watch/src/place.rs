@@ -924,7 +924,9 @@ mod tests {
 
     /// A thread placed by its role takes the priority chosen and keeps to
     /// the sets chosen, none for the list threads, which run one below
-    /// normal on a processor mixing core kinds, asking for fast cores first.
+    /// normal on a processor mixing core kinds, asking for fast cores first;
+    /// under the compatibility layer, which leaves the processors to Linux,
+    /// it keeps to none.
     #[test]
     fn places_the_calling_thread() {
         std::thread::spawn(|| {
@@ -945,7 +947,13 @@ mod tests {
         std::thread::spawn(|| {
             super::place(Role::Round);
             assert_eq!(ravana_sys::cpu::current_thread().priority, 1);
-            let mut fast = ravana_sys::cpu::fast_sets().unwrap();
+            let Ok(mut fast) = ravana_sys::cpu::fast_sets() else {
+                assert_eq!(
+                    ravana_sys::cpu::current_thread_sets().unwrap(),
+                    [] as [u32; 0]
+                );
+                return;
+            };
             fast.sort_unstable();
             let mut kept = ravana_sys::cpu::current_thread_sets().unwrap();
             kept.sort_unstable();

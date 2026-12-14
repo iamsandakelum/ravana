@@ -22,6 +22,7 @@ mod report;
 mod run;
 mod session;
 mod shaders;
+mod shell;
 mod stopped;
 mod tables;
 mod terminal;
@@ -67,12 +68,16 @@ fn typed_at() -> bool {
 /// own as a double click starts it or a shell's window, the launch screen
 /// shows first; started on a console of its own, a failure keeps the
 /// window open until a key is pressed, so what went wrong can be read; the
-/// sheet's hint says so. A build instrumented for profile-guided
-/// optimisation writes its path counts all along and at the end.
+/// sheet's hint says so. Under the compatibility layer the shell's folder
+/// and Linux paths are taken first ([`shell::follow`]), and its console,
+/// a shell's, is never Ravana's own. A build instrumented for
+/// profile-guided optimisation writes its path counts all along and at
+/// the end.
 fn main() -> ExitCode {
+    shell::follow();
     ravana_core::pgo::start("ravana");
     let began = Instant::now();
-    let alone = ravana_sys::launch::own_console();
+    let alone = ravana_sys::launch::own_console() && !terminal::layer_lines();
     let args: Vec<OsString> = std::env::args_os().collect();
     let (code, hinted) = match cli::parse_from(args.clone()) {
         Ok(cli) => match run(&cli, alone) {
@@ -173,7 +178,7 @@ fn refused(
 /// Returns an error when the configuration cannot be resolved or the
 /// command fails.
 fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
-    let config = locate::load(&cli.paths.overrides())?;
+    let config = locate::load(&shell::overrides(cli.paths.overrides()))?;
     paths::settle(&config.cache_dir());
     match &cli.command {
         Command::Doctor => {
@@ -242,6 +247,7 @@ fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Get { what, file } => {
+            let file = file.as_deref().map(shell::path);
             get::run(&config, *what, file.as_deref(), cli.plain, alone)?;
             Ok(ExitCode::SUCCESS)
         }

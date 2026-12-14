@@ -302,7 +302,9 @@ fn the_budget_and_transfers() {
         unsafe { budget::working_set_statistics(0x2000_0001, out) },
         1
     );
-    assert!(statistics.title_used > 0);
+    if !ravana_sys::layer::layered() {
+        assert!(statistics.title_used > 0);
+    }
     assert_eq!(statistics.gpu_optimal_limit, 10 << 30);
     let before = statistics.title_limit;
     assert_eq!(budget::transfer_memory(0, (128 << 20) - 1), 1);
@@ -568,6 +570,19 @@ fn windows_on_pages() {
     assert!(write::window(&[a[0], b[0]], 0, PAGE).is_some());
     free(&a);
     free(&b);
+}
+
+/// The game reads its own committed memory where `RAVANA_TITLE_USED` asks
+/// it, in any case, and under the compatibility layer, which counts no
+/// private commit for a process, unless `RAVANA_LAYER_TITLE_USED` is `0`.
+#[test]
+fn the_layer_reads_the_titles_own_use() {
+    assert!(budget::own_asked(Some("own"), false, false));
+    assert!(budget::own_asked(Some(" OWN "), false, false));
+    assert!(!budget::own_asked(None, false, true));
+    assert!(!budget::own_asked(Some("process"), false, true));
+    assert!(budget::own_asked(None, true, true));
+    assert!(!budget::own_asked(None, true, false));
 }
 
 /// The game reads the process's private commit less the card's memory in

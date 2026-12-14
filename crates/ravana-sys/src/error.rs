@@ -19,4 +19,14 @@ impl SysError {
     pub(crate) fn new(call: &'static str, source: windows::core::Error) -> Self {
         Self { call, source }
     }
+
+    /// `call`, not made: under the compatibility layer it is left to
+    /// Linux, as Windows' "not supported" error tells.
+    pub(crate) fn left_to_linux(call: &'static str) -> Self {
+        let code = windows::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED;
+        Self {
+            call,
+            source: windows::core::Error::from_hresult(code.to_hresult()),
+        }
+    }
 }

@@ -231,14 +231,42 @@ fn fits(region: Region, site: u64, bytes: u64) -> bool {
         && (region.base + REGION).abs_diff(site) <= REACH
 }
 
+/// `RAVANA_LAYER_PATCH_ROOM`: `0` asks the compatibility layer for room
+/// up to a region's full reach past a site, which the layer refuses where
+/// that passes the top of a program's memory, as it does for code it
+/// places just under the top.
+const PATCH_ROOM: &str = "RAVANA_LAYER_PATCH_ROOM";
+
+/// The highest address the room for a site is asked up to: `wanted`, held
+/// under the layer to the last whole granule below the top of a
+/// program's memory, `top`, which the layer refuses to pass.
+fn room_top(wanted: u64, top: u64, layered: bool) -> u64 {
+    if !layered {
+        return wanted;
+    }
+    let below = (top.saturating_add(1) & !(GRANULE - 1)).saturating_sub(1);
+    wanted.min(below)
+}
+
+/// Whether the room asked for a site is held below the top of a program's
+/// memory: under the layer, unless `RAVANA_LAYER_PATCH_ROOM` is `0`.
+fn room_held() -> bool {
+    static SWITCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::layer::layered()
+        && *SWITCH.get_or_init(|| std::env::var(PATCH_ROOM).as_deref() != Ok("0"))
+}
+
 /// Reserves a region of executable memory near `site`, looking close by
 /// first.
 fn reserve(site: u64) -> Result<u64, PatchError> {
+    let top = u64::try_from(vm::highest_user_address()).unwrap_or(u64::MAX);
+    let held = room_held();
     [CLOSE, REACH]
         .into_iter()
         .find_map(|reach| {
             let lowest = site.saturating_sub(reach).next_multiple_of(GRANULE);
-            let highest = (site.saturating_add(reach) & !(GRANULE - 1)).checked_sub(1)?;
+            let wanted = (site.saturating_add(reach) & !(GRANULE - 1)).checked_sub(1)?;
+            let highest = room_top(wanted, top, held);
             let placement = Placement {
                 lowest: usize::try_from(lowest).ok()?,
                 highest: usize::try_from(highest).ok()?,

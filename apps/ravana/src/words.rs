@@ -24,8 +24,12 @@ pub(crate) const SCHEDULING_ON: &str =
     "turn it on in Windows Settings > System > Display > Graphics, then restart the PC";
 
 /// `path` as views show it, cleaned to one column a character: Ravana's
-/// home under the local application data folder as `%LOCALAPPDATA%`.
+/// home under the local application data folder as `%LOCALAPPDATA%`;
+/// under the compatibility layer its Linux path.
 pub(crate) fn shown_path(path: &Path) -> String {
+    if let Some(linux) = crate::shell::linux_path(path) {
+        return panel::clean(&linux);
+    }
     let text = panel::clean(&path.display().to_string());
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     match text.get(..local.len()) {
@@ -188,11 +192,17 @@ mod tests {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
         if !local.is_empty() {
             let home = Path::new(&local).join("Ravana");
-            assert_eq!(shown_path(&home), r"%LOCALAPPDATA%\Ravana");
+            match crate::shell::linux_path(&home) {
+                Some(linux) => {
+                    assert!(linux.starts_with('/'), "{linux}");
+                    assert_eq!(shown_path(&home), linux);
+                }
+                None => assert_eq!(shown_path(&home), r"%LOCALAPPDATA%\Ravana"),
+            }
         }
-        assert_eq!(
-            shown_path(Path::new(r"D:\Games\MyDump")),
-            r"D:\Games\MyDump"
-        );
+        let dump = Path::new(r"D:\Games\MyDump");
+        let expected =
+            crate::shell::linux_path(dump).unwrap_or_else(|| String::from(r"D:\Games\MyDump"));
+        assert_eq!(shown_path(dump), expected);
     }
 }

@@ -28,6 +28,7 @@ with `0`.
   - [Stability and reports](#stability-and-reports)
   - [Input](#input)
   - [Logs](#logs)
+  - [Linux](#linux)
 - [The runtime](#the-runtime)
   - [The card and the display](#the-card-and-the-display)
   - [Frames and pacing](#frames-and-pacing)
@@ -172,6 +173,20 @@ the game is shown, how it starts, and what is logged.
 | `RAVANA_LOG_ALL` | anything but `0` | off | Keeps every line. Otherwise a place that logs the same line over and over is held to four lines a second after a burst of 64 |
 | `RAVANA_LOG_QUEUE` | `0` | on | The game's log file is written by a thread of its own, fed through a queue of 65,536 lines, so a write the disk holds up (a Windows update installing, a scanner holding the file) holds up no thread of the game's; a line that finds the queue full is left out and counted, and a line says how many once the queue is empty again. As the process ends, panics or reports a crash, the lines handed over get half a second to reach the file. `0` writes each line into the file where it is logged, as before |
 | `RAVANA_PANEL_COPY` | a file | none | Writes each frame of the launcher's panel to that file without colour, for checking the panel from a script |
+
+### Linux
+
+Read under the compatibility layer that runs Windows programs on Linux. On
+Windows they change nothing.
+
+| Switch | Values | Default | What it does |
+|---|---|---|---|
+| `RAVANA_LAYER_SKIPS_PLACEMENT` | `0` | on | Windows' calls that place threads on processors are not made, and the processors are left to Linux: the CPU sets of the process and of each thread, a thread's ideal processor and processor mask, and the power throttling of a thread or of the process. The layer lacks some of these calls, and the first call of one it lacks ends the process, the game's at its start. `0` makes the calls under the layer too |
+| `RAVANA_LAYER_PATCH_ROOM` | `0` | on | The executable room that Ravana's changes to code jump to is asked for no higher than the top of a program's memory. The layer refuses a request that runs past the top, which code it places just under the top meets, and the change is then left out. `0` asks for the room's full reach |
+| `RAVANA_LAYER_LINES` | `0` | on | Views and the launch screen print as plain lines: the layer's console prints colour codes and box lines as text. A bare `ravana` starts the game at once, as on a console that cannot show the launch screen, and a failure never waits for a key, as the console is a shell's. `0` draws panels as on Windows |
+| `RAVANA_LAYER_PATHS` | `0` | on | The shell's folder, as `RAVANA_SHELL_DIR` names it, or else a `PWD` the layer passes on, is Ravana's current folder, as the layer's launcher may start Ravana elsewhere: a file named `./bcpack-tables.bin` is found where the shell is. A Linux path from the root, on the command line or in a switch that names a folder or a file, is taken as the layer's Windows path for it, and the paths Ravana shows are Linux paths. `0` leaves the folder where the launcher started Ravana and takes paths as Windows does |
+| `RAVANA_SHELL_DIR` | a Linux folder | none | The folder of the shell Ravana was started from, which Ravana's Linux script sets, as the layer does not pass the shell's own on. Relative paths on the command line are found from it |
+| `RAVANA_LAYER_TITLE_USED` | `0` | on | The game reads its own committed memory, as Ravana's walk of the process's memory every ten seconds finds it, as its memory in use when it asks its memory budget, which it sizes its streaming by: the layer counts no private commit for a process, so the game read nothing in use. `0` reads the private commit as on Windows |
 
 ## The runtime
 

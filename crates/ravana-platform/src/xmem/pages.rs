@@ -15,7 +15,7 @@ use ravana_core::switches::{Flag, Rule};
 use ravana_sys::section::{Section, View};
 use windows::Win32::Foundation::HANDLE;
 
-use super::{PAGE, virt, wine};
+use super::{PAGE, layered, virt};
 
 /// The first page number.
 const FIRST_NUMBER: u64 = 0x10_0000;
@@ -47,11 +47,11 @@ pub struct PageSection {
 }
 
 impl PageSection {
-    /// A section of `pages` pages: committed whole under Wine, else
-    /// reserved, its pages committed as views show them.
+    /// A section of `pages` pages: committed whole under the compatibility
+    /// layer, else reserved, its pages committed as views show them.
     fn new(pages: usize) -> Option<Self> {
         let bytes = pages.checked_mul(PAGE)?;
-        let made = if wine() {
+        let made = if layered() {
             Section::new(bytes)
         } else {
             Section::reserved(bytes)
@@ -64,7 +64,7 @@ impl PageSection {
             }
         };
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        ravana_watch::views::section_made(id, Arc::clone(&section), wine());
+        ravana_watch::views::section_made(id, Arc::clone(&section), layered());
         let committed = (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
         Some(Self {
             id,
@@ -140,7 +140,7 @@ impl PageSection {
             while page < first + count && !self.is_committed(page) {
                 page += 1;
             }
-            if !wine() && !virt::commit(base + start * PAGE, (page - start) * PAGE) {
+            if !layered() && !virt::commit(base + start * PAGE, (page - start) * PAGE) {
                 return None;
             }
             self.mark_committed(start, page);
@@ -159,7 +159,7 @@ impl PageSection {
                 return None;
             }
         };
-        if !wine() && !virt::commit(view.as_ptr().addr(), view.size()) {
+        if !layered() && !virt::commit(view.as_ptr().addr(), view.size()) {
             return None;
         }
         self.mark_committed(first, first + count);

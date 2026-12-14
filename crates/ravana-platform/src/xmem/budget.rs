@@ -43,6 +43,19 @@ static TITLE_USED: ravana_core::switches::Text =
 /// card's memory in use: `RAVANA_TITLE_LESS_CARD`, on unless 0.
 static TITLE_LESS_CARD: Flag = Flag::new("RAVANA_TITLE_LESS_CARD", Rule::OnUnlessZero);
 
+/// Whether, under the compatibility layer, which counts no private commit
+/// for a process, the game reads its own committed memory as used:
+/// `RAVANA_LAYER_TITLE_USED`, on unless 0.
+static LAYER_TITLE_USED: Flag = Flag::new("RAVANA_LAYER_TITLE_USED", Rule::OnUnlessZero);
+
+/// Whether the game reads its own committed memory as used: as
+/// `RAVANA_TITLE_USED`'s `text` asks it, or under the compatibility layer
+/// (`layered`) with `RAVANA_LAYER_TITLE_USED` on (`switch`), where the
+/// process's private commit reads 0.
+pub(crate) fn own_asked(text: Option<&str>, layered: bool, switch: bool) -> bool {
+    text.is_some_and(|text| text.trim().eq_ignore_ascii_case("own")) || (layered && switch)
+}
+
 /// What tells the card's memory in use in bytes, once given: the part of
 /// the process's private commit that is the backing stores of its
 /// allocations on the card.
@@ -81,9 +94,11 @@ pub const fn used_as_read(
 
 /// What the game reads as used now.
 fn title_used() -> u64 {
-    let asked_own = TITLE_USED
-        .get()
-        .is_some_and(|text| text.trim().eq_ignore_ascii_case("own"));
+    let asked_own = own_asked(
+        TITLE_USED.get(),
+        ravana_sys::layer::layered(),
+        LAYER_TITLE_USED.on(),
+    );
     used_as_read(
         ravana_sys::memory::process().private,
         CARD_CHARGE.get().map_or(0, |charge| charge()),

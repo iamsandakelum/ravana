@@ -10,7 +10,9 @@ use windows::Win32::System::Diagnostics::Debug::{
     CONTEXT, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
 };
 
-use super::{Frame, PatchError, holds, place_function, rel32, retarget, stub, swap_pointer};
+use super::{
+    Frame, PatchError, holds, place_function, rel32, retarget, room_top, stub, swap_pointer,
+};
 use crate::vm::{self, Placement};
 
 /// `lea rax, [rcx + 1]; ret`: its argument plus one.
@@ -208,4 +210,16 @@ fn stubs_jump_through_their_address() {
     assert_eq!(code[6..], 0x0123_4567_89AB_CDEF_u64.to_le_bytes());
     assert_eq!(rel32(100, 90), Some((-10_i32).to_le_bytes()));
     assert_eq!(rel32(0, 1 << 40), None);
+}
+
+/// Under the layer the room asked for a site is held to the last whole
+/// granule below the top of a program's memory, which the layer refuses
+/// to pass; elsewhere, and below the top, it is asked as wanted.
+#[test]
+fn room_stays_below_the_top_under_the_layer() {
+    let top = 0x7FFF_FFFE_FFFF;
+    assert_eq!(room_top(0x8000_0F26_FFFF, top, true), 0x7FFF_FFFE_FFFF);
+    assert_eq!(room_top(0x8000_0F26_FFFF, top, false), 0x8000_0F26_FFFF);
+    assert_eq!(room_top(0x1_C000_FFFF, top, true), 0x1_C000_FFFF);
+    assert_eq!(room_top(u64::MAX, 0x7FFF_FFFF_FFFF, true), 0x7FFF_FFFF_FFFF);
 }

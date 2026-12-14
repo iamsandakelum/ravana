@@ -230,7 +230,8 @@ fn write_slot(address: usize, value: usize, rva: u32) -> Result<(), String> {
 /// Binds every import of `image` (the regular descriptors at `directory`
 /// and the delay-import ones), the title `libraries` answering for their
 /// own names in order; what nothing provides gets a stand-in with
-/// `policy`.
+/// `policy`. Under the compatibility layer the Windows functions it
+/// leaves unimplemented are named in the log.
 ///
 /// # Errors
 ///
@@ -245,6 +246,8 @@ pub(crate) fn bind(
     let mut report = BindReport::default();
     let mut found = Vec::new();
     let mut missing = Vec::new();
+    let mut unimplemented = Vec::new();
+    let layered = ravana_sys::layer::layered();
     for import in imports_of(image, directory) {
         let Some((source, address)) = resolve(&import.dll, &import.symbol, libraries) else {
             tracing::warn!(target: "imports", dll = import.dll.as_str(), symbol = %import.symbol.text(), "no module provides this import");
@@ -256,7 +259,17 @@ pub(crate) fn bind(
             Source::Host => report.host += 1,
             Source::Game => report.game += 1,
         }
+        if layered
+            && source == Source::Host
+            && let Symbol::Name(name) = &import.symbol
+            && ravana_sys::library::unimplemented(address, name.as_bytes())
+        {
+            unimplemented.push(format!("{}!{name}", import.dll));
+        }
         found.push((import.slot, address));
+    }
+    if !unimplemented.is_empty() {
+        tracing::warn!(target: "imports", functions = ?unimplemented, "the game imports functions the compatibility layer leaves unimplemented; a call of one ends the game");
     }
     let names: Vec<String> = missing
         .iter()

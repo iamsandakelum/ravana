@@ -174,6 +174,41 @@ fn init_logging() {
     });
 }
 
+/// Logs, once and only under the compatibility layer that runs Windows
+/// programs on Linux, what the layer and the Linux under it tell of
+/// themselves: the layer's version and build, the kernel, the memory map
+/// limit, the synchronisation device, the fast cores, the power profile,
+/// the processor's governor and preference, and NVIDIA's driver; and any
+/// function the runtime imports that the layer leaves unimplemented, as a
+/// call of one ends the process.
+fn tell_layer() {
+    let Some(facts) = ravana_sys::layer::facts() else {
+        return;
+    };
+    let stubs = ravana_sys::process::module_at(tell_layer as *const () as usize)
+        .map_or_else(Vec::new, |(_, base)| {
+            ravana_sys::library::unimplemented_imports(base)
+        });
+    if !stubs.is_empty() {
+        tracing::warn!(target: "host", ?stubs, "the compatibility layer leaves these functions the runtime imports unimplemented; a call of one ends the process");
+    }
+    tracing::info!(
+        target: "host",
+        version = facts.version.as_deref().unwrap_or("?"),
+        build = facts.build.as_deref().unwrap_or("?"),
+        system = facts.system.as_deref().unwrap_or("?"),
+        release = facts.release.as_deref().unwrap_or("?"),
+        map_count = ?facts.map_count,
+        sync_device = facts.sync_device,
+        fast_cores = facts.fast_cores.as_deref().unwrap_or("-"),
+        profile = facts.profile.as_deref().unwrap_or("-"),
+        governor = facts.governor.as_deref().unwrap_or("-"),
+        preference = facts.preference.as_deref().unwrap_or("-"),
+        nvidia = facts.nvidia.as_deref().unwrap_or("-"),
+        "the game runs under the compatibility layer on Linux"
+    );
+}
+
 /// The game folder and Ravana's home, as the launcher named them.
 ///
 /// # Errors
@@ -473,6 +508,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
 /// started.
 fn bootstrap() -> Result<u32, String> {
     init_logging();
+    tell_layer();
     ravana_core::pgo::start("runtime");
     ravana_graphics::pipeline::book::end_when_recorded(end_recording);
     recording::start();
