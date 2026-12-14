@@ -95,11 +95,8 @@ const TOLD_BREACHES: u64 = 64;
 
 /// `RAVANA_STREAM_HEADROOM_MB`: the MiB past the game's pool budget that
 /// maps and charges may take while the PC is not short of memory; unset
-/// [`HEADROOM_DEFAULT_MB`], `0` none.
+/// the PC's memory tier's, `0` none.
 static HEADROOM_MB: Number = Number::new("RAVANA_STREAM_HEADROOM_MB");
-
-/// [`HEADROOM_MB`] when unset.
-const HEADROOM_DEFAULT_MB: u64 = 1_024;
 
 /// The bytes past the budget the pool may take, from [`take_charges`]:
 /// none until the pool's charge is Ravana's, as the game's own would
@@ -107,12 +104,21 @@ const HEADROOM_DEFAULT_MB: u64 = 1_024;
 static HEADROOM: AtomicU64 = AtomicU64::new(0);
 
 /// The bytes past the budget asked for: `RAVANA_STREAM_HEADROOM_MB`, else
-/// [`HEADROOM_DEFAULT_MB`].
+/// the PC's memory tier's.
 fn headroom_asked() -> u64 {
-    let mib = HEADROOM_MB
-        .get()
-        .map_or(HEADROOM_DEFAULT_MB, |mib| u64::try_from(mib).unwrap_or(0));
-    mib.saturating_mul(1 << 20)
+    headroom_for(ravana_sys::memory::tier(), HEADROOM_MB.get())
+}
+
+/// The bytes past the budget on a PC of `tier`, `asked` MiB when set:
+/// 1,024 MiB unless set, none with 16 GiB of memory or less, where the
+/// game is refused at its budget as on the console.
+fn headroom_for(tier: ravana_sys::memory::Tier, asked: Option<i64>) -> u64 {
+    asked
+        .map_or(
+            ravana_sys::memory::Tiered::of(tier).stream_headroom_mib,
+            |mib| u64::try_from(mib).unwrap_or(0),
+        )
+        .saturating_mul(1 << 20)
 }
 
 /// Whether any bytes past the budget are asked for, so the pool's charge

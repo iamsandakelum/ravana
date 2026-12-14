@@ -185,6 +185,8 @@ pub struct Tiered {
     pub thin_spare_chunks: usize,
     /// The most DirectStorage workers while they yield to the game.
     pub dstorage_workers: usize,
+    /// The mebibytes streamed memory may take past the game's pool budget.
+    pub stream_headroom_mib: u64,
 }
 
 impl Tiered {
@@ -208,6 +210,7 @@ impl Tiered {
                 list_trim: (32, 10_000),
                 thin_spare_chunks: 256,
                 dstorage_workers: 12,
+                stream_headroom_mib: 1024,
             },
             Tier::Limited => Self {
                 workers: Share {
@@ -226,6 +229,7 @@ impl Tiered {
                 list_trim: (32, 10_000),
                 thin_spare_chunks: 256,
                 dstorage_workers: 12,
+                stream_headroom_mib: 1024,
             },
             Tier::Small => Self {
                 workers: Share {
@@ -244,6 +248,7 @@ impl Tiered {
                 list_trim: (16, 5_000),
                 thin_spare_chunks: 64,
                 dstorage_workers: 6,
+                stream_headroom_mib: 0,
             },
         }
     }
@@ -418,6 +423,7 @@ mod tests {
                     list_trim: (32, 10_000),
                     thin_spare_chunks: 256,
                     dstorage_workers: 12,
+                    stream_headroom_mib: 1024,
                 },
             ),
             (
@@ -434,6 +440,7 @@ mod tests {
                     list_trim: (32, 10_000),
                     thin_spare_chunks: 256,
                     dstorage_workers: 12,
+                    stream_headroom_mib: 1024,
                 },
             ),
             (
@@ -450,6 +457,7 @@ mod tests {
                     list_trim: (16, 5_000),
                     thin_spare_chunks: 64,
                     dstorage_workers: 6,
+                    stream_headroom_mib: 0,
                 },
             ),
         ];
