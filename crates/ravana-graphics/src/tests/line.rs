@@ -1,11 +1,13 @@
 //! Spec 08 cases 8.16 to 8.20: the line's rules on a kind of work of the
 //! tests' own (waits on a fence, some a landing still to come may meet,
-//! runs, a slow run behind a gate, signals, presents, groups that join up
-//! to three, some across queues, and submissions still being gathered),
-//! with values of their own; the jobs steps take out, told so; when a
-//! patient line passes a wait a present stands behind; when the line
-//! counts as busy, sending what scratch slots wait for; where its thread's
-//! time and the card's gaps go when its gaps are counted; the relay's
+//! waits for a value in memory and runs that write one, runs, a slow run
+//! behind a gate, signals, presents, groups that join up to three, some
+//! across queues, and submissions still being gathered), with values of
+//! their own; the jobs steps take out, told so; when a patient line passes
+//! a wait a present stands behind; when the line counts as busy, sending
+//! what scratch slots wait for; where its thread's time and the card's
+//! gaps go when its gaps are counted, its mixed parks split by what their
+//! first entries stand at and its stands by what freed them; the relay's
 //! wake, which never waits for the line's lock; and what may not wait
 //! under that lock.
 
@@ -13,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::queue::line::{Doing, LineWork, Park, SubmitLine};
+use crate::queue::line::{Doing, LineWork, Park, Standing, SubmitLine};
 
 /// The mark the next batch with a submission takes.
 static MARK_NOW: AtomicU64 = AtomicU64::new(0);
@@ -117,25 +119,37 @@ enum Fake {
     /// A submission whose parts are known once its fence reaches 1, as a
     /// submission's lists are gathered: its parts.
     Gathering(Fence, Vec<Fake>),
+    /// A wait for a value in memory, here a fence, to reach a value, which
+    /// parks the line for its writer.
+    Value(Fence, u64, Arc<Record>),
+    /// A run that writes a value into memory, here a fence, as it runs.
+    Writer(String, Fence, u64, Arc<Record>),
 }
 
-/// What the tests' work stands at: a fence reaching a value, and the flag
-/// that holds while a landing still to come may meet it.
+/// What the tests' work stands at: a fence reaching a value, the flag
+/// that holds while a landing still to come may meet it, and why the line
+/// parks at it.
 #[derive(Debug, Clone)]
-struct Reaches(Fence, u64, Option<Arc<AtomicBool>>);
+struct Reaches(Fence, u64, Option<Arc<AtomicBool>>, Park);
 
 impl LineWork for Fake {
     type Condition = Reaches;
 
     fn condition(&self) -> Option<Reaches> {
         match self {
-            Self::Wait(fence, value, _) => Some(Reaches(Arc::clone(fence), *value, None)),
+            Self::Wait(fence, value, _) => {
+                Some(Reaches(Arc::clone(fence), *value, None, Park::Fence))
+            }
             Self::Landing(fence, value, landing, _) => Some(Reaches(
                 Arc::clone(fence),
                 *value,
                 Some(Arc::clone(landing)),
+                Park::Landing,
             )),
-            Self::Gathering(fence, _) => Some(Reaches(Arc::clone(fence), 1, None)),
+            Self::Gathering(fence, _) => Some(Reaches(Arc::clone(fence), 1, None, Park::Gathering)),
+            Self::Value(fence, value, _) => {
+                Some(Reaches(Arc::clone(fence), *value, None, Park::Writer))
+            }
             _ => None,
         }
     }
@@ -144,8 +158,21 @@ impl LineWork for Fake {
         condition.0.load(Ordering::Acquire) >= condition.1
     }
 
-    fn parks_at(_condition: &Reaches) -> Park {
-        Park::Fence
+    fn parks_at(condition: &Reaches) -> Park {
+        condition.3
+    }
+
+    fn brings(&self, condition: &Reaches) -> bool {
+        match self {
+            Self::Writer(_, fence, value, _) | Self::Signal(fence, value, _) => {
+                Arc::ptr_eq(fence, &condition.0) && *value >= condition.1
+            }
+            Self::Gathering(gathered, parts) => {
+                gathered.load(Ordering::Acquire) >= 1
+                    && parts.iter().any(|part| part.brings(condition))
+            }
+            _ => false,
+        }
     }
 
     fn lands(condition: &Reaches) -> bool {
@@ -162,7 +189,11 @@ impl LineWork for Fake {
     fn is_submission(&self) -> bool {
         matches!(
             self,
-            Self::Run(..) | Self::Slow(..) | Self::Group(..) | Self::Gathering(..)
+            Self::Run(..)
+                | Self::Slow(..)
+                | Self::Group(..)
+                | Self::Gathering(..)
+                | Self::Writer(..)
         )
     }
 
@@ -211,10 +242,16 @@ impl LineWork for Fake {
 
     fn run(self, forced: bool) {
         match self {
-            Self::Wait(_, _, record) | Self::Landing(_, _, _, record) => {
+            Self::Wait(_, _, record)
+            | Self::Landing(_, _, _, record)
+            | Self::Value(_, _, record) => {
                 if forced {
                     record.forced.fetch_add(1, Ordering::AcqRel);
                 }
+            }
+            Self::Writer(name, fence, value, record) => {
+                fence.fetch_max(value, Ordering::AcqRel);
+                record.note(name);
             }
             Self::Run(name, record, mark) => finish(&record, name, mark),
             Self::Slow(name, record, gate) => {
@@ -268,13 +305,14 @@ impl LineWork for Fake {
 
     fn taken_out(&mut self) {
         let (name, record) = match self {
-            Self::Wait(_, _, record) | Self::Landing(_, _, _, record) => {
-                (String::from("wait"), record)
-            }
+            Self::Wait(_, _, record)
+            | Self::Landing(_, _, _, record)
+            | Self::Value(_, _, record) => (String::from("wait"), record),
             Self::Signal(_, value, record) => (format!("signal {value}"), record),
             Self::Run(name, record, _)
             | Self::Slow(name, record, _)
-            | Self::Present(name, record) => (name.clone(), record),
+            | Self::Present(name, record)
+            | Self::Writer(name, _, _, record) => (name.clone(), record),
             Self::Group(names, _, record, _, _) => (names.join("+"), record),
             Self::Gathering(..) => return,
         };
@@ -337,6 +375,22 @@ fn landing(fence: &Fence, value: u64, flying: &Arc<AtomicBool>, record: &Arc<Rec
         Arc::clone(fence),
         value,
         Arc::clone(flying),
+        Arc::clone(record),
+    )
+}
+
+/// A wait for the memory `fence` stands for to reach `value`.
+fn value(fence: &Fence, value: u64, record: &Arc<Record>) -> Fake {
+    Fake::Value(Arc::clone(fence), value, Arc::clone(record))
+}
+
+/// A run named `name` that writes `value` into the memory `fence` stands
+/// for.
+fn writer(name: &str, fence: &Fence, value: u64, record: &Arc<Record>) -> Fake {
+    Fake::Writer(
+        name.to_owned(),
+        Arc::clone(fence),
+        value,
         Arc::clone(record),
     )
 }
@@ -1087,6 +1141,165 @@ fn gaps_split_the_serving_threads_time() {
     );
     let again = line.take_gaps();
     assert_eq!((again.gaps, again.relooks, again.wakes), (0, 0, 0));
+}
+
+/// The microseconds of `bins` at `standing`'s place.
+fn under(bins: &[u64], standing: Standing) -> u64 {
+    bins.get(standing.slot()).copied().unwrap_or(0)
+}
+
+/// With its gaps counted, a mixed park is split by what its queues' first
+/// entries stand at, each counted with its time: a memory wait whose
+/// writer is another queue's submission in the line, behind a fence wait,
+/// stands as unsent beside the fence, within a gap of the card's too; one
+/// whose writer may be among another queue's lists still being gathered,
+/// as ungathered beside the gathering; one nothing in the line writes, as
+/// unseen beside another fence wait. Each stand of the line goes to what
+/// freed it: the fence met, the gathering done and the processor's store,
+/// and the line standing empty to the work put after it, none of it to
+/// the waits that came with that work.
+#[test]
+fn mixed_parks_split_by_what_their_first_entries_stand_at() {
+    let line = Arc::new(SubmitLine::new(true).measured(true));
+    let record = Arc::new(Record::default());
+    let [gate, written, gathered, later, stored, fenced]: [Fence; 6] = Default::default();
+    let server = Arc::clone(&line);
+    std::thread::spawn(move || server.serve());
+    let pause = Duration::from_millis(25);
+    let least = 15_000;
+    std::thread::sleep(pause * 4);
+    line.put(
+        2,
+        vec![wait(&gate, 1, &record), writer("w", &written, 1, &record)],
+    );
+    line.put(1, vec![value(&written, 1, &record), run("a", &record)]);
+    line.card_idle();
+    std::thread::sleep(pause);
+    gate.store(1, Ordering::Release);
+    within_a_second(|| record.ran().len() == 2);
+    line.card_fed();
+    let unsent = line.take_gaps();
+    let parts = vec![writer("v", &later, 1, &record)];
+    line.put(2, vec![Fake::Gathering(Arc::clone(&gathered), parts)]);
+    line.put(1, vec![value(&later, 1, &record), run("b", &record)]);
+    std::thread::sleep(pause);
+    gathered.store(1, Ordering::Release);
+    within_a_second(|| record.ran().len() == 4);
+    let ungathered = line.take_gaps();
+    line.put(3, vec![wait(&fenced, 1, &record), run("c", &record)]);
+    line.put(1, vec![value(&stored, 1, &record), run("d", &record)]);
+    std::thread::sleep(pause);
+    stored.store(1, Ordering::Release);
+    within_a_second(|| record.ran().len() == 5);
+    fenced.store(1, Ordering::Release);
+    within_a_second(|| record.ran().len() == 6);
+    let unseen = line.take_gaps();
+    assert_eq!(record.ran(), ["w", "a", "v", "b", "d", "c"]);
+    let put = crate::queue::line::FREED_BY_PUT;
+    for (gaps, stood, beside, freed) in [
+        (&unsent, Standing::Unsent, Standing::Fence, Standing::Fence),
+        (
+            &ungathered,
+            Standing::Ungathered,
+            Standing::Gathering,
+            Standing::Gathering,
+        ),
+        (&unseen, Standing::Unseen, Standing::Fence, Standing::Unseen),
+    ] {
+        for standing in [stood, beside] {
+            assert!(
+                under(&gaps.mixed, standing) >= least,
+                "{standing:?} {gaps:?}"
+            );
+            assert!(
+                under(&gaps.mixed_heads, standing) >= 1,
+                "{standing:?} {gaps:?}"
+            );
+        }
+        let others = Standing::ALL
+            .into_iter()
+            .filter(|standing| ![stood, beside].contains(standing))
+            .map(|standing| under(&gaps.mixed, standing) + under(&gaps.mixed_heads, standing))
+            .sum::<u64>();
+        assert_eq!(others, 0, "{gaps:?}");
+        assert!(under(&gaps.freed, freed) >= least, "{freed:?} {gaps:?}");
+        assert_eq!(under(&gaps.freed_count, freed), 1, "{freed:?} {gaps:?}");
+        assert!(
+            spent(&gaps.line, Doing::Parked(Park::Mixed)) >= least,
+            "{gaps:?}"
+        );
+    }
+    assert!(unsent.freed[put] >= 5 * least, "{unsent:?}");
+    assert!(
+        under(&unsent.freed, Standing::Fence) < 100_000,
+        "{unsent:?}"
+    );
+    assert!(
+        under(&unsent.mixed_card, Standing::Unsent) >= least,
+        "{unsent:?}"
+    );
+    assert!(
+        under(&unsent.freed_card, Standing::Fence) >= least,
+        "{unsent:?}"
+    );
+    assert_eq!(under(&unseen.freed_count, Standing::Fence), 1, "{unseen:?}");
+}
+
+/// A first entry parking the line stands as its park says for a
+/// gathering, a landing and a fence; a memory wait for its writer stands
+/// as unsent where another queue's submission in the line writes it, else
+/// as ungathered where another queue's lists are still being gathered,
+/// else as unseen; each standing has a place and a word of its own, and
+/// new work put the place after them.
+#[test]
+fn standings_follow_where_the_writer_is() {
+    let of = Standing::of;
+    assert_eq!(of(Park::Gathering, (true, true)), Standing::Gathering);
+    assert_eq!(of(Park::Landing, (true, false)), Standing::Landing);
+    assert_eq!(of(Park::Fence, (true, true)), Standing::Fence);
+    assert_eq!(of(Park::Writer, (true, true)), Standing::Unsent);
+    assert_eq!(of(Park::Writer, (false, true)), Standing::Ungathered);
+    assert_eq!(of(Park::Writer, (false, false)), Standing::Unseen);
+    let slots: Vec<usize> = Standing::ALL
+        .iter()
+        .map(|standing| standing.slot())
+        .collect();
+    assert_eq!(slots, (0..Standing::ALL.len()).collect::<Vec<_>>());
+    let mut words: Vec<&str> = (0..crate::queue::line::FREED)
+        .map(Standing::freed_word)
+        .collect();
+    assert_eq!(words.pop(), Some("put"));
+    words.sort_unstable();
+    words.dedup();
+    assert_eq!(words.len(), Standing::ALL.len());
+}
+
+/// A memory wait whose writer is in another queue's submission already
+/// gathered but behind that queue's own wait, not yet turned into its
+/// parts, stands as unsent; while that submission is still being gathered,
+/// as ungathered; with nothing in the line to write it, as unseen. The
+/// queue holding the writer stands at its fence.
+#[test]
+fn a_gathered_writer_not_yet_turned_into_parts_is_unsent() {
+    let record = Arc::new(Record::default());
+    let [fence, written, done, undone]: [Fence; 4] = Default::default();
+    done.store(1, Ordering::Release);
+    let stands = |gathered: &Fence| {
+        let line = SubmitLine::new(true);
+        let parts = vec![writer("w", &written, 1, &record)];
+        let gathering = Fake::Gathering(Arc::clone(gathered), parts);
+        line.put(2, vec![wait(&fence, 1, &record), gathering]);
+        line.put(1, vec![value(&written, 1, &record)]);
+        line.standings()
+    };
+    assert_eq!(stands(&done), [(0, Standing::Fence), (2, Standing::Unsent)]);
+    assert_eq!(
+        stands(&undone),
+        [(0, Standing::Fence), (2, Standing::Ungathered)]
+    );
+    let line = SubmitLine::new(true);
+    line.put(1, vec![value(&written, 1, &record)]);
+    assert_eq!(line.standings(), [(0, Standing::Unseen)]);
 }
 
 /// A line whose gaps are not asked for counts nothing, whatever its thread

@@ -15,7 +15,8 @@
 //! caller that took most, the heap buffer passes, the read-back objects'
 //! landings, the relay's and the sweep's waits, the room's sweeps and the
 //! kept heaps made and let go, the console instructions emulated for the
-//! game, and the audio workers' time; each set written
+//! game, and the audio workers' time; and the submission line's gaps, the
+//! card idle between flights and what freed the line; each set written
 //! whole by the line that counts it, a few stores once a second, and read
 //! whole by the overlay's thread. The ray-tracing structures' counts and
 //! the workers a hold of the title added are read where they are kept,
@@ -24,6 +25,7 @@
 use super::whole::Whole;
 use crate::list::barrier::counts::COUNTED;
 use crate::list::barrier::scopes::MOVE_KINDS;
+use crate::queue::line::{FREED, STANDINGS};
 
 /// The questions asked ahead, a frame: the spans that stood as covered,
 /// those asked there, and the milliseconds waited for answers.
@@ -126,6 +128,15 @@ static LANDINGS: Whole<4> = Whole::new();
 /// lets fly, those it waited for them to land for the sweep, and the
 /// objects let go and not dropped yet.
 static RELAY: Whole<5> = Whole::new();
+
+/// The figures [`GAPS`] holds: the card's gaps' milliseconds and the
+/// longest, the line's stands' milliseconds by what freed them, those
+/// within the card's gaps, and the mixed parks' milliseconds under each
+/// standing.
+const GAP_FIGURES: usize = 2 + 2 * FREED + STANDINGS;
+
+/// The submission line's gaps, a frame, as [`GAP_FIGURES`] lists them.
+static GAPS: Whole<GAP_FIGURES> = Whole::new();
 
 /// The room's sweeps a second, a sweep's milliseconds, their milliseconds
 /// a frame, and the part that took most by its place among
@@ -436,6 +447,31 @@ pub fn landings_second((landings, ms): (f64, f64), (closes, close_ms): (f64, f64
 pub fn relay_second(landing: f64, lag: f64, crowded: f64, sweep: f64, to_free: f64) {
     if super::figures_shown() {
         RELAY.write(&[landing, lag, crowded, sweep, to_free]);
+    }
+}
+
+/// Takes the submission line's gaps a frame: the card's gaps' `idle`
+/// milliseconds and the `longest` gap's, the line's stands' milliseconds
+/// by what `freed` them, those within the card's gaps, `freed_card`, and
+/// the `mixed` parks' milliseconds under each standing among their
+/// queues' first entries.
+pub fn gaps_second(
+    (idle, longest): (f64, f64),
+    freed: [f64; FREED],
+    freed_card: [f64; FREED],
+    mixed: [f64; STANDINGS],
+) {
+    if super::figures_shown() {
+        let mut figures = [0.0; GAP_FIGURES];
+        let all = [idle, longest]
+            .into_iter()
+            .chain(freed)
+            .chain(freed_card)
+            .chain(mixed);
+        for (slot, value) in figures.iter_mut().zip(all) {
+            *slot = value;
+        }
+        GAPS.write(&figures);
     }
 }
 
@@ -987,6 +1023,51 @@ pub(super) struct Relay {
     pub to_free: f64,
 }
 
+/// The submission line's gaps, a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Gaps {
+    /// The card's gaps between flights, in milliseconds.
+    pub idle: f64,
+    /// The longest of them.
+    pub longest: f64,
+    /// The line's stands' milliseconds by what freed them, by
+    /// [`crate::queue::line::Standing::slot`], new work put last.
+    pub freed: [f64; FREED],
+    /// The same within the card's gaps.
+    pub freed_card: [f64; FREED],
+    /// The mixed parks' milliseconds under each standing.
+    pub mixed: [f64; STANDINGS],
+}
+
+impl Gaps {
+    /// The gaps of `figures` as [`GAP_FIGURES`] lists them.
+    fn of(figures: &[f64; GAP_FIGURES]) -> Self {
+        let at = |slot: usize| figures.get(slot).copied().unwrap_or(0.0);
+        Self {
+            idle: at(0),
+            longest: at(1),
+            freed: std::array::from_fn(|slot| at(2 + slot)),
+            freed_card: std::array::from_fn(|slot| at(2 + FREED + slot)),
+            mixed: std::array::from_fn(|slot| at(2 + 2 * FREED + slot)),
+        }
+    }
+
+    /// The two bins of `bins` with the most milliseconds, most first, each
+    /// with its word as [`crate::queue::line::Standing::freed_word`] gives
+    /// it; none under a twentieth of a millisecond.
+    pub(super) fn most(bins: &[f64]) -> Vec<(&'static str, f64)> {
+        let mut named: Vec<(&'static str, f64)> = bins
+            .iter()
+            .enumerate()
+            .filter(|&(_, &ms)| ms >= 0.05)
+            .map(|(slot, &ms)| (crate::queue::line::Standing::freed_word(slot), ms))
+            .collect();
+        named.sort_by(|one, other| other.1.total_cmp(&one.1));
+        named.truncate(2);
+        named
+    }
+}
+
 /// The audio workers in the last second.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct AudioWork {
@@ -1047,6 +1128,8 @@ pub(super) struct Told {
     pub landings: Option<Landings>,
     /// The relay's landing of flights.
     pub relay: Option<Relay>,
+    /// The submission line's gaps.
+    pub gaps: Option<Gaps>,
     /// The room's sweeps.
     pub sweep: Option<Sweep>,
     /// The kept heaps made and let go.
@@ -1145,6 +1228,7 @@ pub(super) fn gather() -> Told {
         staging: read_staging(),
         landings: read_landings(),
         relay: read_relay(),
+        gaps: GAPS.read().map(|figures| Gaps::of(&figures)),
         sweep: SWEEP.read().map(|[sweeps, each, frame, place]| Sweep {
             sweeps,
             each,

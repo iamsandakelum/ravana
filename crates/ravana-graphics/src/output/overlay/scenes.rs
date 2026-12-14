@@ -2,7 +2,8 @@
 //! looks by eye: a game at 18 frames a second whose submitting thread takes
 //! most of each frame, on the reference laptop, its card's memory over its
 //! budget, with every figure the lines tell filled in: the line's thread by
-//! kind, the questions asked ahead, the two queues, the sends ahead, the
+//! kind, the card idle between flights with what freed the line, the
+//! questions asked ahead, the two queues, the sends ahead, the
 //! holds, the scratch slots, the clamps' buffers, the work off the line,
 //! the ray-tracing structures built on the host and the card's clocks,
 //! heat and power, held down by all three of the driver's reasons.
@@ -19,7 +20,7 @@ use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, Applied, History, Sources};
 use super::told::{
-    Ages, Allotments, Asked, AudioWork, Barriers, Closes, Console, Detail, Drops, Fed, Holds,
+    Ages, Allotments, Asked, AudioWork, Barriers, Closes, Console, Detail, Drops, Fed, Gaps, Holds,
     KeptHeaps, Landings, Lowered, Made, Moves, Pacing, Pad, Passes, Queued, Queues, Ram, Rays,
     Relay, Scratch, Sends, Staged, Staging, Standing, States, StreamPool, Sweep, Told, Watch,
 };
@@ -201,6 +202,7 @@ pub(super) const fn told() -> Told {
         queued: Some(QUEUED_TOLD),
         landings: Some(told_landings()),
         relay: Some(told_relay()),
+        gaps: Some(gaps()),
         sweep: Some(Sweep {
             sweeps: 2.0,
             each: 9.8,
@@ -245,6 +247,23 @@ pub(super) const fn told() -> Told {
         second_queue: true,
     }
 }
+
+/// The line's gaps of busy streets: the card idle 24.2 ms a frame, its
+/// longest gap 42.2, most of it ended by lists of another queue still
+/// gathered under a memory wait, its mixed parks under unsent writers and
+/// gathering lists.
+pub(super) const fn gaps() -> Gaps {
+    Gaps {
+        idle: 24.2,
+        longest: 42.2,
+        freed: [9.4, 6.1, 12.8, 2.2, 0.3, 0.0, 12.5],
+        freed_card: [2.0, 4.2, 13.4, 1.9, 0.1, 0.0, 2.2],
+        mixed: [11.5, 13.0, 9.7, 2.6, 0.4, 0.0],
+    }
+}
+
+/// The line's gaps of busy streets, [`gaps`], for the full panel to read.
+const GAPS: Gaps = gaps();
 
 /// The read-back landings and their lock closes in the preview.
 const fn told_landings() -> Landings {
@@ -395,6 +414,7 @@ pub(super) fn full(output: Output) -> Panel {
         second: Some(&second),
         lists: Some(lists()),
         relay: Some(2.4),
+        gaps: Some(&GAPS),
         shapes: shapes(),
         applied: applied(),
     })

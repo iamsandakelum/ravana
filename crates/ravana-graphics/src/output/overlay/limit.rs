@@ -8,9 +8,12 @@
 //! frame; the card's taken where the submitting thread spent most of its
 //! preparing waiting for it. The relay's landing of flights holds it down
 //! when it is longer than each of them, the signals behind the flights
-//! waiting for it. Where the card's work holds it down while its driver
-//! says the card's heat or its power limit holds its clocks, the heat or
-//! the power is named in its place.
+//! waiting for it. Where the card stood idle between flights for more than
+//! a fifth of the frame, as the submission line tells it, the card standing
+//! idle holds it down, whatever its busy time, and what most freed the line
+//! in the card's gaps is what to cut first. Where the card's work holds it
+//! down while its driver says the card's heat or its power limit holds its
+//! clocks, the heat or the power is named in its place.
 
 use ravana_sys::memory::MemoryStatus;
 use ravana_sys::nvml::Reasons;
@@ -31,6 +34,10 @@ const COMMIT_SHORT: u64 = 1 << 30;
 /// The parts of preparing that are waits for the card, by their place in
 /// the meter's order: flight waits.
 const WAITS: [&str; 1] = ["FLIGHTS"];
+
+/// The share of the frame the card may stand idle between flights before
+/// its standing idle holds the frame rate down.
+const IDLE_SHARE: f64 = 0.2;
 
 /// What holds the frame rate down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +60,9 @@ pub(super) enum Limit {
     Lists,
     /// The relay's landing of flights, the signals behind them waiting.
     Relay,
+    /// The card standing idle between flights, the submission line waiting
+    /// with nothing it can send.
+    Idle,
 }
 
 impl Limit {
@@ -68,6 +78,7 @@ impl Limit {
             Self::Submitting => "SUBMITTING THREAD",
             Self::Lists => "LIST THREADS",
             Self::Relay => "RELAY THREAD",
+            Self::Idle => "GPU IDLE",
         }
     }
 }
@@ -95,6 +106,10 @@ pub(super) struct Inputs<'a> {
     pub drawn: Option<[u32; 2]>,
     /// The relay's milliseconds a frame landing flights, when told.
     pub relay: Option<f64>,
+    /// The card's milliseconds a frame standing idle between flights, and
+    /// what most freed the submission line in them, its word and its
+    /// milliseconds, when the line tells them.
+    pub idle: Option<(f64, Option<(&'static str, f64)>)>,
     /// What the card's driver says holds its clocks down, where it says.
     pub held: Option<Reasons>,
 }
@@ -204,6 +219,12 @@ pub(super) fn judge(inputs: &Inputs<'_>) -> Option<(Limit, Option<Cut>)> {
     if relay > preparing && relay > applying && card.is_none_or(|card| relay > card) {
         return Some((Limit::Relay, Some(milliseconds("LANDINGS", relay))));
     }
+    if let Some((idle, freed)) = inputs.idle
+        && idle > frame * IDLE_SHARE
+    {
+        let cut = freed.map(|(word, ms)| milliseconds(&word.to_uppercase(), ms));
+        return Some((Limit::Idle, cut));
+    }
     let card_cut = || {
         let drawn = inputs
             .drawn
@@ -302,8 +323,7 @@ mod tests {
             pools: &pools,
             ram: 12 << 30,
             drawn: Some([1706, 960]),
-            relay: None,
-            held: None,
+            ..Inputs::default()
         };
         let held = Inputs {
             rate: Some((30.0, 33.3)),
@@ -383,6 +403,46 @@ mod tests {
         assert_eq!(judge(&shorter).unwrap().0, Limit::Submitting);
     }
 
+    /// The card standing idle between flights for more than a fifth of the
+    /// frame holds the frame rate down even where the card is the busiest,
+    /// with what most freed the line in its gaps to cut first, and without
+    /// a cut where nothing did; standing idle less, the card holds it down;
+    /// the relay's longer landing is named before it.
+    #[test]
+    fn names_the_card_standing_idle() {
+        let sends = second("SENDS");
+        let busy = Inputs {
+            rate: Some((20.0, 50.0)),
+            busy: Some(90.0),
+            second: Some(&sends),
+            pc: Some(pc(10 << 30)),
+            drawn: Some([1706, 960]),
+            idle: Some((20.0, Some(("ungathered", 13.4)))),
+            ..Inputs::default()
+        };
+        let (limit, cut) = judge(&busy).unwrap();
+        let cut = cut.unwrap();
+        assert_eq!(
+            (limit, cut.name.as_str(), cut.figure.as_str(), cut.unit),
+            (Limit::Idle, "UNGATHERED", "13.4", " MS")
+        );
+        let short_gaps = Inputs {
+            idle: Some((8.0, Some(("ungathered", 6.0)))),
+            ..busy
+        };
+        assert_eq!(judge(&short_gaps).unwrap().0, Limit::Card);
+        let nothing_freed = Inputs {
+            idle: Some((20.0, None)),
+            ..busy
+        };
+        assert_eq!(judge(&nothing_freed), Some((Limit::Idle, None)));
+        let landing = Inputs {
+            relay: Some(50.0),
+            ..busy
+        };
+        assert_eq!(judge(&landing).unwrap().0, Limit::Relay);
+    }
+
     /// A second of a frame of `frame` milliseconds whose preparing takes
     /// `preparing`, sends its longest part.
     fn preparing(frame: f64, preparing: f64) -> Second {
@@ -416,6 +476,7 @@ mod tests {
             ram: 12 << 30,
             drawn: Some([1706, 960]),
             relay: None,
+            idle: None,
             held: Some(Reasons(0x4 | 0x20)),
         };
         let (limit, cut) = judge(&busy).unwrap();
@@ -471,6 +532,7 @@ mod tests {
             ram: 21 << 30,
             drawn: Some([1280, 720]),
             relay: None,
+            idle: None,
             held: None,
         };
         assert_eq!(judge(&base).unwrap().0, Limit::Card);

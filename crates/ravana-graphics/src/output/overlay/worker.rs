@@ -388,6 +388,7 @@ impl Worker {
                 second: self.extended.0.second.as_ref(),
                 lists: self.extended.0.lists,
                 relay: self.extended.0.told.relay.map(|relay| relay.landing),
+                gaps: self.extended.0.told.gaps.as_ref(),
                 shapes: crate::output::shapes::shapes(),
                 applied: status::Applied::now(),
             })

@@ -830,6 +830,13 @@ impl Run {
         wait.left_by(&values).unwrap_or_else(|| wait.met_or_ahead())
     }
 
+    /// Whether its lists, once run, may write the place `wait` looks at: a
+    /// value one writes behind it over the place, or the shaders of one
+    /// declared to write it.
+    pub fn writes(&self, wait: &ValueWait) -> bool {
+        self.sides.iter().any(|side| writes_place(&side.host, wait))
+    }
+
     /// Whether a list's own copies of title memory wrote the memory of a
     /// placed descriptor heap, whose records a round asked before them may
     /// have read half written.
@@ -1864,6 +1871,22 @@ fn queue_stamped(
         }
     }
     crate::output::keepalive::submitted();
+}
+
+/// Whether `list`, once run, may write the place `wait` looks at: a value
+/// written behind it over the place, or its shaders declared to write it.
+fn writes_place(list: &HostList, wait: &ValueWait) -> bool {
+    let width = if wait.wide { 8 } else { 4 };
+    let place = (wait.address, wait.address.saturating_add(width));
+    let over = |(from, to): (u64, u64)| from < place.1 && place.0 < to;
+    written_by(list).any(over)
+        || list.deferred().iter().any(|write| {
+            let from = u64::try_from(write.address).unwrap_or(u64::MAX);
+            over((
+                from,
+                from.saturating_add(u64::try_from(write.bytes).unwrap_or(0)),
+            ))
+        })
 }
 
 /// The title memory the shaders of `list` are declared to write.
@@ -3193,6 +3216,21 @@ impl Gathered {
     /// Whether every list has given what it gives.
     pub fn done(&self) -> bool {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner).1 == 0
+    }
+
+    /// Whether every list has given what it gives and one of the parts
+    /// they gave, once run, may write the place `wait` looks at, a value
+    /// written behind it over the place or its shaders declared to write
+    /// it; false while any is still to come.
+    pub fn writes(&self, wait: &ValueWait) -> bool {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.1 == 0
+            && slots
+                .0
+                .iter()
+                .flatten()
+                .flat_map(|(_, parts)| parts.iter())
+                .any(|(_, side)| writes_place(&side.host, wait))
     }
 
     /// Waits until every list has given what it gives.

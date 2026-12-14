@@ -29,7 +29,7 @@ use super::panel::{
 };
 use super::screen::Screen;
 use super::sheets::Output;
-use super::told::{Lowered, Pad};
+use super::told::{Gaps, Lowered, Pad};
 use crate::draw::fill_light::Amount;
 use crate::output::costs::Part;
 use crate::output::shapes::{Plane, Shapes};
@@ -301,6 +301,9 @@ fn limit(panel: &mut Panel, sources: &Sources<'_>) {
         ram: figures.ram,
         drawn,
         relay: sources.relay,
+        idle: sources
+            .gaps
+            .map(|gaps| (gaps.idle, Gaps::most(&gaps.freed_card).first().copied())),
         held: figures.card_state.and_then(|state| state.reasons),
     };
     let Some((limit, cut)) = judge(&inputs) else {
@@ -740,6 +743,8 @@ pub(super) struct Sources<'a> {
     pub lists: Option<Lists>,
     /// The relay's milliseconds a frame landing flights, when told.
     pub relay: Option<f64>,
+    /// The submission line's gaps, when told.
+    pub gaps: Option<&'a Gaps>,
     /// The shapes the picture is made in.
     pub shapes: Shapes,
     /// What the run applied beside the figures.
@@ -828,7 +833,7 @@ mod tests {
         CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Line, Panel, SAND, SAPPHIRE, STRIP, Span, VALUE,
     };
     use crate::output::overlay::sheets::Output;
-    use crate::output::overlay::told::{Lowered, Pad};
+    use crate::output::overlay::told::{Gaps, Lowered, Pad};
     use crate::output::shapes::Shapes;
     use crate::video::VideoMemory;
 
@@ -1049,6 +1054,7 @@ mod tests {
             second: None,
             lists: None,
             relay: None,
+            gaps: None,
             shapes: Shapes::default(),
             applied: NOTHING_TOLD,
         })
@@ -1193,6 +1199,7 @@ mod tests {
                 second: None,
                 lists: None,
                 relay: None,
+                gaps: None,
                 shapes: Shapes::default(),
                 applied: NOTHING_TOLD,
             });
@@ -1248,6 +1255,7 @@ mod tests {
             second: Some(&second),
             lists: None,
             relay: None,
+            gaps: None,
             shapes: Shapes::default(),
             applied: NOTHING_TOLD,
         });
@@ -1263,6 +1271,51 @@ mod tests {
         let facts = super::facts(&panel);
         assert!(facts.contains(&String::from("WAITS FOR GPU")));
         assert!(facts.contains(&String::from("CUT FIRST")));
+    }
+
+    /// At 18 frames a second, the card's memory within its budget, where
+    /// the line's gaps are told and the card stood idle between flights
+    /// for more than a fifth of the frame, what
+    /// holds the frame rate down is the card standing idle, and what to cut
+    /// first is what most freed the line in its gaps, with its
+    /// milliseconds; without the gaps, or with the card idle less, the
+    /// card's work as before.
+    #[test]
+    fn names_the_card_standing_idle() {
+        let (mut figures, machine) = (figures(), machine());
+        figures.video = None;
+        let history = History::default();
+        let slow = crate::output::overlay::scenes::summary();
+        let built = |gaps| {
+            full(Sources {
+                summary: &slow,
+                figures: &figures,
+                machine: &machine,
+                history: &history,
+                output: None,
+                second: None,
+                lists: None,
+                relay: None,
+                gaps,
+                shapes: Shapes::default(),
+                applied: NOTHING_TOLD,
+            })
+        };
+        let told = crate::output::overlay::scenes::gaps();
+        let idle = built(Some(&told));
+        assert_eq!(joined(right_of(&idle, "LIMIT")), "GPU IDLE");
+        assert_eq!(joined(right_of(&idle, "CUT FIRST")), "UNGATHERED 13.4 MS");
+        let calm = Gaps {
+            idle: 2.0,
+            ..Gaps::default()
+        };
+        let busy = built(Some(&calm));
+        let untold = built(None);
+        assert_eq!(
+            joined(right_of(&busy, "LIMIT")),
+            joined(right_of(&untold, "LIMIT"))
+        );
+        assert_ne!(joined(right_of(&untold, "LIMIT")), "GPU IDLE");
     }
 
     /// The panel's lower part: four strips, each with its label and colour.
