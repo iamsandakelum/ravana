@@ -48,7 +48,11 @@
 //! no allotment reaches is mapped to no memory a while after. Such a
 //! buffer is never let go: empty, it holds no memory. A line a second
 //! counts what was made, sent again and let go, the tiles mapped and
-//! mapped to no memory, and what lives.
+//! mapped to no memory, and what lives. With `RAVANA_HEAPS_UNLOCKED`, on
+//! unless 0, the buffers and tile heaps let go as the allotments settle are
+//! dropped on the releasing thread once their lock is let go, so neither a
+//! making nor a submission's send waits on the lock for the driver to free
+//! them.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -265,6 +269,48 @@ struct Holder {
     tiles: Option<tiles::Tiles>,
 }
 
+/// What the allotments let go as they settle with `RAVANA_HEAPS_UNLOCKED`,
+/// handed to the releasing thread as it is dropped, once their lock is let
+/// go.
+#[derive(Debug, Default)]
+struct LetGo {
+    /// The buffers let go.
+    holders: Vec<Holder>,
+    /// The heaps of reserved buffers' tiles let go.
+    heaps: Vec<ID3D12Heap>,
+}
+
+impl LetGo {
+    /// Takes in what `other` holds.
+    fn join(&mut self, mut other: Self) {
+        self.holders.append(&mut other.holders);
+        self.heaps.append(&mut other.heaps);
+    }
+}
+
+impl Drop for LetGo {
+    /// Hands what it holds to the releasing thread, with the bytes of the
+    /// buffers made whole and of the heaps.
+    fn drop(&mut self) {
+        if self.holders.is_empty() && self.heaps.is_empty() {
+            return;
+        }
+        let whole: u64 = self
+            .holders
+            .iter()
+            .filter(|holder| holder.tiles.is_none())
+            .map(|holder| holder.buffer.size)
+            .sum();
+        let heaps = u64::try_from(self.heaps.len()).unwrap_or(u64::MAX);
+        let bytes = whole.saturating_add(heaps.saturating_mul(tiles::HEAP_BYTES));
+        let gone = (
+            std::mem::take(&mut self.holders),
+            std::mem::take(&mut self.heaps),
+        );
+        crate::resource::release::elsewhere_bytes(bytes, gone);
+    }
+}
+
 /// What waits for the card to finish the submissions given a value before
 /// a release.
 #[derive(Debug, Clone, Copy)]
@@ -323,6 +369,8 @@ struct State {
     next_id: u64,
     /// The number of the next copy cut.
     next_number: u64,
+    /// What settling let go, to drop once the lock is let go.
+    gone: LetGo,
 }
 
 /// The allotments.
@@ -557,8 +605,14 @@ impl State {
             }
         }
         let gone = self.pool.settle(copy_queue::finished());
-        if gone > 0 {
-            count(Counted::TileHeapsGone, gone);
+        if !gone.is_empty() {
+            count(
+                Counted::TileHeapsGone,
+                u64::try_from(gone.len()).unwrap_or(u64::MAX),
+            );
+        }
+        if crate::resource::release::unlocked() {
+            self.gone.heaps.extend(gone);
         }
         if emptied && ALLOTTED_TRIM.on() {
             let empty: Vec<(u32, bool)> = self
@@ -577,7 +631,8 @@ impl State {
     }
 
     /// Lets go of the buffer at `slot`, its slots free and answering no
-    /// more, the table's answers moved over them.
+    /// more, the table's answers moved over them; with
+    /// `RAVANA_HEAPS_UNLOCKED` kept to drop once the lock is let go.
     fn drop_holder(&mut self, slot: u32) {
         if let Some(holder) = self.holders.remove(&slot) {
             {
@@ -592,6 +647,9 @@ impl State {
                 }
             }
             super::table::answers_moved_over(slot_address(slot), u64::from(holder.slots) * SLOT);
+            if crate::resource::release::unlocked() {
+                self.gone.holders.push(holder);
+            }
         }
     }
 
@@ -1068,10 +1126,12 @@ pub fn make(host: &Host, object: usize, system: usize, used: usize) -> Option<u6
     let length = u64::try_from(used.max(1)).ok()?.next_multiple_of(UNIT);
     let mut made: Option<(Buffer, bool)> = None;
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut let_go = LetGo::default();
     let allotment = loop {
         let mut held = state();
         let state = held.as_mut()?;
         state.settle();
+        let_go.join(std::mem::take(&mut state.gone));
         if object != 0 {
             state.unhold(object);
         }
@@ -1321,6 +1381,7 @@ fn send_cut(
         return false;
     }
     state.settle();
+    let let_go = std::mem::take(&mut state.gone);
     let (sending, kept): (Vec<Queued>, Vec<Queued>) = std::mem::take(&mut state.queued)
         .into_iter()
         .partition(|queued| queued.number < until);
@@ -1370,6 +1431,7 @@ fn send_cut(
         state.pool.rest(value, spot);
     }
     drop(held);
+    drop(let_go);
     count(Counted::Sent, went);
     match taking {
         Taking::Early => count(Counted::SentEarly, went),

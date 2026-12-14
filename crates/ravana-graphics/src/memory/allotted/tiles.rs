@@ -347,8 +347,8 @@ impl<H: Clone> Pool<H> {
 
     /// Frees the tiles resting behind values up to `finished`, which the
     /// copy queue has passed, and lets go of every heap all of whose tiles
-    /// are free but the first: how many went.
-    pub(super) fn settle(&mut self, finished: u64) -> u64 {
+    /// are free but the first: those that went.
+    pub(super) fn settle(&mut self, finished: u64) -> Vec<H> {
         while let Some(&(value, spot)) = self.resting.front()
             && value <= finished
         {
@@ -356,12 +356,11 @@ impl<H: Clone> Pool<H> {
             self.put(spot);
         }
         let mut kept_one = false;
-        let mut gone = 0;
+        let mut gone = Vec::new();
         for place in &mut self.heaps {
             if place.as_ref().is_some_and(|kept| kept.free == u64::MAX) {
                 if kept_one {
-                    *place = None;
-                    gone += 1;
+                    gone.extend(place.take().map(|kept| kept.heap));
                 } else {
                     kept_one = true;
                 }

@@ -5,7 +5,7 @@ use std::sync::PoisonError;
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
-use super::{after, awaited, elsewhere};
+use super::{after, awaited, elsewhere, takes};
 use crate::host::Host;
 
 /// Tells, as it is dropped, the name of the thread that drops it.
@@ -101,4 +101,19 @@ fn ran_until(host: &Host, value: u64) -> bool {
         }
     }
     true
+}
+
+/// The releasing thread takes no more past 65,536 objects waiting, and
+/// with the bound none past 512 MiB: with 600 MiB waiting the next caller
+/// drops its own, where without the bound the thread takes it.
+#[test]
+fn past_512_mib_waiting_callers_drop_their_own() {
+    let mib = 1_u64 << 20;
+    assert!(takes(0, 0, true));
+    assert!(takes(10, 511 * mib, true));
+    assert!(!takes(10, 512 * mib, true));
+    assert!(!takes(10, 600 * mib, true));
+    assert!(takes(10, 600 * mib, false));
+    assert!(!takes(1 << 16, 0, false));
+    assert!(!takes(1 << 16, 0, true));
 }

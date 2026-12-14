@@ -37,11 +37,11 @@ fn the_pool_cuts_the_fullest_heap_and_lets_empty_ones_go() {
     assert_eq!(pool.memory(first).map(|(heap, _)| heap), Some(1));
     pool.rest(5, first);
     pool.rest(9, second);
-    assert_eq!(pool.settle(4), 0);
+    assert_eq!(pool.settle(4).len(), 0);
     assert_eq!(pool.free(), 2 * HEAP_TILES - 2);
-    assert_eq!(pool.settle(5), 0);
+    assert_eq!(pool.settle(5).len(), 0);
     assert_eq!(pool.free(), 2 * HEAP_TILES - 1);
-    assert_eq!(pool.settle(9), 1);
+    assert_eq!(pool.settle(9).len(), 1);
     assert_eq!((pool.heaps(), pool.free()), (1, HEAP_TILES));
     pool.add(3);
     assert_eq!(pool.heaps(), 2);

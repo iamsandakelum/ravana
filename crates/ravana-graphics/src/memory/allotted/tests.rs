@@ -406,8 +406,9 @@ fn emptied_buffers_go_and_the_fullest_is_cut_first() {
 /// On the card past four fifths of its budget: an allotment's buffer lies
 /// in the PC's memory, and once its buffer object has ended and the card
 /// has finished what was given a value before, the empty buffer is let go,
-/// the ledger's count of the allotments' buffers in the PC's memory falling
-/// by its 64 MiB as its last reference goes.
+/// on the releasing thread once the allotments' lock is let go, the
+/// ledger's count of the allotments' buffers in the PC's memory falling by
+/// its 64 MiB as its last reference goes, within five seconds.
 #[test]
 fn an_emptied_buffer_in_the_pcs_memory_is_let_go() {
     use crate::resource::room::{keep, read};
@@ -458,8 +459,14 @@ fn an_emptied_buffer_in_the_pcs_memory_is_let_go() {
     settled(host);
     if let Some(state) = super::state().as_mut() {
         state.settle();
+        drop(std::mem::take(&mut state.gone));
     }
-    let after = crate::tests::host::pc_held_by("allotted");
+    let waiting = std::time::Instant::now();
+    let mut after = crate::tests::host::pc_held_by("allotted");
+    while after + (48 << 20) > before && waiting.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        after = crate::tests::host::pc_held_by("allotted");
+    }
     let left = holders();
     super::close();
     TESTED.store(false, Ordering::Relaxed);

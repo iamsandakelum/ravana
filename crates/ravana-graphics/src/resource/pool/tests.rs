@@ -1,11 +1,13 @@
 //! The pool's free ranges and kept blocks, with values of its own.
 
-use super::{Block, cut};
+use super::{Block, Found, Pool, cut, locked};
 use super::{
     PACKED_KEPT, PC_KEPT, Ranges, SPARE, SPARE_KEPT, block_fits, chosen, kept_for, leave_each,
     order, over, pc_grows, to_leave,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::sync::mpsc::{self, Sender};
 
 /// A MiB.
 const MIB: u64 = 1 << 20;
@@ -1408,4 +1410,65 @@ fn pool_index_times() {
         mixed_draw,
         counter,
     );
+}
+
+/// A block's memory in [`PROBED`] that tells, as it is dropped, whether
+/// the pool's lock was free then.
+#[derive(Debug, Clone)]
+struct Probe(Sender<bool>);
+
+impl Drop for Probe {
+    /// Sends whether [`PROBED`]'s lock is free.
+    fn drop(&mut self) {
+        let _ = self.0.send(PROBED.try_lock().is_ok());
+    }
+}
+
+/// A pool of blocks of 64 MiB over probes.
+static PROBED: Mutex<Pool<Probe>> = Mutex::new(Pool::new(64 * MIB));
+
+/// An empty block a sweep lets go is dropped once the pool's lock is let
+/// go, as `RAVANA_HEAPS_UNLOCKED` has it; without, under the lock.
+#[test]
+fn blocks_let_go_drop_after_the_lock() {
+    for unlocked in [true, false] {
+        let (tell, heard) = mpsc::channel();
+        locked(&PROBED, unlocked, |pool| {
+            pool.add(Probe(tell), 64 * MIB);
+            pool.reclaim(0, 0, true);
+        });
+        let free = heard
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the block was not dropped");
+        assert_eq!(free, unlocked);
+    }
+}
+
+/// With no place for a piece the pool says a block may be made, and a
+/// block made with its lock let go and given then holds the piece, held;
+/// a pool that may make none says nothing, as does one the host refused a
+/// block within the wait, and one asked for more than half a block.
+#[test]
+fn a_block_made_with_the_lock_let_go_holds_the_piece() {
+    let probed: Mutex<Pool<u32>> = Mutex::new(Pool::new(64 * MIB));
+    let found = locked(&probed, true, |pool| pool.find((MIB, 1), (10, 1), true));
+    assert!(matches!(found, Found::Room));
+    let taken = locked(&probed, true, |pool| pool.take_made(7, MIB, 1));
+    assert!(matches!(taken, Some((piece, 7)) if piece.start == 0 && piece.len == MIB));
+    let mut pool = probed.lock().unwrap();
+    assert_eq!(pool.figures().2, MIB);
+    assert!(matches!(
+        pool.find((33 * MIB, 1), (10, 1), true),
+        Found::Nothing
+    ));
+    let mut fresh: Pool<u32> = Pool::new(64 * MIB);
+    assert!(matches!(
+        fresh.find((MIB, 1), (10, 1), false),
+        Found::Nothing
+    ));
+    fresh.refused(10);
+    assert!(matches!(
+        fresh.find((MIB, 1), (11, 1), true),
+        Found::Nothing
+    ));
 }
