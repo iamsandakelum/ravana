@@ -155,7 +155,9 @@ impl LoopLimit {
 /// `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops fenced
 /// unless `RAVANA_LDS_LOOP_ATOMICS` is `0`; the block closing a loop each
 /// lane of a console wave leaves on its own taken as one not every lane
-/// runs unless `RAVANA_LANE_LOOPS` is `0`; first-lane reads of values alike
+/// runs unless `RAVANA_LANE_LOOPS` is `0`; the halves of a console wave
+/// alone in its group taking turns at its LDS counters unless
+/// `RAVANA_COUNTER_TURNS` is `0`; first-lane reads of values alike
 /// in every lane taken as each lane's own unless `RAVANA_FIRSTLANE_ALIKE` is
 /// `0`; console thread numbers claimed from a counter in groups of more than
 /// 32 threads of waves of 32 lanes unless `RAVANA_WAVE_BASES` is `0`; group
@@ -227,6 +229,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         lds_inside: read("RAVANA_LDS_INSIDE").as_deref() != Some("0"),
         lds_zero: read("RAVANA_LDS_ZERO").as_deref() != Some("0"),
         lane_loops: read("RAVANA_LANE_LOOPS").as_deref() != Some("0"),
+        counter_turns: read("RAVANA_COUNTER_TURNS").as_deref() != Some("0"),
         amd: AMD_SWITCHES
             .iter()
             .fold(AmdForms::ALL, |forms, &(form, name)| {
@@ -847,6 +850,18 @@ mod tests {
         assert!(lower_switches(|_| None).lane_loops);
         let off = lower_switches(|name| (name == "RAVANA_LANE_LOOPS").then(|| String::from("0")));
         assert!(!off.lane_loops);
+    }
+
+    /// The halves of a console wave alone in its group take turns at its
+    /// LDS counters unless `RAVANA_COUNTER_TURNS` is `0`.
+    #[test]
+    fn counter_turns_are_on_unless_switched_off() {
+        assert!(super::LowerSwitches::default().counter_turns);
+        assert!(lower_switches(|_| None).counter_turns);
+        let off =
+            lower_switches(|name| (name == "RAVANA_COUNTER_TURNS").then(|| String::from("0")));
+        assert!(!off.counter_turns);
+        assert!(off.lane_loops);
     }
 
     /// An NVIDIA card's graphics stages read their user data at rows the

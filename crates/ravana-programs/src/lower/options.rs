@@ -321,6 +321,13 @@ pub struct LowerSwitches {
     /// never meet or exchange in it: such a loop that reads other lanes
     /// goes round with its whole console wave instead.
     pub lane_loops: bool,
+    /// Whether the two host waves of a console wave whose group is that
+    /// wave alone take turns at its LDS adds and subtracts that give back
+    /// what they found, where its code holds two or more: the lower half's
+    /// lanes first, the halves meeting before the upper half's go, so that
+    /// every counter is reached in one order, as the console's wave
+    /// reaches them, and two counters give a lane places of one rank.
+    pub counter_turns: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -415,6 +422,7 @@ impl Default for LowerSwitches {
             lds_inside: true,
             lds_zero: true,
             lane_loops: true,
+            counter_turns: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             opaque_rays: true,

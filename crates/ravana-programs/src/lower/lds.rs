@@ -490,7 +490,9 @@ impl Attempt<'_> {
     /// Lowers the LDS atomic `op` doing `atomic` on the shared dword at its
     /// byte, in a block the lanes the guard holds in, in bounds, enter; its
     /// old value, 0 out of bounds and the destination's own outside the
-    /// guard, written where it returns one.
+    /// guard, written where it returns one. Where the halves take turns at
+    /// it, a counter, the lower half's lanes update it first and the upper
+    /// half's after the halves meet.
     fn lds_atomic(&mut self, op: &Op, memory: &Memory, atomic: Shared) -> Result<(), &'static str> {
         let layout = Layout {
             elements: 1,
@@ -525,7 +527,7 @@ impl Attempt<'_> {
             None => self.int(0),
         };
         let guard = self.guard()?;
-        let old = self.guarded_value(guard, kept, |attempt| {
+        let update = |attempt: &mut Self| {
             let zero = attempt.int(0);
             attempt.guarded_value(inside, zero, |attempt| match (extreme, atomic, new) {
                 (Some(greatest), _, _) => attempt.shared_extreme(pointer, data, greatest),
@@ -545,7 +547,18 @@ impl Attempt<'_> {
                 }
                 (None, None, None) => zero,
             })
-        });
+        };
+        let old = match self.counter_turn(op) {
+            None => self.guarded_value(guard, kept, update),
+            Some(lower) => {
+                let upper = self.not(lower);
+                let first = self.held_inside(guard, Some(lower));
+                let lower_old = self.guarded_value(first, kept, update);
+                self.meet();
+                let second = self.held_inside(guard, Some(upper));
+                self.guarded_value(second, lower_old, update)
+            }
+        };
         if let Some(register) = destination {
             self.write_vgpr(op, register, old, None);
         }

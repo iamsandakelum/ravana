@@ -171,6 +171,8 @@ mod stepped_tests;
 mod steps;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turns_tests;
 mod vector;
 #[cfg(test)]
 mod vector_tests;
@@ -209,6 +211,7 @@ pub const INEXACT: &[&str] = &[
     halves::HALF_FIRST_LANE,
     crate::emit::ladder::LOCAL_APPROXIMATE,
     crate::emit::ladder::ANY_MASK,
+    halves::COUNTERS_EITHER_ORDER,
 ];
 
 /// Why a program fails when a join it declared missing is found missing
