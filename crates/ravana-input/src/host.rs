@@ -510,6 +510,7 @@ impl Input {
         self.mapper
             .drill(self.drill.1 && on_foot && !context.soft_menu);
         self.mapper.sprint_taps(sprint_taps());
+        self.mapper.smooth_steering(smooth_steering());
     }
 
     /// Turns what the keyboard and mouse reported while the game's window
@@ -1216,6 +1217,14 @@ fn fight_keys() -> bool {
 fn melee_click() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_MELEE_CLICK").is_none_or(|value| value != "0"))
+}
+
+/// Whether the steering keys turn a car's or a bicycle's wheel smoothly,
+/// over about a tenth of a second, rather than fully at once,
+/// `RAVANA_SMOOTH_STEERING`, on unless 0.
+fn smooth_steering() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_SMOOTH_STEERING").is_none_or(|value| value != "0"))
 }
 
 /// Whether a sprint key held on foot while moving taps the sprint's face

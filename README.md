@@ -516,6 +516,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 |  |  | Scroll | The wheel (sideways with <kbd>Shift</kbd>) · <kbd>I</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> |
 
 - While you aim (right mouse held or latched, or the aim trigger pulled halfway), <kbd>G</kbd> throws at once, the mouse wheel zooms a scope and <kbd>X</kbd> switches the shoulder.
+- At the wheel <kbd>A</kbd> and <kbd>D</kbd> turn the wheel smoothly over a tenth of a second rather than fully at once. `RAVANA_SMOOTH_STEERING=0` turns it at once.
 - In a boat <kbd>Space</kbd> jumps, as on foot, rather than working a handbrake. `RAVANA_BOAT_KEYS=0` drives a boat as a car.
 - In the standard layout, holding <kbd>Shift</kbd> while you move taps the sprint for you, about six times a second, for a full sprint. `RAVANA_SPRINT_TAPS=0` holds it instead.
 - On foot the mouse wheel switches weapons. At the wheel of a car or a boat the right button aims out of it, without braking or opening the weapon wheel. Both reach the game through its own keyboard device. `RAVANA_WHEEL_WEAPONS=0` and `RAVANA_VEHICLE_AIM=0` turn them off.
