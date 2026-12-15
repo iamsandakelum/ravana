@@ -219,6 +219,9 @@ pub(super) struct Attempt<'a> {
     pub(super) edges: FastMap<(usize, usize), Block>,
     /// The block a lane cut off at a loop's limit leaves by, once made.
     pub(super) abort: Option<Block>,
+    /// The latches whose one branch in counted their round and holds the
+    /// limit itself, with the count each takes back to its header.
+    pub(super) latch_next: FastMap<usize, dxil::Value>,
     /// The constant table after the code, or why there is none, once
     /// asked for.
     pub(super) code_table: Option<Result<CodeTable, &'static str>>,
@@ -514,6 +517,7 @@ impl<'a> Attempt<'a> {
             counters: BTreeMap::new(),
             edges: FastMap::default(),
             abort: None,
+            latch_next: FastMap::default(),
             code_table: None,
             heap_handles: FastMap::default(),
             early: Early::default(),

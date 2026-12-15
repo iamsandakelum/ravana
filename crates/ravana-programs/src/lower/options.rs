@@ -219,8 +219,16 @@ impl AmdForms {
     /// its targets swapped: AMD's compiler took the wrong way of such a
     /// branch in one program, losing the sun's direct light.
     pub const PLAIN_BRANCHES: Self = Self(2048);
+    /// With AMD's own driver, a loop whose closing jump goes back
+    /// unconditionally from a block that only one branch reaches counts its
+    /// round at that branch, and a lane at the limit leaves by the
+    /// branch's other side, the loop's own exit, rather than out of the
+    /// program from the closing jump: a second way out of each loop made
+    /// the driver's compiler keep the whole program's values live through
+    /// its loops.
+    pub const LOOP_EXIT: Self = Self(4096);
     /// Every form.
-    pub const ALL: Self = Self(4095);
+    pub const ALL: Self = Self(8191);
 
     /// Whether every form of `forms` is kept.
     pub const fn keeps(self, forms: Self) -> bool {

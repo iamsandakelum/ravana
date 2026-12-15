@@ -102,6 +102,8 @@ mod lds_zero;
 #[cfg(test)]
 mod lds_zero_tests;
 pub(crate) mod local;
+#[cfg(test)]
+mod loop_exit_tests;
 mod mesh;
 mod minima;
 #[cfg(test)]
