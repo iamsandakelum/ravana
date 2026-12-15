@@ -17,6 +17,7 @@ mod interface;
 mod levels;
 mod loaded;
 mod map;
+mod menus;
 mod movies;
 mod passes;
 mod phases;
@@ -64,6 +65,15 @@ pub use map::{
     HANDLER_CURSOR as MAP_HANDLER_CURSOR, HANDLER_HOLDER as MAP_HANDLER_HOLDER,
     HOLDER_WIDGET as MAP_HOLDER_WIDGET, MANAGER_LOCKED as MAP_MANAGER_LOCKED, MapCall, MapCalls,
     MapSites, WIDGET_FLAGS as MAP_WIDGET_FLAGS, WIDGET_SHOWN as MAP_WIDGET_SHOWN,
+};
+pub use menus::{
+    CONTROLLER as MENU_CONTROLLER, FOCUS_HOLDER as MENU_FOCUS_HOLDER,
+    FOCUS_INPUT as MENU_FOCUS_INPUT, FocusLayout, HOLDER_WIDGET as MENU_HOLDER_WIDGET,
+    INPUT_ON as MENU_INPUT_ON, MANAGER as MENU_MANAGER, MenuCall, MenuCalls, MenuSites,
+    SCREEN_FOCUS as MENU_SCREEN_FOCUS, SCREEN_KIND as MENU_SCREEN_KIND,
+    WIDGET_CHILD_COUNT as MENU_WIDGET_CHILD_COUNT, WIDGET_CHILDREN as MENU_WIDGET_CHILDREN,
+    WIDGET_FLAGS as MENU_WIDGET_FLAGS, WIDGET_PARENT as MENU_WIDGET_PARENT,
+    WIDGET_SHOWN as MENU_WIDGET_SHOWN,
 };
 pub use movies::{
     CLIP_HANDLE, CLIP_HASH, CLIP_PLAYER, MAKE_HASH, MAKE_KIND, MAKE_SOURCE, MovieCards, MovieClips,
@@ -271,6 +281,9 @@ pub struct Hooks {
     pub look_input: LookInput,
     /// The world map's input update, camera and cursor.
     pub map: MapSites,
+    /// The menus' focus loop and the interface's functions that move the
+    /// focus.
+    pub menus: MenuSites,
     /// The game's code a streamed buffer's allotment needs changed.
     pub allotment_sites: AllotmentSites,
     /// The view records the game's post-processing takes the camera of
@@ -408,6 +421,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     copy_back: copy_back::COPY_BACK_1_0_2_1,
     look_input: camera::LOOK_INPUT_1_0_2_1,
     map: map::MAP_1_0_2_1,
+    menus: menus::MENUS_1_0_2_1,
     allotment_sites: allotments::ALLOTMENT_SITES_1_0_2_1,
     view_records: views::VIEW_RECORDS_1_0_2_1,
     rain_range: rain::RAIN_RANGE_1_0_2_1,

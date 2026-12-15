@@ -21,6 +21,7 @@ mod gameinput;
 pub mod hint;
 #[cfg(not(test))]
 mod host;
+pub mod hover;
 pub mod icon;
 pub mod key;
 pub mod layer;

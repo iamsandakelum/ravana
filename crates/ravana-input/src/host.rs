@@ -44,12 +44,13 @@ use windows::core::w;
 use crate::action::{Control, Stick};
 use crate::bindings;
 use crate::camera;
-use crate::capture;
+use crate::capture::{self, Pointing};
 use crate::context::{self, Context, Micros};
 use crate::device::{self, Device};
 use crate::focus::{self, Gate, Switch};
 use crate::follow;
 use crate::game::{GameView, Readers, Steady};
+use crate::hover;
 use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
 use crate::layout::{self, Family, Situation};
@@ -154,6 +155,8 @@ struct Input {
     pointer: Pointer,
     /// The pointer on the world map.
     map: map::Pointer,
+    /// The pointer on the game's menus.
+    hover: hover::Follow,
     /// The trace.
     trace: Trace,
     /// The keys held as the game sees them, and those waiting to go up
@@ -257,6 +260,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         speed: Speed::default(),
         pointer: Pointer::default(),
         map: map::Pointer::default(),
+        hover: hover::Follow::default(),
         trace: Trace::from_environment(),
         gate: Gate::new(),
         asked: vec![false; KEYS],
@@ -346,8 +350,8 @@ impl Input {
         let context = self.situation(now, open);
         let held = self.gate.holds(Key::mouse(1));
         let menu = table.settings().menu_cursor;
-        let on_map = front && context.stack == Stack::Exclusive(Layer::Map) && map::live(now);
-        let pointing = on_map && map::wanted();
+        let (on_map, hovering) = pointed(front, context, now);
+        let pointing = Pointing::of(on_map && map::wanted(), hovering, menu);
         let captured = capture::follow(window, front, context, menu, held, now, pointing);
         let over = captured || window.is_some_and(over_client);
         if takes {
@@ -364,12 +368,7 @@ impl Input {
         self.menu.pad(&controllers, open, now);
         let controllers = self.menu.pass(controllers, open);
         self.press_asked(elapsed, &mut events);
-        let point = if on_map {
-            window.and_then(pointer_in)
-        } else {
-            None
-        };
-        self.map.step(on_map, point, &mut events);
+        self.point(window, (on_map, hovering), &mut events);
         self.arrange(context, table);
         let mut keys = self
             .mapper
@@ -405,6 +404,26 @@ impl Input {
             self.watched = now;
             crate::reload(false);
         }
+    }
+
+    /// Hands the pointer over `window` to the world map while it takes
+    /// input, `on_map`, its clicks and wheel taken from `events`, and to
+    /// the game's menus while one takes input, `hovering`.
+    fn point(
+        &mut self,
+        window: Option<usize>,
+        (on_map, hovering): (bool, bool),
+        events: &mut Vec<Event>,
+    ) {
+        let at = |on: bool| {
+            if on {
+                window.and_then(pointer_in)
+            } else {
+                None
+            }
+        };
+        self.map.step(on_map, at(on_map), events);
+        self.hover.step(hovering, at(hovering));
     }
 
     /// Tells the mapper what the game asks of the keys in `context` beyond
@@ -917,8 +936,8 @@ impl Input {
     /// the game's camera while it takes the motion,
     /// else that stick by the mouse's speed over the frame the game is in;
     /// in menus whose pointer is hidden that stick by the mouse's speed too,
-    /// so it scrolls and turns previews; on the map and in soft menus
-    /// nowhere.
+    /// so it scrolls and turns previews, unless the pointer focuses their
+    /// items; on the map and in soft menus nowhere.
     fn move_sticks(
         &mut self,
         keys: &mut Pad,
@@ -972,7 +991,9 @@ impl Input {
                     self.speed.step(motion, now, read, look)
                 }
             }
-            Stack::Exclusive(Layer::Menu) if table.settings().menu_cursor == MenuCursor::Hidden => {
+            Stack::Exclusive(Layer::Menu)
+                if table.settings().menu_cursor == MenuCursor::Hidden && !self.hover.on() =>
+            {
                 camera::clear();
                 let look = Look::new(&mouse, Layer::OnFoot, false);
                 let read = crate::gameinput::delivery().at;
@@ -999,6 +1020,18 @@ impl Input {
         *stick_x = further(*stick_x, x);
         *stick_y = further(*stick_y, y);
     }
+}
+
+/// Where the pointer works at `now`, the game's window in `front` or not
+/// and the situation `context`: on the world map while it takes input, and
+/// on a menu of the game while one takes input.
+fn pointed(front: bool, context: Context, now: Micros) -> (bool, bool) {
+    let on_map = front && context.stack == Stack::Exclusive(Layer::Map) && map::live(now);
+    let hovering = front
+        && context.stack == Stack::Exclusive(Layer::Menu)
+        && hover::wanted()
+        && hover::live(now);
+    (on_map, hovering)
 }
 
 /// How often the inputs on the right stick are read: twenty times a

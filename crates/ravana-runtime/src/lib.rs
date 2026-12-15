@@ -38,6 +38,7 @@ mod levels;
 mod libraries;
 mod lock;
 mod map;
+mod menus;
 mod mods;
 mod notices;
 mod output;
@@ -463,8 +464,8 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// Puts Ravana's hooks into the title's executable mapped at `base`, for
 /// the build it is: input, prompts, the pager, streamed levels, heaps,
 /// combined passes, rays, settings, render phases, the rain's height
-/// range, structures, the pager's releases, the mouse's camera, the
-/// reader of the game's camera for frame generation, the weather a test
+/// range, structures, the pager's releases, the mouse's camera, map and
+/// menus, the reader of the game's camera for frame generation, the weather a test
 /// asks for, the readout of the shape the game draws for, the interface
 /// movies' 16:9 box and lines, and the check in front of the game's
 /// unsubscribes.
@@ -502,6 +503,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     copy_back::install(base, BUILD.get());
     camera::install(base, BUILD.get());
     map::install(base, BUILD.get());
+    menus::install(base, BUILD.get());
     pad_effects::install(base, BUILD.get());
     first_person::install(base, BUILD.get());
     views::install(base, BUILD.get());

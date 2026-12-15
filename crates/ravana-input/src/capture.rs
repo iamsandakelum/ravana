@@ -5,11 +5,12 @@
 //! for that are not known menus. F9 frees it and takes it back; a click
 //! in the window takes it back too, and that click never reaches the
 //! game. On the world map it is kept to the window and hidden but not
-//! taken, as the map's own cursor follows it. The clip is set again only
-//! when the window moves or the display changes, from the window's own
-//! thread.
+//! taken, as the map's own cursor follows it, and in the game's menus kept
+//! to the window and shown, as the item under it takes the focus. The clip
+//! is set again only when the window moves or the display changes, from the
+//! window's own thread.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 #[cfg(not(test))]
@@ -35,9 +36,54 @@ static WANTED: AtomicBool = AtomicBool::new(true);
 /// Whether the mouse is taken.
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the mouse points on the world map: kept to the window and
-/// hidden, the map's own cursor following it, but not taken.
-static POINTING: AtomicBool = AtomicBool::new(false);
+/// How the mouse points while kept to the window but not taken, as
+/// [`Pointing::code`] gives it.
+static POINTING: AtomicU8 = AtomicU8::new(0);
+
+/// How the mouse points while kept to the window but not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Pointing {
+    /// It does not: it is taken, or free, as the situation says.
+    #[default]
+    No,
+    /// Hidden, as on the world map, whose own cursor follows it.
+    Hidden,
+    /// Shown, as in the game's menus, whose item under it takes the focus.
+    Shown,
+}
+
+impl Pointing {
+    /// How the mouse points: hidden on the world map while its cursor
+    /// follows the mouse, `map`; shown on a menu of the game whose items it
+    /// focuses, `hovering`, unless menus free it, `menu`; else not.
+    pub(crate) fn of(map: bool, hovering: bool, menu: MenuCursor) -> Self {
+        if map {
+            Self::Hidden
+        } else if hovering && menu == MenuCursor::Hidden {
+            Self::Shown
+        } else {
+            Self::No
+        }
+    }
+
+    /// Its code, as [`POINTING`] keeps it.
+    const fn code(self) -> u8 {
+        match self {
+            Self::No => 0,
+            Self::Hidden => 1,
+            Self::Shown => 2,
+        }
+    }
+
+    /// How the mouse points now.
+    fn now() -> Self {
+        match POINTING.load(Ordering::Acquire) {
+            1 => Self::Hidden,
+            2 => Self::Shown,
+            _ => Self::No,
+        }
+    }
+}
 
 /// Whether the window is being moved or sized.
 static SIZING: AtomicBool = AtomicBool::new(false);
@@ -98,10 +144,10 @@ fn handle(window: usize) -> HWND {
 /// Takes the mouse into `window`, in `front` or not, given the situation
 /// `context` with the menus' pointer `menu`, or frees it, at `now`;
 /// whether it is taken. A left button `held` as it is taken is ignored
-/// until it goes up. While the mouse is `pointing` on the world map it is
-/// not taken, as the map's cursor follows the pointer, but it is kept to
-/// the window and hidden, so only the map's cursor shows. `RAVANA_NO_CAPTURE=1`
-/// never takes it.
+/// until it goes up. While the mouse is `pointing` it is not taken but kept
+/// to the window: hidden on the world map, so only the map's cursor shows,
+/// and shown in the game's menus, whose item under it takes the focus.
+/// `RAVANA_NO_CAPTURE=1` never takes it.
 #[cfg(not(test))]
 pub(crate) fn follow(
     window: Option<usize>,
@@ -110,7 +156,7 @@ pub(crate) fn follow(
     menu: MenuCursor,
     held: bool,
     now: Micros,
-    pointing: bool,
+    pointing: Pointing,
 ) -> bool {
     static NEVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let never = *NEVER
@@ -120,7 +166,7 @@ pub(crate) fn follow(
     };
     let hwnd = handle(window);
     let wanted = !never
-        && !pointing
+        && pointing == Pointing::No
         && should_capture(
             WANTED.load(Ordering::Acquire),
             front,
@@ -137,7 +183,11 @@ pub(crate) fn follow(
     } else {
         FRONT_AT.store(0, Ordering::Release);
     }
-    let pointing = pointing && front && !never;
+    let pointing = if front && !never {
+        pointing
+    } else {
+        Pointing::No
+    };
     let mut changed = false;
     if wanted != captured() {
         if wanted {
@@ -154,8 +204,8 @@ pub(crate) fn follow(
         }
         changed = true;
     }
-    if POINTING.swap(pointing, Ordering::AcqRel) != pointing {
-        if pointing {
+    if POINTING.swap(pointing.code(), Ordering::AcqRel) != pointing.code() {
+        if pointing != Pointing::No {
             clip(window);
         } else if !captured() {
             let _ = unsafe { ClipCursor(None) };
@@ -270,7 +320,7 @@ pub(crate) fn from_middle(window: usize) -> (i32, i32) {
 pub fn release() {
     let _ = unsafe { ClipCursor(None) };
     CAPTURED.store(false, Ordering::Release);
-    POINTING.store(false, Ordering::Release);
+    POINTING.store(Pointing::No.code(), Ordering::Release);
 }
 
 /// Handles a message of the game's window, on its thread: the cursor
@@ -282,7 +332,7 @@ pub fn release() {
 pub fn window_message(window: usize, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     match message {
         WM_SETCURSOR if lparam & 0xFFFF == isize::try_from(HTCLIENT).unwrap_or(1) => {
-            let cursor = if captured() || POINTING.load(Ordering::Acquire) {
+            let cursor = if captured() || Pointing::now() == Pointing::Hidden {
                 None
             } else {
                 unsafe { LoadCursorW(None, IDC_ARROW) }.ok()
@@ -324,7 +374,7 @@ pub fn window_message(window: usize, message: u32, wparam: usize, lparam: isize)
             SIZING.store(false, Ordering::Release);
             None
         }
-        WM_MOVE | WM_SIZE | WM_DISPLAYCHANGE if captured() || POINTING.load(Ordering::Acquire) => {
+        WM_MOVE | WM_SIZE | WM_DISPLAYCHANGE if captured() || Pointing::now() != Pointing::No => {
             clip(window);
             None
         }
@@ -336,7 +386,7 @@ pub fn window_message(window: usize, message: u32, wparam: usize, lparam: isize)
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use super::{FRONT_AT, WANTED, masked, released, should_capture};
+    use super::{FRONT_AT, Pointing, WANTED, masked, released, should_capture};
     use crate::context::Context;
     use crate::layer::{Layer, Stack};
     use crate::settings::MenuCursor;
@@ -408,6 +458,19 @@ mod tests {
         assert!(should_capture(
             true, true, wheel, hidden, false, false, true
         ));
+    }
+
+    /// The pointer hides on the map, whose cursor follows it, shows on a
+    /// menu whose items it focuses unless menus free it, and is neither
+    /// elsewhere.
+    #[test]
+    fn the_pointer_shows_on_menus_it_works() {
+        let (hidden, free) = (MenuCursor::Hidden, MenuCursor::Free);
+        assert_eq!(Pointing::of(true, false, hidden), Pointing::Hidden);
+        assert_eq!(Pointing::of(false, true, hidden), Pointing::Shown);
+        assert_eq!(Pointing::of(false, true, free), Pointing::No);
+        assert_eq!(Pointing::of(false, false, hidden), Pointing::No);
+        assert_eq!(Pointing::of(true, true, hidden), Pointing::Hidden);
     }
 
     /// The click that takes the mouse back after F9 goes no further, nor

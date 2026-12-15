@@ -119,7 +119,7 @@ pub fn marker(layout: [f32; 2]) -> Option<[f32; 2]> {
 }
 
 /// The client area's size, `size`, as its width and its height.
-fn area_of(size: (i32, i32)) -> u64 {
+pub(crate) fn area_of(size: (i32, i32)) -> u64 {
     let part = |value: i32| u64::from(u32::try_from(value.max(0)).unwrap_or(0));
     (part(size.0) << 32) | part(size.1)
 }
@@ -128,7 +128,7 @@ fn area_of(size: (i32, i32)) -> u64 {
 /// largest box of `layout`'s shape the area holds, in its middle, as the
 /// game lays its interface's canvas out on a screen of any shape; 0 or 1
 /// past the box's edges, and `share` itself where a size is not known.
-fn boxed(share: [f32; 2], size: (i32, i32), layout: [f32; 2]) -> [f32; 2] {
+pub(crate) fn boxed(share: [f32; 2], size: (i32, i32), layout: [f32; 2]) -> [f32; 2] {
     let (width, height) = (float(size.0), float(size.1));
     let [across, down] = layout;
     let known = |value: f32| value.is_finite() && value > 0.0;
@@ -147,12 +147,12 @@ fn boxed(share: [f32; 2], size: (i32, i32), layout: [f32; 2]) -> [f32; 2] {
 }
 
 /// Two floats as one word, the first in the high half.
-fn packed(pair: [f32; 2]) -> u64 {
+pub(crate) fn packed(pair: [f32; 2]) -> u64 {
     (u64::from(pair[0].to_bits()) << 32) | u64::from(pair[1].to_bits())
 }
 
 /// The two floats of a word [`packed`] made.
-fn unpacked(bits: u64) -> [f32; 2] {
+pub(crate) fn unpacked(bits: u64) -> [f32; 2] {
     let x = u32::try_from(bits >> 32).unwrap_or(0);
     let y = u32::try_from(bits & u64::from(u32::MAX)).unwrap_or(0);
     [f32::from_bits(x), f32::from_bits(y)]
