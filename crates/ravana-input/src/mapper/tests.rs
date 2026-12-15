@@ -826,3 +826,28 @@ fn the_right_button_aims_from_the_vehicle() {
     run.step(&[]);
     assert_eq!(run.mapper.natives(), 0);
 }
+
+/// With taps on, the sprint key held on foot while a move key pushes the
+/// left stick taps A, the sprint's button in the standard layout, about
+/// six times a second; held standing still, or with taps off, it holds A.
+#[test]
+fn the_sprint_key_taps_while_moving() {
+    let mut run = Run::new(ON_FOOT);
+    run.mapper.sprint_taps(true);
+    run.step(&[Event::Down(key("LShift")), Event::Down(key("W"))]);
+    run.wait(1_000_000);
+    let presses = run.presses(pad::A);
+    assert!((5..=7).contains(&presses.len()), "{presses:?}");
+    let whole = &presses[..presses.len() - 1];
+    assert!(
+        whole.iter().all(|held| (60_000..=130_000).contains(held)),
+        "{presses:?}"
+    );
+    run.step(&[Event::Up(key("W"))]);
+    run.wait(1_000_000);
+    assert_eq!(run.last.buttons & pad::A, pad::A, "standing still");
+    let mut held = Run::new(ON_FOOT);
+    held.step(&[Event::Down(key("LShift")), Event::Down(key("W"))]);
+    held.wait(1_000_000);
+    assert_eq!(held.presses(pad::A).len(), 1, "taps off");
+}

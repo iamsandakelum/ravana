@@ -492,6 +492,7 @@ impl Input {
         );
         self.mapper
             .drill(self.drill.1 && on_foot && !context.soft_menu);
+        self.mapper.sprint_taps(sprint_taps());
     }
 
     /// Turns what the keyboard and mouse reported while the game's window
@@ -1198,6 +1199,14 @@ fn fight_keys() -> bool {
 fn melee_click() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_MELEE_CLICK").is_none_or(|value| value != "0"))
+}
+
+/// Whether a sprint key held on foot while moving taps the sprint's face
+/// button rather than holding it, as the game's full sprint asks of the
+/// pad, `RAVANA_SPRINT_TAPS`, on unless 0.
+fn sprint_taps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_SPRINT_TAPS").is_none_or(|value| value != "0"))
 }
 
 /// Whether this run records the book of pipelines,

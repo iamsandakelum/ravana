@@ -82,6 +82,12 @@ const DRILL_RISE: f32 = 0.8;
 /// a second.
 const DRILL_FALL: f32 = 0.6;
 
+/// How long each tap of a sprint holds its button down.
+const SPRINT_DOWN: Micros = 70_000;
+
+/// How long it lets the button go between taps.
+const SPRINT_UP: Micros = 90_000;
+
 /// A key whose press goes to another control for now: while the key is
 /// held it holds `control`, as well as what it does, or instead of it when
 /// `only`; each press of it owes a press of `control`, so a tap lands.
@@ -242,6 +248,9 @@ struct KeyState {
     /// Its place among the presses so far: of two keys pushing a stick
     /// opposite ways, the one pressed later wins.
     order: u64,
+    /// Whether it went down as a key of the sprint, whose button it may
+    /// tap.
+    sprint: bool,
 }
 
 impl KeyState {
@@ -253,6 +262,7 @@ impl KeyState {
         arms_at: None,
         analog: false,
         order: 0,
+        sprint: false,
     };
 }
 
@@ -301,6 +311,11 @@ pub struct Mapper {
     /// The actions of the game's keyboard device held at the last step, a
     /// bit each.
     natives: u8,
+    /// Whether a sprint key held on foot with the left stick pushed taps
+    /// the sprint's button rather than holding it.
+    taps: bool,
+    /// Since when a sprint key has tapped its button.
+    sprinted: Option<Micros>,
 }
 
 impl Default for Mapper {
@@ -324,6 +339,8 @@ impl Default for Mapper {
             held_over: [false; 2],
             pulses: Pulses::default(),
             natives: 0,
+            taps: false,
+            sprinted: None,
         }
     }
 }
@@ -469,6 +486,7 @@ impl Mapper {
             held[control.index()] = true;
         }
         self.drill_triggers(&mut held, step);
+        self.tap_sprint(&mut held, sticks[0].value(), now);
         let at_once = std::mem::take(&mut self.at_once);
         for (presser, held) in self.pressers.iter_mut().zip(held) {
             if at_once {
@@ -561,6 +579,7 @@ impl Mapper {
             arms_at: None,
             analog: true,
             order: self.presses,
+            sprint: action.is_some_and(|action| action.name == "sprint"),
         };
         if toggles {
             if let Some(control) = output.and_then(Output::control) {
@@ -838,6 +857,33 @@ impl Mapper {
                 (*level + rate * seconds).clamp(0.0, 1.0)
             };
         }
+    }
+
+    /// Has a sprint key held on foot with the left stick pushed tap the
+    /// sprint's button, while `on`, rather than hold it.
+    pub(crate) const fn sprint_taps(&mut self, on: bool) {
+        self.taps = on;
+    }
+
+    /// Taps the face button a sprint key holds, in `held`, while the keys
+    /// push the left stick, `pushed`, on foot with taps on: down for
+    /// [`SPRINT_DOWN`], up for [`SPRINT_UP`], over and over from when the
+    /// tapping started, as the game's full sprint asks of the pad; a sprint
+    /// on a stick's click stays held.
+    fn tap_sprint(&mut self, held: &mut [bool; CONTROLS], pushed: (i32, i32), now: Micros) {
+        let on_foot = matches!(self.stack, Stack::Base(Layer::OnFoot, None));
+        let control = self
+            .keys
+            .iter()
+            .filter(|state| state.down && state.sprint && state.epoch == self.epoch)
+            .find_map(|state| state.output.and_then(Output::control))
+            .filter(|control| matches!(control, Control::A | Control::B | Control::X | Control::Y));
+        let Some(control) = control.filter(|_| self.taps && on_foot && pushed != (0, 0)) else {
+            self.sprinted = None;
+            return;
+        };
+        let since = *self.sprinted.get_or_insert(now);
+        held[control.index()] = now.saturating_sub(since) % (SPRINT_DOWN + SPRINT_UP) < SPRINT_DOWN;
     }
 
     /// Has keys holding a trigger raise it gradually, and lower it once let
