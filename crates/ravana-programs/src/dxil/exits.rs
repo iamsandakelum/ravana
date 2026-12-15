@@ -1,10 +1,13 @@
 //! The shapes of a body the D3D12-to-Vulkan layer's translator needs,
 //! given under the compatibility layer that runs Windows programs on
-//! Linux: every loop gone back to from one block, its latch, as the PC's
-//! compiler writes loops. Some builds of the layer's translator end the
-//! process on a block going back to two loops' headers, and some never
-//! finish a loop gone back to from two blocks. Each change is exact: the
-//! body computes the same values and has the same effects.
+//! Linux: every return made in one block, and every loop gone back to from
+//! one block, its latch, as the PC's compiler writes a body. Some builds of
+//! the layer's translator write a loop left both by returning and by going
+//! on to code reached from outside it so that it is left by neither of the
+//! ways out they declare, end the process on a block going back to two
+//! loops' headers, or never finish a loop gone back to from two blocks.
+//! Each change is exact: the body computes the same values and has the
+//! same effects.
 
 use super::module::{Block, Module, Op, Terminator};
 use super::pairs::{dominators, reverse_postorder, targets};
@@ -36,6 +39,25 @@ fn dominates(dominator: &[usize], a: usize, mut b: usize) -> bool {
 }
 
 impl Module {
+    /// Sends every return to one block of its own that returns, where two
+    /// or more blocks control reaches return. Whether it did.
+    pub(crate) fn one_return(&mut self) -> bool {
+        let successors = graph(self);
+        let returning: Vec<usize> = reverse_postorder(&successors, 0)
+            .into_iter()
+            .filter(|&block| matches!(self.blocks[block].terminator, Some(Terminator::Return)))
+            .collect();
+        if returning.len() < 2 {
+            return false;
+        }
+        let exit = self.block();
+        self.ret(exit);
+        for block in returning {
+            self.jump(Block(index(block)), exit);
+        }
+        true
+    }
+
     /// Gives every loop one latch: a block going back to the headers of
     /// two or more loops goes back to each but the innermost through a
     /// latch of its own, then a header gone back to from two or more

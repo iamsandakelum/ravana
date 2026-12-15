@@ -1054,6 +1054,9 @@ impl Program {
         if passes.contains(Passes::GATES) && kind != Kind::Pixel {
             self.module.gate();
         }
+        if self.layer.keeps(LayerForms::ONE_RETURN) {
+            self.module.one_return();
+        }
         if self.layer.keeps(LayerForms::ONE_LATCH) {
             self.module.one_latch();
             self.module.keep_latches = true;

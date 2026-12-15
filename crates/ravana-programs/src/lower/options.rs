@@ -251,8 +251,14 @@ impl LayerForms {
     /// the process on a block going back to two loops, and some never
     /// finish a loop gone back to from two blocks.
     pub const ONE_LATCH: Self = Self(1);
+    /// Every return is made in one block, every other block that returned
+    /// going to it. Builds of the layer's translator before its version
+    /// 3.2 write a loop left both by returning and by going on to code
+    /// reached from outside it so that it is left by neither of the ways
+    /// out they declare, which AMD's open-source driver fails on.
+    pub const ONE_RETURN: Self = Self(2);
     /// Every form.
-    pub const ALL: Self = Self(1);
+    pub const ALL: Self = Self(3);
 
     /// Whether every form of `forms` is kept.
     pub const fn keeps(self, forms: Self) -> bool {

@@ -13,7 +13,10 @@ use crate::lower::options::{AmdForms, LayerForms, LowerSwitches, NodeTests};
 
 /// The forms a program is given under the compatibility layer by the
 /// switch that leaves each out with `0`.
-const LAYER_SWITCHES: [(LayerForms, &str); 1] = [(LayerForms::ONE_LATCH, "RAVANA_LAYER_ONE_LATCH")];
+const LAYER_SWITCHES: [(LayerForms, &str); 2] = [
+    (LayerForms::ONE_LATCH, "RAVANA_LAYER_ONE_LATCH"),
+    (LayerForms::ONE_RETURN, "RAVANA_LAYER_ONE_RETURN"),
+];
 
 /// The AMD card's forms by the switch that leaves each out with `0`.
 const AMD_SWITCHES: [(AmdForms, &str); 11] = [
@@ -1027,6 +1030,18 @@ mod tests {
         assert!(!windows.takes_layer(&on, LayerForms::ONE_LATCH));
         assert!(layered.takes_layer(&on, LayerForms::ONE_LATCH));
         assert!(!layered.takes_layer(&set("0"), LayerForms::ONE_LATCH));
+    }
+
+    /// Every return is made in one block under the compatibility layer
+    /// unless `RAVANA_LAYER_ONE_RETURN` is `0`, apart from the other forms.
+    #[test]
+    fn one_return_is_on_unless_switched_off() {
+        use crate::lower::options::LayerForms;
+        assert!(lower_switches(|_| None).layer.keeps(LayerForms::ONE_RETURN));
+        let off =
+            lower_switches(|name| (name == "RAVANA_LAYER_ONE_RETURN").then(|| String::from("0")));
+        assert!(!off.layer.keeps(LayerForms::ONE_RETURN));
+        assert!(off.layer.keeps(LayerForms::ONE_LATCH));
     }
 
     /// More lane pairs are on unless `RAVANA_LANE_PAIRS_MORE` is `0`, apart

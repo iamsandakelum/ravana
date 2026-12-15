@@ -1,5 +1,6 @@
 //! A loop gone back to from two blocks, and a block going back to two
-//! loops' headers, each given one latch, the shapes checked, the programs
+//! loops' headers, each given one latch, and a loop left both by returning
+//! and by going on given one return, the shapes checked, the programs
 //! validated, and on WARP and the card each storing what the plain one
 //! does. With `RAVANA_TEST_LAYER_SHAPES` naming a folder, the programs are
 //! written there, plain and given the form, for the layer's translator.
@@ -259,29 +260,107 @@ fn shared_latch_result(seed: u32) -> u32 {
     })
 }
 
-/// A loop shape: its name, its builder and the result a seed gives.
+/// A loop from `entry` with two ways out, one returning and one going on
+/// to code the entry also reaches: a thread whose seed is a multiple of 4
+/// skips the loop; otherwise up to [`ROUNDS`] rounds of tripling and
+/// adding one, a round whose value is 5 past a multiple of 8 storing its
+/// round past `0xFFFF_0000` and returning, the others storing the value
+/// after. The blocks: entry, header, returning, body, latch, after.
+fn return_and_go_on(module: &mut Module, entry: Block, buffer: &Access, id: Value) {
+    let int = module.int(32);
+    let [header, returning, body, latch, after] = [(); 5].map(|()| module.block());
+    let (start, place) = seed(module, entry, buffer, id);
+    let [zero, one, three, five, seven, rounds, marker] =
+        [0, 1, 3, 5, 7, ROUNDS, 0xFFFF_0000].map(|constant| module.i32(constant));
+    let low = module.binary(entry, Binary::And, start, three);
+    let skip = module.compare(entry, Predicate::Eq, low, zero);
+    module.branch(entry, skip, after, header);
+    let round = module.phi(header, int);
+    let value = module.phi(header, int);
+    let eighth = module.binary(header, Binary::And, value, seven);
+    let stop = module.compare(header, Predicate::Eq, eighth, five);
+    module.branch(header, stop, returning, body);
+    let stopped = module.binary(returning, Binary::Or, round, marker);
+    finish(module, returning, buffer, place, stopped);
+    let product = module.binary(body, Binary::Mul, value, three);
+    let next_value = module.binary(body, Binary::Add, product, one);
+    let next_round = module.binary(body, Binary::Add, round, one);
+    let more = module.compare(body, Predicate::ULt, next_round, rounds);
+    module.branch(body, more, latch, after);
+    module.jump(latch, header);
+    module.incoming(round, zero, entry);
+    module.incoming(round, next_round, latch);
+    module.incoming(value, start, entry);
+    module.incoming(value, next_value, latch);
+    let result = module.phi(after, int);
+    module.incoming(result, start, entry);
+    module.incoming(result, next_value, body);
+    finish(module, after, buffer, place, result);
+}
+
+/// What a thread of seed `seed` stores from [`return_and_go_on`].
+fn return_and_go_on_result(seed: u32) -> u32 {
+    if seed.trailing_zeros() >= 2 {
+        return seed;
+    }
+    let mut value = seed;
+    for round in 0..ROUNDS {
+        if value & 7 == 5 {
+            return round | 0xFFFF_0000;
+        }
+        value = value.wrapping_mul(3).wrapping_add(1);
+    }
+    value
+}
+
+/// A shape: its name, its builder, the result a seed gives and the form
+/// that changes it.
 type LoopShape = (
     &'static str,
     fn(&mut Module, Block, &Access, Value),
     fn(u32) -> u32,
+    LayerForms,
 );
 
-/// The shapes the form changes.
-const SHAPES: [LoopShape; 2] = [
-    ("two-latches", two_latches, two_latches_result),
-    ("shared-latch", shared_latch, shared_latch_result),
+/// The shapes the forms change.
+const SHAPES: [LoopShape; 3] = [
+    (
+        "two-latches",
+        two_latches,
+        two_latches_result,
+        LayerForms::ONE_LATCH,
+    ),
+    (
+        "shared-latch",
+        shared_latch,
+        shared_latch_result,
+        LayerForms::ONE_LATCH,
+    ),
+    (
+        "return-and-go-on",
+        return_and_go_on,
+        return_and_go_on_result,
+        LayerForms::ONE_RETURN,
+    ),
 ];
 
 /// The body of a compute program on the raw buffer at `u0` doing `shape`,
-/// given one latch a loop where `form` says.
-fn body(module: &mut Module, shape: fn(&mut Module, Block, &Access, Value), form: bool) -> Value {
+/// given `forms` as a program is finished, each of them changing it.
+fn body(
+    module: &mut Module,
+    shape: fn(&mut Module, Block, &Access, Value),
+    forms: LayerForms,
+) -> Value {
     let main = module.entry("main");
     let entry = module.block();
     let target = bound_buffer(module, entry);
     let buffer = access(module, target);
     let id = thread_id(module, entry);
     shape(module, entry, &buffer, id);
-    if form {
+    if forms.keeps(LayerForms::ONE_RETURN) {
+        assert!(module.one_return());
+    }
+    if forms.keeps(LayerForms::ONE_LATCH) {
         assert!(module.one_latch());
         module.keep_latches = true;
     }
@@ -338,7 +417,7 @@ fn shares_a_latch(module: &Module) -> bool {
 #[test]
 fn a_loop_gone_back_to_from_two_blocks_gets_one_latch() {
     let mut module = Module::new();
-    body(&mut module, two_latches, false);
+    body(&mut module, two_latches, LayerForms::NONE);
     let header = 1;
     assert_eq!(back_edges(&module), [(header, 2)]);
     assert!(module.one_latch());
@@ -363,7 +442,7 @@ fn a_loop_gone_back_to_from_two_blocks_gets_one_latch() {
 #[test]
 fn a_block_going_back_to_two_headers_goes_back_to_the_outer_one_through_a_latch() {
     let mut module = Module::new();
-    body(&mut module, shared_latch, false);
+    body(&mut module, shared_latch, LayerForms::NONE);
     let (outer, inner) = (1, 2);
     assert!(shares_a_latch(&module));
     assert!(module.one_latch());
@@ -386,10 +465,38 @@ fn a_block_going_back_to_two_headers_goes_back_to_the_outer_one_through_a_latch(
 #[test]
 fn loops_of_one_latch_are_left_as_they_are() {
     let mut module = Module::new();
-    body(&mut module, two_latches, true);
+    body(&mut module, two_latches, LayerForms::ONE_LATCH);
     let blocks = module.blocks.len();
     assert!(!module.one_latch());
+    assert!(!module.one_return());
     assert_eq!(module.blocks.len(), blocks);
+}
+
+/// Every block that returned goes to one block of its own that returns,
+/// once two blocks return; a body of one return is left as it is.
+#[test]
+fn every_return_goes_to_one_block() {
+    let returns = |module: &Module| {
+        (0..module.blocks.len())
+            .filter(|&block| {
+                matches!(
+                    module.blocks[block].terminator,
+                    Some(super::Terminator::Return)
+                )
+            })
+            .collect::<Vec<usize>>()
+    };
+    let mut module = Module::new();
+    body(&mut module, return_and_go_on, LayerForms::NONE);
+    let (returning, after) = (2, 5);
+    assert_eq!(returns(&module), [returning, after]);
+    assert!(module.one_return());
+    let exit = module.blocks.len() - 1;
+    assert_eq!(returns(&module), [exit]);
+    assert_eq!(module.jump_target(Block(2)), Some(Block(6)));
+    assert_eq!(module.jump_target(Block(5)), Some(Block(6)));
+    assert_eq!(exit, 6);
+    assert!(!module.one_return());
 }
 
 /// The dwords the threads of `program` store on `gpu`, each from the seed
@@ -418,20 +525,22 @@ fn stored(gpu: &mut Gpu, program: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-/// Each shape plain and given one latch a loop validates, and on WARP and
-/// the card both store what each thread should; where
+/// Each shape plain and given the form that changes it validates, and on
+/// WARP and the card both store what each thread should; where
 /// `RAVANA_TEST_LAYER_SHAPES` names a folder, both are written there.
 #[test]
-fn programs_given_one_latch_store_what_the_plain_ones_do() {
+fn programs_given_the_forms_store_what_the_plain_ones_do() {
     let folder = std::env::var_os("RAVANA_TEST_LAYER_SHAPES").map(std::path::PathBuf::from);
-    for (name, shape, result) in SHAPES {
-        let plain = signed(&compute_program(|module| body(module, shape, false)));
-        let formed = signed(&compute_program(|module| body(module, shape, true)));
+    for (name, shape, result, form) in SHAPES {
+        let plain = signed(&compute_program(|module| {
+            body(module, shape, LayerForms::NONE)
+        }));
+        let formed = signed(&compute_program(|module| body(module, shape, form)));
         assert_ne!(plain, formed, "{name}");
         if let Some(folder) = &folder {
             std::fs::create_dir_all(folder).unwrap();
             std::fs::write(folder.join(format!("{name}.plain.dxil")), &plain).unwrap();
-            std::fs::write(folder.join(format!("{name}.one-latch.dxil")), &formed).unwrap();
+            std::fs::write(folder.join(format!("{name}.formed.dxil")), &formed).unwrap();
         }
         for mut gpu in gpus() {
             for program in [&plain, &formed] {
@@ -443,12 +552,13 @@ fn programs_given_one_latch_store_what_the_plain_ones_do() {
     }
 }
 
-/// A finished program takes the form only where it is told the layer's
-/// forms: a loop gone back to from two blocks is written otherwise
-/// without them, and both validate.
+/// A finished program takes each form only where it is told it: a loop
+/// gone back to from two blocks is written as without the forms where the
+/// latch's form is left out, a loop left by returning and going on as with
+/// the latch's form alone where the return's is, and all validate.
 #[test]
-fn programs_take_the_form_where_told() {
-    let built = |forms: LayerForms| {
+fn programs_take_each_form_where_told() {
+    let built = |shape: fn(&mut Module, Block, &Access, Value), forms: LayerForms| {
         let mut program = Program::new(
             Shape::Compute {
                 threads: [64, 1, 1],
@@ -470,12 +580,24 @@ fn programs_take_the_form_where_told() {
         );
         let buffer = access(&mut program.module, target);
         let id = thread_id(&mut program.module, entry);
-        two_latches(&mut program.module, entry, &buffer, id);
+        shape(&mut program.module, entry, &buffer, id);
         let container = program.finish(Passes::ALL).container;
         assert_eq!(signed(&container), container);
         container
     };
-    let plain = built(LayerForms::NONE);
-    assert_ne!(built(LayerForms::ONE_LATCH), plain);
-    assert_eq!(built(LayerForms::ALL.without(LayerForms::ONE_LATCH)), plain);
+    let plain = built(two_latches, LayerForms::NONE);
+    assert_ne!(built(two_latches, LayerForms::ONE_LATCH), plain);
+    assert_eq!(
+        built(two_latches, LayerForms::ALL.without(LayerForms::ONE_LATCH)),
+        plain
+    );
+    let plain = built(return_and_go_on, LayerForms::NONE);
+    assert_ne!(built(return_and_go_on, LayerForms::ONE_RETURN), plain);
+    assert_eq!(
+        built(
+            return_and_go_on,
+            LayerForms::ALL.without(LayerForms::ONE_RETURN)
+        ),
+        built(return_and_go_on, LayerForms::ONE_LATCH)
+    );
 }
