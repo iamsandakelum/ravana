@@ -62,18 +62,20 @@ fn amd(layered: bool) -> HostFacts {
 }
 
 /// With AMD's own driver the loop's lanes cut off at 16 rounds leave by its
-/// exit and store 16; under the layer, with the switch at `0` and on
-/// another card they end at the closing jump and store nothing, as one
-/// translation.
+/// exit and store 16; with the switch at `0` and on another card they end
+/// at the closing jump and store nothing, as one translation; under the
+/// layer the switch changes nothing, the layer's own forms given either
+/// way.
 #[test]
 fn lanes_at_the_limit_leave_by_the_loops_exit() {
     let native = latched();
     let folded = validated_with(&native, amd(false), switches(false));
     let plain = validated_with(&native, amd(false), switches(true));
     let layered = validated_with(&native, amd(true), switches(false));
+    let layered_plain = validated_with(&native, amd(true), switches(true));
     let other = validated_with(&native, HostFacts::default(), switches(false));
     assert_ne!(folded.finished.container, plain.finished.container);
-    assert_eq!(layered.finished.container, plain.finished.container);
+    assert_eq!(layered.finished.container, layered_plain.finished.container);
     assert_eq!(
         other.finished.container,
         validated_with(&native, HostFacts::default(), switches(true))
