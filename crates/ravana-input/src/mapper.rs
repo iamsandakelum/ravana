@@ -494,14 +494,18 @@ const fn later(now: Option<(i8, u64)>, way: i8, order: u64) -> Option<(i8, u64)>
     }
 }
 
-/// What a stack is, as far as held keys care: its base layer, aiming and a
-/// fist fight counting as on foot, as their layers only change a few keys
-/// of those on foot, so starting or stopping to aim or to fight lets no
-/// held key go, a button held open on foot staying held, and keeps a
-/// latched aim; and whether it takes every key.
+/// What a stack is, as far as held keys care: its base layer, the layers
+/// that only change a few keys of those on foot counting as on foot,
+/// aiming, a fist fight, swimming, the parachute and a situation Ravana
+/// cannot read, so going between them lets no held key go, a button held
+/// open on foot staying held, and keeps a latched aim; and whether it
+/// takes every key. A vehicle's seat and a menu start a new situation.
 const fn situation(stack: Stack) -> (Layer, bool) {
     match stack {
-        Stack::Base(Layer::Aiming | Layer::Melee, _) => (Layer::OnFoot, false),
+        Stack::Base(
+            Layer::Aiming | Layer::Melee | Layer::Swimming | Layer::Parachute | Layer::Unknown,
+            _,
+        ) => (Layer::OnFoot, false),
         Stack::Base(base, _) => (base, false),
         Stack::Exclusive(layer) => (layer, true),
     }

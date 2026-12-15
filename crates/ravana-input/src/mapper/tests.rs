@@ -788,24 +788,42 @@ fn starting_to_aim_lets_no_held_key_go() {
     assert_eq!(run.last.buttons & held, held);
 }
 
-/// A fist fight coming and going lets no held key go: the button a key
-/// holds on foot, as the one that holds the partner screen open, stays
-/// pressed while the fight's layer comes in and goes again.
+/// A layer of the on-foot family coming and going lets no held key go: the
+/// button a key holds on foot, as the one that holds the partner screen
+/// open, stays pressed while a fist fight, the water, the parachute or a
+/// situation Ravana cannot read comes in and goes again.
 #[test]
-fn a_fight_coming_and_going_lets_no_held_key_go() {
-    for name in ["LAlt", "G"] {
-        let mut run = Run::new(ON_FOOT);
-        run.step(&[Event::Down(key(name))]);
-        run.wait(600_000);
-        let held = run.last.buttons;
-        assert_ne!(held, 0, "{name}");
-        run.switch(Stack::Base(Layer::Melee, None));
-        run.wait(200_000);
-        assert_eq!(run.last.buttons & held, held, "{name}");
-        run.switch(ON_FOOT);
-        run.wait(200_000);
-        assert_eq!(run.last.buttons & held, held, "{name}");
+fn the_on_foot_family_lets_no_held_key_go() {
+    for layer in [Layer::Melee, Layer::Swimming, Layer::Parachute, Layer::Unknown] {
+        for name in ["LAlt", "G"] {
+            let mut run = Run::new(ON_FOOT);
+            run.step(&[Event::Down(key(name))]);
+            run.wait(600_000);
+            let held = run.last.buttons;
+            assert_ne!(held, 0, "{name}");
+            run.switch(Stack::Base(layer, None));
+            run.wait(200_000);
+            assert_eq!(run.last.buttons & held, held, "{layer:?} {name}");
+            run.switch(ON_FOOT);
+            run.wait(200_000);
+            assert_eq!(run.last.buttons & held, held, "{layer:?} {name}");
+        }
     }
+}
+
+/// A button held on foot into a vehicle's seat is let go there, so a key
+/// held as the player gets in does not act in the seat until pressed
+/// again.
+#[test]
+fn a_seat_lets_held_buttons_go() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("F"))]);
+    run.wait(300_000);
+    let held = run.last.buttons;
+    assert_ne!(held, 0);
+    run.switch(DRIVING);
+    run.wait(200_000);
+    assert_eq!(run.last.buttons & held, 0);
 }
 
 /// A wheel notch on foot holds the next or the previous weapon on the
