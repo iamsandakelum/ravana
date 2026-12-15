@@ -9,14 +9,20 @@
 //! first block, an entry of the format's dictionary, then the residuals of
 //! the block's endpoints and indices against the blocks they name. The
 //! records make blocks bit for bit as the console's hardware writes them.
+//! Unless `RAVANA_BCPACK_LANES` is 0, a processor with AVX2 steps the lanes
+//! side by side, eight to a register (`wide`), as the lane-by-lane
+//! schedule does them one after another.
 
 mod bc6;
 mod bc7;
 mod lanes;
 mod plain;
 mod tables;
+mod wide;
 
 pub use tables::{TABLES_BYTES, Tables};
+
+use std::sync::OnceLock;
 
 use lanes::{Schedule, Stream};
 
@@ -28,6 +34,13 @@ pub const TABLES_SHA256: &str = "1F1D4760419202BB5672F0C428CE51E456B5D08FBAEC8F3
 
 /// Blocks a reference reaches back.
 const HISTORY: usize = 256;
+
+/// Whether the lanes are stepped side by side: `RAVANA_BCPACK_LANES` not
+/// 0, on a processor with AVX2.
+fn side_by_side() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RAVANA_BCPACK_LANES").as_deref() != Ok("0") && wide::usable())
+}
 
 /// Blocks whose records the lanes fill at a time.
 const STRIP: usize = 256;
@@ -135,12 +148,16 @@ fn records<const N: usize, const PER: usize, const STRIDE: usize>(
     mut each: impl FnMut(usize, &[u8; STRIDE], &mut [u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut lanes = Schedule::new(widths, Stream::new(packed));
+    let mut beside = wide::Wide::new(&widths, packed).filter(|_| side_by_side());
     let mut strip = [[0_u8; STRIDE]; STRIP];
     let mut first = 0;
     for out in blocks.chunks_mut(STRIP * size) {
         let count = out.len() / size;
         let filled = &mut strip[..count];
-        lanes.fill::<PER, STRIDE>(&tables.models, filled)?;
+        match beside.as_mut() {
+            Some(beside) => unsafe { beside.fill::<PER, STRIDE>(&tables.wide, filled) }?,
+            None => lanes.fill::<PER, STRIDE>(&tables.models, filled)?,
+        }
         for (offset, (record, block)) in filled.iter().zip(out.chunks_exact_mut(size)).enumerate() {
             each(first + offset, record, block)?;
         }
@@ -178,15 +195,12 @@ const fn zigzag16(value: u16) -> u16 {
     (value >> 1) ^ (value & 1).wrapping_neg()
 }
 
-/// `value`'s bits at the even positions of twice as many.
+/// The low eight bits of `value` at the even positions of 16.
 const fn spread(value: u16) -> u16 {
-    let mut spread = 0;
-    let mut bit = 0;
-    while bit < 8 {
-        spread |= (value >> bit & 1) << (2 * bit);
-        bit += 1;
-    }
-    spread
+    let value = value & 0x00FF;
+    let value = (value | value << 4) & 0x0F0F;
+    let value = (value | value << 2) & 0x3333;
+    (value | value << 1) & 0x5555
 }
 
 /// Two 4-bit symbols interleaved, the first on the even bits.
@@ -218,11 +232,54 @@ fn references(record: &[u8], paired: bool) -> (usize, usize) {
     )
 }
 
-/// A byte's even and odd bits as two zigzag-coded 4-bit residuals.
-fn nibbles(byte: u8) -> [i16; 2] {
-    let gather = |bits: u8| (0..4).fold(0_u8, |value, at| value | (bits >> (2 * at) & 1) << at);
-    let signed = |value: u8| i16::from(zigzag(value).cast_signed());
-    [signed(gather(byte)), signed(gather(byte >> 1))]
+/// Each byte's even and odd bits as two zigzag-coded 4-bit residuals.
+const NIBBLES: [[i16; 2]; 256] = nibble_table();
+
+/// The residuals [`NIBBLES`] holds.
+const fn nibble_table() -> [[i16; 2]; 256] {
+    let mut table = [[0; 2]; 256];
+    let mut byte: u8 = 0;
+    loop {
+        let mut half: usize = 0;
+        while half < 2 {
+            let mut value = 0_u8;
+            let mut at: usize = 0;
+            while at < 4 {
+                value |= (byte >> (2 * at + half) & 1) << at;
+                at += 1;
+            }
+            table[byte as usize][half] = zigzag(value).cast_signed() as i16;
+            half += 1;
+        }
+        if byte == u8::MAX {
+            break table;
+        }
+        byte += 1;
+    }
+}
+
+/// `values` as one field, the first lowest, each cut to `width` bits,
+/// below 64 with their bits in all: the field and its bits, as one write
+/// takes it.
+fn fields(values: impl Iterator<Item = u64>, width: u32) -> (u64, u32) {
+    let mask = (1 << width.min(63)) - 1;
+    values.fold((0, 0), |(field, at), value| {
+        (field | (value & mask) << at, at + width)
+    })
+}
+
+/// The 16 `values` as one field, pixel 0's lowest, each cut to `bits`
+/// bits, at most 4, and those `anchors` sets to one fewer: the field and
+/// its bits, as one write takes it.
+fn index_field(values: impl Iterator<Item = u64>, bits: u32, anchors: u16) -> (u64, u32) {
+    let mut field = 0;
+    let mut at = 0;
+    for (pixel, value) in values.enumerate().take(16) {
+        let width = bits.min(4).saturating_sub(u32::from(anchors >> pixel & 1));
+        field |= (value & ((1 << width) - 1)) << at;
+        at += width;
+    }
+    (field, at)
 }
 
 /// A set of 16 indices of `bits` bits from its eight residual bytes,
@@ -237,7 +294,7 @@ fn index_set(bytes: [u8; 8], bits: u8, reference: &[i16; 16], reference_bits: u8
         .then(|| 16 - u32::from(reference_bits));
     let mut set = [0_i16; 16];
     for (pair, &byte) in bytes.iter().enumerate() {
-        let [even, odd] = nibbles(byte);
+        let [even, odd] = NIBBLES[usize::from(byte)];
         let (first, second) = if pair < 6 { (odd, even) } else { (even, odd) };
         for (pixel, residual) in [(2 * pair, first), (2 * pair + 1, second)] {
             let mut sum = (residual.cast_unsigned()) << shift;

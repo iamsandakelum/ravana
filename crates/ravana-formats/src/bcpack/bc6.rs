@@ -8,7 +8,8 @@
 
 use super::tables::{Bc6Entry, Tables};
 use super::{
-    Bits, Error, HISTORY, anchors, index_set, interleave_wide, pick, records, references, zigzag16,
+    Bits, Error, HISTORY, anchors, index_field, index_set, interleave_wide, pick, records,
+    references, zigzag16,
 };
 
 /// Symbol bits less one of the lanes.
@@ -254,11 +255,11 @@ fn pack(mode: u8, endpoints: &[[u16; 3]; 4], partition: u8, indices: &[i16; 16])
     let bits = index_bits(mode);
     let anchors = anchors(if mode < 11 { 2 } else { 1 }, usize::from(partition));
     let centre = 1_u16 << (bits - 1);
-    for (pixel, &index) in indices.iter().enumerate() {
-        let short = u32::from(anchors >> pixel & 1);
-        let value = index.cast_unsigned().wrapping_add(centre);
-        out.put(u64::from(value), u32::from(bits) - short);
-    }
+    let values = indices
+        .iter()
+        .map(|&index| u64::from(index.cast_unsigned().wrapping_add(centre)));
+    let (field, width) = index_field(values, u32::from(bits), anchors);
+    out.put(field, width);
     out.bytes()
 }
 
