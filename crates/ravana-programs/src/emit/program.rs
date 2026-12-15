@@ -1037,6 +1037,9 @@ impl Program {
             self.module.rewrite_aggregate(placeholder, &sized);
         }
         self.module.tidy(passes);
+        if passes.contains(Passes::GATES) && kind != Kind::Pixel {
+            self.module.gate();
+        }
         let resources = self.resource_lists(user_bytes);
         let usage = self.usage();
         self.describe(resources, usage.shader_flags());

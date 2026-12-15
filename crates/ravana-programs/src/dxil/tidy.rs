@@ -17,7 +17,10 @@
 //!   it ran before, gives that result while nothing writes between;
 //! - fixed: in a module that writes no view, a read without derivatives
 //!   through a view for reading alone gives the result of an alike one
-//!   every path to it passes.
+//!   every path to it passes;
+//! - gates: work no lane of a wave takes steps behind a vote of its own
+//!   (`super::gates`), run apart from the others by the program's emitter,
+//!   which knows its stage.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -77,8 +80,10 @@ impl Passes {
     /// Gives a read through a view for reading alone the result of an
     /// alike one that dominates it, in a module that writes no view.
     pub const FIXED: Self = Self(256);
+    /// Puts work no lane of a wave takes behind a vote of its own.
+    pub const GATES: Self = Self(512);
     /// Every pass.
-    pub const ALL: Self = Self(287);
+    pub const ALL: Self = Self(799);
 
     /// The passes `bits` names, a bit each as the constants above have
     /// them; other bits are not passes.
