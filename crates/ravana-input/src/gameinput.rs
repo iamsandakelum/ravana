@@ -201,6 +201,9 @@ struct Registration {
     context: usize,
     /// The function.
     callback: DeviceCallback,
+    /// Whether it hears of the pad coming and going: it listens for
+    /// gamepads, any device or the pad, and for connections.
+    hears: bool,
 }
 
 /// The pad's readings and the game's device callbacks.
@@ -231,6 +234,10 @@ static HUB: Mutex<Hub> = Mutex::new(Hub {
 
 /// Signalled when a device callback returns.
 static RETURNED: Condvar = Condvar::new();
+
+/// Whether the pad shows as gone, as when the controller in use dropped
+/// out: the game then has no gamepad.
+static ABSENT: AtomicBool = AtomicBool::new(false);
 
 /// The input system's object, shared by every caller and never freed.
 static INPUT: Input = Input {
@@ -363,11 +370,43 @@ pub(crate) fn publish(pad: Pad) -> Option<u64> {
     let (sequence, unused, pending) = {
         let mut hub = hub();
         let (sequence, unused) = hub.record(reading);
-        (sequence, unused, std::mem::take(&mut hub.pending))
+        let pending = if ABSENT.load(Ordering::Acquire) {
+            Vec::new()
+        } else {
+            std::mem::take(&mut hub.pending)
+        };
+        (sequence, unused, pending)
     };
     drop(unused);
-    deliver(&pending);
+    deliver(&pending, (CONNECTED, 0));
     sequence
+}
+
+/// Shows the pad as gone, `absent`, or back: when that changes, every
+/// device callback that hears of the pad is run with its new status and
+/// the one before, so the game shows or leaves its screen for a controller
+/// that dropped out.
+pub(crate) fn set_absent(absent: bool) {
+    if ABSENT.swap(absent, Ordering::AcqRel) == absent {
+        return;
+    }
+    let hearing: Vec<Registration> = hub()
+        .callbacks
+        .iter()
+        .copied()
+        .filter(|registration| registration.hears)
+        .collect();
+    let status = if absent {
+        (0, CONNECTED)
+    } else {
+        (CONNECTED, 0)
+    };
+    deliver(&hearing, status);
+}
+
+/// Whether the pad shows as gone.
+fn absent() -> bool {
+    ABSENT.load(Ordering::Acquire)
 }
 
 /// What the game has read of the pad: its newest reading read, and when
@@ -379,9 +418,10 @@ pub(crate) fn delivery() -> crate::mapper::Delivery {
     }
 }
 
-/// Runs each of `registrations` still registered for the pad, never
-/// under the hub's lock: callbacks call back into the input system.
-fn deliver(registrations: &[Registration]) {
+/// Runs each of `registrations` still registered for the pad with its
+/// status now and before, `status`, never under the hub's lock: callbacks
+/// call back into the input system.
+fn deliver(registrations: &[Registration], status: (u32, u32)) {
     let thread = std::thread::current().id();
     for registration in registrations {
         {
@@ -401,8 +441,8 @@ fn deliver(registrations: &[Registration]) {
                 std::ptr::with_exposed_provenance_mut(registration.context),
                 &raw const DEVICE,
                 now(),
-                CONNECTED,
-                0,
+                status.0,
+                status.1,
             );
         };
         let mut hub = hub();
@@ -541,11 +581,15 @@ extern "system" fn timestamp(_this: This) -> u64 {
     now()
 }
 
-/// `GetCurrentReading`: the pad's newest reading.
+/// `GetCurrentReading`: the pad's newest reading; none while the pad shows
+/// as gone.
 unsafe extern "system" fn current_reading(_this: This, kind: u32, device: This, out: Out) -> i32 {
     reading_now();
     if !the_pad(device) {
         return unsafe { fail(out, DEVICE_NOT_FOUND) };
+    }
+    if absent() {
+        return unsafe { fail(out, READING_NOT_FOUND) };
     }
     if kind & GAMEPAD == 0 {
         return unsafe { fail(out, READING_NOT_FOUND) };
@@ -665,12 +709,14 @@ unsafe extern "system" fn register_device(
     let Some(callback) = callback else {
         return E_INVALIDARG;
     };
+    let hears = kind & GAMEPAD != 0 && status & 1 != 0 && the_pad(device);
     let registration = Registration {
         token: unsafe { token(out) },
         context: context.expose_provenance(),
         callback,
+        hears,
     };
-    let reports = enumeration != 0 && kind & GAMEPAD != 0 && status & 1 != 0 && the_pad(device);
+    let reports = enumeration != 0 && hears && !absent();
     {
         let mut hub = hub();
         hub.callbacks.push(registration);
@@ -687,7 +733,7 @@ unsafe extern "system" fn register_device(
         "the game listens for input devices"
     );
     if reports && enumeration == BLOCKING {
-        deliver(&[registration]);
+        deliver(&[registration], (CONNECTED, 0));
     }
     S_OK
 }
@@ -852,9 +898,10 @@ extern "system" fn device_info(_this: This) -> *const DeviceInfo {
     &raw const DEVICE.info
 }
 
-/// `GetDeviceStatus`: connected, its input enabled.
+/// `GetDeviceStatus`: connected, its input enabled; none while the pad
+/// shows as gone.
 extern "system" fn device_status(_this: This) -> u32 {
-    CONNECTED
+    if absent() { 0 } else { CONNECTED }
 }
 
 /// `GameInputBatteryState`.

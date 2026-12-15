@@ -470,7 +470,7 @@ Every command accepts `--game-dir FOLDER`, `--home FOLDER` (Ravana's folder), `-
 
 ## Controls
 
-Xbox controllers work as on the console. Up to four controllers and the keyboard and mouse act as one always-connected controller, and vibration reaches every controller.
+Xbox controllers work as on the console. Up to four controllers and the keyboard and mouse act as one always-connected controller, and vibration reaches every controller. When the controller you play with is switched off or unplugged, the game pauses on its own screen for it until you use the keyboard or mouse or connect a controller. `RAVANA_PAD_DROP=0` keeps playing.
 
 DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Bluetooth, without Steam Input or DS4Windows. This is new and not yet confirmed on real pads: if you have one, please report whether its buttons, rumble, light bar and the DualSense's adaptive triggers work.
 

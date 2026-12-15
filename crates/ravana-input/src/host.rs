@@ -47,6 +47,7 @@ use crate::camera;
 use crate::capture::{self, Pointing};
 use crate::context::{self, Context, Micros, Seat, Vehicle};
 use crate::device::{self, Device};
+use crate::dropout::{self, Dropout};
 use crate::focus::{self, Gate, Switch};
 use crate::follow;
 use crate::game::{GameView, Readers, Steady};
@@ -203,6 +204,8 @@ struct Input {
     dive: (Micros, Option<Control>),
     /// The boat the player drives, as last read.
     boat: Boat,
+    /// The controller in use dropping out.
+    dropout: Dropout,
     /// When the game's minigame quit was last read, and the one button it
     /// then read it on, while it did.
     quit: (Micros, Option<Control>),
@@ -284,6 +287,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         parachute: (0, false, false),
         dive: (0, None),
         boat: Boat::default(),
+        dropout: Dropout::default(),
         quit: (0, None),
         routes: Vec::new(),
         held: (false, 0),
@@ -341,6 +345,7 @@ impl Input {
         {
             self.trace.device(device.current(), device.generation());
         }
+        self.follow_dropout(open);
         let window = crate::game_window();
         let told = self.gate.told_away(focus::losses());
         let front = !told && window.is_some_and(shown_in_front);
@@ -412,6 +417,18 @@ impl Input {
             self.watched = now;
             crate::reload(false);
         }
+    }
+
+    /// Shows the pad as gone while the controller in use has dropped out,
+    /// `RAVANA_PAD_DROP` on, Ravana's menu `open` or not.
+    fn follow_dropout(&mut self, open: bool) {
+        let seen = dropout::Seen {
+            any_pad: CONNECTED.load(Ordering::Relaxed) != 0 || sony::first().is_some(),
+            last: self.device.as_ref().and_then(device::Tracker::used_last),
+            blocked: open,
+        };
+        let gone = pad_drop() && self.dropout.read(seen);
+        crate::gameinput::set_absent(gone);
     }
 
     /// Hands the pointer over `window` to the world map while it takes
@@ -1207,6 +1224,14 @@ fn melee_click() -> bool {
 fn sprint_taps() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_SPRINT_TAPS").is_none_or(|value| value != "0"))
+}
+
+/// Whether the game is shown its pad gone while the controller in use has
+/// dropped out, so it pauses on its own screen for it, `RAVANA_PAD_DROP`,
+/// on unless 0.
+fn pad_drop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_PAD_DROP").is_none_or(|value| value != "0"))
 }
 
 /// Whether this run records the book of pipelines,
