@@ -14,6 +14,7 @@ mod frame_loop;
 mod game_settings;
 mod heap;
 mod interface;
+mod keyboard;
 mod levels;
 mod loaded;
 mod map;
@@ -54,6 +55,12 @@ pub use game_settings::{
 };
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use interface::{InterfaceMovies, NAME_CHARS, NO_BORDER, SCALE_MODES, VIEWPORT_WORDS};
+pub use keyboard::{
+    CONTEXT_FRESH, FOUND_GROUPS, FOUND_PLACE, KEYBOARD_BUTTONS, KEYBOARD_COMBOS, KeyboardCall,
+    KeyboardCalls, KeyboardSites, MAPPING_CONTEXT, MAPPING_RESULTS, MAPPING_STAMP, MAPPING_STATES,
+    MAPPING_STATES_COUNT, MAPPING_STATES_ROOM, RECORD_OUT, SUBSCRIPTION_DEVICE, SUBSCRIPTION_SIZE,
+    SUBSCRIPTIONS,
+};
 pub use levels::{JobCounts, LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use loaded::{LoadedCalls, LoadedGlobals, LoadedTextures};
 pub use map::{
@@ -284,6 +291,9 @@ pub struct Hooks {
     /// The menus' focus loop and the interface's functions that move the
     /// focus.
     pub menus: MenuSites,
+    /// The control system's input update and the functions that give its
+    /// inputs mappings on the game's keyboard device.
+    pub keyboard: KeyboardSites,
     /// The game's code a streamed buffer's allotment needs changed.
     pub allotment_sites: AllotmentSites,
     /// The view records the game's post-processing takes the camera of
@@ -422,6 +432,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     look_input: camera::LOOK_INPUT_1_0_2_1,
     map: map::MAP_1_0_2_1,
     menus: menus::MENUS_1_0_2_1,
+    keyboard: keyboard::KEYBOARD_1_0_2_1,
     allotment_sites: allotments::ALLOTMENT_SITES_1_0_2_1,
     view_records: views::VIEW_RECORDS_1_0_2_1,
     rain_range: rain::RAIN_RANGE_1_0_2_1,

@@ -9,6 +9,7 @@ use crate::bindings::{Output, Table};
 use crate::context::{Context, Micros};
 use crate::key::{self, KEYS, Key};
 use crate::layer::{Layer, Stack};
+use crate::native::{Native, Pulses};
 use crate::pad::Pad;
 use crate::settings::Aim;
 
@@ -295,6 +296,11 @@ pub struct Mapper {
     /// The triggers a key held as the drill ended, kept from the game until
     /// their keys let go, so the drill's end pulls no trigger fully.
     held_over: [bool; 2],
+    /// The wheel's notches on actions of the game's keyboard device.
+    pulses: Pulses,
+    /// The actions of the game's keyboard device held at the last step, a
+    /// bit each.
+    natives: u8,
 }
 
 impl Default for Mapper {
@@ -316,6 +322,8 @@ impl Default for Mapper {
             drill: false,
             drilled: [0.0; 2],
             held_over: [false; 2],
+            pulses: Pulses::default(),
+            natives: 0,
         }
     }
 }
@@ -350,6 +358,8 @@ struct Holding {
     /// How the trims held move each trigger's squeeze, in [`SQUEEZED`]'s
     /// order.
     trims: [i8; 2],
+    /// The actions of the game's keyboard device held, a bit each.
+    natives: u8,
 }
 
 /// The keys pushing one stick: on each axis, the way the key pressed last
@@ -441,8 +451,10 @@ impl Mapper {
             pointer,
             squeezed,
             trims,
+            natives,
         } = self.holding(table);
         self.modes = Modes { free_look, pointer };
+        self.natives = natives | self.pulses.at(now).map_or(0, Native::bit);
         let step = self
             .stepped
             .replace(now)
@@ -488,6 +500,7 @@ impl Mapper {
             self.aiming = None;
         }
         self.stack = stack;
+        self.pulses.clear();
         for presser in &mut self.pressers {
             presser.owed = 0;
             presser.lift = false;
@@ -596,6 +609,7 @@ impl Mapper {
             | Output::Pointer
             | Output::Squeeze(_)
             | Output::Trim(..)
+            | Output::Native(_)
             | Output::Nothing => {}
         }
     }
@@ -641,7 +655,8 @@ impl Mapper {
     }
 
     /// The wheel turned a notch of `key` at `now`: a press of what the
-    /// key does, owed; with Shift held in menus, sideways.
+    /// key does, owed, or a notch of the keyboard device's action it holds;
+    /// with Shift held in menus, sideways.
     fn notch(&mut self, key: Key, table: &Table, now: Micros) {
         let menu = matches!(self.stack, Stack::Exclusive(Layer::Menu | Layer::Map));
         let shifted = [key::LSHIFT, key::RSHIFT]
@@ -652,13 +667,14 @@ impl Mapper {
             Key::WHEEL_DOWN if menu && shifted => Key::WHEEL_RIGHT,
             other => other,
         };
-        let Some(control) = table
-            .slot(self.stack, key)
-            .and_then(|slot| slot.output.control())
-        else {
+        let Some(output) = table.slot(self.stack, key).map(|slot| slot.output) else {
             return;
         };
-        self.pressers[control.index()].owe(now);
+        if let Output::Native(native) = output {
+            self.pulses.notch(native);
+        } else if let Some(control) = output.control() {
+            self.pressers[control.index()].owe(now);
+        }
     }
 
     /// Owes a press of each control a route of `key` goes to, at `now`:
@@ -691,6 +707,13 @@ impl Mapper {
     #[must_use]
     pub(crate) const fn pointer(&self) -> bool {
         self.modes.pointer
+    }
+
+    /// The actions of the game's keyboard device the keys and the wheel's
+    /// notches held at the last step, a bit each.
+    #[must_use]
+    pub(crate) const fn natives(&self) -> u8 {
+        self.natives
     }
 
     /// Moves each trigger's squeeze on by a step of `step`: where a key
@@ -753,6 +776,7 @@ impl Mapper {
                     }
                 }
                 Some(Output::Walk) => holding.walk = true,
+                Some(Output::Native(native)) => holding.natives |= native.bit(),
                 Some(Output::FreeLook) => holding.free_look = true,
                 Some(Output::Pointer) => holding.pointer = true,
                 Some(Output::Squeeze(control)) => {
@@ -832,6 +856,7 @@ impl Mapper {
     pub fn release_all(&mut self) {
         self.keys.fill(KeyState::UP);
         self.aiming = None;
+        self.pulses.clear();
     }
 
     /// Has the next step let go at once of every control the keys no
@@ -841,6 +866,7 @@ impl Mapper {
     pub fn let_go(&mut self) {
         self.at_once = true;
         self.aiming = None;
+        self.pulses.clear();
     }
 
     /// Notes that the pad published last is in the reading `sequence`:

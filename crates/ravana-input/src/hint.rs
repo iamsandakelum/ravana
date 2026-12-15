@@ -265,6 +265,7 @@ fn probe(input: &Input) -> Probe {
                     | Target::Pointer
                     | Target::Squeeze(_)
                     | Target::Trim(..)
+                    | Target::Native(_)
                     | Target::Nothing => None,
                 });
         }
@@ -322,6 +323,7 @@ fn action_key(
         | Target::Pointer
         | Target::Squeeze(_)
         | Target::Trim(..)
+        | Target::Native(_)
         | Target::Nothing => return None,
     };
     let key = table.bound(layer, index).iter().copied().find(|key| {

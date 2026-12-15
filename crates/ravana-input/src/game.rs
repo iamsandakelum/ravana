@@ -14,9 +14,11 @@ use ravana_title::sites::{
 
 use crate::context::{Seat, Signals, Vehicle};
 
+mod bridge;
 mod buttons;
 mod stick;
 
+pub use bridge::Engine;
 pub use stick::Readers;
 
 /// A reading of the game that holds for a while against readings without
@@ -543,6 +545,18 @@ impl GameView for Live {
             },
         })
     }
+}
+
+/// One frame of the game's input update for the game at `live`, through
+/// `engine`: the bridge to its keyboard device steps.
+pub(crate) fn keyboard_frame(live: &Live, engine: &impl Engine) {
+    bridge::frame(live, engine);
+}
+
+/// Puts back every change the bridge to the keyboard device made, through
+/// `engine`.
+pub(crate) fn keyboard_undo(engine: &impl Engine) {
+    bridge::undo(engine);
 }
 
 /// Whether a wheelchair counts as a seat someone else drives, so its keys

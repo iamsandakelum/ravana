@@ -1090,6 +1090,23 @@ mod tests {
         }
     }
 
+    /// No layout gives aiming from a vehicle a place of its own: the left
+    /// shoulder holsters, opens the weapon wheel or attacks and the
+    /// triggers brake and accelerate, so the vehicle's aim key reaches the
+    /// game through its keyboard device rather than a button of the pad.
+    #[test]
+    fn no_vehicle_layout_aims_on_a_place_of_its_own() {
+        for layout in Layout::ALL {
+            let aims = cells(layout, Situation::Vehicle).iter().any(|cell| {
+                [cell.tap, cell.hold]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| name.contains("AIM"))
+            });
+            assert!(!aims, "{layout:?}");
+        }
+    }
+
     /// The camera turns with the right stick and aiming pulls the left
     /// trigger in the standard and experimental layouts, on foot and while
     /// aiming; the left-handed layout swaps both, the left stick looking

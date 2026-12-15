@@ -75,7 +75,7 @@ impl Live {
     /// its tables cannot be read.
     pub(crate) fn buttons_of(&self, hashes: &[u32]) -> Option<Vec<u16>> {
         let mut buttons = vec![0_u16; hashes.len()];
-        for (which, mapping) in self.mappings_of(hashes)? {
+        for (which, mapping) in self.mappings_of(hashes, true)? {
             buttons[which] |= self.buttons_read(mapping)?;
         }
         Some(buttons)
@@ -86,25 +86,25 @@ impl Live {
     /// button, a trigger or a stick; `None` when its tables cannot be read.
     pub(crate) fn live_of(&self, hashes: &[u32]) -> Option<Vec<bool>> {
         let mut live = vec![false; hashes.len()];
-        for (which, mapping) in self.mappings_of(hashes)? {
+        for (which, mapping) in self.mappings_of(hashes, true)? {
             live[which] |= probe::read_u8(mapping + MAPPING_LIVE_AT)? == 1;
         }
         Some(live)
     }
 
-    /// The mappings of the inputs of `hashes` the game has on, by the hashes
-    /// of their names, each with the place of its input among `hashes`: an
-    /// input's own and those its table of sources lists under the pad's
-    /// buttons and sticks, live or not; `None` when its tables cannot be
-    /// read.
-    fn mappings_of(&self, hashes: &[u32]) -> Option<Vec<(usize, usize)>> {
+    /// The mappings of the inputs of `hashes`, those the game has on alone
+    /// when `on`, by the hashes of their names, each with the place of its
+    /// input among `hashes`: an input's own and those its table of sources
+    /// lists under the pad's buttons and sticks, live or not; `None` when
+    /// its tables cannot be read.
+    pub(super) fn mappings_of(&self, hashes: &[u32], on: bool) -> Option<Vec<(usize, usize)>> {
         let (values, count) = self.inputs()?;
         let mut numbers: Vec<Option<usize>> = vec![None; hashes.len()];
         for input in 0..count {
             let value = values + input * INPUT_VALUE_SIZE;
             let hash = probe::read_u32(value + INPUT_HASH_AT)?;
             if let Some(at) = hashes.iter().position(|known| *known == hash)
-                && probe::read_u8(value + INPUT_FLAGS_AT)? & INPUT_ENABLED != 0
+                && (!on || probe::read_u8(value + INPUT_FLAGS_AT)? & INPUT_ENABLED != 0)
             {
                 numbers[at] = Some(input);
             }

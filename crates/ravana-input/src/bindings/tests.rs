@@ -195,7 +195,10 @@ fn vehicle_outputs() {
         driving("Mouse1"),
         Some(Output::Button(Control::RightShoulder))
     );
-    assert_eq!(driving("Mouse2"), None);
+    assert_eq!(
+        driving("Mouse2"),
+        Some(Output::Native(crate::native::Native::VehicleAim))
+    );
     assert_eq!(driving("LShift"), Some(Output::Axis(Control::LeftStickUp)));
     assert_eq!(driving("Tab"), Some(Output::Button(Control::LeftShoulder)));
     let aircraft = |name| table.output(Layer::Aircraft, key(name));
@@ -879,6 +882,7 @@ fn default_keys_land_on_their_actions() {
                     | Target::Pointer
                     | Target::Squeeze(_)
                     | Target::Trim(..)
+                    | Target::Native(_)
                     | Target::Nothing => continue,
                 };
                 for key_name in *keys {

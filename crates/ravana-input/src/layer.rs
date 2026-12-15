@@ -5,6 +5,7 @@
 
 use crate::action::{self, Action, Control, Side, Stick, Target};
 use crate::layout::{self, Layout, Place, Situation};
+use crate::native::Native;
 
 /// A layer of keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -275,6 +276,16 @@ pub fn actions(layer: Layer, layout: Layout, view: ViewButton) -> Vec<Action> {
     }
     if matches!(layer, Layer::Driving | Layer::Aircraft) {
         actions.push(action("free_look", Target::FreeLook));
+    }
+    if layer == Layer::OnFoot {
+        actions.push(action("next_weapon", Target::Native(Native::NextWeapon)));
+        actions.push(action(
+            "previous_weapon",
+            Target::Native(Native::PreviousWeapon),
+        ));
+    }
+    if layer == Layer::Driving {
+        actions.push(action("vehicle_aim", Target::Native(Native::VehicleAim)));
     }
     if layer == Layer::Unknown {
         actions.push(action("back", Target::Press(Control::B, Side::Both)));

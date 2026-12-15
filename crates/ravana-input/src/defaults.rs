@@ -34,7 +34,7 @@ pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
 /// triggers halfway, for the game's trigger puzzles and a gentle throttle;
 /// while one is held, 7 and 8 ease the left trigger off and on, 9 and 0
 /// the right. While Mouse4 or Right Alt is held the mouse points the right
-/// stick.
+/// stick. The wheel switches weapons, through the game's keyboard device.
 const ON_FOOT: &[(&str, &[&str])] = &[
     ("move_forward", &["W"]),
     ("move_back", &["S"]),
@@ -76,6 +76,8 @@ const ON_FOOT: &[(&str, &[&str])] = &[
     ("squeeze_lt_more", &["8"]),
     ("squeeze_rt_less", &["9"]),
     ("squeeze_rt_more", &["0"]),
+    ("next_weapon", &["WheelDown"]),
+    ("previous_weapon", &["WheelUp"]),
 ];
 
 /// Aiming, as the game says: G throws, the wheel zooms the scope, X or
@@ -108,7 +110,9 @@ fn shoulder_key() -> bool {
     *ON.get_or_init(|| std::env::var_os("RAVANA_SHOULDER_KEY").is_none_or(|value| value != "0"))
 }
 
-/// Driving a car, boat or motorbike.
+/// Driving a car, boat or motorbike; the right button aims from it,
+/// through the game's keyboard device, without the brake or the weapon
+/// wheel.
 const DRIVING: &[(&str, &[&str])] = &[
     ("accelerate", &["W"]),
     ("brake", &["S"]),
@@ -127,6 +131,7 @@ const DRIVING: &[(&str, &[&str])] = &[
     ("ilo", &["Up"]),
     ("hud_navigate", &["Down"]),
     ("free_look", &["Mouse4", "RAlt"]),
+    ("vehicle_aim", &["Mouse2"]),
 ];
 
 /// Riding a bicycle; what it shares with driving is inherited.

@@ -494,7 +494,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 | Enter a vehicle, interact | <kbd>F</kbd> or <kbd>E</kbd> | Handbrake · get out | <kbd>Space</kbd> · <kbd>F</kbd> |
 | Take cover · melee | <kbd>Q</kbd> · <kbd>R</kbd> | Horn · headlights | <kbd>N</kbd> or <kbd>E</kbd> · <kbd>H</kbd> (hold <kbd>X</kbd> to duck) |
 | Fire · aim | Left mouse · right mouse | Vehicle menu (hold) | <kbd>Q</kbd> |
-| Holster (tap) · weapon wheel (hold) | <kbd>Tab</kbd> | Fire from the vehicle | Left mouse |
+| Holster (tap) · weapon wheel (hold) | <kbd>Tab</kbd> | Fire · aim from the vehicle | Left mouse · right mouse |
 | Look behind · camera view | <kbd>C</kbd> · <kbd>V</kbd> | Indicators | <kbd>←</kbd> <kbd>→</kbd> |
 | Phone · radar · detonate | Middle mouse or <kbd>↑</kbd> · <kbd>Z</kbd> · <kbd>G</kbd> | **Riding a bicycle** |  |
 | Character wheel (hold) | <kbd>Left Alt</kbd> | Pedal · rear brake · front brake | <kbd>W</kbd> · <kbd>S</kbd> · <kbd>Q</kbd> |
@@ -504,6 +504,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 | Look around (for stick prompts) | <kbd>I</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> |  |  |
 | Special ability (both sticks) | <kbd>Caps Lock</kbd> |  |  |
 | Walk (hold) | <kbd>B</kbd> |  |  |
+| Next · previous weapon | Wheel down · wheel up |  |  |
 
 | Flying | | Menus | |
 |---|---|---|---|
@@ -514,6 +515,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 |  |  | Scroll | The wheel (sideways with <kbd>Shift</kbd>) · <kbd>I</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> |
 
 - While you aim (right mouse held or latched, or the aim trigger pulled halfway), <kbd>G</kbd> throws at once, the mouse wheel zooms a scope and <kbd>X</kbd> switches the shoulder.
+- On foot the mouse wheel switches weapons. At the wheel of a car or a boat the right button aims out of it, without braking or opening the weapon wheel. Both reach the game through its own keyboard device. `RAVANA_WHEEL_WEAPONS=0` and `RAVANA_VEHICLE_AIM=0` turn them off.
 - A key held holds its button for as long as you hold it, as the controller's does, so a prompt that asks you to hold a key works with the key it shows, such as <kbd>Q</kbd> to scan a vehicle with the phone camera. `RAVANA_TAP_KEYS_HOLD=0` makes a key that only taps a button tap it however long it is held, as before.
 - <kbd>U</kbd> and <kbd>O</kbd> pull the left and right triggers halfway while held, for the game's trigger puzzles and a gentle throttle. While one is held, <kbd>7</kbd> and <kbd>8</kbd> ease the left trigger off and on, and <kbd>9</kbd> and <kbd>0</kbd> the right; each press starts again at half. Their actions are `squeeze_lt`, `squeeze_rt`, `squeeze_lt_less`, `squeeze_lt_more`, `squeeze_rt_less` and `squeeze_rt_more`.
 - When a puzzle reads both triggers at once, as a drill does, the mouse buttons raise each trigger gradually while held and lower it once let go, so you can hold it partway.

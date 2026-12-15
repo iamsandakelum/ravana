@@ -373,6 +373,7 @@ impl Input {
         let mut keys = self
             .mapper
             .step(&events, context, table, now, crate::gameinput::delivery());
+        crate::native::publish(self.mapper.natives());
         let felt = if takes { reports.motion } else { (0, 0) };
         let asked = self.schedule.motion(elapsed);
         let motion = (felt.0 + asked.0, felt.1 + asked.1);
