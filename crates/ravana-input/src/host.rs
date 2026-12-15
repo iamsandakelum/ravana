@@ -704,7 +704,9 @@ impl Input {
             (
                 signals.map(|signals| {
                     let context = context::aimed(context::derive(&signals, false, false), aiming);
-                    context::parachuting(context::fought(context, fighting), parachuting)
+                    let context =
+                        context::parachuting(context::fought(context, fighting), parachuting);
+                    context::afoot(context, crate::afoot::forced())
                 }),
                 signals,
             )
@@ -716,6 +718,11 @@ impl Input {
             (Some(unknown), None)
         };
         self.unarmed = signals.and_then(|signals| signals.unarmed);
+        if signals.is_some_and(|signals| signals.player && signals.seat == Seat::None)
+            && crate::afoot::left()
+        {
+            tracing::info!(target: "input", "the player left the vehicle; the next seat has its own keys");
+        }
         self.boat.aboard =
             signals.is_some_and(|signals| signals.seat == Seat::Driver(Vehicle::Boat));
         if open {
