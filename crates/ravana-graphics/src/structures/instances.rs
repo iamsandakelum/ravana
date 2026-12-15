@@ -11,7 +11,14 @@
 //! named, written in turn over the 4,096 places of a sample, which the
 //! structures' report sorts and the frame's budget builds first (`budget`),
 //! and counted apart where its own mask was 0 already, as no ray of the
-//! title's meets it then. One
+//! title's meets it then. With `RAVANA_RT_STAND_IN`, on unless 0, one that
+//! named a bottom level, by an address not 0, is given the stand-in in
+//! place of no structure, a bottom level of Ravana's own of one small
+//! triangle built once, counted: its mask of 0 hides it from every ray,
+//! but it stays in its top level, where DXR leaves an instance of no
+//! structure at a build out of every update of that top level until the
+//! next whole build, so an update once its bottom level is built takes it.
+//! One
 //! naming a bottom level whose range's slot among the stamps does not hold
 //! the stamp the book gave it names none too, as the card has not built
 //! that structure yet in its order, and is counted apart, named before
@@ -29,13 +36,25 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12RootSignature,
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0, D3D12_ELEMENTS_LAYOUT_ARRAY,
+    D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL, D3D12_RAYTRACING_GEOMETRY_DESC,
+    D3D12_RAYTRACING_GEOMETRY_DESC_0, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+    D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList4, ID3D12PipelineState,
+    ID3D12RootSignature,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN};
+use windows::core::Interface;
 
 use super::Structure;
 use super::positions::{self, Piece};
-use super::slabs::Range;
+use super::slabs::{self, Range};
 use crate::host::Host;
 use crate::memory::factory::{self, Buffer, Kind};
 
@@ -60,6 +79,46 @@ const SAMPLE: usize = 16;
 /// Where the tally's count of instances naming no host structure whose
 /// own mask was 0 lies, past the sample.
 const MASKED: usize = SAMPLE + 8 * PLACES as usize;
+
+/// Where the tally's count of instances given the stand-in lies, beside
+/// [`MASKED`].
+const STOOD: usize = MASKED + 4;
+
+/// Whether an instance that named a bottom level the pass finds none for
+/// is given the stand-in, so it stays in its top level for the updates:
+/// `RAVANA_RT_STAND_IN`, on unless 0.
+static STAND_IN: Flag = Flag::new("RAVANA_RT_STAND_IN", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's word, for its own thread alone, on the stand-in: none as
+    /// the switch says.
+    static STAND_IN_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Has the calling test's passes give the stand-in, or not, whatever
+/// `RAVANA_RT_STAND_IN` says; none goes back to it.
+#[cfg(test)]
+pub(super) fn force_stand_in(on: Option<bool>) {
+    STAND_IN_FORCED.set(on);
+}
+
+/// Whether instances naming none are given the stand-in:
+/// `RAVANA_RT_STAND_IN`, or a test's word.
+fn stands_in() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = STAND_IN_FORCED.get() {
+        return forced;
+    }
+    STAND_IN.on()
+}
+
+/// The stand-in, once built: its range; none where it could not be.
+static STOOD_IN: OnceLock<Option<Arc<Range>>> = OnceLock::new();
+
+/// The corners of the stand-in's one triangle, a thousandth of a unit
+/// across at the origin.
+const CORNERS: [f32; 9] = [0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.001, 0.0];
 
 /// The bytes of a table's head: its count of entries, then three dwords
 /// left 0.
@@ -421,8 +480,9 @@ pub(super) struct Making {
 
 /// Records on `list` of `host` the passes `making`, which read `table`,
 /// marking the bottom levels they find with the frame now where the slots
-/// can be had; one of no instances only writes its array's count, and one
-/// of no instances and no array is passed over.
+/// can be had, and giving those naming none the stand-in with
+/// `RAVANA_RT_STAND_IN`; one of no instances only writes its array's count,
+/// and one of no instances and no array is passed over.
 pub(super) fn record(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
@@ -440,6 +500,9 @@ pub(super) fn record(
     let frame = slots.map_or(0, |_| super::stamps::mark_now());
     let slots = slots.unwrap_or(pass.tally.gpu);
     unsafe { list.SetComputeRootUnorderedAccessView(6, slots) };
+    let stood = if stands_in() { stand_in(host) } else { 0 };
+    let [stood_low, stood_high] =
+        [stood & u64::from(u32::MAX), stood >> 32].map(|half| u32::try_from(half).unwrap_or(0));
     for one in making {
         let (source, into) = if one.count == 0 {
             let Some(array) = one.array else {
@@ -456,8 +519,10 @@ pub(super) fn record(
             u32::try_from(source & 15).unwrap_or(0),
             u32::from(one.array.is_some()),
             frame,
+            stood_low,
+            stood_high,
         ];
-        unsafe { list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0) };
+        unsafe { list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0) };
         unsafe { list.SetComputeRootShaderResourceView(1, source & !15) };
         unsafe { list.SetComputeRootUnorderedAccessView(3, into) };
         unsafe { list.SetComputeRootUnorderedAccessView(4, one.array.unwrap_or(into)) };
@@ -503,6 +568,101 @@ pub(super) fn masked() -> u32 {
 /// wrapping past `u32::MAX`.
 pub(super) fn unbuilt() -> u32 {
     tally_word(2)
+}
+
+/// The instances naming none that named a bottom level and were given the
+/// stand-in, that the passes counted since the start, wrapping past
+/// `u32::MAX`.
+pub(super) fn stood_in() -> u32 {
+    tally_word(STOOD / 4)
+}
+
+/// The card address of the stand-in on `host`, built the first time; 0
+/// where it cannot be, said once.
+pub(super) fn stand_in(host: &Host) -> u64 {
+    STOOD_IN
+        .get_or_init(|| {
+            let made = build_stand_in(host);
+            if made.is_none() {
+                tracing::warn!(target: "d3d12", "the stand-in bottom level could not be built: instances naming none name no structure, and updates of their top levels leave them out");
+            }
+            made
+        })
+        .as_ref()
+        .map_or(0, |range| range.gpu())
+}
+
+/// A bottom level of the one triangle of [`CORNERS`] built on `host` on a
+/// list of its own and waited for; none where the card answers no DXR 1.1
+/// or refuses it.
+fn build_stand_in(host: &Host) -> Option<Arc<Range>> {
+    let device = crate::rays::dxr_1_1()?;
+    let corners = factory::upload(host, 256)?;
+    let bytes: Vec<u8> = CORNERS
+        .iter()
+        .flat_map(|corner| corner.to_le_bytes())
+        .collect();
+    super::write(&corners, 0, &bytes);
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: 0,
+                VertexCount: 3,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: corners.gpu,
+                    StrideInBytes: 12,
+                },
+            },
+        },
+    };
+    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(0),
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            pGeometryDescs: &raw const geometry,
+        },
+    };
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    unsafe {
+        device.GetRaytracingAccelerationStructurePrebuildInfo(&raw const inputs, &raw mut info);
+    };
+    let size = info
+        .ResultDataMaxSizeInBytes
+        .max(1)
+        .div_ceil(slabs::ALIGNMENT)
+        * slabs::ALIGNMENT;
+    let range = slabs::take(host, size)?;
+    let scratch = slabs::scratch(host, info.ScratchDataSizeInBytes.max(slabs::ALIGNMENT))?;
+    let mut list = crate::list::host::HostList::fresh(host).ok()?;
+    let built = list
+        .list()
+        .cast::<ID3D12GraphicsCommandList4>()
+        .ok()
+        .map(|list4| {
+            let description = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: range.gpu(),
+                Inputs: inputs,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch.gpu,
+            };
+            unsafe { list4.BuildRaytracingAccelerationStructure(&raw const description, None) };
+            let wait = [crate::list::barrier::every_access()];
+            unsafe { list4.ResourceBarrier(&wait) };
+        });
+    let ran =
+        built.is_some() && list.close().is_ok() && host.run_now(&[list.command_list()]).is_ok();
+    list.recycle();
+    slabs::scratch_back(scratch);
+    factory::give_back(corners);
+    ran.then_some(range)
 }
 
 /// The instances whose transform held a word not finite or past 1e10,

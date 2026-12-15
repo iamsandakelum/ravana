@@ -24,7 +24,12 @@
 // Found but not built yet, it names no
 // structure either, its mask 0, counted in dword 2. One whose transform
 // holds a word not finite or past 1e10 names none, its transform zeros,
-// counted in dword 3. Found, built or not, and FRAME not 0, the mark of
+// counted in dword 3. Of these, one whose title named a bottom level, an
+// address not 0, names STAND_IN where that is not 0: a bottom level of
+// Ravana's own its mask 0 hides from every ray, so the instance stays in
+// the top level, which an update keeps, where one naming no structure is
+// left out of every update until the next whole build; the dword at
+// STOOD_AT counts them. Found, built or not, and FRAME not 0, the mark of
 // its slot, past the SLOTS stamps of u3, takes FRAME: the frame a top level
 // last named it. Of the flags only the host's four stay. The instance
 // goes to u0, 64 bytes each; when ARRAYED, the array at u1 takes the count
@@ -35,7 +40,7 @@
 // lie outside its buffer sits in a branch of its own, its place clamped:
 // the views here are bare addresses the card does not bound.
 
-#define SIGNATURE "RootConstants(num32BitConstants = 5, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+#define SIGNATURE "RootConstants(num32BitConstants = 7, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
 
 cbuffer Asked : register(b0)
 {
@@ -44,6 +49,7 @@ cbuffer Asked : register(b0)
     uint SOURCE_BIAS;
     uint ARRAYED;
     uint FRAME;
+    uint2 STAND_IN;
 };
 
 ByteAddressBuffer written : register(t0);
@@ -56,6 +62,7 @@ RWByteAddressBuffer stamps : register(u3);
 static const uint NONE = 0xFFFFFFFFu;
 static const uint PLACES = 4096u;
 static const uint MASKED_AT = 16u + 8u * PLACES;
+static const uint STOOD_AT = MASKED_AT + 4u;
 static const uint NAMES = 16u;
 static const uint SLOTS = 262144u;
 static const uint FAR = 0x501502F9u;
@@ -64,6 +71,7 @@ groupshared uint missed;
 groupshared uint masked;
 groupshared uint unbuilt;
 groupshared uint unbounded;
+groupshared uint stood;
 groupshared uint first_place;
 
 uint offsets_at()
@@ -146,6 +154,7 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
         masked = 0u;
         unbuilt = 0u;
         unbounded = 0u;
+        stood = 0u;
     }
     if (id.x == 0u && ARRAYED != 0u)
     {
@@ -192,9 +201,14 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
         else
         {
             bool hidden = (rest.x >> 24) == 0u;
+            bool standing = any(name != 0u) && any(STAND_IN != 0u);
             rest.x &= 0x00FFFFFFu;
-            rest.zw = uint2(0u, 0u);
+            rest.zw = standing ? STAND_IN : uint2(0u, 0u);
             uint others;
+            if (standing)
+            {
+                InterlockedAdd(stood, 1u, others);
+            }
             if (wild)
             {
                 InterlockedAdd(unbounded, 1u, others);
@@ -250,6 +264,11 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
     {
         uint before;
         tally.InterlockedAdd(12u, unbounded, before);
+    }
+    if (lane.x == 0u && stood != 0u)
+    {
+        uint before;
+        tally.InterlockedAdd(STOOD_AT, stood, before);
     }
     GroupMemoryBarrierWithGroupSync();
     if (mine != NONE)

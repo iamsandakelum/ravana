@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC, D3D12_RAYTRACING_GEOMETRY_DESC,
     D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-    ID3D12RootSignature,
+    ID3D12PipelineState, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
@@ -3212,6 +3212,115 @@ fn a_dispatch_traces_the_top_level_built_before_it_on_the_card() {
         assert!((distance - met).abs() < 1e-3, "{distance} {met}");
     }
     assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// A ray traced through the top level at title address `top` on `host`,
+/// refit from itself first, in the same list, with its one instance of the
+/// bottom level at `bottom`, by the program of `root` and `pipeline`: how
+/// far it went to the triangle it met, -1 for none; and the top levels
+/// updated meanwhile.
+fn traced_after_a_refit(
+    host: &crate::host::Host,
+    (root, pipeline): (&ID3D12RootSignature, &ID3D12PipelineState),
+    (top, bottom): (u64, u64),
+) -> (f32, u64) {
+    let refit = job(
+        top,
+        ALLOW_UPDATE | UPDATE,
+        top,
+        Inputs::Top(Instances {
+            at: 0,
+            count: 1,
+            read: vec![instance(bottom)],
+        }),
+    );
+    let before = COUNTS[TOP_UPDATES].load(Ordering::Relaxed);
+    let mut tracing = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut tracing, &[refit], false);
+    let updated = COUNTS[TOP_UPDATES].load(Ordering::Relaxed) - before;
+    let bound = super::top::bound_on(host, &mut tracing, Some(top)).unwrap();
+    let hit = make(host, Kind::Shared, 256).unwrap();
+    let newest = tracing.newest().cloned().unwrap();
+    unsafe { newest.SetComputeRootSignature(root) };
+    unsafe { newest.SetPipelineState(pipeline) };
+    unsafe { newest.SetComputeRootShaderResourceView(0, bound) };
+    unsafe { newest.SetComputeRootUnorderedAccessView(1, hit.gpu) };
+    unsafe { newest.Dispatch(1, 1, 1) };
+    run_in_line(host, vec![tracing]);
+    let distance = unsafe { std::ptr::with_exposed_provenance::<f32>(hit.cpu).read_volatile() };
+    (distance, updated)
+}
+
+/// On the card, through the submission line: a top level built for
+/// updates whose one instance names a bottom level the game has not built
+/// yet, so the pass finds none for it; the bottom level built after; then,
+/// in one list, the top level refit from itself, its instance naming that
+/// bottom level now, and a ray traced through it. With the stand-in the
+/// instance stood in the top level from its build, so the refit takes its
+/// bottom level and the ray meets the triangle one unit along. With
+/// `RAVANA_RT_STAND_IN=0` the instance named no structure at the build,
+/// which DXR leaves out of every refit until a build whole, and the ray
+/// meets nothing. The refit is an update both times. Without the PC's
+/// shader compiler it checks nothing.
+#[test]
+fn an_instance_named_before_its_bottom_level_stands_for_the_refit_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let Some(code) = crate::pipeline::host_build::card_tests::compiled(TRACE, "cs_6_5") else {
+        return;
+    };
+    let root: ID3D12RootSignature = unsafe { host.device().CreateRootSignature(0, &code) }.unwrap();
+    let pipeline = super::positions::pipeline(host.device(), &root, &code).unwrap();
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let met = |base: u64, stand_in: bool| {
+        super::instances::force_stand_in(Some(stand_in));
+        let (bottom, top) = (base, base + 0x10_0000);
+        let stood = super::instances::stood_in();
+        let built = job(
+            top,
+            ALLOW_UPDATE,
+            0,
+            Inputs::Top(Instances {
+                at: 0,
+                count: 1,
+                read: vec![instance(bottom)],
+            }),
+        );
+        let mut first = HostList::fresh(host).unwrap();
+        record_jobs(host, &mut first, &[built], false);
+        run_in_line(host, vec![first]);
+        let given = super::instances::stood_in().wrapping_sub(stood);
+        let mut second = HostList::fresh(host).unwrap();
+        let triangles = Inputs::Bottom(vec![triangle(&vertices, &indices)]);
+        record_jobs(host, &mut second, &[job(bottom, 0, 0, triangles)], false);
+        brought_up(
+            host,
+            vertices.as_ptr().expose_provenance(),
+            size_of_val(&vertices),
+        );
+        brought_up(
+            host,
+            indices.as_ptr().expose_provenance(),
+            size_of_val(&indices),
+        );
+        run_in_line(host, vec![second]);
+        let (distance, updated) = traced_after_a_refit(host, (&root, &pipeline), (top, bottom));
+        super::instances::force_stand_in(None);
+        ((distance * 4.0).round() / 4.0, updated, given)
+    };
+    assert_eq!(met(0x7DB0_0000_0000, true), (1.0, 1, 1));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+    let old = met(0x7DB0_1000_0000, false);
+    let told = crate::removal::layer_messages(host.device());
+    assert_eq!(old, (-1.0, 1, 0), "the debug layer: {told:?}");
 }
 
 /// On the card, the card past its memory target and host structures' own

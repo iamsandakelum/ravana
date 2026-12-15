@@ -2,20 +2,20 @@
 //! read oldest first and only those not written over; and on the card an
 //! instance naming a bottom level the table holds is given its card
 //! address and its array entry the copy's place, its mask kept, one naming
-//! none is given no structure, a mask of 0 and no copy and is counted with
-//! its address in the sample, one naming a bottom level whose slot holds
-//! another stamp than the table's none too, counted as named before built,
-//! of the flags only the host's four stay, and the array holds the count
-//! and each instance's transform, the debug layer, when it is on, saying
-//! nothing.
+//! none is given the stand-in where it named a bottom level, else no
+//! structure, a mask of 0 and no copy, and is counted with its address in
+//! the sample, one naming a bottom level whose slot holds another stamp
+//! than the table's none too, counted as named before built, of the flags
+//! only the host's four stay, and the array holds the count and each
+//! instance's transform, the debug layer, when it is on, saying nothing.
 
 use std::sync::{Arc, PoisonError};
 
 use super::super::positions::NONE;
 use super::super::stamps;
 use super::{
-    MASKED, Making, PLACES, SAMPLE, SOURCE, Standing, fresh_places, masked, missed, record,
-    sampled, table, tally_bytes, unbounded, unbuilt,
+    MASKED, Making, PLACES, SAMPLE, SOURCE, STOOD, Standing, fresh_places, masked, missed, record,
+    sampled, stand_in, stood_in, table, tally_bytes, unbounded, unbuilt,
 };
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Kind, make};
@@ -34,15 +34,26 @@ fn slots_are_read_within_the_stamps() {
     assert!(SOURCE.contains(&format!("SLOTS = {}u;", stamps::SLOTS)));
 }
 
-/// The count of instances naming none whose own mask was 0 lies where the
-/// pass adds it, past the sample's places, within the tally.
+/// The count of instances naming none whose own mask was 0, and the count
+/// of those given the stand-in beside it, lie where the pass adds them,
+/// past the sample's places, within the tally.
 #[test]
 fn the_masked_count_lies_past_the_sample() {
     assert!(SOURCE.contains(&format!("PLACES = {PLACES}u;")));
     assert!(SOURCE.contains("MASKED_AT = 16u + 8u * PLACES;"));
+    assert!(SOURCE.contains("STOOD_AT = MASKED_AT + 4u;"));
     assert_eq!(SAMPLE, 16);
     assert_eq!(MASKED, 16 + 8 * usize::try_from(PLACES).unwrap());
-    assert!(u64::try_from(MASKED + 4).unwrap() <= tally_bytes());
+    assert_eq!(STOOD, MASKED + 4);
+    assert!(u64::try_from(STOOD + 4).unwrap() <= tally_bytes());
+}
+
+/// The words the pass gives an instance that named a bottom level it finds
+/// none for, on `host`: the stand-in's card address, or none where it
+/// cannot be built.
+fn stood_words(host: &crate::host::Host) -> [u32; 2] {
+    let stood = stand_in(host);
+    [stood & u64::from(u32::MAX), stood >> 32].map(|half| u32::try_from(half).unwrap())
 }
 
 /// The places written since a count of them are read oldest first, and of
@@ -89,10 +100,11 @@ fn titled(named: &[(u64, u8, u8)]) -> Vec<[u8; 64]> {
 /// On the card: of five instances, the one naming a bottom level with no
 /// copy and the one naming a bottom level with a copy whose slot holds the
 /// stamp the table expects, written by the stamps' pass before, take their
-/// host structures; the two naming neither none, each counted with its
-/// address sampled, the one whose own mask was 0 counted apart too; the
-/// one naming a bottom level whose slot holds another stamp none, counted
-/// as named before built; masks, flags and transforms as the module says.
+/// host structures; the two naming neither the stand-in, each counted with
+/// its address sampled, the one whose own mask was 0 counted apart too;
+/// the one naming a bottom level whose slot holds another stamp the
+/// stand-in too, counted as named before built; the three counted as given
+/// the stand-in; masks, flags and transforms as the module says.
 #[test]
 fn instances_are_made_on_the_card() {
     let _turn = crate::tests::host::CARD
@@ -140,7 +152,7 @@ fn instances_are_made_on_the_card() {
         make(host, Kind::Shared, 512).unwrap(),
     );
     let (counted, turns) = missed();
-    let (early, hidden) = (unbuilt(), masked());
+    let (early, hidden, stood) = (unbuilt(), masked(), stood_in());
     let mut list = HostList::fresh(host).unwrap();
     let making = Making {
         source: source.gpu,
@@ -161,12 +173,13 @@ fn instances_are_made_on_the_card() {
     assert_eq!(stamps::read(stamped.place()), stamp);
     let instances = words(made.cpu, 320);
     let transform: Vec<u32> = (1..=12).collect();
+    let none = stood_words(host);
     for (place, (name, mask, flags)) in [
-        (0xBBBB_0000_u32, 0xFF_u32, 0x0F_u32),
-        (0, 0, 0x05),
-        (0xAAAA_0000, 0xFF, 0x03),
-        (0, 0, 0x01),
-        (0, 0, 0x00),
+        ([0xBBBB_0000_u32, 0], 0xFF_u32, 0x0F_u32),
+        (none, 0, 0x05),
+        ([0xAAAA_0000, 0], 0xFF, 0x03),
+        (none, 0, 0x01),
+        (none, 0, 0x00),
     ]
     .into_iter()
     .enumerate()
@@ -175,7 +188,7 @@ fn instances_are_made_on_the_card() {
         assert_eq!(instance[..12], transform);
         assert_eq!(instance[12], mask << 24 | 7, "instance {place}");
         assert_eq!(instance[13] >> 24, flags, "instance {place}");
-        assert_eq!(instance[14..], [name, 0], "instance {place}");
+        assert_eq!(instance[14..], name, "instance {place}");
     }
     let entries = words(array.cpu, 264);
     assert_eq!(entries[0], 5);
@@ -190,12 +203,14 @@ fn instances_are_made_on_the_card() {
     assert_eq!(named_none, [0x1234, 0x5678]);
     assert_eq!(masked().wrapping_sub(hidden), 1);
     assert_eq!(unbuilt().wrapping_sub(early), 1);
+    let given = if none == [0, 0] { 0 } else { 3 };
+    assert_eq!(stood_in().wrapping_sub(stood), given);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
 /// On the card: of two instances naming the same bottom level, the one
-/// whose transform holds an infinity names none, its mask 0 and its
-/// transform zeros in the instance and in the array, and is counted as
+/// whose transform holds an infinity names the stand-in, its mask 0 and
+/// its transform zeros in the instance and in the array, and is counted as
 /// unbounded, not as naming none; the other takes its host structure.
 #[test]
 fn instances_with_unbounded_transforms_name_none_on_the_card() {
@@ -249,7 +264,10 @@ fn instances_with_unbounded_transforms_name_none_on_the_card() {
     assert_eq!(instances[..12], transform);
     assert_eq!(instances[12..16], [0xFF00_0007, 0, 0xAAAA_0000, 0]);
     assert_eq!(instances[16..28], [0; 12]);
-    assert_eq!((instances[28], instances[30..32].to_vec()), (7, vec![0, 0]));
+    assert_eq!(
+        (instances[28], instances[30..32].to_vec()),
+        (7, stood_words(host).to_vec())
+    );
     let entries = words(array.cpu, 108);
     assert_eq!(
         (entries[0], entries[1], &entries[2..14]),
