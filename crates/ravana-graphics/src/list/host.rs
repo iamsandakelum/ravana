@@ -1953,10 +1953,9 @@ impl HostList {
     /// where what shaders write stays; in a read-back object, kept for the
     /// copy behind its submission.
     pub fn declare_written(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
-        self.fills
-            .own
-            .written
-            .add(address, address.saturating_add(length));
+        let end = address.saturating_add(length);
+        self.fills.own.written.add(address, end);
+        self.fills.own.pieces.written(address, end);
         if copy.is_fed() {
             if let Some(span) = memory::readbacks::declared(copy, address, length) {
                 self.read_back.push(span);
@@ -2381,9 +2380,14 @@ impl HostList {
     /// The card address of a copy on 256 bytes, in the list's scratch, of
     /// `length` bytes of title memory at `from`, filled at submission
     /// after the steps asked before it, spec 03's scratch fills: the same
-    /// bytes are filled once until the list next writes title memory. None
-    /// when no scratch can be had.
+    /// bytes are filled once until the list next writes title memory. Where
+    /// a write of the list's own meets them, a copy the card makes at this
+    /// place instead, as `fill_after_write` says. None when no scratch can
+    /// be had.
     pub fn fill(&mut self, host: &Host, from: u64, length: u64) -> Option<u64> {
+        if let Some(gpu) = self.fill_after_write(host, from, length, length) {
+            return Some(gpu);
+        }
         let gpu = self.fill_piece(host, from, length)?;
         if let Some(&into) = self.fills.into.get(&gpu) {
             self.fills.plain.insert(into);
@@ -2395,25 +2399,96 @@ impl HostList {
     /// [`HostList::fill`] for the table slot at processor handle `slot`,
     /// whose constant view reads `size` bytes of it, of which the title's
     /// view reads `read`: noted, so that the fill may be done on the card
-    /// and the slot pointed there.
+    /// and the slot pointed there. A copy the card makes at this place
+    /// where a write of the list's own meets what the title's view reads.
     pub fn fill_for_slot(
         &mut self,
         host: &Host,
         (from, length): (u64, u64),
         (slot, size, read): (usize, u32, u32),
     ) -> Option<u64> {
+        let reads = u64::from(read).min(length);
+        if let Some(gpu) = self.fill_after_write(host, from, length, reads) {
+            return Some(gpu);
+        }
         let gpu = self.fill_piece(host, from, length)?;
         if let Some(&into) = self.fills.into.get(&gpu) {
             self.fills.own.filled((from, length), into, self.reading);
             self.fills.slots.entry(into).or_default().push((slot, size));
-            let read = u64::from(read).min(length);
             self.fills
                 .read
                 .entry(into)
-                .and_modify(|most| *most = (*most).max(read))
-                .or_insert(read);
+                .and_modify(|most| *most = (*most).max(reads))
+                .or_insert(reads);
         }
         Some(gpu)
+    }
+
+    /// The card address of a copy on 256 bytes of `length` bytes of title
+    /// memory at `from`, of which what reads it reads `read`, made by the
+    /// card at this place, with `RAVANA_FILLS_AFTER_WRITES`, where a write
+    /// of the list's own recorded before meets those `read` bytes: out of
+    /// the buffer shaders bind of the copy the write went through, as
+    /// [`HostList::written_through`] finds it, those bytes asked to be
+    /// brought up to date at submission, so the piece holds what the
+    /// console's card reads there at this place; the piece made for the
+    /// same bytes since the list last wrote them where there is one. None,
+    /// the fill left to the submission as before, where no write of its
+    /// own meets them, no one copy holds them or no card memory can be
+    /// had.
+    fn fill_after_write(&mut self, host: &Host, from: u64, length: u64, read: u64) -> Option<u64> {
+        let end = from.checked_add(read)?;
+        if read == 0 || !super::fills_after::on() || !self.fills.own.written.meets(from, end) {
+            return None;
+        }
+        if let Some(gpu) = self.fills.own.pieces.taken(from, length) {
+            return Some(gpu);
+        }
+        let copy = self.written_through(host, from, end)?;
+        let (start, bytes) = copy.range();
+        let copied = length.min(start.saturating_add(bytes).saturating_sub(from));
+        self.refresh(&copy, from, copied);
+        let list = counted(&self.list, &self.uses);
+        let gpu = self.fills.own.pieces.copy(
+            host,
+            list,
+            (copy.shader_buffer(), from - start),
+            (from, length, copied),
+        )?;
+        self.worked = true;
+        super::fills_after::taken_on_card();
+        Some(gpu)
+    }
+
+    /// The copy of title memory a fill of `[from, to)` after a write of the
+    /// list's own is copied out of on `host`, where it holds all those
+    /// bytes: the one its shaders' writes declared over them went through,
+    /// where they all went through one; where none did, as those into the
+    /// fed heap or left on the card are not declared so, the one its binds
+    /// find for them. None where declared writes over them went through
+    /// another copy or through two.
+    fn written_through(
+        &mut self,
+        host: &Host,
+        from: u64,
+        to: u64,
+    ) -> Option<Arc<memory::copy::Copy>> {
+        let holds = |copy: &memory::copy::Copy| {
+            let (start, bytes) = copy.range();
+            start <= from && to <= start.saturating_add(bytes)
+        };
+        let mut through = self.declared.iter().filter(|(copy, low, high)| {
+            let start = copy.range().0;
+            start + low < to && from < start + high
+        });
+        let Some((first, _, _)) = through.next() else {
+            return self
+                .found
+                .find(host, from, to - from)
+                .filter(|copy| holds(copy));
+        };
+        let one = through.all(|(copy, _, _)| Arc::ptr_eq(copy, first));
+        (one && holds(first)).then(|| Arc::clone(first))
     }
 
     /// The bytes of the piece at processor address `into`, `length` long,
@@ -2496,6 +2571,7 @@ impl HostList {
         self.refreshing.clear();
         self.declaring.clear();
         self.scratch.forget_fills();
+        self.fills.own.pieces.forget();
         self.steps.push(Step::Copy { to, from, length });
     }
 

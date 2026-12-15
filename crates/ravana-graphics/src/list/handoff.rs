@@ -749,8 +749,99 @@ impl Run {
         }
         let _turn = SUBMITTING.lock().unwrap_or_else(PoisonError::into_inner);
         INSIDE.with(|inside| inside.set(true));
-        self.run_in_turn(host, early, parts);
+        self.run_cut(host, early, parts);
         INSIDE.with(|inside| inside.set(false));
+    }
+
+    /// Runs the lists as [`Run::run_in_turn`] does, with
+    /// `RAVANA_FILLS_AFTER_WRITES` cut before each list whose fills read
+    /// bytes an earlier list of it is declared to write,
+    /// [`Run::first_reader`]: the lists before it run first as a run of
+    /// their own, with the round `early`, and the rest after them, cut
+    /// again where they hold such a list, each with a round asked as it
+    /// comes; so such a fill meets the lists writing its bytes as flights,
+    /// copied on the card behind them or taken once they have landed, as
+    /// the console's card reads what they wrote. The places of `order` in
+    /// `parts` begin parts of submissions prepared together, as there. A
+    /// submission prepared within another is never cut, as what it puts on
+    /// the queue may go out only with that one, so its second part would
+    /// wait for a first the card has not been given.
+    fn run_cut(self, host: &Host, early: Option<Ticket>, parts: &[usize]) {
+        let (mut run, mut early, mut parts) = (self, early, parts.to_vec());
+        while let Some(at) = run.first_reader() {
+            let ((head, head_parts), tail) = run.cut_at(at, &parts);
+            super::fills_after::cut();
+            head.run_in_turn(host, early, &head_parts);
+            early = crate::descriptor::aside::ask_early();
+            (run, parts) = tail;
+        }
+        run.run_in_turn(host, early, &parts);
+    }
+
+    /// With `RAVANA_FILLS_AFTER_WRITES`, the place in its order of the
+    /// first list whose fills read bytes an earlier list of it is declared
+    /// to write, which title memory holds only once that list has run and
+    /// landed: none when no list does, when no list but the last is
+    /// declared to write anything, or when a list is named twice, as its
+    /// places could not go apart.
+    fn first_reader(&self) -> Option<usize> {
+        if !super::fills_after::on() || self.order.len() < 2 {
+            return None;
+        }
+        let writes = self
+            .order
+            .iter()
+            .rev()
+            .skip(1)
+            .filter_map(|&index| self.sides.get(index))
+            .any(|side| !side.host.declared().is_empty());
+        let mut named = HashSet::with_capacity(self.order.len());
+        if !writes || !self.order.iter().all(|&index| named.insert(index)) {
+            return None;
+        }
+        super::fills_after::first_reader(self.order.iter().map(|&index| {
+            self.sides
+                .get(index)
+                .map_or_else(Default::default, |side| reads_and_writes(&side.host))
+        }))
+    }
+
+    /// It cut before place `at` of its order: the lists before that place,
+    /// then those from it, each with the places of `parts` that fall in
+    /// it, counted from its own start, where parts of submissions prepared
+    /// together begin. Each side goes with the part whose order names it,
+    /// no side being named in both.
+    fn cut_at(self, at: usize, parts: &[usize]) -> ((Self, Vec<usize>), (Self, Vec<usize>)) {
+        let at = at.min(self.order.len());
+        let mut first = vec![false; self.sides.len()];
+        for &index in self.order.iter().take(at) {
+            if let Some(named) = first.get_mut(index) {
+                *named = true;
+            }
+        }
+        let (mut head, mut tail) = (Self::default(), Self::default());
+        let mut placed = Vec::with_capacity(self.sides.len());
+        for (side, &before) in self.sides.into_iter().zip(&first) {
+            let into = if before { &mut head } else { &mut tail };
+            placed.push(into.sides.len());
+            into.sides.push(side);
+        }
+        let (before, after) = self.order.split_at(at);
+        head.order = before
+            .iter()
+            .filter_map(|&index| placed.get(index).copied())
+            .collect();
+        tail.order = after
+            .iter()
+            .filter_map(|&index| placed.get(index).copied())
+            .collect();
+        let head_parts = parts.iter().copied().filter(|&part| part < at).collect();
+        let tail_parts = parts
+            .iter()
+            .filter_map(|&part| part.checked_sub(at))
+            .filter(|&part| part > 0)
+            .collect();
+        ((head, head_parts), (tail, tail_parts))
     }
 
     /// Asks of each of its lists what the heap buffer passes begun at their
@@ -1887,6 +1978,22 @@ fn writes_place(list: &HostList, wait: &ValueWait) -> bool {
                 from.saturating_add(u64::try_from(write.bytes).unwrap_or(0)),
             ))
         })
+}
+
+/// The title memory the fills of `list` read, and the title memory its
+/// shaders are declared to write.
+fn reads_and_writes(list: &HostList) -> super::fills_after::ReadsAndWrites {
+    let fills = list
+        .steps()
+        .iter()
+        .filter_map(|step| match step {
+            Step::Fill { from, into, length } => {
+                Some((*from, from.saturating_add(list.fill_read(*into, *length))))
+            }
+            _ => None,
+        })
+        .collect();
+    (fills, written_by(list).collect())
 }
 
 /// The title memory the shaders of `list` are declared to write.
