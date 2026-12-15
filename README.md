@@ -1,6 +1,8 @@
 > [!IMPORTANT]
 > **The goal:** 30+ real, native frames per second on GPUs with 8 GB of VRAM, with no frame generation doing the heavy lifting. Every frame you see should be one the game actually rendered. Alongside that, Ravana aims for far leaner use of VRAM and RAM, so an 8 GB laptop GPU still has room to breathe, and it keeps improving from there. Ravana is the work of one person, built over many sleepless nights.
 >
+> **The console's picture by default.** Ravana gets its frame rate from doing the work efficiently, not from lower quality. If you prefer frames over texture detail, set `textures` to `larp mode` in the launch screen: it lowers textures by your GPU's memory, as other builds do.
+>
 > **Always build from a release's source code, from [Releases](https://github.com/iamsandakelum/ravana/releases).** Releases are versions that have been checked end to end. They carry the source code only, so you build `ravana.exe` yourself; [Building](#building) says how. The main branch is my workbench: experiments land there every day, some of them half-finished. I break things there on purpose, so they don't break on your PC. Better be safe.
 
 <div align="center">
@@ -294,12 +296,15 @@ Not done yet:
 
 ### Launch screen
 
-The launch screen shows your PC and game, and lists Ravana's settings with the value each comes to on your PC. Changes are saved as you make them.
+The launch screen shows your PC and game, and lists Ravana's settings with the value each comes to on your PC. Changes are saved as you make them. Until `textures` is set to `larp mode`, a box under the facts says how to trade texture detail for frames.
 
 ```text
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.7.0-beta3 · ready to play                                  1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Ravana keeps the console's picture and gets its frame rate from efficient work.             │
+│ Prefer frames? Set textures to larp mode, lowered by GPU memory as other builds do.         │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              performance                  │ upscaling              auto by default │
 │ » upscaling         < auto > · DLSS Performance    │ ● auto                                 │
@@ -593,6 +598,9 @@ motion_blur = "off"
 [graphics]
 upscaling = "dlss-balanced"
 ```
+
+> [!TIP]
+> Ravana keeps the console's picture by default and gets its frame rate from doing the work efficiently. If you prefer frames over texture detail, set `texture_detail = "larp mode"`: it lowers textures by your GPU's memory, as other builds do.
 
 | Key | Values | Default and notes |
 |---|---|---|

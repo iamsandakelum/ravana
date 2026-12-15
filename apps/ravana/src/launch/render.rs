@@ -6,7 +6,10 @@
 //! them; on the right the row chosen with every choice and what it comes to
 //! on this PC, then what Enter will do, step by step; what the row does in
 //! a band under the panes, each thing it says on a line of its own that
-//! fills the band's width before it wraps; the keys; the credits. The frame
+//! fills the band's width before it wraps; the keys; the credits. On the
+//! settings page, while the textures are not in `larp mode`, a box under
+//! the facts says in the accent that Ravana keeps the console's picture by
+//! default and how to trade texture detail for frames. The frame
 //! is as tall as its content and never padded: rows the console has to
 //! spare go to the facts first, then to what the row does and the line
 //! under it, then on the settings page to the newest saves; on a lower
@@ -20,6 +23,7 @@
 
 use std::time::SystemTime;
 
+use ravana_core::graphics::TextureDetail;
 use ravana_core::panel::{self, DIVIDER, Mark, Palette, Piece, Tone};
 use ravana_core::sheet::{self, Fact, Row, Sheet};
 use ravana_sys::clock::Local;
@@ -78,6 +82,38 @@ const CHOICES_LEAST: usize = 8;
 /// rules above and under the panes, the credits with their rule, and the
 /// bottom.
 const FRAME_LINES: usize = 7;
+
+/// The notice the settings page shows under its facts while the textures
+/// are not in `larp mode`, from its longest lines to its shortest: Ravana
+/// keeps the console's picture by default and gets its frame rate from
+/// doing the work efficiently, and a player who prefers frames over texture
+/// detail sets the textures to `larp mode`, which lowers them by the GPU's
+/// memory as other builds do.
+const NOTICES: [&[&str]; 6] = [
+    &[
+        "Ravana keeps the console's picture by default and gets its frame rate from doing the work efficiently.",
+        "If you prefer frames over texture detail, set textures to larp mode: it lowers them by your GPU's memory, as other builds do.",
+    ],
+    &[
+        "Ravana keeps the console's picture by default: its frame rate comes from doing the work efficiently.",
+        "Prefer frames over texture detail? Set textures to larp mode, lowered by GPU memory as other builds do.",
+    ],
+    &[
+        "Ravana keeps the console's picture and gets its frame rate from efficient work.",
+        "Prefer frames? Set textures to larp mode, lowered by GPU memory as other builds do.",
+    ],
+    &[
+        "Ravana keeps the console's picture by default.",
+        "Prefer frames? Set textures to larp mode,",
+        "lowered by GPU memory as other builds do.",
+    ],
+    &[
+        "Ravana keeps the console's picture.",
+        "For more frames, set textures",
+        "to larp mode, as other builds do.",
+    ],
+    &["Prefer frames?", "Set textures to larp mode."],
+];
 
 /// What the log page says when the logs folder holds no log of the game's
 /// starts.
@@ -395,7 +431,12 @@ fn page_left(screen: &Screen, columns: usize, inner: usize) -> usize {
 /// least where the list is shorter, a pane shown whole as all it has, and
 /// never taller than the room left; the list scrolls in them, and the row
 /// chosen's right pane, band and keys fit their fixed heights, cut where
-/// they are longer and padded where they are shorter.
+/// they are longer and padded where they are shorter. The notice, while the
+/// settings page shows one, goes in a box of its own under the facts: the
+/// band keeps what it has without it, the panes give it only the rows they
+/// gain from a console the box's rows taller, and the facts above it the
+/// rest, so on a console that much taller the frame is the one without it
+/// with the box added; where they cannot give it its rows, it is left out.
 fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
     let right = inner - left - DIVIDER;
     let view = View::of(screen, left, right);
@@ -412,56 +453,65 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
         every_row(&view.held, right, true),
         every_row(&view.held, right, false),
     ];
-    let panes_for = |about: bool, others: usize| {
+    let panes_for = |about: bool, others: usize, room: usize| {
         let (least, full) = rows_need[usize::from(!about)];
         let wanted = view.list.len().max(if whole { full } else { least });
         let panes = wanted.min(room.checked_sub(others)?);
         (panes >= least.max(1)).then_some(panes)
     };
-    let mut best: Option<Layout> = None;
-    for facts in 0..=pairs.len() {
-        for joined in [false, true] {
-            if joined && facts != 1 {
-                continue;
-            }
-            for (band, (lines, _)) in bands.iter().enumerate() {
-                let others = FRAME_LINES
-                    + keys
-                    + pairs[..facts].iter().sum::<usize>()
-                    + usize::from(facts > 0 && !joined)
-                    + if band > 0 { lines + 1 } else { 0 };
-                let Some(panes) = panes_for(band == 0, others) else {
+    let search = |room: usize, boxed: usize, keep: Option<(usize, usize)>| {
+        let mut best: Option<Layout> = None;
+        for facts in 0..=pairs.len() {
+            for joined in [false, true] {
+                if joined && facts != 1 {
                     continue;
-                };
-                let height = others + panes;
-                let better = best.is_none_or(|best| {
-                    (height, facts, band, !joined)
-                        > (best.height, best.facts, best.band, !best.joined)
-                });
-                if height <= room && better {
-                    best = Some(Layout {
-                        height,
-                        facts,
-                        joined,
-                        band,
-                        saves: 0,
-                        panes,
-                        credits: true,
+                }
+                for (band, (lines, _)) in bands.iter().enumerate() {
+                    let others = FRAME_LINES
+                        + keys
+                        + boxed
+                        + pairs[..facts].iter().sum::<usize>()
+                        + usize::from(facts > 0 && !joined)
+                        + if band > 0 { lines + 1 } else { 0 };
+                    let Some(panes) = panes_for(band == 0, others, room) else {
+                        continue;
+                    };
+                    if keep.is_some_and(|(least, banded)| panes < least || band != banded) {
+                        continue;
+                    }
+                    let height = others + panes;
+                    let better = best.is_none_or(|best| {
+                        (height, facts, band, !joined)
+                            > (best.height, best.facts, best.band, !best.joined)
                     });
+                    if height <= room && better {
+                        best = Some(Layout {
+                            height,
+                            facts,
+                            joined,
+                            band,
+                            saves: 0,
+                            panes,
+                            credits: true,
+                        });
+                    }
                 }
             }
         }
-    }
-    let layout = match best {
-        Some(mut layout) => {
+        best.map(|mut layout| {
             let spare = room - layout.height;
             if layout.facts == pairs.len() && layout.band > 0 && spare > 1 {
                 layout.saves = (spare - 1).min(view.saves.len()).min(SAVES_BAND);
             }
             layout
-        }
-        None => shortened(room, keys),
+        })
     };
+    let mut notice = notice(screen, inner);
+    let boxed = notice.len() + usize::from(!notice.is_empty());
+    let (layout, given) = boxed_layout(search, (room, keys), boxed);
+    if !given {
+        notice.clear();
+    }
     let mut sheet = Sheet::new(view.words).context(&view.context);
     if layout.facts > 0 {
         sheet = sheet.pairs(view.facts[..layout.facts].to_vec(), left);
@@ -469,6 +519,7 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
             sheet = sheet.joined();
         }
     }
+    sheet = sheet.block(notice);
     if layout.saves > 0 {
         sheet = sheet.block(view.saves[..layout.saves].to_vec());
     }
@@ -486,6 +537,54 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
     sheet
         .block(held_to(vec![view.keys], keys, inner))
         .credits(layout.credits)
+}
+
+/// The layout of a frame of two panes `room` lines tall, its keys `keys`
+/// lines, that `search` finds for the notice's box of `boxed` rows, and
+/// whether it gives the box: the band as the frame has it without the box
+/// and the panes as tall as without it there or on a console the box's
+/// rows lower, whichever is less, the facts giving the rest; else the
+/// frame without the box, or the shortened one where nothing fits.
+/// `search` takes the console's lines, the box's rows and the panes and the
+/// band a layout must keep, and finds the best layout.
+fn boxed_layout(
+    search: impl Fn(usize, usize, Option<(usize, usize)>) -> Option<Layout>,
+    (room, keys): (usize, usize),
+    boxed: usize,
+) -> (Layout, bool) {
+    let plain = search(room, 0, None);
+    let lower = room
+        .checked_sub(boxed)
+        .and_then(|lower| search(lower, 0, None));
+    let kept = plain.filter(|_| boxed > 0).map(|plain| {
+        let panes = lower.map_or(plain.panes, |lower| lower.panes.min(plain.panes));
+        (panes, plain.band)
+    });
+    match kept.and_then(|kept| search(room, boxed, Some(kept))) {
+        Some(layout) => (layout, true),
+        None => (plain.unwrap_or_else(|| shortened(room, keys)), false),
+    }
+}
+
+/// The notice's rows `width` columns wide on `screen`: on the settings page
+/// while its textures are not in `larp mode`, the longest of [`NOTICES`]
+/// whose every line fits the width, a row a line in the accent; none on
+/// another page, in `larp mode`, or where no lines fit.
+fn notice(screen: &Screen, width: usize) -> Vec<Row> {
+    if screen.page != Page::Settings
+        || screen.config.graphics.texture_detail == TextureDetail::ByCard
+    {
+        return Vec::new();
+    }
+    NOTICES
+        .iter()
+        .find(|lines| lines.iter().all(|line| line.chars().count() <= width))
+        .map_or_else(Vec::new, |lines| {
+            lines
+                .iter()
+                .map(|line| Row::text(vec![piece(Tone::Accent, *line)]))
+                .collect()
+        })
 }
 
 /// The bands `view` can have under its panes, `inner` columns wide, each
@@ -532,6 +631,11 @@ fn shortened(room: usize, keys: usize) -> Layout {
 /// the screen has news, the right pane shortens only to the lines that
 /// show the news whole, [`news_least`], and the list scrolls below its
 /// floor to [`NEWS_LIST_LEAST`] rows to keep them, before the news goes.
+/// The notice, while the settings page shows one, goes in a section of its
+/// own under the facts, its rows taken from rows the console has to spare
+/// and then from the facts, never from the list or the right pane, which
+/// keep what they have without it; where the facts cannot give it its
+/// rows, it is left out.
 fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
     let mut view = View::of(screen, inner, inner);
     inline_rows(&mut view.pane, inner);
@@ -554,8 +658,7 @@ fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
     let news = news_least(screen, &view.pane, about.len(), inner);
     let least = least.max(news);
     let full = full.max(least);
-    let total = |facts: usize, list: usize, right: usize, credits: bool| {
-        let sections = [1, facts, list, right, keys];
+    let lines_of = |sections: &[usize], credits: bool| {
         let count = sections.iter().filter(|&&lines| lines > 0).count();
         let sum: usize = sections.iter().sum();
         if framed {
@@ -564,9 +667,12 @@ fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
             sum + count - 2
         }
     };
-    let facts_lines = |shown: usize| heights[..shown].iter().sum::<usize>();
     let floor = list.min(LIST_LEAST);
     let kept = news.max(1);
+    let total = |facts: usize, list: usize, right: usize, credits: bool| {
+        lines_of(&[1, facts, list, right, keys], credits)
+    };
+    let facts_lines = |shown: usize| heights[..shown].iter().sum::<usize>();
     let (shown, list, right, credits) = if total(0, list, least, framed) <= room {
         let shown = (0..=facts.len())
             .rev()
@@ -602,10 +708,22 @@ fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
         let least = total(0, 1, 0, credits);
         (0, (room + 1).saturating_sub(least).max(1), 0, credits)
     };
+    let notice = notice(screen, inner);
+    let boxed = |shown: usize| {
+        lines_of(
+            &[1, facts_lines(shown), notice.len(), list, right, keys],
+            credits,
+        )
+    };
+    let (shown, notice) = match (0..=shown).rev().find(|&kept| boxed(kept) <= room) {
+        Some(kept) if !notice.is_empty() => (kept, notice),
+        _ => (shown, Vec::new()),
+    };
     let mut sheet = Sheet::new(view.words).context(&view.context);
     for fact in &facts[..shown] {
         sheet = sheet.label(&fact.label, fact.value.clone());
     }
+    sheet = sheet.block(notice);
     for block in left_blocks(&view.list, view.chosen, list) {
         sheet = sheet.block(block);
     }
@@ -2161,14 +2279,14 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use ravana_core::choices;
-    use ravana_core::graphics::{FrameGeneration, RayTracing};
+    use ravana_core::graphics::{FrameGeneration, RayTracing, TextureDetail};
     use ravana_core::panel::{
         COLOURED, Glyphs, NARROWEST, PLAIN, Tone, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_sys::clock::Local;
     use ravana_sys::scheduling::{Scheduling, Standing};
 
-    use super::{day_words, left_width, render};
+    use super::{NOTICES, day_words, left_width, render};
     use crate::get::Extra;
     use crate::guard::widths;
     use crate::launch::logs::{Count, Log, Logs};
@@ -2273,8 +2391,8 @@ mod tests {
         screen
     }
 
-    /// The design's wide screen, 118 columns by 32 rows, as drawn without
-    /// colour.
+    /// The design's wide screen, 118 columns by 35 rows, its 32 and the
+    /// notice's box's three, as drawn without colour.
     const DESIGNED_WIDE: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.7.0-beta3 · ready to play                                                        1.0.2.1 · Xbox Series X │
@@ -2283,6 +2401,9 @@ mod tests {
 │           8 GB · driver 621.47                       saves     4 saves · last written yesterday 23:12             │
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 │ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Ravana keeps the console's picture by default: its frame rate comes from doing the work efficiently.              │
+│ Prefer frames over texture detail? Set textures to larp mode, lowered by GPU memory as other builds do.           │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
 │   preset              performance                  │ upscaling                                    auto by default │
 │ » upscaling         < auto > · DLSS Performance    │ ● auto                       DLSS Performance · 1280x800     │
@@ -2308,12 +2429,15 @@ mod tests {
 │ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
 ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯";
 
-    /// The design's narrow screen, 96 columns by 26 rows, as drawn without
-    /// colour.
+    /// The design's narrow screen, 96 columns by 29 rows, its 26 and the
+    /// notice's box's three, as drawn without colour.
     const DESIGNED_NARROW: &str = "\
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.7.0-beta3 · ready to play                                  1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Ravana keeps the console's picture and gets its frame rate from efficient work.             │
+│ Prefer frames? Set textures to larp mode, lowered by GPU memory as other builds do.         │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              performance                  │ upscaling              auto by default │
 │ » upscaling         < auto > · DLSS Performance    │ ● auto                                 │
@@ -2337,16 +2461,17 @@ mod tests {
 │ Released under GPL-3.0 license                                     Made with ♥ in Sri Lanka │
 ╰─────────────────────────────────────────────────────────────────────────────────────────────╯";
 
-    /// The screen the design draws comes out as its two mockups: 118
-    /// columns by 32 rows with every fact, the whole list and what the row
-    /// does in the right pane, and 96 by 26 with no facts, the list
-    /// scrolled around the row chosen and what the row does in the right
-    /// pane.
+    /// The screen the design draws comes out as its two mockups, each on a
+    /// console the notice's box's three rows taller, the box under the facts
+    /// and the rest as the design: 118 columns by 35 rows with every fact,
+    /// the whole list and what the row does in the right pane, and 96 by 29
+    /// with no facts, the list scrolled around the row chosen and what the
+    /// row does in the right pane.
     #[test]
     fn draws_the_design() {
         let screen = designed();
-        assert_eq!(render(&screen, 118, 32, &PLAIN).join("\n"), DESIGNED_WIDE);
-        assert_eq!(render(&screen, 96, 26, &PLAIN).join("\n"), DESIGNED_NARROW);
+        assert_eq!(render(&screen, 118, 35, &PLAIN).join("\n"), DESIGNED_WIDE);
+        assert_eq!(render(&screen, 96, 29, &PLAIN).join("\n"), DESIGNED_NARROW);
     }
 
     /// The monitor's row with one, two and three made-up monitors: the one
@@ -2844,7 +2969,10 @@ mod tests {
         let draw = |screen: &Screen| render(screen, 118, 32, &PLAIN).join("\n");
         assert_eq!(draw(&on_page(designed(), Page::Saves)), SAVES);
         assert_eq!(draw(&on_page(designed(), Page::Log)), LOGS);
-        assert_eq!(draw(&fetching(designed())), FETCHING);
+        assert_eq!(
+            render(&fetching(designed()), 118, 35, &PLAIN).join("\n"),
+            FETCHING
+        );
     }
 
     /// Whether `line`, drawn without colour, is a row of the frame with
@@ -2932,10 +3060,12 @@ mod tests {
     /// band and the default again from 28, the whole list from 41, then the
     /// newest saves a line each, after which the frame ends at its last row.
     /// On a lower console the list scrolls around the row chosen, the keys
-    /// stay, and the credits go only below nine lines.
+    /// stay, and the credits go only below nine lines. The textures are in
+    /// `larp mode`, so no notice takes rows of its own.
     #[test]
     fn fits_the_console() {
-        let screen = designed();
+        let mut screen = designed();
+        screen.config.graphics.texture_detail = TextureDetail::ByCard;
         let facts = [
             "│ graphics  ",
             "│           8 GB",
@@ -2993,6 +3123,100 @@ mod tests {
         }
     }
 
+    /// The notice's lines in `lines`, drawn without colour, each as one of
+    /// its wordings has it; none where it is not shown.
+    fn notice_of(lines: &[String]) -> Vec<String> {
+        let worded: Vec<&str> = NOTICES
+            .iter()
+            .flat_map(|wording| wording.iter().copied())
+            .collect();
+        lines
+            .iter()
+            .map(|line| {
+                visible(line)
+                    .trim_matches(|glyph: char| glyph == '│' || glyph == ' ')
+                    .to_owned()
+            })
+            .filter(|text| worded.contains(&text.as_str()))
+            .collect()
+    }
+
+    /// The panes' height in `lines`, a frame drawn without colour: the rows
+    /// between the rule they open under and the rule they close on; none
+    /// for a frame without two panes.
+    fn panes_of(lines: &[String]) -> Option<usize> {
+        let top = lines.iter().position(|line| line.contains('┬'))?;
+        let bottom = lines.iter().position(|line| line.contains('┴'))?;
+        Some(bottom - top - 1)
+    }
+
+    /// While the textures are not in `larp mode` the settings page shows
+    /// the notice in a box under the facts, one of its wordings whole, a
+    /// line each; in `larp mode` it shows none, at any size. At every width
+    /// the tests draw and every height to 60 rows, a frame with the box
+    /// keeps the band the frame without it has, and its panes no lower than
+    /// the frame without it has there or on a console the box's rows lower,
+    /// the facts above giving the box the rest. The design's sizes, the
+    /// README's, the user's console and a 2560x1600 one show it.
+    #[test]
+    fn the_notice_takes_no_rows_from_below_it() {
+        let shown = designed();
+        let mut larp = designed();
+        larp.config.graphics.texture_detail = TextureDetail::ByCard;
+        let whole = |notice: &[String]| {
+            NOTICES.iter().any(|wording| {
+                wording
+                    .iter()
+                    .copied()
+                    .eq(notice.iter().map(String::as_str))
+            })
+        };
+        for width in widths() {
+            for rows in 2..=60 {
+                let with = render(&shown, width + 1, rows, &PLAIN);
+                let without = render(&larp, width + 1, rows, &PLAIN);
+                assert!(notice_of(&without).is_empty(), "{width}x{rows}");
+                let notice = notice_of(&with);
+                if notice.is_empty() {
+                    continue;
+                }
+                assert!(whole(&notice), "{width}x{rows}: {notice:#?}");
+                assert_eq!(
+                    band_of(&with),
+                    band_of(&without),
+                    "{width}x{rows}: {with:#?}"
+                );
+                let lower = render(
+                    &larp,
+                    width + 1,
+                    rows.saturating_sub(notice.len() + 1),
+                    &PLAIN,
+                );
+                if let (Some(panes), Some(plain), Some(lower)) =
+                    (panes_of(&with), panes_of(&without), panes_of(&lower))
+                {
+                    assert!(panes >= plain.min(lower), "{width}x{rows}: {with:#?}");
+                }
+            }
+        }
+        for columns in 40..=NARROWEST {
+            for rows in [20, 40, 60] {
+                assert_eq!(
+                    notice_of(&render(&larp, columns, rows, &PLAIN)),
+                    Vec::<String>::new()
+                );
+                let notice = notice_of(&render(&shown, columns, rows, &PLAIN));
+                assert!(notice.is_empty() || whole(&notice), "{columns}x{rows}");
+            }
+        }
+        for (columns, rows) in [(118, 35), (96, 29), (96, 30), (119, 30), (182, 50)] {
+            assert!(
+                !notice_of(&render(&shown, columns, rows, &PLAIN)).is_empty(),
+                "{columns}x{rows}"
+            );
+        }
+    }
+
     /// The place of `setting`'s row among the settings page's rows.
     fn row_of(setting: choices::Setting) -> usize {
         Item::ALL
@@ -3038,18 +3262,19 @@ mod tests {
     /// row does, then what it is by default or why a start leaves it, where
     /// the band has the line; on the game page what the setting changes,
     /// then when a change takes effect; on every page, at every width with
-    /// two panes.
+    /// two panes; the settings page's on consoles with the notice's box's
+    /// three rows besides.
     #[test]
     fn band_fills_its_lines() {
         let mut settings = designed();
         settings.row = row_of(choices::Setting::Preset);
         assert_eq!(
-            band_of(&render(&settings, 118, 33, &PLAIN)),
+            band_of(&render(&settings, 118, 36, &PLAIN)),
             [choices::Setting::Preset.about(), "Performance by default."]
         );
         settings.row = row_of(choices::Setting::Output);
         assert_eq!(
-            band_of(&render(&settings, 118, 33, &PLAIN)),
+            band_of(&render(&settings, 118, 36, &PLAIN)),
             [choices::Setting::Output.about(), "Auto by default."]
         );
         settings.row = row_of(choices::Setting::Upscaling);
@@ -3059,8 +3284,8 @@ mod tests {
         ];
         let mut taller = upscaling.to_vec();
         taller.push("Auto by default.");
-        assert_eq!(band_of(&render(&settings, 118, 33, &PLAIN)), taller);
-        assert_eq!(band_of(&render(&settings, 118, 40, &PLAIN)), taller);
+        assert_eq!(band_of(&render(&settings, 118, 36, &PLAIN)), taller);
+        assert_eq!(band_of(&render(&settings, 118, 43, &PLAIN)), taller);
         assert_eq!(
             band_of(&render(&settings, 118, 28, &PLAIN)),
             Vec::<String>::new()
@@ -3176,7 +3401,8 @@ mod tests {
     /// sections stand on the same lines, so the facts, the panes, the band
     /// and the keys keep their heights whichever row is chosen; at the
     /// user's console the settings page shows all four lines of facts and
-    /// the band.
+    /// the band in `larp mode`, and otherwise the notice's two lines in their
+    /// box with the same band, the facts giving it their rows.
     #[test]
     fn the_frame_never_moves_with_the_row_chosen() {
         let saves = on_page(designed(), Page::Saves);
@@ -3231,7 +3457,9 @@ mod tests {
             }
         }
         for row in 0..Item::ALL.len() {
-            let lines = render(&Screen { row, ..designed() }, 119, 30, &PLAIN);
+            let mut larp = Screen { row, ..designed() };
+            larp.config.graphics.texture_detail = TextureDetail::ByCard;
+            let lines = render(&larp, 119, 30, &PLAIN);
             let facts = [
                 "│ graphics  ",
                 "│           8 GB",
@@ -3244,6 +3472,9 @@ mod tests {
                 .count();
             assert_eq!(seen, 4, "{row}: {lines:#?}");
             assert!(!band_of(&lines).is_empty(), "{row}: {lines:#?}");
+            let noticed = render(&Screen { row, ..designed() }, 119, 30, &PLAIN);
+            assert_eq!(notice_of(&noticed).len(), 2, "{row}: {noticed:#?}");
+            assert_eq!(band_of(&noticed), band_of(&lines), "{row}: {noticed:#?}");
         }
     }
 
@@ -3362,11 +3593,11 @@ mod tests {
     }
 
     /// The README shows the launch screen exactly as the design draws it,
-    /// 96 columns by 27 rows, without colour, so it fits a page with the
-    /// whole list.
+    /// 96 columns by 30 rows, its 27 and the notice's box's three, without
+    /// colour, so it fits a page with the whole list.
     #[test]
     fn readme_shows_the_launch_screen() {
-        let block = render(&designed(), 96, 27, &PLAIN).join("\n");
+        let block = render(&designed(), 96, 30, &PLAIN).join("\n");
         let readme = include_str!("../../../../README.md").replace("\r\n", "\n");
         assert!(
             readme.contains(&block),
@@ -3423,8 +3654,8 @@ mod tests {
 ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯";
 
     /// The settings page of the screen the design draws with DLSS alone
-    /// fetched and the row that fetches FSR chosen, 118 columns by 32 rows,
-    /// as drawn without colour.
+    /// fetched and the row that fetches FSR chosen, 118 columns by 35 rows,
+    /// the notice's box under the facts, as drawn without colour.
     const FETCHING: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.7.0-beta3 · ready to play                                                        1.0.2.1 · Xbox Series X │
@@ -3433,6 +3664,9 @@ mod tests {
 │           8 GB · driver 621.47                       saves     4 saves · last written yesterday 23:12             │
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 │ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Ravana keeps the console's picture by default: its frame rate comes from doing the work efficiently.              │
+│ Prefer frames over texture detail? Set textures to larp mode, lowered by GPU memory as other builds do.           │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
 │   and 11 more above                                │ get FSR                                   AMD FSR SDK v2.4.0 │
 │   output              auto · 2560x1600             │ Enter fetches FSR                                            │
