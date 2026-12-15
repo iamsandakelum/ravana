@@ -31,6 +31,7 @@ pub mod map;
 pub mod mapper;
 pub mod menu;
 pub mod motion;
+pub mod native;
 pub mod pad;
 pub mod panels;
 pub mod press;
@@ -92,6 +93,22 @@ static WATCHED: Mutex<Watched> = Mutex::new(Watched {
 /// listener counts.
 pub fn on_press(listener: fn(u32)) {
     gameinput::on_press(listener);
+}
+
+/// One frame of the game's input update, on its input thread, through
+/// `engine`, the game's control system: the mappings on the game's keyboard
+/// device kept and its sources fed what the keys hold, once the game's
+/// build is known.
+pub fn keyboard_frame(engine: &impl game::Engine) {
+    if let Some(live) = GAME.get() {
+        game::keyboard_frame(live, engine);
+    }
+}
+
+/// Puts back every change made to the game's mappings for its keyboard
+/// device, through `engine`, as the process ends.
+pub fn keyboard_undo(engine: &impl game::Engine) {
+    game::keyboard_undo(engine);
 }
 
 /// Has `hook` run on the game's thread just before it takes each reading

@@ -45,7 +45,7 @@ use crate::action::{Control, Stick};
 use crate::bindings;
 use crate::camera;
 use crate::capture::{self, Pointing};
-use crate::context::{self, Context, Micros};
+use crate::context::{self, Context, Micros, Seat, Vehicle};
 use crate::device::{self, Device};
 use crate::focus::{self, Gate, Switch};
 use crate::follow;
@@ -201,6 +201,11 @@ struct Input {
     /// When the game's dive input was last read, and the one button it
     /// then read its dive on, while it did.
     dive: (Micros, Option<Control>),
+    /// The boat the player drives, as last read.
+    boat: Boat,
+    /// When the game's minigame quit was last read, and the one button it
+    /// then read it on, while it did.
+    quit: (Micros, Option<Control>),
     /// The keys routed to other controls this step.
     routes: Vec<Route>,
     /// Whether the game held its camera on foot at the last step, and how
@@ -278,6 +283,8 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         layout_read: 0,
         parachute: (0, false, false),
         dive: (0, None),
+        boat: Boat::default(),
+        quit: (0, None),
         routes: Vec::new(),
         held: (false, 0),
         aiming: false,
@@ -373,6 +380,7 @@ impl Input {
         let mut keys = self
             .mapper
             .step(&events, context, table, now, crate::gameinput::delivery());
+        crate::native::publish(self.mapper.natives());
         let felt = if takes { reports.motion } else { (0, 0) };
         let asked = self.schedule.motion(elapsed);
         let motion = (felt.0 + asked.0, felt.1 + asked.1);
@@ -452,6 +460,24 @@ impl Input {
         ) && !context.soft_menu;
         if let Some(control) = self.dive.1.filter(|_| free_foot) {
             for key in action_keys(table, Layer::OnFoot, "duck") {
+                self.routes.push(Route {
+                    key: *key,
+                    control,
+                    only: true,
+                });
+            }
+        }
+        let in_play = matches!(context.stack, Stack::Base(_, None)) && !context.soft_menu;
+        if let Some(control) = self.quit.1.filter(|_| in_play) {
+            self.routes.push(Route {
+                key: key::ESC,
+                control,
+                only: true,
+            });
+        }
+        let at_the_wheel = context.stack == Stack::Base(Layer::Driving, None) && !context.soft_menu;
+        if let Some(control) = self.boat.jump(table).filter(|_| at_the_wheel) {
+            for key in action_keys(table, Layer::Driving, "handbrake") {
                 self.routes.push(Route {
                     key: *key,
                     control,
@@ -671,8 +697,11 @@ impl Input {
             (Some(unknown), None)
         };
         self.unarmed = signals.and_then(|signals| signals.unarmed);
+        self.boat.aboard =
+            signals.is_some_and(|signals| signals.seat == Seat::Driver(Vehicle::Boat));
         if open {
             self.stick = None;
+            self.quit.1 = None;
             self.melee.1 = false;
             self.drill.1 = false;
             self.dive.1 = None;
@@ -680,6 +709,8 @@ impl Input {
             self.parachute.2 = false;
         } else {
             self.read_dive(now);
+            self.read_quit(now);
+            self.read_boat(now);
             self.read_parachute(now);
             self.read_stick(now);
             self.read_melee(now);
@@ -787,11 +818,7 @@ impl Input {
             Stack::Base(Layer::Driving, None) => (Family::Vehicle, Situation::Vehicle),
             _ => return,
         };
-        let telling: Vec<(u32, &str)> = layout::TELLING
-            .iter()
-            .filter(|(_, at, _)| *at == situation)
-            .map(|(hash, _, action)| (*hash, *action))
-            .collect();
+        let telling = layout::telling(situation, self.boat.aboard);
         let hashes: Vec<u32> = telling.iter().map(|(hash, _)| *hash).collect();
         let Some(buttons) = crate::game_view().and_then(|game| game.buttons_of(&hashes)) else {
             return;
@@ -859,6 +886,52 @@ impl Input {
                 tracing::info!(target: "input", "the game no longer reads its dive; the duck keys duck");
             }
             self.dive.1 = button;
+        }
+    }
+
+    /// Reads at `now`, at most every [`STICK_EVERY`], the one button the
+    /// game reads a minigame's quit on while it reads it, as in a minigame
+    /// that can be quit, while `RAVANA_ESC_BACK` is on and the game's build
+    /// is known; a change is logged.
+    fn read_quit(&mut self, now: Micros) {
+        if !crate::defaults::esc_back() || now.saturating_sub(self.quit.0) < STICK_EVERY {
+            return;
+        }
+        self.quit.0 = now;
+        let button = crate::game_view()
+            .and_then(|game| game.buttons_of(&[MINIGAME_QUIT]))
+            .and_then(|buttons| buttons.first().copied())
+            .and_then(layout::single_button);
+        if button != self.quit.1 {
+            if let Some(control) = button {
+                tracing::info!(target: "input", button = control.name(), "the game reads a minigame's quit; Esc quits it (RAVANA_ESC_BACK)");
+            } else {
+                tracing::info!(target: "input", "the game no longer reads a minigame's quit; Esc pauses");
+            }
+            self.quit.1 = button;
+        }
+    }
+
+    /// Reads at `now`, at most every [`STICK_EVERY`], the one button the
+    /// game reads a jump on while the player drives a boat, its vehicle's
+    /// jump first and then its jump on foot; a change is logged.
+    fn read_boat(&mut self, now: Micros) {
+        if !self.boat.aboard {
+            self.boat.button = None;
+            return;
+        }
+        if now.saturating_sub(self.boat.read) < STICK_EVERY {
+            return;
+        }
+        self.boat.read = now;
+        let button = crate::game_view()
+            .and_then(|game| game.buttons_of(&BOAT_JUMPS))
+            .and_then(|buttons| buttons.into_iter().find_map(layout::single_button));
+        if button != self.boat.button {
+            if let Some(control) = button {
+                tracing::info!(target: "input", button = control.name(), "the game reads a jump from the boat; the handbrake's keys jump (RAVANA_BOAT_KEYS)");
+            }
+            self.boat.button = button;
         }
     }
 
@@ -1261,6 +1334,43 @@ fn parachute_keys() -> bool {
 
 /// The hash of the name of the game's dive input.
 const DIVE: u32 = 0x0605_2D11;
+
+/// The hash of the name of the game's minigame quit, which only minigames
+/// read.
+const MINIGAME_QUIT: u32 = 0xE909_4BA0;
+
+/// The hashes of the names of the inputs a boat's jump may be read by: the
+/// vehicle's jump, then the jump on foot.
+const BOAT_JUMPS: [u32; 2] = [0xAA56_B926, 0xD9D0_E1C0];
+
+/// The boat the player drives, as the keys follow it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Boat {
+    /// Whether the player drives a boat, as last read.
+    aboard: bool,
+    /// When the game's jumps were last read for it.
+    read: Micros,
+    /// The one button the game then read a jump on, while it did.
+    button: Option<Control>,
+}
+
+impl Boat {
+    /// The control the handbrake's keys press while the player drives a
+    /// boat and `RAVANA_BOAT_KEYS` is on: the button the game reads a jump
+    /// on, else the one the jump on foot is on under `table`.
+    fn jump(&self, table: &bindings::Table) -> Option<Control> {
+        if !self.aboard || !crate::game::boats() {
+            return None;
+        }
+        self.button.or_else(|| {
+            table
+                .actions(Layer::OnFoot)
+                .iter()
+                .find(|action| action.name == "jump")
+                .and_then(|action| action.target.control())
+        })
+    }
+}
 
 /// Whether the keys of the duck action on foot press the button the game
 /// reads its dive on while its dive input is live, as in the water,

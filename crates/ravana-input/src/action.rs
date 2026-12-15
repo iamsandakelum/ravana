@@ -1,6 +1,7 @@
 //! What a key can do: an action of the game, or one of Ravana's, and the
 //! control of the pad it ends on.
 
+use crate::native::Native;
 use crate::pad;
 
 /// A control of the pad: a button, a trigger, or one direction of a
@@ -246,6 +247,9 @@ pub enum Target {
     /// Moves how far a trigger's squeeze pulls it while held: further
     /// where `true`, else less.
     Trim(Control, bool),
+    /// Presses an action on the game's keyboard device, which no button of
+    /// the pad presses alone.
+    Native(Native),
     /// Nothing: its keys are swallowed.
     Nothing,
 }
@@ -263,6 +267,7 @@ impl Target {
             | Self::Pointer
             | Self::Squeeze(_)
             | Self::Trim(..)
+            | Self::Native(_)
             | Self::Nothing => None,
         }
     }

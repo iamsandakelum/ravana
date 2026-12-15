@@ -2,7 +2,8 @@
 //! loaded itself. The title's `exit` reaches the C runtime's, which runs
 //! the handlers registered for the process's end, Ravana's among them:
 //! that one takes the attached images out of the notice list, stops thread
-//! notices, saves the pipeline library and play history for the next
+//! notices, puts back the game's mappings Ravana changed for its keyboard
+//! device, saves the pipeline library and play history for the next
 //! start, shuts DLSS's Streamline down before the devices go, writes an
 //! instrumented build's path counts, and ends every other thread under a
 //! five-second watchdog, then tells the images the process is going, the
@@ -52,8 +53,9 @@ pub(crate) fn register() {
     });
 }
 
-/// Ravana's handler for the process's end: the session's frame time lows
-/// are said, the pipeline library and play history are saved while every
+/// Ravana's handler for the process's end: the game's mappings Ravana
+/// changed for its keyboard device are put back, the session's frame time
+/// lows are said, the pipeline library and play history are saved while every
 /// thread still runs, as one ended may hold their locks, a build
 /// instrumented for profile-guided optimisation writes its path counts,
 /// and the log's lines are given a short while to reach its file, then the
@@ -62,6 +64,7 @@ pub(crate) fn register() {
 extern "C" fn at_exit() {
     let images = notices::take_all_for_exit();
     start_watchdog();
+    crate::keyboard::undo();
     ravana_graphics::output::meter::say_lows();
     ravana_graphics::pipeline::build_queue::save_now();
     ravana_graphics::upscale::shut_down();

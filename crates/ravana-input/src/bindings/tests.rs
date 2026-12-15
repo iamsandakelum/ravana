@@ -195,7 +195,10 @@ fn vehicle_outputs() {
         driving("Mouse1"),
         Some(Output::Button(Control::RightShoulder))
     );
-    assert_eq!(driving("Mouse2"), None);
+    assert_eq!(
+        driving("Mouse2"),
+        Some(Output::Native(crate::native::Native::VehicleAim))
+    );
     assert_eq!(driving("LShift"), Some(Output::Axis(Control::LeftStickUp)));
     assert_eq!(driving("Tab"), Some(Output::Button(Control::LeftShoulder)));
     let aircraft = |name| table.output(Layer::Aircraft, key(name));
@@ -583,6 +586,22 @@ fn the_map_takes_m_and_the_mouse_buttons() {
     }
 }
 
+/// Esc goes back over the game's pop-up screens and further pauses, where
+/// the game's own keys have it cancel; in play, and over the phone, whose
+/// keys leave Esc as beneath, it pauses.
+#[test]
+fn esc_goes_back_in_dialogs() {
+    let table = built("");
+    let on = |overlay| {
+        table
+            .slot(Stack::Base(Layer::OnFoot, overlay), key("Esc"))
+            .and_then(|slot| slot.output.control())
+    };
+    assert_eq!(on(Some(Layer::Dialog)), Some(Control::B));
+    assert_eq!(on(None), Some(Control::Menu));
+    assert_eq!(on(Some(Layer::Phone)), Some(Control::Menu));
+}
+
 /// In menus a left click accepts, a right click goes back and the side
 /// buttons switch tabs, as the shoulders do.
 #[test]
@@ -879,6 +898,7 @@ fn default_keys_land_on_their_actions() {
                     | Target::Pointer
                     | Target::Squeeze(_)
                     | Target::Trim(..)
+                    | Target::Native(_)
                     | Target::Nothing => continue,
                 };
                 for key_name in *keys {

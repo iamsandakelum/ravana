@@ -13,6 +13,7 @@ use crate::defaults;
 use crate::key::{self, KEYS, Key};
 use crate::layer::{self, Inherit, LAYERS, Layer, STACKS, Stack};
 use crate::layout::{self, Layout, Situation};
+use crate::native::Native;
 use crate::settings::{Change, Controls, Problem, Settings, closest};
 
 /// What a key does on the pad in a layer.
@@ -42,6 +43,9 @@ pub enum Output {
     /// Moves how far a trigger's squeeze pulls it while the key is held:
     /// further where `true`, else less.
     Trim(Control, bool),
+    /// Holds an action on the game's keyboard device while the key is
+    /// held; a wheel's notch holds it a tenth of a second.
+    Native(Native),
     /// Nothing: the key is swallowed.
     Nothing,
 }
@@ -72,6 +76,7 @@ impl Output {
             | Self::Pointer
             | Self::Squeeze(_)
             | Self::Trim(..)
+            | Self::Native(_)
             | Self::Nothing => None,
         }
     }
@@ -826,6 +831,7 @@ fn outputs_of(
             Target::Pointer => Output::Pointer,
             Target::Squeeze(control) => Output::Squeeze(control),
             Target::Trim(control, more) => Output::Trim(control, more),
+            Target::Native(native) => Output::Native(native),
             Target::Nothing => Output::Nothing,
         };
         if key.is_wheel() && matches!(output, Output::HoldOnly(_)) {

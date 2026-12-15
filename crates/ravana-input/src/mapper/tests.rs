@@ -787,3 +787,42 @@ fn starting_to_aim_lets_no_held_key_go() {
     run.wait(200_000);
     assert_eq!(run.last.buttons & held, held);
 }
+
+/// A wheel notch on foot holds the next or the previous weapon on the
+/// game's keyboard device a tenth of a second and presses nothing on the
+/// pad; aiming, the wheel zooms the scope instead.
+#[test]
+fn the_wheel_switches_weapons_on_foot() {
+    use crate::native::Native;
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Notch(key("WheelDown"))]);
+    assert_eq!(run.mapper.natives(), Native::NextWeapon.bit());
+    assert_eq!(run.last, Pad::default());
+    run.wait(96_000);
+    assert_eq!(run.mapper.natives(), Native::NextWeapon.bit());
+    run.wait(8_000);
+    assert_eq!(run.mapper.natives(), 0);
+    run.step(&[Event::Notch(key("WheelUp"))]);
+    run.wait(200_000);
+    assert_eq!(run.mapper.natives(), 0);
+    let mut aiming = Run::new(Stack::Base(Layer::Aiming, None));
+    aiming.step(&[Event::Notch(key("WheelUp"))]);
+    aiming.wait(100_000);
+    assert_eq!(aiming.mapper.natives(), 0);
+    assert_eq!(aiming.presses(pad::UP).len(), 1);
+}
+
+/// The right button at the wheel holds the vehicle's aim on the game's
+/// keyboard device while held, and neither brakes nor opens a wheel.
+#[test]
+fn the_right_button_aims_from_the_vehicle() {
+    use crate::native::Native;
+    let mut run = Run::new(DRIVING);
+    run.step(&[Event::Down(key("Mouse2"))]);
+    run.wait(300_000);
+    assert_eq!(run.mapper.natives(), Native::VehicleAim.bit());
+    assert_eq!(run.last, Pad::default());
+    run.step(&[Event::Up(key("Mouse2"))]);
+    run.step(&[]);
+    assert_eq!(run.mapper.natives(), 0);
+}

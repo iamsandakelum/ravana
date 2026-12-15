@@ -14,9 +14,11 @@ use ravana_title::sites::{
 
 use crate::context::{Seat, Signals, Vehicle};
 
+mod bridge;
 mod buttons;
 mod stick;
 
+pub use bridge::Engine;
 pub use stick::Readers;
 
 /// A reading of the game that holds for a while against readings without
@@ -413,6 +415,7 @@ impl Live {
         Some(match kind {
             1 | 5 | 6 => Vehicle::Aircraft,
             8 => Vehicle::Bicycle,
+            9..=11 if boats() => Vehicle::Boat,
             _ => Vehicle::Road,
         })
     }
@@ -543,6 +546,26 @@ impl GameView for Live {
             },
         })
     }
+}
+
+/// One frame of the game's input update for the game at `live`, through
+/// `engine`: the bridge to its keyboard device steps.
+pub(crate) fn keyboard_frame(live: &Live, engine: &impl Engine) {
+    bridge::frame(live, engine);
+}
+
+/// Puts back every change the bridge to the keyboard device made, through
+/// `engine`.
+pub(crate) fn keyboard_undo(engine: &impl Engine) {
+    bridge::undo(engine);
+}
+
+/// Whether a boat is a vehicle kind of its own, `RAVANA_BOAT_KEYS`, on
+/// unless 0: its jump stays on the key of the jump on foot, and its own
+/// accelerate, brake and attack tell the game's layout.
+pub(crate) fn boats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_BOAT_KEYS").is_none_or(|value| value != "0"))
 }
 
 /// Whether a wheelchair counts as a seat someone else drives, so its keys
@@ -735,6 +758,40 @@ mod tests {
             Some(false),
             "not a vehicle's handle"
         );
+    }
+
+    /// A vehicle's kind comes from its model: kinds 9 to 11 are boats, 8 a
+    /// bicycle, 1, 5 and 6 aircraft and the rest driven on land; a model
+    /// of another type is driven on land, and one that cannot be read
+    /// says nothing.
+    #[test]
+    fn boats_are_a_kind_of_their_own() {
+        use crate::context::Vehicle;
+        assert!(ravana_sys::probe::install());
+        let mut memory = vec![0_u64; 0x100];
+        let base = memory.as_mut_ptr().addr();
+        let at = |offset: usize| u64::try_from(base + offset).unwrap();
+        let (vehicle, model) = (0x40, 0x200);
+        memory[(vehicle + 0x20) / 8] = at(model);
+        memory[(model + 0x98) / 8] = 5 << 8;
+        let mut kind_of = |kind: u64| {
+            memory[(model + 0x1D8) / 8] = kind << 32;
+            Live::kind_of(at(vehicle))
+        };
+        for (kind, wanted) in [
+            (9, Vehicle::Boat),
+            (10, Vehicle::Boat),
+            (11, Vehicle::Boat),
+            (8, Vehicle::Bicycle),
+            (5, Vehicle::Aircraft),
+            (0, Vehicle::Road),
+            (12, Vehicle::Road),
+        ] {
+            assert_eq!(kind_of(kind), Some(wanted), "{kind}");
+        }
+        memory[(model + 0x98) / 8] = 3 << 8;
+        assert_eq!(Live::kind_of(at(vehicle)), Some(Vehicle::Road));
+        assert_eq!(Live::kind_of(0x10), None);
     }
 
     /// The weapon component holds the fists when its hash is theirs, a

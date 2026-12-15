@@ -19,8 +19,11 @@ const SETTLE: Micros = 50_000;
 /// A vehicle's kind, as far as keys care.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Vehicle {
-    /// A car, boat, motorbike or anything else driven.
+    /// A car, motorbike or anything else driven on land.
     Road,
+    /// A boat: driven as a car is, its jump on the key of the jump on
+    /// foot.
+    Boat,
     /// A bicycle.
     Bicycle,
     /// A plane, helicopter or blimp.
@@ -99,7 +102,7 @@ impl Default for Context {
 fn base(seat: Seat) -> Layer {
     match seat {
         Seat::None => Layer::OnFoot,
-        Seat::Driver(Vehicle::Road) => Layer::Driving,
+        Seat::Driver(Vehicle::Road | Vehicle::Boat) => Layer::Driving,
         Seat::Driver(Vehicle::Bicycle) => Layer::Bicycle,
         Seat::Driver(Vehicle::Aircraft) => Layer::Aircraft,
         Seat::Passenger => Layer::Passenger,
@@ -520,6 +523,10 @@ mod tests {
         assert_eq!(
             seated(Seat::Driver(Vehicle::Aircraft)),
             Stack::Base(Layer::Aircraft, None)
+        );
+        assert_eq!(
+            seated(Seat::Driver(Vehicle::Boat)),
+            Stack::Base(Layer::Driving, None)
         );
         assert_eq!(
             seated(Seat::Driver(Vehicle::Bicycle)),

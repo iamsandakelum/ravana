@@ -116,6 +116,7 @@ fn does(output: Output) -> String {
         Output::Squeeze(control) => format!("{} partway", control.name()),
         Output::Trim(control, true) => format!("{} further", control.name()),
         Output::Trim(control, false) => format!("{} less", control.name()),
+        Output::Native(native) => native.words().to_owned(),
         Output::Nothing => String::from("nothing"),
     }
 }
@@ -176,6 +177,11 @@ fn header(settings: &Settings) -> [(&'static str, Vec<Piece>); 6] {
         Prompts::PlayStation => "always a PlayStation pad's buttons",
     };
     let pointer = match settings.menu_cursor {
+        MenuCursor::Hidden if ravana_input::hover::wanted() => vec![
+            plain("shown in menus and kept in the window"),
+            dot(),
+            plain("F9 lets it go"),
+        ],
         MenuCursor::Hidden => vec![
             plain("hidden in menus and kept in the window"),
             dot(),
@@ -361,14 +367,14 @@ pub(crate) mod tests {
 │ RAVANA 0.8.0-beta1 · controls                                       defaults │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ prompts   the device used last                                               │
-│ pointer   hidden in menus and kept in the window · F9 lets it go             │
+│ pointer   shown in menus and kept in the window · F9 lets it go              │
 │ view      the game's View button turns the camera                            │
 │ layout    experimental, the game's own, until the game shows another         │
 │ aim       while the aim key is held                                          │
 │ mouse     sensitivity 4.0 · aiming 1.0 · vehicles 1.0 · not inverted         │
 │ settings  none: the defaults apply                                           │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ √ on foot     40 actions · defaults · [controls.on_foot]                     │
+│ √ on foot     42 actions · defaults · [controls.on_foot]                     │
 │               view              V (View)                                     │
 │               holster           Tab (LB)                                     │
 │               loadout           Tab (LB)                                     │
@@ -409,6 +415,8 @@ pub(crate) mod tests {
 │               walk              B (slow left stick)                          │
 │               special           CapsLock (both sticks)                       │
 │               pointer           Mouse4 (mouse on RS) · RAlt (mouse on RS)    │
+│               next_weapon       WheelDown (next weapon)                      │
+│               previous_weapon   WheelUp (previous weapon)                    │
 │               look              the mouse                                    │
 ├──────────────────────────────────────────────────────────────────────────────┤";
 
@@ -501,7 +509,7 @@ pub(crate) mod tests {
             r"settings  D:\Games\MyDump\ravana.toml · 1 change"
         )));
         assert!(lines.contains(&String::from(
-            "» on foot     40 actions · 1 changed · [controls.on_foot]"
+            "» on foot     42 actions · 1 changed · [controls.on_foot]"
         )));
         assert!(lines.contains(&String::from(
             "              jump              Space (A) · Mouse4 (A)  changed"

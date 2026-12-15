@@ -34,6 +34,7 @@ mod graph;
 mod heap;
 mod image;
 mod interface_movies;
+mod keyboard;
 mod levels;
 mod libraries;
 mod lock;
@@ -465,7 +466,8 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// the build it is: input, prompts, the pager, streamed levels, heaps,
 /// combined passes, rays, settings, render phases, the rain's height
 /// range, structures, the pager's releases, the mouse's camera, map and
-/// menus, the reader of the game's camera for frame generation, the weather a test
+/// menus, the game's keyboard device, the reader of the game's camera for
+/// frame generation, the weather a test
 /// asks for, the readout of the shape the game draws for, the interface
 /// movies' 16:9 box and lines, and the check in front of the game's
 /// unsubscribes.
@@ -504,6 +506,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     camera::install(base, BUILD.get());
     map::install(base, BUILD.get());
     menus::install(base, BUILD.get());
+    keyboard::install(base, BUILD.get());
     pad_effects::install(base, BUILD.get());
     first_person::install(base, BUILD.get());
     views::install(base, BUILD.get());
