@@ -12,6 +12,7 @@ mod rays;
 mod target;
 mod texture;
 mod validate;
+pub mod waves;
 
 pub use buffer::{Buffer, MemoryKind};
 pub use commands::Commands;

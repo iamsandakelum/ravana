@@ -110,7 +110,7 @@ impl Translator {
 
 /// What each translation is told on this PC's card `gpu`, or for a host
 /// the translator knows nothing of without one, as the runtime tells it.
-fn options(gpu: Option<&Gpu>) -> Options {
+pub(crate) fn options(gpu: Option<&Gpu>) -> Options {
     Options {
         host: gpu.map_or_else(HostFacts::default, host_facts),
         switches: lower_switches(|name| std::env::var(name).ok()),

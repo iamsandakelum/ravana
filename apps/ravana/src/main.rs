@@ -19,6 +19,7 @@ mod layer_settings;
 mod locate;
 mod paths;
 mod pc;
+mod radeon;
 mod report;
 mod run;
 mod session;
