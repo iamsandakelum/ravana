@@ -3630,8 +3630,10 @@ pub fn overlapping<T>(
 /// share for want of room in the ring, the held builds dropped as their
 /// call's list was never sent and the ring's free bytes (`frozen`), with
 /// the top levels built whole, updated, built over one alike and built for
-/// updates and their instances; and what the builds were given, the
-/// geometries passing their count, those widened and the copies made.
+/// updates and their instances, and of those the instances naming none
+/// the card gave the stand-in (`instances`); and what the builds were
+/// given, the geometries passing their count, those widened and the
+/// copies made.
 fn speak_levels_and_given(counts: &[u64; 26]) {
     let (waiting, held, [given_wanted, given_aged]) = budget::figures();
     let [held_for_memory, memory_stops, over_bound, named_past_target] = budget::memory_figures();
@@ -3659,7 +3661,8 @@ fn speak_levels_and_given(counts: &[u64; 26]) {
             tops_alike = counts[TOP_ALIKE],
             tops_for_updates = counts[TOP_UPDATABLE],
             top_instances = counts[TOP_INSTANCES],
-            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, those held as their memory would pass its bound, the frames whose waiting builds stayed for it, those that went past it as their inputs could not be kept and the waiting ones given past the card's target as top levels named them or as they waited long, the moving things' bottom levels given at their call where they would have waited, those dropped as memory given back or released after their call holds their address, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
+            instances_stood_in = instances::stood_in(),
+            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, those held as their memory would pass its bound, the frames whose waiting builds stayed for it, those that went past it as their inputs could not be kept and the waiting ones given past the card's target as top levels named them or as they waited long, the moving things' bottom levels given at their call where they would have waited, those dropped as memory given back or released after their call holds their address, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances, of which those naming none given the stand-in (RAVANA_RT_STAND_IN)"
         );
     }
     let given = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));
