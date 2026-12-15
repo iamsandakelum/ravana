@@ -19,6 +19,7 @@ pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
         Layer::Unknown => UNKNOWN,
         Layer::Wheel => WHEEL,
         Layer::Phone => PHONE,
+        Layer::Dialog if esc_back() => DIALOG_ESC,
         Layer::Dialog => DIALOG,
         Layer::Menu if crate::hover::wanted() => MENU,
         Layer::Menu => MENU_KEYS_TABS,
@@ -102,6 +103,14 @@ const AIMING_ARROW_SHOULDER: &[(&str, &[&str])] = &[
     ("zoom_in", &["WheelUp", "Up"]),
     ("zoom_out", &["WheelDown", "Down"]),
 ];
+
+/// Whether Esc goes back where the game's own keys have it cancel a screen
+/// rather than pause: the game's pop-up screens and further pauses, and a
+/// minigame the game reads its quit in, `RAVANA_ESC_BACK`, on unless 0.
+pub(crate) fn esc_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_ESC_BACK").is_none_or(|value| value != "0"))
+}
 
 /// Whether X switches the shoulder while aiming, `RAVANA_SHOULDER_KEY`, on
 /// unless 0: the key that rests on foot, free while aiming.
@@ -212,7 +221,15 @@ const PHONE: &[(&str, &[&str])] = &[
 
 /// A dialog or one of the game's further pauses, over the keys of the
 /// situation beneath: Enter and the left button accept, Backspace and the
-/// right button go back.
+/// right button go back, and Esc, which the game's own keys have cancel
+/// there.
+const DIALOG_ESC: &[(&str, &[&str])] = &[
+    ("accept", &["Enter", "Mouse1"]),
+    ("back", &["Backspace", "Mouse2", "Esc"]),
+];
+
+/// A dialog or a further pause with `RAVANA_ESC_BACK=0`: as
+/// [`DIALOG_ESC`], Esc pausing as beneath.
 const DIALOG: &[(&str, &[&str])] = &[
     ("accept", &["Enter", "Mouse1"]),
     ("back", &["Backspace", "Mouse2"]),
