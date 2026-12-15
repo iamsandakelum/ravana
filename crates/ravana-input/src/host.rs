@@ -182,6 +182,9 @@ struct Input {
     /// When the game's attack and melee inputs were last read, and whether
     /// it then had a melee attack on and its attack off.
     melee: (Micros, bool),
+    /// When the game's script trigger inputs were last read, and whether a
+    /// script then read both triggers.
+    drill: (Micros, bool),
     /// When the game's live mappings were last read for its layout.
     layout_read: Micros,
     /// Whether the game held its camera on foot at the last step, and how
@@ -251,6 +254,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         stick: None,
         stick_read: 0,
         melee: (0, false),
+        drill: (0, false),
         layout_read: 0,
         held: (false, 0),
         aiming: false,
@@ -386,7 +390,8 @@ impl Input {
 
     /// Tells the mapper what the game asks of the keys in `context` beyond
     /// what `table` binds: the left button punching with empty hands, or in
-    /// a fight a script holds.
+    /// a fight a script holds, and keys raising the triggers gradually while
+    /// a script reads both on foot.
     fn arrange(&mut self, context: Context, table: &bindings::Table) {
         let hands = if self.melee.1 {
             Some(true)
@@ -396,6 +401,12 @@ impl Input {
         let punch = unarmed_click() && motion::punches(&table.settings().mouse, context, hands);
         self.mapper
             .left_also(punch.then(|| melee_control(table)).flatten());
+        let on_foot = matches!(
+            context.stack,
+            Stack::Base(Layer::OnFoot | Layer::Aiming, None)
+        );
+        self.mapper
+            .drill(self.drill.1 && on_foot && !context.soft_menu);
     }
 
     /// Turns what the keyboard and mouse reported while the game's window
@@ -594,9 +605,11 @@ impl Input {
         if open {
             self.stick = None;
             self.melee.1 = false;
+            self.drill.1 = false;
         } else {
             self.read_stick(now);
             self.read_melee(now);
+            self.read_drill(now);
         }
         self.note_unread(wanted.is_some(), now);
         let first = !self.read_yet && wanted.is_some();
@@ -696,6 +709,28 @@ impl Input {
             .map(|((_, action), buttons)| (*action, buttons))
             .collect();
         follow::live(family, layout::fitting(situation, &seen));
+    }
+
+    /// Reads at `now`, at most every [`STICK_EVERY`], whether a script of
+    /// the game reads both triggers at once, as a drill does, while
+    /// `RAVANA_TRIGGER_PAIRS` is on and the game's build is known; a change
+    /// is logged.
+    fn read_drill(&mut self, now: Micros) {
+        if !trigger_pairs() || now.saturating_sub(self.drill.0) < STICK_EVERY {
+            return;
+        }
+        self.drill.0 = now;
+        let both = crate::game_view()
+            .and_then(crate::game::Live::script_triggers)
+            .unwrap_or(false);
+        if both != self.drill.1 {
+            if both {
+                tracing::info!(target: "input", "a script reads both triggers; keys raise them gradually (RAVANA_TRIGGER_PAIRS)");
+            } else {
+                tracing::info!(target: "input", "no script reads both triggers; keys pull them fully again");
+            }
+            self.drill.1 = both;
+        }
     }
 
     /// Logs when the game's state has not read for a while, `read` saying
@@ -860,6 +895,14 @@ fn live_layout() -> bool {
 fn minigame_stick() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_MINIGAME_STICK").is_none_or(|value| value != "0"))
+}
+
+/// Whether keys raise the triggers gradually while a script of the game
+/// reads both at once on foot, as a drill does, `RAVANA_TRIGGER_PAIRS`, on
+/// unless 0.
+fn trigger_pairs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_TRIGGER_PAIRS").is_none_or(|value| value != "0"))
 }
 
 /// Whether the left button presses the melee attack while the game has a

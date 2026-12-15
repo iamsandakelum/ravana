@@ -3,12 +3,15 @@
 //! live, of inputs the game has on. A minigame's lock, dial or reel, or a
 //! script that turns the camera's look off while an input of its own
 //! reads the stick, wants the stick; the camera then must not take the
-//! mouse.
+//! mouse. The same table tells whether a script reads both triggers at
+//! once, as a drill does, and whether a fight a script holds reads the
+//! melee attacks and not the attack.
 
 use ravana_sys::probe;
 use ravana_title::sites::{
     INPUT_ENABLED, INPUT_FLAGS_AT, INPUT_HASH_AT, INPUT_VALUE_SIZE, MAPPING_INPUT_AT,
-    MAPPING_LIVE_AT, RIGHT_STICK_SOURCES, SOURCE_GROUP_SIZE, SOURCE_RECORD_SIZE, SOURCE_RECORDS_AT,
+    MAPPING_LIVE_AT, PAD_BUTTON_SOURCES, RIGHT_STICK_SOURCES, SOURCE_GROUP_SIZE,
+    SOURCE_RECORD_SIZE, SOURCE_RECORDS_AT,
 };
 
 use super::{Live, address, pointer};
@@ -106,6 +109,13 @@ const ATTACK: u32 = 0x07ce_1e61;
 /// The hashes of the names of the game's melee attack inputs: the plain,
 /// light, heavy and alternate ones.
 const MELEE: [u32; 4] = [0xb2f3_77e8, 0x215b_d5f2, 0x72c2_88e6, 0x1bfc_061d];
+
+/// The hashes of the names of the inputs a script reads the left and the
+/// right trigger by.
+const SCRIPT_TRIGGERS: [u32; 2] = [0x2B31_4A1E, 0x26E9_CD17];
+
+/// The left and the right trigger's sources.
+const TRIGGER_SOURCES: [u32; 2] = [PAD_BUTTON_SOURCES + 9, PAD_BUTTON_SOURCES + 12];
 
 /// The bits of the source table's first word that count its groups.
 const GROUP_COUNT_BITS: u32 = 0x0FFF_FFFF;
@@ -232,6 +242,30 @@ impl Live {
             }
         }
         Some(())
+    }
+
+    /// Whether a script of the game reads both triggers now, as a drill's
+    /// does: its left trigger input has a live mapping listed under the
+    /// left trigger and its right trigger input one under the right, both
+    /// inputs on; `None` when the game's tables cannot be read.
+    pub(crate) fn script_triggers(&self) -> Option<bool> {
+        let inputs = self.inputs()?;
+        let mut both = true;
+        for (hash, source) in SCRIPT_TRIGGERS.into_iter().zip(TRIGGER_SOURCES) {
+            let mut found = false;
+            self.each_listed(
+                |listed| listed == source,
+                |mapping| {
+                    if probe::read_u8(mapping + MAPPING_LIVE_AT)? == 1 {
+                        let input = usize::from(probe::read_u16(mapping + MAPPING_INPUT_AT)?);
+                        found |= input_on(inputs, input) == Some(hash);
+                    }
+                    Some(())
+                },
+            )?;
+            both &= found;
+        }
+        Some(both)
     }
 
     /// The inputs that read the right stick now; `None` when the game's
@@ -422,6 +456,51 @@ mod tests {
         assert!(live.stick_readers().unwrap().given_to().is_none());
         put(&mut memory, 0xA8, &5000_u32.to_le_bytes());
         assert_eq!(live.stick_readers(), None);
+    }
+
+    /// A script reads both triggers while its left trigger input has a
+    /// live mapping under the left trigger and its right trigger input one
+    /// under the right, both on; not with either mapping dead or input off,
+    /// nor with each under the other's trigger.
+    #[test]
+    fn both_triggers_read_by_a_script() {
+        use super::{SCRIPT_TRIGGERS, TRIGGER_SOURCES};
+        assert!(ravana_sys::probe::install());
+        let mut memory = vec![0_u64; 0x2000];
+        let base = memory.as_mut_ptr().addr();
+        made_up(&mut memory, base);
+        let live = Live::new(base, sites());
+        let record = |at: usize| 0x2000 + SOURCE_RECORDS_AT + at * 0x78;
+        let mapping = |at: usize, input: usize| MAPPINGS + (at * 4 + input) * 0x50;
+        for (input, hash) in [(1, SCRIPT_TRIGGERS[0]), (2, SCRIPT_TRIGGERS[1])] {
+            put(
+                &mut memory,
+                VALUES + input * INPUT_VALUE_SIZE + INPUT_HASH_AT,
+                &hash.to_le_bytes(),
+            );
+        }
+        put(&mut memory, record(0), &TRIGGER_SOURCES[0].to_le_bytes());
+        put(&mut memory, record(1), &TRIGGER_SOURCES[1].to_le_bytes());
+        assert_eq!(live.script_triggers(), Some(true));
+        put(&mut memory, mapping(1, 2) + MAPPING_LIVE_AT, &[0]);
+        assert_eq!(live.script_triggers(), Some(false), "the right one dead");
+        put(&mut memory, mapping(1, 2) + MAPPING_LIVE_AT, &[1]);
+        turn_off(&mut memory, 1);
+        assert_eq!(live.script_triggers(), Some(false), "the left one off");
+        put(
+            &mut memory,
+            VALUES + INPUT_VALUE_SIZE + INPUT_FLAGS_AT,
+            &[INPUT_ENABLED],
+        );
+        put(&mut memory, record(0), &TRIGGER_SOURCES[1].to_le_bytes());
+        put(&mut memory, record(1), &TRIGGER_SOURCES[0].to_le_bytes());
+        put(&mut memory, mapping(1, 1) + MAPPING_LIVE_AT, &[0]);
+        put(&mut memory, mapping(0, 2) + MAPPING_LIVE_AT, &[0]);
+        assert_eq!(
+            live.script_triggers(),
+            Some(false),
+            "each under the other's"
+        );
     }
 
     /// The left button is the melee attack's while the game has a melee

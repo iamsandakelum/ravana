@@ -73,6 +73,14 @@ const TRIM_STEP_MOST: Micros = 100_000;
 /// The triggers a squeeze pulls, by their place in the squeezes.
 const SQUEEZED: [Control; 2] = [Control::LeftTrigger, Control::RightTrigger];
 
+/// How fast a trigger a key holds rises while a script reads both
+/// triggers, of its whole travel a second.
+const DRILL_RISE: f32 = 0.8;
+
+/// How fast such a trigger falls once its keys let go, of its whole travel
+/// a second.
+const DRILL_FALL: f32 = 0.6;
+
 /// A change of a control that the game must read before the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Change {
@@ -265,6 +273,15 @@ pub struct Mapper {
     squeezes: [Option<f32>; 2],
     /// When the last step was, for the trims.
     stepped: Option<Micros>,
+    /// Whether a script reads both triggers at once, as a drill does: keys
+    /// holding a trigger then raise it gradually and lower it once let go.
+    drill: bool,
+    /// How far each trigger is raised in a drill, of 1, in [`SQUEEZED`]'s
+    /// order.
+    drilled: [f32; 2],
+    /// The triggers a key held as the drill ended, kept from the game until
+    /// their keys let go, so the drill's end pulls no trigger fully.
+    held_over: [bool; 2],
 }
 
 impl Default for Mapper {
@@ -283,6 +300,9 @@ impl Default for Mapper {
             left_also: None,
             squeezes: [None; 2],
             stepped: None,
+            drill: false,
+            drilled: [0.0; 2],
+            held_over: [false; 2],
         }
     }
 }
@@ -429,7 +449,11 @@ impl Mapper {
             }
         }
         self.free_look = free_look;
-        self.squeeze(now, squeezed, trims);
+        let step = self
+            .stepped
+            .replace(now)
+            .map_or(0, |before| now.saturating_sub(before).min(TRIM_STEP_MOST));
+        self.squeeze(step, squeezed, trims);
         if BOTH_STICKS.iter().all(|stick| reached[stick.index()]) {
             for stick in BOTH_STICKS {
                 held[stick.index()] = true;
@@ -438,6 +462,7 @@ impl Mapper {
         if let Some(control) = self.aiming {
             held[control.index()] = true;
         }
+        self.drill_triggers(&mut held, step);
         let at_once = std::mem::take(&mut self.at_once);
         for (presser, held) in self.pressers.iter_mut().zip(held) {
             if at_once {
@@ -650,14 +675,10 @@ impl Mapper {
         self.free_look
     }
 
-    /// Moves each trigger's squeeze to `now`: where a key `squeezed` it,
-    /// half at first, then further or less as its `trims` held say, a
-    /// whole sweep in [`SWEEP`]; none where no key squeezes it.
-    fn squeeze(&mut self, now: Micros, squeezed: [bool; 2], trims: [i8; 2]) {
-        let step = self
-            .stepped
-            .replace(now)
-            .map_or(0, |before| now.saturating_sub(before).min(TRIM_STEP_MOST));
+    /// Moves each trigger's squeeze on by a step of `step`: where a key
+    /// `squeezed` it, half at first, then further or less as its `trims`
+    /// held say, a whole sweep in [`SWEEP`]; none where no key squeezes it.
+    fn squeeze(&mut self, step: Micros, squeezed: [bool; 2], trims: [i8; 2]) {
         let moved = fraction(step, SWEEP);
         for ((level, held), trim) in self.squeezes.iter_mut().zip(squeezed).zip(trims) {
             *level = held.then(|| {
@@ -665,6 +686,56 @@ impl Mapper {
                     (level + f32::from(trim.signum()) * moved).clamp(0.0, 1.0)
                 })
             });
+        }
+    }
+
+    /// Keeps the triggers the keys hold, of `held`, from the pad in a drill,
+    /// where they rise and fall by a step of `step` instead, and while a
+    /// trigger held as a drill ended stays held.
+    fn drill_triggers(&mut self, held: &mut [bool; CONTROLS], step: Micros) {
+        let pulled = SQUEEZED.map(|trigger| held[trigger.index()]);
+        if self.drill {
+            self.held_over = pulled;
+        } else {
+            for (over, pulled) in self.held_over.iter_mut().zip(pulled) {
+                *over &= pulled;
+            }
+        }
+        for (trigger, over) in SQUEEZED.into_iter().zip(self.held_over) {
+            if self.drill || over {
+                held[trigger.index()] = false;
+            }
+        }
+        self.ramp(step, pulled);
+    }
+
+    /// Moves each trigger's level in a drill on by a step of `step`: up at
+    /// [`DRILL_RISE`] while a key `pulled` it, down at [`DRILL_FALL`] once
+    /// let go, and at rest while its squeeze holds it, the squeeze saying
+    /// exactly how far.
+    fn ramp(&mut self, step: Micros, pulled: [bool; 2]) {
+        if !self.drill {
+            return;
+        }
+        let seconds = fraction(step, 1_000_000);
+        for ((level, pulled), squeeze) in self.drilled.iter_mut().zip(pulled).zip(self.squeezes) {
+            *level = if squeeze.is_some() {
+                0.0
+            } else {
+                let rate = if pulled { DRILL_RISE } else { -DRILL_FALL };
+                (*level + rate * seconds).clamp(0.0, 1.0)
+            };
+        }
+    }
+
+    /// Has keys holding a trigger raise it gradually, and lower it once let
+    /// go, while `on`, as a drill whose script reads both triggers asks; a
+    /// change starts both triggers from rest, and a trigger a key holds as
+    /// the drill ends stays from the game until that key lets go.
+    pub(crate) fn drill(&mut self, on: bool) {
+        if on != self.drill {
+            self.drill = on;
+            self.drilled = [0.0; 2];
         }
     }
 
@@ -718,8 +789,14 @@ impl Mapper {
                 pad.right_trigger = 1.0;
             }
         }
-        pad.left_trigger = pad.left_trigger.max(self.squeezes[0].unwrap_or(0.0));
-        pad.right_trigger = pad.right_trigger.max(self.squeezes[1].unwrap_or(0.0));
+        pad.left_trigger = pad
+            .left_trigger
+            .max(self.squeezes[0].unwrap_or(0.0))
+            .max(self.drilled[0]);
+        pad.right_trigger = pad
+            .right_trigger
+            .max(self.squeezes[1].unwrap_or(0.0))
+            .max(self.drilled[1]);
         let round = situation(self.stack).0.round_stick();
         let unit = |value: i32| f32::from(i8::try_from(value.signum()).unwrap_or(0));
         let rim = |(x, y): (i32, i32)| {

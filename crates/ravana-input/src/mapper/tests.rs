@@ -227,6 +227,49 @@ fn squeezes_pull_the_triggers_partway() {
     );
 }
 
+/// While a script reads both triggers, as a drill does, the left button
+/// raises the right trigger gradually, about 0.8 of its travel a second,
+/// and it falls at 0.6 once let go, where it otherwise pulls it fully at
+/// once; O still holds it exactly halfway. A trigger held as the drill
+/// ends stays from the game until its key lets go, then pulls fully again.
+#[test]
+fn a_drill_ramps_the_triggers() {
+    let mut run = Run::new(ON_FOOT);
+    run.mapper.drill(true);
+    run.step(&[Event::Down(key("Mouse1"))]);
+    run.wait(500_000);
+    let raised = run.last.right_trigger;
+    assert!((0.35..0.45).contains(&raised), "{raised}");
+    run.step(&[Event::Up(key("Mouse1"))]);
+    run.wait(250_000);
+    let lowered = run.last.right_trigger;
+    assert!((0.2..0.3).contains(&lowered), "{lowered}");
+    run.step(&[Event::Down(key("O"))]);
+    run.wait(40_000);
+    assert!(
+        is(run.last.right_trigger, 0.5),
+        "{}",
+        run.last.right_trigger
+    );
+    run.step(&[Event::Up(key("O")), Event::Down(key("Mouse1"))]);
+    run.wait(100_000);
+    run.mapper.drill(false);
+    run.wait(200_000);
+    assert!(
+        is(run.last.right_trigger, 0.0),
+        "held over: {}",
+        run.last.right_trigger
+    );
+    run.step(&[Event::Up(key("Mouse1"))]);
+    run.step(&[Event::Down(key("Mouse1"))]);
+    run.wait(100_000);
+    assert!(
+        is(run.last.right_trigger, 1.0),
+        "{}",
+        run.last.right_trigger
+    );
+}
+
 /// With empty hands the left button holds the melee button too, for as
 /// long as it is held; without, it only attacks.
 #[test]
