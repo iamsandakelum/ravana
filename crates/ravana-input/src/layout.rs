@@ -225,6 +225,18 @@ pub(crate) const BUTTON_SOURCES: [Control; 16] = [
     Control::Menu,
 ];
 
+/// The one control of `buttons`, a bit each in [`BUTTON_SOURCES`] order,
+/// when exactly one is set.
+#[must_use]
+pub(crate) fn single_button(buttons: u16) -> Option<Control> {
+    if !buttons.is_power_of_two() {
+        return None;
+    }
+    BUTTON_SOURCES
+        .get(usize::try_from(buttons.trailing_zeros()).ok()?)
+        .copied()
+}
+
 /// The game's inputs whose buttons tell its layouts apart, by the hash of
 /// each input's name, with the situation and the action by the layouts'
 /// own name that the input is in them: on foot sprinting, jumping,
@@ -1051,6 +1063,16 @@ mod tests {
             wheel(Control::B),
             Layout::Experimental.bit() | Layout::LeftHanded.bit()
         );
+    }
+
+    /// One button set names its control; none or two name nothing.
+    #[test]
+    fn a_single_button_names_its_control() {
+        use super::single_button;
+        assert_eq!(single_button(1 << 11), Some(Control::RightShoulder));
+        assert_eq!(single_button(1), Some(Control::Up));
+        assert_eq!(single_button(0), None);
+        assert_eq!(single_button((1 << 11) | (1 << 5)), None);
     }
 
     /// Every input that tells the layouts apart names an action some

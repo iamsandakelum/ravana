@@ -55,7 +55,7 @@ use crate::layer::{Layer, Stack};
 use crate::layout::{self, Family, Situation};
 use crate::lost::{self, Lost};
 use crate::map;
-use crate::mapper::{Event, Mapper};
+use crate::mapper::{Event, Mapper, Route};
 use crate::menu::{self, Feed};
 use crate::motion::{self, Look, Pointer, Speed, Wheel};
 use crate::pad::{self, Pad};
@@ -188,6 +188,11 @@ struct Input {
     drill: (Micros, bool),
     /// When the game's live mappings were last read for its layout.
     layout_read: Micros,
+    /// When the game's dive input was last read, and the one button it
+    /// then read its dive on, while it did.
+    dive: (Micros, Option<Control>),
+    /// The keys routed to other controls this step.
+    routes: Vec<Route>,
     /// Whether the game held its camera on foot at the last step, and how
     /// many changes of it were logged.
     held: (bool, u32),
@@ -259,6 +264,8 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         melee: (0, false),
         drill: (0, false),
         layout_read: 0,
+        dive: (0, None),
+        routes: Vec::new(),
         held: (false, 0),
         aiming: false,
         watched: 0,
@@ -393,8 +400,9 @@ impl Input {
 
     /// Tells the mapper what the game asks of the keys in `context` beyond
     /// what `table` binds: the left button punching with empty hands, or in
-    /// a fight a script holds, and keys raising the triggers gradually while
-    /// a script reads both on foot.
+    /// a fight a script holds, the duck keys diving while the game reads its
+    /// dive, and keys raising the triggers gradually while a script reads
+    /// both on foot.
     fn arrange(&mut self, context: Context, table: &bindings::Table) {
         let hands = if self.melee.1 {
             Some(true)
@@ -402,8 +410,28 @@ impl Input {
             self.unarmed
         };
         let punch = unarmed_click() && motion::punches(&table.settings().mouse, context, hands);
-        self.mapper
-            .left_also(punch.then(|| melee_control(table)).flatten());
+        self.routes.clear();
+        if punch && let Some(control) = melee_control(table) {
+            self.routes.push(Route {
+                key: Key::mouse(1),
+                control,
+                only: false,
+            });
+        }
+        let free_foot = matches!(
+            context.stack,
+            Stack::Base(Layer::OnFoot | Layer::Aiming, None)
+        ) && !context.soft_menu;
+        if let Some(control) = self.dive.1.filter(|_| free_foot) {
+            for key in action_keys(table, Layer::OnFoot, "duck") {
+                self.routes.push(Route {
+                    key: *key,
+                    control,
+                    only: true,
+                });
+            }
+        }
+        self.mapper.route(&self.routes);
         let on_foot = matches!(
             context.stack,
             Stack::Base(Layer::OnFoot | Layer::Aiming, None)
@@ -618,7 +646,9 @@ impl Input {
             self.stick = None;
             self.melee.1 = false;
             self.drill.1 = false;
+            self.dive.1 = None;
         } else {
+            self.read_dive(now);
             self.read_stick(now);
             self.read_melee(now);
             self.read_drill(now);
@@ -726,6 +756,29 @@ impl Input {
             .map(|((_, action), buttons)| (*action, buttons))
             .collect();
         follow::live(family, layout::fitting(situation, &seen));
+    }
+
+    /// Reads at `now`, at most every [`STICK_EVERY`], the one button the
+    /// game reads its dive on while its dive input is live, as in the
+    /// water, while `RAVANA_DIVE_KEY` is on and the game's build is known;
+    /// a change is logged.
+    fn read_dive(&mut self, now: Micros) {
+        if !dive_key() || now.saturating_sub(self.dive.0) < STICK_EVERY {
+            return;
+        }
+        self.dive.0 = now;
+        let button = crate::game_view()
+            .and_then(|game| game.buttons_of(&[DIVE]))
+            .and_then(|buttons| buttons.first().copied())
+            .and_then(layout::single_button);
+        if button != self.dive.1 {
+            if let Some(control) = button {
+                tracing::info!(target: "input", button = control.name(), "the game reads its dive; the duck keys dive (RAVANA_DIVE_KEY)");
+            } else {
+                tracing::info!(target: "input", "the game no longer reads its dive; the duck keys duck");
+            }
+            self.dive.1 = button;
+        }
     }
 
     /// Reads at `now`, at most every [`STICK_EVERY`], whether a script of
@@ -1055,6 +1108,27 @@ fn unwired(slot: u32) -> bool {
 fn unarmed_click() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_UNARMED_CLICK").is_none_or(|value| value != "0"))
+}
+
+/// The hash of the name of the game's dive input.
+const DIVE: u32 = 0x0605_2D11;
+
+/// Whether the keys of the duck action on foot press the button the game
+/// reads its dive on while its dive input is live, as in the water,
+/// `RAVANA_DIVE_KEY`, on unless 0.
+fn dive_key() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_DIVE_KEY").is_none_or(|value| value != "0"))
+}
+
+/// The keys `table` binds to `layer`'s action `name`; none when it has
+/// no such action.
+fn action_keys<'a>(table: &'a bindings::Table, layer: Layer, name: &str) -> &'a [Key] {
+    table
+        .actions(layer)
+        .iter()
+        .position(|action| action.name == name)
+        .map_or(&[], |index| table.bound(layer, index))
 }
 
 /// The control the on-foot melee action presses under `table`.

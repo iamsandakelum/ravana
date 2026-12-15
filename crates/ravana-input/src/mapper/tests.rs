@@ -1,7 +1,7 @@
 //! Tests of the state machine against a game that reads the pad twice a
 //! frame at 30 frames a second, as the game does.
 
-use super::{Delivery, Event, Mapper};
+use super::{Delivery, Event, Mapper, Route};
 use crate::action::Control;
 use crate::bindings::Table;
 use crate::context::{Context, Micros};
@@ -275,7 +275,11 @@ fn a_drill_ramps_the_triggers() {
 #[test]
 fn the_left_button_can_punch() {
     let mut run = Run::new(ON_FOOT);
-    run.mapper.left_also(Some(Control::B));
+    run.mapper.route(&[Route {
+        key: key("Mouse1"),
+        control: Control::B,
+        only: false,
+    }]);
     run.step(&[Event::Down(key("Mouse1"))]);
     run.wait(60_000);
     assert_eq!(run.last.buttons & pad::B, pad::B);
@@ -283,10 +287,37 @@ fn the_left_button_can_punch() {
     run.step(&[Event::Up(key("Mouse1"))]);
     run.wait(200_000);
     assert_eq!(run.last.buttons & pad::B, 0);
-    run.mapper.left_also(None);
+    run.mapper.route(&[]);
     run.step(&[Event::Down(key("Mouse1"))]);
     run.wait(60_000);
     assert_eq!(run.last.buttons & pad::B, 0);
+}
+
+/// A key routed alone to another control holds that control and not its
+/// own while held, as the dive key does; a tap of it lands once; with the
+/// route gone it does what it did.
+#[test]
+fn a_routed_key_presses_only_its_route() {
+    let mut run = Run::new(ON_FOOT);
+    run.mapper.route(&[Route {
+        key: key("LCtrl"),
+        control: Control::RightShoulder,
+        only: true,
+    }]);
+    run.step(&[Event::Down(key("LCtrl"))]);
+    run.wait(100_000);
+    assert_eq!(run.last.buttons & pad::RIGHT_SHOULDER, pad::RIGHT_SHOULDER);
+    assert_eq!(run.last.buttons & pad::LEFT_STICK, 0);
+    run.step(&[Event::Up(key("LCtrl"))]);
+    run.wait(300_000);
+    run.step(&tap("LCtrl"));
+    run.wait(300_000);
+    assert_eq!(run.presses(pad::RIGHT_SHOULDER).len(), 2);
+    assert_eq!(run.presses(pad::LEFT_STICK), Vec::<Micros>::new());
+    run.mapper.route(&[]);
+    run.step(&[Event::Down(key("LCtrl"))]);
+    run.wait(100_000);
+    assert_eq!(run.last.buttons & pad::LEFT_STICK, pad::LEFT_STICK);
 }
 
 /// Mouse4 at the wheel is a free-look key: held, it presses nothing and

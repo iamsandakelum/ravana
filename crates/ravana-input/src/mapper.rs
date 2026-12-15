@@ -81,6 +81,19 @@ const DRILL_RISE: f32 = 0.8;
 /// a second.
 const DRILL_FALL: f32 = 0.6;
 
+/// A key whose press goes to another control for now: while the key is
+/// held it holds `control`, as well as what it does, or instead of it when
+/// `only`; each press of it owes a press of `control`, so a tap lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Route {
+    /// The key.
+    pub(crate) key: Key,
+    /// The control it holds.
+    pub(crate) control: Control,
+    /// Whether it holds that control instead of doing what it does.
+    pub(crate) only: bool,
+}
+
 /// A change of a control that the game must read before the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Change {
@@ -265,9 +278,9 @@ pub struct Mapper {
     at_once: bool,
     /// Whether a free-look key was held at the last step.
     free_look: bool,
-    /// The control the left button holds too while it is held, as the
-    /// unarmed click asks; none for none.
-    left_also: Option<Control>,
+    /// The keys whose presses go to other controls too, or instead, as the
+    /// unarmed click and the dive key ask.
+    routes: Vec<Route>,
     /// How far each trigger's squeeze pulls it, of 1, while one of its
     /// keys is held, in [`SQUEEZED`]'s order; none while none is.
     squeezes: [Option<f32>; 2],
@@ -297,7 +310,7 @@ impl Default for Mapper {
             presses: 0,
             at_once: false,
             free_look: false,
-            left_also: None,
+            routes: Vec::new(),
             squeezes: [None; 2],
             stepped: None,
             drill: false,
@@ -305,6 +318,26 @@ impl Default for Mapper {
             held_over: [false; 2],
         }
     }
+}
+
+/// What the keys held hold in one step.
+#[derive(Debug, Clone, Copy, Default)]
+struct Holding {
+    /// The controls held, by [`Control::index`].
+    held: [bool; CONTROLS],
+    /// The controls a key reaches, held or not, by [`Control::index`].
+    reached: [bool; CONTROLS],
+    /// The pushes on the left and the right stick.
+    sticks: [Pushes; 2],
+    /// Whether a walk key is held.
+    walk: bool,
+    /// Whether a free-look key is held.
+    free_look: bool,
+    /// Whether a key squeezes each trigger, in [`SQUEEZED`]'s order.
+    squeezed: [bool; 2],
+    /// How the trims held move each trigger's squeeze, in [`SQUEEZED`]'s
+    /// order.
+    trims: [i8; 2],
 }
 
 /// The keys pushing one stick: on each axis, the way the key pressed last
@@ -387,67 +420,15 @@ impl Mapper {
             }
         }
         self.arm(now, table.settings().hold_time);
-        let mut held = [false; CONTROLS];
-        let mut reached = [false; CONTROLS];
-        let mut sticks = [Pushes::default(); 2];
-        let mut walk = false;
-        let mut free_look = false;
-        let mut squeezed = [false; 2];
-        let mut trims = [0_i8; 2];
-        let left = Key::mouse(1).index();
-        for (index, state) in self.keys.iter().enumerate() {
-            if !state.down || state.arms_at.is_some() {
-                continue;
-            }
-            if index == left
-                && let Some(control) = self.left_also
-            {
-                held[control.index()] = true;
-                reached[control.index()] = true;
-            }
-            let output = if state.epoch == self.epoch {
-                state.output
-            } else if state.analog {
-                Key::from_index(index)
-                    .and_then(|key| table.slot(self.stack, key))
-                    .map(|slot| slot.output)
-                    .filter(|output| analog(*output))
-            } else {
-                None
-            };
-            if let Some(control) = output.and_then(Output::control) {
-                reached[control.index()] = true;
-            }
-            match output {
-                Some(Output::Button(control) | Output::HoldOnly(control)) => {
-                    held[control.index()] = true;
-                }
-                Some(Output::Axis(control)) => {
-                    if let Some((side, (x, y))) = control.stick() {
-                        sticks[usize::from(side == Stick::Right)].push(x, y, state.order);
-                    }
-                }
-                Some(Output::Walk) => walk = true,
-                Some(Output::FreeLook) => free_look = true,
-                Some(Output::Squeeze(control)) => {
-                    if let Some(at) = SQUEEZED.iter().position(|side| *side == control) {
-                        squeezed[at] = true;
-                    }
-                }
-                Some(Output::Trim(control, more)) => {
-                    if let Some(at) = SQUEEZED.iter().position(|side| *side == control) {
-                        trims[at] += if more { 1 } else { -1 };
-                    }
-                }
-                Some(Output::Sticks) => {
-                    for stick in BOTH_STICKS {
-                        held[stick.index()] = true;
-                        reached[stick.index()] = true;
-                    }
-                }
-                _ => {}
-            }
-        }
+        let Holding {
+            mut held,
+            reached,
+            sticks,
+            walk,
+            free_look,
+            squeezed,
+            trims,
+        } = self.holding(table);
         self.free_look = free_look;
         let step = self
             .stepped
@@ -566,6 +547,9 @@ impl Mapper {
             }
             return;
         }
+        if self.route_press(key, now) {
+            return;
+        }
         let hold = table.settings().hold_time;
         match output {
             Some(Output::Button(_) | Output::Tap(_) | Output::HoldOnly(_)) if key.is_alt() => {
@@ -663,10 +647,24 @@ impl Mapper {
         self.pressers[control.index()].owe(now);
     }
 
-    /// Has the left button hold `control` too while it is held, from the
-    /// next step; none for nothing more.
-    pub(crate) const fn left_also(&mut self, control: Option<Control>) {
-        self.left_also = control;
+    /// Owes a press of each control a route of `key` goes to, at `now`:
+    /// whether a route takes the key's press instead of what it does.
+    fn route_press(&mut self, key: Key, now: Micros) -> bool {
+        let mut only = false;
+        for route in &self.routes {
+            if route.key == key {
+                self.pressers[route.control.index()].owe(now);
+                only |= route.only;
+            }
+        }
+        only
+    }
+
+    /// Has the keys of `routes` go to their controls from this step on, in
+    /// place of the routes before.
+    pub(crate) fn route(&mut self, routes: &[Route]) {
+        self.routes.clear();
+        self.routes.extend_from_slice(routes);
     }
 
     /// Whether a free-look key was held at the last step.
@@ -687,6 +685,75 @@ impl Mapper {
                 })
             });
         }
+    }
+
+    /// What the keys held hold now in `table`: the controls held and
+    /// reached, the sticks pushed, and whether they walk, look freely,
+    /// squeeze or trim the triggers; a key routed elsewhere holds its
+    /// route, and its own output too unless the route takes it alone.
+    fn holding(&self, table: &Table) -> Holding {
+        let mut holding = Holding::default();
+        for (index, state) in self.keys.iter().enumerate() {
+            if !state.down || state.arms_at.is_some() {
+                continue;
+            }
+            let mut own = true;
+            for route in self
+                .routes
+                .iter()
+                .filter(|route| route.key.index() == index)
+            {
+                holding.held[route.control.index()] = true;
+                holding.reached[route.control.index()] = true;
+                own &= !route.only;
+            }
+            if !own {
+                continue;
+            }
+            let output = if state.epoch == self.epoch {
+                state.output
+            } else if state.analog {
+                Key::from_index(index)
+                    .and_then(|key| table.slot(self.stack, key))
+                    .map(|slot| slot.output)
+                    .filter(|output| analog(*output))
+            } else {
+                None
+            };
+            if let Some(control) = output.and_then(Output::control) {
+                holding.reached[control.index()] = true;
+            }
+            match output {
+                Some(Output::Button(control) | Output::HoldOnly(control)) => {
+                    holding.held[control.index()] = true;
+                }
+                Some(Output::Axis(control)) => {
+                    if let Some((side, (x, y))) = control.stick() {
+                        holding.sticks[usize::from(side == Stick::Right)].push(x, y, state.order);
+                    }
+                }
+                Some(Output::Walk) => holding.walk = true,
+                Some(Output::FreeLook) => holding.free_look = true,
+                Some(Output::Squeeze(control)) => {
+                    if let Some(at) = SQUEEZED.iter().position(|side| *side == control) {
+                        holding.squeezed[at] = true;
+                    }
+                }
+                Some(Output::Trim(control, more)) => {
+                    if let Some(at) = SQUEEZED.iter().position(|side| *side == control) {
+                        holding.trims[at] += if more { 1 } else { -1 };
+                    }
+                }
+                Some(Output::Sticks) => {
+                    for stick in BOTH_STICKS {
+                        holding.held[stick.index()] = true;
+                        holding.reached[stick.index()] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        holding
     }
 
     /// Keeps the triggers the keys hold, of `held`, from the pad in a drill,
