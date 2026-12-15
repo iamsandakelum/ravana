@@ -1471,7 +1471,10 @@ mod tests {
     }
 
     /// The processor times read, the PC's busy time within its total, and
-    /// none going back after some work of this process's.
+    /// this process's time and the PC's total not going back after some
+    /// work of this process's. The busy time may: Windows counts a
+    /// processor's idle time apart from its kernel time, so the idle time
+    /// taken from the total can run ahead between two reads.
     #[test]
     fn reads_processor_times() {
         let before = times().unwrap();
@@ -1483,7 +1486,8 @@ mod tests {
         }
         let after = times().unwrap();
         assert!(after.process > before.process);
-        assert!(after.total >= before.total && after.busy >= before.busy);
+        assert!(after.total >= before.total);
+        assert!(after.busy <= after.total);
     }
 
     /// A thread's clock, read from another thread, grows by about the time
