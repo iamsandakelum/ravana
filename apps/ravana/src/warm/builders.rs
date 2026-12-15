@@ -886,17 +886,15 @@ fn watch(state: &mut State) {
 /// workers graph's cells, as [`slots_of`] gives them.
 fn tally(pass: &Pass<'_, '_>, state: &State, began: Instant) -> Tally {
     let sum = |count: fn(&Shared<'_>) -> u64| pass.books.iter().map(|shared| count(shared)).sum();
-    let built: u64 = sum(|shared| shared.built.load(std::sync::atomic::Ordering::Relaxed));
-    let identical: u64 = sum(|shared| shared.identical.load(std::sync::atomic::Ordering::Relaxed));
-    let refused: u64 = sum(|shared| shared.refused.load(std::sync::atomic::Ordering::Relaxed));
-    let left_out: u64 = sum(|shared| shared.left_out.load(std::sync::atomic::Ordering::Relaxed));
+    let built: u64 = sum(|shared| shared.built.load(Ordering::Relaxed));
+    let identical: u64 = sum(|shared| shared.identical.load(Ordering::Relaxed));
+    let refused: u64 = sum(|shared| shared.refused.load(Ordering::Relaxed));
+    let left_out: u64 = sum(|shared| shared.left_out.load(Ordering::Relaxed));
     let left_out_why = pass.books.iter().fold(0, |bits, shared| {
-        bits | shared
-            .left_out_why
-            .load(std::sync::atomic::Ordering::Relaxed)
+        bits | shared.left_out_why.load(Ordering::Relaxed)
     });
-    let set_aside: u64 = sum(|shared| shared.set_aside.load(std::sync::atomic::Ordering::Relaxed));
-    let queued: u64 = sum(|shared| shared.left.load(std::sync::atomic::Ordering::Relaxed));
+    let set_aside: u64 = sum(|shared| shared.set_aside.load(Ordering::Relaxed));
+    let queued: u64 = sum(|shared| shared.left.load(Ordering::Relaxed));
     let starting = state
         .builders
         .iter()
@@ -931,7 +929,7 @@ fn tally(pass: &Pass<'_, '_>, state: &State, began: Instant) -> Tally {
 /// The records `pass`'s books have told of so far: built, found built,
 /// refused or set aside.
 fn told(pass: &Pass<'_, '_>) -> u64 {
-    let ordering = std::sync::atomic::Ordering::Relaxed;
+    let ordering = Ordering::Relaxed;
     pass.books
         .iter()
         .map(|shared| {
