@@ -227,6 +227,53 @@ impl AmdForms {
     }
 }
 
+/// Programs a switch names by their short hashes, 16 hex digits each with
+/// commas between, at most eight of them; or every program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Programs {
+    /// Whether it names every program.
+    every: bool,
+    /// The programs named, 0 in a place none takes.
+    keys: [u64; 8],
+}
+
+impl Programs {
+    /// None.
+    pub const NONE: Self = Self {
+        every: false,
+        keys: [0; 8],
+    };
+
+    /// The programs `text` names: every one where an entry is `all`; else
+    /// the keys it lists, 16 hex digits each, commas between, spaces
+    /// around each ignored, the first eight taken and anything else left
+    /// out; none where it is unset.
+    pub fn parse(text: Option<&str>) -> Self {
+        let Some(text) = text else {
+            return Self::NONE;
+        };
+        if text
+            .split(',')
+            .any(|entry| entry.trim().eq_ignore_ascii_case("all"))
+        {
+            return Self {
+                every: true,
+                keys: [0; 8],
+            };
+        }
+        let mut keys = [0; 8];
+        for (place, key) in keys.iter_mut().zip(crate::lift::listed_keys(text)) {
+            *place = key;
+        }
+        Self { every: false, keys }
+    }
+
+    /// Whether it names the program of key `key`.
+    pub fn holds(self, key: u64) -> bool {
+        self.every || (key != 0 && self.keys.contains(&key))
+    }
+}
+
 /// The switches a lowering reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[expect(
@@ -450,6 +497,16 @@ pub struct LowerSwitches {
     /// card read their user data at rows the driver cannot know
     /// ([`HostFacts::hides_rows`]); no other card's programs read them so.
     pub user_zero: bool,
+    /// The pixel programs that leave at their kills on an AMD card: a lane
+    /// whose compare decides that every last export leaves its pixel out is
+    /// discarded where the compare is made, rather than running on to the
+    /// export.
+    pub kills_leave: Programs,
+    /// Whether a pixel program's helper lanes keep their own value at a
+    /// first-lane read, as the host's wave operations leave them out; on an
+    /// AMD card without it they take the value read, and the program asks
+    /// nothing of which lanes are helpers.
+    pub helper_lanes: bool,
 }
 
 impl Default for LowerSwitches {
@@ -503,6 +560,8 @@ impl Default for LowerSwitches {
             node_tests: NodeTests::Missed,
             amd: AmdForms::ALL,
             user_zero: true,
+            kills_leave: Programs::NONE,
+            helper_lanes: true,
         }
     }
 }

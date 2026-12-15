@@ -89,6 +89,9 @@ mod integer;
 mod joined;
 #[cfg(test)]
 mod joined_tests;
+mod kills;
+#[cfg(test)]
+mod kills_tests;
 mod lanes;
 #[cfg(test)]
 mod last_resort_tests;

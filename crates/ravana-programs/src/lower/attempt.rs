@@ -14,6 +14,7 @@ use super::halves::{
     HALF, Halves, Numbers, Pairs, WIDE, WaveBases, Weighed, decide, reserve_bases, takes_turns,
 };
 use super::joined::IndexJoin;
+use super::kills::kills_of;
 use super::lds::lds_reach;
 use super::operand::Unchosen;
 use super::options::{AmdForms, HostFacts, LowerModes, LowerSwitches};
@@ -189,6 +190,11 @@ pub(super) struct Attempt<'a> {
     /// The lane's bit of each vector compare or carry result made, by the
     /// result's low dword.
     pub(super) lane_bits: FastMap<Value, dxil::Value>,
+    /// In a pixel program that leaves at its kills, the compare results
+    /// whose lane bit set to the value given leaves the pixel out at every
+    /// last export, by their low dwords: the lanes discarded where each is
+    /// made. Empty in any other program.
+    pub(super) kills: FastMap<Value, bool>,
     /// Why a vector compare could not make its lane's bit, by the result's
     /// low dword.
     pub(super) lane_failures: FastMap<Value, &'static str>,
@@ -406,6 +412,10 @@ impl<'a> Attempt<'a> {
     /// Refuses a program of a stage the lowering does not take, and one
     /// whose halves' shared dwords pass what the host gives a group, with
     /// the blocks the form decision found needing every lane.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the attempt's state, a field a line, is all set here"
+    )]
     pub(super) fn new(
         input: &LowerInput<'a>,
         missing: &'a BTreeMap<Value, &'static str>,
@@ -419,6 +429,7 @@ impl<'a> Attempt<'a> {
         let ir = &input.prepared.program;
         let defs = ir.defs();
         let host_mask_reads = host_mask_reads(native.stage, ir, &input.prepared.lanes, &defs);
+        let kills = kills_of(input, &defs);
         let group = match &native.io {
             StageIo::Compute(dispatch) => Some(dispatch.threads),
             _ => mesh.map(|outputs| outputs.threads),
@@ -489,6 +500,7 @@ impl<'a> Attempt<'a> {
             place: vec![usize::MAX; ir.blocks.len()],
             booleans: Booleans::default(),
             lane_bits: FastMap::default(),
+            kills,
             lane_failures: FastMap::default(),
             unchosen: FastMap::default(),
             nests: Vec::new(),
@@ -675,6 +687,7 @@ impl<'a> Attempt<'a> {
         while let Some(op) = ops.get(place) {
             self.site = Site { block, op: place };
             self.instruction(op)?;
+            self.leave_at_kills(op);
             match self.section_end(block, place) {
                 Some(end) => {
                     let taken = self

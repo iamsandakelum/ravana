@@ -9,7 +9,7 @@ use crate::dxil::Passes;
 use crate::dxil::container::Kind;
 use crate::emit::early_depth::early_depth_switch;
 use crate::lift::{SeeThrough, Steps};
-use crate::lower::options::{AmdForms, LowerSwitches, NodeTests};
+use crate::lower::options::{AmdForms, LowerSwitches, NodeTests, Programs};
 
 /// The AMD card's forms by the switch that leaves each out with `0`.
 const AMD_SWITCHES: [(AmdForms, &str); 11] = [
@@ -207,8 +207,11 @@ impl LoopLimit {
 /// walks taking each lane's own value where the console reads a wave's
 /// first lane unless `RAVANA_RT_STEPS_OWN_LANES` is `0`; and an NVIDIA
 /// card's vertex, pixel and mesh programs reading their user data at rows
-/// the driver cannot know unless `RAVANA_USER_ZERO` is `0`. The loop limit
-/// keeps its default, as only a diagnostics build reads it.
+/// the driver cannot know unless `RAVANA_USER_ZERO` is `0`; on an AMD
+/// card, the pixel programs `RAVANA_AMD_KILLS_LEAVE` names leaving at
+/// their kills, and pixel programs' helper lanes keeping their own value at
+/// a first-lane read unless `RAVANA_AMD_HELPER_LANES` is `0`. The loop
+/// limit keeps its default, as only a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
@@ -284,6 +287,8 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
             NodeTests::Missed
         },
         user_zero: read("RAVANA_USER_ZERO").as_deref() != Some("0"),
+        kills_leave: Programs::parse(read("RAVANA_AMD_KILLS_LEAVE").as_deref()),
+        helper_lanes: read("RAVANA_AMD_HELPER_LANES").as_deref() != Some("0"),
         ..LowerSwitches::default()
     }
 }

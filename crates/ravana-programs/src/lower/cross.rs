@@ -252,7 +252,8 @@ impl Attempt<'_> {
     /// lane where the guard holds in none; a pixel program's helper lanes
     /// take their own value, as the console's whole-quad mode keeps them in
     /// the loops that read the first lane while the host's wave operations
-    /// leave them out; into an SGPR without a guard.
+    /// leave them out, unless on an AMD card `RAVANA_AMD_HELPER_LANES` is
+    /// `0`; into an SGPR without a guard.
     ///
     /// # Errors
     ///
@@ -282,7 +283,7 @@ impl Attempt<'_> {
                 self.select(any, read, first)
             }
         };
-        let read = if self.native.stage == Stage::Ps {
+        let read = if self.helpers_own() {
             let helper = self.helper_lane();
             self.select(helper, value, read)
         } else {
@@ -290,6 +291,13 @@ impl Attempt<'_> {
         };
         self.write_scalars(op, read);
         Ok(())
+    }
+
+    /// Whether a first-lane read gives the helper lanes their own value: in
+    /// a pixel program, unless on an AMD card `RAVANA_AMD_HELPER_LANES` is
+    /// `0`.
+    fn helpers_own(&self) -> bool {
+        self.native.stage == Stage::Ps && (self.switches.helper_lanes || !self.host.amd)
     }
 
     /// Whether source 1 of the lane read `op` is a host lane: the first lane
@@ -368,7 +376,7 @@ impl Attempt<'_> {
     /// [`Attempt::host_first_lane`] of a program reading its half of a host
     /// wave of 64, `value` read: the value of the half's first lane under
     /// the guard, else of the half's first lane; a pixel program's helper
-    /// lanes their own value.
+    /// lanes their own value, unless `RAVANA_AMD_HELPER_LANES` is `0`.
     ///
     /// # Errors
     ///
@@ -387,7 +395,7 @@ impl Attempt<'_> {
         let base = self.half_base();
         let lane = self.binary(Binary::Add, lowest, base);
         let read = self.read_lane_at(value, lane);
-        let read = if self.native.stage == Stage::Ps {
+        let read = if self.helpers_own() {
             let helper = self.helper_lane();
             self.select(helper, value, read)
         } else {
