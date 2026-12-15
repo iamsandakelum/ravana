@@ -26,7 +26,7 @@ use super::card::{
     lanes_ran_keeping, lanes_ran_listed, lanes_ran_rooted, lanes_ran_with_strides, lowered,
     table_program, validated_as, validated_in, validated_with, viewing,
 };
-use super::options::{HostFacts, LowerModes, LowerSwitches};
+use super::options::{HostFacts, LayerForms, LowerModes, LowerSwitches};
 use super::reads::{IndexSource, PickedIndex, TableRead, ViewNeed, collected};
 use super::word_views::word_view;
 use crate::emit::binding::{HostWord, LISTS_SLOT, TABLE_CBVS, WordKind};
@@ -1615,9 +1615,10 @@ fn without(name: &'static str) -> LowerSwitches {
 /// for writing it never writes through is stored through that view once,
 /// past its last element: its translation differs from the one for AMD's
 /// own driver, which `RAVANA_AMD_WRITTEN_VIEWS=0` keeps under the layer
-/// too, and another card's under the layer is its plain one. Both AMD
-/// forms read what the view holds on WARP and the card, the store past
-/// the end changing nothing.
+/// too, and another card's under the layer is its plain one, the layer's
+/// own forms, which every card takes there, left out. Both AMD forms read
+/// what the view holds on WARP and the card, the store past the end
+/// changing nothing.
 #[test]
 fn coherent_views_only_read_are_written_too() {
     let dwords: Vec<u32> = (0..64).map(|dword| 0xD000_0000 | dword).collect();
@@ -1655,10 +1656,14 @@ fn coherent_views_only_read_are_written_too() {
         };
         validated_with(&native, facts, switches)
     };
-    let layer = lowered(true, true, LowerSwitches::default());
+    let formless = |switches: LowerSwitches| LowerSwitches {
+        layer: LayerForms::NONE,
+        ..switches
+    };
+    let layer = lowered(true, true, formless(LowerSwitches::default()));
     let own = lowered(true, false, LowerSwitches::default());
-    let off = lowered(true, true, without("RAVANA_AMD_WRITTEN_VIEWS"));
-    let other = lowered(false, true, LowerSwitches::default());
+    let off = lowered(true, true, formless(without("RAVANA_AMD_WRITTEN_VIEWS")));
+    let other = lowered(false, true, formless(LowerSwitches::default()));
     let plain = lowered(false, false, LowerSwitches::default());
     assert_ne!(layer.finished.container, own.finished.container);
     assert_eq!(off.finished.container, own.finished.container);

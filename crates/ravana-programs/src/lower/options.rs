@@ -266,8 +266,15 @@ impl LayerForms {
     /// group's threads, where the translation reads a wave's lanes as runs
     /// of the group's flat numbers.
     pub const FLAT_GROUPS: Self = Self(4);
+    /// A typed texel load through a view declared as four floats whose
+    /// channels the program uses as integers somewhere and never as floats
+    /// reads four 32-bit unsigned integers through the view declared so:
+    /// the layer declares a view read as floats as an image of floats,
+    /// which a Vulkan driver may read from a view of an integer format as
+    /// floats made of its integers.
+    pub const INTEGER_LOADS: Self = Self(8);
     /// Every form.
-    pub const ALL: Self = Self(7);
+    pub const ALL: Self = Self(15);
 
     /// Whether every form of `forms` is kept.
     pub const fn keeps(self, forms: Self) -> bool {

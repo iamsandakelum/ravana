@@ -1054,6 +1054,9 @@ impl Program {
         if passes.contains(Passes::GATES) && kind != Kind::Pixel {
             self.module.gate();
         }
+        if self.layer.keeps(LayerForms::INTEGER_LOADS) {
+            self.module.integer_loads();
+        }
         if self.layer.keeps(LayerForms::FLAT_GROUPS)
             && let Shape::Compute { threads } = self.shape
             && self

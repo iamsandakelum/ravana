@@ -16,6 +16,7 @@ mod module;
 pub mod op;
 mod pairs;
 pub mod signature;
+mod texels;
 mod tidy;
 mod usage;
 mod write;
