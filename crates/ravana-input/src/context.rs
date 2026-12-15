@@ -163,6 +163,14 @@ pub(crate) fn aimed(context: Context, aiming: bool) -> Context {
     }
 }
 
+/// Whether the game holds a fist fight: it reads its melee attacks and not
+/// its attack, `melee_only`, and reads a fight's own inputs, `own`; either
+/// alone is not a fight, as a place without shooting turns the attack off.
+#[must_use]
+pub(crate) const fn fighting(melee_only: bool, own: bool) -> bool {
+    melee_only && own
+}
+
 /// `context` with the game holding a fight that reads its melee attacks
 /// and not its attack, `fighting`: on foot, aiming or not, the fist
 /// fight's layer, whose keys attack, dodge, lock on and grapple; elsewhere
@@ -395,7 +403,7 @@ pub fn current() -> (Context, u32) {
 mod tests {
     use super::{
         Context, PHONE_TOLD, Phone, Seat, Signals, Tracker, Vehicle, aimed, current, derive,
-        fought, parachuting, publish, stack_words,
+        fighting, fought, parachuting, publish, stack_words,
     };
     use crate::layer::{Layer, Stack};
 
@@ -664,6 +672,16 @@ mod tests {
         ] {
             assert_eq!(fought(other, true), other);
         }
+    }
+
+    /// A fight needs both its melee attacks read without the attack and
+    /// its own inputs read; the attack off alone, as where shooting is
+    /// barred, is no fight.
+    #[test]
+    fn a_fight_needs_its_own_inputs() {
+        assert!(fighting(true, true));
+        assert!(!fighting(true, false), "the attack off alone");
+        assert!(!fighting(false, true));
     }
 
     /// The parachute's controls read on foot take its layer, aiming or

@@ -188,9 +188,10 @@ struct Input {
     drill: (Micros, bool),
     /// When the game's live mappings were last read for its layout.
     layout_read: Micros,
-    /// When the game's parachute controls were last read, and whether it
-    /// then read them.
-    parachute: (Micros, bool),
+    /// When the game's parachute controls and a fight's own inputs, its
+    /// block, counter or strafe, were last read, and whether it then read
+    /// each.
+    parachute: (Micros, bool, bool),
     /// When the game's dive input was last read, and the one button it
     /// then read its dive on, while it did.
     dive: (Micros, Option<Control>),
@@ -267,7 +268,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         melee: (0, false),
         drill: (0, false),
         layout_read: 0,
-        parachute: (0, false),
+        parachute: (0, false, false),
         dive: (0, None),
         routes: Vec::new(),
         held: (false, 0),
@@ -630,7 +631,7 @@ impl Input {
         } else if let Some(game) = crate::game_view() {
             let signals = game.signals();
             let aiming = self.aiming;
-            let fighting = self.melee.1 && fight_keys();
+            let fighting = context::fighting(self.melee.1, self.parachute.2) && fight_keys();
             let parachuting = self.parachute.1;
             (
                 signals.map(|signals| {
@@ -653,6 +654,7 @@ impl Input {
             self.drill.1 = false;
             self.dive.1 = None;
             self.parachute.1 = false;
+            self.parachute.2 = false;
         } else {
             self.read_dive(now);
             self.read_parachute(now);
@@ -775,17 +777,30 @@ impl Input {
     }
 
     /// Reads at `now`, at most every [`STICK_EVERY`], whether the game reads
-    /// its parachute's controls, its brakes, turns, pitch or smoke, while
-    /// `RAVANA_PARACHUTE_KEYS` is on and the game's build is known; a change
-    /// is logged.
+    /// its parachute's controls, its brakes, turns, pitch or smoke, and a
+    /// fight's own inputs, its block, counter or strafe, while
+    /// `RAVANA_PARACHUTE_KEYS` or `RAVANA_FIGHT_KEYS` is on and the game's
+    /// build is known; a change of either is logged.
     fn read_parachute(&mut self, now: Micros) {
-        if !parachute_keys() || now.saturating_sub(self.parachute.0) < STICK_EVERY {
+        if !(parachute_keys() || fight_keys()) || now.saturating_sub(self.parachute.0) < STICK_EVERY
+        {
             return;
         }
         self.parachute.0 = now;
-        let reads = crate::game_view()
-            .and_then(|game| game.live_of(&PARACHUTE))
-            .is_some_and(|live| live.contains(&true));
+        let live = crate::game_view().and_then(|game| game.live_of(&WATCHED));
+        let (parachute, fight) = live
+            .as_deref()
+            .map_or((&[][..], &[][..]), |live| live.split_at(PARACHUTE.len()));
+        let fighting = fight.contains(&true);
+        if fighting != self.parachute.2 {
+            if fighting {
+                tracing::info!(target: "input", "the game reads a fight's own inputs");
+            } else {
+                tracing::info!(target: "input", "the game no longer reads a fight's own inputs");
+            }
+            self.parachute.2 = fighting;
+        }
+        let reads = parachute_keys() && parachute.contains(&true);
         if reads != self.parachute.1 {
             if reads {
                 tracing::info!(target: "input", "the game reads its parachute's controls; the keys follow the parachute (RAVANA_PARACHUTE_KEYS)");
@@ -1050,10 +1065,10 @@ fn trigger_pairs() -> bool {
 }
 
 /// Whether the keys follow the fist fight's layer while the game holds a
-/// fight that reads its melee attacks and not its attack,
-/// `RAVANA_FIGHT_KEYS`, on unless 0: the left button and R attack, Space
-/// dodges, the right button locks on and F grapples, where the trigger the
-/// left button pulls grapples and the attack is off.
+/// fight that reads its melee attacks and not its attack, and reads a
+/// fight's own inputs, `RAVANA_FIGHT_KEYS`, on unless 0: the left button and
+/// R attack, Space dodges, the right button locks on and F grapples, where
+/// the trigger the left button pulls grapples and the attack is off.
 fn fight_keys() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_FIGHT_KEYS").is_none_or(|value| value != "0"))
@@ -1174,6 +1189,22 @@ const PARACHUTE: [u32; 5] = [
     0x8EC9_20BF,
     0xF052_6228,
     0x2574_FAB0,
+];
+
+/// The hashes of the names of a fight's own inputs: its block, counter and
+/// strafe, which no other of the game's input contexts reads.
+const FIGHT: [u32; 3] = [0xB5EE_EFB7, 0xEF3A_81B7, 0xC215_9568];
+
+/// The parachute's controls, then a fight's own inputs.
+const WATCHED: [u32; 8] = [
+    PARACHUTE[0],
+    PARACHUTE[1],
+    PARACHUTE[2],
+    PARACHUTE[3],
+    PARACHUTE[4],
+    FIGHT[0],
+    FIGHT[1],
+    FIGHT[2],
 ];
 
 /// Whether the keys follow the parachute's layer while the game reads its
