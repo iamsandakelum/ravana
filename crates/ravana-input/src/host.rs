@@ -53,7 +53,7 @@ use crate::game::{GameView, Steady};
 use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
 use crate::layout::{self, Family, Situation};
-use crate::lost::Lost;
+use crate::lost::{self, Lost};
 use crate::map;
 use crate::mapper::{Event, Mapper};
 use crate::menu::{self, Feed};
@@ -86,10 +86,6 @@ const PROBE: Duration = Duration::from_secs(1);
 
 /// XInput's controller slots.
 const SLOTS: usize = 4;
-
-/// The virtual keys of the mouse's buttons 1 to 5 as Windows numbers them,
-/// before any swap of the first two.
-const BUTTON_KEYS: [u32; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
 
 /// How many losses and returns of the keyboard and mouse are logged.
 const SWITCHES_TOLD: u32 = 8;
@@ -471,7 +467,13 @@ impl Input {
     /// as a release Raw Input lost would leave them held; the first few
     /// are logged.
     fn let_go_of_lost(&mut self, now: Micros, events: &mut Vec<Event>) {
-        let released = self.lost.released(self.gate.held(), says_up, now);
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        let read = (swapped, lost_buttons());
+        let released = self.lost.released(
+            self.gate.held(),
+            |key| lost::says_up(key, read, async_down, scan_key),
+            now,
+        );
         for key in released {
             self.gate.let_go(key);
             if !self.asked[key.index()] {
@@ -971,22 +973,11 @@ fn shown_in_front(window: usize) -> bool {
 /// for, nor for Pause or the wheel. A key of the numeric keypad is down
 /// when its number or the arrow or other key it is with Num Lock off is.
 fn windows_down(key: Key, swapped: bool) -> Option<bool> {
-    let async_down = |virtual_key: u32| {
-        let state = unsafe { GetAsyncKeyState(i32::try_from(virtual_key).unwrap_or(0)) };
-        state < 0
-    };
     if let Some(number) = key.mouse_number() {
-        let physical = match (swapped, number) {
-            (true, 1) => 2,
-            (true, 2) => 1,
-            (_, number) => number,
-        };
-        let virtual_key = BUTTON_KEYS.get(usize::from(physical).checked_sub(1)?)?;
-        return Some(async_down(*virtual_key));
+        return Some(async_down(lost::button_key(number, swapped)?));
     }
     let (code, extended) = key.scan_code()?;
-    let scan = u32::from(code) | if extended { 0xE000 } else { 0 };
-    let virtual_key = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) };
+    let virtual_key = scan_key(code, extended);
     if virtual_key == 0 {
         return None;
     }
@@ -1270,24 +1261,24 @@ fn read_message(reports: &mut Reports, wheel: &mut Wheel, handle: HRAWINPUT, gam
     read_report(&raw, reports, wheel, swapped, game);
 }
 
-/// Whether Windows says the keyboard's `key` is up now; never for a key
-/// Windows names no virtual key for, nor for Pause, a mouse button or the
-/// wheel. A key of the numeric keypad is up only when both its number and
-/// the arrow or other key it is with Num Lock off are.
-fn says_up(key: Key) -> bool {
-    let Some((code, extended)) = key.scan_code() else {
-        return false;
-    };
+/// Whether Windows says the virtual key `virtual_key` is down now.
+fn async_down(virtual_key: u32) -> bool {
+    let state = unsafe { GetAsyncKeyState(i32::try_from(virtual_key).unwrap_or(0)) };
+    state < 0
+}
+
+/// The virtual key of the scan code `code`, extended or not; 0 for none.
+fn scan_key(code: u8, extended: bool) -> u32 {
     let scan = u32::from(code) | if extended { 0xE000 } else { 0 };
-    let virtual_key = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) };
-    if virtual_key == 0 {
-        return false;
-    }
-    let up = |virtual_key: u32| {
-        let state = unsafe { GetAsyncKeyState(i32::try_from(virtual_key).unwrap_or(0)) };
-        state >= 0
-    };
-    up(virtual_key) && key::keypad_number(code, extended).is_none_or(up)
+    unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) }
+}
+
+/// Whether held mouse buttons Windows says are up are let go too,
+/// `RAVANA_LOST_BUTTONS`, on unless 0: a button's release the window or
+/// the reading missed left it aiming or firing until clicked again.
+fn lost_buttons() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_LOST_BUTTONS").is_none_or(|value| value != "0"))
 }
 
 /// Reads one report: a key, or the mouse's buttons, wheel and motion,
