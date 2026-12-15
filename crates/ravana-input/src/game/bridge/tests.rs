@@ -381,12 +381,12 @@ fn a_plain_mapping_reads_the_keyboard_device_too() {
     bridge.patch(&live, &made, aim, Native::VehicleAim);
     assert_eq!(memory.next.get(), used, "looked over again");
     assert_eq!(memory.listed(memory.list(0x1028, 0)), [aim]);
-    bridge.undo(&made);
+    assert_eq!(bridge.undo(), (1, 0));
     assert_eq!(memory.read64(aim + MAPPING_SOURCES_AT), memory.at(at::SET));
     assert_eq!(memory.read64(aim + MAPPING_STATES), memory.at(at::STATES));
     assert_eq!(memory.read32(aim + MAPPING_STATES_COUNT), 1);
     assert_eq!(memory.read32(aim + MAPPING_STATES_ROOM), 1);
-    assert_eq!(made.locks.get(), (0, 1));
+    assert_eq!(made.locks.get(), (0, 0), "no call into the game");
 }
 
 /// A mapping the game gave a new set is given the source again; one put
@@ -414,7 +414,7 @@ fn a_set_the_game_changed_is_its_own() {
         aim + MAPPING_SOURCES_AT,
         &u64::try_from(theirs).unwrap().to_le_bytes(),
     );
-    bridge.undo(&made);
+    assert_eq!(bridge.undo(), (0, 0));
     assert_eq!(memory.read64(aim + MAPPING_SOURCES_AT), theirs);
 }
 
@@ -455,7 +455,7 @@ fn a_graded_mapping_reads_the_combo_beside_the_pad() {
     );
     assert_eq!(memory.read64(aim + MAPPING_STATES), memory.at(at::STATES));
     assert_eq!(bridge.reads[Native::VehicleAim.index()], [false, true]);
-    bridge.undo(&made);
+    assert_eq!(bridge.undo(), (1, 0));
     assert_eq!(memory.read64(aim + MAPPING_SOURCES_AT), memory.at(at::SET));
 }
 
@@ -517,9 +517,18 @@ fn the_weapons_get_mappings_that_follow_the_jump() {
     );
     bridge.scan(&live, &made, wanted);
     assert_eq!(bridge.made.len(), 2, "made once");
-    bridge.undo(&made);
+    bridge.keep_made(&live, &made);
+    made.asked.borrow_mut().clear();
+    assert_eq!(bridge.undo(), (0, 2));
+    assert!(made.asked.borrow().is_empty(), "no call into the game");
     assert_eq!(memory.listed(memory.list(0x1020, 0)), Vec::<usize>::new());
     assert_eq!(memory.listed(memory.list(0x1021, 0)), Vec::<usize>::new());
+    for mapping in mappings {
+        assert_eq!(
+            ravana_sys::probe::read_u8(mapping + MAPPING_LIVE_AT),
+            Some(0)
+        );
+    }
 }
 
 /// The sources the game reads are fed only when what the keys hold

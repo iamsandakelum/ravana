@@ -7,7 +7,8 @@
 //! update's start and every function called are checked first; on a build
 //! Ravana does not know, or one whose control system differs, nothing is
 //! changed. As the process ends every change is put back where the game
-//! has not changed it since.
+//! has not changed it since, with guarded writes and no call into the
+//! game.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -197,10 +198,10 @@ extern "system" fn update(rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 {
 }
 
 /// Puts back every change made to the game's mappings, as the process
-/// ends.
+/// ends, without calling into the game.
 pub(crate) fn undo() {
-    if let Some(game) = game() {
-        ravana_input::keyboard_undo(&game);
+    if game().is_some() {
+        ravana_input::keyboard_undo();
     }
 }
 

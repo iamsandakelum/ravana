@@ -9,7 +9,8 @@
 //! lock, the mappings are kept so, and the device's sources take what the
 //! keys hold. Every change of the game's memory is kept with what it
 //! replaced, and [`Bridge::undo`] puts each back where the game has not
-//! changed it since, as the process ends.
+//! changed it since, as the process ends, with guarded writes alone and no
+//! call into the game, whose control system may be gone by then.
 
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Mutex, PoisonError};
@@ -137,6 +138,11 @@ struct Made {
     mapping: usize,
     /// The action that feeds it.
     native: Native,
+    /// The set of sources it was made reading.
+    set: usize,
+    /// Where the lists of its source's record start, once it is listed
+    /// there.
+    record: Option<usize>,
 }
 
 /// Which of an action's sources the game's mappings read: as a button, and
@@ -541,7 +547,12 @@ impl Bridge {
             return;
         }
         self.reads[native.index()][0] = true;
-        self.made.push(Made { mapping, native });
+        self.made.push(Made {
+            mapping,
+            native,
+            set,
+            record: None,
+        });
         tracing::info!(target: "input", action = native.words(), "the game's input has a mapping of the keyboard device made for it");
     }
 
@@ -574,22 +585,22 @@ impl Bridge {
     }
 
     /// Keeps the mappings made live while the jump's are, each listed under
-    /// its source while live.
-    fn keep_made(&self, live: &Live, engine: &impl Engine) {
+    /// its source while live, where it is listed kept for the process's end.
+    fn keep_made(&mut self, live: &Live, engine: &impl Engine) {
         if self.made.is_empty() {
             return;
         }
         let on_foot = live.jump_live();
-        for made in &self.made {
+        for made in &mut self.made {
             let now = probe::read_u8(made.mapping + MAPPING_LIVE_AT) == Some(1);
             if now != on_foot {
                 engine.set_live(made.mapping, on_foot);
             }
-            if on_foot
-                && let Some(record) = Self::record(engine, button_of(made.native))
-                && !listed(record, made.mapping)
-            {
-                engine.append(record, record, made.mapping);
+            if on_foot && let Some(record) = Self::record(engine, button_of(made.native)) {
+                if !listed(record, made.mapping) {
+                    engine.append(record, record, made.mapping);
+                }
+                made.record = Some(record);
             }
         }
     }
@@ -668,12 +679,14 @@ impl Bridge {
         self.feed(engine, down & wanted);
     }
 
-    /// Puts back every change made, as the process ends: each mapping's set
-    /// and states where they are still Ravana's, each mapping made let go
-    /// and taken out of its source's lists, under the system's lock; then
-    /// the keyboard device's sources let go.
-    pub(super) fn undo(&mut self, engine: &impl Engine) {
-        engine.lock();
+    /// Puts back every change made, as the process ends, with guarded
+    /// writes alone and no call into the game, whose control system may be
+    /// gone by then: each mapping's set and states where they are still
+    /// Ravana's, and each mapping made, while it still reads the set it was
+    /// made with, let go and taken out of its source's lists. How many
+    /// mappings were put back, and how many made ones let go.
+    pub(super) fn undo(&mut self) -> (usize, usize) {
+        let mut put_back = 0;
         for patch in self.patched.drain(..) {
             if pointer_at(patch.mapping + MAPPING_SOURCES_AT) != Some(patch.set) {
                 continue;
@@ -685,18 +698,23 @@ impl Bridge {
                     && put32(patch.mapping + MAPPING_STATES_ROOM, room)
                     && put_pointer(patch.mapping + MAPPING_STATES, states);
             }
+            put_back += 1;
         }
+        let mut let_go = 0;
         for made in self.made.drain(..) {
-            engine.set_live(made.mapping, false);
-            if let Some(record) = Self::record(engine, button_of(made.native)) {
+            if pointer_at(made.mapping + MAPPING_SOURCES_AT) != Some(made.set) {
+                continue;
+            }
+            let _ = ravana_sys::safe::write(made.mapping + MAPPING_LIVE_AT, &[0]);
+            if let Some(record) = made.record {
                 for which in 0..2 {
                     let _ = unlist(record + which * 0x10, made.mapping);
                 }
             }
+            let_go += 1;
         }
-        engine.unlock();
-        self.feed(engine, 0);
         self.reads = [READ_NONE; Native::ALL.len()];
+        (put_back, let_go)
     }
 }
 
@@ -713,11 +731,21 @@ pub(crate) fn frame(live: &Live, engine: &impl Engine) {
     );
 }
 
-/// Puts back every change the bridge of the run made, as the process ends.
-pub(crate) fn undo(engine: &impl Engine) {
-    let mut bridge = BRIDGE.lock().unwrap_or_else(PoisonError::into_inner);
+/// Puts back every change the bridge of the run made, as the process ends;
+/// nothing while a frame of the game's input update holds the bridge, as a
+/// thread stopped in one never lets it go.
+pub(crate) fn undo() {
+    let mut bridge = match BRIDGE.try_lock() {
+        Ok(bridge) => bridge,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            tracing::warn!(target: "input", "the game's input update held the keyboard device's mappings at the end; they are left as they are");
+            return;
+        }
+    };
     if let Some(bridge) = bridge.as_mut() {
-        bridge.undo(engine);
+        let (put_back, let_go) = bridge.undo();
+        tracing::info!(target: "input", put_back, let_go, "the game's mappings for its keyboard device are put back");
     }
 }
 
