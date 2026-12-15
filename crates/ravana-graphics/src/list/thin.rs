@@ -26,7 +26,13 @@
 //! whose takes of scratch slots leave the reserve free; with
 //! `RAVANA_THIN_DUE_FIRST` a thread takes a stream holding calls of a
 //! submitted recording before the streams in line ahead of it that hold
-//! only calls recorded ahead. The streams' line
+//! only calls recorded ahead, with `RAVANA_THIN_DUE_LARGEST` the one of
+//! those with the most chunks waiting, the oldest of them; and with
+//! `RAVANA_THIN_YIELD_TO_DUE` a thread applying a stream whose next chunk
+//! holds calls recorded ahead puts it back in line between two chunks
+//! while such a stream waits there, so no submission waits behind whole
+//! streams of work recorded ahead, each list's calls still in their
+//! order. The streams' line
 //! a second tells beside the time applying the processor time each thread
 //! had, so time a thread waited for a processor or a lock shows as the
 //! difference, and splits the time applying by the kind of core a
@@ -38,7 +44,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
@@ -99,6 +105,50 @@ pub(crate) fn force_due_first(on: Option<bool>) {
     };
     DUE_FORCED.store(word, Ordering::SeqCst);
 }
+
+/// Whether, of the streams in line holding calls of a submitted recording,
+/// a thread takes the one with the most chunks waiting, the oldest of
+/// those: `RAVANA_THIN_DUE_LARGEST`, on unless 0.
+static DUE_LARGEST: Flag = Flag::new("RAVANA_THIN_DUE_LARGEST", Rule::OnUnlessZero);
+
+/// Whether a thread applying a stream whose next chunk holds calls
+/// recorded ahead puts it back in line between two chunks while a stream
+/// holding calls of a submitted recording waits there:
+/// `RAVANA_THIN_YIELD_TO_DUE`, on unless 0.
+static YIELD_TO_DUE: Flag = Flag::new("RAVANA_THIN_YIELD_TO_DUE", Rule::OnUnlessZero);
+
+/// A test's word on putting streams back in line for those due, for the
+/// threads it cannot reach otherwise: 0 as `RAVANA_THIN_YIELD_TO_DUE`
+/// says, 1 off, 2 on.
+#[cfg(test)]
+static YIELD_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether the threads put streams back in line for those due,
+/// `RAVANA_THIN_YIELD_TO_DUE`, a test's word first.
+fn yield_to_due() -> bool {
+    #[cfg(test)]
+    match YIELD_FORCED.load(Ordering::SeqCst) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    YIELD_TO_DUE.on()
+}
+
+/// Has the threads put streams back in line for those due or not,
+/// whatever `RAVANA_THIN_YIELD_TO_DUE` says; none goes back to it.
+#[cfg(test)]
+pub(crate) fn force_yield_to_due(on: Option<bool>) {
+    let word = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    YIELD_FORCED.store(word, Ordering::SeqCst);
+}
+
+/// Streams put back in line for a stream due since the streams' last line.
+static YIELDED: AtomicU64 = AtomicU64::new(0);
 
 /// Since the streams' last line: the streams holding calls of a submitted
 /// recording that threads took from the line, their microseconds in line
@@ -361,7 +411,7 @@ static COSTS: Mutex<Vec<Cost>> = Mutex::new(Vec::new());
 
 /// A pipeline the tests have stand for a bake's, by address.
 #[cfg(test)]
-pub static TEST_BAKE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static TEST_BAKE: AtomicUsize = AtomicUsize::new(0);
 
 /// `mutex` locked, whatever a thread that panicked holding it left.
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -640,6 +690,9 @@ pub struct Stream {
     /// chunks say, set and cleared under their lock and read without it by
     /// a thread choosing a stream.
     due: AtomicBool,
+    /// The chunks waiting in it, as its pending chunks hold them, set under
+    /// their lock and read without it by a thread choosing a stream.
+    waiting: AtomicUsize,
     /// When it last went in line for a thread, in microseconds since
     /// [`EPOCH`].
     queued: AtomicU64,
@@ -732,6 +785,7 @@ impl Stream {
         let chunk = std::mem::replace(front, spare());
         let mut pending = locked(&self.pending);
         pending.chunks.push_back(chunk);
+        self.waiting.store(pending.chunks.len(), Ordering::Release);
         pending.written += 1;
         if submitted {
             pending.submitted = pending.chunks.len();
@@ -767,6 +821,7 @@ impl Stream {
             let mut pending = locked(&self.pending);
             let kept = pending.submitted;
             let dropped: Vec<Chunk> = pending.chunks.drain(kept..).collect();
+            self.waiting.store(pending.chunks.len(), Ordering::Release);
             pending.done += u64::try_from(dropped.len()).unwrap_or(u64::MAX);
             if pending.waiters > 0 {
                 self.applied.notify_all();
@@ -808,14 +863,19 @@ impl Stream {
     /// counted, and with `RAVANA_THIN_COSTS=1` each call's time by its
     /// kind; a chunk of no submitted recording stops at a drop of such
     /// calls made meanwhile, unless a submission written down since keeps
-    /// it.
-    fn apply(&self) {
+    /// it. With `RAVANA_THIN_YIELD_TO_DUE`, between two chunks the stream
+    /// goes back in line, still its thread's to take, when its next chunk
+    /// holds calls recorded ahead, nothing waits for its chunks and a
+    /// stream holding calls of a submitted recording waits in line.
+    fn apply(self: &Arc<Self>) {
         let began = Instant::now();
         let core = core_kind();
         let mut costs = COSTS_ON.on().then(Vec::new);
         let (mut calls, mut dropped, mut chunks) = (0, 0, 0);
         let mut pending = locked(&self.pending);
+        let mut yielded = false;
         while let Some(mut chunk) = pending.chunks.pop_front() {
+            self.waiting.store(pending.chunks.len(), Ordering::Release);
             let kept = pending.submitted > 0;
             pending.submitted = pending.submitted.saturating_sub(1);
             if pending.submitted == 0 {
@@ -843,14 +903,29 @@ impl Stream {
             if pending.waiters > 0 {
                 self.applied.notify_all();
             }
+            if pending.submitted == 0
+                && pending.waiters == 0
+                && !pending.chunks.is_empty()
+                && yield_to_due()
+                && workers().due_waiting()
+            {
+                yielded = true;
+                break;
+            }
         }
-        pending.busy = false;
-        self.applied.notify_all();
-        drop(pending);
+        if yielded {
+            drop(pending);
+            YIELDED.fetch_add(1, Ordering::Relaxed);
+            workers().send(Arc::clone(self));
+        } else {
+            pending.busy = false;
+            self.applied.notify_all();
+            drop(pending);
+            COUNTS[3].fetch_add(1, Ordering::Relaxed);
+        }
         COUNTS[0].fetch_add(calls, Ordering::Relaxed);
         COUNTS[1].fetch_add(micros_since(began), Ordering::Relaxed);
         COUNTS[2].fetch_add(chunks, Ordering::Relaxed);
-        COUNTS[3].fetch_add(1, Ordering::Relaxed);
         COUNTS[4].fetch_add(dropped, Ordering::Relaxed);
         BY_CORE[core].fetch_add(micros_since(began), Ordering::Relaxed);
         BY_CORE[CORE_KINDS + core].fetch_add(1, Ordering::Relaxed);
@@ -881,6 +956,16 @@ impl Workers {
         self.came.notify_one();
     }
 
+    /// Whether a stream holding calls of a submitted recording waits in
+    /// line, as a look that never waits for the line's lock finds it.
+    fn due_waiting(&self) -> bool {
+        self.waiting.try_lock().is_ok_and(|waiting| {
+            waiting
+                .iter()
+                .any(|stream| stream.due.load(Ordering::Acquire))
+        })
+    }
+
     /// A thread's life: placed as a thread applying list calls
     /// (`ravana_watch::place_list_thread`), never waiting for
     /// the submission line, then serving for ever; a panic in it ends the
@@ -898,14 +983,15 @@ impl Workers {
     }
 
     /// Applies each stream that comes whole, the oldest first, or with
-    /// `RAVANA_THIN_DUE_FIRST` the oldest holding calls of a submitted
-    /// recording first, as [`take_next`] takes them.
+    /// `RAVANA_THIN_DUE_FIRST` one holding calls of a submitted recording
+    /// first, as [`take_next`] takes them.
     fn serve_for_ever(&self) {
         loop {
             let stream = {
                 let mut waiting = locked(&self.waiting);
                 loop {
-                    if let Some(stream) = take_next(&mut waiting, due_first()) {
+                    let largest = DUE_LARGEST.on();
+                    if let Some(stream) = take_next(&mut waiting, due_first(), largest) {
                         break stream;
                     }
                     waiting = self
@@ -921,18 +1007,30 @@ impl Workers {
 
 /// The stream a thread takes next from `waiting`, the streams in line in
 /// the order they came: with `due_first` the first holding calls of a
-/// submitted recording, which the submission line waits for, else the
-/// first; one holding such calls counted with its time in line and the
-/// streams in line ahead of it.
-fn take_next(waiting: &mut VecDeque<Arc<Stream>>, due_first: bool) -> Option<Arc<Stream>> {
-    let at = if due_first {
-        waiting
-            .iter()
-            .position(|stream| stream.due.load(Ordering::Acquire))
-            .unwrap_or(0)
+/// submitted recording, which the submission line waits for, with
+/// `largest` the one of those with the most chunks waiting, the first of
+/// them, else the first; one holding such calls counted with its time in
+/// line and the streams in line ahead of it.
+fn take_next(
+    waiting: &mut VecDeque<Arc<Stream>>,
+    due_first: bool,
+    largest: bool,
+) -> Option<Arc<Stream>> {
+    let mut due = waiting
+        .iter()
+        .enumerate()
+        .filter(|(_, stream)| stream.due.load(Ordering::Acquire));
+    let chosen = if largest {
+        due.max_by_key(|&(at, stream)| {
+            (
+                stream.waiting.load(Ordering::Acquire),
+                std::cmp::Reverse(at),
+            )
+        })
     } else {
-        0
+        due.next()
     };
+    let at = chosen.filter(|_| due_first).map_or(0, |(at, _)| at);
     let stream = waiting.remove(at)?;
     if stream.due.load(Ordering::Acquire) {
         let stood = micros_now().saturating_sub(stream.queued.load(Ordering::Relaxed));
@@ -1014,7 +1112,8 @@ fn micros_since(began: Instant) -> u64 {
 /// share of the streams applied on efficiency cores; and the streams
 /// holding calls of a submitted recording taken from the line, their
 /// milliseconds in line on average and at the longest, and the streams in
-/// line ahead of them they were taken before, `RAVANA_THIN_DUE_FIRST`.
+/// line ahead of them they were taken before, `RAVANA_THIN_DUE_FIRST`,
+/// with the streams put back in line for them, `RAVANA_THIN_YIELD_TO_DUE`.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
@@ -1029,6 +1128,7 @@ fn speak(frames: u64, _long: bool) {
     let by_core = BY_CORE
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
+    let yielded = YIELDED.swap(0, Ordering::Relaxed);
     let each = processor_ms(frames);
     if calls + dropped + binds == 0 {
         return;
@@ -1044,7 +1144,7 @@ fn speak(frames: u64, _long: bool) {
     );
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
-    tracing::info!(target: "host", applied = per(calls), applying_ms = millis(micros), chunks = per(chunks), emptied = per(emptied), dropped = per(dropped), bake_binds = per(binds), bake_waited_ms = millis(waited), bake_order = bake_order(), on_processor_ms = format_args!("{on_processor:.1}"), threads_ms = %threads.join(" "), performance_ms = millis(by_core[0]), efficiency_ms = millis(by_core[1]), untold_ms = millis(by_core[2]), efficiency_streams = format_args!("{efficient_share:.2}"), due_streams = per(due), due_in_line_ms = format_args!("{:.2}", due_micros as f64 / 1000.0 / due.max(1) as f64), due_in_line_longest_ms = format_args!("{:.2}", due_longest as f64 / 1000.0), due_passed = per(due_passed), due_first = due_first(), "the game's list calls applied on Ravana's threads, a frame (RAVANA_THIN), with the threads' processor time, all and each, and the time applying by the kind of core a stream's thread began on; the streams holding calls of a submitted recording taken from the line, their milliseconds in line on average and at the longest, and the streams in line ahead of them they were taken before (RAVANA_THIN_DUE_FIRST)");
+    tracing::info!(target: "host", applied = per(calls), applying_ms = millis(micros), chunks = per(chunks), emptied = per(emptied), dropped = per(dropped), bake_binds = per(binds), bake_waited_ms = millis(waited), bake_order = bake_order(), on_processor_ms = format_args!("{on_processor:.1}"), threads_ms = %threads.join(" "), performance_ms = millis(by_core[0]), efficiency_ms = millis(by_core[1]), untold_ms = millis(by_core[2]), efficiency_streams = format_args!("{efficient_share:.2}"), due_streams = per(due), due_in_line_ms = format_args!("{:.2}", due_micros as f64 / 1000.0 / due.max(1) as f64), due_in_line_longest_ms = format_args!("{:.2}", due_longest as f64 / 1000.0), due_passed = per(due_passed), due_first = due_first(), yielded = per(yielded), "the game's list calls applied on Ravana's threads, a frame (RAVANA_THIN), with the threads' processor time, all and each, and the time applying by the kind of core a stream's thread began on; the streams holding calls of a submitted recording taken from the line, their milliseconds in line on average and at the longest, and the streams in line ahead of them they were taken before (RAVANA_THIN_DUE_FIRST), and the streams of calls recorded ahead put back in line for them (RAVANA_THIN_YIELD_TO_DUE)");
 }
 
 /// The costs line each meter second, with `RAVANA_THIN_COSTS=1`: the
