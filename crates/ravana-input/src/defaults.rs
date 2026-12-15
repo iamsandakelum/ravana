@@ -15,9 +15,11 @@ pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
         Layer::Bicycle => BICYCLE,
         Layer::Aircraft => AIRCRAFT,
         Layer::Melee => MELEE,
+        Layer::Swimming => SWIMMING,
         Layer::Parachute => PARACHUTE,
         Layer::Unknown => UNKNOWN,
-        Layer::Wheel => WHEEL,
+        Layer::Wheel if wheel_panels() => WHEEL,
+        Layer::Wheel => WHEEL_ITEMS,
         Layer::Phone => PHONE,
         Layer::Dialog if esc_back() => DIALOG_ESC,
         Layer::Dialog => DIALOG,
@@ -183,6 +185,11 @@ const AIRCRAFT: &[(&str, &[&str])] = &[
 /// foot.
 const MELEE: &[(&str, &[&str])] = &[("melee", &["Mouse1", "R"]), ("grapple", &["F"])];
 
+/// Swimming, while the game reads its dive: Ctrl and Q dive; Space
+/// surfaces and Shift swims fast, as their buttons on foot are the swim's;
+/// the rest as on foot.
+const SWIMMING: &[(&str, &[&str])] = &[("dive", &["LCtrl", "Q"])];
+
 /// Under a parachute: Space and Left Shift open it, whichever of the two
 /// the layout's open button takes from foot; the rest as on foot.
 const PARACHUTE: &[(&str, &[&str])] = &[("open", &["Space", "LShift"])];
@@ -191,10 +198,29 @@ const PARACHUTE: &[(&str, &[&str])] = &[("open", &["Space", "LShift"])];
 /// back in menus.
 const UNKNOWN: &[(&str, &[&str])] = &[("back", &["Backspace"])];
 
+/// Whether the mouse wheel tilted, or turned with Shift held, turns the
+/// weapon and radio wheels' panels, `RAVANA_WHEEL_PANELS`, on unless 0.
+pub(crate) fn wheel_panels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_WHEEL_PANELS").is_none_or(|value| value != "0"))
+}
+
 /// The weapon and radio wheels: the mouse wheel steps through items, the
-/// middle button or E turns to the next panel and Q to the one before, in
-/// every seat, and the other mouse buttons do nothing.
+/// middle button, E or the wheel tilted right turns to the next panel and
+/// Q or the wheel tilted left to the one before, in every seat, the wheel
+/// turned with Shift held counting as tilted, and the other mouse buttons
+/// do nothing.
 const WHEEL: &[(&str, &[&str])] = &[
+    ("next_item", &["WheelDown"]),
+    ("previous_item", &["WheelUp"]),
+    ("next_panel", &["Mouse3", "E", "WheelRight"]),
+    ("previous_panel", &["Q", "WheelLeft"]),
+    ("ignore", &["Mouse1", "Mouse2"]),
+];
+
+/// The wheels with `RAVANA_WHEEL_PANELS=0`: as [`WHEEL`], the panels turned
+/// with the middle button, E and Q alone.
+const WHEEL_ITEMS: &[(&str, &[&str])] = &[
     ("next_item", &["WheelDown"]),
     ("previous_item", &["WheelUp"]),
     ("next_panel", &["Mouse3", "E"]),

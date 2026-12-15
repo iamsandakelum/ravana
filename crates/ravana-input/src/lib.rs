@@ -110,9 +110,10 @@ pub fn keyboard_frame(engine: &impl game::Engine) {
 }
 
 /// Puts back every change made to the game's mappings for its keyboard
-/// device, through `engine`, as the process ends.
-pub fn keyboard_undo(engine: &impl game::Engine) {
-    game::keyboard_undo(engine);
+/// device, as the process ends, with guarded writes alone and no call into
+/// the game.
+pub fn keyboard_undo() {
+    game::keyboard_undo();
 }
 
 /// Has `hook` run on the game's thread just before it takes each reading

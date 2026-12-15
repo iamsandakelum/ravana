@@ -426,8 +426,8 @@ pub(crate) mod tests {
 │ √ wheel       5 actions · defaults · [controls.wheel]                        │
 │               next_item         WheelDown (RT)                               │
 │               previous_item     WheelUp (LT)                                 │
-│               next_panel        Mouse3 (RB) · E (RB)                         │
-│               previous_panel    Q (LB)                                       │
+│               next_panel        Mouse3 (RB) · E (RB) · WheelRight (RB)       │
+│               previous_panel    Q (LB) · WheelLeft (LB)                      │
 │               ignore            Mouse1 (nothing) · Mouse2 (nothing)          │
 ├──────────────────────────────────────────────────────────────────────────────┤";
 

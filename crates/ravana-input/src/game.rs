@@ -554,10 +554,10 @@ pub(crate) fn keyboard_frame(live: &Live, engine: &impl Engine) {
     bridge::frame(live, engine);
 }
 
-/// Puts back every change the bridge to the keyboard device made, through
-/// `engine`.
-pub(crate) fn keyboard_undo(engine: &impl Engine) {
-    bridge::undo(engine);
+/// Puts back every change the bridge to the keyboard device made, with no
+/// call into the game.
+pub(crate) fn keyboard_undo() {
+    bridge::undo();
 }
 
 /// Whether a boat is a vehicle kind of its own, `RAVANA_BOAT_KEYS`, on
