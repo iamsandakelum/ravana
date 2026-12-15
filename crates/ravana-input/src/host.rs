@@ -49,7 +49,7 @@ use crate::context::{self, Context, Micros};
 use crate::device::{self, Device};
 use crate::focus::{self, Gate, Switch};
 use crate::follow;
-use crate::game::GameView;
+use crate::game::{GameView, Steady};
 use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
 use crate::layout::{self, Family, Situation};
@@ -177,6 +177,11 @@ struct Input {
     /// The input the game gives the right stick to, by its name's hash,
     /// as last read.
     stick: Option<u32>,
+    /// The readings of the input the right stick is given to, held a while.
+    stick_steady: Steady<u32>,
+    /// The readings of the game having a melee attack on and its attack
+    /// off, held a while.
+    melee_steady: Steady<()>,
     /// When the inputs on the right stick were last read.
     stick_read: Micros,
     /// When the game's attack and melee inputs were last read, and whether
@@ -252,6 +257,8 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         keys_pad: Pad::default(),
         wheel_up: false,
         stick: None,
+        stick_steady: Steady::new(),
+        melee_steady: Steady::new(),
         stick_read: 0,
         melee: (0, false),
         drill: (0, false),
@@ -648,7 +655,8 @@ impl Input {
             return;
         }
         self.stick_read = now;
-        let given = crate::game_view().and_then(|game| game.stick_readers()?.given_to());
+        let read = crate::game_view().and_then(|game| game.stick_readers()?.given_to());
+        let given = self.stick_steady.step(read, now, read_hold());
         if given != self.stick {
             if let Some(input) = given {
                 tracing::info!(target: "input", input = format_args!("{input:#010x}"), "an input other than the camera's look reads the right stick; the mouse points the stick (RAVANA_MINIGAME_STICK)");
@@ -667,9 +675,13 @@ impl Input {
             return;
         }
         self.melee.0 = now;
-        let only = crate::game_view()
+        let read = crate::game_view()
             .and_then(crate::game::Live::melee_only)
             .unwrap_or(false);
+        let only = self
+            .melee_steady
+            .step(read.then_some(()), now, read_hold())
+            .is_some();
         if only != self.melee.1 {
             if only {
                 tracing::info!(target: "input", "the game reads its melee attacks and not its attack; the left button presses the melee attack (RAVANA_MELEE_CLICK)");
@@ -886,6 +898,24 @@ const HELD_TOLD: u32 = 16;
 fn live_layout() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_LIVE_LAYOUT").is_none_or(|value| value != "0"))
+}
+
+/// How long a reading of the game's inputs that gives the right stick
+/// away, or turns the attack off, holds against readings that do not,
+/// `RAVANA_READ_HOLD`, on unless 0: a fifth of a second. The game turns a
+/// script's disabled inputs on again as each frame's input starts, until
+/// the script turns them off later in the frame, so a reading taken
+/// between the two misses them; held, the stick stays the minigame's and
+/// the click the fight's.
+fn read_hold() -> Micros {
+    static HOLD: OnceLock<Micros> = OnceLock::new();
+    *HOLD.get_or_init(|| {
+        if std::env::var_os("RAVANA_READ_HOLD").is_some_and(|value| value == "0") {
+            0
+        } else {
+            200_000
+        }
+    })
 }
 
 /// Whether the mouse points the right stick while the game gives it to an

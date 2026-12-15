@@ -16,6 +16,40 @@ mod stick;
 
 pub use stick::Readers;
 
+/// A reading of the game that holds for a while against readings without
+/// it: the game turns a script's disabled inputs on again as each frame's
+/// input starts, and the script turns them off later in the frame, so a
+/// reading taken between the two misses what the script asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Steady<T> {
+    /// The value held, and when a reading last gave it.
+    held: Option<(T, u64)>,
+}
+
+impl<T: Copy> Steady<T> {
+    /// Nothing held.
+    pub(crate) const fn new() -> Self {
+        Self { held: None }
+    }
+
+    /// The value at `now` given the reading `read`, holding a value for
+    /// `hold` microseconds after the last reading that gave it: a reading
+    /// with a value takes it at once.
+    pub(crate) fn step(&mut self, read: Option<T>, now: u64, hold: u64) -> Option<T> {
+        if let Some(value) = read {
+            self.held = Some((value, now));
+            return read;
+        }
+        match self.held {
+            Some((value, at)) if now.saturating_sub(at) < hold => Some(value),
+            _ => {
+                self.held = None;
+                None
+            }
+        }
+    }
+}
+
 /// What the keys need of the game, read at once.
 pub trait GameView {
     /// The signals now; `None` when they cannot be read.
@@ -452,6 +486,21 @@ mod tests {
     use super::{Fake, GameView, Live, UNARMED, WEAPON_HASH_AT, pointer};
     use crate::context::{Seat, Signals};
     use ravana_title::sites::{HUD_COUNT, HUD_ENTRIES, HUD_STATE_SLOT, InputSites};
+
+    /// A value read holds against readings without it for the hold, then
+    /// goes; a new value is taken at once.
+    #[test]
+    fn a_steady_reading_holds_a_while() {
+        let mut steady = super::Steady::new();
+        assert_eq!(steady.step(Some(7_u32), 1_000, 200), Some(7));
+        assert_eq!(steady.step(None, 1_100, 200), Some(7));
+        assert_eq!(steady.step(Some(9), 1_150, 200), Some(9));
+        assert_eq!(steady.step(None, 1_349, 200), Some(9));
+        assert_eq!(steady.step(None, 1_350, 200), None);
+        assert_eq!(steady.step(None, 1_360, 200), None);
+        assert_eq!(steady.step(Some(3), 1_400, 0), Some(3));
+        assert_eq!(steady.step(None, 1_400, 0), None, "no hold");
+    }
 
     /// The fake game says what it is told, or nothing.
     #[test]
