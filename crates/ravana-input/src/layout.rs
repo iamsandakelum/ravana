@@ -204,6 +204,88 @@ pub enum Situation {
     Parachute,
 }
 
+/// The controls of the pad's sixteen button sources, in the game's order
+/// from its first button source.
+pub(crate) const BUTTON_SOURCES: [Control; 16] = [
+    Control::Up,
+    Control::Right,
+    Control::Down,
+    Control::Left,
+    Control::Y,
+    Control::B,
+    Control::A,
+    Control::X,
+    Control::LeftShoulder,
+    Control::LeftTrigger,
+    Control::LeftStickPress,
+    Control::RightShoulder,
+    Control::RightTrigger,
+    Control::RightStickPress,
+    Control::View,
+    Control::Menu,
+];
+
+/// The game's inputs whose buttons tell its layouts apart, by the hash of
+/// each input's name, with the situation and the action by the layouts'
+/// own name that the input is in them: on foot sprinting, jumping,
+/// ducking, entering, taking cover, attacking and aiming; at the wheel
+/// accelerating, braking, the handbrake, the horn, getting out, the
+/// headlights and ducking.
+pub(crate) const TELLING: [(u32, Situation, &str); 14] = [
+    (0x8FFC_75D6, Situation::OnFoot, "SPRINT"),
+    (0xD9D0_E1C0, Situation::OnFoot, "JUMP"),
+    (0xDB09_6B85, Situation::OnFoot, "DUCK"),
+    (0xCEFD_9220, Situation::OnFoot, "ENTER_INTERACT"),
+    (0xDE79_4E3E, Situation::OnFoot, "COVER"),
+    (0x07CE_1E61, Situation::OnFoot, "ATTACK"),
+    (0xF84F_A74F, Situation::OnFoot, "AIM"),
+    (0x5B9F_D4E2, Situation::Vehicle, "VEHICLE_ACCELERATE"),
+    (0x6E1F_639B, Situation::Vehicle, "VEHICLE_BRAKE"),
+    (0x65D2_4C98, Situation::Vehicle, "VEHICLE_HANDBRAKE"),
+    (0x63A0_D258, Situation::Vehicle, "VEHICLE_HORN"),
+    (0xFEFA_B9B4, Situation::Vehicle, "VEHICLE_EXIT"),
+    (0xF130_1666, Situation::Vehicle, "VEHICLE_HEADLIGHTS"),
+    (0x5B36_90F2, Situation::Vehicle, "VEHICLE_DUCK"),
+];
+
+/// Whether `layout` places `action` of `situation` on one of `buttons`, a
+/// bit each in [`BUTTON_SOURCES`] order: true when no button reads it or
+/// the layout does not place it, as neither says anything of the layout.
+fn places(layout: Layout, situation: Situation, action: &str, buttons: u16) -> bool {
+    if buttons == 0 {
+        return true;
+    }
+    let mut placed = cells(layout, situation)
+        .iter()
+        .filter(|cell| cell.tap == Some(action) || cell.hold == Some(action))
+        .filter_map(|cell| cell.place.control())
+        .peekable();
+    if placed.peek().is_none() {
+        return true;
+    }
+    placed.any(|control| {
+        BUTTON_SOURCES
+            .iter()
+            .position(|known| *known == control)
+            .is_some_and(|bit| buttons & (1 << bit) != 0)
+    })
+}
+
+/// The layouts, as bits of [`Layout::bit`], that place every action of
+/// `seen` in `situation` on a button the game reads it on: each an action
+/// by the layouts' own name and the buttons the game reads its input on
+/// alone, a bit each in [`BUTTON_SOURCES`] order.
+#[must_use]
+pub(crate) fn fitting(situation: Situation, seen: &[(&str, u16)]) -> u8 {
+    Layout::ALL
+        .into_iter()
+        .filter(|layout| {
+            seen.iter()
+                .all(|(action, buttons)| places(*layout, situation, action, *buttons))
+        })
+        .fold(0, |bits, layout| bits | layout.bit())
+}
+
 /// The stick the game turns its camera with in `situation` under
 /// `layout`: the one whose place looks, the left one in the left-handed
 /// layout; the right one where no place looks.
@@ -892,6 +974,98 @@ mod tests {
         assert_eq!(at(Situation::OnFoot, Place::RightStickPress).tap, None);
         let left = cell_at(Layout::LeftHanded, Situation::OnFoot, Place::RightStick).unwrap();
         assert_eq!(left.tap, Some("MOVE"));
+    }
+
+    /// The buttons of the pad `controls` name, as the game's sources order
+    /// them.
+    fn buttons(controls: &[Control]) -> u16 {
+        controls
+            .iter()
+            .map(|control| {
+                let bit = super::BUTTON_SOURCES
+                    .iter()
+                    .position(|known| known == control)
+                    .unwrap();
+                1 << bit
+            })
+            .fold(0, |all, bit| all | bit)
+    }
+
+    /// The game's live buttons tell its layout: on foot, sprint on A, jump
+    /// on X and duck on the left stick are the standard layout's, sprint on
+    /// the left stick the experimental's, sprint on the right stick and aim
+    /// on the right trigger the left-handed one's; at the wheel, the
+    /// headlights on X are the standard's and on B the experimental's and
+    /// the left-handed's; a button no layout has, or nothing read, says
+    /// nothing; a button read beside others counts.
+    #[test]
+    fn the_live_buttons_tell_the_layout() {
+        use super::fitting;
+        let foot = |seen: &[(&str, &[Control])]| {
+            let seen: Vec<(&str, u16)> = seen
+                .iter()
+                .map(|(action, controls)| (*action, buttons(controls)))
+                .collect();
+            fitting(Situation::OnFoot, &seen)
+        };
+        let standard: [(&str, &[Control]); 7] = [
+            ("SPRINT", &[Control::A]),
+            ("JUMP", &[Control::X]),
+            ("DUCK", &[Control::LeftStickPress]),
+            ("ENTER_INTERACT", &[Control::Y]),
+            ("COVER", &[Control::RightShoulder]),
+            ("ATTACK", &[Control::RightTrigger]),
+            ("AIM", &[Control::LeftTrigger]),
+        ];
+        assert_eq!(foot(&standard), Layout::Standard.bit());
+        let experimental: [(&str, &[Control]); 3] = [
+            ("SPRINT", &[Control::LeftStickPress]),
+            ("JUMP", &[Control::A]),
+            ("DUCK", &[Control::B]),
+        ];
+        assert_eq!(foot(&experimental), Layout::Experimental.bit());
+        let left: [(&str, &[Control]); 2] = [
+            ("SPRINT", &[Control::RightStickPress]),
+            ("AIM", &[Control::RightTrigger]),
+        ];
+        assert_eq!(foot(&left), Layout::LeftHanded.bit());
+        let all = Layout::Standard.bit() | Layout::Experimental.bit() | Layout::LeftHanded.bit();
+        assert_eq!(foot(&[("ENTER_INTERACT", &[Control::Y])]), all);
+        assert_eq!(foot(&[("SPRINT", &[])]), all);
+        assert_eq!(foot(&[("SPRINT", &[Control::Right])]), 0);
+        assert_eq!(
+            foot(&[("SPRINT", &[Control::Right, Control::A])]),
+            Layout::Standard.bit()
+        );
+        let wheel = |headlights: Control| {
+            fitting(
+                Situation::Vehicle,
+                &[
+                    ("VEHICLE_HANDBRAKE", buttons(&[Control::A])),
+                    ("VEHICLE_HEADLIGHTS", buttons(&[headlights])),
+                ],
+            )
+        };
+        assert_eq!(wheel(Control::X), Layout::Standard.bit());
+        assert_eq!(
+            wheel(Control::B),
+            Layout::Experimental.bit() | Layout::LeftHanded.bit()
+        );
+    }
+
+    /// Every input that tells the layouts apart names an action some
+    /// layout places in its situation.
+    #[test]
+    fn the_telling_inputs_name_placed_actions() {
+        use super::TELLING;
+        for (_, situation, action) in TELLING {
+            let placed = Layout::ALL.iter().any(|layout| {
+                cells(*layout, situation)
+                    .iter()
+                    .any(|cell| cell.tap == Some(action) || cell.hold == Some(action))
+            });
+            assert!(placed, "{action}");
+        }
     }
 
     /// The camera turns with the right stick and aiming pulls the left

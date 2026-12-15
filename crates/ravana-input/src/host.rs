@@ -48,9 +48,11 @@ use crate::capture;
 use crate::context::{self, Context, Micros};
 use crate::device::{self, Device};
 use crate::focus::{self, Gate, Switch};
+use crate::follow;
 use crate::game::GameView;
 use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
+use crate::layout::{self, Family, Situation};
 use crate::lost::Lost;
 use crate::map;
 use crate::mapper::{Event, Mapper};
@@ -180,6 +182,8 @@ struct Input {
     /// When the game's attack and melee inputs were last read, and whether
     /// it then had a melee attack on and its attack off.
     melee: (Micros, bool),
+    /// When the game's live mappings were last read for its layout.
+    layout_read: Micros,
     /// Whether the player aimed at the last read: the aim key held or
     /// latched, or the aim trigger pulled at least halfway.
     aiming: bool,
@@ -244,6 +248,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         stick: None,
         stick_read: 0,
         melee: (0, false),
+        layout_read: 0,
         aiming: false,
         watched: 0,
         unread: None,
@@ -338,14 +343,7 @@ impl Input {
             None
         };
         self.map.step(on_map, point, &mut events);
-        let hands = if self.melee.1 {
-            Some(true)
-        } else {
-            self.unarmed
-        };
-        let punch = unarmed_click() && motion::punches(&table.settings().mouse, context, hands);
-        self.mapper
-            .left_also(punch.then(|| melee_control(table)).flatten());
+        self.arrange(context, table);
         let mut keys = self
             .mapper
             .step(&events, context, table, now, crate::gameinput::delivery());
@@ -380,6 +378,20 @@ impl Input {
             self.watched = now;
             crate::reload(false);
         }
+    }
+
+    /// Tells the mapper what the game asks of the keys in `context` beyond
+    /// what `table` binds: the left button punching with empty hands, or in
+    /// a fight a script holds.
+    fn arrange(&mut self, context: Context, table: &bindings::Table) {
+        let hands = if self.melee.1 {
+            Some(true)
+        } else {
+            self.unarmed
+        };
+        let punch = unarmed_click() && motion::punches(&table.settings().mouse, context, hands);
+        self.mapper
+            .left_also(punch.then(|| melee_control(table)).flatten());
     }
 
     /// Turns what the keyboard and mouse reported while the game's window
@@ -606,7 +618,9 @@ impl Input {
                 if shows { "shows" } else { "is gone" }
             );
         }
-        self.context.current()
+        let context = self.context.current();
+        self.read_layout(now, context);
+        context
     }
 
     /// Reads at `now`, at most every [`STICK_EVERY`], which input the game
@@ -647,6 +661,37 @@ impl Input {
             }
             self.melee.1 = only;
         }
+    }
+
+    /// Reads at `now`, at most every [`LAYOUT_EVERY`], which of its layouts
+    /// the game's live mappings are in for the half of `context`, on foot
+    /// or at the wheel with nothing over it, while `RAVANA_LIVE_LAYOUT` is
+    /// on and the game's build is known; the keys follow it.
+    fn read_layout(&mut self, now: Micros, context: Context) {
+        if !live_layout() || now.saturating_sub(self.layout_read) < LAYOUT_EVERY {
+            return;
+        }
+        self.layout_read = now;
+        let (family, situation) = match context.stack {
+            Stack::Base(Layer::OnFoot | Layer::Aiming, None) => (Family::OnFoot, Situation::OnFoot),
+            Stack::Base(Layer::Driving, None) => (Family::Vehicle, Situation::Vehicle),
+            _ => return,
+        };
+        let telling: Vec<(u32, &str)> = layout::TELLING
+            .iter()
+            .filter(|(_, at, _)| *at == situation)
+            .map(|(hash, _, action)| (*hash, *action))
+            .collect();
+        let hashes: Vec<u32> = telling.iter().map(|(hash, _)| *hash).collect();
+        let Some(buttons) = crate::game_view().and_then(|game| game.buttons_of(&hashes)) else {
+            return;
+        };
+        let seen: Vec<(&str, u16)> = telling
+            .iter()
+            .zip(buttons)
+            .map(|((_, action), buttons)| (*action, buttons))
+            .collect();
+        follow::live(family, layout::fitting(situation, &seen));
     }
 
     /// Logs when the game's state has not read for a while, `read` saying
@@ -763,6 +808,19 @@ impl Input {
 /// How often the inputs on the right stick are read: twenty times a
 /// second.
 const STICK_EVERY: Micros = 50_000;
+
+/// How often the game's live mappings are read for its layout: twice a
+/// second.
+const LAYOUT_EVERY: Micros = 500_000;
+
+/// Whether the keys follow the layout the game's live mappings are in,
+/// `RAVANA_LIVE_LAYOUT`, on unless 0: the buttons the game reads its
+/// sprint, jump, duck and other inputs on tell its layout on foot, and
+/// those of its driving inputs at the wheel.
+fn live_layout() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_LIVE_LAYOUT").is_none_or(|value| value != "0"))
+}
 
 /// Whether the mouse points the right stick while the game gives it to an
 /// input other than the camera's look, `RAVANA_MINIGAME_STICK`, on unless

@@ -170,7 +170,7 @@ impl Readers {
 impl Live {
     /// The game's inputs: where their values start, and how many; `None`
     /// while it has none.
-    fn inputs(&self) -> Option<(usize, usize)> {
+    pub(super) fn inputs(&self) -> Option<(usize, usize)> {
         let values = self.global_pointer(self.sites.input_values)?;
         let count = usize::try_from(probe::read_u32(
             self.base + self.sites.input_values.checked_sub(4)?,
@@ -204,10 +204,14 @@ impl Live {
         Some(melee && attack == Some(false))
     }
 
-    /// The inputs that read the right stick now; `None` when the game's
-    /// tables cannot be read.
-    pub(crate) fn stick_readers(&self) -> Option<Readers> {
-        let inputs = self.inputs()?;
+    /// Hands `visit` the address of each mapping the game's table of
+    /// sources lists under a source `wanted` takes, live or not; `None`
+    /// when the table, or `visit`, cannot read.
+    pub(super) fn each_listed(
+        &self,
+        wanted: impl Fn(u32) -> bool,
+        mut visit: impl FnMut(usize) -> Option<()>,
+    ) -> Option<()> {
         let table = self.base + self.sites.input_sources;
         let groups = usize::try_from(probe::read_u32(table)? & GROUP_COUNT_BITS).ok()?;
         let first = probe::read_u64(table + 8)?;
@@ -215,7 +219,6 @@ impl Live {
             return None;
         }
         let first = address(first)?;
-        let mut readers = Readers::default();
         for group in 0..groups {
             let at = first + group * SOURCE_GROUP_SIZE;
             for record in 0..RECORDS {
@@ -223,11 +226,31 @@ impl Live {
                     continue;
                 }
                 let record = at + SOURCE_RECORDS_AT + record * SOURCE_RECORD_SIZE;
-                if RIGHT_STICK_SOURCES.contains(&probe::read_u32(record)?) {
-                    note_mappings(record, inputs, &mut readers)?;
+                if wanted(probe::read_u32(record)?) {
+                    each_mapping(record, &mut visit)?;
                 }
             }
         }
+        Some(())
+    }
+
+    /// The inputs that read the right stick now; `None` when the game's
+    /// tables cannot be read.
+    pub(crate) fn stick_readers(&self) -> Option<Readers> {
+        let inputs = self.inputs()?;
+        let mut readers = Readers::default();
+        self.each_listed(
+            |source| RIGHT_STICK_SOURCES.contains(&source),
+            |mapping| {
+                if probe::read_u8(mapping + MAPPING_LIVE_AT)? == 1 {
+                    let input = usize::from(probe::read_u16(mapping + MAPPING_INPUT_AT)?);
+                    if let Some(hash) = input_on(inputs, input) {
+                        readers.note(hash);
+                    }
+                }
+                Some(())
+            },
+        )?;
         Some(readers)
     }
 }
@@ -243,9 +266,9 @@ fn input_on((values, count): (usize, usize), input: usize) -> Option<u32> {
     on.then(|| probe::read_u32(value + INPUT_HASH_AT)).flatten()
 }
 
-/// Counts in `readers` the inputs, of `inputs`, the live mappings of the
-/// source record at `record` feed.
-fn note_mappings(record: usize, inputs: (usize, usize), readers: &mut Readers) -> Option<()> {
+/// Hands `visit` the address of each mapping on the two lists of the
+/// source record at `record`.
+fn each_mapping(record: usize, visit: &mut impl FnMut(usize) -> Option<()>) -> Option<()> {
     for (count_at, list_at) in LISTS {
         let count = usize::try_from(probe::read_u32(record + count_at)?).ok()?;
         let list = probe::read_u64(record + list_at)?;
@@ -255,16 +278,8 @@ fn note_mappings(record: usize, inputs: (usize, usize), readers: &mut Readers) -
         let list = address(list)?;
         for index in 0..count {
             let mapping = probe::read_u64(list + index * 8)?;
-            if !pointer(mapping, 8) {
-                continue;
-            }
-            let mapping = address(mapping)?;
-            if probe::read_u8(mapping + MAPPING_LIVE_AT)? != 1 {
-                continue;
-            }
-            let input = usize::from(probe::read_u16(mapping + MAPPING_INPUT_AT)?);
-            if let Some(hash) = input_on(inputs, input) {
-                readers.note(hash);
+            if pointer(mapping, 8) {
+                visit(address(mapping)?)?;
             }
         }
     }
@@ -319,6 +334,7 @@ mod tests {
             input_values: 0x98,
             input_owner: 0xA0,
             input_sources: 0xA8,
+            mapping_classes: [0xB8, 0xC0, 0xC8],
         }))
     }
 

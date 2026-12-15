@@ -11,6 +11,7 @@ use ravana_title::sites::{
 
 use crate::context::{Seat, Signals, Vehicle};
 
+mod buttons;
 mod stick;
 
 pub use stick::Readers;
@@ -505,6 +506,7 @@ mod tests {
             input_values: 0x90,
             input_owner: 0x98,
             input_sources: 0xA0,
+            mapping_classes: [0xA8, 0xB0, 0xB8],
         }));
         memory[global(0x10)] = 1;
         let manager = 0x200;

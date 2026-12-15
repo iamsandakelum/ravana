@@ -572,7 +572,7 @@ handbrake = ["Space"]
 - A key you bind takes the place of a default that used it in that situation, so new default keys never break your file. The log names each key taken and any action left with none.
 - Edits apply within a second, during play too.
 
-Ravana learns the controller layout from the game's prompts and keeps it in `cache\controls-layout.toml`.
+Ravana reads the controller layout the game is set to from its live controls, on foot and in vehicles, within half a second. Until it can, it learns the layout from the game's prompts. It keeps the layout in `cache\controls-layout.toml`.
 
 ## Settings
 
