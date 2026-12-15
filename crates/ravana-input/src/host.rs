@@ -206,9 +206,6 @@ struct Input {
     boat: Boat,
     /// The controller in use dropping out.
     dropout: Dropout,
-    /// When the game's minigame quit was last read, and the one button it
-    /// then read it on, while it did.
-    quit: (Micros, Option<Control>),
     /// The keys routed to other controls this step.
     routes: Vec<Route>,
     /// Whether the game held its camera on foot at the last step, and how
@@ -288,7 +285,6 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         dive: (0, None),
         boat: Boat::default(),
         dropout: Dropout::default(),
-        quit: (0, None),
         routes: Vec::new(),
         held: (false, 0),
         aiming: false,
@@ -483,14 +479,6 @@ impl Input {
                     only: true,
                 });
             }
-        }
-        let in_play = matches!(context.stack, Stack::Base(_, None)) && !context.soft_menu;
-        if let Some(control) = self.quit.1.filter(|_| in_play) {
-            self.routes.push(Route {
-                key: key::ESC,
-                control,
-                only: true,
-            });
         }
         let at_the_wheel = context.stack == Stack::Base(Layer::Driving, None) && !context.soft_menu;
         if let Some(control) = self.boat.jump(table).filter(|_| at_the_wheel) {
@@ -728,7 +716,6 @@ impl Input {
             signals.is_some_and(|signals| signals.seat == Seat::Driver(Vehicle::Boat));
         if open {
             self.stick = None;
-            self.quit.1 = None;
             self.melee.1 = false;
             self.drill.1 = false;
             self.dive.1 = None;
@@ -736,7 +723,6 @@ impl Input {
             self.parachute.2 = false;
         } else {
             self.read_dive(now);
-            self.read_quit(now);
             self.read_boat(now);
             self.read_parachute(now);
             self.read_stick(now);
@@ -913,29 +899,6 @@ impl Input {
                 tracing::info!(target: "input", "the game no longer reads its dive; the duck keys duck");
             }
             self.dive.1 = button;
-        }
-    }
-
-    /// Reads at `now`, at most every [`STICK_EVERY`], the one button the
-    /// game reads a minigame's quit on while it reads it, as in a minigame
-    /// that can be quit, while `RAVANA_ESC_BACK` is on and the game's build
-    /// is known; a change is logged.
-    fn read_quit(&mut self, now: Micros) {
-        if !crate::defaults::esc_back() || now.saturating_sub(self.quit.0) < STICK_EVERY {
-            return;
-        }
-        self.quit.0 = now;
-        let button = crate::game_view()
-            .and_then(|game| game.buttons_of(&[MINIGAME_QUIT]))
-            .and_then(|buttons| buttons.first().copied())
-            .and_then(layout::single_button);
-        if button != self.quit.1 {
-            if let Some(control) = button {
-                tracing::info!(target: "input", button = control.name(), "the game reads a minigame's quit; Esc quits it (RAVANA_ESC_BACK)");
-            } else {
-                tracing::info!(target: "input", "the game no longer reads a minigame's quit; Esc pauses");
-            }
-            self.quit.1 = button;
         }
     }
 
@@ -1387,10 +1350,6 @@ fn parachute_keys() -> bool {
 
 /// The hash of the name of the game's dive input.
 const DIVE: u32 = 0x0605_2D11;
-
-/// The hash of the name of the game's minigame quit, which only minigames
-/// read.
-const MINIGAME_QUIT: u32 = 0xE909_4BA0;
 
 /// The hashes of the names of the inputs a boat's jump may be read by: the
 /// vehicle's jump, then the jump on foot.

@@ -107,8 +107,8 @@ const AIMING_ARROW_SHOULDER: &[(&str, &[&str])] = &[
 ];
 
 /// Whether Esc goes back where the game's own keys have it cancel a screen
-/// rather than pause: the game's pop-up screens and further pauses, and a
-/// minigame the game reads its quit in, `RAVANA_ESC_BACK`, on unless 0.
+/// rather than pause, the game's pop-up screens and further pauses,
+/// `RAVANA_ESC_BACK`, on unless 0. In play Esc always pauses.
 pub(crate) fn esc_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_ESC_BACK").is_none_or(|value| value != "0"))

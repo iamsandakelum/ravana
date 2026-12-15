@@ -488,7 +488,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 - In menus the Windows pointer shows, and the item under it is selected as you move it. <kbd>Enter</kbd> or a left click accepts, <kbd>Esc</kbd>, <kbd>Backspace</kbd> or a right click goes back, the wheel scrolls and the side buttons switch tabs. `RAVANA_MENU_HOVER=0` keeps the pointer hidden there.
 - When the game asks for text, such as a name, a box shows over the picture. Type it and press <kbd>Enter</kbd>, or <kbd>Esc</kbd> to back out. `RAVANA_TEXT_ENTRY=0` takes the game's suggestion instead.
 - On the full map the map's own cursor follows the mouse, and the Windows pointer is hidden. A left click selects what is under the cursor, a left or middle drag pans the map, and the wheel zooms around the pointer. A right click or <kbd>M</kbd> goes back and closes the map, and the side buttons switch tabs. `RAVANA_MAP_MOUSE=0` turns this off.
-- <kbd>Esc</kbd> goes back on the game's pop-up screens and quits a minigame that can be quit, as the game's own keys have it. Elsewhere in play it pauses. `RAVANA_ESC_BACK=0` has it pause there too.
+- <kbd>Esc</kbd> goes back on the game's pop-up screens, as the game's own keys have it. In play it always pauses. `RAVANA_ESC_BACK=0` has it pause on pop-ups too.
 - Keys count only while the game window has focus. Ravana never keeps or logs what you type elsewhere.
 
 ### Default keys
