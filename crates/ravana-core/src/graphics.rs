@@ -186,6 +186,47 @@ pub(crate) const SHARPENING_AUTO: f32 = 0.0;
 /// whole, in bytes.
 pub const ALL_DETAIL_FROM: u64 = 12 << 30;
 
+/// The most whole gigabytes of a card whose streamed textures
+/// [`TextureDetail::ByCard`] asks two levels below the game's choice.
+const TWO_DOWN_UPTO: u64 = 6;
+
+/// The levels below the game's choice [`TextureDetail::ByCard`] asks
+/// streamed textures for on a card with `card_bytes` of memory of its own,
+/// counted in whole gigabytes as cards are sold: two on 6 GB or less, one
+/// under 12 GB, none from 12 GB or where the memory is not known, 0.
+pub(crate) const fn card_levels(card_bytes: u64) -> u32 {
+    if card_bytes == 0 {
+        return 0;
+    }
+    let gigabytes = card_bytes.div_ceil(1 << 30);
+    if gigabytes <= TWO_DOWN_UPTO {
+        2
+    } else if gigabytes < ALL_DETAIL_FROM >> 30 {
+        1
+    } else {
+        0
+    }
+}
+
+/// What a texture detail comes to on a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DetailRuns {
+    /// The levels below the game's choice every streamed texture is asked
+    /// for from the start.
+    pub below: u32,
+    /// Whether more levels are taken while the card's memory stands over
+    /// its target, given back down to `below` once it has room.
+    pub on_demand: bool,
+}
+
+impl DetailRuns {
+    /// Whether the game's band choice of streamed textures is Ravana's:
+    /// levels are taken off from the start or on demand.
+    pub const fn asks(self) -> bool {
+        self.below > 0 || self.on_demand
+    }
+}
+
 /// How much of the card's memory Ravana plans for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(try_from = "LimitText")]
@@ -347,27 +388,30 @@ impl FromStr for Sharpening {
     }
 }
 
-/// How textures come onto the card.
+/// How many levels of each streamed texture come onto the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(try_from = "String")]
 pub enum TextureDetail {
     /// Every texture whole on a card of [`ALL_DETAIL_FROM`] or more, else
     /// on demand.
     #[default]
-    #[serde(rename = "auto")]
     Auto,
     /// Every texture whole, as soon as it is first shown: the sharpest
     /// picture, for cards with the memory for it.
-    #[serde(rename = "all")]
     All,
     /// Textures as there is room for them: less card memory, and a texture
     /// can show blurred or plain grey until its detail arrives.
-    #[serde(rename = "on-demand")]
     OnDemand,
+    /// The choice `larp mode`: texture quality reduced by the card's
+    /// memory, as other builds reduce it, every streamed texture asked for
+    /// levels below the game's choice at every distance: two on a card of
+    /// 6 GB or less, one under 12 GB and none from 12 GB.
+    ByCard,
 }
 
 impl TextureDetail {
     /// Every setting, in the order they are offered.
-    pub const ALL: [Self; 3] = [Self::Auto, Self::All, Self::OnDemand];
+    pub const ALL: [Self; 4] = [Self::Auto, Self::All, Self::OnDemand, Self::ByCard];
 
     /// The name used in `ravana.toml` and in the environment.
     pub const fn key(self) -> &'static str {
@@ -375,16 +419,34 @@ impl TextureDetail {
             Self::Auto => "auto",
             Self::All => "all",
             Self::OnDemand => "on-demand",
+            Self::ByCard => "larp mode",
         }
     }
 
-    /// Whether textures wait for room on the card with this setting, on a
-    /// card with `card_bytes` of memory of its own.
-    pub const fn on_demand(self, card_bytes: u64) -> bool {
+    /// What this setting comes to on a card with `card_bytes` of memory of
+    /// its own, 0 when not known: the levels every streamed texture is
+    /// asked below the game's choice, the card's levels by its memory and
+    /// none with any other, and whether more are taken while the card is
+    /// short, always on demand and with auto on a known card of under
+    /// 12 GiB.
+    pub const fn runs(self, card_bytes: u64) -> DetailRuns {
         match self {
-            Self::Auto => card_bytes < ALL_DETAIL_FROM,
-            Self::All => false,
-            Self::OnDemand => true,
+            Self::Auto => DetailRuns {
+                below: 0,
+                on_demand: card_bytes > 0 && card_bytes < ALL_DETAIL_FROM,
+            },
+            Self::All => DetailRuns {
+                below: 0,
+                on_demand: false,
+            },
+            Self::OnDemand => DetailRuns {
+                below: 0,
+                on_demand: true,
+            },
+            Self::ByCard => DetailRuns {
+                below: card_levels(card_bytes),
+                on_demand: false,
+            },
         }
     }
 }
@@ -392,12 +454,35 @@ impl TextureDetail {
 impl FromStr for TextureDetail {
     type Err = String;
 
-    /// Parses a [`TextureDetail::key`].
+    /// Parses a [`TextureDetail::key`] in any case, hyphens or underscores
+    /// standing for its spaces.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let words = |text: &str| {
+            text.to_ascii_lowercase()
+                .replace(['-', '_'], " ")
+                .split_whitespace()
+                .collect::<Vec<&str>>()
+                .join(" ")
+        };
+        let asked = words(text);
         Self::ALL
             .into_iter()
-            .find(|detail| detail.key().eq_ignore_ascii_case(text.trim()))
-            .ok_or_else(|| format!("unknown texture detail `{text}`: use auto, all or on-demand"))
+            .find(|detail| words(detail.key()) == asked)
+            .ok_or_else(|| {
+                format!(
+                    "unknown texture detail `{text}`: use {}",
+                    one_of(&Self::ALL.map(Self::key))
+                )
+            })
+    }
+}
+
+impl TryFrom<String> for TextureDetail {
+    type Error = String;
+
+    /// The setting `text` names.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
     }
 }
 
@@ -1131,7 +1216,7 @@ pub struct Graphics {
     /// How much of the card's memory Ravana plans for.
     #[serde(default)]
     pub vram_limit: VramLimit,
-    /// How textures come onto the card.
+    /// How many levels of each streamed texture come onto the card.
     #[serde(default)]
     pub texture_detail: TextureDetail,
     /// How much of the estimate of indirect light dark areas get, from 0
@@ -1332,10 +1417,10 @@ impl Graphics {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONSOLE_SCENE, CardFacts, DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode, GRID,
-        Graphics, Grid, MOST_TILES, RayTracing, RtxSeries, SERIES_S_MOST, Sharpening,
-        TextureDetail, Upscaling, VramLimit, amd_card, auto_upscaling, on_grid, own_scene,
-        small_card, up_on_grid, within_tiles,
+        CONSOLE_SCENE, CardFacts, DetailRuns, DlssMode, DlssModel, FrameGeneration, FrameKind,
+        FsrMode, GRID, Graphics, Grid, MOST_TILES, RayTracing, RtxSeries, SERIES_S_MOST,
+        Sharpening, TextureDetail, Upscaling, VramLimit, amd_card, auto_upscaling, card_levels,
+        on_grid, own_scene, small_card, up_on_grid, within_tiles,
     };
 
     /// Limits parse from `auto` and numbers of gigabytes in range only.
@@ -1351,17 +1436,84 @@ mod tests {
         assert_eq!(VramLimit::Auto.mebibytes(), None);
     }
 
-    /// Texture detail keys round trip, and auto keeps every texture whole
-    /// on a card of 12 GB or more only.
+    /// Texture detail keys round trip in any case, hyphens or underscores
+    /// for their spaces, and anything else is refused with the keys.
     #[test]
-    fn texture_detail_follows_the_card() {
+    fn texture_detail_keys_read_back() {
         for detail in TextureDetail::ALL {
             assert_eq!(detail.key().parse::<TextureDetail>(), Ok(detail));
+            assert_eq!(detail.to_string(), detail.key());
         }
-        assert!(TextureDetail::Auto.on_demand(8 << 30));
-        assert!(!TextureDetail::Auto.on_demand(12 << 30));
-        assert!(!TextureDetail::All.on_demand(4 << 30));
-        assert!(TextureDetail::OnDemand.on_demand(24 << 30));
+        assert_eq!(" ALL ".parse(), Ok(TextureDetail::All));
+        assert_eq!("on demand".parse(), Ok(TextureDetail::OnDemand));
+        assert_eq!("larp-mode".parse(), Ok(TextureDetail::ByCard));
+        assert_eq!("Larp_Mode".parse(), Ok(TextureDetail::ByCard));
+        let refused = "full".parse::<TextureDetail>().unwrap_err();
+        assert!(
+            refused.contains("auto, all, on-demand or larp mode"),
+            "{refused}"
+        );
+    }
+
+    /// A card's levels follow its memory as drivers report it, in whole
+    /// gigabytes as cards are sold: two levels on 6 GB or less, one on 8
+    /// and 10 GB and on any other under 12 GB, none from 12 GB or on a card
+    /// of unknown memory.
+    #[test]
+    fn card_levels_follow_the_cards_memory() {
+        let mib = |mib: u64| mib << 20;
+        for (bytes, levels) in [
+            (0, 0),
+            (mib(4096), 2),
+            (mib(5980), 2),
+            (6 << 30, 2),
+            (mib(6200), 1),
+            (mib(8031), 1),
+            (8 << 30, 1),
+            (mib(10053), 1),
+            (mib(11264), 1),
+            (mib(12282), 0),
+            (12 << 30, 0),
+            (16 << 30, 0),
+            (24 << 30, 0),
+        ] {
+            assert_eq!(card_levels(bytes), levels, "{} MiB", bytes >> 20);
+        }
+    }
+
+    /// Each setting comes to what it did before on every card, auto taking
+    /// levels on demand on a known card of under 12 GiB; by the card's
+    /// memory asks the card's levels from the start and none on demand.
+    #[test]
+    fn texture_detail_runs_on_a_card() {
+        let runs = |below: u32, on_demand: bool| DetailRuns { below, on_demand };
+        let eight = (8 << 30) - (100 << 20);
+        let twelve = 12_282 << 20;
+        for (detail, card, expected) in [
+            (TextureDetail::Auto, eight, runs(0, true)),
+            (TextureDetail::Auto, twelve, runs(0, true)),
+            (TextureDetail::Auto, 12 << 30, runs(0, false)),
+            (TextureDetail::Auto, 0, runs(0, false)),
+            (TextureDetail::All, 4 << 30, runs(0, false)),
+            (TextureDetail::OnDemand, 24 << 30, runs(0, true)),
+            (TextureDetail::OnDemand, 0, runs(0, true)),
+            (TextureDetail::ByCard, 6 << 30, runs(2, false)),
+            (TextureDetail::ByCard, eight, runs(1, false)),
+            (TextureDetail::ByCard, 10 << 30, runs(1, false)),
+            (TextureDetail::ByCard, twelve, runs(0, false)),
+            (TextureDetail::ByCard, 0, runs(0, false)),
+        ] {
+            assert_eq!(
+                detail.runs(card),
+                expected,
+                "{detail} on {} MiB",
+                card >> 20
+            );
+        }
+        assert!(!TextureDetail::All.runs(eight).asks());
+        assert!(!TextureDetail::ByCard.runs(16 << 30).asks());
+        assert!(TextureDetail::ByCard.runs(eight).asks());
+        assert!(TextureDetail::OnDemand.runs(16 << 30).asks());
     }
 
     /// The table reads from TOML, numbers and text alike, and refuses
@@ -1379,6 +1531,13 @@ mod tests {
             VramLimit::Auto
         );
         assert_eq!(read("").unwrap(), Graphics::default());
+        assert_eq!(
+            read("texture_detail = \"larp mode\"")
+                .unwrap()
+                .texture_detail,
+            TextureDetail::ByCard
+        );
+        assert!(read("texture_detail = \"some\"").is_err());
         assert!(read("vram_limit = 64").is_err());
         assert!(read("dark_areas = 9.0").is_err());
         assert!(read("sharpness = 1").is_err());
@@ -2155,7 +2314,7 @@ mod tests {
     fn tells_the_game() {
         let graphics = Graphics {
             vram_limit: VramLimit::Gigabytes(6),
-            texture_detail: TextureDetail::All,
+            texture_detail: TextureDetail::ByCard,
             dark_areas: Some(0.0),
             ray_tracing: RayTracing::Hardware,
             upscaling: Some(Upscaling::Dlss(DlssMode::Quality)),
@@ -2176,7 +2335,7 @@ mod tests {
                 ("RAVANA_SHARPENING", String::from("0.25")),
                 ("RAVANA_FRAME_GENERATION", String::from("dlss-2x")),
                 ("RAVANA_DLSS_PRESET", String::from("m")),
-                ("RAVANA_TEXTURE_DETAIL", String::from("all")),
+                ("RAVANA_TEXTURE_DETAIL", String::from("larp mode")),
                 ("RAVANA_AMBIENT", String::from("off")),
             ]
         );

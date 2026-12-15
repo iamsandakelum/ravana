@@ -42,18 +42,29 @@
 //! what the card holds outside the free space of the blocks, and what it
 //! emptied inside them. `auto`, the default, is `all` on a card with 12 GB
 //! of memory of its own or more and `on-demand` below it; `all` leaves the
-//! game its own band choice.
+//! game its own band choice. The choice `larp mode` asks every streamed
+//! texture the card's levels below the game's choice from the start, two
+//! on a card of 6 GB or less, one under 12 GB and none from 12 GB, as other
+//! builds reduce texture quality, and takes none on demand.
+//!
+//! The band choice in the game's place ([`band`]) takes these levels off
+//! the band the game's rule gives, at least band 0. A part of a level taken
+//! off scales the squared distance by the square root of two for each
+//! quarter of it, so the textures farthest within their band go a level
+//! coarser first, never coarser than the whole level would make them.
 
+use std::f32::consts::SQRT_2;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use ravana_core::graphics::TextureDetail;
+use ravana_core::graphics::{DetailRuns, TextureDetail};
 use ravana_core::switches::{Flag, Rule, Text};
 
 use super::tokens::Figures;
 use crate::host::Host;
 
-/// `RAVANA_TEXTURE_DETAIL`: `auto`, the default, `all` or `on-demand`.
+/// `RAVANA_TEXTURE_DETAIL`: `auto`, the default, `all`, `on-demand` or
+/// `larp mode`.
 static DETAIL: Text = Text::new("RAVANA_TEXTURE_DETAIL");
 
 /// Whether a drop is judged by what it emptied inside the blocks textures
@@ -67,6 +78,14 @@ static STEPS: Flag = Flag::new("RAVANA_TEXTURE_DETAIL_STEPS", Rule::OnUnlessZero
 
 /// The most levels taken off: the bands are four and the coarsest stays.
 pub const MOST_BELOW: u32 = 2;
+
+/// The finest band.
+pub const FINEST: u32 = 3;
+
+/// The factor a part of a level scales the squared distance by, by its
+/// quarters: a whole level is four times the squared distance, as the
+/// thresholds stand four times apart, and a quarter its fourth root.
+const PART_SCALES: [f32; 4] = [1.0, SQRT_2, 2.0, 2.0 * SQRT_2];
 
 /// How long a drop that freed memory holds before it is given back, in
 /// milliseconds.
@@ -108,6 +127,10 @@ static QUARTERS_BELOW: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the band choice is the runtime's.
 static PLACED: AtomicBool = AtomicBool::new(false);
+
+/// The levels taken off from the start for the run, none on demand: the
+/// card's by its memory with `larp mode`.
+static FIXED: AtomicU32 = AtomicU32::new(0);
 
 /// The card's memory of its own, once read; 0 before.
 static OWN: AtomicU64 = AtomicU64::new(0);
@@ -500,13 +523,61 @@ pub fn setting() -> TextureDetail {
 }
 
 /// Whether levels come on demand with `setting` on a card of `own` bytes
-/// of memory of its own, 0 for not known yet: never with `all`, always
-/// with `on-demand`, and with `auto` on a known card under 12 GB.
+/// of memory of its own, 0 for not known yet: never with `all` or `larp
+/// mode`, always with `on-demand`, and with `auto` on a known card under
+/// 12 GiB.
 pub const fn on_demand(setting: TextureDetail, own: u64) -> bool {
-    match setting {
-        TextureDetail::Auto if own == 0 => false,
-        _ => setting.on_demand(own),
+    setting.runs(own).on_demand
+}
+
+/// The band of a streamed texture at squared distance `d2` against the
+/// game's `thresholds`, scaled by `scale`, `quarters` quarters of a level
+/// coarser: the game's rule with its whole levels off, the same to the
+/// bit; with a part of a level besides, the rule for the squared distance
+/// scaled by the square root of two for each quarter of the part, no
+/// coarser than the rule with one level more off.
+pub fn band(d2: f32, thresholds: &[f32], scale: f32, quarters: u32) -> u32 {
+    let levels = quarters / QUARTERS;
+    let plain = whole_band(d2, thresholds, scale, levels);
+    let part = usize::try_from(quarters % QUARTERS).unwrap_or(0);
+    if part == 0 {
+        return plain;
     }
+    let factor = PART_SCALES.get(part).copied().unwrap_or(1.0);
+    let next = whole_band(d2, thresholds, scale, levels + 1);
+    whole_band(d2 * factor, thresholds, scale, levels).max(next)
+}
+
+/// The band of a streamed texture at squared distance `d2` against the
+/// game's `thresholds`, scaled by `scale`: the finest less the thresholds
+/// before the first over `d2 * scale`, a comparison with a NaN counting as
+/// not over, then `below` levels coarser, at least 0 each way.
+fn whole_band(d2: f32, thresholds: &[f32], scale: f32, below: u32) -> u32 {
+    let at = d2 * scale;
+    let first = thresholds
+        .iter()
+        .position(|&threshold| threshold > at)
+        .unwrap_or(thresholds.len());
+    FINEST
+        .saturating_sub(u32::try_from(first).unwrap_or(u32::MAX))
+        .saturating_sub(below)
+}
+
+/// Sets the levels every streamed texture is asked below the game's
+/// choice from the start of the run with `setting` on a card with `card`
+/// bytes of memory of its own, 0 when not known, before the band choice
+/// takes the game's place: the card's levels by its memory with `larp
+/// mode`, none with any other, which leaves them to the drops on demand.
+/// Said when there are some; what the setting comes to there.
+pub fn start(setting: TextureDetail, card: u64) -> DetailRuns {
+    let runs = setting.runs(card);
+    FIXED.store(runs.below, Ordering::Relaxed);
+    BELOW.store(runs.below, Ordering::Relaxed);
+    QUARTERS_BELOW.store(runs.below * QUARTERS, Ordering::Relaxed);
+    if runs.below > 0 {
+        tracing::info!(target: "d3d12", %setting, below = runs.below, card_mib = card >> 20, "streamed textures are asked for levels below the game's choice by the card's memory, from the start (RAVANA_TEXTURE_DETAIL)");
+    }
+    runs
 }
 
 /// The levels below the game's choice every streamed texture is asked for
@@ -547,10 +618,16 @@ fn own_memory(host: &Host) -> u64 {
 /// its budget and the line copies are kept under, the target the kept
 /// textures keep it under made of them, and the free space of the blocks
 /// textures are cut from at the last sweep of their pools. With the band
-/// choice the runtime's and the setting on demand for this card, the drops
+/// choice the runtime's, levels taken off from the start are handed to the
+/// extended panel, and with the setting on demand for this card the drops
 /// move as [`Drops::after`] says, each change told.
 pub fn look(host: &Host, (used, budget, line): (u64, u64, u64), now: u64) {
     if !PLACED.load(Ordering::Relaxed) {
+        return;
+    }
+    let fixed = FIXED.load(Ordering::Relaxed);
+    if fixed > 0 {
+        crate::output::overlay::detail_second(fixed * QUARTERS, 0);
         return;
     }
     if !on_demand(setting(), own_memory(host)) {
@@ -635,9 +712,70 @@ fn tell(change: Change, before: Drops, after: Drops, look: Look) {
 mod tests {
     use super::{
         BARRED_MS, Change, Drops, HOLD_MS, Look, MARGIN, MOST_BELOW, QUARTERS, SETTLE_MS, STEP_MS,
-        on_demand,
+        band, on_demand, whole_band,
     };
     use ravana_core::graphics::TextureDetail;
+
+    /// The band follows the game's rule: 3 less the thresholds before the
+    /// first over the scaled distance, none read with none given, a NaN
+    /// never over, at least 0 past the third, and the levels taken off
+    /// after, at least 0.
+    #[test]
+    fn bands_follow_the_games_rule() {
+        let thresholds = [1.0, 4.0, 16.0];
+        assert_eq!(whole_band(0.25, &thresholds, 2.0, 0), 3);
+        assert_eq!(whole_band(1.0, &thresholds, 2.0, 0), 2);
+        assert_eq!(whole_band(5.0, &thresholds, 2.0, 0), 1);
+        assert_eq!(whole_band(9.0, &thresholds, 2.0, 0), 0);
+        assert_eq!(whole_band(100.0, &[], 1.0, 0), 3);
+        assert_eq!(whole_band(1.0, &[f32::NAN, 4.0], 1.0, 0), 2);
+        assert_eq!(whole_band(f32::NAN, &thresholds, 1.0, 0), 0);
+        assert_eq!(
+            whole_band(9.0, &[1.0, 2.0, 3.0, 4.0, 5.0, 100.0], 1.0, 0),
+            0
+        );
+        assert_eq!(whole_band(0.25, &thresholds, 2.0, 1), 2);
+        assert_eq!(whole_band(5.0, &thresholds, 2.0, 2), 0);
+    }
+
+    /// Whole levels give the game's rule to the bit; a part of a level
+    /// takes a texture a level coarser where its squared distance, scaled
+    /// by the square root of two for each quarter, passes its band's
+    /// threshold, so half a level takes the farther half of each band; and
+    /// at every distance a part lies between the whole levels around it,
+    /// one more quarter never finer, with thresholds four times apart or
+    /// not.
+    #[test]
+    fn parts_of_levels_go_the_farthest_first() {
+        let fours = [1.0, 4.0, 16.0];
+        let uneven = [1.0, 2.0, 16.0, 17.0];
+        let mut distances: Vec<f32> = (0_u16..400).map(|step| f32::from(step) * 0.07).collect();
+        distances.extend([0.0, f32::NAN, f32::INFINITY, 1e30]);
+        for thresholds in [&fours[..], &uneven[..], &[][..]] {
+            for &d2 in &distances {
+                for levels in 0..3 {
+                    let whole = whole_band(d2, thresholds, 1.5, levels);
+                    assert_eq!(
+                        band(d2, thresholds, 1.5, levels * 4),
+                        whole,
+                        "{d2} {levels}"
+                    );
+                    let next = whole_band(d2, thresholds, 1.5, levels + 1);
+                    let mut before = whole;
+                    for part in 1..4 {
+                        let banded = band(d2, thresholds, 1.5, levels * 4 + part);
+                        assert!(banded <= before && banded >= next, "{d2} {levels} {part}");
+                        before = banded;
+                    }
+                }
+            }
+        }
+        assert_eq!(band(0.6, &fours, 1.0, 2), 2);
+        assert_eq!(band(0.4, &fours, 1.0, 2), 3);
+        assert_eq!(band(0.3, &fours, 1.0, 1), 3);
+        assert_eq!(band(0.75, &fours, 1.0, 1), 2);
+        assert_eq!(band(0.9, &uneven, 1.0, 7), 1);
+    }
 
     /// A look at the card using `used` MiB with `free` MiB lying free in
     /// its blocks at `now` ms, its target 6,400 MiB and its budget 7,100.
@@ -1006,7 +1144,8 @@ mod tests {
     }
 
     /// Levels come on demand with the setting at on demand, never at all
-    /// detail, and at auto on a known card under 12 GB only.
+    /// detail or by the card's memory, and at auto on a known card under
+    /// 12 GB only.
     #[test]
     fn auto_follows_the_cards_own_memory() {
         assert!(on_demand(TextureDetail::OnDemand, 0));
@@ -1014,5 +1153,6 @@ mod tests {
         assert!(!on_demand(TextureDetail::Auto, 0));
         assert!(on_demand(TextureDetail::Auto, 8 << 30));
         assert!(!on_demand(TextureDetail::Auto, 12 << 30));
+        assert!(!on_demand(TextureDetail::ByCard, 6 << 30));
     }
 }

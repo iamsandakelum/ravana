@@ -5,6 +5,7 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use ravana_core::graphics::TextureDetail;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE,
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SHADER_BYTECODE, D3D12_SUBRESOURCE_FOOTPRINT,
@@ -26,6 +27,7 @@ use crate::list::host::HostList;
 use crate::memory::factory::{Buffer, Kind, make};
 use crate::object::{Object, S_OK};
 use crate::resource::copies::{Ask, PcTexture, copy_of, transition};
+use crate::resource::detail;
 use crate::resource::objects::{create_at, token_of};
 use crate::resource::placed::description_of;
 use crate::resource::tokens::{
@@ -232,6 +234,51 @@ fn drains_upload_levels_and_copy_those_kept() {
         texels(2, 16 * 16 * 4)
     );
     tokens.release(token);
+}
+
+/// On the card, with the texture detail by the card's memory: a streamed
+/// texture near the camera on a simulated 8 GB card, its memory as a
+/// driver reports one, gets its levels from one below the game's choice,
+/// and on a 12 GB card all of them. The band choice takes the card's levels
+/// off the band the game's rule gives, the game asks for the levels from
+/// one a band below the finest, and the texture the drain makes on the card
+/// holds them: from the second level, 32 by 32 texels, on the 8 GB card,
+/// and from the first, 64 by 64, on the 12 GB one, each with the texels it
+/// was tiled from.
+#[test]
+fn by_card_memory_takes_a_level_off_an_8_gb_card() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let tokens: &'static Layer = Box::leak(Box::new(Layer::new(false)));
+    let whole = image();
+    let thresholds = [1.0, 4.0, 16.0];
+    for (card, first, side) in [((8 << 30) - (100 << 20), 1, 32), (12_282 << 20, 0, 64)] {
+        let below = TextureDetail::ByCard.runs(card).below;
+        let band = detail::band(0.25, &thresholds, 1.0, below * detail::QUARTERS);
+        let asked = detail::FINEST - band;
+        assert_eq!(asked, first, "{} MiB", card >> 20);
+        let token = tokens.hand_out(&range(tokens::Kind::InPlace, asked));
+        let (_, end) = place(asked);
+        read(tokens, token, 0, &whole[..end]);
+        tokens.issued(token);
+        drain(tokens, host);
+        let shown = tokens.shown(token).unwrap();
+        assert_eq!(shown.first, asked);
+        let texture = Arc::clone(shown.levels.made().unwrap());
+        let bytes = usize::try_from(side * side * 4).unwrap();
+        assert_eq!(
+            read_back(host, &texture, 0, (side, side)),
+            texels(asked, bytes),
+            "{} MiB",
+            card >> 20
+        );
+        tokens.release(token);
+    }
 }
 
 /// On the card: ops recorded ahead of the drain go out in its list, ahead
