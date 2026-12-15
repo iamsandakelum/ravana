@@ -7,6 +7,7 @@ mod bounds;
 pub mod container;
 mod entry;
 mod fold;
+mod gates;
 mod greatest;
 mod live;
 mod module;
@@ -111,8 +112,15 @@ pub(crate) mod tests {
 
     /// The doubling program of 64 threads a group, as a container.
     pub(crate) fn doubling_program() -> Vec<u8> {
+        compute_program(doubling_body)
+    }
+
+    /// The compute program of 64 threads a group whose entry function and
+    /// body `body` makes, reading and writing the raw buffer bound at
+    /// `u0`, as a container.
+    pub(crate) fn compute_program(body: impl FnOnce(&mut Module) -> Value) -> Vec<u8> {
         let mut module = Module::new();
-        let main = doubling_body(&mut module);
+        let main = body(&mut module);
         let int = module.int(32);
         let ty = module.structure(Some("struct.RWByteAddressBuffer"), &[int]);
         let uav = module.raw_buffer_uav(Bound {

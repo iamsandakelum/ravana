@@ -16,7 +16,7 @@
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ravana_core::console::Console;
 use ravana_core::graphics::Upscaling;
@@ -1287,6 +1287,28 @@ fn let_windows_go(now: u64, frame: u64, status: Option<ravana_sys::memory::Memor
 /// budget.
 const MOVE_MOST: usize = 512;
 
+/// Whether the textures moved out of blocks leaving take at most
+/// [`LEAVE_SLICE`] of the submission line a sweep, [`LEAVE_SLICE_PAST`]
+/// past the card's budget, the rest left to the next sweep:
+/// `RAVANA_LEAVE_SLICES`, on unless 0.
+static LEAVE_SLICES: Flag = Flag::new("RAVANA_LEAVE_SLICES", Rule::OnUnlessZero);
+
+/// The time a sweep goes on moving textures out of blocks leaving.
+const LEAVE_SLICE: Duration = Duration::from_millis(2);
+
+/// The same while the card stands past its budget.
+const LEAVE_SLICE_PAST: Duration = Duration::from_millis(4);
+
+/// The longest a sweep took moving textures out of blocks leaving since
+/// the tokens' line last told it, in microseconds.
+static LEAVE_LONGEST: AtomicU64 = AtomicU64::new(0);
+
+/// The longest a sweep took moving textures out of blocks leaving since
+/// the last ask, in microseconds, taken.
+pub fn leave_longest() -> u64 {
+    LEAVE_LONGEST.swap(0, Ordering::Relaxed)
+}
+
 /// Moves out of the card's blocks leaving, `spots`, on `host` at `now` and
 /// frame `frame`: the textures tokens show there, [`MOVE_MOST`] at most,
 /// four times as many while the card's `memory` stands past its budget,
@@ -1311,7 +1333,16 @@ fn leave(
     } else {
         MOVE_MOST
     };
-    super::tokens::layer().leave(host, spots, most);
+    let began = Instant::now();
+    let slice = if past_budget {
+        LEAVE_SLICE_PAST
+    } else {
+        LEAVE_SLICE
+    };
+    let sliced = LEAVE_SLICES.on();
+    super::tokens::layer().leave_while(host, spots, most, || !sliced || began.elapsed() < slice);
+    let took = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+    LEAVE_LONGEST.fetch_max(took, Ordering::Relaxed);
     let (count, bytes) = copies::leave(host, spots, now, frame);
     if count > 0 {
         tracing::info!(target: "d3d12", count, mib = bytes >> 20, leaving = spots.len(), "idle copies of the title's textures taken out of blocks leaving the card");

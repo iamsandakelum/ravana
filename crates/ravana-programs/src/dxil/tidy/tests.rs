@@ -507,9 +507,11 @@ fn merges_phis() {
 /// The pass bits name the passes, and other bits are not passes.
 #[test]
 fn names_passes() {
-    assert_eq!(Passes::from_bits(511), Passes::ALL);
+    assert_eq!(Passes::from_bits(1023), Passes::ALL);
     assert_eq!(Passes::from_bits(127), Passes::from_bits(31));
     assert!(Passes::ALL.contains(Passes::FIXED));
+    assert!(Passes::ALL.contains(Passes::GATES));
+    assert!(!Passes::from_bits(511).contains(Passes::GATES));
     assert_eq!(Passes::from_bits(2 | 8), Passes::FOLD | Passes::FACTS);
     assert!(Passes::ALL.contains(Passes::LOADS | Passes::DEAD));
     assert!(!Passes::FOLD.contains(Passes::FOLD | Passes::REUSE));

@@ -9,7 +9,10 @@
 //! told; the threads are counted by the switch where set, else by the
 //! room the run's placement leaves them, eight at least; and with streams
 //! due first a thread takes a stream holding calls of a submitted
-//! recording before streams recorded ahead that came first.
+//! recording before streams recorded ahead that came first, the one with
+//! the most chunks waiting first with the largest first, and with streams
+//! put back for those due takes it at the next chunk's start of a stream
+//! recorded ahead it applies.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,6 +23,10 @@ use super::{Chunk, Cost, Stream, core_kind, count_of, take_next, top, trimmed};
 
 /// A stream and what its calls added as they were applied.
 type Written = (Arc<Stream>, Arc<Mutex<Vec<u32>>>);
+
+/// The turn of the tests that set the threads' words on the order they
+/// take streams in, which every thread reads.
+static ORDER_TURN: Mutex<()> = Mutex::new(());
 
 /// The calls `count` writes down on `stream`, each adding its number to
 /// `seen` as it is applied.
@@ -53,7 +60,7 @@ fn streams_due_go_first_when_asked() {
     let order = |due_first: bool| {
         let mut waiting: VecDeque<Arc<Stream>> = streams.iter().cloned().collect();
         let mut taken = Vec::new();
-        while let Some(stream) = take_next(&mut waiting, due_first) {
+        while let Some(stream) = take_next(&mut waiting, due_first, false) {
             let at = streams.iter().position(|known| Arc::ptr_eq(known, &stream));
             taken.push(at.unwrap_or(usize::MAX));
         }
@@ -61,6 +68,44 @@ fn streams_due_go_first_when_asked() {
     };
     assert_eq!(order(false), [0, 1, 2, 3, 4]);
     assert_eq!(order(true), [2, 4, 0, 1, 3]);
+}
+
+/// A stream in line with `chunks` chunks waiting, holding calls of a
+/// submitted recording when `due`.
+fn in_line_with((due, chunks): (bool, usize)) -> Arc<Stream> {
+    let stream = in_line(due);
+    stream.waiting.store(chunks, Ordering::Release);
+    stream
+}
+
+/// With the largest first, of the streams in line holding calls of a
+/// submitted recording a thread takes the one with the most chunks
+/// waiting, the first of those on a tie, then the rest in the order they
+/// came; oldest first, those holding such calls in the order they came.
+#[test]
+fn the_largest_stream_due_goes_first() {
+    let streams: Vec<Arc<Stream>> = [
+        (false, 9),
+        (true, 1),
+        (true, 3),
+        (false, 2),
+        (true, 3),
+        (true, 5),
+    ]
+    .into_iter()
+    .map(in_line_with)
+    .collect();
+    let order = |largest: bool| {
+        let mut waiting: VecDeque<Arc<Stream>> = streams.iter().cloned().collect();
+        let mut taken = Vec::new();
+        while let Some(stream) = take_next(&mut waiting, true, largest) {
+            let at = streams.iter().position(|known| Arc::ptr_eq(known, &stream));
+            taken.push(at.unwrap_or(usize::MAX));
+        }
+        taken
+    };
+    assert_eq!(order(true), [5, 2, 4, 1, 0, 3]);
+    assert_eq!(order(false), [1, 2, 4, 5, 0, 3]);
 }
 
 /// Waits until `gate` opens.
@@ -88,6 +133,7 @@ fn open_gate(gate: &(Mutex<bool>, Condvar)) {
 /// them is done. Each stream's calls run in their order either way.
 #[test]
 fn a_submitted_stream_goes_before_streams_recorded_ahead() {
+    let _turn = ORDER_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let mut early = Vec::new();
     for due_first in [true, false] {
         super::force_due_first(Some(due_first));
@@ -548,18 +594,32 @@ fn the_kind_of_core_is_told() {
 
 /// `RAVANA_THIN_THREADS` counts the threads where it is a count, from 1 to
 /// 32; unset or not a count, the room the placement leaves them does, from
-/// 8 to 32, sixteen on an i9-14900HX; with no room, 8.
+/// 8 to 32, sixteen on an i9-14900HX; with no room, 8. A PC of 12 logical
+/// processors or fewer counted by them has half of them, 2 at the least:
+/// 6 on six cores of two threads each, where the room gave 8 or more; 14
+/// or more count by the room as before.
 #[test]
 fn the_threads_are_counted_by_the_switch_or_the_room_left() {
-    assert_eq!(count_of(Some(12), Some(16)), 12);
-    assert_eq!(count_of(Some(0), Some(16)), 1);
-    assert_eq!(count_of(Some(99), None), 32);
-    assert_eq!(count_of(Some(-3), Some(16)), 16);
-    assert_eq!(count_of(None, Some(16)), 16);
-    assert_eq!(count_of(None, Some(12)), 12);
-    assert_eq!(count_of(None, Some(4)), 8);
-    assert_eq!(count_of(None, Some(60)), 32);
-    assert_eq!(count_of(None, None), 8);
+    assert_eq!(count_of(Some(12), Some(16), None), 12);
+    assert_eq!(count_of(Some(0), Some(16), None), 1);
+    assert_eq!(count_of(Some(99), None, None), 32);
+    assert_eq!(count_of(Some(-3), Some(16), None), 16);
+    assert_eq!(count_of(None, Some(16), None), 16);
+    assert_eq!(count_of(None, Some(12), None), 12);
+    assert_eq!(count_of(None, Some(4), None), 8);
+    assert_eq!(count_of(None, Some(60), None), 32);
+    assert_eq!(count_of(None, None, None), 8);
+    for (logical, threads) in [(4, 2), (8, 4), (12, 6), (14, 16), (16, 16), (32, 16)] {
+        assert_eq!(
+            count_of(None, Some(16), Some(logical)),
+            threads,
+            "{logical}"
+        );
+    }
+    assert_eq!(count_of(None, Some(6), Some(12)), 6);
+    assert_eq!(count_of(None, Some(6), None), 8);
+    assert_eq!(count_of(None, None, Some(2)), 2);
+    assert_eq!(count_of(Some(10), Some(6), Some(12)), 10);
 }
 
 /// The calls each bench writer writes down.
@@ -701,5 +761,216 @@ fn written_down_cost() {
         busy.0 - work.0,
         larger.0 - work.0,
         work.0,
+    );
+}
+
+/// With every thread applying a stream recorded ahead of eight chunks,
+/// each held in its first, and a stream holding a submitted recording
+/// handed over then: with streams put back for those due, a thread takes
+/// the submitted one at its next chunk's start, before any stream recorded
+/// ahead is done; without, it waits until one is. Each stream's calls run
+/// in their order either way.
+#[test]
+fn a_submitted_stream_goes_between_chunks_of_streams_recorded_ahead() {
+    let _turn = ORDER_TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut done_first = Vec::new();
+    for yielding in [true, false] {
+        super::force_due_first(Some(true));
+        super::force_yield_to_due(Some(yielding));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let hold = super::hold_every_thread();
+        let threads = super::threads();
+        let (entered, finished) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let ahead: Vec<Written> = (0..threads)
+            .map(|_| {
+                let (stream, seen) = (Arc::new(Stream::default()), Arc::default());
+                let (shut, came) = (Arc::clone(&gate), Arc::clone(&entered));
+                stream.defer(move || {
+                    came.fetch_add(1, Ordering::SeqCst);
+                    wait_gate(&shut);
+                });
+                stream.flush();
+                for chunk in 0..7_u32 {
+                    let seen: Arc<Mutex<Vec<u32>>> = Arc::clone(&seen);
+                    stream.defer(move || {
+                        std::thread::sleep(Duration::from_millis(2));
+                        seen.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(chunk);
+                    });
+                    if chunk == 6 {
+                        let done = Arc::clone(&finished);
+                        stream.defer(move || {
+                            done.fetch_add(1, Ordering::SeqCst);
+                        });
+                    }
+                    stream.flush();
+                }
+                (stream, seen)
+            })
+            .collect();
+        hold.release();
+        let started = Instant::now();
+        while entered.load(Ordering::SeqCst) < threads && started.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let submitted = Arc::new(Stream::default());
+        let at_submission = Arc::new(AtomicUsize::new(usize::MAX));
+        let (seen_done, mark) = (Arc::clone(&finished), Arc::clone(&at_submission));
+        submitted.defer_submitted(move || {
+            mark.store(seen_done.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+        open_gate(&gate);
+        submitted.settle();
+        done_first.push(at_submission.load(Ordering::SeqCst));
+        for (stream, seen) in &ahead {
+            stream.settle();
+            let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(*seen, [0, 1, 2, 3, 4, 5, 6]);
+        }
+    }
+    super::force_yield_to_due(None);
+    super::force_due_first(None);
+    assert_eq!(done_first[0], 0);
+    assert!(done_first[1] > 0, "{done_first:?}");
+}
+
+/// Keeps the thread busy for `micros` microseconds, as a list call's
+/// work does.
+fn busy_for(micros: u64) {
+    let until = Instant::now() + Duration::from_micros(micros);
+    while Instant::now() < until {
+        std::hint::spin_loop();
+    }
+}
+
+/// Bench of a submitted list's wait for a thread while every thread
+/// applies lists recorded ahead, two for each thread, each of eight chunks
+/// of 125 calls of 8 microseconds, a millisecond a chunk: nine rounds with
+/// lists put back for those due and nine without, by turns, streams due
+/// first; the medians of the milliseconds from the submitted list's
+/// hand-over to its call's run.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release"]
+#[expect(clippy::print_stdout, reason = "a bench tells its figures")]
+fn a_submitted_list_waits_behind_lists_recorded_ahead() {
+    let _turn = ORDER_TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    super::force_due_first(Some(true));
+    let mut waited: [Vec<f64>; 2] = Default::default();
+    for _ in 0..9 {
+        for (slot, yielding) in [false, true].into_iter().enumerate() {
+            super::force_yield_to_due(Some(yielding));
+            let hold = super::hold_every_thread();
+            let threads = super::threads();
+            let entered = Arc::new(AtomicUsize::new(0));
+            let ahead: Vec<Arc<Stream>> = (0..2 * threads)
+                .map(|_| {
+                    let stream = Arc::new(Stream::default());
+                    let came = Arc::clone(&entered);
+                    stream.defer(move || {
+                        came.fetch_add(1, Ordering::SeqCst);
+                    });
+                    for _ in 0..8 {
+                        for _ in 0..125 {
+                            stream.defer(|| busy_for(8));
+                        }
+                        stream.flush();
+                    }
+                    stream
+                })
+                .collect();
+            hold.release();
+            let started = Instant::now();
+            while entered.load(Ordering::SeqCst) < threads
+                && started.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            let ran = Arc::new(AtomicBool::new(false));
+            let mark = Arc::clone(&ran);
+            let submitted = Arc::new(Stream::default());
+            let handed = Instant::now();
+            submitted.defer_submitted(move || mark.store(true, Ordering::Release));
+            while !ran.load(Ordering::Acquire) && handed.elapsed() < Duration::from_secs(10) {
+                std::hint::spin_loop();
+            }
+            waited[slot].push(handed.elapsed().as_secs_f64() * 1000.0);
+            submitted.settle();
+            for stream in &ahead {
+                stream.settle();
+            }
+        }
+    }
+    super::force_yield_to_due(None);
+    super::force_due_first(None);
+    for (slot, told) in ["applied whole once taken", "put back for those due"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut times = waited[slot].clone();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "a submitted list behind lists recorded ahead, lists {told}: its call ran after {:.2} ms (median of {:?})",
+            times[times.len() / 2],
+            waited[slot]
+                .iter()
+                .map(|ms| (ms * 100.0).round() / 100.0)
+                .collect::<Vec<f64>>()
+        );
+    }
+}
+
+/// Bench of a submission whose lists are of uneven length, all handed over
+/// while every thread is held: two short lists for each thread, a chunk
+/// of 125 calls of 8 microseconds each, then one long one of eight such
+/// chunks; nine rounds, streams due first: the median of the milliseconds
+/// from the threads' release until every list is applied, as
+/// `RAVANA_THIN_DUE_LARGEST` has the threads take them.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release"]
+#[expect(clippy::print_stdout, reason = "a bench tells its figures")]
+fn a_submission_of_uneven_lists_is_applied() {
+    let _turn = ORDER_TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    super::force_due_first(Some(true));
+    let mut took = Vec::new();
+    for _ in 0..9 {
+        let hold = super::hold_every_thread();
+        let threads = super::threads();
+        let lists: Vec<Arc<Stream>> = (0..=2 * threads)
+            .map(|list| {
+                let stream = Arc::new(Stream::default());
+                let chunks = if list == 2 * threads { 8 } else { 1 };
+                for chunk in 0..chunks {
+                    for _ in 0..124 {
+                        stream.defer(|| busy_for(8));
+                    }
+                    if chunk + 1 == chunks {
+                        stream.defer_submitted(|| busy_for(8));
+                    } else {
+                        stream.defer(|| busy_for(8));
+                        stream.flush();
+                    }
+                }
+                stream
+            })
+            .collect();
+        let released = Instant::now();
+        hold.release();
+        for stream in &lists {
+            stream.settle();
+        }
+        took.push(released.elapsed().as_secs_f64() * 1000.0);
+    }
+    super::force_due_first(None);
+    let mut sorted = took.clone();
+    sorted.sort_by(f64::total_cmp);
+    println!(
+        "a submission of uneven lists, the largest first: {}: applied after {:.2} ms (median of {:?})",
+        super::DUE_LARGEST.on(),
+        sorted[sorted.len() / 2],
+        took.iter()
+            .map(|ms| (ms * 100.0).round() / 100.0)
+            .collect::<Vec<f64>>()
     );
 }
