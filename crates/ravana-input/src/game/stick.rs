@@ -19,7 +19,7 @@ use super::{Live, address, pointer};
 /// The hashes of the names of the minigames' inputs that read the right
 /// stick: locks picked, doors and cars broken into and wired, safes,
 /// reels and stick turns.
-const MINIGAME: [u32; 58] = [
+const MINIGAME: [u32; 59] = [
     0xbd20_44f6,
     0x1aaa_e62a,
     0xf525_c202,
@@ -78,6 +78,7 @@ const MINIGAME: [u32; 58] = [
     0xb848_8108,
     0x8ca2_e22a,
     0xbba2_a415,
+    0x64d0_4418,
 ];
 
 /// The hashes of the names of the inputs that look around with the right
@@ -166,6 +167,9 @@ pub struct Readers {
     pub wheel: Option<u32>,
     /// The first other input, by its name's hash.
     pub other: Option<u32>,
+    /// Every input that reads it, by its name's hash, the first eight, the
+    /// rest 0.
+    pub heard: [u32; 8],
 }
 
 impl Readers {
@@ -190,8 +194,19 @@ impl Readers {
         }
     }
 
+    /// The inputs that read the stick, by their names' hashes, the first
+    /// eight.
+    pub(crate) fn heard(&self) -> impl Iterator<Item = u32> + '_ {
+        self.heard.iter().copied().take_while(|hash| *hash != 0)
+    }
+
     /// Counts the input named by `hash`.
     fn note(&mut self, hash: u32) {
+        if !self.heard.contains(&hash)
+            && let Some(free) = self.heard.iter_mut().find(|known| **known == 0)
+        {
+            *free = hash;
+        }
         if MINIGAME.contains(&hash) {
             self.minigame.get_or_insert(hash);
         } else if LOOK.contains(&hash) {
@@ -464,8 +479,10 @@ mod tests {
             look: true,
             wheel: None,
             other: Some(0x1234_5678),
+            heard: [LOOK[0], MINIGAME[40], 0x1234_5678, 0, 0, 0, 0, 0],
         };
         assert_eq!(readers, all);
+        assert_eq!(readers.heard().count(), 3);
         assert_eq!(readers.given_to(false), Some(MINIGAME[40]));
         set_live(&mut memory, 2, false);
         assert!(

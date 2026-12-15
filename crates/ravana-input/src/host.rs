@@ -49,7 +49,7 @@ use crate::context::{self, Context, Micros};
 use crate::device::{self, Device};
 use crate::focus::{self, Gate, Switch};
 use crate::follow;
-use crate::game::{GameView, Steady};
+use crate::game::{GameView, Readers, Steady};
 use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
 use crate::layout::{self, Family, Situation};
@@ -180,6 +180,9 @@ struct Input {
     melee_steady: Steady<()>,
     /// When the inputs on the right stick were last read.
     stick_read: Micros,
+    /// The inputs seen reading the right stick so far, by their names'
+    /// hashes, each logged once.
+    heard: Vec<u32>,
     /// When the game's attack and melee inputs were last read, and whether
     /// it then had a melee attack on and its attack off.
     melee: (Micros, bool),
@@ -265,6 +268,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         stick_steady: Steady::new(),
         melee_steady: Steady::new(),
         stick_read: 0,
+        heard: Vec::new(),
         melee: (0, false),
         drill: (0, false),
         layout_read: 0,
@@ -706,9 +710,14 @@ impl Input {
                 _
             )
         );
-        let read = crate::game_view()
-            .and_then(crate::game::Live::stick_readers)
-            .and_then(|readers| readers.given_to(seated && wheel_stick()));
+        let readers = crate::game_view().and_then(crate::game::Live::stick_readers);
+        for hash in readers.iter().flat_map(Readers::heard) {
+            if !self.heard.contains(&hash) && self.heard.len() < HEARD_MOST {
+                self.heard.push(hash);
+                tracing::info!(target: "input", input = format_args!("{hash:#010x}"), "an input of the game reads the right stick");
+            }
+        }
+        let read = readers.and_then(|readers| readers.given_to(seated && wheel_stick()));
         let given = self.stick_steady.step(read, now, read_hold());
         if given != self.stick {
             if let Some(input) = given {
@@ -995,6 +1004,9 @@ impl Input {
 /// How often the inputs on the right stick are read: twenty times a
 /// second.
 const STICK_EVERY: Micros = 50_000;
+
+/// How many inputs reading the right stick are logged, each once.
+const HEARD_MOST: usize = 64;
 
 /// How often the game's live mappings are read for its layout: twice a
 /// second.
