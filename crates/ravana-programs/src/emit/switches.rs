@@ -13,9 +13,10 @@ use crate::lower::options::{AmdForms, LayerForms, LowerSwitches, NodeTests};
 
 /// The forms a program is given under the compatibility layer by the
 /// switch that leaves each out with `0`.
-const LAYER_SWITCHES: [(LayerForms, &str); 2] = [
+const LAYER_SWITCHES: [(LayerForms, &str); 3] = [
     (LayerForms::ONE_LATCH, "RAVANA_LAYER_ONE_LATCH"),
     (LayerForms::ONE_RETURN, "RAVANA_LAYER_ONE_RETURN"),
+    (LayerForms::FLAT_GROUPS, "RAVANA_LAYER_FLAT_GROUPS"),
 ];
 
 /// The AMD card's forms by the switch that leaves each out with `0`.
@@ -1042,6 +1043,25 @@ mod tests {
             lower_switches(|name| (name == "RAVANA_LAYER_ONE_RETURN").then(|| String::from("0")));
         assert!(!off.layer.keeps(LayerForms::ONE_RETURN));
         assert!(off.layer.keeps(LayerForms::ONE_LATCH));
+    }
+
+    /// Groups are declared as one row under the compatibility layer unless
+    /// `RAVANA_LAYER_FLAT_GROUPS` is `0`, apart from the other forms.
+    #[test]
+    fn flat_groups_are_on_unless_switched_off() {
+        use crate::lower::options::LayerForms;
+        assert!(
+            lower_switches(|_| None)
+                .layer
+                .keeps(LayerForms::FLAT_GROUPS)
+        );
+        let off =
+            lower_switches(|name| (name == "RAVANA_LAYER_FLAT_GROUPS").then(|| String::from("0")));
+        assert!(!off.layer.keeps(LayerForms::FLAT_GROUPS));
+        assert!(
+            off.layer
+                .keeps(LayerForms::ONE_LATCH.union(LayerForms::ONE_RETURN))
+        );
     }
 
     /// More lane pairs are on unless `RAVANA_LANE_PAIRS_MORE` is `0`, apart

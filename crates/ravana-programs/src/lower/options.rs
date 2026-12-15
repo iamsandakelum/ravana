@@ -257,8 +257,17 @@ impl LayerForms {
     /// reached from outside it so that it is left by neither of the ways
     /// out they declare, which AMD's open-source driver fails on.
     pub const ONE_RETURN: Self = Self(2);
+    /// A compute program in waves of a size its group's width is no
+    /// multiple of, and its threads are, declares its group as one row,
+    /// each thread's place in its group and in the dispatch made from its
+    /// flat number, where it reads no quad's lanes: the layer asks Vulkan
+    /// for whole waves only of a group whose width is a multiple of a
+    /// wave's lanes, and otherwise the driver may make a wave of any of the
+    /// group's threads, where the translation reads a wave's lanes as runs
+    /// of the group's flat numbers.
+    pub const FLAT_GROUPS: Self = Self(4);
     /// Every form.
-    pub const ALL: Self = Self(3);
+    pub const ALL: Self = Self(7);
 
     /// Whether every form of `forms` is kept.
     pub const fn keeps(self, forms: Self) -> bool {
@@ -269,6 +278,12 @@ impl LayerForms {
     #[must_use]
     pub const fn without(self, forms: Self) -> Self {
         Self(self.0 & !forms.0)
+    }
+
+    /// The forms of this set and of `forms`.
+    #[must_use]
+    pub const fn union(self, forms: Self) -> Self {
+        Self(self.0 | forms.0)
     }
 }
 

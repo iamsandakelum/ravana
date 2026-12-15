@@ -1427,7 +1427,7 @@ fn counted(module: &mut Module, out: &mut Vec<u32>, counter: Counter, lane: Valu
 
 /// The DXIL operation instruction `at` of `module` calls, by its code; none
 /// for another instruction.
-fn operation_code(module: &Module, at: u32) -> Option<u32> {
+pub(super) fn operation_code(module: &Module, at: u32) -> Option<u32> {
     let Op::Call(Value::Function(function), arguments) = &module.instructions[at as usize].op
     else {
         return None;

@@ -18,7 +18,7 @@ use crate::dxil::op::{Operation, properties};
 use crate::dxil::signature::{self, Component, Element, Interpolation, Semantic};
 use crate::dxil::{
     Binary, Block, Bound, Cast, Counter, Entry, GeometryState, MeshOutputs, Metadata, Module, Need,
-    Passes, Predicate, Signatures, Type, Usage, Value,
+    Passes, Predicate, Signatures, Type, Usage, Value, flat_group,
 };
 use crate::hash::FastSet;
 use crate::lower::options::LayerForms;
@@ -1053,6 +1053,17 @@ impl Program {
         self.module.tidy(passes);
         if passes.contains(Passes::GATES) && kind != Kind::Pixel {
             self.module.gate();
+        }
+        if self.layer.keeps(LayerForms::FLAT_GROUPS)
+            && let Shape::Compute { threads } = self.shape
+            && self
+                .wave_size
+                .is_some_and(|lanes| flat_group(threads, lanes))
+            && self.module.flat_threads(threads)
+        {
+            self.shape = Shape::Compute {
+                threads: [threads.iter().product(), 1, 1],
+            };
         }
         if self.layer.keeps(LayerForms::ONE_RETURN) {
             self.module.one_return();
