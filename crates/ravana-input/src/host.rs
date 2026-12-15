@@ -1124,13 +1124,15 @@ impl Input {
 
 /// Where the pointer works at `now`, the game's window in `front` or not
 /// and the situation `context`: on the world map while it takes input, and
-/// on a menu of the game while one takes input.
+/// on a menu of the game while one takes input, unless this run records the
+/// book of pipelines, whose presses the menus' focus follows alone.
 fn pointed(front: bool, context: Context, now: Micros) -> (bool, bool) {
     let on_map = front && context.stack == Stack::Exclusive(Layer::Map) && map::live(now);
     let hovering = front
         && context.stack == Stack::Exclusive(Layer::Menu)
         && hover::wanted()
-        && hover::live(now);
+        && hover::live(now)
+        && !recording();
     (on_map, hovering)
 }
 
