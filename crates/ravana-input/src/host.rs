@@ -690,7 +690,16 @@ impl Input {
             return;
         }
         self.stick_read = now;
-        let read = crate::game_view().and_then(|game| game.stick_readers()?.given_to());
+        let seated = matches!(
+            self.context.current().stack,
+            Stack::Base(
+                Layer::Driving | Layer::Bicycle | Layer::Aircraft | Layer::Passenger,
+                _
+            )
+        );
+        let read = crate::game_view()
+            .and_then(crate::game::Live::stick_readers)
+            .and_then(|readers| readers.given_to(seated && wheel_stick()));
         let given = self.stick_steady.step(read, now, read_hold());
         if given != self.stick {
             if let Some(input) = given {
@@ -974,6 +983,15 @@ fn read_hold() -> Micros {
             200_000
         }
     })
+}
+
+/// Whether the weapon and radio wheel's selection reading the right stick
+/// in a vehicle leaves the mouse to the camera, `RAVANA_WHEEL_STICK`, on
+/// unless 0: the radio's list reads it there, and a pointer held off its
+/// middle kept changing the station.
+fn wheel_stick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_WHEEL_STICK").is_none_or(|value| value != "0"))
 }
 
 /// Whether the mouse points the right stick while the game gives it to an

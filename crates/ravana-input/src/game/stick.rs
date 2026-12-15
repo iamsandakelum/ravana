@@ -102,6 +102,20 @@ const LOOK: [u32; 16] = [
     0x0972_b621,
 ];
 
+/// The hashes of the names of the inputs the weapon and radio wheel's
+/// selection reads the right stick by: its stick's four ways, its axes and
+/// the radial menus' two.
+const WHEEL: [u32; 8] = [
+    0x69CF_4B1F,
+    0x7E8D_B55C,
+    0x7043_CA3E,
+    0x2CEB_131B,
+    0xC3F3_5F77,
+    0xD234_FBFA,
+    0xBA60_039F,
+    0x3909_48DC,
+];
+
 /// The hash of the name of the game's attack input, which shoots or, with
 /// empty hands, punches.
 const ATTACK: u32 = 0x07ce_1e61;
@@ -147,6 +161,9 @@ pub struct Readers {
     pub minigame: Option<u32>,
     /// An input that looks around reads it.
     pub look: bool,
+    /// The first input of the weapon and radio wheel's selection, by its
+    /// name's hash.
+    pub wheel: Option<u32>,
     /// The first other input, by its name's hash.
     pub other: Option<u32>,
 }
@@ -154,14 +171,22 @@ pub struct Readers {
 impl Readers {
     /// The input the stick is the game's for, by its name's hash, while it
     /// is the game's for something other than its camera: a minigame's
-    /// input that reads it, or another input that does while none looks
-    /// around.
+    /// input that reads it, or, while none looks around, the wheel's
+    /// selection on foot, `seated` saying whether the player sits in a
+    /// vehicle, where a pointer held on the radio's list would keep
+    /// changing the station, else another input.
     #[must_use]
-    pub(crate) const fn given_to(self) -> Option<u32> {
-        match (self.minigame, self.other) {
-            (Some(hash), _) => Some(hash),
-            (None, Some(hash)) if !self.look => Some(hash),
-            _ => None,
+    pub(crate) const fn given_to(self, seated: bool) -> Option<u32> {
+        if let Some(hash) = self.minigame {
+            return Some(hash);
+        }
+        if self.look {
+            return None;
+        }
+        match (self.wheel, self.other) {
+            (Some(_), _) if seated => None,
+            (Some(hash), _) | (None, Some(hash)) => Some(hash),
+            (None, None) => None,
         }
     }
 
@@ -171,6 +196,8 @@ impl Readers {
             self.minigame.get_or_insert(hash);
         } else if LOOK.contains(&hash) {
             self.look = true;
+        } else if WHEEL.contains(&hash) {
+            self.wheel.get_or_insert(hash);
         } else {
             self.other.get_or_insert(hash);
         }
@@ -435,25 +462,29 @@ mod tests {
         let all = Readers {
             minigame: Some(MINIGAME[40]),
             look: true,
+            wheel: None,
             other: Some(0x1234_5678),
         };
         assert_eq!(readers, all);
-        assert_eq!(readers.given_to(), Some(MINIGAME[40]));
+        assert_eq!(readers.given_to(false), Some(MINIGAME[40]));
         set_live(&mut memory, 2, false);
         assert!(
-            live.stick_readers().unwrap().given_to().is_none(),
+            live.stick_readers().unwrap().given_to(false).is_none(),
             "the camera keeps it while it looks"
         );
         set_live(&mut memory, 1, false);
-        assert_eq!(live.stick_readers().unwrap().given_to(), Some(0x1234_5678));
+        assert_eq!(
+            live.stick_readers().unwrap().given_to(false),
+            Some(0x1234_5678)
+        );
         turn_off(&mut memory, 3);
         assert!(
-            live.stick_readers().unwrap().given_to().is_none(),
+            live.stick_readers().unwrap().given_to(false).is_none(),
             "an input turned off reads nothing"
         );
         set_live(&mut memory, 2, true);
         turn_off(&mut memory, 2);
-        assert!(live.stick_readers().unwrap().given_to().is_none());
+        assert!(live.stick_readers().unwrap().given_to(false).is_none());
         put(&mut memory, 0xA8, &5000_u32.to_le_bytes());
         assert_eq!(live.stick_readers(), None);
     }
@@ -501,6 +532,25 @@ mod tests {
             Some(false),
             "each under the other's"
         );
+    }
+
+    /// The wheel's selection reading the stick with no look gives it the
+    /// pointer on foot and not in a vehicle, where the radio's list reads
+    /// it; a minigame's input still wins in a vehicle.
+    #[test]
+    fn the_wheels_stick_is_given_only_on_foot() {
+        use super::WHEEL;
+        let mut readers = Readers::default();
+        readers.note(WHEEL[0]);
+        readers.note(0x1234_5678);
+        assert_eq!(readers.given_to(false), Some(WHEEL[0]));
+        assert_eq!(readers.given_to(true), None);
+        readers.note(MINIGAME[0]);
+        assert_eq!(readers.given_to(true), Some(MINIGAME[0]));
+        let mut looking = Readers::default();
+        looking.note(WHEEL[4]);
+        looking.note(LOOK[0]);
+        assert_eq!(looking.given_to(false), None);
     }
 
     /// The left button is the melee attack's while the game has a melee
