@@ -1262,6 +1262,12 @@ impl Model {
         self.watch_quiet(now);
     }
 
+    /// Whether the PC's commit left is under [`COMMIT_LOW`], where the warm
+    /// while the game plays ends to give its memory back.
+    pub(crate) fn commit_low(&self) -> bool {
+        self.commit.limit > 0 && self.commit.limit.saturating_sub(self.commit.used) < COMMIT_LOW
+    }
+
     /// Tells once of commit running short, and again once it has recovered.
     fn watch_commit(&mut self, now: Duration) {
         let left = self.commit.limit.saturating_sub(self.commit.used);

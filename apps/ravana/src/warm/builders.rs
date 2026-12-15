@@ -50,6 +50,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Child, ChildStdin};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -335,12 +336,28 @@ impl Builder {
         true
     }
 
-    /// Ends it now, for `why`.
+    /// Ends it now, for `why`, its peak commit counted first.
     fn end(&mut self, why: &'static str) {
+        self.note_peak();
         self.ended.get_or_insert(why);
         drop(self.input.take());
         let _ = self.child.kill();
     }
+
+    /// Counts its process's peak commit into [`PEAK_COMMIT`].
+    fn note_peak(&self) {
+        use std::os::windows::io::AsHandle as _;
+        let peak = ravana_sys::memory::process_of(self.child.as_handle()).peak_private;
+        PEAK_COMMIT.fetch_max(peak, Ordering::Relaxed);
+    }
+}
+
+/// The most memory a builder committed, of those counted since the start.
+static PEAK_COMMIT: AtomicU64 = AtomicU64::new(0);
+
+/// The most memory a builder committed, of those counted since the start.
+pub(super) fn peak_commit() -> u64 {
+    PEAK_COMMIT.load(Ordering::Relaxed)
 }
 
 /// What the build pass works with: the books built, by place, each with

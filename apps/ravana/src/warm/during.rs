@@ -59,6 +59,10 @@ pub(super) struct Quiet {
     pub(super) busy: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Since when the game has been calm, on mains power.
     pub(super) calm: Arc<Mutex<Option<Instant>>>,
+    /// Whether the PC's commit runs short, which ends the warm at once.
+    pub(super) short: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Set when the PC's commit running short ended the warm.
+    pub(super) commit_short: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Quiet {
@@ -78,11 +82,25 @@ impl Quiet {
             stop: Arc::new(AtomicBool::new(false)),
             busy,
             calm: Arc::new(Mutex::new(None)),
+            short: Arc::new(|| false),
+            commit_short: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Whether the warm is to end.
+    /// The share, the PC's commit running short as `short` says ending the
+    /// warm at once.
+    pub(super) fn ended_when(mut self, short: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.short = short;
+        self
+    }
+
+    /// Whether the warm is to end: ended, or the PC's commit running short,
+    /// which ends it for good, its builders' memory given back at once.
     pub(super) fn stopped(&self) -> bool {
+        if !self.stop.load(Ordering::Acquire) && (self.short)() {
+            self.commit_short.store(true, Ordering::Release);
+            self.stop.store(true, Ordering::Release);
+        }
         self.stop.load(Ordering::Acquire)
     }
 
@@ -115,6 +133,10 @@ pub(crate) struct Played {
     pub(crate) books: Vec<(String, u64, u64)>,
     /// Whether the game's end ended it before it was done.
     pub(crate) cut: bool,
+    /// Whether the PC's commit running short ended it.
+    pub(crate) commit_short: bool,
+    /// The most memory one of its builders committed.
+    pub(crate) builders_peak: u64,
 }
 
 impl Played {
@@ -136,6 +158,8 @@ impl Played {
                 ("books", books.join(", ")),
                 ("left", left.to_string()),
                 ("cut", self.cut.to_string()),
+                ("commit_short", self.commit_short.to_string()),
+                ("builders_peak_mib", (self.builders_peak >> 20).to_string()),
             ],
         )
     }
@@ -193,15 +217,22 @@ pub(crate) struct Ready {
 
 impl Ready {
     /// Starts the warm while the game plays, giving nothing out while
-    /// `busy` says the game is busy.
-    pub(crate) fn start(self, busy: impl Fn() -> bool + Send + Sync + 'static) -> Option<During> {
-        let quiet = Quiet::new(Arc::new(busy));
+    /// `busy` says the game is busy, and ending it at once, its builders'
+    /// memory given back, once `short` says the PC's commit runs short.
+    pub(crate) fn start(
+        self,
+        busy: impl Fn() -> bool + Send + Sync + 'static,
+        short: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Option<During> {
+        let quiet = Quiet::new(Arc::new(busy)).ended_when(Arc::new(short));
         let share = quiet.clone();
         let thread = std::thread::Builder::new()
             .name(String::from("ravana warm during play"))
             .spawn(move || {
                 let mut played = during(&self, &share).unwrap_or_default();
                 played.cut = share.stopped();
+                played.commit_short = share.commit_short.load(Ordering::Acquire);
+                played.builders_peak = super::builders::peak_commit();
                 played
             })
             .ok()?;
@@ -469,6 +500,8 @@ mod tests {
                 (String::from("created"), 88_612, 88_612),
             ],
             cut: true,
+            commit_short: true,
+            builders_peak: 3 << 30,
         };
         let (said, fields) = played.line();
         assert_eq!(said, "the warm while the game played");
@@ -481,7 +514,25 @@ mod tests {
                 ),
                 ("left", String::from("5450")),
                 ("cut", String::from("true")),
+                ("commit_short", String::from("true")),
+                ("builders_peak_mib", String::from("3072")),
             ]
         );
+    }
+
+    /// The PC's commit running short ends the warm for good, and says so,
+    /// though it recovers after.
+    #[test]
+    fn short_commit_ends_the_play_warm() {
+        let short = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&short);
+        let quiet = Quiet::new(Arc::new(|| false))
+            .ended_when(Arc::new(move || seen.load(Ordering::Relaxed)));
+        assert!(!quiet.stopped());
+        short.store(true, Ordering::Relaxed);
+        assert!(quiet.stopped());
+        short.store(false, Ordering::Relaxed);
+        assert!(quiet.stopped());
+        assert!(quiet.commit_short.load(Ordering::Acquire));
     }
 }

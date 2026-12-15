@@ -720,8 +720,12 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
     let now = shared.now();
     shared.model().happened(Step::Started, now);
     let during = during.and_then(|ready| {
-        let shared = Arc::clone(shared);
-        ready.start(move || play_busy(&shared.model()))
+        let busy = Arc::clone(shared);
+        let short = Arc::clone(shared);
+        ready.start(
+            move || play_busy(&busy.model()),
+            move || short.model().commit_low(),
+        )
     });
     let (done, finished) = std::sync::mpsc::channel();
     {

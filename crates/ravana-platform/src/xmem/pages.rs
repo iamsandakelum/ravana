@@ -120,6 +120,21 @@ fn made(bytes: usize, making: Making) -> ravana_sys::SysResult<Section> {
 /// The next section's id, for the GPU side.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// The bytes of physical pages committed in the sections alive: they count
+/// against the PC's commit, but not in the process's own figures once no
+/// view shows them.
+static COMMITTED: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of physical pages committed in the sections alive.
+pub fn committed_bytes() -> u64 {
+    COMMITTED.load(Ordering::Relaxed)
+}
+
+/// The bytes of `pages` pages.
+fn page_bytes(pages: u64) -> u64 {
+    pages.saturating_mul(u64::try_from(PAGE).unwrap_or(u64::MAX))
+}
+
 /// The pages of one `XMemAllocatePhysicalPages` call.
 #[derive(Debug)]
 pub struct PageSection {
@@ -187,13 +202,18 @@ impl PageSection {
             .is_some_and(|word| word.load(Ordering::Acquire) & (1 << (page % 64)) != 0)
     }
 
-    /// Notes pages `[first, end)` as committed.
+    /// Notes pages `[first, end)` as committed, counting those newly so.
     pub fn mark_committed(&self, first: usize, end: usize) {
+        let mut fresh = 0_u64;
         for page in first..end.min(self.pages) {
             if let Some(word) = self.committed.get(page / 64) {
-                word.fetch_or(1 << (page % 64), Ordering::AcqRel);
+                let bit = 1 << (page % 64);
+                if word.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                    fresh += 1;
+                }
             }
         }
+        COMMITTED.fetch_add(page_bytes(fresh), Ordering::Relaxed);
     }
 
     /// The address of pages `[first, first + count)` in the section window,
@@ -254,10 +274,17 @@ impl PageSection {
 
 impl Drop for PageSection {
     /// Unmaps the window, then tells the GPU side the section is gone;
-    /// the handle closes with the last holder of the section.
+    /// the handle closes with the last holder of the section, and its
+    /// committed pages no longer count.
     fn drop(&mut self) {
         drop(self.window.take());
         ravana_watch::views::section_gone(self.id);
+        let pages: u64 = self
+            .committed
+            .iter()
+            .map(|word| u64::from(word.load(Ordering::Acquire).count_ones()))
+            .sum();
+        COMMITTED.fetch_sub(page_bytes(pages).min(committed_bytes()), Ordering::Relaxed);
     }
 }
 

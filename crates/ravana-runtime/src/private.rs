@@ -359,7 +359,10 @@ fn name_heap() {
 /// it holds free when the PC turned short of memory since the last look;
 /// the walk, the counts beside it, the title's own memory handed to its
 /// budget's answer, Ravana's heap and the arena handed to the panels, and
-/// the line, with the process's other heaps read at most every minute.
+/// the line, with the process's other heaps read at most every minute, the
+/// PC's commit and its limit, and the physical pages committed in the
+/// game's sections, which the process's own figures leave out once no view
+/// shows them.
 fn look_and_tell() {
     let short = ravana_graphics::resource::room::short();
     let turned = short && !WAS_SHORT.load(Ordering::Relaxed);
@@ -405,6 +408,13 @@ fn look_and_tell() {
     let card = ravana_graphics::video::card_charge();
     let in_use = ravana_graphics::video::pc_in_use(process.private, card);
     let mib = |bytes: u64| bytes >> 20;
+    let (commit, commit_limit) = ravana_sys::memory::status().map_or((0, 0), |status| {
+        (
+            status.commit_limit.saturating_sub(status.commit_available),
+            status.commit_limit,
+        )
+    });
+    let sections = ravana_platform::xmem::pages::committed_bytes();
     let mapped = told_mapped(
         &walked.mapped,
         resident
@@ -417,7 +427,7 @@ fn look_and_tell() {
     let process_heaps_allocated_mib =
         crate::process_heaps::Told(heaps.map(|heaps| heaps.allocated));
     let process_heaps_us = heaps_read.as_micros();
-    tracing::info!(target: "host", private_mib = mib(process.private), pc_in_use_mib = mib(in_use), card_charge_mib = mib(card), working_set_mib = mib(process.working_set), title_private_mib = mib(walked.title_private), title_mapped_mib = mib(walked.title_mapped), other_private_mib = mib(walked.other_private), other_mapped_mib = mib(walked.other_mapped), image_mib = mib(walked.image), ravana_heap_mib = mib(heap), ravana_heap_committed_mib = mib(walked.heap), mimalloc_committed_mib = mib(committed), ravana_pc_d3d12_mib = mib(pc), arena_mib = mib(arena), lists_pooled = pooled, lists_trimmed = trimmed, shader_containers = shaders.containers, shader_containers_mib = mib(shaders.container_bytes), translations = shaders.translations, translations_mib = mib(shaders.translation_bytes), containers_let_go = let_go, containers_read_back = read_back, other_private_less_heap_mib = mib(rest), largest = %told(&walked.largest), mapped = %mapped, resident_mib = %told_resident(resident.as_ref(), look), resident_looked = looked, resident_ms, process_heaps_mib = %process_heaps_mib, process_heaps_allocated_mib = %process_heaps_allocated_mib, process_heaps_us, "the process's private memory: who holds it");
+    tracing::info!(target: "host", private_mib = mib(process.private), pc_in_use_mib = mib(in_use), card_charge_mib = mib(card), working_set_mib = mib(process.working_set), title_private_mib = mib(walked.title_private), title_mapped_mib = mib(walked.title_mapped), other_private_mib = mib(walked.other_private), other_mapped_mib = mib(walked.other_mapped), image_mib = mib(walked.image), ravana_heap_mib = mib(heap), ravana_heap_committed_mib = mib(walked.heap), mimalloc_committed_mib = mib(committed), ravana_pc_d3d12_mib = mib(pc), arena_mib = mib(arena), lists_pooled = pooled, lists_trimmed = trimmed, shader_containers = shaders.containers, shader_containers_mib = mib(shaders.container_bytes), translations = shaders.translations, translations_mib = mib(shaders.translation_bytes), containers_let_go = let_go, containers_read_back = read_back, other_private_less_heap_mib = mib(rest), largest = %told(&walked.largest), mapped = %mapped, resident_mib = %told_resident(resident.as_ref(), look), resident_looked = looked, resident_ms, process_heaps_mib = %process_heaps_mib, process_heaps_allocated_mib = %process_heaps_allocated_mib, process_heaps_us, pc_commit_mib = mib(commit), pc_commit_limit_mib = mib(commit_limit), page_sections_committed_mib = mib(sections), "the process's private memory: who holds it");
 }
 
 /// Starts the thread that tells the line every ten seconds, and the one
