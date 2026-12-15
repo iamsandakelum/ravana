@@ -177,6 +177,9 @@ struct Input {
     stick: Option<u32>,
     /// When the inputs on the right stick were last read.
     stick_read: Micros,
+    /// When the game's attack and melee inputs were last read, and whether
+    /// it then had a melee attack on and its attack off.
+    melee: (Micros, bool),
     /// Whether the player aimed at the last read: the aim key held or
     /// latched, or the aim trigger pulled at least halfway.
     aiming: bool,
@@ -240,6 +243,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         wheel_up: false,
         stick: None,
         stick_read: 0,
+        melee: (0, false),
         aiming: false,
         watched: 0,
         unread: None,
@@ -334,8 +338,12 @@ impl Input {
             None
         };
         self.map.step(on_map, point, &mut events);
-        let punch =
-            unarmed_click() && motion::punches(&table.settings().mouse, context, self.unarmed);
+        let hands = if self.melee.1 {
+            Some(true)
+        } else {
+            self.unarmed
+        };
+        let punch = unarmed_click() && motion::punches(&table.settings().mouse, context, hands);
         self.mapper
             .left_also(punch.then(|| melee_control(table)).flatten());
         let mut keys = self
@@ -569,8 +577,10 @@ impl Input {
         self.unarmed = signals.and_then(|signals| signals.unarmed);
         if open {
             self.stick = None;
+            self.melee.1 = false;
         } else {
             self.read_stick(now);
+            self.read_melee(now);
         }
         self.note_unread(wanted.is_some(), now);
         let first = !self.read_yet && wanted.is_some();
@@ -615,6 +625,27 @@ impl Input {
                 tracing::info!(target: "input", "the camera looks with the right stick again");
             }
             self.stick = given;
+        }
+    }
+
+    /// Reads at `now`, at most every [`STICK_EVERY`], whether the game has a
+    /// melee attack on and its attack off, while `RAVANA_MELEE_CLICK` is on
+    /// and the game's build is known; a change is logged.
+    fn read_melee(&mut self, now: Micros) {
+        if !melee_click() || now.saturating_sub(self.melee.0) < STICK_EVERY {
+            return;
+        }
+        self.melee.0 = now;
+        let only = crate::game_view()
+            .and_then(crate::game::Live::melee_only)
+            .unwrap_or(false);
+        if only != self.melee.1 {
+            if only {
+                tracing::info!(target: "input", "the game reads its melee attacks and not its attack; the left button presses the melee attack (RAVANA_MELEE_CLICK)");
+            } else {
+                tracing::info!(target: "input", "the game reads its attack again");
+            }
+            self.melee.1 = only;
         }
     }
 
@@ -740,6 +771,14 @@ const STICK_EVERY: Micros = 50_000;
 fn minigame_stick() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_MINIGAME_STICK").is_none_or(|value| value != "0"))
+}
+
+/// Whether the left button presses the melee attack while the game has a
+/// melee attack on and its attack off, as in a fight a script holds,
+/// whatever the hands hold, `RAVANA_MELEE_CLICK`, on unless 0.
+fn melee_click() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_MELEE_CLICK").is_none_or(|value| value != "0"))
 }
 
 /// Whether this run records the book of pipelines,

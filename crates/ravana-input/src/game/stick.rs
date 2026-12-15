@@ -99,6 +99,14 @@ const LOOK: [u32; 16] = [
     0x0972_b621,
 ];
 
+/// The hash of the name of the game's attack input, which shoots or, with
+/// empty hands, punches.
+const ATTACK: u32 = 0x07ce_1e61;
+
+/// The hashes of the names of the game's melee attack inputs: the plain,
+/// light, heavy and alternate ones.
+const MELEE: [u32; 4] = [0xb2f3_77e8, 0x215b_d5f2, 0x72c2_88e6, 0x1bfc_061d];
+
 /// The bits of the source table's first word that count its groups.
 const GROUP_COUNT_BITS: u32 = 0x0FFF_FFFF;
 
@@ -172,6 +180,28 @@ impl Live {
             return None;
         }
         Some((address(values)?, count))
+    }
+
+    /// Whether the game has one of its melee attacks on while its attack
+    /// is off, as in a fight a script holds; `None` when its inputs cannot
+    /// be read.
+    pub(crate) fn melee_only(&self) -> Option<bool> {
+        let (values, count) = self.inputs()?;
+        let mut attack = None;
+        let mut melee = false;
+        for input in 0..count {
+            let value = values + input * INPUT_VALUE_SIZE;
+            let hash = probe::read_u32(value + INPUT_HASH_AT)?;
+            if hash == ATTACK || MELEE.contains(&hash) {
+                let on = probe::read_u8(value + INPUT_FLAGS_AT)? & INPUT_ENABLED != 0;
+                if hash == ATTACK {
+                    attack = Some(on);
+                } else {
+                    melee |= on;
+                }
+            }
+        }
+        Some(melee && attack == Some(false))
     }
 
     /// The inputs that read the right stick now; `None` when the game's
@@ -376,5 +406,33 @@ mod tests {
         assert!(live.stick_readers().unwrap().given_to().is_none());
         put(&mut memory, 0xA8, &5000_u32.to_le_bytes());
         assert_eq!(live.stick_readers(), None);
+    }
+
+    /// The left button is the melee attack's while the game has a melee
+    /// attack on and its attack off, and not while its attack is on or no
+    /// melee attack is.
+    #[test]
+    fn melee_only_while_attack_is_off() {
+        use super::{ATTACK, MELEE};
+        assert!(ravana_sys::probe::install());
+        let mut memory = vec![0_u64; 0x2000];
+        let base = memory.as_mut_ptr().addr();
+        made_up(&mut memory, base);
+        let live = Live::new(base, sites());
+        put(
+            &mut memory,
+            VALUES + INPUT_VALUE_SIZE + INPUT_HASH_AT,
+            &ATTACK.to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            VALUES + 2 * INPUT_VALUE_SIZE + INPUT_HASH_AT,
+            &MELEE[1].to_le_bytes(),
+        );
+        assert_eq!(live.melee_only(), Some(false), "both on");
+        turn_off(&mut memory, 1);
+        assert_eq!(live.melee_only(), Some(true), "attack off, melee on");
+        turn_off(&mut memory, 2);
+        assert_eq!(live.melee_only(), Some(false), "neither on");
     }
 }
