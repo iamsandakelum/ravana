@@ -105,6 +105,9 @@ pub struct HostFacts {
     /// [`LowerSwitches::user_zero`] keeps them
     /// ([`crate::emit::binding::HostWord::Zero`]).
     pub nvidia: bool,
+    /// The RDNA generation of an AMD card's chip, 2 for an RX 6000 card;
+    /// 0 for a chip the host does not know and for every other card.
+    pub rdna: u8,
     /// Whether the host runs under the compatibility layer that runs
     /// Windows programs on Linux, its programs given to the card's Vulkan
     /// driver by the D3D12-to-Vulkan layer's translator, which an AMD card's
@@ -218,8 +221,20 @@ impl AmdForms {
     /// structures never hold, unless it skips triangles: the driver's walk
     /// then tests triangles alone.
     pub const TRIANGLE_QUERIES: Self = Self(1024);
+    /// A branch on a bit made by negating another takes that other bit,
+    /// its targets swapped: AMD's compiler took the wrong way of such a
+    /// branch in one program, losing the sun's direct light.
+    pub const PLAIN_BRANCHES: Self = Self(2048);
+    /// With AMD's own driver, a loop whose closing jump goes back
+    /// unconditionally from a block that only one branch reaches counts its
+    /// round at that branch, and a lane at the limit leaves by the
+    /// branch's other side, the loop's own exit, rather than out of the
+    /// program from the closing jump: a second way out of each loop made
+    /// the driver's compiler keep the whole program's values live through
+    /// its loops.
+    pub const LOOP_EXIT: Self = Self(4096);
     /// Every form.
-    pub const ALL: Self = Self(2047);
+    pub const ALL: Self = Self(8191);
 
     /// Whether every form of `forms` is kept.
     pub const fn keeps(self, forms: Self) -> bool {
@@ -291,6 +306,60 @@ impl LayerForms {
     #[must_use]
     pub const fn union(self, forms: Self) -> Self {
         Self(self.0 | forms.0)
+    }
+}
+
+/// Programs a switch names by their short hashes, 16 hex digits each with
+/// commas between, at most eight of them; or every program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Programs {
+    /// Whether it names every program.
+    every: bool,
+    /// The programs named, 0 in a place none takes.
+    keys: [u64; 8],
+}
+
+impl Programs {
+    /// None.
+    pub const NONE: Self = Self {
+        every: false,
+        keys: [0; 8],
+    };
+
+    /// The program whose heap indices an RX 6000 card's driver needs marked
+    /// as differing between lanes: a reported driver crash.
+    pub const PER_LANE_HEAPS: Self = Self {
+        every: false,
+        keys: [0x3E28_EBD6_128B_D351, 0, 0, 0, 0, 0, 0, 0],
+    };
+
+    /// The programs `text` names: every one where an entry is `all`; else
+    /// the keys it lists, 16 hex digits each, commas between, spaces
+    /// around each ignored, the first eight taken and anything else left
+    /// out; none where it is unset.
+    pub fn parse(text: Option<&str>) -> Self {
+        let Some(text) = text else {
+            return Self::NONE;
+        };
+        if text
+            .split(',')
+            .any(|entry| entry.trim().eq_ignore_ascii_case("all"))
+        {
+            return Self {
+                every: true,
+                keys: [0; 8],
+            };
+        }
+        let mut keys = [0; 8];
+        for (place, key) in keys.iter_mut().zip(crate::lift::listed_keys(text)) {
+            *place = key;
+        }
+        Self { every: false, keys }
+    }
+
+    /// Whether it names the program of key `key`.
+    pub fn holds(self, key: u64) -> bool {
+        self.every || (key != 0 && self.keys.contains(&key))
     }
 }
 
@@ -520,6 +589,20 @@ pub struct LowerSwitches {
     /// card read their user data at rows the driver cannot know
     /// ([`HostFacts::hides_rows`]); no other card's programs read them so.
     pub user_zero: bool,
+    /// The pixel programs that leave at their kills on an AMD card: a lane
+    /// whose compare decides that every last export leaves its pixel out is
+    /// discarded where the compare is made, rather than running on to the
+    /// export.
+    pub kills_leave: Programs,
+    /// The programs whose every heap index not a constant is marked as
+    /// differing between lanes on an AMD card of RDNA 2, as its driver
+    /// needs.
+    pub per_lane_heaps: Programs,
+    /// Whether a pixel program's helper lanes keep their own value at a
+    /// first-lane read, as the host's wave operations leave them out; on an
+    /// AMD card without it they take the value read, and the program asks
+    /// nothing of which lanes are helpers.
+    pub helper_lanes: bool,
 }
 
 impl Default for LowerSwitches {
@@ -574,6 +657,9 @@ impl Default for LowerSwitches {
             amd: AmdForms::ALL,
             layer: LayerForms::ALL,
             user_zero: true,
+            kills_leave: Programs::NONE,
+            per_lane_heaps: Programs::PER_LANE_HEAPS,
+            helper_lanes: true,
         }
     }
 }

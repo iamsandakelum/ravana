@@ -8,8 +8,8 @@ use std::collections::HashSet;
 
 use super::{
     AMD_DEFAULT, Again, DEFAULT, GLASS_PREPASS, HEAP_RELOCATION, LISTED, MIST, NAME_WINDOW, Named,
-    Rules, WITHOUT_MIST, amd_defaults, defaults, fnv1a, listed, listed_reason, name_windows,
-    named_in, names,
+    Rules, WITHOUT_MIST, amd_defaults, defaults, fnv1a, glass_built, listed, listed_reason,
+    name_windows, named_in, names,
 };
 use crate::pipeline::{Shader, intern};
 
@@ -158,16 +158,23 @@ fn an_amd_card_leaves_out_the_glass_prepass() {
 }
 
 /// Where the workarounds for AMD's own driver do not apply, as under the
-/// compatibility layer, an AMD card makes the glass prepass by default;
-/// where they apply it leaves it out.
+/// compatibility layer, and on an RDNA 3 card with `RAVANA_AMD_RDNA3_GLASS`
+/// on, an AMD card makes the glass prepass by default; where they apply on
+/// another generation, or with the switch off, it leaves it out.
 #[test]
 fn the_glass_prepass_is_made_without_amds_own_driver() {
-    assert_eq!(amd_defaults(true), &AMD_DEFAULT[..]);
-    assert_eq!(amd_defaults(false), [""; 0]);
+    assert_eq!(amd_defaults(true, false), &AMD_DEFAULT[..]);
+    assert_eq!(amd_defaults(false, false), [""; 0]);
+    assert_eq!(amd_defaults(true, true), [""; 0]);
+    assert!(glass_built(3, true));
+    assert!(!glass_built(3, false));
+    assert!(!glass_built(2, true));
+    assert!(!glass_built(4, true));
+    assert!(!glass_built(0, true));
     let glass = std::sync::Arc::new(Shader::new("pixel", GLASS_PREPASS.to_owned(), &[]));
     let own = rules(&[], (true, true), b"CS_Test_Resolve", b"CS_Test_Rays");
     let layered = Rules {
-        amd_listed: amd_defaults(false)
+        amd_listed: amd_defaults(false, false)
             .iter()
             .map(|&short| short.to_owned())
             .collect(),

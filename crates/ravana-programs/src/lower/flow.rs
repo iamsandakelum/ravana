@@ -4,6 +4,7 @@
 //! joins filled once every block is lowered.
 
 use super::attempt::{Attempt, DataJoin, Failure, Form, refused};
+use super::options::AmdForms;
 use super::origins::Origins;
 use super::rounds::{counted_out, stated_rounds};
 use super::sized::stale;
@@ -137,10 +138,18 @@ impl Attempt<'_> {
 
     /// Jumps from `from` to `to`: along a loop's closing edge, counts the
     /// round and goes to the header while below the limit, else to the
-    /// abort block, where the loop has a counter; otherwise straight on, a
-    /// header's counter starting at 0.
+    /// abort block, where the loop has a counter, or from a latch whose
+    /// branch in counted the round, goes back with that count; otherwise
+    /// straight on, a header's counter starting at 0.
     fn jump(&mut self, from: usize, to: usize) {
         let target = self.made(to);
+        if let Some(&next) = self.latch_next.get(&from)
+            && let Some(&counter) = self.counters.get(&to)
+        {
+            self.out.module.incoming(counter, next, self.current);
+            self.out.module.jump(self.current, target);
+            return;
+        }
         let counted = if self.closes(from, to) {
             self.round(to)
         } else {
@@ -165,7 +174,9 @@ impl Attempt<'_> {
     /// around the branch's loop by the loop's way out. A condition that is the negation of one
     /// fact branches on the fact the other way. A loop's closing edge holds
     /// only below the limit when taken, and always at the limit when not
-    /// taken, so that a lane at the limit leaves by the other edge. A
+    /// taken, so that a lane at the limit leaves by the other edge; so
+    /// does an edge into a latch this branch alone reaches, where
+    /// [`Attempt::folded_latch`] takes it, the round counted here. A
     /// forward edge into a block that more than one block reaches goes
     /// through a block of its own.
     fn branch(
@@ -206,6 +217,15 @@ impl Attempt<'_> {
             let at = self.out.module.compare(block, Predicate::UGe, next, limit);
             condition = self.out.module.binary(block, Binary::Or, condition, at);
         }
+        if let Some((next, limit)) = self.counted_ahead(from, taken, not_taken) {
+            let below = self.out.module.compare(block, Predicate::ULt, next, limit);
+            condition = self.out.module.binary(block, Binary::And, condition, below);
+            self.latch_next.insert(taken, next);
+        } else if let Some((next, limit)) = self.counted_ahead(from, not_taken, taken) {
+            let at = self.out.module.compare(block, Predicate::UGe, next, limit);
+            condition = self.out.module.binary(block, Binary::Or, condition, at);
+            self.latch_next.insert(not_taken, next);
+        }
         let taken = self.edge(from, taken, taken_closes);
         let not_taken = self.edge(from, not_taken, not_taken_closes);
         self.out.module.branch(block, condition, taken, not_taken);
@@ -226,6 +246,75 @@ impl Attempt<'_> {
         self.out.module.incoming(counter, next, self.current);
         let limit = self.switches.loop_limit.rounds(self.kind);
         Some((next, self.int(limit)))
+    }
+
+    /// The next round of the loop `latch` closes and the stage's limit,
+    /// counted in the current block, where [`Attempt::folded_latch`] takes
+    /// the branch from `from` to `latch` or `other`; the latch carries the
+    /// count back to its header.
+    fn counted_ahead(
+        &mut self,
+        from: usize,
+        latch: usize,
+        other: usize,
+    ) -> Option<(dxil::Value, dxil::Value)> {
+        let header = self.folded_latch(from, latch, other)?;
+        let counter = *self.counters.get(&header)?;
+        let one = self.int(1);
+        let next = self
+            .out
+            .module
+            .binary(self.current, Binary::Add, counter, one);
+        let limit = self.switches.loop_limit.rounds(self.kind);
+        Some((next, self.int(limit)))
+    }
+
+    /// The header of the loop `latch` closes, where with AMD's own driver
+    /// `latch` only jumps back to a counted header, no reached block but
+    /// `from` goes to it, and `from`'s other way, `other`, goes forward and
+    /// out of the loop the latch closes: `from` then counts the round and a
+    /// lane at the limit leaves by `other`, the loop keeping one way out.
+    /// None where the program reports its events, which the abort block
+    /// counts.
+    fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
+        if !self.host.takes(&self.switches, AmdForms::LOOP_EXIT)
+            || self.host.layered
+            || self.reports_events()
+            || latch == from
+            || self.place[other] <= self.place[from]
+        {
+            return None;
+        }
+        let LaneExit::Jump(header) = self.lanes.exits[latch] else {
+            return None;
+        };
+        if header == latch
+            || !self.counters.contains_key(&header)
+            || self.place[header] > self.place[latch]
+        {
+            return None;
+        }
+        let reached = |block: usize| {
+            self.ir.blocks[block]
+                .predecessors
+                .iter()
+                .copied()
+                .filter(|&source| self.reached(source))
+                .collect::<Vec<_>>()
+        };
+        if reached(latch).iter().any(|&source| source != from) {
+            return None;
+        }
+        let mut inside: FastSet<usize> = [header, latch].into_iter().collect();
+        let mut waiting = vec![latch];
+        while let Some(block) = waiting.pop() {
+            for source in reached(block) {
+                if inside.insert(source) {
+                    waiting.push(source);
+                }
+            }
+        }
+        (!inside.contains(&other)).then_some(header)
     }
 
     /// Gives `to`'s counter, when it heads a loop, 0 from `from`.

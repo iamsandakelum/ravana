@@ -1772,3 +1772,95 @@ fn buffers_are_read_only_from_buffer_slots() {
         }
     }
 }
+
+/// The program whose heap indices an RX 6000 card's driver needs marked as
+/// differing between lanes.
+const PER_LANE_PROGRAM: u64 = 0x3E28_EBD6_128B_D351;
+
+/// A program no switch names.
+const UNNAMED_PROGRAM: u64 = 0x0123_4567_89AB_CDEF;
+
+/// On an AMD card of RDNA 2 the program `RAVANA_AMD_PER_LANE_HEAPS` names by
+/// default marks its heap index, alike in every lane, as differing between
+/// lanes: another translation. On RDNA 3, as another program, with the
+/// switch at `none` and on another card it keeps the plain one. On WARP
+/// and the card both forms read the buffer the slot holds.
+#[test]
+fn named_programs_mark_heap_indices_per_lane_on_rdna_2() {
+    let raw: Vec<u32> = (0..256).map(|dword| 0xC000_0000 | dword).collect();
+    let null_slot = 63;
+    let views = [
+        HeapView {
+            slot: 5,
+            writable: false,
+            held: Held::Buffer(BufferView::Raw, &raw),
+        },
+        HeapView {
+            slot: null_slot,
+            writable: false,
+            held: Held::Nothing,
+        },
+    ];
+    let body = [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        smem_offset("s_load_dwordx4", LOADED_DESCRIPTORS, ADDRESS, 0, 1).to_vec(),
+        vec![vop1("v_mov_b32", INDEX, vgpr(LOADED + 1))],
+        indexed("buffer_load_dwordx4", STORED, INDEX, 0).to_vec(),
+    ]
+    .concat();
+    let native = table_program(&lane_program(&body, &[STORED], None), &[], true);
+    let lowered = |amd: bool, rdna: u8, program: u64, switches: LowerSwitches| {
+        let facts = HostFacts {
+            null_slot,
+            amd,
+            rdna,
+            ..HostFacts::default()
+        };
+        validated_as(&native, (facts, switches), program)
+            .finished
+            .container
+    };
+    let default = LowerSwitches::default;
+    let per_lane = lowered(true, 2, PER_LANE_PROGRAM, default());
+    let plain = lowered(true, 2, UNNAMED_PROGRAM, default());
+    assert_ne!(per_lane, plain);
+    assert_eq!(lowered(true, 3, PER_LANE_PROGRAM, default()), plain);
+    let none =
+        lower_switches(|name| (name == "RAVANA_AMD_PER_LANE_HEAPS").then(|| String::from("none")));
+    assert_eq!(lowered(true, 2, PER_LANE_PROGRAM, none), plain);
+    assert_eq!(
+        lowered(false, 2, PER_LANE_PROGRAM, default()),
+        lowered(false, 2, UNNAMED_PROGRAM, default())
+    );
+    let facts = HostFacts {
+        null_slot,
+        amd: true,
+        rdna: 2,
+        ..HostFacts::default()
+    };
+    let outputs = [
+        validated_as(&native, (facts, default()), PER_LANE_PROGRAM),
+        validated_as(&native, (facts, default()), UNNAMED_PROGRAM),
+    ];
+    let lanes = lanes();
+    let mut strides = vec![0; 64];
+    strides[5] = 16;
+    for mut gpu in gpus() {
+        for output in &outputs {
+            let ran = lanes_ran_with_strides(
+                &mut gpu,
+                output,
+                &[0, 5 * 32],
+                (&lanes, 1),
+                (&views, &strides),
+            );
+            for (got, &[_, lane, _, _]) in ran.iter().zip(&lanes) {
+                let first = (lane * 4) as usize;
+                assert_eq!(got, &raw[first..first + 4], "lane {lane}");
+            }
+        }
+    }
+}

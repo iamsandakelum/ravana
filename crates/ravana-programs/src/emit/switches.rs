@@ -9,7 +9,7 @@ use crate::dxil::Passes;
 use crate::dxil::container::Kind;
 use crate::emit::early_depth::early_depth_switch;
 use crate::lift::{SeeThrough, Steps};
-use crate::lower::options::{AmdForms, LayerForms, LowerSwitches, NodeTests};
+use crate::lower::options::{AmdForms, LayerForms, LowerSwitches, NodeTests, Programs};
 
 /// The forms a program is given under the compatibility layer by the
 /// switch that leaves each out with `0`.
@@ -21,7 +21,7 @@ const LAYER_SWITCHES: [(LayerForms, &str); 4] = [
 ];
 
 /// The AMD card's forms by the switch that leaves each out with `0`.
-const AMD_SWITCHES: [(AmdForms, &str); 11] = [
+const AMD_SWITCHES: [(AmdForms, &str); 13] = [
     (AmdForms::SIZE_HANDLES, "RAVANA_AMD_SIZE_HANDLES"),
     (AmdForms::HEAP_FIRST_LANE, "RAVANA_AMD_HEAP_FIRST_LANE"),
     (AmdForms::COHERENT_VIEWS, "RAVANA_AMD_COHERENT_VIEWS"),
@@ -33,6 +33,8 @@ const AMD_SWITCHES: [(AmdForms, &str); 11] = [
     (AmdForms::BUFFER_SLOTS, "RAVANA_AMD_BUFFER_SLOTS"),
     (AmdForms::RAY_START, "RAVANA_AMD_RAY_START"),
     (AmdForms::TRIANGLE_QUERIES, "RAVANA_AMD_TRIANGLE_QUERIES"),
+    (AmdForms::PLAIN_BRANCHES, "RAVANA_AMD_PLAIN_BRANCHES"),
+    (AmdForms::LOOP_EXIT, "RAVANA_AMD_LOOP_EXIT"),
 ];
 
 /// The float forms an NVIDIA host takes by default, and the bits that
@@ -216,9 +218,15 @@ impl LoopLimit {
 /// walks taking each lane's own value where the console reads a wave's
 /// first lane unless `RAVANA_RT_STEPS_OWN_LANES` is `0`; an NVIDIA
 /// card's vertex, pixel and mesh programs reading their user data at rows
-/// the driver cannot know unless `RAVANA_USER_ZERO` is `0`; and each of the
-/// compatibility layer's forms unless its switch is `0`. The loop limit
-/// keeps its default, as only a diagnostics build reads it.
+/// the driver cannot know unless `RAVANA_USER_ZERO` is `0`; each of the
+/// compatibility layer's forms unless its switch is `0`; on an AMD card,
+/// the pixel programs `RAVANA_AMD_KILLS_LEAVE` names leaving at their
+/// kills, pixel programs' helper lanes keeping their own value at a
+/// first-lane read unless `RAVANA_AMD_HELPER_LANES` is `0`, and on one of
+/// RDNA 2 the programs `RAVANA_AMD_PER_LANE_HEAPS` names, by default the
+/// one its driver needs it in, marking every heap index as differing
+/// between lanes. The loop limit keeps its default, as only a
+/// diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
@@ -303,6 +311,12 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
             NodeTests::Missed
         },
         user_zero: read("RAVANA_USER_ZERO").as_deref() != Some("0"),
+        kills_leave: Programs::parse(read("RAVANA_AMD_KILLS_LEAVE").as_deref()),
+        per_lane_heaps: read("RAVANA_AMD_PER_LANE_HEAPS")
+            .map_or(Programs::PER_LANE_HEAPS, |text| {
+                Programs::parse(Some(&text))
+            }),
+        helper_lanes: read("RAVANA_AMD_HELPER_LANES").as_deref() != Some("0"),
         ..LowerSwitches::default()
     }
 }

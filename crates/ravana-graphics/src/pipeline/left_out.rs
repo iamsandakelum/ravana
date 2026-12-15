@@ -10,7 +10,9 @@
 //! AMD card, a stage named by its short hash in `RAVANA_AMD_LEAVE_OUT`,
 //! which by default names the breakable glass's depth prepass, whose
 //! pipeline AMD's own driver fails to compile on RDNA 2 and 4 cards, and
-//! names none under the compatibility layer, whose Vulkan driver builds it; a
+//! names none on RDNA 3 cards, which build it, unless
+//! `RAVANA_AMD_RDNA3_GLASS=0`, and none under the compatibility layer,
+//! whose Vulkan driver builds it; a
 //! program that resolves the hits of traced rays while no structures are
 //! built, neither the console builder, `RAVANA_BVH_BUILDER=1`, nor host
 //! structures, unless `RAVANA_RT_RESOLVE` is set to anything but 0; and
@@ -40,6 +42,10 @@ static LEAVE_OUT: Text = Text::new("RAVANA_LEAVE_OUT");
 /// The short hashes left out on an AMD card instead of its defaults, when
 /// set.
 static AMD_LEAVE_OUT: Text = Text::new("RAVANA_AMD_LEAVE_OUT");
+
+/// Whether AMD's own driver builds the glass prepass on an RDNA 3 card,
+/// rather than leaving it out: on unless `0`.
+static RDNA3_GLASS: Flag = Flag::new("RAVANA_AMD_RDNA3_GLASS", Rule::OnUnlessZero);
 
 /// The short hashes and sets of programs to run again whatever leaves them
 /// out.
@@ -84,10 +90,22 @@ fn defaults(mist: bool) -> &'static [&'static str] {
 pub const AMD_DEFAULT: [&str; 1] = [GLASS_PREPASS];
 
 /// The short hashes left out by default on an AMD card: [`AMD_DEFAULT`]
-/// where the workarounds for AMD's own driver apply (`workarounds`), none
-/// where they do not, as under the compatibility layer.
-pub fn amd_defaults(workarounds: bool) -> &'static [&'static str] {
-    if workarounds { &AMD_DEFAULT } else { &[] }
+/// where the workarounds for AMD's own driver apply (`workarounds`) and the
+/// card is not one AMD's own driver builds the glass prepass on
+/// (`glass_built`), none otherwise, as under the compatibility layer.
+pub fn amd_defaults(workarounds: bool, glass_built: bool) -> &'static [&'static str] {
+    if workarounds && !glass_built {
+        &AMD_DEFAULT
+    } else {
+        &[]
+    }
+}
+
+/// Whether AMD's own driver builds the glass prepass on a card of RDNA
+/// generation `rdna`: on RDNA 3, as other ports find, unless `switch`,
+/// `RAVANA_AMD_RDNA3_GLASS`, is off.
+pub const fn glass_built(rdna: u8, switch: bool) -> bool {
+    switch && rdna == 3
 }
 
 /// The breakable glass's depth prepass, a pixel program whose pipeline
@@ -272,10 +290,13 @@ impl Rules {
             ),
             amd_listed: AMD_LEAVE_OUT.get().map_or_else(
                 || {
-                    amd_defaults(crate::host::amd_workarounds())
-                        .iter()
-                        .map(|&short| short.to_owned())
-                        .collect()
+                    amd_defaults(
+                        crate::host::amd_workarounds(),
+                        glass_built(crate::host::amd_rdna(), RDNA3_GLASS.on()),
+                    )
+                    .iter()
+                    .map(|&short| short.to_owned())
+                    .collect()
                 },
                 listed,
             ),

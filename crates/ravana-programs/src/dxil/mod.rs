@@ -32,6 +32,8 @@ pub use tidy::Passes;
 pub use usage::{Need, Usage};
 
 #[cfg(test)]
+mod branches_tests;
+#[cfg(test)]
 mod ray_tests;
 
 #[cfg(test)]

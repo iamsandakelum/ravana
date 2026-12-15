@@ -658,7 +658,7 @@ fn opaque_held(bits: u32, key: u64) -> bool {
 
 /// The keys `text` lists: 16 hex digits each, commas between, spaces
 /// around each ignored, anything else left out.
-fn listed_keys(text: &str) -> impl Iterator<Item = u64> + '_ {
+pub(crate) fn listed_keys(text: &str) -> impl Iterator<Item = u64> + '_ {
     text.split(',')
         .map(str::trim)
         .filter(|key| key.len() == 16)

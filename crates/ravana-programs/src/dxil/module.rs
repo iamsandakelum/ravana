@@ -436,9 +436,49 @@ pub struct Module {
     /// Whether empty latches are written as blocks of their own, where
     /// they are left out otherwise.
     pub keep_latches: bool,
+    /// Whether a branch on a bit made by negating another branches on that
+    /// other bit, its targets swapped, as the module is finished.
+    pub plain_branches: bool,
 }
 
 impl Module {
+    /// Makes each branch on a bit made by negating another, an exclusive
+    /// or with true, branch on that other bit with its targets swapped, as
+    /// often as the bit is negated.
+    pub(crate) fn branch_on_plain_bits(&mut self) {
+        for at in 0..self.blocks.len() {
+            let Some(Terminator::Branch(mut condition, mut taken, mut other)) =
+                self.blocks[at].terminator.clone()
+            else {
+                continue;
+            };
+            if taken == other {
+                continue;
+            }
+            while let Some(inner) = self.negated_bit(condition) {
+                condition = inner;
+                std::mem::swap(&mut taken, &mut other);
+            }
+            self.blocks[at].terminator = Some(Terminator::Branch(condition, taken, other));
+        }
+    }
+
+    /// The bit `value` negates, where it is an exclusive or of that bit
+    /// with true, which a bit's constant holds as -1.
+    fn negated_bit(&self, value: Value) -> Option<Value> {
+        let Value::Instruction(at) = value else {
+            return None;
+        };
+        let Op::Binary(Binary::Xor, first, second) = self.instructions.get(at as usize)?.op else {
+            return None;
+        };
+        match (self.int_value(first), self.int_value(second)) {
+            (_, Some(-1)) => Some(first),
+            (Some(-1), _) => Some(second),
+            _ => None,
+        }
+    }
+
     /// An empty module.
     pub fn new() -> Self {
         Self::default()

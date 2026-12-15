@@ -139,10 +139,11 @@ pub(crate) fn fingerprint_on(gpu: Option<&Gpu>) -> String {
 /// What the translator is told of the card `gpu`: its widest wave, as
 /// `RAVANA_HOST_WAVE` picks among its waves; the float forms its vendor's
 /// own operations stand for, as the switches set them; whether it is an AMD
-/// card or an NVIDIA card; the null slot and raw twins of the largest view
-/// heap a trial makes: on an AMD card the million views capped cards take
-/// unless `RAVANA_AMD_CAPPED_VIEWS` is 0, else 2^22 views with raw twins
-/// unless `RAVANA_RAW_VIEWS` is 0, else 2^21, else the million; and the
+/// card or an NVIDIA card, and an AMD card's RDNA generation; the null slot
+/// and raw twins of the largest view heap a trial makes: on an AMD card the
+/// million views capped cards take unless `RAVANA_AMD_CAPPED_VIEWS` is 0,
+/// else 2^22 views with raw twins unless `RAVANA_RAW_VIEWS` is 0, else
+/// 2^21, else the million; and the
 /// slots such a heap shows of a title heap too large for it, with the
 /// scratch slots `RAVANA_DYNAMIC_SLOTS` asks for, as the runtime lays its
 /// heaps out; with `RAVANA_PAST_READS=1` the first title slot whose reads
@@ -197,6 +198,11 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
             && raw_twins == 0,
         amd,
         nvidia,
+        rdna: if amd {
+            gpu.chip().map_or(0, |chip| chip.rdna)
+        } else {
+            0
+        },
         layered: ravana_sys::layer::layered(),
         events: SHADER_EVENTS.on(),
         bounded_offsets: ravana_sys::layer::layered()

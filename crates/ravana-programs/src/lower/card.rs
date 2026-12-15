@@ -390,6 +390,10 @@ pub(super) fn lowered_with(
 
 /// `native` lowered as the program of key `program` for the host facts
 /// and switches `told`, or with no clean-up pass when `untidied`.
+#[expect(
+    clippy::large_types_passed_by_value,
+    reason = "the tests build the facts and switches in place for each call"
+)]
 pub(super) fn lowered_as(
     native: &native::Program,
     untidied: bool,
@@ -446,6 +450,10 @@ pub(super) fn validated_with(
 /// `native` lowered as the program of key `program` for the host facts
 /// and switches `told`, tidied and untidied, each program as the validator
 /// takes it; the tidied one.
+#[expect(
+    clippy::large_types_passed_by_value,
+    reason = "the tests build the facts and switches in place for each call"
+)]
 pub(super) fn validated_as(
     native: &native::Program,
     told: (HostFacts, LowerSwitches),
@@ -464,6 +472,10 @@ pub(super) fn validated_as(
 /// `native` lowered for the host facts and switches `told` in the
 /// lowering modes `modes`, tidied and untidied, each program as the
 /// validator takes it; the tidied one.
+#[expect(
+    clippy::large_types_passed_by_value,
+    reason = "the tests build the facts and switches in place for each call"
+)]
 pub(super) fn validated_in(
     native: &native::Program,
     told: (HostFacts, LowerSwitches),

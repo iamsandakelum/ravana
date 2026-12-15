@@ -89,6 +89,9 @@ mod integer;
 mod joined;
 #[cfg(test)]
 mod joined_tests;
+mod kills;
+#[cfg(test)]
+mod kills_tests;
 mod lanes;
 #[cfg(test)]
 mod last_resort_tests;
@@ -99,6 +102,8 @@ mod lds_zero;
 #[cfg(test)]
 mod lds_zero_tests;
 pub(crate) mod local;
+#[cfg(test)]
+mod loop_exit_tests;
 mod mesh;
 mod minima;
 #[cfg(test)]

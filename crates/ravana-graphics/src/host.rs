@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule, Text};
-use ravana_d3d::probe::{Capabilities, Vendor};
+use ravana_d3d::probe::{Capabilities, Chip, Vendor};
 use ravana_programs::emit::switches::{host_float, host_wave, rdna_float};
 use ravana_programs::lower::options::HostFacts;
 use ravana_sys::scheduling::{Scheduling, Switch};
@@ -234,6 +234,9 @@ pub struct Host {
     /// The widest wave programs are lowered for, as `RAVANA_HOST_WAVE`
     /// picks among its waves.
     widest: u32,
+    /// The RDNA generation of an AMD card's chip; 0 for another card or a
+    /// chip the table lacks.
+    rdna: u8,
     /// Whether it tests depth bounds.
     depth_bounds: bool,
     /// Whether it makes buffers in the card's own memory that the processor
@@ -401,6 +404,12 @@ impl Host {
         self.maker == Vendor::Nvidia
     }
 
+    /// The RDNA generation of an AMD card's chip; 0 for another card or a
+    /// chip the table lacks.
+    pub const fn rdna(&self) -> u8 {
+        self.rdna
+    }
+
     /// What the translator is told of the card: its widest wave as
     /// `RAVANA_HOST_WAVE` picks it, the float forms its vendor's own
     /// operations stand for as the switches set them, the null slot, the
@@ -409,7 +418,8 @@ impl Host {
     /// `RAVANA_PAST_READS=1`, the raw twins' base, whether tables are read
     /// through lists, `RAVANA_TABLE_LISTS`, and their constant buffers as
     /// root constant views, `RAVANA_LISTS_BY_ADDRESS`, with no raw twins,
-    /// whether it is an AMD card or an NVIDIA card, whether it runs under
+    /// whether it is an AMD card or an NVIDIA card, an AMD card's RDNA
+    /// generation, whether it runs under
     /// the compatibility layer that runs Windows programs on Linux, whether
     /// programs report their events, `RAVANA_SHADER_EVENTS=1`, and whether
     /// they hold raw accesses' bytes below 2 GiB, under the compatibility
@@ -428,6 +438,7 @@ impl Host {
                 && self.views.twin_base() == 0,
             amd: self.amd(),
             nvidia: self.nvidia(),
+            rdna: self.rdna,
             layered: ravana_sys::layer::layered(),
             events: crate::draw::shader_events::on(),
             bounded_offsets: crate::layer::bounded_offsets(self),
@@ -881,6 +892,7 @@ impl Host {
                 Vendor::of_adapter(description.VendorId, &wide(&description.Description))
             });
         let amd = maker == Vendor::Amd;
+        let rdna = rdna_of(description.as_ref().filter(|_| amd));
         let widest = host_wave(waves, HOST_WAVE.get());
         tracing::info!(target: "d3d12", least = waves.0, most = waves.1, widest, vendor = format_args!("{vendor:#06x}"), amd, "the card's wave lanes");
         let capabilities = ravana_d3d::probe::device_capabilities(&device);
@@ -924,6 +936,7 @@ impl Host {
             maker,
             waves,
             widest,
+            rdna,
             depth_bounds,
             card_mapped,
             views,
@@ -935,6 +948,14 @@ impl Host {
             submit_event,
         })
     }
+}
+
+/// The RDNA generation of the AMD card `description` describes, as its
+/// chip says; 0 for no card or a chip the table lacks.
+fn rdna_of(description: Option<&DXGI_ADAPTER_DESC1>) -> u8 {
+    description
+        .and_then(|description| Chip::of(description.DeviceId, &wide(&description.Description)))
+        .map_or(0, |chip| chip.rdna)
 }
 
 /// A second direct queue on `device`, beside the main one, named, with a
@@ -1257,6 +1278,27 @@ pub fn amd_workarounds() -> bool {
 /// whose workarounds apply: [`amd_card`] where [`amd_workarounds`].
 pub fn amd_own_driver() -> bool {
     amd_workarounds() && amd_card()
+}
+
+/// The RDNA generation of the run's AMD card, as its chip says: the
+/// host's, once it is made; before then the card the host will be made on,
+/// found once; 0 for another card or a chip the table lacks. Never makes
+/// the host.
+pub fn amd_rdna() -> u8 {
+    static CHOSEN: OnceLock<u8> = OnceLock::new();
+    if let Some(host) = made() {
+        return host.rdna();
+    }
+    *CHOSEN.get_or_init(|| {
+        adapter::chosen()
+            .and_then(|card| unsafe { card.adapter.GetDesc1() }.ok())
+            .filter(|description| {
+                Vendor::of_adapter(description.VendorId, &wide(&description.Description))
+                    == Vendor::Amd
+            })
+            .and_then(|description| Chip::of(description.DeviceId, &wide(&description.Description)))
+            .map_or(0, |chip| chip.rdna)
+    })
 }
 
 /// Whether the run's card is an NVIDIA card: the host's, once it is made;

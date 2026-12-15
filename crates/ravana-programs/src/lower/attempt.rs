@@ -14,6 +14,7 @@ use super::halves::{
     HALF, Halves, Numbers, Pairs, WIDE, WaveBases, Weighed, decide, reserve_bases, takes_turns,
 };
 use super::joined::IndexJoin;
+use super::kills::kills_of;
 use super::lds::lds_reach;
 use super::operand::Unchosen;
 use super::options::{AmdForms, HostFacts, LayerForms, LowerModes, LowerSwitches};
@@ -189,6 +190,11 @@ pub(super) struct Attempt<'a> {
     /// The lane's bit of each vector compare or carry result made, by the
     /// result's low dword.
     pub(super) lane_bits: FastMap<Value, dxil::Value>,
+    /// In a pixel program that leaves at its kills, the compare results
+    /// whose lane bit set to the value given leaves the pixel out at every
+    /// last export, by their low dwords: the lanes discarded where each is
+    /// made. Empty in any other program.
+    pub(super) kills: FastMap<Value, bool>,
     /// Why a vector compare could not make its lane's bit, by the result's
     /// low dword.
     pub(super) lane_failures: FastMap<Value, &'static str>,
@@ -213,6 +219,9 @@ pub(super) struct Attempt<'a> {
     pub(super) edges: FastMap<(usize, usize), Block>,
     /// The block a lane cut off at a loop's limit leaves by, once made.
     pub(super) abort: Option<Block>,
+    /// The latches whose one branch in counted their round and holds the
+    /// limit itself, with the count each takes back to its header.
+    pub(super) latch_next: FastMap<usize, dxil::Value>,
     /// The constant table after the code, or why there is none, once
     /// asked for.
     pub(super) code_table: Option<Result<CodeTable, &'static str>>,
@@ -406,6 +415,10 @@ impl<'a> Attempt<'a> {
     /// Refuses a program of a stage the lowering does not take, and one
     /// whose halves' shared dwords pass what the host gives a group, with
     /// the blocks the form decision found needing every lane.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the attempt's state, a field a line, is all set here"
+    )]
     pub(super) fn new(
         input: &LowerInput<'a>,
         missing: &'a BTreeMap<Value, &'static str>,
@@ -415,10 +428,13 @@ impl<'a> Attempt<'a> {
         let refused = |reason| (Refusal { offset: 0, reason }, BTreeSet::new());
         let shape = shape(native, input).map_err(refused)?;
         let mesh = shape.mesh();
-        let mut out = builder(shape, input);
+        let mut out = builder(shape, input)
+            .per_lane_heaps(heaps_per_lane(input))
+            .plain_branches(input.host.takes(&input.switches, AmdForms::PLAIN_BRANCHES));
         let ir = &input.prepared.program;
         let defs = ir.defs();
         let host_mask_reads = host_mask_reads(native.stage, ir, &input.prepared.lanes, &defs);
+        let kills = kills_of(input, &defs);
         let group = match &native.io {
             StageIo::Compute(dispatch) => Some(dispatch.threads),
             _ => mesh.map(|outputs| outputs.threads),
@@ -489,6 +505,7 @@ impl<'a> Attempt<'a> {
             place: vec![usize::MAX; ir.blocks.len()],
             booleans: Booleans::default(),
             lane_bits: FastMap::default(),
+            kills,
             lane_failures: FastMap::default(),
             unchosen: FastMap::default(),
             nests: Vec::new(),
@@ -499,6 +516,7 @@ impl<'a> Attempt<'a> {
             counters: BTreeMap::new(),
             edges: FastMap::default(),
             abort: None,
+            latch_next: FastMap::default(),
             code_table: None,
             heap_handles: FastMap::default(),
             early: Early::default(),
@@ -675,6 +693,7 @@ impl<'a> Attempt<'a> {
         while let Some(op) = ops.get(place) {
             self.site = Site { block, op: place };
             self.instruction(op)?;
+            self.leave_at_kills(op);
             match self.section_end(block, place) {
                 Some(end) => {
                     let taken = self
@@ -1005,6 +1024,13 @@ fn layer_forms(input: &LowerInput<'_>) -> LayerForms {
     } else {
         LayerForms::NONE
     }
+}
+
+/// Whether every heap index but a constant is marked as differing between
+/// lanes: in the programs `RAVANA_AMD_PER_LANE_HEAPS` names, on an AMD card
+/// of RDNA 2, whose driver needs it there.
+fn heaps_per_lane(input: &LowerInput<'_>) -> bool {
+    input.host.amd && input.host.rdna == 2 && input.switches.per_lane_heaps.holds(input.program)
 }
 
 /// Whether `ir` writes memory, meets its group at a barrier and reads
