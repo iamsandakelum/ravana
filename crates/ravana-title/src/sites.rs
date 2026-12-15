@@ -58,6 +58,15 @@ pub struct InputSites {
     /// steps and one past a threshold. Every other kind keeps something
     /// else where these keep their sources.
     pub mapping_classes: [usize; 3],
+    /// The vehicle components: entries per vehicle (a word), the slot map
+    /// (a pointer to halfwords) and the pools (a pointer to base and size
+    /// pairs).
+    pub vehicle_components: [usize; 3],
+    /// A pointer to the manager of vehicles' tags: at 0x10 a pointer to its
+    /// table, whose word at 0x14 counts the tags and whose pointer at 0x18
+    /// holds their names' hashes, a word each, a tag's bit its place there;
+    /// at 0x3C a word bounding the bits a vehicle keeps.
+    pub vehicle_tags: usize,
 }
 
 /// Where the modal manager counts its open screens.
@@ -139,6 +148,12 @@ pub const PAD_BUTTON_SOURCES: u32 = 0x3000;
 /// right's.
 pub const STICK_SOURCES: [u32; 4] = [0x3010, 0x3011, 0x3012, 0x3013];
 
+/// The vehicle component that keeps a vehicle's tags, a bit each.
+pub const VEHICLE_TAG_COMPONENT: usize = 0x0D;
+
+/// Where that component keeps the bits of its tags, words of 32.
+pub const VEHICLE_TAG_BITS_AT: usize = 0x680;
+
 /// The name hashes of the screens the input system watches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Screens {
@@ -188,6 +203,8 @@ const RETAIL_1_0_2_1: InputSites = InputSites {
     input_owner: 0xAB7_A315,
     input_sources: 0xAB7_7E80,
     mapping_classes: [0x65B_4C80, 0x65B_4E00, 0x65B_4F20],
+    vehicle_components: [0xABB_DFE4, 0xABB_DFF0, 0xABB_E000],
+    vehicle_tags: 0x856_6280,
 };
 
 /// A call or jump in a build's code and the function it goes to, as

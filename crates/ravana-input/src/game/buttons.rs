@@ -202,6 +202,8 @@ mod tests {
             input_owner: 0xA0,
             input_sources: 0xA8,
             mapping_classes: [0xB8, 0xC0, 0xC8],
+            vehicle_components: [0xD0, 0xD8, 0xE0],
+            vehicle_tags: 0xE8,
         }))
     }
 
