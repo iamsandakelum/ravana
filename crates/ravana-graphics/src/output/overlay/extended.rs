@@ -715,7 +715,8 @@ fn pc_memory(panel: &mut Panel, told: &Told) {
 
 /// The texture detail's value: every level the game chose while none is
 /// taken off, else the levels down, quarters as hundredths, ember, and the
-/// mebibytes their drop earned.
+/// mebibytes their drop earned where it earned any, none for levels taken
+/// off from the start.
 fn detail_value(detail: Detail) -> Vec<Span> {
     if detail.below < 0.125 {
         return value("ALL", VALUE, " LEVELS");
@@ -731,7 +732,9 @@ fn detail_value(detail: Detail) -> Vec<Span> {
         format!("{:.2}", detail.below)
     };
     let mut right = value(&shown, EMBER, &format!(" {levels} DOWN"));
-    right.push(span(&format!(" · {:.0} MB", detail.earned), DIM));
+    if detail.earned >= 0.5 {
+        right.push(span(&format!(" · {:.0} MB", detail.earned), DIM));
+    }
     right
 }
 

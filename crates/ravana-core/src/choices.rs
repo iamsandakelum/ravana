@@ -13,10 +13,10 @@
 
 use crate::display::{DisplayMode, FrameRate};
 use crate::graphics::{
-    CardFacts, DARK_AREAS_MOST, DARK_AREAS_UNSET, DlssMode, DlssModel, FrameGeneration, FrameKind,
-    FsrMode, RayTracing, RtxSeries, SERIES_S_OUTPUT, SHARPENING_AUTO, Sharpening, TextureDetail,
-    Upscaling, VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit, auto_model, auto_upscaling,
-    render_grid, s_scene_shared,
+    CardFacts, DARK_AREAS_MOST, DARK_AREAS_UNSET, DetailRuns, DlssMode, DlssModel, FrameGeneration,
+    FrameKind, FsrMode, RayTracing, RtxSeries, SERIES_S_OUTPUT, SHARPENING_AUTO, Sharpening,
+    TextureDetail, Upscaling, VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit, auto_model,
+    auto_upscaling, card_levels, render_grid, s_scene_shared,
 };
 use crate::monitor::{Mode, Monitor, Resolution, Wanted, resolve};
 use crate::output::{Hud, same_shape};
@@ -211,7 +211,7 @@ impl Setting {
                 "Wide lays the radar, the money and the menus out to the picture's own edges on a wider or taller output; 16:9 keeps them in the middle at the console's shape while the view stays wide."
             }
             Self::Textures => {
-                "All keeps every texture whole on the card: the sharpest, for 12 GB cards and up. On demand saves memory, and a texture can blur until its detail arrives."
+                "Auto is the best way to get the console experience: full texture detail, kept on demand below 12 GB. Larp mode reduces texture quality by your GPU's memory, as other builds do."
             }
             Self::CardMemory => {
                 "How much of the card's memory Ravana plans for. Auto takes what Windows reports; set less to leave room for other programs."
@@ -335,11 +335,11 @@ impl Preset {
     }
 
     /// The preset `config` comes to against `context`, the upscaling left
-    /// to Ravana read as what it chooses there and the textures as whether
-    /// they come on demand on this card; `None` when it comes to none.
+    /// to Ravana read as what it chooses there and the textures as what
+    /// they come to on this card; `None` when it comes to none.
     pub fn of(config: &Config, context: Context<'_>) -> Option<Self> {
         let graphics = &config.graphics;
-        let textures = |detail: TextureDetail| context.textures_on_demand(detail);
+        let textures = |detail: TextureDetail| context.texture_runs(detail);
         let now = (
             graphics.upscaling_runs(context.card_facts()),
             graphics.frame_generation,
@@ -418,9 +418,14 @@ impl Context<'_> {
         }
     }
 
-    /// Whether textures come on demand with `setting` on this card.
-    fn textures_on_demand(&self, setting: TextureDetail) -> bool {
-        self.card_memory > 0 && setting.on_demand(self.card_memory)
+    /// What `setting` comes to on this card; none taken on demand on a
+    /// card whose memory is not known.
+    fn texture_runs(&self, setting: TextureDetail) -> DetailRuns {
+        let runs = setting.runs(self.card_memory);
+        DetailRuns {
+            on_demand: runs.on_demand && self.card_memory > 0,
+            ..runs
+        }
     }
 }
 
@@ -1165,24 +1170,7 @@ pub fn value(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
             Hud::Wide => Shown::parts("wide", &["to the picture's edges"], "to the edges"),
             Hud::Console => Shown::parts("16:9", &["centred", "the view still wide"], "centred"),
         },
-        Setting::Textures => {
-            let on_demand = context.textures_on_demand(graphics.texture_detail);
-            match (graphics.texture_detail, context.card_gigabytes()) {
-                (TextureDetail::Auto, Some(gigabytes)) if on_demand => Shown::parts(
-                    "auto",
-                    &[&format!("on demand on this {gigabytes} GB card")],
-                    "on demand",
-                ),
-                (TextureDetail::Auto, Some(gigabytes)) => Shown::parts(
-                    "auto",
-                    &[&format!("all detail on this {gigabytes} GB card")],
-                    "all detail",
-                ),
-                (TextureDetail::Auto, None) => Shown::new("auto", ""),
-                (TextureDetail::All, _) => Shown::new("all detail", ""),
-                (TextureDetail::OnDemand, _) => Shown::new("on demand", "less card memory"),
-            }
-        }
+        Setting::Textures => textures_shown(graphics.texture_detail, context),
         Setting::CardMemory => match (graphics.vram_limit, context.card_gigabytes()) {
             (VramLimit::Auto, Some(gigabytes)) => {
                 Shown::new("auto", format!("{gigabytes} GB on this card"))
@@ -1211,6 +1199,90 @@ pub fn value(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
                 Shown::parts("built while playing", &["play can stall"], "stalls")
             }
         }
+    }
+}
+
+/// What auto is, before what it comes to on the card.
+const AUTO_WORDS: [&str; 2] = [
+    "the best way to get the console experience",
+    "full texture detail, kept on demand below 12 GB",
+];
+
+/// What on demand is.
+const ON_DEMAND_WORDS: [&str; 2] = [
+    "the console's full texture detail",
+    "lowered only while the GPU's memory is short",
+];
+
+/// What the choice `larp mode` is, before what it comes to on the card.
+const BY_CARD_WORDS: &str = "reduced by your GPU's memory, as other builds do";
+
+/// The rule of the choice `larp mode` in words.
+const BY_CARD_RULE: &str =
+    "two levels down at 6 GB or less, one at 8 or 10 GB, full at 12 GB or more";
+
+/// The textures' row for `detail` on `context`'s card: auto as the best
+/// way to get the console experience, with what it comes to on a card of
+/// known memory; all as all detail; on demand as the console's detail,
+/// lowered only while the card is short; and the choice `larp mode` as
+/// [`by_card_shown`] gives it.
+fn textures_shown(detail: TextureDetail, context: Context<'_>) -> Shown {
+    let on_demand = context.texture_runs(detail).on_demand;
+    match (detail, context.card_gigabytes()) {
+        (TextureDetail::Auto, Some(gigabytes)) if on_demand => Shown::parts(
+            "auto",
+            &[
+                AUTO_WORDS[0],
+                AUTO_WORDS[1],
+                &format!("on demand on this {gigabytes} GB card"),
+            ],
+            "on demand",
+        ),
+        (TextureDetail::Auto, Some(gigabytes)) => Shown::parts(
+            "auto",
+            &[
+                AUTO_WORDS[0],
+                AUTO_WORDS[1],
+                &format!("all detail on this {gigabytes} GB card"),
+            ],
+            "all detail",
+        ),
+        (TextureDetail::Auto, None) => Shown::parts("auto", &AUTO_WORDS, "console experience"),
+        (TextureDetail::All, _) => Shown::new("all detail", ""),
+        (TextureDetail::OnDemand, _) => {
+            Shown::parts("on demand", &ON_DEMAND_WORDS, "the console's detail")
+        }
+        (TextureDetail::ByCard, gigabytes) => by_card_shown(context.card_memory, gigabytes),
+    }
+}
+
+/// `levels` below the game's choice in words, every level for none.
+fn levels_words(levels: u32) -> String {
+    match levels {
+        0 => String::from("all detail"),
+        1 => String::from("1 level down"),
+        levels => format!("{levels} levels down"),
+    }
+}
+
+/// The choice `larp mode` as the textures' row shows it on a card with
+/// `card_bytes` of memory of its own, `gigabytes` in whole gigabytes when
+/// known: texture quality reduced by the card's memory as other builds
+/// reduce it, what that comes to on this card, and the rule.
+fn by_card_shown(card_bytes: u64, gigabytes: Option<u64>) -> Shown {
+    let mut note = vec![String::from(BY_CARD_WORDS)];
+    if let Some(gigabytes) = gigabytes {
+        note.push(format!(
+            "{} on this {gigabytes} GB card",
+            levels_words(card_levels(card_bytes))
+        ));
+    }
+    note.push(String::from(BY_CARD_RULE));
+    Shown {
+        value: TextureDetail::ByCard.key().to_owned(),
+        note,
+        brief: String::from("as other builds do"),
+        warning: false,
     }
 }
 
@@ -2960,7 +3032,10 @@ mod tests {
         let old = laptop();
         let note = |setting| value(setting, &config, old).note_text();
         assert_eq!(note(Setting::Output), "2560x1600, this display's own");
-        assert_eq!(note(Setting::Textures), "on demand on this 8 GB card");
+        assert_eq!(
+            note(Setting::Textures),
+            "the best way to get the console experience · full texture detail, kept on demand below 12 GB · on demand on this 8 GB card"
+        );
         assert_eq!(note(Setting::CardMemory), "8 GB on this card");
         assert_eq!(note(Setting::DarkAreas), "Ravana's default");
         assert_eq!(shown(Setting::DarkAreas, &config, old).value, "0.8");
@@ -2970,7 +3045,7 @@ mod tests {
             ..laptop()
         };
         assert_eq!(
-            value(Setting::Textures, &config, desktop).note_text(),
+            value(Setting::Textures, &config, desktop).note[2],
             "all detail on this 16 GB card"
         );
         assert_eq!(
@@ -2989,6 +3064,63 @@ mod tests {
         let mut small = config.clone();
         small.console = Console::SeriesS;
         assert_eq!(shown(Setting::Output, &small, old).value, "1920x1080");
+    }
+
+    /// The textures offer auto, all, on demand and by the card's memory,
+    /// auto by default; the choice by the card's memory reads as `larp
+    /// mode`, reduced by the GPU's memory as other builds do, what that
+    /// comes to on this card where its memory is known and the rule, short
+    /// as other builds do; stepped to from on demand it is written to the
+    /// file, its preset custom, and stepped back it is on demand again,
+    /// the console's detail lowered only while the card is short.
+    #[test]
+    fn textures_offer_the_choice_by_the_cards_memory() {
+        let mut config = config(PathBuf::from("home"));
+        let at = laptop();
+        assert_eq!(config.graphics.texture_detail, TextureDetail::Auto);
+        let listed: Vec<String> = choices(Setting::Textures, &config, at)
+            .into_iter()
+            .map(|choice| choice.shown.value)
+            .collect();
+        assert_eq!(listed, ["auto", "all detail", "on demand", "larp mode"]);
+        config.graphics.texture_detail = TextureDetail::ByCard;
+        let read = shown(Setting::Textures, &config, at);
+        assert_eq!(
+            (read.value.as_str(), read.brief.as_str()),
+            ("larp mode", "as other builds do")
+        );
+        assert_eq!(
+            read.note_text(),
+            "reduced by your GPU's memory, as other builds do · 1 level down on this 8 GB card · two levels down at 6 GB or less, one at 8 or 10 GB, full at 12 GB or more"
+        );
+        let large = Context {
+            card_memory: 16 << 30,
+            ..at
+        };
+        assert_eq!(
+            shown(Setting::Textures, &config, large).note[1],
+            "all detail on this 16 GB card"
+        );
+        let unknown = Context {
+            card_memory: 0,
+            ..at
+        };
+        assert_eq!(shown(Setting::Textures, &config, unknown).note.len(), 2);
+        assert_eq!(Preset::of(&config, at), None);
+        config.graphics.texture_detail = TextureDetail::OnDemand;
+        let written = step(Setting::Textures, &mut config, at, false);
+        assert_eq!(
+            (written[0].key, written[0].value.as_deref()),
+            ("texture_detail", Some("\"larp mode\""))
+        );
+        assert_eq!(config.graphics.texture_detail, TextureDetail::ByCard);
+        assert_eq!(step(Setting::Textures, &mut config, at, false), NONE);
+        step(Setting::Textures, &mut config, at, true);
+        assert_eq!(config.graphics.texture_detail, TextureDetail::OnDemand);
+        assert_eq!(
+            shown(Setting::Textures, &config, at).note_text(),
+            "the console's full texture detail · lowered only while the GPU's memory is short"
+        );
     }
 
     /// AMD FSR's frame generation says what it needs: its files where they
@@ -3059,7 +3191,7 @@ mod tests {
             "as the console"
         );
         assert_eq!(
-            shown(Setting::Textures, &config, at).note_text(),
+            shown(Setting::Textures, &config, at).note[2],
             "on demand on this 8 GB card"
         );
         assert_eq!(
@@ -3414,8 +3546,9 @@ mod tests {
 
     /// A card's memory reads in whole gigabytes, rounded up as cards are
     /// sold; auto keeps every texture whole on a card of 12 GB or more and
-    /// brings them on demand on a smaller one, and a card of unknown memory
-    /// says neither.
+    /// brings them on demand on a smaller one, a card of unknown memory
+    /// says neither, and the choice by the card's memory takes a level off
+    /// an 8 GB card's textures from the start and none on demand.
     #[test]
     fn cards_read_in_gigabytes() {
         assert_eq!(card_gigabytes(8 << 30), Some(8));
@@ -3425,10 +3558,13 @@ mod tests {
             card_memory: gigabytes << 30,
             ..laptop()
         };
-        assert!(card(8).textures_on_demand(TextureDetail::Auto));
-        assert!(!card(16).textures_on_demand(TextureDetail::Auto));
-        assert!(!card(8).textures_on_demand(TextureDetail::All));
-        assert!(!card(0).textures_on_demand(TextureDetail::OnDemand));
+        let on_demand = |context: Context<'_>, detail| context.texture_runs(detail).on_demand;
+        assert!(on_demand(card(8), TextureDetail::Auto));
+        assert!(!on_demand(card(16), TextureDetail::Auto));
+        assert!(!on_demand(card(8), TextureDetail::All));
+        assert!(!on_demand(card(0), TextureDetail::OnDemand));
+        assert!(!on_demand(card(8), TextureDetail::ByCard));
+        assert_eq!(card(8).texture_runs(TextureDetail::ByCard).below, 1);
     }
 
     /// The dark areas' light stands in for what the game's rays would bring,
