@@ -260,6 +260,40 @@ pub(crate) const TELLING: [(u32, Situation, &str); 14] = [
     (0x5B36_90F2, Situation::Vehicle, "VEHICLE_DUCK"),
 ];
 
+/// A boat's own inputs that tell the vehicle layouts apart in place of a
+/// car's, by the hash of each input's name, with the layouts' action each
+/// is in them: its accelerate, its brake and its attack; a boat has no
+/// handbrake.
+const BOAT_TELLING: [(u32, &str); 3] = [
+    (0xB341_E812, "VEHICLE_ACCELERATE"),
+    (0x428D_5F39, "VEHICLE_BRAKE"),
+    (0x6866_FA3A, "ATTACK"),
+];
+
+/// The inputs that tell the game's layouts apart in `situation`, by the
+/// hash of each input's name, with the layouts' action each is in them; at
+/// the wheel of a boat, `boat`, the boat's own accelerate, brake and attack
+/// in place of a car's accelerate, brake and handbrake.
+#[must_use]
+pub(crate) fn telling(situation: Situation, boat: bool) -> Vec<(u32, &'static str)> {
+    let common = TELLING
+        .iter()
+        .filter(|(_, at, _)| *at == situation)
+        .map(|(hash, _, action)| (*hash, *action));
+    if !(boat && situation == Situation::Vehicle) {
+        return common.collect();
+    }
+    common
+        .filter(|(_, action)| {
+            !matches!(
+                *action,
+                "VEHICLE_ACCELERATE" | "VEHICLE_BRAKE" | "VEHICLE_HANDBRAKE"
+            )
+        })
+        .chain(BOAT_TELLING)
+        .collect()
+}
+
 /// Whether `layout` places `action` of `situation` on one of `buttons`, a
 /// bit each in [`BUTTON_SOURCES`] order: true when no button reads it or
 /// the layout does not place it, as neither says anything of the layout.
@@ -1088,6 +1122,46 @@ mod tests {
             });
             assert!(placed, "{action}");
         }
+    }
+
+    /// At the wheel of a boat its own accelerate, brake and attack tell the
+    /// layouts in place of a car's accelerate, brake and handbrake, the
+    /// rest kept; on foot and at a car's wheel the inputs are as listed.
+    #[test]
+    fn a_boat_tells_the_layout_by_its_own_inputs() {
+        use super::{BOAT_TELLING, TELLING, fitting, telling};
+        let boat = telling(Situation::Vehicle, true);
+        let car = telling(Situation::Vehicle, false);
+        assert_eq!(car.len(), 7);
+        assert_eq!(boat.len(), 7);
+        for (hash, action) in BOAT_TELLING {
+            assert!(boat.contains(&(hash, action)));
+        }
+        assert!(
+            boat.iter()
+                .all(|(_, action)| *action != "VEHICLE_HANDBRAKE")
+        );
+        assert!(
+            car.iter()
+                .all(|(hash, _)| TELLING.iter().any(|known| known.0 == *hash))
+        );
+        assert_eq!(
+            telling(Situation::OnFoot, true),
+            telling(Situation::OnFoot, false)
+        );
+        let bit = |control: Control| {
+            1_u16
+                << super::BUTTON_SOURCES
+                    .iter()
+                    .position(|known| *known == control)
+                    .unwrap()
+        };
+        let seen = [
+            ("VEHICLE_ACCELERATE", bit(Control::LeftTrigger)),
+            ("VEHICLE_BRAKE", bit(Control::RightTrigger)),
+            ("ATTACK", bit(Control::LeftShoulder)),
+        ];
+        assert_eq!(fitting(Situation::Vehicle, &seen), Layout::LeftHanded.bit());
     }
 
     /// No layout gives aiming from a vehicle a place of its own: the left
