@@ -163,6 +163,21 @@ pub(crate) fn aimed(context: Context, aiming: bool) -> Context {
     }
 }
 
+/// `context` with the game holding a fight that reads its melee attacks
+/// and not its attack, `fighting`: on foot, aiming or not, the fist
+/// fight's layer, whose keys attack, dodge, lock on and grapple; elsewhere
+/// as it is.
+#[must_use]
+pub(crate) fn fought(context: Context, fighting: bool) -> Context {
+    match context.stack {
+        Stack::Base(Layer::OnFoot | Layer::Aiming, overlay) if fighting => Context {
+            stack: Stack::Base(Layer::Melee, overlay),
+            ..context
+        },
+        _ => context,
+    }
+}
+
 /// Follows the context over time: settles base layers and the phone's
 /// screen, keeps the last context when the game cannot be read, and
 /// counts changes.
@@ -366,7 +381,7 @@ pub fn current() -> (Context, u32) {
 mod tests {
     use super::{
         Context, PHONE_TOLD, Phone, Seat, Signals, Tracker, Vehicle, aimed, current, derive,
-        publish, stack_words,
+        fought, publish, stack_words,
     };
     use crate::layer::{Layer, Stack};
 
@@ -604,6 +619,37 @@ mod tests {
             "on foot with the wheel"
         );
         assert_eq!(stack_words(Stack::Exclusive(Layer::Menu)), "menu");
+    }
+
+    /// A fight the game holds on foot takes the fist fight's layer, aiming
+    /// or not, the wheel kept over it; no fight, or another seat or a menu,
+    /// leaves the situation as it is.
+    #[test]
+    fn a_fight_takes_the_fist_fight_layer() {
+        let at = |stack| Context {
+            stack,
+            soft_menu: false,
+        };
+        for base in [Layer::OnFoot, Layer::Aiming] {
+            assert_eq!(
+                fought(at(Stack::Base(base, None)), true).stack,
+                Stack::Base(Layer::Melee, None)
+            );
+        }
+        let wheel = at(Stack::Base(Layer::OnFoot, Some(Layer::Wheel)));
+        assert_eq!(
+            fought(wheel, true).stack,
+            Stack::Base(Layer::Melee, Some(Layer::Wheel))
+        );
+        let on_foot = at(Stack::Base(Layer::OnFoot, None));
+        assert_eq!(fought(on_foot, false), on_foot);
+        for other in [
+            at(Stack::Base(Layer::Driving, None)),
+            at(Stack::Base(Layer::Passenger, None)),
+            at(Stack::Exclusive(Layer::Menu)),
+        ] {
+            assert_eq!(fought(other, true), other);
+        }
     }
 
     /// Aiming on foot takes the aiming layer, the wheel kept over it; not

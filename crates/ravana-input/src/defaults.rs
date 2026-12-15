@@ -13,6 +13,7 @@ pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
         Layer::Driving => DRIVING,
         Layer::Bicycle => BICYCLE,
         Layer::Aircraft => AIRCRAFT,
+        Layer::Melee => MELEE,
         Layer::Unknown => UNKNOWN,
         Layer::Wheel => WHEEL,
         Layer::Phone => PHONE,
@@ -138,6 +139,11 @@ const AIRCRAFT: &[(&str, &[&str])] = &[
     ("look_left", &[]),
     ("look_right", &[]),
 ];
+
+/// A fist fight the game holds: the left button and R attack, F grapples;
+/// Space dodges and the right button locks on, as they jump and aim on
+/// foot.
+const MELEE: &[(&str, &[&str])] = &[("melee", &["Mouse1", "R"]), ("grapple", &["F"])];
 
 /// A situation Ravana cannot read: the keys on foot, and Backspace to go
 /// back in menus.

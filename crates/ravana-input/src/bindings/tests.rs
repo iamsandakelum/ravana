@@ -265,6 +265,19 @@ fn inheritance() {
         table.output(Layer::Melee, key("Space")),
         Some(Output::Button(Control::X))
     );
+    assert_eq!(
+        table.output(Layer::Melee, key("Mouse1")),
+        Some(Output::Button(Control::B)),
+        "a click attacks in a fist fight, where the trigger grapples"
+    );
+    assert_eq!(
+        table.output(Layer::Melee, key("F")),
+        Some(Output::Button(Control::RightTrigger))
+    );
+    assert_eq!(
+        table.output(Layer::Melee, key("Mouse2")),
+        Some(Output::Button(Control::LeftTrigger))
+    );
     let changed =
         built("[controls.on_foot]\njump = [\"C\"]\nlook_behind = [\"V\"]\nview = [\"B\"]\n");
     assert_eq!(

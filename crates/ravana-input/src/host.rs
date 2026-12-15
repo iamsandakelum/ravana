@@ -598,9 +598,12 @@ impl Input {
         } else if let Some(game) = crate::game_view() {
             let signals = game.signals();
             let aiming = self.aiming;
+            let fighting = self.melee.1 && fight_keys();
             (
-                signals
-                    .map(|signals| context::aimed(context::derive(&signals, false, false), aiming)),
+                signals.map(|signals| {
+                    let context = context::aimed(context::derive(&signals, false, false), aiming);
+                    context::fought(context, fighting)
+                }),
                 signals,
             )
         } else {
@@ -935,6 +938,16 @@ fn minigame_stick() -> bool {
 fn trigger_pairs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_TRIGGER_PAIRS").is_none_or(|value| value != "0"))
+}
+
+/// Whether the keys follow the fist fight's layer while the game holds a
+/// fight that reads its melee attacks and not its attack,
+/// `RAVANA_FIGHT_KEYS`, on unless 0: the left button and R attack, Space
+/// dodges, the right button locks on and F grapples, where the trigger the
+/// left button pulls grapples and the attack is off.
+fn fight_keys() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_FIGHT_KEYS").is_none_or(|value| value != "0"))
 }
 
 /// Whether the left button presses the melee attack while the game has a
