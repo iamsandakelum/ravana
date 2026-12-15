@@ -17,7 +17,11 @@
 //! pool once the list that used it is reset. The pool keeps what the most
 //! scratch out at once over the last four to eight seconds needs, within a
 //! thirty-second of the card's line, and with the card over its line only
-//! the last four seconds' need, letting the largest go first.
+//! the last four seconds' need, letting the largest go first. While the
+//! caches on the card give way (`crate::memory::way`, the texture detail
+//! `larp mode`), the spares' line stands for the card's line where it is
+//! lower, and past it no buffer of 64 MiB stands spare, what goes counted
+//! as given way.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -37,6 +41,7 @@ use windows::core::Interface;
 use super::reserved;
 use crate::host::Host;
 use crate::memory::factory::{self, Buffer, Kind};
+use crate::memory::way::{self, Cache};
 
 /// What a structure's place and size are multiples of.
 pub(super) const ALIGNMENT: u64 = 256;
@@ -221,17 +226,25 @@ pub(super) fn spare() -> u64 {
 /// a slot among the stamps where one is free: of the first buffer with
 /// room, else of one made for it, the size of [`SLAB`], or its own past
 /// half of one; buffers made for one structure whose range went are let go
-/// first, and shared ones no range of is taken but the first such. None
-/// when [`MOST`] would be passed or the device refuses the buffer.
+/// first, and shared ones no range of is taken but the first such, or
+/// every one while the caches on the card give way past the spares' line
+/// (`crate::memory::way`), counted then. None when [`MOST`] would be passed
+/// or the device refuses the buffer.
 pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Range>> {
     let len = len.max(1).div_ceil(ALIGNMENT) * ALIGNMENT;
     let slot = super::stamps::take(host);
     let mut slabs = SLABS.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut spare = false;
+    let giving = way::now(Cache::Spares);
+    let mut spare = giving;
     let (idle, kept): (Vec<_>, Vec<_>) = slabs
         .drain(..)
         .partition(|slab| let_go(slab.idle(), slab.own, &mut spare));
     *slabs = kept;
+    if giving {
+        let shared = idle.iter().filter(|slab| !slab.own);
+        let count = u64::try_from(shared.clone().count()).unwrap_or(u64::MAX);
+        way::gave(Cache::Spares, count, shared.map(|slab| slab.size).sum());
+    }
     if !idle.is_empty() {
         note_bytes(&slabs);
         crate::resource::release::elsewhere(idle);
@@ -589,14 +602,29 @@ pub(super) fn scratch_left(host: &Host, bytes: u64) {
 
 /// Takes back `buffer`, a scratch buffer its list is done with, into the
 /// pool, which keeps what the scene's need and the card's line allow
-/// ([`Need::kept`]) and lets the largest beyond it go on the releasing
-/// thread.
+/// ([`Need::kept`]), the spares' line standing for the card's where lower
+/// while the caches on the card give way (`crate::memory::way`), and lets
+/// the largest beyond it go on the releasing thread, counted as given way
+/// past the spares' line.
 pub(super) fn scratch_back(buffer: Buffer) {
-    let card = crate::host::host().and_then(reserved::card);
+    let card = crate::host::host()
+        .and_then(reserved::card)
+        .map(|(used, line)| {
+            let spares = way::line_now(Cache::Spares).unwrap_or(line);
+            (used, line.min(spares))
+        });
     let gone = SCRATCH
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .given(buffer, card);
+    if way::now(Cache::Spares) {
+        let count = u64::try_from(gone.len()).unwrap_or(u64::MAX);
+        way::gave(
+            Cache::Spares,
+            count,
+            gone.iter().map(|buffer| buffer.size).sum(),
+        );
+    }
     for buffer in gone {
         SCRATCH_MADE.fetch_sub(buffer.size, Ordering::Relaxed);
         crate::resource::release::elsewhere(buffer);

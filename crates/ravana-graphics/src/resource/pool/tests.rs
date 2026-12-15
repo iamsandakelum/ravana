@@ -1,10 +1,12 @@
-//! The pool's free ranges and kept blocks, with values of its own.
+//! The pool's free ranges and kept blocks, with values of its own, and the
+//! blocks kept and leaving while the caches on the card give way.
 
 use super::{Block, Found, Pool, cut, locked};
 use super::{
     PACKED_KEPT, PC_KEPT, Ranges, SPARE, SPARE_KEPT, block_fits, chosen, kept_for, leave_each,
-    order, over, pc_grows, to_leave,
+    leave_line, order, over, pc_grows, to_leave,
 };
+use crate::memory::way::{self, Cache};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Sender};
@@ -132,6 +134,38 @@ fn blocks_kept_follow_the_cards_use() {
     assert!(!over(6_400 * MIB, budget));
     assert!(over(6_420 * MIB, budget));
     assert!(!over(9_000 * MIB, 0));
+}
+
+/// While the caches on the card give way, the card's pools keep no empty
+/// block past the spares' line, packed or not, the PC's keeping theirs, and
+/// the emptiest blocks leave from the blocks' line, 5,743 MiB of the 8 GB
+/// laptop GPU's planned budget of 6,611, under the kept textures' target;
+/// with any other texture detail the pools keep at that use as before, and
+/// blocks leave from the target.
+#[test]
+fn blocks_give_way_past_their_lines() {
+    let budget = 6_611 * MIB;
+    let aims = way::aims(budget);
+    let past = way::line(Cache::Spares, aims) + 1;
+    let keeping = kept_for(Some((past, budget)), false, false, true);
+    assert_eq!(keeping, (PACKED_KEPT, PC_KEPT));
+    assert_eq!(leave_line(budget), aims.0);
+    way::TESTED.set(true);
+    assert_eq!(
+        kept_for(Some((past - 1, budget)), false, false, true),
+        keeping
+    );
+    assert_eq!(
+        kept_for(Some((past, budget)), false, false, true),
+        (0, PC_KEPT)
+    );
+    assert_eq!(
+        kept_for(Some((past, budget)), false, false, false),
+        (0, PC_KEPT)
+    );
+    assert_eq!(leave_line(budget), way::line(Cache::Blocks, aims));
+    assert_eq!(leave_line(budget) / MIB, 5_743);
+    way::TESTED.set(false);
 }
 
 /// Blocks leave the emptiest first, each while the free space in its

@@ -602,6 +602,19 @@ impl Layer {
         self
     }
 
+    /// The layer, its store giving way with the caches on the card when
+    /// `giving_way` (`crate::memory::way`): past the kept levels' line it
+    /// drops every texture kept and lets one whose users go go at once.
+    #[must_use]
+    pub fn giving_way(mut self, giving_way: bool) -> Self {
+        self.state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store
+            .giving_way(giving_way);
+        self
+    }
+
     /// Makes on this thread, which detiled levels to upload into `levels`,
     /// the texture they go into, while the layer makes them ahead, the card
     /// has room and a host device is there, so the drain on the submitting
@@ -1546,9 +1559,10 @@ pub struct Gauges {
 /// The run's layer, keeping complete textures unless
 /// `RAVANA_KEPT_LEVELS=0` and letting one go at once while the card has no
 /// room for it unless `RAVANA_KEPT_LET_GO=0`, or stands over the target unless
-/// `RAVANA_KEPT_UNDER_TARGET=0`, comparing the levels a kept
-/// texture answered with it at `RAVANA_KEPT_CHECK=1`, making the textures
-/// levels go into
+/// `RAVANA_KEPT_UNDER_TARGET=0`, or past the kept levels' line while the
+/// caches on the card give way (`crate::memory::way`), comparing the levels
+/// a kept texture answered with it at `RAVANA_KEPT_CHECK=1`, making the
+/// textures levels go into
 /// where they were detiled unless `RAVANA_LEVELS_AHEAD=0` and those of level
 /// drops on the drops' thread unless `RAVANA_DROPS_AHEAD=0`; tokens are
 /// handed out only with the card levels.
@@ -1556,6 +1570,7 @@ static LAYER: LazyLock<Layer> = LazyLock::new(|| {
     Layer::new(KEPT_LEVELS.on())
         .letting_go(KEPT_LET_GO.on())
         .keeping_under_target(KEPT_UNDER_TARGET.on())
+        .giving_way(crate::memory::way::on())
         .checking(KEPT_CHECK.on())
         .making_ahead(LEVELS_AHEAD.on())
         .making_drops_ahead(drops::switched_on())

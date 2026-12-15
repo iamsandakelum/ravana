@@ -4,7 +4,8 @@
 //! rule for a heap ahead, a heap made ahead kept while the room swings
 //! about that rule, a measured table's empty heap let go at the lean line,
 //! the card's tables keeping a spare past the textures' target, so a heap
-//! is not made and let go in turn; and on the card, placed buffers that
+//! is not made and let go in turn, and none while the caches on the card
+//! give way past the spares' line; and on the card, placed buffers that
 //! carry bytes, share a heap across submissions, come back once destroyed,
 //! rest behind submissions given a value and not yet signalled, and heaps
 //! made resident once for many buffers.
@@ -558,14 +559,48 @@ fn the_lean_line_lets_the_measured_spare_go() {
 /// the card's spare.
 #[test]
 fn the_card_keeps_a_spare_past_its_target() {
-    assert_eq!(spares_for(Place::Card, (true, false), true, 1), 1);
-    assert_eq!(spares_for(Place::Card, (true, false), false, 1), 0);
-    assert_eq!(spares_for(Place::Card, (false, true), false, 1), 1);
-    assert_eq!(spares_for(Place::Upload, (true, true), true, 1), 0);
-    assert_eq!(spares_for(Place::WriteBack, (true, false), true, 1), 1);
-    assert_eq!(spares_for(Place::ReadBack, (false, false), false, 1), 1);
-    assert_eq!(spares_for(Place::WriteBack, (false, false), true, 0), 0);
-    assert_eq!(spares_for(Place::Card, (false, false), true, 0), 1);
+    assert_eq!(spares_for(Place::Card, (true, false, false), true, 1), 1);
+    assert_eq!(spares_for(Place::Card, (true, false, false), false, 1), 0);
+    assert_eq!(spares_for(Place::Card, (false, true, false), false, 1), 1);
+    assert_eq!(spares_for(Place::Upload, (true, true, false), true, 1), 0);
+    assert_eq!(
+        spares_for(Place::WriteBack, (true, false, false), true, 1),
+        1
+    );
+    assert_eq!(
+        spares_for(Place::ReadBack, (false, false, false), false, 1),
+        1
+    );
+    assert_eq!(
+        spares_for(Place::WriteBack, (false, false, false), true, 0),
+        0
+    );
+    assert_eq!(spares_for(Place::Card, (false, false, false), true, 0), 1);
+}
+
+/// While the caches give way past the spares' line, a table of the card's
+/// keeps no empty heap whatever the card's spare and the target, and lets
+/// go of the one it kept; the PC's tables keep theirs.
+#[test]
+fn the_card_keeps_no_spare_while_its_spares_give_way() {
+    for (over, card_spare) in [(false, false), (false, true), (true, true)] {
+        assert_eq!(
+            spares_for(Place::Card, (over, false, true), card_spare, 1),
+            0
+        );
+    }
+    assert_eq!(spares_for(Place::Upload, (false, false, true), true, 1), 1);
+    assert_eq!(
+        spares_for(Place::WriteBack, (true, false, true), true, 1),
+        1
+    );
+    let gone = |giving: bool| {
+        let mut card = table(2);
+        let spares = spares_for(Place::Card, (false, false, giving), true, 1);
+        let gone = card.rest_keeping(0, spares, None).len();
+        (gone, card.figures().heaps)
+    };
+    assert_eq!((gone(false), gone(true)), ((1, 1), (2, 0)));
 }
 
 /// The card's named table of a 31-minute run, its pieces standing at
@@ -595,7 +630,7 @@ fn the_card_spare_ends_the_remaking() {
                 made += 1;
             }
             let over = table.figures().heaps > 8;
-            let spares = spares_for(Place::Card, (over, false), card_spare, 1);
+            let spares = spares_for(Place::Card, (over, false, false), card_spare, 1);
             gone += table.rest_keeping(0, spares, None).len();
         }
         (made, gone)

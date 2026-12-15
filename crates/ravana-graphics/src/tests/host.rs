@@ -1,15 +1,16 @@
 //! The PC's device under the console's: the card chosen as the probe
-//! chooses it, the view limit, the float forms, the memory cap, the action
-//! log and the timeout policy (spec 03 cases 8.25 and 8.27, spec 12 3.27,
-//! spec 05 3.11.1), and on WARP and the card, the device made with its
-//! facts, memory made resident and its mapping waited for, a fence's way
-//! back to its device (spec 08 case 8.8), and a copy run at once on the
-//! device's queue.
+//! chooses it, the view limit, the float forms, the memory cap, the room a
+//! small card keeps free, the action log and the timeout policy (spec 03
+//! cases 8.25 and 8.27, spec 12 3.27, spec 05 3.11.1), and on WARP and the
+//! card, the device made with its facts, memory made resident and its
+//! mapping waited for, a fence's way back to its device (spec 08 case 8.8),
+//! and a copy run at once on the device's queue.
 
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use ravana_core::graphics::TextureDetail;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
@@ -27,6 +28,8 @@ use windows::core::Interface;
 use crate::adapter;
 use crate::failure::{self, policy_warning, shown};
 use crate::host::{Host, amd_workarounds, float_forms, own_driver_workarounds};
+use crate::resource::room;
+use crate::resource::tokens::Figures;
 use crate::views::{CAPPED, TWINNED, ViewLimit, WHOLE, limit};
 use crate::{residency, video};
 
@@ -168,6 +171,55 @@ fn the_memory_cap() {
     assert_eq!(video::capped(budget, Some(9_000)), budget);
     assert_eq!(video::capped(budget, Some(300)), 2_048 << 20);
     assert_eq!(video::capped(budget, Some(-4)), 2_048 << 20);
+}
+
+/// With the texture detail `larp mode` a card of 8 GB or less, counted as
+/// cards are sold, keeps 512 MiB more of the budget Windows gives it free,
+/// and with any other texture detail none: the budget of 7,123 MiB the 8 GB
+/// laptop GPU is given is planned as 6,611, so its target falls from 6,677
+/// to 6,197 MiB and the copies' line and the kept textures' target from
+/// 6,410 to 5,949. A 4 or 6 GB card keeps the room too, a card of over
+/// 8 GiB or of unknown memory keeps none, and a lower cap applies after the
+/// room.
+#[test]
+fn by_card_keeps_more_room_on_small_cards() {
+    let budget = 7_123_u64 << 20;
+    let eight = 8_031_u64 << 20;
+    for own in [eight, 8 << 30, 5_980 << 20, 4 << 30] {
+        let kept = video::kept_free(own, TextureDetail::ByCard);
+        assert_eq!(kept, 512 << 20, "{} MiB", own >> 20);
+    }
+    for own in [0, (8 << 30) + (1 << 20), 10_053 << 20, 12_282 << 20] {
+        let kept = video::kept_free(own, TextureDetail::ByCard);
+        assert_eq!(kept, 0, "{} MiB", own >> 20);
+    }
+    for detail in [
+        TextureDetail::Auto,
+        TextureDetail::All,
+        TextureDetail::OnDemand,
+    ] {
+        assert_eq!(video::kept_free(eight, detail), 0, "{detail}");
+        assert_eq!(video::planned(budget, eight, detail, None), budget);
+    }
+    let planned = video::planned(budget, eight, TextureDetail::ByCard, None);
+    assert_eq!(planned, 6_611 << 20);
+    let lines = |budget: u64| {
+        let line = room::line(budget, None);
+        let kept = Figures {
+            budget,
+            line,
+            ..Figures::default()
+        };
+        (
+            room::target_of(budget) >> 20,
+            line >> 20,
+            kept.target() >> 20,
+        )
+    };
+    assert_eq!(lines(budget), (6_677, 6_410, 6_410));
+    assert_eq!(lines(planned), (6_197, 5_949, 5_949));
+    let capped = |mib: i64| video::planned(budget, eight, TextureDetail::ByCard, Some(mib));
+    assert_eq!((capped(6_144), capped(6_800)), (6_144 << 20, 6_611 << 20));
 }
 
 /// Spec 03 case 8.25, the action log's part: it keeps the newest 96

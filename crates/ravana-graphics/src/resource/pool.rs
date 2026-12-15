@@ -63,12 +63,17 @@
 //! blocks and none is leaving, one block half full or less is chosen to
 //! leave a sweep on the same terms. So the free space textures leave
 //! behind as the game drops them is given back to the card rather than
-//! standing in blocks some pieces still hold. The meter's longer line tells
-//! the blocks and what lies in them. With `RAVANA_HEAPS_UNLOCKED`, on unless
-//! 0, the blocks a pool lets go are dropped on the releasing thread once its
-//! lock is let go, and a block a texture needs is made with the lock let
-//! go, so no texture taking or giving back a piece waits on the pool for
-//! the driver to make or free a block.
+//! standing in blocks some pieces still hold. While the caches on the card
+//! give way (`crate::memory::way`, the texture detail `larp mode`), past the
+//! spares' line the card's pools keep no empty block and the keeper makes
+//! none ahead that would take the card's use past it, and the emptiest
+//! blocks leave from the blocks' line, under the target, on the same terms,
+//! what left counted. The meter's longer line tells the blocks and what
+//! lies in them. With `RAVANA_HEAPS_UNLOCKED`, on unless 0, the blocks a
+//! pool lets go are dropped on the releasing thread once its lock is let
+//! go, and a block a texture needs is made with the lock let go, so no
+//! texture taking or giving back a piece waits on the pool for the driver
+//! to make or free a block.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
@@ -90,6 +95,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 use super::room::now_ms;
 use crate::host::Host;
+use crate::memory::way::{self, Cache};
 use crate::residency;
 
 /// Whether copies are cut from blocks: `RAVANA_TEXTURE_POOL`, on unless 0.
@@ -247,10 +253,11 @@ fn short_of_blocks(pool: &'static Mutex<Pool>) -> bool {
 /// Makes each pool of the card's memory, the one of textures placed on
 /// 4 KiB among them, a block ahead on `host` when it holds a block already,
 /// has less than a block's bytes free, the sweep keeps an empty block, and
-/// one more block stays under the card's line: the memory keeper's turn
-/// (`crate::memory::keeper`). The blocks made. A block a texture made for
-/// itself meanwhile may leave one empty block more than the sweep keeps,
-/// which it lets go.
+/// one more block stays under the card's line, and under the spares' line
+/// while the caches give way (`crate::memory::way`): the memory keeper's
+/// turn (`crate::memory::keeper`). The blocks made. A block a texture made
+/// for itself meanwhile may leave one empty block more than the sweep
+/// keeps, which it lets go.
 pub fn keep_room(host: &Host) -> u64 {
     if !POOL.on() || SPARES.load(Ordering::Relaxed) == 0 {
         return 0;
@@ -261,7 +268,8 @@ pub fn keep_room(host: &Host) -> u64 {
             continue;
         }
         let size = lock(pool).block_size();
-        if !block_fits(budget(), super::room::accounts()[0], size) {
+        if !block_fits(budget(), super::room::accounts()[0], size) || way::near(Cache::Spares, size)
+        {
             continue;
         }
         let Some(heap) = make_block(host, size, false) else {
@@ -1013,8 +1021,8 @@ impl<H: Clone> Pool<H> {
     /// finished what they waited for, and lets go of the empty blocks past
     /// `kept` when one became empty or on a `sweep`, every empty block
     /// chosen to leave among them, counted, their memory kept to drop once
-    /// the lock is let go ([`unlock`]).
-    fn reclaim(&mut self, now: u64, kept: usize, sweep: bool) {
+    /// the lock is let go ([`unlock`]): the empty blocks let go past `kept`.
+    fn reclaim(&mut self, now: u64, kept: usize, sweep: bool) -> usize {
         let size = self.block_size();
         let finished = crate::host::made().map_or(0, Host::finished);
         let mut emptied = false;
@@ -1029,7 +1037,7 @@ impl<H: Clone> Pool<H> {
             }
         }
         if !(emptied || sweep) {
-            return;
+            return 0;
         }
         let mut empty = 0;
         let mut left = 0_u64;
@@ -1061,6 +1069,7 @@ impl<H: Clone> Pool<H> {
                 size >> 20
             ));
         }
+        empty.saturating_sub(kept)
     }
 
     /// Each live block's place and the bytes the pieces textures hold in
@@ -1675,17 +1684,23 @@ pub fn texture_pc(
 /// Sets the empty blocks each pool keeps from the card's `use` and
 /// `budget`, when read, and whether the PC is `short` of memory, and frees
 /// the rested pieces and lets go of the empty blocks past those kept, as a
-/// sweep does once a second, noting what lies free in the card's blocks; a
-/// pool another thread holds is left for the next.
+/// sweep does once a second, noting what lies free in the card's blocks,
+/// and counting the card's blocks let go while its spares give way
+/// (`crate::memory::way`); a pool another thread holds is left for the
+/// next.
 pub fn sweep(card: Option<(u64, u64)>, short: bool) -> Vec<Spot> {
     let (kept, pc_kept) = kept_for(card, short, super::room::critical(), PACK.on());
     SPARES.store(kept, Ordering::Relaxed);
     PC_SPARES.store(pc_kept, Ordering::Relaxed);
+    let giving = card.is_some_and(|(used, budget)| way::gives_way(Cache::Spares, used, budget));
     let now = now_ms();
     let unlocked = super::release::unlocked();
     for (pool, free) in [(&CARD, &CARD_FREE), (&SMALL_POOL, &SMALL_FREE)] {
         if let Ok(mut pool) = pool.try_lock() {
-            pool.reclaim(now, kept, true);
+            let gone = u64::try_from(pool.reclaim(now, kept, true)).unwrap_or(u64::MAX);
+            if giving {
+                way::gave(Cache::Spares, gone, gone.saturating_mul(pool.block_size()));
+            }
             let (_, lying, _, resting) = pool.figures();
             free.store(lying + resting, Ordering::Relaxed);
             unlock(pool, unlocked);
@@ -1767,24 +1782,19 @@ pub fn spot_of(texture: &ID3D12Resource) -> Option<Spot> {
     piece_of(texture).map(|(pool, piece)| (pool, piece.block))
 }
 
-/// The use the card's blocks keep it under on a card of `budget` bytes,
-/// and the room they keep free for the next textures while over it: the
-/// kept textures' target, no higher than the line copies are kept under,
-/// and their reserve.
-fn aims(budget: u64) -> (u64, u64) {
-    let figures = super::tokens::Figures {
-        budget,
-        line: super::room::card_line(budget),
-        ..super::tokens::Figures::default()
-    };
-    (figures.target(), figures.reserve())
+/// Whether a card using `used` bytes of `budget` stands past the kept
+/// textures' target ([`way::aims`]), where the card's blocks keep no empty
+/// one, its kept heaps of buffers one each, and its emptiest blocks leave.
+pub fn over(used: u64, budget: u64) -> bool {
+    budget > 0 && used > way::aims(budget).0
 }
 
-/// Whether a card using `used` bytes of `budget` stands past the kept
-/// textures' target, where the card's blocks keep no empty one, its kept
-/// heaps of buffers one each, and its emptiest blocks leave.
-pub fn over(used: u64, budget: u64) -> bool {
-    budget > 0 && used > aims(budget).0
+/// The use past which the emptiest blocks leave a card of `budget` bytes:
+/// the kept textures' target, or the blocks' line under it while the caches
+/// give way (`crate::memory::way`).
+pub fn leave_line(budget: u64) -> u64 {
+    let target = way::aims(budget).0;
+    way::line_on(Cache::Blocks, budget).map_or(target, |line| line.min(target))
 }
 
 /// Of `candidates`, the blocks to leave, the emptiest first: each taken
@@ -1884,15 +1894,17 @@ impl Pool {
 }
 
 /// Chooses, while the card's use `card`, its bytes used and budget, stands
-/// past the kept textures' target, the card's blocks to leave at `now`,
-/// [`to_leave`] choosing them, [`leave_each`] a sweep and eight leaving at
-/// once at most, and under the target with `RAVANA_POOL_TIDY` one a sweep
-/// while more than [`TIDY_ROOM`] lie free in them and none is leaving
-/// ([`leave_most`]):
-/// no piece is cut from them from then on, the textures in them move to
-/// the other blocks, and each goes once whole; one not whole in 20 seconds
-/// stays, counted. Every block leaving now, for the textures in them to
-/// move.
+/// past the line blocks leave from ([`leave_line`]), the kept textures'
+/// target or the blocks' line under it while the caches give way, the
+/// card's blocks to leave at `now`, [`to_leave`] choosing them,
+/// [`leave_each`] a sweep and eight leaving at once at most, and under that
+/// line with `RAVANA_POOL_TIDY` one a sweep while more than [`TIDY_ROOM`]
+/// lie free in them and none is leaving ([`leave_most`]): no piece is cut
+/// from them from then on, the textures in them move to the other blocks,
+/// and each goes once whole; one not whole in 20 seconds stays, counted.
+/// Those chosen past the blocks' line and under the target are counted as
+/// the blocks giving way, with the bytes lying free in them. Every block
+/// leaving now, for the textures in them to move.
 fn leave(card: Option<(u64, u64)>, now: u64) -> Vec<Spot> {
     let pools = [&CARD, &SMALL_POOL];
     let stayed: u64 = pools.iter().map(|pool| lock(pool).expire(now)).sum();
@@ -1902,7 +1914,7 @@ fn leave(card: Option<(u64, u64)>, now: u64) -> Vec<Spot> {
     }
     let leaving: usize = pools.iter().map(|pool| lock(pool).leaving().len()).sum();
     let known = card.filter(|_| POOL_LEAVE.on());
-    let past = known.filter(|&(used, budget)| over(used, budget));
+    let past = known.filter(|&(used, budget)| budget > 0 && used > leave_line(budget));
     let tidy = POOL_TIDY.on();
     if let Some((used, budget)) = known
         && leaving < LEAVING_MOST
@@ -1915,19 +1927,30 @@ fn leave(card: Option<(u64, u64)>, now: u64) -> Vec<Spot> {
             candidates.extend(found);
             free[index] = lying;
         }
-        let (target, reserve) = aims(budget);
+        let (target, reserve) = way::aims(budget);
+        let line = leave_line(budget);
         let most = leave_most(
-            past.map(|_| used.saturating_sub(target)),
+            past.map(|_| used.saturating_sub(line)),
             free.iter().sum(),
             leaving,
             tidy,
         );
+        let lying: HashMap<Spot, u64> = candidates
+            .iter()
+            .map(|&(spot, _, lying)| (spot, lying))
+            .collect();
         let chosen = to_leave(candidates, free, reserve, most);
         for &(index, at) in &chosen {
             lock(pools[index]).mark(at, now);
         }
+        let giving = past.is_some() && used <= target;
+        if giving {
+            let count = u64::try_from(chosen.len()).unwrap_or(u64::MAX);
+            let bytes = chosen.iter().filter_map(|spot| lying.get(spot)).sum();
+            way::gave(Cache::Blocks, count, bytes);
+        }
         if !chosen.is_empty() {
-            tracing::info!(target: "d3d12", chosen = chosen.len(), leaving = leaving + chosen.len(), used_mib = used >> 20, target_mib = target >> 20, free_mib = free[0] >> 20, small_free_mib = free[1] >> 20, reserve_mib = reserve >> 20, under_target = past.is_none(), "blocks of textures chosen to leave the card, their textures moved to the other blocks");
+            tracing::info!(target: "d3d12", chosen = chosen.len(), leaving = leaving + chosen.len(), used_mib = used >> 20, target_mib = target >> 20, line_mib = line >> 20, free_mib = free[0] >> 20, small_free_mib = free[1] >> 20, reserve_mib = reserve >> 20, under_target = used <= target, giving_way = giving, "blocks of textures chosen to leave the card, their textures moved to the other blocks");
         }
     }
     pools
@@ -2062,16 +2085,23 @@ pub fn held_by(
 /// and budget when read, whether the PC is `short` of memory, whether its
 /// commit is `critical` and whether the card's blocks are packed: the
 /// card 64 while it uses under 85 % of its budget, else 2, or packed one,
-/// none while its use stands past the kept textures' target; the PC as
-/// many as the card's unpacked up to 8, 1 while short and none while
-/// critical.
-fn kept_for(card: Option<(u64, u64)>, short: bool, critical: bool, pack: bool) -> (usize, usize) {
+/// none while its use stands past the kept textures' target, and none
+/// past the spares' line while the caches give way (`crate::memory::way`);
+/// the PC as many as the card's unpacked up to 8, 1 while short and none
+/// while critical.
+pub(crate) fn kept_for(
+    card: Option<(u64, u64)>,
+    short: bool,
+    critical: bool,
+    pack: bool,
+) -> (usize, usize) {
     let spare = match card {
         Some((used, budget)) if u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     };
     let kept = match card {
         Some((used, budget)) if pack && over(used, budget) => 0,
+        Some((used, budget)) if way::gives_way(Cache::Spares, used, budget) => 0,
         _ if pack => PACKED_KEPT,
         _ => spare,
     };

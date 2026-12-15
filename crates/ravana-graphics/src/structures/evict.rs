@@ -9,17 +9,20 @@
 //! [`IDLE_FRAMES`] or more go, the oldest mark first, until what their
 //! ranges and copies take covers the excess: the memory host structures'
 //! ranges and copies take past [`AIM`] of their quarter of the target, or
-//! the card's use past its budget, whichever is more. Their memory goes
-//! once the top levels built while they stood, which hold it, are built
-//! again and the lists that used them are reset, and the room it leaves
-//! serves the next builds (`RAVANA_RT_FREE_ROOM`). Each is remembered with
-//! the job that built it last at its address; once the card's sample of
-//! what instances named and found nothing at names one, the frame's budget
-//! builds it again first (`budget`), a rehydrate restored from the cache
-//! where it holds it, and a copy whose source was let go builds that
-//! source first. One whose memory the title gives back or releases, or at
-//! whose address a bottom level is put, is forgotten; past [`KEPT`] the
-//! oldest are.
+//! the card's use past its budget, whichever is more. While the caches on
+//! the card give way (`crate::memory::way`, the texture detail `larp
+//! mode`), they go from the structures' line on, a quarter of the reserve
+//! under the kept textures' target, until the use is back under it, what
+//! went counted as given way. Their memory goes once the top levels built
+//! while they stood, which hold it, are built again and the lists that used
+//! them are reset, and the room it leaves serves the next builds
+//! (`RAVANA_RT_FREE_ROOM`). Each is remembered with the job that built it
+//! last at its address; once the card's sample of what instances named and
+//! found nothing at names one, the frame's budget builds it again first
+//! (`budget`), a rehydrate restored from the cache where it holds it, and a
+//! copy whose source was let go builds that source first. One whose memory
+//! the title gives back or releases, or at whose address a bottom level is
+//! put, is forgotten; past [`KEPT`] the oldest are.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +33,7 @@ use ravana_core::switches::{Flag, Rule};
 use super::book::BOOK;
 use super::budget::Held;
 use super::{Rebuild, instances, positions, slabs, stamps};
+use crate::memory::way::{self, Cache};
 
 /// Whether bottom levels no top level named lately go while host
 /// structures press on the card: `RAVANA_RT_EVICT_UNNAMED`, on unless 0.
@@ -103,10 +107,14 @@ static EVICTED: Mutex<Evicted> = Mutex::new(Evicted {
 });
 
 /// Lets go of the bottom levels unnamed lately that what the card's use
-/// asks now calls for ([`asked`]).
+/// asks now calls for ([`asked`]), counted as given way while the caches
+/// on the card give way past the structures' line.
 pub(super) fn run() {
     if let Some((bytes, idle)) = asked().filter(|&(bytes, _)| bytes > 0) {
-        let_go(bytes, idle);
+        let (count, freed) = let_go(bytes, idle);
+        if way::now(Cache::Structures) {
+            way::gave(Cache::Structures, count, freed);
+        }
     }
 }
 
@@ -145,30 +153,58 @@ const fn tested() -> Option<(u64, u32)> {
     None
 }
 
-/// The bytes of bottom levels to let go now: with the card's use past its
-/// target, what host structures' ranges and copies take past [`AIM`] of
-/// their quarter of it, or the card's use past its budget, whichever is
-/// more; none otherwise, or with no budget known.
+/// The bytes of bottom levels to let go now, as [`excess_at`] says of the
+/// card's use as the room's account knows it, its target and budget as the
+/// room's last sweep read them, what host structures' ranges and copies
+/// take, and the structures' line while the caches give way.
 fn excess() -> u64 {
-    let target = crate::resource::room::target();
     let [(in_use, _), _] = crate::resource::room::accounts();
-    if target == 0 || in_use <= target {
+    let budget = crate::resource::room::budget();
+    let taken = slabs::taken().saturating_add(positions::figures().1);
+    let line = way::line_on(Cache::Structures, budget);
+    excess_at(
+        in_use,
+        (crate::resource::room::target(), budget),
+        taken,
+        line,
+    )
+}
+
+/// The bytes of bottom levels to let go with the card using `in_use`
+/// bytes, its target and budget `target` and `budget`, host structures'
+/// ranges and copies taking `taken`, and the caches giving way past `line`
+/// when they do: with the use past the target, what those ranges and
+/// copies take past [`AIM`] of their quarter of it, or the use past the
+/// budget; with the use past the line, the use past it; whichever is more,
+/// and none otherwise or with no target known.
+pub(crate) fn excess_at(
+    in_use: u64,
+    (target, budget): (u64, u64),
+    taken: u64,
+    line: Option<u64>,
+) -> u64 {
+    if target == 0 {
         return 0;
     }
-    let taken = slabs::taken().saturating_add(positions::figures().1);
+    let past_line = line.map_or(0, |line| in_use.saturating_sub(line));
+    if in_use <= target {
+        return past_line;
+    }
     let (share, of) = AIM;
     let aim = target / 4 / of * share;
     taken
         .saturating_sub(aim)
-        .max(in_use.saturating_sub(crate::resource::room::budget()))
+        .max(in_use.saturating_sub(budget))
+        .max(past_line)
 }
 
 /// Lets go of the bottom levels in the book that no top level named for
 /// `idle` frames or more, those with a job to build them again, the least
 /// lately named first, until what their ranges and copies take passes
 /// `bytes`: each taken out of the book, as the title's memory still holds
-/// it, remembered and counted.
-fn let_go(bytes: u64, idle: u32) {
+/// it, remembered and counted. The bottom levels let go and the bytes
+/// their ranges and copies took.
+fn let_go(bytes: u64, idle: u32) -> (u64, u64) {
     let now = stamps::mark_now();
     let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut unnamed: Vec<(u32, u64)> = book
@@ -195,9 +231,11 @@ fn let_go(bytes: u64, idle: u32) {
         gone.extend(structure.rebuild.map(|rebuild| (at, rebuild, born)));
     }
     drop(book);
-    COUNTS[LET_GO].fetch_add(u64::try_from(gone.len()).unwrap_or(0), Ordering::Relaxed);
+    let count = u64::try_from(gone.len()).unwrap_or(0);
+    COUNTS[LET_GO].fetch_add(count, Ordering::Relaxed);
     COUNTS[LET_GO_BYTES].fetch_add(freed, Ordering::Relaxed);
     remember(gone);
+    (count, freed)
 }
 
 /// Remembers the bottom levels `gone`, each by title address with what
