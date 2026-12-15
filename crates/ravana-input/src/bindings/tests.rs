@@ -261,6 +261,13 @@ fn inheritance() {
         Some(Output::HoldOnly(Control::RightShoulder))
     );
     assert_eq!(table.output(Layer::Aiming, key("LAlt")), None);
+    for shoulder in ["X", "Left"] {
+        assert_eq!(
+            table.output(Layer::Aiming, key(shoulder)),
+            Some(Output::Button(Control::Left)),
+            "{shoulder} switches the shoulder while aiming"
+        );
+    }
     assert_eq!(
         table.output(Layer::Melee, key("Space")),
         Some(Output::Button(Control::X))

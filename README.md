@@ -513,7 +513,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 | Fire · landing gear | Left mouse or <kbd>Space</kbd> · <kbd>G</kbd> | Move | Arrow keys or <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> |
 |  |  | Scroll | The wheel (sideways with <kbd>Shift</kbd>) · <kbd>I</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> |
 
-- While you aim (right mouse held or latched, or the aim trigger pulled halfway), <kbd>G</kbd> throws at once and the mouse wheel zooms a scope.
+- While you aim (right mouse held or latched, or the aim trigger pulled halfway), <kbd>G</kbd> throws at once, the mouse wheel zooms a scope and <kbd>X</kbd> switches the shoulder.
 - A key held holds its button for as long as you hold it, as the controller's does, so a prompt that asks you to hold a key works with the key it shows, such as <kbd>Q</kbd> to scan a vehicle with the phone camera. `RAVANA_TAP_KEYS_HOLD=0` makes a key that only taps a button tap it however long it is held, as before.
 - <kbd>U</kbd> and <kbd>O</kbd> pull the left and right triggers halfway while held, for the game's trigger puzzles and a gentle throttle. While one is held, <kbd>7</kbd> and <kbd>8</kbd> ease the left trigger off and on, and <kbd>9</kbd> and <kbd>0</kbd> the right; each press starts again at half. Their actions are `squeeze_lt`, `squeeze_rt`, `squeeze_lt_less`, `squeeze_lt_more`, `squeeze_rt_less` and `squeeze_rt_more`.
 - When a puzzle reads both triggers at once, as a drill does, the mouse buttons raise each trigger gradually while held and lower it once let go, so you can hold it partway.
