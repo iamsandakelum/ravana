@@ -3,9 +3,11 @@
 //! are expected to take, stays above 4 GB, so cold compiles running
 //! together do not run commit out while the title holds most of it, and
 //! while its free physical memory stays at or above
-//! `RAVANA_COMPILE_RAM_FLOOR_MB`, 1,536 MiB unless set, under which
-//! makings run one at a time, as each cold compile takes the driver's
-//! memory while the PC pages. A making that does not fit waits for room,
+//! `RAVANA_COMPILE_RAM_FLOOR_MB`, under which makings run one at a time,
+//! as each cold compile takes the driver's memory while the PC pages: the
+//! tier's floor unless set, 1,536 MiB on a PC with 16 GiB of memory or
+//! less and none on a larger one, where free memory runs low while many
+//! compiles run and paging costs no more than waiting would. A making that does not fit waits for room,
 //! never refused, and one making always runs. What a making takes is
 //! learnt from the most private bytes the process held over it, as a
 //! thread looking every 10 ms sees them, starting from a guess of 1 GB;
@@ -22,12 +24,8 @@ use ravana_core::switches::Number;
 pub const FLOOR: u64 = 4 << 30;
 
 /// The free physical memory under which makings run one at a time, in
-/// MiB: `RAVANA_COMPILE_RAM_FLOOR_MB`, [`RAM_FLOOR_MIB`] unless set.
+/// MiB: `RAVANA_COMPILE_RAM_FLOOR_MB`, the memory tier's floor unless set.
 static RAM_FLOOR_MB: Number = Number::new("RAVANA_COMPILE_RAM_FLOOR_MB");
-
-/// The free physical memory under which makings run one at a time unless
-/// set, in MiB.
-const RAM_FLOOR_MIB: u64 = 1536;
 
 /// What the PC has free for makings, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,7 +243,7 @@ static GATE: LazyLock<Gate> = LazyLock::new(|| {
             physical: RAM_FLOOR_MB
                 .get()
                 .and_then(|mib| u64::try_from(mib).ok())
-                .unwrap_or(RAM_FLOOR_MIB)
+                .unwrap_or_else(|| ravana_sys::memory::tiered().compile_ram_floor_mib)
                 << 20,
         },
         FIRST_GUESS,

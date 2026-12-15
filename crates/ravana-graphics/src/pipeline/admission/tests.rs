@@ -73,6 +73,29 @@ fn low_ram_runs_one() {
     drop((one, two));
 }
 
+/// Only a PC of 16 GiB or less builds one at a time when free physical
+/// memory runs low: with the floor of a larger PC's tier, many makings run
+/// at 1 GiB free, as a 32 GiB PC's do while it builds every pipeline.
+#[test]
+fn low_ram_runs_many_on_larger_pcs() {
+    use ravana_sys::memory::{Tier, Tiered};
+    for (tier, many) in [
+        (Tier::Large, true),
+        (Tier::Limited, true),
+        (Tier::Small, false),
+    ] {
+        let floors = Floors {
+            commit: 4 * GIB,
+            physical: Tiered::of(tier).compile_ram_floor_mib << 20,
+        };
+        let low = Room {
+            commit: 32 * GIB,
+            physical: GIB,
+        };
+        assert_eq!(fits(low, 8, 0, floors), many, "{tier:?}");
+    }
+}
+
 /// What a making is expected to take moves a quarter of the way towards
 /// each one measured, from the first guess down to what makings take.
 #[test]

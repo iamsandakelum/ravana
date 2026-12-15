@@ -198,6 +198,9 @@ pub struct Tiered {
     /// their maps' card chunks too, where they lie, not only in the
     /// processor ones.
     pub loaded_card_pages: bool,
+    /// The mebibytes of free physical memory under which pipelines are
+    /// built one at a time; none on a PC with room to page in.
+    pub compile_ram_floor_mib: u64,
 }
 
 impl Tiered {
@@ -225,6 +228,7 @@ impl Tiered {
                 pc_heaps: (128, 1),
                 upload_spare: (768, false),
                 loaded_card_pages: false,
+                compile_ram_floor_mib: 0,
             },
             Tier::Limited => Self {
                 workers: Share {
@@ -247,6 +251,7 @@ impl Tiered {
                 pc_heaps: (128, 1),
                 upload_spare: (768, false),
                 loaded_card_pages: false,
+                compile_ram_floor_mib: 0,
             },
             Tier::Small => Self {
                 workers: Share {
@@ -269,6 +274,7 @@ impl Tiered {
                 pc_heaps: (32, 0),
                 upload_spare: (128, true),
                 loaded_card_pages: true,
+                compile_ram_floor_mib: 1536,
             },
         }
     }
@@ -465,6 +471,7 @@ mod tests {
                     pc_heaps: (128, 1),
                     upload_spare: (768, false),
                     loaded_card_pages: false,
+                    compile_ram_floor_mib: 0,
                 },
             ),
             (
@@ -485,6 +492,7 @@ mod tests {
                     pc_heaps: (128, 1),
                     upload_spare: (768, false),
                     loaded_card_pages: false,
+                    compile_ram_floor_mib: 0,
                 },
             ),
             (
@@ -505,6 +513,7 @@ mod tests {
                     pc_heaps: (32, 0),
                     upload_spare: (128, true),
                     loaded_card_pages: true,
+                    compile_ram_floor_mib: 1536,
                 },
             ),
         ];
