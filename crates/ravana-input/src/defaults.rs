@@ -20,7 +20,8 @@ pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
         Layer::Wheel => WHEEL,
         Layer::Phone => PHONE,
         Layer::Dialog => DIALOG,
-        Layer::Menu => MENU,
+        Layer::Menu if crate::hover::wanted() => MENU,
+        Layer::Menu => MENU_KEYS_TABS,
         Layer::Map => MAP,
         _ => &[],
     }
@@ -213,8 +214,38 @@ const DIALOG: &[(&str, &[&str])] = &[
 ];
 
 /// Menus and the front end. I, K, J and L hold the right stick, which
-/// scrolls and turns previews, where the wheel only nudges it.
+/// scrolls and turns previews, where the wheel only nudges it; the side
+/// buttons switch tabs, as the pointer works the menus.
 const MENU: &[(&str, &[&str])] = &[
+    ("accept", &["Enter", "Mouse1"]),
+    ("back", &["Esc", "Backspace", "Mouse2"]),
+    ("option", &["Space"]),
+    ("extra", &["Tab"]),
+    ("tab_left", &["Q", "Mouse4"]),
+    ("tab_right", &["E", "Mouse5"]),
+    ("page_left", &["PageDown"]),
+    ("page_right", &["PageUp"]),
+    ("press_left_stick", &["LShift"]),
+    ("press_right_stick", &["LCtrl"]),
+    ("pause", &["P"]),
+    ("select", &["CapsLock"]),
+    ("up", &["Up"]),
+    ("down", &["Down"]),
+    ("left", &["Left"]),
+    ("right", &["Right"]),
+    ("move_forward", &["W"]),
+    ("move_back", &["S"]),
+    ("move_left", &["A"]),
+    ("move_right", &["D"]),
+    ("scroll_up", &["WheelUp", "I"]),
+    ("scroll_down", &["WheelDown", "K"]),
+    ("scroll_left", &["WheelLeft", "J"]),
+    ("scroll_right", &["WheelRight", "L"]),
+];
+
+/// Menus with `RAVANA_MENU_HOVER=0`: as [`MENU`], tabs switched with Q and
+/// E alone.
+const MENU_KEYS_TABS: &[(&str, &[&str])] = &[
     ("accept", &["Enter", "Mouse1"]),
     ("back", &["Esc", "Backspace", "Mouse2"]),
     ("option", &["Space"]),

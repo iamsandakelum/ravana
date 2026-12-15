@@ -476,11 +476,11 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 
 - Keys follow the situation: on foot, driving, flying or in menus. Each maps to one of the game's own actions, so taps and holds behave like the controller buttons.
 - On-screen prompts show your keys in the game's icon style. They switch to controller buttons as soon as you use a controller, and to PlayStation buttons when that controller is a DualSense or DualShock 4. `RAVANA_PLAYSTATION_PROMPTS=0` keeps the Xbox buttons.
-- The mouse turns the camera one to one: no stick acceleration and no top speed, slowed when you zoom in as the stick is. In a vehicle the camera stays where you put it. In menus and on the wheels the mouse scrolls and turns previews, and while no camera asks for a turn, as in cutscenes, it pushes the right stick. When the game holds the camera still on foot, as for a safe's dial or a lock, the mouse points the right stick instead. `RAVANA_MOUSE_CAMERA=0` has it push the right stick for the camera too.
+- The mouse turns the camera one to one: no stick acceleration and no top speed, slowed when you zoom in as the stick is. In a vehicle the camera stays where you put it. On the wheels the mouse points at a slot, and while no camera asks for a turn, as in cutscenes, it pushes the right stick. When the game holds the camera still on foot, as for a safe's dial or a lock, the mouse points the right stick instead. `RAVANA_MOUSE_CAMERA=0` has it push the right stick for the camera too.
 - Hold <kbd>Mouse4</kbd> or <kbd>Right Alt</kbd> on foot and the mouse points the right stick, as on the wheels, for a dial, a lock or a reel Ravana does not catch on its own. Let go and it turns the camera again.
 - With empty hands on foot, a left click punches. Set `unarmed_click = "attack"` under `[controls.mouse]` to keep it to attacking.
 - The mouse can fly in the pilot's seat and steer at the wheel instead of turning the camera. Set `flight = "stick"` or `steering = "stick"` under `[controls.mouse]`. While it flies or steers, hold <kbd>Mouse4</kbd> or <kbd>Right Alt</kbd> to look around.
-- In menus, <kbd>Enter</kbd> or a left click accepts, <kbd>Esc</kbd>, <kbd>Backspace</kbd> or a right click goes back, and the wheel scrolls. Menus have no hover pointer yet.
+- In menus the Windows pointer shows, and the item under it is selected as you move it. <kbd>Enter</kbd> or a left click accepts, <kbd>Esc</kbd>, <kbd>Backspace</kbd> or a right click goes back, the wheel scrolls and the side buttons switch tabs. `RAVANA_MENU_HOVER=0` keeps the pointer hidden there.
 - When the game asks for text, such as a name, a box shows over the picture. Type it and press <kbd>Enter</kbd>, or <kbd>Esc</kbd> to back out. `RAVANA_TEXT_ENTRY=0` takes the game's suggestion instead.
 - On the full map the map's own cursor follows the mouse, and the Windows pointer is hidden. A left click selects what is under the cursor, a left or middle drag pans the map, and the wheel zooms around the pointer. A right click or <kbd>M</kbd> goes back and closes the map, and the side buttons switch tabs. `RAVANA_MAP_MOUSE=0` turns this off.
 - Keys count only while the game window has focus. Ravana never keeps or logs what you type elsewhere.
@@ -509,7 +509,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 |---|---|---|---|
 | Throttle up · down | <kbd>W</kbd> · <kbd>S</kbd> | Accept · back | <kbd>Enter</kbd> or left click · <kbd>Esc</kbd>, <kbd>Backspace</kbd> or right click |
 | Pitch down · up | <kbd>Shift</kbd> · <kbd>Ctrl</kbd> (or <kbd>Num8</kbd> · <kbd>Num5</kbd>, <kbd>I</kbd> · <kbd>K</kbd>) | Options | <kbd>Space</kbd> · <kbd>Tab</kbd> |
-| Roll · turn left and right | <kbd>A</kbd> <kbd>D</kbd> (or <kbd>Num4</kbd> <kbd>Num6</kbd>, <kbd>J</kbd> <kbd>L</kbd>) · <kbd>Q</kbd> <kbd>E</kbd> | Tabs · pages | <kbd>Q</kbd> <kbd>E</kbd> · <kbd>Page Down</kbd> <kbd>Page Up</kbd> |
+| Roll · turn left and right | <kbd>A</kbd> <kbd>D</kbd> (or <kbd>Num4</kbd> <kbd>Num6</kbd>, <kbd>J</kbd> <kbd>L</kbd>) · <kbd>Q</kbd> <kbd>E</kbd> | Tabs · pages | <kbd>Q</kbd> <kbd>E</kbd> or the side buttons · <kbd>Page Down</kbd> <kbd>Page Up</kbd> |
 | Fire · landing gear | Left mouse or <kbd>Space</kbd> · <kbd>G</kbd> | Move | Arrow keys or <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> |
 |  |  | Scroll | The wheel (sideways with <kbd>Shift</kbd>) · <kbd>I</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> |
 
@@ -523,7 +523,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 
 ### Mouse
 
-The pointer is hidden and kept inside the game window. Ravana releases it when the window loses focus, moves, resizes, minimises or stops responding, and on pause screens it does not recognise. <kbd>F9</kbd> releases and recaptures it. A click in the window also recaptures it, without reaching the game.
+The pointer is hidden and kept inside the game window, and shows in the game's menus. Ravana releases it when the window loses focus, moves, resizes, minimises or stops responding, and on pause screens it does not recognise. <kbd>F9</kbd> releases and recaptures it. A click in the window also recaptures it, without reaching the game.
 
 Each mouse count turns the camera `sensitivity` × 0.022 degrees. At the default of 4, a full turn is 4,091 counts, about 13 cm at 800 dpi. On a game build Ravana does not recognise, the mouse moves the right stick instead.
 

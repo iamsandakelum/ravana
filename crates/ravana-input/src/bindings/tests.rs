@@ -583,6 +583,27 @@ fn the_map_takes_m_and_the_mouse_buttons() {
     }
 }
 
+/// In menus a left click accepts, a right click goes back and the side
+/// buttons switch tabs, as the shoulders do.
+#[test]
+fn menus_take_the_mouse_buttons() {
+    let table = built("");
+    for (name, control) in [
+        ("Mouse1", Control::A),
+        ("Mouse2", Control::B),
+        ("Mouse4", Control::LeftShoulder),
+        ("Mouse5", Control::RightShoulder),
+    ] {
+        assert_eq!(
+            table
+                .output(Layer::Menu, key(name))
+                .and_then(Output::control),
+            Some(control),
+            "{name}"
+        );
+    }
+}
+
 /// In menus I, K, J and L hold the right stick up, down, left and right,
 /// and on the full map I and K do, beside Home and End.
 #[test]
