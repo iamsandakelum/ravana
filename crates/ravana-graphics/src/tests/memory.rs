@@ -2463,18 +2463,20 @@ fn groups_that_cannot_go_wait_in_their_lists() {
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
 
-/// On the card, with flights at stage 2 for this thread and copies at
-/// their place taken in order: a list copying at its place out of bytes a
-/// flight still held on the card behind a fence writes, then filling a
-/// table slot from the copy's destination, has the fill read the copy's
-/// source on the card behind the flight, where the copy in its way refused
-/// the submission before, so the submission does not wait; the slot's
-/// buffer holds the flight's bytes beside the title's, and so does title
-/// memory at the destination once the line has landed.
+/// On the card, with flights at stage 2 for this thread, copies at their
+/// place taken in order and fills after writes of their own list left to
+/// the submission (`RAVANA_FILLS_AFTER_WRITES=0`): a list copying at its
+/// place out of bytes a flight still held on the card behind a fence
+/// writes, then filling a table slot from the copy's destination, has the
+/// fill read the copy's source on the card behind the flight, where the
+/// copy in its way refused the submission before, so the submission does
+/// not wait; the slot's buffer holds the flight's bytes beside the
+/// title's, and so does title memory at the destination once the line has
+/// landed.
 #[test]
 fn fills_behind_copies_in_lists_read_their_sources() {
     use crate::list::host::HostList;
-    use crate::list::{card_steps, flights, placed};
+    use crate::list::{card_steps, fills_after, flights, placed};
     use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
     let _turn = super::host::CARD
         .lock()
@@ -2503,6 +2505,7 @@ fn fills_behind_copies_in_lists_read_their_sources() {
         flights::force_stage(2);
         card_steps::force(Some(2));
         card_steps::force_ordered(Some(true));
+        fills_after::force(Some(false));
         copy.refresh(base, length);
         let (slots, slot) = one_slot(host);
         let blocker: ID3D12Fence =
@@ -2532,6 +2535,7 @@ fn fills_behind_copies_in_lists_read_their_sources() {
         let _ = watchdog.join();
         drop(unblock);
         flights::drain();
+        fills_after::force(None);
         card_steps::force_ordered(None);
         card_steps::force(None);
         flights::force(false);
@@ -2559,18 +2563,19 @@ fn fills_behind_copies_in_lists_read_their_sources() {
 }
 
 /// On the card, with flights at stage 2 for this thread, copies at their
-/// place taken in order and fills planned by the bytes their views read: a
-/// list copying 0x230 bytes at its place out of bytes a flight still held
-/// on the card behind a fence writes, then filling a table slot from the
-/// copy's destination through a constant view the PC makes 768 bytes long,
-/// has the fill read the copy's source on the card behind the flight, as
-/// the title's view reads only what the copy writes, so the submission
-/// does not wait; the slot's bytes the title's view reads hold the
-/// flight's beside the title's.
+/// place taken in order, fills planned by the bytes their views read and
+/// fills after writes of their own list left to the submission
+/// (`RAVANA_FILLS_AFTER_WRITES=0`): a list copying 0x230 bytes at its place
+/// out of bytes a flight still held on the card behind a fence writes,
+/// then filling a table slot from the copy's destination through a
+/// constant view the PC makes 768 bytes long, has the fill read the copy's
+/// source on the card behind the flight, as the title's view reads only
+/// what the copy writes, so the submission does not wait; the slot's bytes
+/// the title's view reads hold the flight's beside the title's.
 #[test]
 fn fills_rounded_up_behind_copies_read_their_sources() {
     use crate::list::host::HostList;
-    use crate::list::{card_steps, flights, placed};
+    use crate::list::{card_steps, fills_after, flights, placed};
     use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
     let _turn = super::host::CARD
         .lock()
@@ -2600,6 +2605,7 @@ fn fills_rounded_up_behind_copies_read_their_sources() {
         card_steps::force(Some(2));
         card_steps::force_ordered(Some(true));
         card_steps::force_true_size(Some(true));
+        fills_after::force(Some(false));
         copy.refresh(base, length);
         let (slots, slot) = one_slot(host);
         let blocker: ID3D12Fence =
@@ -2629,6 +2635,7 @@ fn fills_rounded_up_behind_copies_read_their_sources() {
         let _ = watchdog.join();
         drop(unblock);
         flights::drain();
+        fills_after::force(None);
         card_steps::force_true_size(None);
         card_steps::force_ordered(None);
         card_steps::force(None);

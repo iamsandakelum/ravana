@@ -1,12 +1,8 @@
-//! The ranges a list writes, joined, and the fills of a submission counted
-//! by whether a write of their bytes came before them in it.
+//! The ranges a list writes, joined, the fills of a submission counted by
+//! whether a write of their bytes came before them in it, and the first
+//! list of a submission whose fills read what an earlier list writes.
 
-use super::{COUNTS, Own, READERS, Spans, count, short_number};
-use std::sync::atomic::Ordering;
-use std::sync::{Mutex, PoisonError};
-
-/// Holds the counts for one test at a time, as they are shared.
-static TURN: Mutex<()> = Mutex::new(());
+use super::{Own, Spans, first_reader, found, short_number};
 
 /// Ranges that meet or touch are joined, and a range meets only what it
 /// overlaps.
@@ -53,8 +49,6 @@ fn own_fills_after_a_write_are_noted() {
 /// counted by their short hashes.
 #[test]
 fn fills_after_writes_are_counted_by_kind() {
-    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-    let before = COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed));
     let mut writer = Own::default();
     writer.written.add(0x5000, 0x5100);
     let mut reader = Own::default();
@@ -64,7 +58,7 @@ fn fills_after_writes_are_counted_by_kind() {
     reader.filled((0x5080, 0x40), 23, 0xEF);
     let mut late = Own::default();
     late.written.add(0x7000, 0x7100);
-    count([
+    let (kinds, readers) = found([
         (vec![(0x7000, 0x40, 11)], &writer),
         (
             vec![(0x9000, 0x40, 21), (0x9000, 0x40, 22), (0x5080, 0x40, 23)],
@@ -72,12 +66,40 @@ fn fills_after_writes_are_counted_by_kind() {
         ),
         (Vec::new(), &late),
     ]);
-    let after = COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed));
-    assert_eq!([after[0] - before[0], after[1] - before[1]], [1, 1]);
-    let readers = READERS.lock().unwrap_or_else(PoisonError::into_inner);
-    assert!(readers.get(&0xEF).is_some_and(|&fills| fills >= 1));
-    assert!(readers.get(&0xCD).is_some_and(|&fills| fills >= 1));
-    assert!(!readers.contains_key(&0xAB));
+    assert_eq!(kinds, [1, 1]);
+    assert!(readers.contains(&0xEF));
+    assert!(readers.contains(&0xCD));
+    assert!(!readers.contains(&0xAB));
+}
+
+/// The first list whose fills read bytes an earlier list writes is found:
+/// not the first list, whatever it reads, nor one reading only what itself
+/// or a later list writes, nor one reading next to an earlier write.
+#[test]
+fn the_first_reader_of_an_earlier_write_is_found() {
+    let list = |fills: &[(u64, u64)], written: &[(u64, u64)]| (fills.to_vec(), written.to_vec());
+    assert_eq!(
+        first_reader([
+            list(&[(0x100, 0x200)], &[(0x100, 0x200)]),
+            list(&[(0x300, 0x340)], &[(0x400, 0x500)]),
+            list(&[(0x200, 0x300), (0x500, 0x540)], &[]),
+            list(&[(0x480, 0x490)], &[(0x600, 0x700)]),
+            list(&[(0x6F0, 0x710)], &[]),
+        ]),
+        Some(3)
+    );
+    assert_eq!(
+        first_reader([list(&[], &[(0x100, 0x200)]), list(&[(0x150, 0x160)], &[])]),
+        Some(1)
+    );
+    assert_eq!(
+        first_reader([
+            list(&[(0x100, 0x200)], &[]),
+            list(&[(0x300, 0x400)], &[(0x100, 0x200)])
+        ]),
+        None
+    );
+    assert_eq!(first_reader(Vec::new()), None);
 }
 
 /// The short hash is the hash's first eight bytes, most significant first.
