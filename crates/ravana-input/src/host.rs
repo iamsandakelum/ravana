@@ -1176,12 +1176,14 @@ fn trigger_pairs() -> bool {
 
 /// Whether the keys follow the fist fight's layer while the game holds a
 /// fight that reads its melee attacks and not its attack, and reads a
-/// fight's own inputs, `RAVANA_FIGHT_KEYS`, on unless 0: the left button and
-/// R attack, Space dodges, the right button locks on and F grapples, where
-/// the trigger the left button pulls grapples and the attack is off.
+/// fight's own inputs, `RAVANA_FIGHT_KEYS`, off unless 1: the left button
+/// and R attack, Space dodges, the right button locks on and F grapples.
+/// Off by default, as the game turns its attack off outside fights too, as
+/// its partner screen does while its button is held, and reads a fight's
+/// own inputs in plain play.
 fn fight_keys() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RAVANA_FIGHT_KEYS").is_none_or(|value| value != "0"))
+    *ON.get_or_init(|| std::env::var_os("RAVANA_FIGHT_KEYS").is_some_and(|value| value == "1"))
 }
 
 /// Whether the left button presses the melee attack while the game has a

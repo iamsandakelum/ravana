@@ -788,6 +788,26 @@ fn starting_to_aim_lets_no_held_key_go() {
     assert_eq!(run.last.buttons & held, held);
 }
 
+/// A fist fight coming and going lets no held key go: the button a key
+/// holds on foot, as the one that holds the partner screen open, stays
+/// pressed while the fight's layer comes in and goes again.
+#[test]
+fn a_fight_coming_and_going_lets_no_held_key_go() {
+    for name in ["LAlt", "G"] {
+        let mut run = Run::new(ON_FOOT);
+        run.step(&[Event::Down(key(name))]);
+        run.wait(600_000);
+        let held = run.last.buttons;
+        assert_ne!(held, 0, "{name}");
+        run.switch(Stack::Base(Layer::Melee, None));
+        run.wait(200_000);
+        assert_eq!(run.last.buttons & held, held, "{name}");
+        run.switch(ON_FOOT);
+        run.wait(200_000);
+        assert_eq!(run.last.buttons & held, held, "{name}");
+    }
+}
+
 /// A wheel notch on foot holds the next or the previous weapon on the
 /// game's keyboard device a tenth of a second and presses nothing on the
 /// pad; aiming, the wheel zooms the scope instead.
