@@ -1,7 +1,11 @@
 //! The card's memory as Windows budgets it for the process: the local
 //! group, the card's own memory, whose budget `RAVANA_VRAM_BUDGET_MB` caps
 //! (at 2048 MiB at the least) when set, and the non-local group, system
-//! memory the card reaches. A local budget that moved by 256 MiB or more
+//! memory the card reaches. With the texture detail `larp mode` a card of
+//! 8 GB or less keeps [`SMALL_CARD_ROOM`] of the local budget free: Ravana
+//! plans for the budget less it, before the cap, so every line made of the
+//! budget comes that much lower; with any other texture detail it plans for
+//! the budget whole. A local budget that moved by 256 MiB or more
 //! since the last look is logged with both groups in full. Windows sets an
 //! event of Ravana's whenever the budget changes, so the room's sweep reads
 //! the new figures at once rather than at its next second.
@@ -17,6 +21,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ravana_core::graphics::TextureDetail;
 use ravana_core::switches::Number;
 use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Graphics::Dxgi::{
@@ -39,6 +44,70 @@ static CAP: Number = Number::new("RAVANA_VRAM_BUDGET_MB");
 
 /// The least a cap may be, in MiB.
 const LEAST_CAP_MIB: u64 = 2048;
+
+/// The most memory of its own, in whole gigabytes as cards are sold, of a
+/// card that keeps [`SMALL_CARD_ROOM`] free.
+const SMALL_CARD_MOST: u64 = 8;
+
+/// The room a card of 8 GB or less keeps free of the budget Windows gives
+/// it with the texture detail `larp mode`: 512 MiB, what other builds keep
+/// free on a card with a budget under 10 GiB for the upscaler's and frame
+/// generation's runtimes and the driver's own memory, which no pool names.
+pub const SMALL_CARD_ROOM: u64 = 512 << 20;
+
+/// The card's memory of its own, 0 where Windows does not say, and the
+/// texture detail, read at the first look at its memory for the run.
+static CARD: OnceLock<(u64, TextureDetail)> = OnceLock::new();
+
+/// The bytes a card with `own` bytes of memory of its own keeps free of
+/// the budget Windows gives it with the texture detail `detail`:
+/// [`SMALL_CARD_ROOM`] with `larp mode` on a card of 8 GB or less, counted
+/// in whole gigabytes as cards are sold; none on a larger card, on one of
+/// unknown memory, 0, and with any other texture detail.
+pub const fn kept_free(own: u64, detail: TextureDetail) -> u64 {
+    if matches!(detail, TextureDetail::ByCard)
+        && own > 0
+        && own.div_ceil(1 << 30) <= SMALL_CARD_MOST
+    {
+        SMALL_CARD_ROOM
+    } else {
+        0
+    }
+}
+
+/// The budget Ravana plans for on a card with `own` bytes of memory of its
+/// own, Windows giving it `budget`, with the texture detail `detail`: the
+/// budget less what the card keeps free ([`kept_free`]), then capped at
+/// `cap_mib` as [`capped`] caps it.
+pub fn planned(budget: u64, own: u64, detail: TextureDetail, cap_mib: Option<i64>) -> u64 {
+    capped(budget.saturating_sub(kept_free(own, detail)), cap_mib)
+}
+
+/// The memory of its own of the card on `adapter` and the texture detail,
+/// read at the first look at its memory, Windows giving it `budget` then:
+/// where the card keeps room free, its memory, the room, the budget, the
+/// one planned and the target and the copies' line made of it are told.
+fn card_on(adapter: &IDXGIAdapter3, budget: u64) -> (u64, TextureDetail) {
+    *CARD.get_or_init(|| {
+        let own = own_memory(adapter).unwrap_or(0);
+        let detail = crate::resource::detail::setting();
+        let kept = kept_free(own, detail);
+        if kept > 0 {
+            let planned = planned(budget, own, detail, CAP.get());
+            let target = crate::resource::room::target_of(planned);
+            let line = crate::resource::room::card_line(planned);
+            tracing::info!(target: "d3d12", %detail, own_mib = own >> 20, kept_free_mib = kept >> 20, budget_mib = budget >> 20, planned_mib = planned >> 20, target_mib = target >> 20, line_mib = line >> 20, "a card of 8 GB or less keeps more of its budget free for the texture detail, every line made of the budget lower (RAVANA_TEXTURE_DETAIL)");
+        }
+        (own, detail)
+    })
+}
+
+/// The bytes the card keeps free of the budget Windows gives it; none
+/// before the first look at its memory.
+pub fn kept_free_now() -> u64 {
+    CARD.get()
+        .map_or(0, |&(own, detail)| kept_free(own, detail))
+}
 
 /// How far the local budget moves before it is logged.
 const MOVED: u64 = 256 << 20;
@@ -140,10 +209,10 @@ fn shown(info: &DXGI_QUERY_VIDEO_MEMORY_INFO) -> String {
     )
 }
 
-/// The card's memory now, through `adapter`; both groups logged when the
-/// local budget moved by 256 MiB or more since the last look, with the
-/// frames begun so far. `None` when Windows does not give the local
-/// group.
+/// The card's memory now, through `adapter`, its budget the one Ravana
+/// plans for ([`planned`]); both groups logged when the local budget Windows
+/// gives moved by 256 MiB or more since the last look, with the frames begun
+/// so far. `None` when Windows does not give the local group.
 pub fn video_memory(adapter: &IDXGIAdapter3) -> Option<VideoMemory> {
     let local = group(adapter, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
     let shared = group(adapter, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL).unwrap_or_default();
@@ -152,8 +221,9 @@ pub fn video_memory(adapter: &IDXGIAdapter3) -> Option<VideoMemory> {
     if last.abs_diff(local.Budget) >= MOVED {
         tracing::info!(target: "d3d12", frames = crate::frames_begun(), from_mib = last >> 20, to_mib = local.Budget >> 20, used_before_mib = last_used >> 20, local = shown(&local), shared = shown(&shared), "the card's memory budget moved");
     }
+    let (own, detail) = card_on(adapter, local.Budget);
     Some(VideoMemory {
-        budget: capped(local.Budget, CAP.get()),
+        budget: planned(local.Budget, own, detail, CAP.get()),
         used: local.CurrentUsage,
         shared_budget: shared.Budget,
         shared_used: shared.CurrentUsage,

@@ -573,7 +573,12 @@ pub fn budget() -> u64 {
 /// under: its known budget less a sixteenth of it, at least 256 MiB; 0
 /// with no budget known.
 pub fn target() -> u64 {
-    let budget = BUDGET.load(Ordering::Relaxed);
+    target_of(BUDGET.load(Ordering::Relaxed))
+}
+
+/// The target of a card with a budget of `budget` bytes: the budget less a
+/// sixteenth of it, at least 256 MiB.
+pub fn target_of(budget: u64) -> u64 {
     budget.saturating_sub((budget / 16).max(MARGIN_LEAST))
 }
 
