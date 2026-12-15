@@ -188,6 +188,9 @@ struct Input {
     drill: (Micros, bool),
     /// When the game's live mappings were last read for its layout.
     layout_read: Micros,
+    /// When the game's parachute controls were last read, and whether it
+    /// then read them.
+    parachute: (Micros, bool),
     /// When the game's dive input was last read, and the one button it
     /// then read its dive on, while it did.
     dive: (Micros, Option<Control>),
@@ -264,6 +267,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         melee: (0, false),
         drill: (0, false),
         layout_read: 0,
+        parachute: (0, false),
         dive: (0, None),
         routes: Vec::new(),
         held: (false, 0),
@@ -627,10 +631,11 @@ impl Input {
             let signals = game.signals();
             let aiming = self.aiming;
             let fighting = self.melee.1 && fight_keys();
+            let parachuting = self.parachute.1;
             (
                 signals.map(|signals| {
                     let context = context::aimed(context::derive(&signals, false, false), aiming);
-                    context::fought(context, fighting)
+                    context::parachuting(context::fought(context, fighting), parachuting)
                 }),
                 signals,
             )
@@ -647,8 +652,10 @@ impl Input {
             self.melee.1 = false;
             self.drill.1 = false;
             self.dive.1 = None;
+            self.parachute.1 = false;
         } else {
             self.read_dive(now);
+            self.read_parachute(now);
             self.read_stick(now);
             self.read_melee(now);
             self.read_drill(now);
@@ -765,6 +772,28 @@ impl Input {
             .map(|((_, action), buttons)| (*action, buttons))
             .collect();
         follow::live(family, layout::fitting(situation, &seen));
+    }
+
+    /// Reads at `now`, at most every [`STICK_EVERY`], whether the game reads
+    /// its parachute's controls, its brakes, turns, pitch or smoke, while
+    /// `RAVANA_PARACHUTE_KEYS` is on and the game's build is known; a change
+    /// is logged.
+    fn read_parachute(&mut self, now: Micros) {
+        if !parachute_keys() || now.saturating_sub(self.parachute.0) < STICK_EVERY {
+            return;
+        }
+        self.parachute.0 = now;
+        let reads = crate::game_view()
+            .and_then(|game| game.live_of(&PARACHUTE))
+            .is_some_and(|live| live.contains(&true));
+        if reads != self.parachute.1 {
+            if reads {
+                tracing::info!(target: "input", "the game reads its parachute's controls; the keys follow the parachute (RAVANA_PARACHUTE_KEYS)");
+            } else {
+                tracing::info!(target: "input", "the game no longer reads its parachute's controls");
+            }
+            self.parachute.1 = reads;
+        }
     }
 
     /// Reads at `now`, at most every [`STICK_EVERY`], the one button the
@@ -1135,6 +1164,23 @@ fn unwired(slot: u32) -> bool {
 fn unarmed_click() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_UNARMED_CLICK").is_none_or(|value| value != "0"))
+}
+
+/// The hashes of the names of the game's parachute controls: its brakes,
+/// turns, pitch and smoke.
+const PARACHUTE: [u32; 5] = [
+    0x272B_D8BA,
+    0x948B_3EA7,
+    0x8EC9_20BF,
+    0xF052_6228,
+    0x2574_FAB0,
+];
+
+/// Whether the keys follow the parachute's layer while the game reads its
+/// parachute's controls, `RAVANA_PARACHUTE_KEYS`, on unless 0.
+fn parachute_keys() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_PARACHUTE_KEYS").is_none_or(|value| value != "0"))
 }
 
 /// The hash of the name of the game's dive input.

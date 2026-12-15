@@ -178,6 +178,20 @@ pub(crate) fn fought(context: Context, fighting: bool) -> Context {
     }
 }
 
+/// `context` with the game reading its parachute's controls,
+/// `parachuting`: on foot, aiming or not, the parachute's layer; elsewhere
+/// as it is.
+#[must_use]
+pub(crate) fn parachuting(context: Context, parachuting: bool) -> Context {
+    match context.stack {
+        Stack::Base(Layer::OnFoot | Layer::Aiming, overlay) if parachuting => Context {
+            stack: Stack::Base(Layer::Parachute, overlay),
+            ..context
+        },
+        _ => context,
+    }
+}
+
 /// Follows the context over time: settles base layers and the phone's
 /// screen, keeps the last context when the game cannot be read, and
 /// counts changes.
@@ -381,7 +395,7 @@ pub fn current() -> (Context, u32) {
 mod tests {
     use super::{
         Context, PHONE_TOLD, Phone, Seat, Signals, Tracker, Vehicle, aimed, current, derive,
-        fought, publish, stack_words,
+        fought, parachuting, publish, stack_words,
     };
     use crate::layer::{Layer, Stack};
 
@@ -650,6 +664,26 @@ mod tests {
         ] {
             assert_eq!(fought(other, true), other);
         }
+    }
+
+    /// The parachute's controls read on foot take its layer, aiming or
+    /// not; elsewhere, or with none read, the situation stays.
+    #[test]
+    fn the_parachute_takes_its_layer() {
+        let at = |stack| Context {
+            stack,
+            soft_menu: false,
+        };
+        for base in [Layer::OnFoot, Layer::Aiming] {
+            assert_eq!(
+                parachuting(at(Stack::Base(base, None)), true).stack,
+                Stack::Base(Layer::Parachute, None)
+            );
+        }
+        let on_foot = at(Stack::Base(Layer::OnFoot, None));
+        assert_eq!(parachuting(on_foot, false), on_foot);
+        let driving = at(Stack::Base(Layer::Driving, None));
+        assert_eq!(parachuting(driving, true), driving);
     }
 
     /// Aiming on foot takes the aiming layer, the wheel kept over it; not

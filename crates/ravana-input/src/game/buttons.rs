@@ -74,6 +74,30 @@ impl Live {
     /// it has off, does not have, or reads on no button alone; `None` when
     /// its tables cannot be read.
     pub(crate) fn buttons_of(&self, hashes: &[u32]) -> Option<Vec<u16>> {
+        let mut buttons = vec![0_u16; hashes.len()];
+        for (which, mapping) in self.mappings_of(hashes)? {
+            buttons[which] |= self.buttons_read(mapping)?;
+        }
+        Some(buttons)
+    }
+
+    /// Whether the game reads each input of `hashes` now, by the hashes of
+    /// their names: it has the input on and a mapping of it is live, on a
+    /// button, a trigger or a stick; `None` when its tables cannot be read.
+    pub(crate) fn live_of(&self, hashes: &[u32]) -> Option<Vec<bool>> {
+        let mut live = vec![false; hashes.len()];
+        for (which, mapping) in self.mappings_of(hashes)? {
+            live[which] |= probe::read_u8(mapping + MAPPING_LIVE_AT)? == 1;
+        }
+        Some(live)
+    }
+
+    /// The mappings of the inputs of `hashes` the game has on, by the hashes
+    /// of their names, each with the place of its input among `hashes`: an
+    /// input's own and those its table of sources lists under the pad's
+    /// buttons and sticks, live or not; `None` when its tables cannot be
+    /// read.
+    fn mappings_of(&self, hashes: &[u32]) -> Option<Vec<(usize, usize)>> {
         let (values, count) = self.inputs()?;
         let mut numbers: Vec<Option<usize>> = vec![None; hashes.len()];
         for input in 0..count {
@@ -116,11 +140,7 @@ impl Live {
             }
             Some(())
         })?;
-        let mut buttons = vec![0_u16; hashes.len()];
-        for (which, mapping) in mappings {
-            buttons[which] |= self.buttons_read(mapping)?;
-        }
-        Some(buttons)
+        Some(mappings)
     }
 }
 
@@ -334,6 +354,7 @@ mod tests {
             live.buttons_of(&asked),
             Some(vec![1 << 6, 1 << 7, 1 << 11, 0])
         );
+        assert_eq!(live.live_of(&asked), Some(vec![true, true, true, false]));
         let mut made = Made {
             memory: &mut memory,
             base,
@@ -342,6 +363,11 @@ mod tests {
         made.mapping(1, 2, 0xC0, false, &[(0x3007, NO_SECOND_SOURCE)]);
         made.turn(1, false);
         assert_eq!(live.buttons_of(&asked), Some(vec![0, 0, 0, 0]));
+        assert_eq!(
+            live.live_of(&asked),
+            Some(vec![false, false, true, false]),
+            "a mapping of another kind is still live"
+        );
         put(&mut memory, 0xA8, &5000_u32.to_le_bytes());
         assert_eq!(live.buttons_of(&asked), None);
     }

@@ -265,6 +265,13 @@ fn inheritance() {
         table.output(Layer::Melee, key("Space")),
         Some(Output::Button(Control::X))
     );
+    for opens in ["Space", "LShift"] {
+        assert_eq!(
+            table.output(Layer::Parachute, key(opens)),
+            Some(Output::Button(Control::A)),
+            "{opens} opens the parachute"
+        );
+    }
     assert_eq!(
         table.output(Layer::Melee, key("Mouse1")),
         Some(Output::Button(Control::B)),
