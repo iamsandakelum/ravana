@@ -665,8 +665,9 @@ fn run_in(folder: &Path, words: &[String], log: &Path, limit: Duration) -> std::
     }
 }
 
-/// The code `code` and the last line `log` holds that is not blank, cut
-/// to [`SAID`] characters.
+/// The code `code` and what `log` holds of why: its first line that says
+/// `error`, in any case, else its last line that is not blank, cut to
+/// [`SAID`] characters.
 fn said(log: &Path, code: Option<i32>) -> String {
     let code = match code {
         Some(code) if code < 0 => format!("exit {:#010x}", code.cast_unsigned()),
@@ -675,7 +676,16 @@ fn said(log: &Path, code: Option<i32>) -> String {
     };
     let text =
         std::fs::read(log).map_or_default(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-    match text.lines().map(str::trim).rfind(|line| !line.is_empty()) {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let why = lines
+        .iter()
+        .find(|line| line.to_ascii_lowercase().contains("error"))
+        .or(lines.last());
+    match why {
         Some(line) => format!("{code}: {}", line.chars().take(SAID).collect::<String>()),
         None => code,
     }
@@ -1095,6 +1105,29 @@ mod tests {
         ] {
             assert!(told.contains(line), "{line} in\n{told}");
         }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// What a command said is its first line that says error, else its
+    /// last line, beside its code; a log of nothing gives the code alone.
+    #[test]
+    fn the_error_line_is_named() {
+        let folder = scratch("said");
+        let log = folder.join("log.txt");
+        std::fs::write(
+            &log,
+            "\nerror: line 79: block 69 exits the continue, not via a structured exit\n  %69 = OpLabel\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::said(&log, Some(1)),
+            "exit 1: error: line 79: block 69 exits the continue, not via a structured exit"
+        );
+        std::fs::write(&log, "running 1 test\nthe stand-in refuses\n\n").unwrap();
+        assert_eq!(super::said(&log, Some(3)), "exit 3: the stand-in refuses");
+        std::fs::write(&log, "").unwrap();
+        assert_eq!(super::said(&log, Some(-1_073_741_819)), "exit 0xc0000005");
+        assert_eq!(super::said(&log, None), "ended by a signal");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
