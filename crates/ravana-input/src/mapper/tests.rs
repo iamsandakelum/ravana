@@ -876,3 +876,22 @@ fn the_steering_keys_turn_the_wheel_smoothly() {
     walking.mapper.smooth_steering(true);
     assert!(is(walking.step(&[Event::Down(key("D"))]).left_x, 1.0));
 }
+
+/// On the weapon wheel the mouse wheel steps items on the triggers, and
+/// tilted, or turned with Shift held, turns the panels on the shoulders.
+#[test]
+fn the_wheel_turns_panels_tilted_or_with_shift() {
+    let mut run = Run::new(Stack::Base(Layer::OnFoot, Some(Layer::Wheel)));
+    run.step(&[Event::Notch(key("WheelDown"))]);
+    run.wait(200_000);
+    assert_eq!(run.presses(pad::RIGHT_SHOULDER).len(), 0);
+    assert!(run.pads.iter().any(|(_, pad)| is(pad.right_trigger, 1.0)));
+    run.step(&[Event::Notch(key("WheelRight"))]);
+    run.wait(200_000);
+    run.step(&[Event::Down(key("LShift")), Event::Notch(key("WheelDown"))]);
+    run.wait(200_000);
+    assert_eq!(run.presses(pad::RIGHT_SHOULDER).len(), 2);
+    run.step(&[Event::Notch(key("WheelUp"))]);
+    run.wait(200_000);
+    assert_eq!(run.presses(pad::LEFT_SHOULDER).len(), 1);
+}

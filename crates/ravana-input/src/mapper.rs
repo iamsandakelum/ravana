@@ -760,9 +760,12 @@ impl Mapper {
 
     /// The wheel turned a notch of `key` at `now`: a press of what the
     /// key does, owed, or a notch of the keyboard device's action it holds;
-    /// with Shift held in menus, sideways.
+    /// with Shift held in menus, or on the weapon and radio wheels while
+    /// their panels turn with the mouse wheel, sideways.
     fn notch(&mut self, key: Key, table: &Table, now: Micros) {
-        let menu = matches!(self.stack, Stack::Exclusive(Layer::Menu | Layer::Map));
+        let wheel = matches!(self.stack, Stack::Base(_, Some(Layer::Wheel)))
+            && crate::defaults::wheel_panels();
+        let menu = wheel || matches!(self.stack, Stack::Exclusive(Layer::Menu | Layer::Map));
         let shifted = [key::LSHIFT, key::RSHIFT]
             .iter()
             .any(|shift| self.keys[shift.index()].down);

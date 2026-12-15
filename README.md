@@ -526,7 +526,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 - When a puzzle reads both triggers at once, as a drill does, the mouse buttons raise each trigger gradually while held and lower it once let go, so you can hold it partway.
 - Swimming and parachuting reuse these keys. <kbd>Shift</kbd> swims fast and, with <kbd>Space</kbd>, opens the parachute, and in the water <kbd>Ctrl</kbd> dives, as <kbd>Q</kbd> does.
 - <kbd>Left Alt</kbd> does not open the character wheel during <kbd>Alt</kbd>+<kbd>Tab</kbd> or <kbd>Alt</kbd>+<kbd>Enter</kbd>.
-- On the weapon and radio wheels, the mouse points at a slot and the mouse wheel steps through its items. The middle button or <kbd>E</kbd> turns to the next panel and <kbd>Q</kbd> to the one before, on foot and in every vehicle.
+- On the weapon and radio wheels, the mouse points at a slot and the mouse wheel steps through its items. The middle button, <kbd>E</kbd>, or the mouse wheel tilted right or turned down with <kbd>Shift</kbd> held turns to the next panel; <kbd>Q</kbd>, or the wheel tilted left or turned up with <kbd>Shift</kbd>, to the one before, on foot and in every vehicle.
 
 ### Mouse
 
