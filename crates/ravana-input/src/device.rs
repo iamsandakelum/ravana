@@ -147,6 +147,17 @@ impl Tracker {
         self.generation
     }
 
+    /// The device used last, as prompts follow it; none while prompts are
+    /// pinned to one device, which then says nothing of use.
+    #[must_use]
+    pub(crate) const fn used_last(&self) -> Option<Device> {
+        if self.pinned.is_some() {
+            None
+        } else {
+            Some(self.current)
+        }
+    }
+
     /// Makes `device` the one in use; true when that changed it.
     fn using(&mut self, device: Device) -> bool {
         if self.pinned.is_some() || device == self.current {

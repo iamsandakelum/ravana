@@ -189,6 +189,23 @@ pub(crate) fn fought(context: Context, fighting: bool) -> Context {
     }
 }
 
+/// `context` with the keys on foot asked for in a vehicle's seat,
+/// `forced`: in a seat, the keys on foot, any layer over them kept;
+/// elsewhere as it is.
+#[must_use]
+pub(crate) fn afoot(context: Context, forced: bool) -> Context {
+    match context.stack {
+        Stack::Base(
+            Layer::Driving | Layer::Bicycle | Layer::Aircraft | Layer::Passenger,
+            overlay,
+        ) if forced => Context {
+            stack: Stack::Base(Layer::OnFoot, overlay),
+            ..context
+        },
+        _ => context,
+    }
+}
+
 /// `context` with the game reading its parachute's controls,
 /// `parachuting`: on foot, aiming or not, the parachute's layer; elsewhere
 /// as it is.
@@ -709,6 +726,33 @@ mod tests {
         assert_eq!(parachuting(on_foot, false), on_foot);
         let driving = at(Stack::Base(Layer::Driving, None));
         assert_eq!(parachuting(driving, true), driving);
+    }
+
+    /// The keys on foot asked for in any seat take the on-foot layer, the
+    /// wheel kept over it; not asked for, on foot or in a menu, the
+    /// situation stays as it is.
+    #[test]
+    fn the_keys_on_foot_in_a_seat() {
+        use super::afoot;
+        let at = |stack| Context {
+            stack,
+            soft_menu: false,
+        };
+        for seat in [
+            Layer::Driving,
+            Layer::Bicycle,
+            Layer::Aircraft,
+            Layer::Passenger,
+        ] {
+            assert_eq!(
+                afoot(at(Stack::Base(seat, Some(Layer::Wheel))), true).stack,
+                Stack::Base(Layer::OnFoot, Some(Layer::Wheel))
+            );
+            let seated = at(Stack::Base(seat, None));
+            assert_eq!(afoot(seated, false), seated);
+        }
+        let menu = at(Stack::Exclusive(Layer::Menu));
+        assert_eq!(afoot(menu, true), menu);
     }
 
     /// Aiming on foot takes the aiming layer, the wheel kept over it; not

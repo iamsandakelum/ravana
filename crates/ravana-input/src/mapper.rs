@@ -82,6 +82,32 @@ const DRILL_RISE: f32 = 0.8;
 /// a second.
 const DRILL_FALL: f32 = 0.6;
 
+/// How long the steering keys take to turn the wheel about two thirds of
+/// the way, smoothed, in seconds: a car's wheel follows them over a few
+/// frames rather than at once.
+const STEER_RAMP: f32 = 0.12;
+
+/// How much faster the wheel comes back than it turns.
+const STEER_RETURN: f32 = 0.55;
+
+/// Below this the smoothed wheel is straight.
+const STEER_REST: f32 = 0.01;
+
+/// A gap between steps after which the smoothed wheel starts again.
+const STEER_GAP: Micros = 250_000;
+
+/// The step the first turn is taken over.
+const STEER_FIRST: f32 = 1.0 / 60.0;
+
+/// Where the game's stick dead zone ends: the smoothed wheel's least turn.
+const STEER_DEAD: f32 = 0.24;
+
+/// How long each tap of a sprint holds its button down.
+const SPRINT_DOWN: Micros = 70_000;
+
+/// How long it lets the button go between taps.
+const SPRINT_UP: Micros = 90_000;
+
 /// A key whose press goes to another control for now: while the key is
 /// held it holds `control`, as well as what it does, or instead of it when
 /// `only`; each press of it owes a press of `control`, so a tap lands.
@@ -242,6 +268,9 @@ struct KeyState {
     /// Its place among the presses so far: of two keys pushing a stick
     /// opposite ways, the one pressed later wins.
     order: u64,
+    /// Whether it went down as a key of the sprint, whose button it may
+    /// tap.
+    sprint: bool,
 }
 
 impl KeyState {
@@ -253,6 +282,7 @@ impl KeyState {
         arms_at: None,
         analog: false,
         order: 0,
+        sprint: false,
     };
 }
 
@@ -301,6 +331,69 @@ pub struct Mapper {
     /// The actions of the game's keyboard device held at the last step, a
     /// bit each.
     natives: u8,
+    /// Whether a sprint key held on foot with the left stick pushed taps
+    /// the sprint's button rather than holding it.
+    taps: bool,
+    /// Since when a sprint key has tapped its button.
+    sprinted: Option<Micros>,
+    /// The steering keys' wheel, smoothed, while it is.
+    steer: Steer,
+}
+
+/// The steering keys' wheel smoothed: where it has turned to, unlifted, and
+/// when it was last stepped.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Steer {
+    /// Whether the keys' steering is smoothed.
+    on: bool,
+    /// How far the wheel has turned, -1 to 1, before the dead zone's lift.
+    turned: f32,
+    /// When it was last stepped.
+    at: Option<Micros>,
+}
+
+impl Steer {
+    /// The wheel the keys turn to `target` at `now`, smoothed where
+    /// `steering`: it follows the keys over [`STEER_RAMP`], comes back
+    /// faster, and once it turns at all turns past the game's dead zone;
+    /// elsewhere `target` as it is.
+    fn step(&mut self, target: f32, now: Micros, steering: bool) -> f32 {
+        if !(self.on && steering) {
+            self.turned = 0.0;
+            self.at = None;
+            return target;
+        }
+        let target = target.clamp(-1.0, 1.0);
+        let gap = self.at.map(|at| now.saturating_sub(at));
+        let seconds = match gap {
+            Some(gap) if gap <= STEER_GAP => fraction(gap, 1_000_000),
+            _ => {
+                self.turned = 0.0;
+                if target == 0.0 { 0.0 } else { STEER_FIRST }
+            }
+        };
+        self.at = Some(now);
+        if seconds > 0.0 {
+            let ramp = if target == 0.0 {
+                STEER_RAMP * STEER_RETURN
+            } else {
+                STEER_RAMP
+            };
+            let share = 1.0 - (-seconds / ramp).exp();
+            self.turned = (target - self.turned)
+                .mul_add(share, self.turned)
+                .clamp(-1.0, 1.0);
+            if target == 0.0 && self.turned.abs() < STEER_REST {
+                self.turned = 0.0;
+            }
+        }
+        if self.turned.abs() < STEER_REST {
+            0.0
+        } else {
+            self.turned.signum()
+                * (1.0 - STEER_DEAD).mul_add(self.turned.abs().min(1.0), STEER_DEAD)
+        }
+    }
 }
 
 impl Default for Mapper {
@@ -324,6 +417,9 @@ impl Default for Mapper {
             held_over: [false; 2],
             pulses: Pulses::default(),
             natives: 0,
+            taps: false,
+            sprinted: None,
+            steer: Steer::default(),
         }
     }
 }
@@ -469,6 +565,7 @@ impl Mapper {
             held[control.index()] = true;
         }
         self.drill_triggers(&mut held, step);
+        self.tap_sprint(&mut held, sticks[0].value(), now);
         let at_once = std::mem::take(&mut self.at_once);
         for (presser, held) in self.pressers.iter_mut().zip(held) {
             if at_once {
@@ -477,10 +574,16 @@ impl Mapper {
                 presser.advance(held, now, delivery);
             }
         }
-        self.pad(
+        let mut pad = self.pad(
             sticks.map(Pushes::value),
             walk.then_some(table.settings().walk_scale),
-        )
+        );
+        let steering = matches!(
+            self.stack,
+            Stack::Base(Layer::Driving | Layer::Bicycle, None)
+        );
+        pad.left_x = self.steer.step(pad.left_x, now, steering);
+        pad
     }
 
     /// Notes the stack in effect: a new base layer, or a menu opening or
@@ -561,6 +664,7 @@ impl Mapper {
             arms_at: None,
             analog: true,
             order: self.presses,
+            sprint: action.is_some_and(|action| action.name == "sprint"),
         };
         if toggles {
             if let Some(control) = output.and_then(Output::control) {
@@ -838,6 +942,39 @@ impl Mapper {
                 (*level + rate * seconds).clamp(0.0, 1.0)
             };
         }
+    }
+
+    /// Has the steering keys turn a car's or a bicycle's wheel smoothly,
+    /// while `on`, rather than fully at once.
+    pub(crate) const fn smooth_steering(&mut self, on: bool) {
+        self.steer.on = on;
+    }
+
+    /// Has a sprint key held on foot with the left stick pushed tap the
+    /// sprint's button, while `on`, rather than hold it.
+    pub(crate) const fn sprint_taps(&mut self, on: bool) {
+        self.taps = on;
+    }
+
+    /// Taps the face button a sprint key holds, in `held`, while the keys
+    /// push the left stick, `pushed`, on foot with taps on: down for
+    /// [`SPRINT_DOWN`], up for [`SPRINT_UP`], over and over from when the
+    /// tapping started, as the game's full sprint asks of the pad; a sprint
+    /// on a stick's click stays held.
+    fn tap_sprint(&mut self, held: &mut [bool; CONTROLS], pushed: (i32, i32), now: Micros) {
+        let on_foot = matches!(self.stack, Stack::Base(Layer::OnFoot, None));
+        let control = self
+            .keys
+            .iter()
+            .filter(|state| state.down && state.sprint && state.epoch == self.epoch)
+            .find_map(|state| state.output.and_then(Output::control))
+            .filter(|control| matches!(control, Control::A | Control::B | Control::X | Control::Y));
+        let Some(control) = control.filter(|_| self.taps && on_foot && pushed != (0, 0)) else {
+            self.sprinted = None;
+            return;
+        };
+        let since = *self.sprinted.get_or_insert(now);
+        held[control.index()] = now.saturating_sub(since) % (SPRINT_DOWN + SPRINT_UP) < SPRINT_DOWN;
     }
 
     /// Has keys holding a trigger raise it gradually, and lower it once let

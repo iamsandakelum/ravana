@@ -8,12 +8,14 @@
 //! go to it and the game gets a pad at rest.
 
 pub mod action;
+mod afoot;
 pub mod bindings;
 pub mod camera;
 pub mod capture;
 pub mod context;
 pub mod defaults;
 pub mod device;
+mod dropout;
 mod focus;
 mod follow;
 pub mod game;
@@ -54,11 +56,13 @@ pub use pad::Pad;
 pub use panels::on_panel_key;
 
 /// Handles a message of the game's window, on its thread: Ravana's panel
-/// keys first, then its first-person key, then the mouse's capture; the
-/// answer when the message is handled here.
+/// keys first, then its first-person key, its key for the keys on foot in
+/// a seat, then the mouse's capture; the answer when the message is handled
+/// here.
 pub fn window_message(window: usize, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     panels::window_message(message, wparam, lparam)
         .or_else(|| view::window_message(message, wparam, lparam))
+        .or_else(|| afoot::window_message(message, wparam, lparam))
         .or_else(|| capture::window_message(window, message, wparam, lparam))
 }
 

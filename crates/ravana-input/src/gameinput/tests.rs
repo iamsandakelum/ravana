@@ -200,6 +200,54 @@ fn reports_the_pad() {
     assert_eq!((refused, token), (E_NOTIMPL, 0));
 }
 
+/// The pad shown gone runs the callbacks that hear of it with no status
+/// and connected before, says it has no status and gives no reading; shown
+/// back, they run connected with none before, and readings come again; a
+/// callback for another kind hears nothing.
+#[test]
+fn the_pad_shown_gone_and_back() {
+    use super::{device_status, set_absent};
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let register = |kind: u32| {
+        let mut token = 0;
+        let result = unsafe {
+            register_device(
+                input(),
+                std::ptr::null(),
+                kind,
+                0xFF_FFFF,
+                0,
+                std::ptr::null_mut(),
+                Some(counted),
+                &raw mut token,
+            )
+        };
+        assert_eq!(result, 0);
+        token
+    };
+    let pad = register(GAMEPAD);
+    let keyboard = register(0x10);
+    publish(Pad::default());
+    let start = CALLS.load(Ordering::SeqCst);
+    set_absent(true);
+    assert_eq!(CALLS.load(Ordering::SeqCst), start + 1);
+    assert_eq!(STATUS.load(Ordering::SeqCst), u64::from(CONNECTED));
+    assert_eq!(device_status(std::ptr::null()), 0);
+    let mut reading: *const c_void = std::ptr::null();
+    let found = unsafe { current_reading(input(), GAMEPAD, std::ptr::null(), &raw mut reading) };
+    assert_eq!(found, READING_NOT_FOUND);
+    set_absent(true);
+    assert_eq!(CALLS.load(Ordering::SeqCst), start + 1, "told once");
+    set_absent(false);
+    assert_eq!(CALLS.load(Ordering::SeqCst), start + 2);
+    assert_eq!(STATUS.load(Ordering::SeqCst), u64::from(CONNECTED) << 32);
+    assert_eq!(device_status(std::ptr::null()), CONNECTED);
+    assert!(!newest().is_null());
+    for token in [pad, keyboard] {
+        assert!(unregister_callback(input(), token, 0));
+    }
+}
+
 /// The pad says it is a gamepad with its id where the game reads it, and
 /// is found by that id.
 #[test]

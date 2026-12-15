@@ -826,3 +826,53 @@ fn the_right_button_aims_from_the_vehicle() {
     run.step(&[]);
     assert_eq!(run.mapper.natives(), 0);
 }
+
+/// With taps on, the sprint key held on foot while a move key pushes the
+/// left stick taps A, the sprint's button in the standard layout, about
+/// six times a second; held standing still, or with taps off, it holds A.
+#[test]
+fn the_sprint_key_taps_while_moving() {
+    let mut run = Run::new(ON_FOOT);
+    run.mapper.sprint_taps(true);
+    run.step(&[Event::Down(key("LShift")), Event::Down(key("W"))]);
+    run.wait(1_000_000);
+    let presses = run.presses(pad::A);
+    assert!((5..=7).contains(&presses.len()), "{presses:?}");
+    let whole = &presses[..presses.len() - 1];
+    assert!(
+        whole.iter().all(|held| (60_000..=130_000).contains(held)),
+        "{presses:?}"
+    );
+    run.step(&[Event::Up(key("W"))]);
+    run.wait(1_000_000);
+    assert_eq!(run.last.buttons & pad::A, pad::A, "standing still");
+    let mut held = Run::new(ON_FOOT);
+    held.step(&[Event::Down(key("LShift")), Event::Down(key("W"))]);
+    held.wait(1_000_000);
+    assert_eq!(held.presses(pad::A).len(), 1, "taps off");
+}
+
+/// Smoothed, D held at the wheel turns it past the dead zone at once and
+/// fully within three quarters of a second, and letting go brings it
+/// straight within less than half a second; unsmoothed it turns fully at
+/// once; on foot D moves as it did.
+#[test]
+fn the_steering_keys_turn_the_wheel_smoothly() {
+    let mut run = Run::new(DRIVING);
+    run.mapper.smooth_steering(true);
+    let first = run.step(&[Event::Down(key("D"))]).left_x;
+    assert!((0.24..0.5).contains(&first), "{first}");
+    run.wait(100_000);
+    let later = run.last.left_x;
+    assert!(later > first && later < 0.99, "{later}");
+    run.wait(600_000);
+    assert!(run.last.left_x > 0.99, "{}", run.last.left_x);
+    run.step(&[Event::Up(key("D"))]);
+    run.wait(400_000);
+    assert!(is(run.last.left_x, 0.0), "{}", run.last.left_x);
+    let mut plain = Run::new(DRIVING);
+    assert!(is(plain.step(&[Event::Down(key("D"))]).left_x, 1.0));
+    let mut walking = Run::new(ON_FOOT);
+    walking.mapper.smooth_steering(true);
+    assert!(is(walking.step(&[Event::Down(key("D"))]).left_x, 1.0));
+}

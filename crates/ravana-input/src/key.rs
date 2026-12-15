@@ -109,11 +109,12 @@ impl Key {
         self == LALT || self == RALT
     }
 
-    /// Whether Ravana keeps it for itself: its own hotkeys, the Windows
-    /// keys and Print Screen.
+    /// Whether Ravana keeps it for itself: its own hotkeys, F5 while it
+    /// switches the keys on foot in a seat, the Windows keys and Print
+    /// Screen.
     #[must_use]
     pub fn is_reserved(self) -> bool {
-        RESERVED.contains(&self)
+        RESERVED.contains(&self) || (self == F5 && crate::afoot::wanted())
     }
 
     /// The name of the key, as `ravana.toml` writes it.
@@ -172,6 +173,9 @@ pub const SPACE: Key = Key::scan(0x39, false);
 
 /// F4, Ravana's settings menu, which with Alt closes the window.
 pub const F4: Key = Key::scan(0x3E, false);
+
+/// F5, Ravana's switch for the keys on foot in a vehicle's seat.
+const F5: Key = Key::scan(0x3F, false);
 
 /// F9, Ravana's switch for the mouse's capture.
 pub const F9: Key = Key::scan(0x43, false);
@@ -516,7 +520,7 @@ mod tests {
         assert!(Key::named("F7").unwrap().is_reserved());
         assert!(Key::named("F9").unwrap().is_reserved());
         assert!(Key::named("LWin").unwrap().is_reserved());
-        assert!(!Key::named("F5").unwrap().is_reserved());
+        assert!(Key::named("F5").unwrap().is_reserved());
         assert!(!Key::named("F8").unwrap().is_reserved());
         assert!(LALT.is_alt() && RALT.is_alt() && !LCTRL.is_alt());
     }
