@@ -230,7 +230,9 @@ fn pages_kept_stay_usable_through_changes() {
 /// opened its placeholder's own zero pages, so a thread that touched them
 /// then, not having faulted while they were unmapped, read zeros and lost
 /// its writes: the threads think for up to 200 µs between touches, as the
-/// game's do. Each must run in the rounds' second half.
+/// game's do, and the changes think as long between their calls, so the
+/// threads meet each moment a view is mapped again. Each must run in the
+/// rounds' second half.
 #[test]
 fn pages_in_use_keep_their_words_while_shown_again() {
     const PAGES: usize = 16;
@@ -285,9 +287,13 @@ fn pages_in_use_keep_their_words_while_shown_again() {
         });
         let ends = Ends(&done);
         let len = (PAGES * PAGE) as u64;
+        let mut pace = 0x6a09_e667_f3bc_c908_u64;
         let mut round = || {
+            think(&mut pace, THINKING);
             let joined = map::copy_locked(a as u64, source as u64, len, true, false);
+            think(&mut pace, THINKING);
             unmap(final_page, 1);
+            think(&mut pace, THINKING);
             let again = map_at(final_page, &pages[PAGES - 1..]);
             failed += u32::from(!joined) + u32::from(!again);
         };
