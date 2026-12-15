@@ -206,6 +206,20 @@ pub(crate) fn afoot(context: Context, forced: bool) -> Context {
     }
 }
 
+/// `context` with the game reading its dive, `swimming`, as in the water:
+/// on foot, aiming or not, the swimming layer, whose keys dive, surface
+/// and swim fast; elsewhere as it is.
+#[must_use]
+pub(crate) fn swimming(context: Context, swimming: bool) -> Context {
+    match context.stack {
+        Stack::Base(Layer::OnFoot | Layer::Aiming, overlay) if swimming => Context {
+            stack: Stack::Base(Layer::Swimming, overlay),
+            ..context
+        },
+        _ => context,
+    }
+}
+
 /// `context` with the game reading its parachute's controls,
 /// `parachuting`: on foot, aiming or not, the parachute's layer; elsewhere
 /// as it is.
@@ -726,6 +740,28 @@ mod tests {
         assert_eq!(parachuting(on_foot, false), on_foot);
         let driving = at(Stack::Base(Layer::Driving, None));
         assert_eq!(parachuting(driving, true), driving);
+    }
+
+    /// The game reading its dive on foot takes the swimming layer, aiming or
+    /// not, the wheel kept over it; not reading it, or in a seat, the
+    /// situation stays as it is.
+    #[test]
+    fn the_dive_read_takes_the_swimming_layer() {
+        use super::swimming;
+        let at = |stack| Context {
+            stack,
+            soft_menu: false,
+        };
+        for base in [Layer::OnFoot, Layer::Aiming] {
+            assert_eq!(
+                swimming(at(Stack::Base(base, Some(Layer::Wheel))), true).stack,
+                Stack::Base(Layer::Swimming, Some(Layer::Wheel))
+            );
+        }
+        let on_foot = at(Stack::Base(Layer::OnFoot, None));
+        assert_eq!(swimming(on_foot, false), on_foot);
+        let driving = at(Stack::Base(Layer::Driving, None));
+        assert_eq!(swimming(driving, true), driving);
     }
 
     /// The keys on foot asked for in any seat take the on-foot layer, the

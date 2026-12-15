@@ -586,6 +586,27 @@ fn the_map_takes_m_and_the_mouse_buttons() {
     }
 }
 
+/// Swimming, Ctrl and Q dive on the right shoulder, Space surfaces on X and
+/// Shift swims fast on A, in the standard layout.
+#[test]
+fn swimming_dives_surfaces_and_swims_fast() {
+    let table = laid_out(Layout::Standard);
+    for (name, control) in [
+        ("LCtrl", Control::RightShoulder),
+        ("Q", Control::RightShoulder),
+        ("Space", Control::X),
+        ("LShift", Control::A),
+    ] {
+        assert_eq!(
+            table
+                .output(Layer::Swimming, key(name))
+                .and_then(Output::control),
+            Some(control),
+            "{name}"
+        );
+    }
+}
+
 /// Esc goes back over the game's pop-up screens and further pauses, where
 /// the game's own keys have it cancel; in play, and over the phone, whose
 /// keys leave Esc as beneath, it pauses.

@@ -473,7 +473,7 @@ impl Input {
         }
         let free_foot = matches!(
             context.stack,
-            Stack::Base(Layer::OnFoot | Layer::Aiming, None)
+            Stack::Base(Layer::OnFoot | Layer::Aiming | Layer::Swimming, None)
         ) && !context.soft_menu;
         if let Some(control) = self.dive.1.filter(|_| free_foot) {
             for key in action_keys(table, Layer::OnFoot, "duck") {
@@ -701,12 +701,13 @@ impl Input {
             let aiming = self.aiming;
             let fighting = context::fighting(self.melee.1, self.parachute.2) && fight_keys();
             let parachuting = self.parachute.1;
+            let swimming = self.dive.1.is_some() && swim_keys();
             (
                 signals.map(|signals| {
                     let context = context::aimed(context::derive(&signals, false, false), aiming);
                     let context =
                         context::parachuting(context::fought(context, fighting), parachuting);
-                    context::afoot(context, crate::afoot::forced())
+                    context::afoot(context::swimming(context, swimming), crate::afoot::forced())
                 }),
                 signals,
             )
@@ -1428,6 +1429,13 @@ impl Boat {
 fn dive_key() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_DIVE_KEY").is_none_or(|value| value != "0"))
+}
+
+/// Whether the keys follow the swimming layer while the game reads its
+/// dive, as in the water, `RAVANA_SWIM_KEYS`, on unless 0.
+fn swim_keys() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_SWIM_KEYS").is_none_or(|value| value != "0"))
 }
 
 /// The keys `table` binds to `layer`'s action `name`; none when it has

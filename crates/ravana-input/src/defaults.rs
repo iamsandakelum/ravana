@@ -15,6 +15,7 @@ pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
         Layer::Bicycle => BICYCLE,
         Layer::Aircraft => AIRCRAFT,
         Layer::Melee => MELEE,
+        Layer::Swimming => SWIMMING,
         Layer::Parachute => PARACHUTE,
         Layer::Unknown => UNKNOWN,
         Layer::Wheel => WHEEL,
@@ -182,6 +183,11 @@ const AIRCRAFT: &[(&str, &[&str])] = &[
 /// Space dodges and the right button locks on, as they jump and aim on
 /// foot.
 const MELEE: &[(&str, &[&str])] = &[("melee", &["Mouse1", "R"]), ("grapple", &["F"])];
+
+/// Swimming, while the game reads its dive: Ctrl and Q dive; Space
+/// surfaces and Shift swims fast, as their buttons on foot are the swim's;
+/// the rest as on foot.
+const SWIMMING: &[(&str, &[&str])] = &[("dive", &["LCtrl", "Q"])];
 
 /// Under a parachute: Space and Left Shift open it, whichever of the two
 /// the layout's open button takes from foot; the rest as on foot.
