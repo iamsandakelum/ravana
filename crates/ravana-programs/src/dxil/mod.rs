@@ -6,6 +6,8 @@ mod bitstream;
 mod bounds;
 pub mod container;
 mod entry;
+mod exits;
+mod flat;
 mod fold;
 mod gates;
 mod greatest;
@@ -19,6 +21,7 @@ mod usage;
 mod write;
 
 pub use entry::{Bound, Entry, GeometryState, MeshOutputs, Signatures};
+pub(crate) use flat::flat_group;
 pub(crate) use module::Op;
 pub use module::{
     Atomic, Attributes, Binary, Block, Cast, Metadata, Module, Predicate, Type, Value,

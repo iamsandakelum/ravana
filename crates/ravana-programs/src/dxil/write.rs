@@ -291,12 +291,13 @@ impl Module {
     }
 
     /// The blocks folded away, with the block each jumps to and the block
-    /// that goes to it: blocks that only jump back to an earlier block, or
-    /// with `fold_edges` on to any block not folded itself, write nothing,
-    /// and are gone to from one edge alone, of a block that does not also
-    /// go to the same target; with `fold_edges` on, of the blocks that would
-    /// fold between the same two blocks only the first is folded, so the
-    /// target's phis never name the block before them twice.
+    /// that goes to it: blocks that only jump back to an earlier block,
+    /// unless `keep_latches` keeps them, or with `fold_edges` on to a later
+    /// block not folded itself, write nothing, and are gone to from one
+    /// edge alone, of a block that does not also go to the same target;
+    /// with `fold_edges` on, of the blocks that would fold between the same
+    /// two blocks only the first is folded, so the target's phis never name
+    /// the block before them twice.
     fn folded_latches(&self, layout: &[usize], live: &[bool]) -> Vec<Option<(usize, usize)>> {
         let mut positions = vec![usize::MAX; self.blocks.len()];
         let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); self.blocks.len()];
@@ -314,9 +315,14 @@ impl Module {
             };
             let target = target.0 as usize;
             let empty = data.instructions.iter().all(|&at| !live[at as usize]);
+            let foldable = if positions[target] < positions[block] {
+                !self.keep_latches
+            } else {
+                self.fold_edges
+            };
             if let [from] = predecessors[block][..]
                 && empty
-                && (positions[target] < positions[block] || self.fold_edges)
+                && foldable
                 && !self.successors(from).contains(&target)
             {
                 folded[block] = Some((target, from));
@@ -914,6 +920,41 @@ mod tests {
             "{folded:?}"
         );
         assert_eq!(numbering.order.len(), 3);
+    }
+
+    /// Empty latches are written as blocks of their own where they are
+    /// kept, empty edges forward still folded where edges are, and folded
+    /// where they are not kept.
+    #[test]
+    fn keeps_latches_where_asked() {
+        let mut kept = looping(false);
+        kept.keep_latches = true;
+        let numbering = kept.numbering();
+        assert_eq!(numbering.order, [0, 1, 3, 2]);
+        assert_eq!(numbering.folded[2], None);
+        kept.fold_edges = true;
+        assert_eq!(kept.numbering().folded[2], None);
+        let mut ahead = Module::new();
+        let int = ahead.int(32);
+        let array = ahead.array(4, int);
+        let shared = ahead.global("lds", array, 3, None);
+        ahead.entry("main");
+        let [entry, step, other, join] = [(); 4].map(|()| ahead.block());
+        let zero = ahead.i32(0);
+        let place = ahead.element(entry, shared, &[zero, zero]);
+        let read = ahead.load(entry, place, false);
+        let one = ahead.i32(1);
+        let less = ahead.compare(entry, Predicate::ULt, read, one);
+        ahead.branch(entry, less, step, other);
+        ahead.jump(step, join);
+        ahead.store(other, place, one);
+        ahead.jump(other, join);
+        ahead.store(join, place, read);
+        ahead.ret(join);
+        ahead.fold_edges = true;
+        ahead.keep_latches = true;
+        assert_eq!(ahead.numbering().folded[1], Some((3, 0)));
+        assert!(looping(false).numbering().folded[2].is_some());
     }
 
     /// A latch is kept when the block before it also goes to its target,

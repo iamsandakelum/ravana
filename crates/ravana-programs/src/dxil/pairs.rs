@@ -1427,7 +1427,7 @@ fn counted(module: &mut Module, out: &mut Vec<u32>, counter: Counter, lane: Valu
 
 /// The DXIL operation instruction `at` of `module` calls, by its code; none
 /// for another instruction.
-fn operation_code(module: &Module, at: u32) -> Option<u32> {
+pub(super) fn operation_code(module: &Module, at: u32) -> Option<u32> {
     let Op::Call(Value::Function(function), arguments) = &module.instructions[at as usize].op
     else {
         return None;
@@ -1463,7 +1463,7 @@ fn make(module: &mut Module, out: &mut Vec<u32>, ty: Type, op: Op) -> Value {
 }
 
 /// The blocks `terminator` goes to, in its order.
-fn targets(terminator: Option<&Terminator>) -> Vec<usize> {
+pub(super) fn targets(terminator: Option<&Terminator>) -> Vec<usize> {
     match terminator {
         Some(Terminator::Jump(to)) => vec![to.0 as usize],
         Some(Terminator::Branch(_, if_true, if_false)) => {
@@ -1480,7 +1480,7 @@ fn targets(terminator: Option<&Terminator>) -> Vec<usize> {
 /// The immediate dominator of each node of the graph `successors` from
 /// `root`, found by meeting those of each node's predecessors in reverse
 /// postorder until none changes; `usize::MAX` for a node not reached.
-fn dominators(successors: &[Vec<usize>], root: usize) -> Vec<usize> {
+pub(super) fn dominators(successors: &[Vec<usize>], root: usize) -> Vec<usize> {
     let count = successors.len();
     let order = reverse_postorder(successors, root);
     let mut place = vec![usize::MAX; count];
@@ -1535,7 +1535,7 @@ fn meet(dominator: &[usize], place: &[usize], mut a: usize, mut b: usize) -> usi
 
 /// The nodes of the graph `successors` reached from `root`, in reverse
 /// postorder.
-fn reverse_postorder(successors: &[Vec<usize>], root: usize) -> Vec<usize> {
+pub(super) fn reverse_postorder(successors: &[Vec<usize>], root: usize) -> Vec<usize> {
     let mut seen = vec![false; successors.len()];
     let mut order = Vec::with_capacity(successors.len());
     let mut stack = vec![(root, 0_usize)];

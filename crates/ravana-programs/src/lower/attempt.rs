@@ -16,7 +16,7 @@ use super::halves::{
 use super::joined::IndexJoin;
 use super::lds::lds_reach;
 use super::operand::Unchosen;
-use super::options::{AmdForms, HostFacts, LowerModes, LowerSwitches};
+use super::options::{AmdForms, HostFacts, LayerForms, LowerModes, LowerSwitches};
 use super::order::{LdsOrder, lds_order, orders, wave_ordered};
 use super::packed::{HalfRows, half_rows};
 use super::slots::Early;
@@ -415,7 +415,7 @@ impl<'a> Attempt<'a> {
         let refused = |reason| (Refusal { offset: 0, reason }, BTreeSet::new());
         let shape = shape(native, input).map_err(refused)?;
         let mesh = shape.mesh();
-        let mut out = Builder::new(shape, input.host.null_slot).with_heaps(amd_heaps(input));
+        let mut out = builder(shape, input);
         let ir = &input.prepared.program;
         let defs = ir.defs();
         let host_mask_reads = host_mask_reads(native.stage, ir, &input.prepared.lanes, &defs);
@@ -986,6 +986,25 @@ fn amd_heaps(input: &LowerInput<'_>) -> (bool, bool, bool, bool) {
         && input.host.layered
         && input.host.takes(&input.switches, AmdForms::WRITTEN_VIEWS);
     (first_lane, coherent, edges, written)
+}
+
+/// The builder of the program `input` names, of `shape`: its view heap's
+/// null slot, the AMD card's heap forms and the compatibility layer's forms
+/// it takes.
+fn builder(shape: Shape, input: &LowerInput<'_>) -> Builder {
+    Builder::new(shape, input.host.null_slot)
+        .with_heaps(amd_heaps(input))
+        .with_layer(layer_forms(input))
+}
+
+/// The compatibility layer's forms the program `input` names is given:
+/// under the layer, those its switches keep; none on Windows.
+fn layer_forms(input: &LowerInput<'_>) -> LayerForms {
+    if input.host.takes_layer(&input.switches, LayerForms::NONE) {
+        input.switches.layer
+    } else {
+        LayerForms::NONE
+    }
 }
 
 /// Whether `ir` writes memory, meets its group at a barrier and reads

@@ -132,6 +132,12 @@ impl HostFacts {
         self.amd && switches.amd.keeps(forms)
     }
 
+    /// Whether the host takes every one of the compatibility layer's
+    /// `forms`, as `switches` keep them: under the layer alone.
+    pub const fn takes_layer(&self, switches: &LowerSwitches, forms: LayerForms) -> bool {
+        self.layered && switches.layer.keeps(forms)
+    }
+
     /// Whether a program of `kind` adds the host's zero word to the row of
     /// every other user word it reads
     /// ([`crate::emit::binding::HostWord::Zero`]): a vertex, pixel or mesh
@@ -224,6 +230,60 @@ impl AmdForms {
     #[must_use]
     pub const fn without(self, forms: Self) -> Self {
         Self(self.0 & !forms.0)
+    }
+}
+
+/// The forms a program is given under the compatibility layer that runs
+/// Windows programs on Linux, for the D3D12-to-Vulkan layer's translator,
+/// one bit each, each kept unless its switch is `0`; none applies on
+/// Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LayerForms(u32);
+
+impl LayerForms {
+    /// No form.
+    pub const NONE: Self = Self(0);
+    /// Every loop has one latch, the one block its back edges come from:
+    /// a block going back to two loops' headers goes to the outer one
+    /// through a latch of its own, and a header two blocks go back to is
+    /// gone back to through one latch they go to; latches are then written
+    /// as blocks of their own. Some builds of the layer's translator end
+    /// the process on a block going back to two loops, and some never
+    /// finish a loop gone back to from two blocks.
+    pub const ONE_LATCH: Self = Self(1);
+    /// Every return is made in one block, every other block that returned
+    /// going to it. Builds of the layer's translator before its version
+    /// 3.2 write a loop left both by returning and by going on to code
+    /// reached from outside it so that it is left by neither of the ways
+    /// out they declare, which AMD's open-source driver fails on.
+    pub const ONE_RETURN: Self = Self(2);
+    /// A compute program in waves of a size its group's width is no
+    /// multiple of, and its threads are, declares its group as one row,
+    /// each thread's place in its group and in the dispatch made from its
+    /// flat number, where it reads no quad's lanes: the layer asks Vulkan
+    /// for whole waves only of a group whose width is a multiple of a
+    /// wave's lanes, and otherwise the driver may make a wave of any of the
+    /// group's threads, where the translation reads a wave's lanes as runs
+    /// of the group's flat numbers.
+    pub const FLAT_GROUPS: Self = Self(4);
+    /// Every form.
+    pub const ALL: Self = Self(7);
+
+    /// Whether every form of `forms` is kept.
+    pub const fn keeps(self, forms: Self) -> bool {
+        self.0 & forms.0 == forms.0
+    }
+
+    /// The same without the forms of `forms`.
+    #[must_use]
+    pub const fn without(self, forms: Self) -> Self {
+        Self(self.0 & !forms.0)
+    }
+
+    /// The forms of this set and of `forms`.
+    #[must_use]
+    pub const fn union(self, forms: Self) -> Self {
+        Self(self.0 | forms.0)
     }
 }
 
@@ -446,6 +506,9 @@ pub struct LowerSwitches {
     /// The forms an AMD card's driver is given, as their switches keep
     /// them.
     pub amd: AmdForms,
+    /// The forms a program is given under the compatibility layer, as
+    /// their switches keep them.
+    pub layer: LayerForms,
     /// Whether the vertex, pixel and mesh programs lowered for an NVIDIA
     /// card read their user data at rows the driver cannot know
     /// ([`HostFacts::hides_rows`]); no other card's programs read them so.
@@ -502,6 +565,7 @@ impl Default for LowerSwitches {
             steps_own_lanes: true,
             node_tests: NodeTests::Missed,
             amd: AmdForms::ALL,
+            layer: LayerForms::ALL,
             user_zero: true,
         }
     }
