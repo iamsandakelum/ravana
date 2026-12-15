@@ -271,6 +271,7 @@ pub fn actions(layer: Layer, layout: Layout, view: ViewButton) -> Vec<Action> {
     ) {
         actions.push(action("walk", Target::Walk));
         actions.push(action("special", Target::Sticks));
+        actions.push(action("pointer", Target::Pointer));
     }
     if matches!(layer, Layer::Driving | Layer::Aircraft) {
         actions.push(action("free_look", Target::FreeLook));

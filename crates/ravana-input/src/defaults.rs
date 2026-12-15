@@ -30,7 +30,8 @@ pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
 /// prompts the mouse does not reach. U and O pull the left and right
 /// triggers halfway, for the game's trigger puzzles and a gentle throttle;
 /// while one is held, 7 and 8 ease the left trigger off and on, 9 and 0
-/// the right.
+/// the right. While Mouse4 or Right Alt is held the mouse points the right
+/// stick.
 const ON_FOOT: &[(&str, &[&str])] = &[
     ("move_forward", &["W"]),
     ("move_back", &["S"]),
@@ -65,6 +66,7 @@ const ON_FOOT: &[(&str, &[&str])] = &[
     ("look_right", &["L"]),
     ("special", &["CapsLock"]),
     ("walk", &["B"]),
+    ("pointer", &["Mouse4", "RAlt"]),
     ("squeeze_lt", &["U"]),
     ("squeeze_rt", &["O"]),
     ("squeeze_lt_less", &["7"]),

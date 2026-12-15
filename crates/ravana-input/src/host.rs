@@ -877,7 +877,8 @@ impl Input {
         let mouse = table.settings().mouse;
         let wheel = matches!(context.stack, Stack::Base(_, Some(Layer::Wheel)));
         let held = self.camera_held(context, now);
-        let given = (self.stick.is_some() || held)
+        let pointing = self.mapper.pointer() && pointer_key();
+        let given = (self.stick.is_some() || held || pointing)
             && matches!(context.stack, Stack::Base(_, None))
             && !context.soft_menu;
         let steering = match context.stack {
@@ -992,6 +993,14 @@ fn read_hold() -> Micros {
 fn wheel_stick() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_WHEEL_STICK").is_none_or(|value| value != "0"))
+}
+
+/// Whether a pointer key held, Mouse4 or Right Alt on foot by default,
+/// hands the mouse to a pointer on the right stick, `RAVANA_POINTER_KEY`,
+/// on unless 0: for a dial, a lock or a reel the game's inputs do not show.
+fn pointer_key() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_POINTER_KEY").is_none_or(|value| value != "0"))
 }
 
 /// Whether the mouse points the right stick while the game gives it to an

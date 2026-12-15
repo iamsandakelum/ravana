@@ -841,6 +841,7 @@ fn default_keys_land_on_their_actions() {
                     Target::Walk
                     | Target::Sticks
                     | Target::FreeLook
+                    | Target::Pointer
                     | Target::Squeeze(_)
                     | Target::Trim(..)
                     | Target::Nothing => continue,

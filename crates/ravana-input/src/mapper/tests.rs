@@ -320,6 +320,19 @@ fn a_routed_key_presses_only_its_route() {
     assert_eq!(run.last.buttons & pad::LEFT_STICK, pad::LEFT_STICK);
 }
 
+/// Mouse4 on foot is a pointer key: held, it presses nothing and the
+/// mapper says it is held; let go, it no longer is.
+#[test]
+fn the_pointer_key_is_held() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("Mouse4"))]);
+    let pad = run.step(&[]);
+    assert!(run.mapper.pointer());
+    assert_eq!(pad, Pad::default());
+    run.step(&[Event::Up(key("Mouse4"))]);
+    assert!(!run.mapper.pointer());
+}
+
 /// Mouse4 at the wheel is a free-look key: held, it presses nothing and
 /// the mapper says it is held; let go, it no longer is.
 #[test]

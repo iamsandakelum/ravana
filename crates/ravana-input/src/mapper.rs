@@ -276,8 +276,8 @@ pub struct Mapper {
     /// Whether the next step lets go of every control no key holds at
     /// once, the window having lost the keyboard and mouse.
     at_once: bool,
-    /// Whether a free-look key was held at the last step.
-    free_look: bool,
+    /// What the keys held at the last step asked of the mouse.
+    modes: Modes,
     /// The keys whose presses go to other controls too, or instead, as the
     /// unarmed click and the dive key ask.
     routes: Vec<Route>,
@@ -309,7 +309,7 @@ impl Default for Mapper {
             fired: None,
             presses: 0,
             at_once: false,
-            free_look: false,
+            modes: Modes::default(),
             routes: Vec::new(),
             squeezes: [None; 2],
             stepped: None,
@@ -318,6 +318,16 @@ impl Default for Mapper {
             held_over: [false; 2],
         }
     }
+}
+
+/// What the keys held ask of the mouse.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Modes {
+    /// A free-look key is held: the mouse turns the camera where it flies
+    /// or steers.
+    free_look: bool,
+    /// A pointer key is held: the mouse points the right stick.
+    pointer: bool,
 }
 
 /// What the keys held hold in one step.
@@ -333,6 +343,8 @@ struct Holding {
     walk: bool,
     /// Whether a free-look key is held.
     free_look: bool,
+    /// Whether a pointer key is held.
+    pointer: bool,
     /// Whether a key squeezes each trigger, in [`SQUEEZED`]'s order.
     squeezed: [bool; 2],
     /// How the trims held move each trigger's squeeze, in [`SQUEEZED`]'s
@@ -426,10 +438,11 @@ impl Mapper {
             sticks,
             walk,
             free_look,
+            pointer,
             squeezed,
             trims,
         } = self.holding(table);
-        self.free_look = free_look;
+        self.modes = Modes { free_look, pointer };
         let step = self
             .stepped
             .replace(now)
@@ -580,6 +593,7 @@ impl Mapper {
             Output::Axis(_)
             | Output::Walk
             | Output::FreeLook
+            | Output::Pointer
             | Output::Squeeze(_)
             | Output::Trim(..)
             | Output::Nothing => {}
@@ -670,7 +684,13 @@ impl Mapper {
     /// Whether a free-look key was held at the last step.
     #[must_use]
     pub(crate) const fn free_look(&self) -> bool {
-        self.free_look
+        self.modes.free_look
+    }
+
+    /// Whether a pointer key was held at the last step.
+    #[must_use]
+    pub(crate) const fn pointer(&self) -> bool {
+        self.modes.pointer
     }
 
     /// Moves each trigger's squeeze on by a step of `step`: where a key
@@ -734,6 +754,7 @@ impl Mapper {
                 }
                 Some(Output::Walk) => holding.walk = true,
                 Some(Output::FreeLook) => holding.free_look = true,
+                Some(Output::Pointer) => holding.pointer = true,
                 Some(Output::Squeeze(control)) => {
                     if let Some(at) = SQUEEZED.iter().position(|side| *side == control) {
                         holding.squeezed[at] = true;

@@ -237,6 +237,9 @@ pub enum Target {
     Sticks,
     /// Hands the mouse back to the camera while it flies or steers.
     FreeLook,
+    /// Hands the mouse to a pointer on the right stick while held, as on
+    /// the wheels, for a dial, a lock or a reel.
+    Pointer,
     /// Pulls a trigger partway while held: half at first each time, then
     /// as far as its trims move it.
     Squeeze(Control),
@@ -257,6 +260,7 @@ impl Target {
             Self::Walk
             | Self::Sticks
             | Self::FreeLook
+            | Self::Pointer
             | Self::Squeeze(_)
             | Self::Trim(..)
             | Self::Nothing => None,
