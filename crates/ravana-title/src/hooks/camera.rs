@@ -36,9 +36,19 @@ pub struct LookInput {
 /// left positive, then the pitch, up positive, two floats.
 pub const TURN: usize = 0x00;
 
+/// Where it keeps its own factors on the heading and the pitch, two
+/// floats the fill multiplies the stick's turn by: both 0 while the game
+/// holds the camera's look still.
+pub const FACTORS: usize = 0x20;
+
 /// Where it keeps its zoom's factors on the heading and the pitch, two
-/// floats, already in the turn.
+/// floats, already in the turn: both 0 while the game holds the camera's
+/// look still.
 pub const ZOOM: usize = 0x30;
+
+/// Where it keeps a word the fill leaves the turn at nothing for while it
+/// is 0, as while the game holds the camera's look still.
+pub const LOOK_ON: usize = 0x34C;
 
 /// Where it keeps how hard the look input is held, squared, a float: the
 /// vehicles' cameras hold off swinging back while it is above 0.
@@ -137,8 +147,8 @@ impl LookInput {
 #[cfg(test)]
 mod tests {
     use super::{
-        HELD_AT, LOOK_INPUT_1_0_2_1, LOOKING, STRENGTH, SWING_ANGLES, SWING_COPY, SWING_OUTPUT,
-        SWING_SHARE, SWING_SPRINGS, TURN, ZOOM,
+        FACTORS, HELD_AT, LOOK_INPUT_1_0_2_1, LOOK_ON, LOOKING, STRENGTH, SWING_ANGLES, SWING_COPY,
+        SWING_OUTPUT, SWING_SHARE, SWING_SPRINGS, TURN, ZOOM,
     };
 
     /// The end of build 1.0.2.1's code and the start of its data, as
@@ -149,7 +159,7 @@ mod tests {
     const DATA_START: usize = 0x67E_2000;
 
     /// Where a look block's first part of its own begins: every field
-    /// Ravana touches lies before it.
+    /// Ravana writes lies before it, and the word it only reads past it.
     const FIRST_PART: usize = 0xA0;
 
     /// The fill lies in the code with a start a jump fits in and nothing
@@ -181,7 +191,8 @@ mod tests {
         const { assert!(SWING_COPY + 16 <= SWING_SHARE && SWING_COPY.is_multiple_of(16)) };
         assert!(look.engine_clock >= DATA_START);
         assert_eq!(look.frame_count, look.engine_clock + 4);
-        const { assert!(TURN + 8 <= ZOOM && ZOOM + 8 <= STRENGTH) };
+        const { assert!(TURN + 8 <= FACTORS && FACTORS + 8 <= ZOOM && ZOOM + 8 <= STRENGTH) };
+        const { assert!(LOOK_ON >= FIRST_PART && LOOK_ON.is_multiple_of(4)) };
         const { assert!(STRENGTH + 4 <= HELD_AT && HELD_AT + 4 <= LOOKING) };
         const { assert!(LOOKING < FIRST_PART) };
         let base = 0x1_4000_0000;

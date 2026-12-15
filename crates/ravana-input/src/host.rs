@@ -48,12 +48,14 @@ use crate::capture;
 use crate::context::{self, Context, Micros};
 use crate::device::{self, Device};
 use crate::focus::{self, Gate, Switch};
-use crate::game::GameView;
+use crate::follow;
+use crate::game::{GameView, Readers, Steady};
 use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
-use crate::lost::Lost;
+use crate::layout::{self, Family, Situation};
+use crate::lost::{self, Lost};
 use crate::map;
-use crate::mapper::{Event, Mapper};
+use crate::mapper::{Event, Mapper, Route};
 use crate::menu::{self, Feed};
 use crate::motion::{self, Look, Pointer, Speed, Wheel};
 use crate::pad::{self, Pad};
@@ -84,10 +86,6 @@ const PROBE: Duration = Duration::from_secs(1);
 
 /// XInput's controller slots.
 const SLOTS: usize = 4;
-
-/// The virtual keys of the mouse's buttons 1 to 5 as Windows numbers them,
-/// before any swap of the first two.
-const BUTTON_KEYS: [u32; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
 
 /// How many losses and returns of the keyboard and mouse are logged.
 const SWITCHES_TOLD: u32 = 8;
@@ -175,11 +173,36 @@ struct Input {
     /// The input the game gives the right stick to, by its name's hash,
     /// as last read.
     stick: Option<u32>,
+    /// The readings of the input the right stick is given to, held a while.
+    stick_steady: Steady<u32>,
+    /// The readings of the game having a melee attack on and its attack
+    /// off, held a while.
+    melee_steady: Steady<()>,
     /// When the inputs on the right stick were last read.
     stick_read: Micros,
+    /// The inputs seen reading the right stick so far, by their names'
+    /// hashes, each logged once.
+    heard: Vec<u32>,
     /// When the game's attack and melee inputs were last read, and whether
     /// it then had a melee attack on and its attack off.
     melee: (Micros, bool),
+    /// When the game's script trigger inputs were last read, and whether a
+    /// script then read both triggers.
+    drill: (Micros, bool),
+    /// When the game's live mappings were last read for its layout.
+    layout_read: Micros,
+    /// When the game's parachute controls and a fight's own inputs, its
+    /// block, counter or strafe, were last read, and whether it then read
+    /// each.
+    parachute: (Micros, bool, bool),
+    /// When the game's dive input was last read, and the one button it
+    /// then read its dive on, while it did.
+    dive: (Micros, Option<Control>),
+    /// The keys routed to other controls this step.
+    routes: Vec<Route>,
+    /// Whether the game held its camera on foot at the last step, and how
+    /// many changes of it were logged.
+    held: (bool, u32),
     /// Whether the player aimed at the last read: the aim key held or
     /// latched, or the aim trigger pulled at least halfway.
     aiming: bool,
@@ -242,8 +265,17 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         keys_pad: Pad::default(),
         wheel_up: false,
         stick: None,
+        stick_steady: Steady::new(),
+        melee_steady: Steady::new(),
         stick_read: 0,
+        heard: Vec::new(),
         melee: (0, false),
+        drill: (0, false),
+        layout_read: 0,
+        parachute: (0, false, false),
+        dive: (0, None),
+        routes: Vec::new(),
+        held: (false, 0),
         aiming: false,
         watched: 0,
         unread: None,
@@ -338,14 +370,7 @@ impl Input {
             None
         };
         self.map.step(on_map, point, &mut events);
-        let hands = if self.melee.1 {
-            Some(true)
-        } else {
-            self.unarmed
-        };
-        let punch = unarmed_click() && motion::punches(&table.settings().mouse, context, hands);
-        self.mapper
-            .left_also(punch.then(|| melee_control(table)).flatten());
+        self.arrange(context, table);
         let mut keys = self
             .mapper
             .step(&events, context, table, now, crate::gameinput::delivery());
@@ -380,6 +405,48 @@ impl Input {
             self.watched = now;
             crate::reload(false);
         }
+    }
+
+    /// Tells the mapper what the game asks of the keys in `context` beyond
+    /// what `table` binds: the left button punching with empty hands, or in
+    /// a fight a script holds, the duck keys diving while the game reads its
+    /// dive, and keys raising the triggers gradually while a script reads
+    /// both on foot.
+    fn arrange(&mut self, context: Context, table: &bindings::Table) {
+        let hands = if self.melee.1 {
+            Some(true)
+        } else {
+            self.unarmed
+        };
+        let punch = unarmed_click() && motion::punches(&table.settings().mouse, context, hands);
+        self.routes.clear();
+        if punch && let Some(control) = melee_control(table) {
+            self.routes.push(Route {
+                key: Key::mouse(1),
+                control,
+                only: false,
+            });
+        }
+        let free_foot = matches!(
+            context.stack,
+            Stack::Base(Layer::OnFoot | Layer::Aiming, None)
+        ) && !context.soft_menu;
+        if let Some(control) = self.dive.1.filter(|_| free_foot) {
+            for key in action_keys(table, Layer::OnFoot, "duck") {
+                self.routes.push(Route {
+                    key: *key,
+                    control,
+                    only: true,
+                });
+            }
+        }
+        self.mapper.route(&self.routes);
+        let on_foot = matches!(
+            context.stack,
+            Stack::Base(Layer::OnFoot | Layer::Aiming, None)
+        );
+        self.mapper
+            .drill(self.drill.1 && on_foot && !context.soft_menu);
     }
 
     /// Turns what the keyboard and mouse reported while the game's window
@@ -437,7 +504,13 @@ impl Input {
     /// as a release Raw Input lost would leave them held; the first few
     /// are logged.
     fn let_go_of_lost(&mut self, now: Micros, events: &mut Vec<Event>) {
-        let released = self.lost.released(self.gate.held(), says_up, now);
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        let read = (swapped, lost_buttons());
+        let released = self.lost.released(
+            self.gate.held(),
+            |key| lost::says_up(key, read, async_down, scan_key),
+            now,
+        );
         for key in released {
             self.gate.let_go(key);
             if !self.asked[key.index()] {
@@ -562,9 +635,13 @@ impl Input {
         } else if let Some(game) = crate::game_view() {
             let signals = game.signals();
             let aiming = self.aiming;
+            let fighting = context::fighting(self.melee.1, self.parachute.2) && fight_keys();
+            let parachuting = self.parachute.1;
             (
-                signals
-                    .map(|signals| context::aimed(context::derive(&signals, false, false), aiming)),
+                signals.map(|signals| {
+                    let context = context::aimed(context::derive(&signals, false, false), aiming);
+                    context::parachuting(context::fought(context, fighting), parachuting)
+                }),
                 signals,
             )
         } else {
@@ -578,9 +655,16 @@ impl Input {
         if open {
             self.stick = None;
             self.melee.1 = false;
+            self.drill.1 = false;
+            self.dive.1 = None;
+            self.parachute.1 = false;
+            self.parachute.2 = false;
         } else {
+            self.read_dive(now);
+            self.read_parachute(now);
             self.read_stick(now);
             self.read_melee(now);
+            self.read_drill(now);
         }
         self.note_unread(wanted.is_some(), now);
         let first = !self.read_yet && wanted.is_some();
@@ -606,7 +690,9 @@ impl Input {
                 if shows { "shows" } else { "is gone" }
             );
         }
-        self.context.current()
+        let context = self.context.current();
+        self.read_layout(now, context);
+        context
     }
 
     /// Reads at `now`, at most every [`STICK_EVERY`], which input the game
@@ -617,7 +703,22 @@ impl Input {
             return;
         }
         self.stick_read = now;
-        let given = crate::game_view().and_then(|game| game.stick_readers()?.given_to());
+        let seated = matches!(
+            self.context.current().stack,
+            Stack::Base(
+                Layer::Driving | Layer::Bicycle | Layer::Aircraft | Layer::Passenger,
+                _
+            )
+        );
+        let readers = crate::game_view().and_then(crate::game::Live::stick_readers);
+        for hash in readers.iter().flat_map(Readers::heard) {
+            if !self.heard.contains(&hash) && self.heard.len() < HEARD_MOST {
+                self.heard.push(hash);
+                tracing::info!(target: "input", input = format_args!("{hash:#010x}"), "an input of the game reads the right stick");
+            }
+        }
+        let read = readers.and_then(|readers| readers.given_to(seated && wheel_stick()));
+        let given = self.stick_steady.step(read, now, read_hold());
         if given != self.stick {
             if let Some(input) = given {
                 tracing::info!(target: "input", input = format_args!("{input:#010x}"), "an input other than the camera's look reads the right stick; the mouse points the stick (RAVANA_MINIGAME_STICK)");
@@ -636,9 +737,13 @@ impl Input {
             return;
         }
         self.melee.0 = now;
-        let only = crate::game_view()
+        let read = crate::game_view()
             .and_then(crate::game::Live::melee_only)
             .unwrap_or(false);
+        let only = self
+            .melee_steady
+            .step(read.then_some(()), now, read_hold())
+            .is_some();
         if only != self.melee.1 {
             if only {
                 tracing::info!(target: "input", "the game reads its melee attacks and not its attack; the left button presses the melee attack (RAVANA_MELEE_CLICK)");
@@ -646,6 +751,117 @@ impl Input {
                 tracing::info!(target: "input", "the game reads its attack again");
             }
             self.melee.1 = only;
+        }
+    }
+
+    /// Reads at `now`, at most every [`LAYOUT_EVERY`], which of its layouts
+    /// the game's live mappings are in for the half of `context`, on foot
+    /// or at the wheel with nothing over it, while `RAVANA_LIVE_LAYOUT` is
+    /// on and the game's build is known; the keys follow it.
+    fn read_layout(&mut self, now: Micros, context: Context) {
+        if !live_layout() || now.saturating_sub(self.layout_read) < LAYOUT_EVERY {
+            return;
+        }
+        self.layout_read = now;
+        let (family, situation) = match context.stack {
+            Stack::Base(Layer::OnFoot | Layer::Aiming, None) => (Family::OnFoot, Situation::OnFoot),
+            Stack::Base(Layer::Driving, None) => (Family::Vehicle, Situation::Vehicle),
+            _ => return,
+        };
+        let telling: Vec<(u32, &str)> = layout::TELLING
+            .iter()
+            .filter(|(_, at, _)| *at == situation)
+            .map(|(hash, _, action)| (*hash, *action))
+            .collect();
+        let hashes: Vec<u32> = telling.iter().map(|(hash, _)| *hash).collect();
+        let Some(buttons) = crate::game_view().and_then(|game| game.buttons_of(&hashes)) else {
+            return;
+        };
+        let seen: Vec<(&str, u16)> = telling
+            .iter()
+            .zip(buttons)
+            .map(|((_, action), buttons)| (*action, buttons))
+            .collect();
+        follow::live(family, layout::fitting(situation, &seen));
+    }
+
+    /// Reads at `now`, at most every [`STICK_EVERY`], whether the game reads
+    /// its parachute's controls, its brakes, turns, pitch or smoke, and a
+    /// fight's own inputs, its block, counter or strafe, while
+    /// `RAVANA_PARACHUTE_KEYS` or `RAVANA_FIGHT_KEYS` is on and the game's
+    /// build is known; a change of either is logged.
+    fn read_parachute(&mut self, now: Micros) {
+        if !(parachute_keys() || fight_keys()) || now.saturating_sub(self.parachute.0) < STICK_EVERY
+        {
+            return;
+        }
+        self.parachute.0 = now;
+        let live = crate::game_view().and_then(|game| game.live_of(&WATCHED));
+        let (parachute, fight) = live
+            .as_deref()
+            .map_or((&[][..], &[][..]), |live| live.split_at(PARACHUTE.len()));
+        let fighting = fight.contains(&true);
+        if fighting != self.parachute.2 {
+            if fighting {
+                tracing::info!(target: "input", "the game reads a fight's own inputs");
+            } else {
+                tracing::info!(target: "input", "the game no longer reads a fight's own inputs");
+            }
+            self.parachute.2 = fighting;
+        }
+        let reads = parachute_keys() && parachute.contains(&true);
+        if reads != self.parachute.1 {
+            if reads {
+                tracing::info!(target: "input", "the game reads its parachute's controls; the keys follow the parachute (RAVANA_PARACHUTE_KEYS)");
+            } else {
+                tracing::info!(target: "input", "the game no longer reads its parachute's controls");
+            }
+            self.parachute.1 = reads;
+        }
+    }
+
+    /// Reads at `now`, at most every [`STICK_EVERY`], the one button the
+    /// game reads its dive on while its dive input is live, as in the
+    /// water, while `RAVANA_DIVE_KEY` is on and the game's build is known;
+    /// a change is logged.
+    fn read_dive(&mut self, now: Micros) {
+        if !dive_key() || now.saturating_sub(self.dive.0) < STICK_EVERY {
+            return;
+        }
+        self.dive.0 = now;
+        let button = crate::game_view()
+            .and_then(|game| game.buttons_of(&[DIVE]))
+            .and_then(|buttons| buttons.first().copied())
+            .and_then(layout::single_button);
+        if button != self.dive.1 {
+            if let Some(control) = button {
+                tracing::info!(target: "input", button = control.name(), "the game reads its dive; the duck keys dive (RAVANA_DIVE_KEY)");
+            } else {
+                tracing::info!(target: "input", "the game no longer reads its dive; the duck keys duck");
+            }
+            self.dive.1 = button;
+        }
+    }
+
+    /// Reads at `now`, at most every [`STICK_EVERY`], whether a script of
+    /// the game reads both triggers at once, as a drill does, while
+    /// `RAVANA_TRIGGER_PAIRS` is on and the game's build is known; a change
+    /// is logged.
+    fn read_drill(&mut self, now: Micros) {
+        if !trigger_pairs() || now.saturating_sub(self.drill.0) < STICK_EVERY {
+            return;
+        }
+        self.drill.0 = now;
+        let both = crate::game_view()
+            .and_then(crate::game::Live::script_triggers)
+            .unwrap_or(false);
+        if both != self.drill.1 {
+            if both {
+                tracing::info!(target: "input", "a script reads both triggers; keys raise them gradually (RAVANA_TRIGGER_PAIRS)");
+            } else {
+                tracing::info!(target: "input", "no script reads both triggers; keys pull them fully again");
+            }
+            self.drill.1 = both;
         }
     }
 
@@ -670,11 +886,34 @@ impl Input {
         }
     }
 
+    /// Whether the game holds its camera at `now` with the player on foot
+    /// and nothing over it, as in a minigame, while `RAVANA_CAMERA_LOCK` is
+    /// on: the mouse then points the right stick. The first few changes are
+    /// logged.
+    fn camera_held(&mut self, context: Context, now: Micros) -> bool {
+        let held = context.stack == Stack::Base(Layer::OnFoot, None)
+            && !context.soft_menu
+            && camera::held(now);
+        if held != self.held.0 {
+            self.held.0 = held;
+            self.held.1 = self.held.1.saturating_add(1);
+            if self.held.1 <= HELD_TOLD {
+                if held {
+                    tracing::info!(target: "input", "the game holds its camera still; the mouse points the right stick (RAVANA_CAMERA_LOCK)");
+                } else {
+                    tracing::info!(target: "input", "the game's camera is free again");
+                }
+            }
+        }
+        held
+    }
+
     /// Hands the mouse's `motion` on where the situation gives it a place,
     /// the situation being `context`, whether the player aims, and the
     /// stick the game looks with, `looks_with`: on the wheels the pointer on
     /// that stick; in play, while the game gives the right stick to an input
-    /// other than its camera's look, the pointer on the right stick; else
+    /// other than its camera's look, or holds its camera on foot, the
+    /// pointer on the right stick; else
     /// the game's camera while it takes the motion,
     /// else that stick by the mouse's speed over the frame the game is in;
     /// in menus whose pointer is hidden that stick by the mouse's speed too,
@@ -690,7 +929,9 @@ impl Input {
     ) {
         let mouse = table.settings().mouse;
         let wheel = matches!(context.stack, Stack::Base(_, Some(Layer::Wheel)));
-        let given = self.stick.is_some()
+        let held = self.camera_held(context, now);
+        let pointing = self.mapper.pointer() && pointer_key();
+        let given = (self.stick.is_some() || held || pointing)
             && matches!(context.stack, Stack::Base(_, None))
             && !context.soft_menu;
         let steering = match context.stack {
@@ -764,6 +1005,60 @@ impl Input {
 /// second.
 const STICK_EVERY: Micros = 50_000;
 
+/// How many inputs reading the right stick are logged, each once.
+const HEARD_MOST: usize = 64;
+
+/// How often the game's live mappings are read for its layout: twice a
+/// second.
+const LAYOUT_EVERY: Micros = 500_000;
+
+/// How many changes of the game holding its camera are logged.
+const HELD_TOLD: u32 = 16;
+
+/// Whether the keys follow the layout the game's live mappings are in,
+/// `RAVANA_LIVE_LAYOUT`, on unless 0: the buttons the game reads its
+/// sprint, jump, duck and other inputs on tell its layout on foot, and
+/// those of its driving inputs at the wheel.
+fn live_layout() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_LIVE_LAYOUT").is_none_or(|value| value != "0"))
+}
+
+/// How long a reading of the game's inputs that gives the right stick
+/// away, or turns the attack off, holds against readings that do not,
+/// `RAVANA_READ_HOLD`, on unless 0: a fifth of a second. The game turns a
+/// script's disabled inputs on again as each frame's input starts, until
+/// the script turns them off later in the frame, so a reading taken
+/// between the two misses them; held, the stick stays the minigame's and
+/// the click the fight's.
+fn read_hold() -> Micros {
+    static HOLD: OnceLock<Micros> = OnceLock::new();
+    *HOLD.get_or_init(|| {
+        if std::env::var_os("RAVANA_READ_HOLD").is_some_and(|value| value == "0") {
+            0
+        } else {
+            200_000
+        }
+    })
+}
+
+/// Whether the weapon and radio wheel's selection reading the right stick
+/// in a vehicle leaves the mouse to the camera, `RAVANA_WHEEL_STICK`, on
+/// unless 0: the radio's list reads it there, and a pointer held off its
+/// middle kept changing the station.
+fn wheel_stick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_WHEEL_STICK").is_none_or(|value| value != "0"))
+}
+
+/// Whether a pointer key held, Mouse4 or Right Alt on foot by default,
+/// hands the mouse to a pointer on the right stick, `RAVANA_POINTER_KEY`,
+/// on unless 0: for a dial, a lock or a reel the game's inputs do not show.
+fn pointer_key() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_POINTER_KEY").is_none_or(|value| value != "0"))
+}
+
 /// Whether the mouse points the right stick while the game gives it to an
 /// input other than the camera's look, `RAVANA_MINIGAME_STICK`, on unless
 /// 0: a minigame's lock, dial or reel, which the camera would otherwise
@@ -771,6 +1066,24 @@ const STICK_EVERY: Micros = 50_000;
 fn minigame_stick() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_MINIGAME_STICK").is_none_or(|value| value != "0"))
+}
+
+/// Whether keys raise the triggers gradually while a script of the game
+/// reads both at once on foot, as a drill does, `RAVANA_TRIGGER_PAIRS`, on
+/// unless 0.
+fn trigger_pairs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_TRIGGER_PAIRS").is_none_or(|value| value != "0"))
+}
+
+/// Whether the keys follow the fist fight's layer while the game holds a
+/// fight that reads its melee attacks and not its attack, and reads a
+/// fight's own inputs, `RAVANA_FIGHT_KEYS`, on unless 0: the left button and
+/// R attack, Space dodges, the right button locks on and F grapples, where
+/// the trigger the left button pulls grapples and the attack is off.
+fn fight_keys() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_FIGHT_KEYS").is_none_or(|value| value != "0"))
 }
 
 /// Whether the left button presses the melee attack while the game has a
@@ -809,22 +1122,11 @@ fn shown_in_front(window: usize) -> bool {
 /// for, nor for Pause or the wheel. A key of the numeric keypad is down
 /// when its number or the arrow or other key it is with Num Lock off is.
 fn windows_down(key: Key, swapped: bool) -> Option<bool> {
-    let async_down = |virtual_key: u32| {
-        let state = unsafe { GetAsyncKeyState(i32::try_from(virtual_key).unwrap_or(0)) };
-        state < 0
-    };
     if let Some(number) = key.mouse_number() {
-        let physical = match (swapped, number) {
-            (true, 1) => 2,
-            (true, 2) => 1,
-            (_, number) => number,
-        };
-        let virtual_key = BUTTON_KEYS.get(usize::from(physical).checked_sub(1)?)?;
-        return Some(async_down(*virtual_key));
+        return Some(async_down(lost::button_key(number, swapped)?));
     }
     let (code, extended) = key.scan_code()?;
-    let scan = u32::from(code) | if extended { 0xE000 } else { 0 };
-    let virtual_key = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) };
+    let virtual_key = scan_key(code, extended);
     if virtual_key == 0 {
         return None;
     }
@@ -889,6 +1191,60 @@ fn unwired(slot: u32) -> bool {
 fn unarmed_click() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_UNARMED_CLICK").is_none_or(|value| value != "0"))
+}
+
+/// The hashes of the names of the game's parachute controls: its brakes,
+/// turns, pitch and smoke.
+const PARACHUTE: [u32; 5] = [
+    0x272B_D8BA,
+    0x948B_3EA7,
+    0x8EC9_20BF,
+    0xF052_6228,
+    0x2574_FAB0,
+];
+
+/// The hashes of the names of a fight's own inputs: its block, counter and
+/// strafe, which no other of the game's input contexts reads.
+const FIGHT: [u32; 3] = [0xB5EE_EFB7, 0xEF3A_81B7, 0xC215_9568];
+
+/// The parachute's controls, then a fight's own inputs.
+const WATCHED: [u32; 8] = [
+    PARACHUTE[0],
+    PARACHUTE[1],
+    PARACHUTE[2],
+    PARACHUTE[3],
+    PARACHUTE[4],
+    FIGHT[0],
+    FIGHT[1],
+    FIGHT[2],
+];
+
+/// Whether the keys follow the parachute's layer while the game reads its
+/// parachute's controls, `RAVANA_PARACHUTE_KEYS`, on unless 0.
+fn parachute_keys() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_PARACHUTE_KEYS").is_none_or(|value| value != "0"))
+}
+
+/// The hash of the name of the game's dive input.
+const DIVE: u32 = 0x0605_2D11;
+
+/// Whether the keys of the duck action on foot press the button the game
+/// reads its dive on while its dive input is live, as in the water,
+/// `RAVANA_DIVE_KEY`, on unless 0.
+fn dive_key() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_DIVE_KEY").is_none_or(|value| value != "0"))
+}
+
+/// The keys `table` binds to `layer`'s action `name`; none when it has
+/// no such action.
+fn action_keys<'a>(table: &'a bindings::Table, layer: Layer, name: &str) -> &'a [Key] {
+    table
+        .actions(layer)
+        .iter()
+        .position(|action| action.name == name)
+        .map_or(&[], |index| table.bound(layer, index))
 }
 
 /// The control the on-foot melee action presses under `table`.
@@ -1108,24 +1464,24 @@ fn read_message(reports: &mut Reports, wheel: &mut Wheel, handle: HRAWINPUT, gam
     read_report(&raw, reports, wheel, swapped, game);
 }
 
-/// Whether Windows says the keyboard's `key` is up now; never for a key
-/// Windows names no virtual key for, nor for Pause, a mouse button or the
-/// wheel. A key of the numeric keypad is up only when both its number and
-/// the arrow or other key it is with Num Lock off are.
-fn says_up(key: Key) -> bool {
-    let Some((code, extended)) = key.scan_code() else {
-        return false;
-    };
+/// Whether Windows says the virtual key `virtual_key` is down now.
+fn async_down(virtual_key: u32) -> bool {
+    let state = unsafe { GetAsyncKeyState(i32::try_from(virtual_key).unwrap_or(0)) };
+    state < 0
+}
+
+/// The virtual key of the scan code `code`, extended or not; 0 for none.
+fn scan_key(code: u8, extended: bool) -> u32 {
     let scan = u32::from(code) | if extended { 0xE000 } else { 0 };
-    let virtual_key = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) };
-    if virtual_key == 0 {
-        return false;
-    }
-    let up = |virtual_key: u32| {
-        let state = unsafe { GetAsyncKeyState(i32::try_from(virtual_key).unwrap_or(0)) };
-        state >= 0
-    };
-    up(virtual_key) && key::keypad_number(code, extended).is_none_or(up)
+    unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) }
+}
+
+/// Whether held mouse buttons Windows says are up are let go too,
+/// `RAVANA_LOST_BUTTONS`, on unless 0: a button's release the window or
+/// the reading missed left it aiming or firing until clicked again.
+fn lost_buttons() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_LOST_BUTTONS").is_none_or(|value| value != "0"))
 }
 
 /// Reads one report: a key, or the mouse's buttons, wheel and motion,

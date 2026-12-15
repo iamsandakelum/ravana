@@ -1,12 +1,55 @@
-//! Keys held that the keyboard says are up. A release Raw Input never
-//! reports, or one the reading loses, would leave a key held for good: a
-//! direction held so cancels the opposite one, and the key does nothing
-//! until it is pressed and let go again. While the game's window is in
-//! front, a key the input thread holds that Windows has said is up for a
-//! while is let go.
+//! Keys and mouse buttons held that Windows says are up. A release Raw
+//! Input never reports, or one the reading loses, would leave a key held
+//! for good: a direction held so cancels the opposite one, a button held
+//! keeps aiming or firing, and the key does nothing until it is pressed
+//! and let go again. While the game's window is in front, a key or button
+//! the input thread holds that Windows has said is up for a while is let
+//! go; the mouse's buttons while `RAVANA_LOST_BUTTONS` is on.
 
 use crate::context::Micros;
-use crate::key::{KEYS, Key};
+use crate::key::{self, KEYS, Key};
+
+/// The virtual keys of the mouse's buttons 1 to 5 as Windows numbers them,
+/// before any swap of the first two.
+pub(crate) const BUTTON_KEYS: [u32; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
+
+/// The virtual key Windows tells the state of the mouse's button `number`
+/// by, its first two buttons swapped when `swapped`.
+pub(crate) fn button_key(number: u8, swapped: bool) -> Option<u32> {
+    let physical = match (swapped, number) {
+        (true, 1) => 2,
+        (true, 2) => 1,
+        (_, number) => number,
+    };
+    BUTTON_KEYS
+        .get(usize::from(physical).checked_sub(1)?)
+        .copied()
+}
+
+/// Whether Windows says `key` is up, `down` saying whether it says a
+/// virtual key is down: a mouse button, when `buttons`, by its button's
+/// virtual key, the first two swapped when `swapped`; a key of the keyboard
+/// by `virtual_key`, the virtual key of a scan code and whether it is
+/// extended, 0 for none, a key of the numeric keypad only when both its
+/// number and the key it is with Num Lock off are up. Never a key with no
+/// virtual key, nor Pause or the wheel.
+pub(crate) fn says_up(
+    key: Key,
+    (swapped, buttons): (bool, bool),
+    down: impl Fn(u32) -> bool,
+    virtual_key: impl Fn(u8, bool) -> u32,
+) -> bool {
+    if let Some(number) = key.mouse_number() {
+        return buttons && button_key(number, swapped).is_some_and(|button| !down(button));
+    }
+    let Some((code, extended)) = key.scan_code() else {
+        return false;
+    };
+    let pressed = virtual_key(code, extended);
+    pressed != 0
+        && !down(pressed)
+        && key::keypad_number(code, extended).is_none_or(|number| !down(number))
+}
 
 /// How long Windows must say a held key is up before it is let go: longer
 /// than a release takes to reach the input thread.
@@ -55,8 +98,45 @@ impl Lost {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lost, UP_FOR};
+    use super::{Lost, UP_FOR, button_key, says_up};
     use crate::key::{KEYS, Key};
+
+    /// A mouse button counts as up when Windows says its button is up, the
+    /// first two by each other's keys while swapped, and never while the
+    /// buttons are left out, as they were; a keyboard key by its virtual
+    /// key; the wheel never.
+    #[test]
+    fn mouse_buttons_count_as_up_too() {
+        let only_primary_up = |virtual_key: u32| virtual_key != 0x01;
+        let letter = |_: u8, _: bool| 0x44;
+        let up = |name: &str, swapped: bool, buttons: bool| {
+            says_up(
+                Key::named(name).unwrap(),
+                (swapped, buttons),
+                only_primary_up,
+                letter,
+            )
+        };
+        assert!(up("Mouse1", false, true));
+        assert!(!up("Mouse1", false, false), "buttons left out");
+        assert!(
+            !up("Mouse1", true, true),
+            "swapped: its key is the second's"
+        );
+        assert!(up("Mouse2", true, true));
+        assert!(!up("Mouse4", false, true));
+        assert!(!up("D", false, true));
+        assert!(says_up(
+            Key::named("D").unwrap(),
+            (false, true),
+            |_| false,
+            letter
+        ));
+        assert!(!says_up(Key::WHEEL_UP, (false, true), |_| false, letter));
+        assert_eq!(button_key(3, true), Some(0x04));
+        assert_eq!(button_key(5, false), Some(0x06));
+        assert_eq!(button_key(6, false), None);
+    }
 
     /// The key named `name`.
     fn key(name: &str) -> Key {

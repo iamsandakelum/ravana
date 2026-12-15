@@ -5,15 +5,53 @@
 //! wrong, and the last context stays.
 
 use ravana_sys::probe;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use ravana_title::sites::{
     self, HUD_COUNT, HUD_ENTRIES, HUD_STATE_SLOT, InputSites, MODAL_COUNT, REGISTRY_STRIDE,
+    VEHICLE_TAG_BITS_AT, VEHICLE_TAG_COMPONENT,
 };
 
 use crate::context::{Seat, Signals, Vehicle};
 
+mod buttons;
 mod stick;
 
 pub use stick::Readers;
+
+/// A reading of the game that holds for a while against readings without
+/// it: the game turns a script's disabled inputs on again as each frame's
+/// input starts, and the script turns them off later in the frame, so a
+/// reading taken between the two misses what the script asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Steady<T> {
+    /// The value held, and when a reading last gave it.
+    held: Option<(T, u64)>,
+}
+
+impl<T: Copy> Steady<T> {
+    /// Nothing held.
+    pub(crate) const fn new() -> Self {
+        Self { held: None }
+    }
+
+    /// The value at `now` given the reading `read`, holding a value for
+    /// `hold` microseconds after the last reading that gave it: a reading
+    /// with a value takes it at once.
+    pub(crate) fn step(&mut self, read: Option<T>, now: u64, hold: u64) -> Option<T> {
+        if let Some(value) = read {
+            self.held = Some((value, now));
+            return read;
+        }
+        match self.held {
+            Some((value, at)) if now.saturating_sub(at) < hold => Some(value),
+            _ => {
+                self.held = None;
+                None
+            }
+        }
+    }
+}
 
 /// What the keys need of the game, read at once.
 pub trait GameView {
@@ -50,6 +88,19 @@ const WEAPON_HASH_AT: usize = 0x1714;
 
 /// The hash of the fists: no weapon in hand.
 const UNARMED: u32 = 0xA271_9263;
+
+/// The hash of the name of a wheelchair's tag: the game keeps its
+/// on-foot aim and fire in one, though the player sits in it.
+const WHEELCHAIR: u32 = 0xB9C8_D333;
+
+/// The most tags the tag table is read for.
+const MOST_TAGS: u32 = 8192;
+
+/// The most bits a vehicle's tags are read for.
+const MOST_TAG_BITS: u32 = 4096;
+
+/// The wheelchair tag's bit, once found, plus one; 0 before.
+static WHEELCHAIR_BIT: AtomicU32 = AtomicU32::new(0);
 
 /// A whole pointer that can point at the game's heap: canonical, past the
 /// first 64 KiB, aligned to `align`.
@@ -148,7 +199,7 @@ impl Live {
         pools: u64,
         component: usize,
     ) -> Option<(usize, u64)> {
-        if !(1..=512).contains(&stride)
+        if !(1..=1024).contains(&stride)
             || component >= stride
             || !pointer(map, 2)
             || !pointer(pools, 8)
@@ -283,6 +334,67 @@ impl Live {
         Some(self.ped_of(reference) == Some(player))
     }
 
+    /// The bit of the tag named by `hash` among vehicles' tags, below the
+    /// bits a vehicle keeps; `None` when the tags cannot be read or none
+    /// has that name.
+    fn tag_bit(&self, hash: u32) -> Option<u32> {
+        let manager = address(self.global_pointer(self.sites.vehicle_tags)?)?;
+        let table = probe::read_u64(manager + 0x10)?;
+        let kept = probe::read_u32(manager + 0x3C)?;
+        if !pointer(table, 8) || kept == 0 || kept > i32::MAX.unsigned_abs() {
+            return None;
+        }
+        let table = address(table)?;
+        let count = probe::read_u32(table + 0x14)?;
+        let hashes = probe::read_u64(table + 0x18)?;
+        if count == 0 || count > MOST_TAGS || !pointer(hashes, 4) {
+            return None;
+        }
+        let hashes = address(hashes)?;
+        let bit = (0..count).find(|at| {
+            usize::try_from(*at)
+                .ok()
+                .and_then(|at| probe::read_u32(hashes + at * 4))
+                == Some(hash)
+        })?;
+        (bit < kept.min(MOST_TAG_BITS)).then_some(bit)
+    }
+
+    /// Whether `vehicle` is a wheelchair, by its tags; `None` when they
+    /// cannot be read.
+    fn wheelchair(&self, vehicle: u64) -> Option<bool> {
+        let bit = match WHEELCHAIR_BIT.load(Ordering::Acquire) {
+            0 => {
+                let bit = self.tag_bit(WHEELCHAIR)?;
+                WHEELCHAIR_BIT.store(bit + 1, Ordering::Release);
+                bit
+            }
+            known => known - 1,
+        };
+        let untagged = vehicle & !0xF;
+        if !pointer(untagged, 8) {
+            return Some(false);
+        }
+        let handle = probe::read_u32(address(untagged)? + 0x9C)?;
+        if handle & HANDLE_TYPE != 0x4_0000 || handle & INDEX == INDEX {
+            return Some(false);
+        }
+        let [stride, map, pools] = self.sites.vehicle_components;
+        let stride = usize::try_from(probe::read_u32(self.base + stride)?).ok()?;
+        let map = probe::read_u64(self.base + map)?;
+        let pools = probe::read_u64(self.base + pools)?;
+        let index = usize::try_from(handle & INDEX).ok()?;
+        let Some((at, size)) = Self::component(index, stride, map, pools, VEHICLE_TAG_COMPONENT)
+        else {
+            return Some(false);
+        };
+        let word = VEHICLE_TAG_BITS_AT + usize::try_from(bit / 32).ok()? * 4;
+        if u64::try_from(word + 4).ok()? > size {
+            return Some(false);
+        }
+        Some(probe::read_u32(at + word)? >> (bit % 32) & 1 != 0)
+    }
+
     /// The kind of `vehicle`, from its model.
     fn kind_of(vehicle: u64) -> Option<Vehicle> {
         let untagged = vehicle & !0xF;
@@ -382,6 +494,9 @@ impl Live {
         if !self.drives(vehicle, player)? {
             return Some(Seat::Passenger);
         }
+        if wheelchairs() && self.wheelchair(vehicle).unwrap_or(false) {
+            return Some(Seat::Passenger);
+        }
         Some(Seat::Driver(Self::kind_of(vehicle)?))
     }
 }
@@ -430,6 +545,15 @@ impl GameView for Live {
     }
 }
 
+/// Whether a wheelchair counts as a seat someone else drives, so its keys
+/// stay on foot: the game keeps its on-foot aim and fire there, where the
+/// keys at the wheel pressed the triggers for the throttle and the brake.
+/// `RAVANA_WHEELCHAIR`, on unless 0.
+fn wheelchairs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_WHEELCHAIR").is_none_or(|value| value != "0"))
+}
+
 /// A game for tests: whatever signals it is given.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -451,6 +575,21 @@ mod tests {
     use super::{Fake, GameView, Live, UNARMED, WEAPON_HASH_AT, pointer};
     use crate::context::{Seat, Signals};
     use ravana_title::sites::{HUD_COUNT, HUD_ENTRIES, HUD_STATE_SLOT, InputSites};
+
+    /// A value read holds against readings without it for the hold, then
+    /// goes; a new value is taken at once.
+    #[test]
+    fn a_steady_reading_holds_a_while() {
+        let mut steady = super::Steady::new();
+        assert_eq!(steady.step(Some(7_u32), 1_000, 200), Some(7));
+        assert_eq!(steady.step(None, 1_100, 200), Some(7));
+        assert_eq!(steady.step(Some(9), 1_150, 200), Some(9));
+        assert_eq!(steady.step(None, 1_349, 200), Some(9));
+        assert_eq!(steady.step(None, 1_350, 200), None);
+        assert_eq!(steady.step(None, 1_360, 200), None);
+        assert_eq!(steady.step(Some(3), 1_400, 0), Some(3));
+        assert_eq!(steady.step(None, 1_400, 0), None, "no hold");
+    }
 
     /// The fake game says what it is told, or nothing.
     #[test]
@@ -505,6 +644,9 @@ mod tests {
             input_values: 0x90,
             input_owner: 0x98,
             input_sources: 0xA0,
+            mapping_classes: [0xA8, 0xB0, 0xB8],
+            vehicle_components: [0xC0, 0xC8, 0xD0],
+            vehicle_tags: 0xD8,
         }));
         memory[global(0x10)] = 1;
         let manager = 0x200;
@@ -530,6 +672,69 @@ mod tests {
         assert_eq!(live.signals(), None);
         memory[global(0x38)] = 0x10;
         assert_eq!(Live::new(base, sites).signals(), None);
+    }
+
+    /// A vehicle whose tags hold the wheelchair's bit is a wheelchair, the
+    /// bit found by its name's hash among the tags and kept; one without
+    /// the bit, or of another type, is not.
+    #[test]
+    fn reads_a_wheelchair() {
+        use super::{WHEELCHAIR, WHEELCHAIR_BIT};
+        use ravana_title::sites::{VEHICLE_TAG_BITS_AT, VEHICLE_TAG_COMPONENT};
+        assert!(ravana_sys::probe::install());
+        let mut memory = vec![0_u64; 0x800];
+        let base = memory.as_mut_ptr().addr();
+        let at = |offset: usize| u64::try_from(base + offset).unwrap();
+        let global = |offset: usize| offset / 8;
+        let sites: &'static InputSites = Box::leak(Box::new(InputSites {
+            frontend: 0x10,
+            local_player: 0x18,
+            pauses: [0x20, 0x21, 0x22],
+            extra_pause: 0x28,
+            modal: 0x30,
+            hud: 0x38,
+            hud_state: 0x40,
+            ped_components: [0x48, 0x50, 0x58],
+            registry: 0x60,
+            ped_pools: [0x68, 0x70],
+            engine_clock: 0x78,
+            input_clock: 0x80,
+            input_slots: 0x88,
+            input_values: 0x90,
+            input_owner: 0x98,
+            input_sources: 0xA0,
+            mapping_classes: [0xA8, 0xB0, 0xB8],
+            vehicle_components: [0xC0, 0xC8, 0xD0],
+            vehicle_tags: 0xD8,
+        }));
+        let (manager, table, hashes, map, pools, component, vehicle) =
+            (0x100, 0x140, 0x180, 0x200, 0x400, 0x1000, 0x780);
+        memory[global(0xD8)] = at(manager);
+        memory[global(manager + 0x10)] = at(table);
+        memory[global(manager + 0x38)] = 64 << 32;
+        memory[global(table + 0x10)] = 3 << 32;
+        memory[global(table + 0x18)] = at(hashes);
+        memory[global(hashes)] = 0x1111_1111 | (u64::from(0x2222_2222_u32) << 32);
+        memory[global(hashes + 8)] = u64::from(WHEELCHAIR);
+        memory[global(0xC0)] = 16;
+        memory[global(0xC8)] = at(map);
+        memory[global(0xD0)] = at(pools);
+        memory[global(pools + VEHICLE_TAG_COMPONENT * 16)] = at(component);
+        memory[global(pools + VEHICLE_TAG_COMPONENT * 16 + 8)] = 0x700;
+        memory[global(component + VEHICLE_TAG_BITS_AT)] = 1 << 2;
+        memory[global(vehicle + 0x98)] = u64::from(0x4_0005_u32) << 32;
+        let live = Live::new(base, sites);
+        WHEELCHAIR_BIT.store(0, std::sync::atomic::Ordering::Release);
+        assert_eq!(live.wheelchair(at(vehicle)), Some(true));
+        memory[global(component + VEHICLE_TAG_BITS_AT)] = 1 << 1;
+        assert_eq!(live.wheelchair(at(vehicle)), Some(false), "another tag");
+        memory[global(component + VEHICLE_TAG_BITS_AT)] = 1 << 2;
+        memory[global(vehicle + 0x98)] = u64::from(0x6_0005_u32) << 32;
+        assert_eq!(
+            live.wheelchair(at(vehicle)),
+            Some(false),
+            "not a vehicle's handle"
+        );
     }
 
     /// The weapon component holds the fists when its hash is theirs, a

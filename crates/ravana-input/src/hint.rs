@@ -262,6 +262,7 @@ fn probe(input: &Input) -> Probe {
                     Target::Walk
                     | Target::Sticks
                     | Target::FreeLook
+                    | Target::Pointer
                     | Target::Squeeze(_)
                     | Target::Trim(..)
                     | Target::Nothing => None,
@@ -318,6 +319,7 @@ fn action_key(
         Target::Walk
         | Target::Sticks
         | Target::FreeLook
+        | Target::Pointer
         | Target::Squeeze(_)
         | Target::Trim(..)
         | Target::Nothing => return None,

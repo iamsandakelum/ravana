@@ -1,14 +1,17 @@
-//! The game's own controller layouts followed. The button the game draws
-//! a prompt for one of its inputs on tells which of its layouts it is in,
-//! on foot and in vehicles apart; when the keys' layout for that half
-//! places none of the input's actions there, the first layout that does is
-//! put in for the rest of the run, the table is built again from the
-//! controls last applied, and published. A change of layout in the game's
-//! own menu redraws its prompts, so the keys follow it too. The layouts
-//! seen are kept in Ravana's cache, and the next start begins with them.
+//! The game's own controller layouts followed, on foot and in vehicles
+//! apart. The buttons the game's live mappings read its inputs on tell
+//! which of its layouts it is in (`RAVANA_LIVE_LAYOUT`); until they tell a
+//! half's, the button the game draws a prompt for one of its inputs on
+//! does. When the keys' layout for that half places none of the input's
+//! actions there, the first layout that does is put in for the rest of the
+//! run, the table is built again from the controls last applied, and
+//! published. A change of layout in the game's own menu changes its
+//! mappings and redraws its prompts, so the keys follow it too. The
+//! layouts seen are kept in Ravana's cache, and the next start begins with
+//! them.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::action::Control;
@@ -167,14 +170,24 @@ fn followed(now: Layout, layouts: u8) -> Option<Layout> {
         .find(|layout| layouts & layout.bit() != 0)
 }
 
-/// Has the keys follow the layout the game is in, told by the game drawing
-/// a prompt for the input named by `hash` on the pad's `control`. Called
-/// for every pad icon the game draws for one of its inputs: while the keys'
-/// layout agrees it costs a lookup.
-pub fn drawn(hash: u32, control: Control) {
-    let Some((family, layouts)) = hint::drawn(hash, control) else {
-        return;
-    };
+/// Whether the game's live mappings have told each half's layout this run,
+/// by [`Family::index`]: from then on they alone move that half's keys.
+static TOLD_LIVE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// Where the keys learnt the game's layout from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Told {
+    /// A prompt the game drew.
+    Prompt,
+    /// The game's live mappings.
+    Live,
+}
+
+/// Has the keys of `family` take the layout of `layouts`, bits of
+/// [`Layout::bit`], told by `told`, when the keys' layout is not among
+/// them: the layout is noted and kept for the next start, and the table is
+/// built again from the controls last applied and published.
+fn follow(family: Family, layouts: u8, told: Told) {
     if followed(bindings::current().settings().layout_of(family), layouts).is_none() {
         return;
     }
@@ -189,12 +202,18 @@ pub fn drawn(hash: u32, control: Control) {
         Ok(table) => {
             let generation = bindings::publish(table);
             *applied = Some(controls);
+            let shown = match told {
+                Told::Prompt => "the game's prompts show its controller layout; the keys follow it",
+                Told::Live => {
+                    "the game's live mappings show its controller layout; the keys follow it (RAVANA_LIVE_LAYOUT)"
+                }
+            };
             tracing::info!(
                 target: "input",
                 half = family.words(),
                 layout = layout.name(),
                 generation,
-                "the game's prompts show its controller layout; the keys follow it"
+                "{shown}"
             );
         }
         Err(problems) => {
@@ -209,12 +228,49 @@ pub fn drawn(hash: u32, control: Control) {
     }
 }
 
+/// Has the keys follow the layout the game is in, told by the game drawing
+/// a prompt for the input named by `hash` on the pad's `control`, unless
+/// its live mappings told that half's layout already. Called for every pad
+/// icon the game draws for one of its inputs: while the keys' layout agrees
+/// it costs a lookup.
+pub fn drawn(hash: u32, control: Control) {
+    let Some((family, layouts)) = hint::drawn(hash, control) else {
+        return;
+    };
+    if TOLD_LIVE[family.index()].load(Ordering::Acquire) {
+        return;
+    }
+    follow(family, layouts, Told::Prompt);
+}
+
+/// Has the keys of `family` follow the layouts of `layouts`, bits of
+/// [`Layout::bit`], that the game's live mappings fit: none fitting, or
+/// every layout, tells nothing; any other answer is the game's own, so its
+/// prompts no longer move that half's keys.
+pub(crate) fn live(family: Family, layouts: u8) {
+    let every = Layout::ALL
+        .iter()
+        .fold(0, |bits, layout| bits | layout.bit());
+    if layouts == 0 || layouts == every {
+        return;
+    }
+    if !TOLD_LIVE[family.index()].swap(true, Ordering::AcqRel) {
+        let fitting: Vec<&str> = Layout::ALL
+            .iter()
+            .filter(|layout| layouts & layout.bit() != 0)
+            .map(|layout| layout.name())
+            .collect();
+        tracing::info!(target: "input", half = family.words(), ?fitting, "the game's live mappings tell its controller layout; its prompts no longer move these keys (RAVANA_LIVE_LAYOUT)");
+    }
+    follow(family, layouts, Told::Live);
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use super::{followed, layout_record, read_record, record_text};
-    use crate::layout::Layout;
+    use crate::layout::{Family, Layout};
 
     /// The record keeps the layouts seen, one line each, and reads them
     /// back; a half not seen has no line, and a line of another key or of
@@ -238,6 +294,21 @@ mod tests {
         assert_eq!(
             layout_record(Path::new("home")),
             Path::new("home").join("cache").join("controls-layout.toml")
+        );
+    }
+
+    /// Live mappings that no layout fits, or that every layout fits, tell
+    /// nothing, and the game's prompts still move the keys.
+    #[test]
+    fn live_mappings_that_tell_nothing_change_nothing() {
+        let every = Layout::ALL
+            .iter()
+            .fold(0, |bits, layout| bits | layout.bit());
+        for layouts in [0, every] {
+            super::live(Family::Vehicle, layouts);
+        }
+        assert!(
+            !super::TOLD_LIVE[Family::Vehicle.index()].load(std::sync::atomic::Ordering::Acquire)
         );
     }
 

@@ -112,6 +112,7 @@ fn does(output: Output) -> String {
         Output::Walk => String::from("slow left stick"),
         Output::Sticks => String::from("both sticks"),
         Output::FreeLook => String::from("mouse to the camera"),
+        Output::Pointer => String::from("mouse on RS"),
         Output::Squeeze(control) => format!("{} partway", control.name()),
         Output::Trim(control, true) => format!("{} further", control.name()),
         Output::Trim(control, false) => format!("{} less", control.name()),
@@ -191,9 +192,9 @@ fn header(settings: &Settings) -> [(&'static str, Vec<Piece>); 6] {
         ViewButton::Map => "the game's View button opens the map",
     };
     let layout = match settings.layout {
-        Layout::Standard => "standard, until the game's prompts show another",
-        Layout::Experimental => "experimental, the game's own, until its prompts show another",
-        Layout::LeftHanded => "experimental, left-handed, until the game's prompts show another",
+        Layout::Standard => "standard, until the game shows another",
+        Layout::Experimental => "experimental, the game's own, until the game shows another",
+        Layout::LeftHanded => "experimental, left-handed, until the game shows another",
     };
     let aim = match settings.aim {
         Aim::Hold => "while the aim key is held",
@@ -362,12 +363,12 @@ pub(crate) mod tests {
 │ prompts   the device used last                                               │
 │ pointer   hidden in menus and kept in the window · F9 lets it go             │
 │ view      the game's View button turns the camera                            │
-│ layout    experimental, the game's own, until its prompts show another       │
+│ layout    experimental, the game's own, until the game shows another         │
 │ aim       while the aim key is held                                          │
 │ mouse     sensitivity 4.0 · aiming 1.0 · vehicles 1.0 · not inverted         │
 │ settings  none: the defaults apply                                           │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ √ on foot     39 actions · defaults · [controls.on_foot]                     │
+│ √ on foot     40 actions · defaults · [controls.on_foot]                     │
 │               view              V (View)                                     │
 │               holster           Tab (LB)                                     │
 │               loadout           Tab (LB)                                     │
@@ -407,6 +408,7 @@ pub(crate) mod tests {
 │               squeeze_rt_more   0 (RT further)                               │
 │               walk              B (slow left stick)                          │
 │               special           CapsLock (both sticks)                       │
+│               pointer           Mouse4 (mouse on RS) · RAlt (mouse on RS)    │
 │               look              the mouse                                    │
 ├──────────────────────────────────────────────────────────────────────────────┤";
 
@@ -499,7 +501,7 @@ pub(crate) mod tests {
             r"settings  D:\Games\MyDump\ravana.toml · 1 change"
         )));
         assert!(lines.contains(&String::from(
-            "» on foot     39 actions · 1 changed · [controls.on_foot]"
+            "» on foot     40 actions · 1 changed · [controls.on_foot]"
         )));
         assert!(lines.contains(&String::from(
             "              jump              Space (A) · Mouse4 (A)  changed"

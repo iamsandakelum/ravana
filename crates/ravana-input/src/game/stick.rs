@@ -3,12 +3,15 @@
 //! live, of inputs the game has on. A minigame's lock, dial or reel, or a
 //! script that turns the camera's look off while an input of its own
 //! reads the stick, wants the stick; the camera then must not take the
-//! mouse.
+//! mouse. The same table tells whether a script reads both triggers at
+//! once, as a drill does, and whether a fight a script holds reads the
+//! melee attacks and not the attack.
 
 use ravana_sys::probe;
 use ravana_title::sites::{
     INPUT_ENABLED, INPUT_FLAGS_AT, INPUT_HASH_AT, INPUT_VALUE_SIZE, MAPPING_INPUT_AT,
-    MAPPING_LIVE_AT, RIGHT_STICK_SOURCES, SOURCE_GROUP_SIZE, SOURCE_RECORD_SIZE, SOURCE_RECORDS_AT,
+    MAPPING_LIVE_AT, PAD_BUTTON_SOURCES, RIGHT_STICK_SOURCES, SOURCE_GROUP_SIZE,
+    SOURCE_RECORD_SIZE, SOURCE_RECORDS_AT,
 };
 
 use super::{Live, address, pointer};
@@ -16,7 +19,7 @@ use super::{Live, address, pointer};
 /// The hashes of the names of the minigames' inputs that read the right
 /// stick: locks picked, doors and cars broken into and wired, safes,
 /// reels and stick turns.
-const MINIGAME: [u32; 58] = [
+const MINIGAME: [u32; 59] = [
     0xbd20_44f6,
     0x1aaa_e62a,
     0xf525_c202,
@@ -75,6 +78,7 @@ const MINIGAME: [u32; 58] = [
     0xb848_8108,
     0x8ca2_e22a,
     0xbba2_a415,
+    0x64d0_4418,
 ];
 
 /// The hashes of the names of the inputs that look around with the right
@@ -99,6 +103,20 @@ const LOOK: [u32; 16] = [
     0x0972_b621,
 ];
 
+/// The hashes of the names of the inputs the weapon and radio wheel's
+/// selection reads the right stick by: its stick's four ways, its axes and
+/// the radial menus' two.
+const WHEEL: [u32; 8] = [
+    0x69CF_4B1F,
+    0x7E8D_B55C,
+    0x7043_CA3E,
+    0x2CEB_131B,
+    0xC3F3_5F77,
+    0xD234_FBFA,
+    0xBA60_039F,
+    0x3909_48DC,
+];
+
 /// The hash of the name of the game's attack input, which shoots or, with
 /// empty hands, punches.
 const ATTACK: u32 = 0x07ce_1e61;
@@ -106,6 +124,13 @@ const ATTACK: u32 = 0x07ce_1e61;
 /// The hashes of the names of the game's melee attack inputs: the plain,
 /// light, heavy and alternate ones.
 const MELEE: [u32; 4] = [0xb2f3_77e8, 0x215b_d5f2, 0x72c2_88e6, 0x1bfc_061d];
+
+/// The hashes of the names of the inputs a script reads the left and the
+/// right trigger by.
+const SCRIPT_TRIGGERS: [u32; 2] = [0x2B31_4A1E, 0x26E9_CD17];
+
+/// The left and the right trigger's sources.
+const TRIGGER_SOURCES: [u32; 2] = [PAD_BUTTON_SOURCES + 9, PAD_BUTTON_SOURCES + 12];
 
 /// The bits of the source table's first word that count its groups.
 const GROUP_COUNT_BITS: u32 = 0x0FFF_FFFF;
@@ -137,30 +162,57 @@ pub struct Readers {
     pub minigame: Option<u32>,
     /// An input that looks around reads it.
     pub look: bool,
+    /// The first input of the weapon and radio wheel's selection, by its
+    /// name's hash.
+    pub wheel: Option<u32>,
     /// The first other input, by its name's hash.
     pub other: Option<u32>,
+    /// Every input that reads it, by its name's hash, the first eight, the
+    /// rest 0.
+    pub heard: [u32; 8],
 }
 
 impl Readers {
     /// The input the stick is the game's for, by its name's hash, while it
     /// is the game's for something other than its camera: a minigame's
-    /// input that reads it, or another input that does while none looks
-    /// around.
+    /// input that reads it, or, while none looks around, the wheel's
+    /// selection on foot, `seated` saying whether the player sits in a
+    /// vehicle, where a pointer held on the radio's list would keep
+    /// changing the station, else another input.
     #[must_use]
-    pub(crate) const fn given_to(self) -> Option<u32> {
-        match (self.minigame, self.other) {
-            (Some(hash), _) => Some(hash),
-            (None, Some(hash)) if !self.look => Some(hash),
-            _ => None,
+    pub(crate) const fn given_to(self, seated: bool) -> Option<u32> {
+        if let Some(hash) = self.minigame {
+            return Some(hash);
         }
+        if self.look {
+            return None;
+        }
+        match (self.wheel, self.other) {
+            (Some(_), _) if seated => None,
+            (Some(hash), _) | (None, Some(hash)) => Some(hash),
+            (None, None) => None,
+        }
+    }
+
+    /// The inputs that read the stick, by their names' hashes, the first
+    /// eight.
+    pub(crate) fn heard(&self) -> impl Iterator<Item = u32> + '_ {
+        self.heard.iter().copied().take_while(|hash| *hash != 0)
     }
 
     /// Counts the input named by `hash`.
     fn note(&mut self, hash: u32) {
+        if !self.heard.contains(&hash)
+            && let Some(free) = self.heard.iter_mut().find(|known| **known == 0)
+        {
+            *free = hash;
+        }
         if MINIGAME.contains(&hash) {
             self.minigame.get_or_insert(hash);
         } else if LOOK.contains(&hash) {
             self.look = true;
+        } else if WHEEL.contains(&hash) {
+            self.wheel.get_or_insert(hash);
         } else {
             self.other.get_or_insert(hash);
         }
@@ -170,7 +222,7 @@ impl Readers {
 impl Live {
     /// The game's inputs: where their values start, and how many; `None`
     /// while it has none.
-    fn inputs(&self) -> Option<(usize, usize)> {
+    pub(super) fn inputs(&self) -> Option<(usize, usize)> {
         let values = self.global_pointer(self.sites.input_values)?;
         let count = usize::try_from(probe::read_u32(
             self.base + self.sites.input_values.checked_sub(4)?,
@@ -204,10 +256,14 @@ impl Live {
         Some(melee && attack == Some(false))
     }
 
-    /// The inputs that read the right stick now; `None` when the game's
-    /// tables cannot be read.
-    pub(crate) fn stick_readers(&self) -> Option<Readers> {
-        let inputs = self.inputs()?;
+    /// Hands `visit` the address of each mapping the game's table of
+    /// sources lists under a source `wanted` takes, live or not; `None`
+    /// when the table, or `visit`, cannot read.
+    pub(super) fn each_listed(
+        &self,
+        wanted: impl Fn(u32) -> bool,
+        mut visit: impl FnMut(usize) -> Option<()>,
+    ) -> Option<()> {
         let table = self.base + self.sites.input_sources;
         let groups = usize::try_from(probe::read_u32(table)? & GROUP_COUNT_BITS).ok()?;
         let first = probe::read_u64(table + 8)?;
@@ -215,7 +271,6 @@ impl Live {
             return None;
         }
         let first = address(first)?;
-        let mut readers = Readers::default();
         for group in 0..groups {
             let at = first + group * SOURCE_GROUP_SIZE;
             for record in 0..RECORDS {
@@ -223,11 +278,55 @@ impl Live {
                     continue;
                 }
                 let record = at + SOURCE_RECORDS_AT + record * SOURCE_RECORD_SIZE;
-                if RIGHT_STICK_SOURCES.contains(&probe::read_u32(record)?) {
-                    note_mappings(record, inputs, &mut readers)?;
+                if wanted(probe::read_u32(record)?) {
+                    each_mapping(record, &mut visit)?;
                 }
             }
         }
+        Some(())
+    }
+
+    /// Whether a script of the game reads both triggers now, as a drill's
+    /// does: its left trigger input has a live mapping listed under the
+    /// left trigger and its right trigger input one under the right, both
+    /// inputs on; `None` when the game's tables cannot be read.
+    pub(crate) fn script_triggers(&self) -> Option<bool> {
+        let inputs = self.inputs()?;
+        let mut both = true;
+        for (hash, source) in SCRIPT_TRIGGERS.into_iter().zip(TRIGGER_SOURCES) {
+            let mut found = false;
+            self.each_listed(
+                |listed| listed == source,
+                |mapping| {
+                    if probe::read_u8(mapping + MAPPING_LIVE_AT)? == 1 {
+                        let input = usize::from(probe::read_u16(mapping + MAPPING_INPUT_AT)?);
+                        found |= input_on(inputs, input) == Some(hash);
+                    }
+                    Some(())
+                },
+            )?;
+            both &= found;
+        }
+        Some(both)
+    }
+
+    /// The inputs that read the right stick now; `None` when the game's
+    /// tables cannot be read.
+    pub(crate) fn stick_readers(&self) -> Option<Readers> {
+        let inputs = self.inputs()?;
+        let mut readers = Readers::default();
+        self.each_listed(
+            |source| RIGHT_STICK_SOURCES.contains(&source),
+            |mapping| {
+                if probe::read_u8(mapping + MAPPING_LIVE_AT)? == 1 {
+                    let input = usize::from(probe::read_u16(mapping + MAPPING_INPUT_AT)?);
+                    if let Some(hash) = input_on(inputs, input) {
+                        readers.note(hash);
+                    }
+                }
+                Some(())
+            },
+        )?;
         Some(readers)
     }
 }
@@ -243,9 +342,9 @@ fn input_on((values, count): (usize, usize), input: usize) -> Option<u32> {
     on.then(|| probe::read_u32(value + INPUT_HASH_AT)).flatten()
 }
 
-/// Counts in `readers` the inputs, of `inputs`, the live mappings of the
-/// source record at `record` feed.
-fn note_mappings(record: usize, inputs: (usize, usize), readers: &mut Readers) -> Option<()> {
+/// Hands `visit` the address of each mapping on the two lists of the
+/// source record at `record`.
+fn each_mapping(record: usize, visit: &mut impl FnMut(usize) -> Option<()>) -> Option<()> {
     for (count_at, list_at) in LISTS {
         let count = usize::try_from(probe::read_u32(record + count_at)?).ok()?;
         let list = probe::read_u64(record + list_at)?;
@@ -255,16 +354,8 @@ fn note_mappings(record: usize, inputs: (usize, usize), readers: &mut Readers) -
         let list = address(list)?;
         for index in 0..count {
             let mapping = probe::read_u64(list + index * 8)?;
-            if !pointer(mapping, 8) {
-                continue;
-            }
-            let mapping = address(mapping)?;
-            if probe::read_u8(mapping + MAPPING_LIVE_AT)? != 1 {
-                continue;
-            }
-            let input = usize::from(probe::read_u16(mapping + MAPPING_INPUT_AT)?);
-            if let Some(hash) = input_on(inputs, input) {
-                readers.note(hash);
+            if pointer(mapping, 8) {
+                visit(address(mapping)?)?;
             }
         }
     }
@@ -319,6 +410,9 @@ mod tests {
             input_values: 0x98,
             input_owner: 0xA0,
             input_sources: 0xA8,
+            mapping_classes: [0xB8, 0xC0, 0xC8],
+            vehicle_components: [0xD0, 0xD8, 0xE0],
+            vehicle_tags: 0xE8,
         }))
     }
 
@@ -385,27 +479,97 @@ mod tests {
         let all = Readers {
             minigame: Some(MINIGAME[40]),
             look: true,
+            wheel: None,
             other: Some(0x1234_5678),
+            heard: [LOOK[0], MINIGAME[40], 0x1234_5678, 0, 0, 0, 0, 0],
         };
         assert_eq!(readers, all);
-        assert_eq!(readers.given_to(), Some(MINIGAME[40]));
+        assert_eq!(readers.heard().count(), 3);
+        assert_eq!(readers.given_to(false), Some(MINIGAME[40]));
         set_live(&mut memory, 2, false);
         assert!(
-            live.stick_readers().unwrap().given_to().is_none(),
+            live.stick_readers().unwrap().given_to(false).is_none(),
             "the camera keeps it while it looks"
         );
         set_live(&mut memory, 1, false);
-        assert_eq!(live.stick_readers().unwrap().given_to(), Some(0x1234_5678));
+        assert_eq!(
+            live.stick_readers().unwrap().given_to(false),
+            Some(0x1234_5678)
+        );
         turn_off(&mut memory, 3);
         assert!(
-            live.stick_readers().unwrap().given_to().is_none(),
+            live.stick_readers().unwrap().given_to(false).is_none(),
             "an input turned off reads nothing"
         );
         set_live(&mut memory, 2, true);
         turn_off(&mut memory, 2);
-        assert!(live.stick_readers().unwrap().given_to().is_none());
+        assert!(live.stick_readers().unwrap().given_to(false).is_none());
         put(&mut memory, 0xA8, &5000_u32.to_le_bytes());
         assert_eq!(live.stick_readers(), None);
+    }
+
+    /// A script reads both triggers while its left trigger input has a
+    /// live mapping under the left trigger and its right trigger input one
+    /// under the right, both on; not with either mapping dead or input off,
+    /// nor with each under the other's trigger.
+    #[test]
+    fn both_triggers_read_by_a_script() {
+        use super::{SCRIPT_TRIGGERS, TRIGGER_SOURCES};
+        assert!(ravana_sys::probe::install());
+        let mut memory = vec![0_u64; 0x2000];
+        let base = memory.as_mut_ptr().addr();
+        made_up(&mut memory, base);
+        let live = Live::new(base, sites());
+        let record = |at: usize| 0x2000 + SOURCE_RECORDS_AT + at * 0x78;
+        let mapping = |at: usize, input: usize| MAPPINGS + (at * 4 + input) * 0x50;
+        for (input, hash) in [(1, SCRIPT_TRIGGERS[0]), (2, SCRIPT_TRIGGERS[1])] {
+            put(
+                &mut memory,
+                VALUES + input * INPUT_VALUE_SIZE + INPUT_HASH_AT,
+                &hash.to_le_bytes(),
+            );
+        }
+        put(&mut memory, record(0), &TRIGGER_SOURCES[0].to_le_bytes());
+        put(&mut memory, record(1), &TRIGGER_SOURCES[1].to_le_bytes());
+        assert_eq!(live.script_triggers(), Some(true));
+        put(&mut memory, mapping(1, 2) + MAPPING_LIVE_AT, &[0]);
+        assert_eq!(live.script_triggers(), Some(false), "the right one dead");
+        put(&mut memory, mapping(1, 2) + MAPPING_LIVE_AT, &[1]);
+        turn_off(&mut memory, 1);
+        assert_eq!(live.script_triggers(), Some(false), "the left one off");
+        put(
+            &mut memory,
+            VALUES + INPUT_VALUE_SIZE + INPUT_FLAGS_AT,
+            &[INPUT_ENABLED],
+        );
+        put(&mut memory, record(0), &TRIGGER_SOURCES[1].to_le_bytes());
+        put(&mut memory, record(1), &TRIGGER_SOURCES[0].to_le_bytes());
+        put(&mut memory, mapping(1, 1) + MAPPING_LIVE_AT, &[0]);
+        put(&mut memory, mapping(0, 2) + MAPPING_LIVE_AT, &[0]);
+        assert_eq!(
+            live.script_triggers(),
+            Some(false),
+            "each under the other's"
+        );
+    }
+
+    /// The wheel's selection reading the stick with no look gives it the
+    /// pointer on foot and not in a vehicle, where the radio's list reads
+    /// it; a minigame's input still wins in a vehicle.
+    #[test]
+    fn the_wheels_stick_is_given_only_on_foot() {
+        use super::WHEEL;
+        let mut readers = Readers::default();
+        readers.note(WHEEL[0]);
+        readers.note(0x1234_5678);
+        assert_eq!(readers.given_to(false), Some(WHEEL[0]));
+        assert_eq!(readers.given_to(true), None);
+        readers.note(MINIGAME[0]);
+        assert_eq!(readers.given_to(true), Some(MINIGAME[0]));
+        let mut looking = Readers::default();
+        looking.note(WHEEL[4]);
+        looking.note(LOOK[0]);
+        assert_eq!(looking.given_to(false), None);
     }
 
     /// The left button is the melee attack's while the game has a melee

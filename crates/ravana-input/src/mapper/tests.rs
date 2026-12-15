@@ -1,7 +1,7 @@
 //! Tests of the state machine against a game that reads the pad twice a
 //! frame at 30 frames a second, as the game does.
 
-use super::{Delivery, Event, Mapper};
+use super::{Delivery, Event, Mapper, Route};
 use crate::action::Control;
 use crate::bindings::Table;
 use crate::context::{Context, Micros};
@@ -227,12 +227,59 @@ fn squeezes_pull_the_triggers_partway() {
     );
 }
 
+/// While a script reads both triggers, as a drill does, the left button
+/// raises the right trigger gradually, about 0.8 of its travel a second,
+/// and it falls at 0.6 once let go, where it otherwise pulls it fully at
+/// once; O still holds it exactly halfway. A trigger held as the drill
+/// ends stays from the game until its key lets go, then pulls fully again.
+#[test]
+fn a_drill_ramps_the_triggers() {
+    let mut run = Run::new(ON_FOOT);
+    run.mapper.drill(true);
+    run.step(&[Event::Down(key("Mouse1"))]);
+    run.wait(500_000);
+    let raised = run.last.right_trigger;
+    assert!((0.35..0.45).contains(&raised), "{raised}");
+    run.step(&[Event::Up(key("Mouse1"))]);
+    run.wait(250_000);
+    let lowered = run.last.right_trigger;
+    assert!((0.2..0.3).contains(&lowered), "{lowered}");
+    run.step(&[Event::Down(key("O"))]);
+    run.wait(40_000);
+    assert!(
+        is(run.last.right_trigger, 0.5),
+        "{}",
+        run.last.right_trigger
+    );
+    run.step(&[Event::Up(key("O")), Event::Down(key("Mouse1"))]);
+    run.wait(100_000);
+    run.mapper.drill(false);
+    run.wait(200_000);
+    assert!(
+        is(run.last.right_trigger, 0.0),
+        "held over: {}",
+        run.last.right_trigger
+    );
+    run.step(&[Event::Up(key("Mouse1"))]);
+    run.step(&[Event::Down(key("Mouse1"))]);
+    run.wait(100_000);
+    assert!(
+        is(run.last.right_trigger, 1.0),
+        "{}",
+        run.last.right_trigger
+    );
+}
+
 /// With empty hands the left button holds the melee button too, for as
 /// long as it is held; without, it only attacks.
 #[test]
 fn the_left_button_can_punch() {
     let mut run = Run::new(ON_FOOT);
-    run.mapper.left_also(Some(Control::B));
+    run.mapper.route(&[Route {
+        key: key("Mouse1"),
+        control: Control::B,
+        only: false,
+    }]);
     run.step(&[Event::Down(key("Mouse1"))]);
     run.wait(60_000);
     assert_eq!(run.last.buttons & pad::B, pad::B);
@@ -240,10 +287,50 @@ fn the_left_button_can_punch() {
     run.step(&[Event::Up(key("Mouse1"))]);
     run.wait(200_000);
     assert_eq!(run.last.buttons & pad::B, 0);
-    run.mapper.left_also(None);
+    run.mapper.route(&[]);
     run.step(&[Event::Down(key("Mouse1"))]);
     run.wait(60_000);
     assert_eq!(run.last.buttons & pad::B, 0);
+}
+
+/// A key routed alone to another control holds that control and not its
+/// own while held, as the dive key does; a tap of it lands once; with the
+/// route gone it does what it did.
+#[test]
+fn a_routed_key_presses_only_its_route() {
+    let mut run = Run::new(ON_FOOT);
+    run.mapper.route(&[Route {
+        key: key("LCtrl"),
+        control: Control::RightShoulder,
+        only: true,
+    }]);
+    run.step(&[Event::Down(key("LCtrl"))]);
+    run.wait(100_000);
+    assert_eq!(run.last.buttons & pad::RIGHT_SHOULDER, pad::RIGHT_SHOULDER);
+    assert_eq!(run.last.buttons & pad::LEFT_STICK, 0);
+    run.step(&[Event::Up(key("LCtrl"))]);
+    run.wait(300_000);
+    run.step(&tap("LCtrl"));
+    run.wait(300_000);
+    assert_eq!(run.presses(pad::RIGHT_SHOULDER).len(), 2);
+    assert_eq!(run.presses(pad::LEFT_STICK), Vec::<Micros>::new());
+    run.mapper.route(&[]);
+    run.step(&[Event::Down(key("LCtrl"))]);
+    run.wait(100_000);
+    assert_eq!(run.last.buttons & pad::LEFT_STICK, pad::LEFT_STICK);
+}
+
+/// Mouse4 on foot is a pointer key: held, it presses nothing and the
+/// mapper says it is held; let go, it no longer is.
+#[test]
+fn the_pointer_key_is_held() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("Mouse4"))]);
+    let pad = run.step(&[]);
+    assert!(run.mapper.pointer());
+    assert_eq!(pad, Pad::default());
+    run.step(&[Event::Up(key("Mouse4"))]);
+    assert!(!run.mapper.pointer());
 }
 
 /// Mouse4 at the wheel is a free-look key: held, it presses nothing and

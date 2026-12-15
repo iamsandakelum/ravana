@@ -34,6 +34,8 @@ pub enum Output {
     /// Hands the mouse back to the camera while held, where it flies or
     /// steers.
     FreeLook,
+    /// Hands the mouse to a pointer on the right stick while held.
+    Pointer,
     /// Pulls a trigger partway while the key is held, as far as the
     /// trigger's trims set it, half at first.
     Squeeze(Control),
@@ -67,6 +69,7 @@ impl Output {
             Self::Walk
             | Self::Sticks
             | Self::FreeLook
+            | Self::Pointer
             | Self::Squeeze(_)
             | Self::Trim(..)
             | Self::Nothing => None,
@@ -820,6 +823,7 @@ fn outputs_of(
             Target::Walk => Output::Walk,
             Target::Sticks => Output::Sticks,
             Target::FreeLook => Output::FreeLook,
+            Target::Pointer => Output::Pointer,
             Target::Squeeze(control) => Output::Squeeze(control),
             Target::Trim(control, more) => Output::Trim(control, more),
             Target::Nothing => Output::Nothing,

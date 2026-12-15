@@ -163,6 +163,43 @@ pub(crate) fn aimed(context: Context, aiming: bool) -> Context {
     }
 }
 
+/// Whether the game holds a fist fight: it reads its melee attacks and not
+/// its attack, `melee_only`, and reads a fight's own inputs, `own`; either
+/// alone is not a fight, as a place without shooting turns the attack off.
+#[must_use]
+pub(crate) const fn fighting(melee_only: bool, own: bool) -> bool {
+    melee_only && own
+}
+
+/// `context` with the game holding a fight that reads its melee attacks
+/// and not its attack, `fighting`: on foot, aiming or not, the fist
+/// fight's layer, whose keys attack, dodge, lock on and grapple; elsewhere
+/// as it is.
+#[must_use]
+pub(crate) fn fought(context: Context, fighting: bool) -> Context {
+    match context.stack {
+        Stack::Base(Layer::OnFoot | Layer::Aiming, overlay) if fighting => Context {
+            stack: Stack::Base(Layer::Melee, overlay),
+            ..context
+        },
+        _ => context,
+    }
+}
+
+/// `context` with the game reading its parachute's controls,
+/// `parachuting`: on foot, aiming or not, the parachute's layer; elsewhere
+/// as it is.
+#[must_use]
+pub(crate) fn parachuting(context: Context, parachuting: bool) -> Context {
+    match context.stack {
+        Stack::Base(Layer::OnFoot | Layer::Aiming, overlay) if parachuting => Context {
+            stack: Stack::Base(Layer::Parachute, overlay),
+            ..context
+        },
+        _ => context,
+    }
+}
+
 /// Follows the context over time: settles base layers and the phone's
 /// screen, keeps the last context when the game cannot be read, and
 /// counts changes.
@@ -366,7 +403,7 @@ pub fn current() -> (Context, u32) {
 mod tests {
     use super::{
         Context, PHONE_TOLD, Phone, Seat, Signals, Tracker, Vehicle, aimed, current, derive,
-        publish, stack_words,
+        fighting, fought, parachuting, publish, stack_words,
     };
     use crate::layer::{Layer, Stack};
 
@@ -604,6 +641,67 @@ mod tests {
             "on foot with the wheel"
         );
         assert_eq!(stack_words(Stack::Exclusive(Layer::Menu)), "menu");
+    }
+
+    /// A fight the game holds on foot takes the fist fight's layer, aiming
+    /// or not, the wheel kept over it; no fight, or another seat or a menu,
+    /// leaves the situation as it is.
+    #[test]
+    fn a_fight_takes_the_fist_fight_layer() {
+        let at = |stack| Context {
+            stack,
+            soft_menu: false,
+        };
+        for base in [Layer::OnFoot, Layer::Aiming] {
+            assert_eq!(
+                fought(at(Stack::Base(base, None)), true).stack,
+                Stack::Base(Layer::Melee, None)
+            );
+        }
+        let wheel = at(Stack::Base(Layer::OnFoot, Some(Layer::Wheel)));
+        assert_eq!(
+            fought(wheel, true).stack,
+            Stack::Base(Layer::Melee, Some(Layer::Wheel))
+        );
+        let on_foot = at(Stack::Base(Layer::OnFoot, None));
+        assert_eq!(fought(on_foot, false), on_foot);
+        for other in [
+            at(Stack::Base(Layer::Driving, None)),
+            at(Stack::Base(Layer::Passenger, None)),
+            at(Stack::Exclusive(Layer::Menu)),
+        ] {
+            assert_eq!(fought(other, true), other);
+        }
+    }
+
+    /// A fight needs both its melee attacks read without the attack and
+    /// its own inputs read; the attack off alone, as where shooting is
+    /// barred, is no fight.
+    #[test]
+    fn a_fight_needs_its_own_inputs() {
+        assert!(fighting(true, true));
+        assert!(!fighting(true, false), "the attack off alone");
+        assert!(!fighting(false, true));
+    }
+
+    /// The parachute's controls read on foot take its layer, aiming or
+    /// not; elsewhere, or with none read, the situation stays.
+    #[test]
+    fn the_parachute_takes_its_layer() {
+        let at = |stack| Context {
+            stack,
+            soft_menu: false,
+        };
+        for base in [Layer::OnFoot, Layer::Aiming] {
+            assert_eq!(
+                parachuting(at(Stack::Base(base, None)), true).stack,
+                Stack::Base(Layer::Parachute, None)
+            );
+        }
+        let on_foot = at(Stack::Base(Layer::OnFoot, None));
+        assert_eq!(parachuting(on_foot, false), on_foot);
+        let driving = at(Stack::Base(Layer::Driving, None));
+        assert_eq!(parachuting(driving, true), driving);
     }
 
     /// Aiming on foot takes the aiming layer, the wheel kept over it; not

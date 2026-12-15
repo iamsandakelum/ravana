@@ -476,7 +476,8 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 
 - Keys follow the situation: on foot, driving, flying or in menus. Each maps to one of the game's own actions, so taps and holds behave like the controller buttons.
 - On-screen prompts show your keys in the game's icon style. They switch to controller buttons as soon as you use a controller, and to PlayStation buttons when that controller is a DualSense or DualShock 4. `RAVANA_PLAYSTATION_PROMPTS=0` keeps the Xbox buttons.
-- The mouse turns the camera one to one: no stick acceleration and no top speed, slowed when you zoom in as the stick is. In a vehicle the camera stays where you put it. In menus and on the wheels the mouse scrolls and turns previews, and while no camera asks for a turn, as in cutscenes, it pushes the right stick. `RAVANA_MOUSE_CAMERA=0` has it push the right stick for the camera too.
+- The mouse turns the camera one to one: no stick acceleration and no top speed, slowed when you zoom in as the stick is. In a vehicle the camera stays where you put it. In menus and on the wheels the mouse scrolls and turns previews, and while no camera asks for a turn, as in cutscenes, it pushes the right stick. When the game holds the camera still on foot, as for a safe's dial or a lock, the mouse points the right stick instead. `RAVANA_MOUSE_CAMERA=0` has it push the right stick for the camera too.
+- Hold <kbd>Mouse4</kbd> or <kbd>Right Alt</kbd> on foot and the mouse points the right stick, as on the wheels, for a dial, a lock or a reel Ravana does not catch on its own. Let go and it turns the camera again.
 - With empty hands on foot, a left click punches. Set `unarmed_click = "attack"` under `[controls.mouse]` to keep it to attacking.
 - The mouse can fly in the pilot's seat and steer at the wheel instead of turning the camera. Set `flight = "stick"` or `steering = "stick"` under `[controls.mouse]`. While it flies or steers, hold <kbd>Mouse4</kbd> or <kbd>Right Alt</kbd> to look around.
 - In menus, <kbd>Enter</kbd> or a left click accepts, <kbd>Esc</kbd>, <kbd>Backspace</kbd> or a right click goes back, and the wheel scrolls. Menus have no hover pointer yet.
@@ -512,10 +513,11 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 | Fire · landing gear | Left mouse or <kbd>Space</kbd> · <kbd>G</kbd> | Move | Arrow keys or <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> |
 |  |  | Scroll | The wheel (sideways with <kbd>Shift</kbd>) · <kbd>I</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> |
 
-- While you aim (right mouse held or latched, or the aim trigger pulled halfway), <kbd>G</kbd> throws at once and the mouse wheel zooms a scope.
+- While you aim (right mouse held or latched, or the aim trigger pulled halfway), <kbd>G</kbd> throws at once, the mouse wheel zooms a scope and <kbd>X</kbd> switches the shoulder.
 - A key held holds its button for as long as you hold it, as the controller's does, so a prompt that asks you to hold a key works with the key it shows, such as <kbd>Q</kbd> to scan a vehicle with the phone camera. `RAVANA_TAP_KEYS_HOLD=0` makes a key that only taps a button tap it however long it is held, as before.
 - <kbd>U</kbd> and <kbd>O</kbd> pull the left and right triggers halfway while held, for the game's trigger puzzles and a gentle throttle. While one is held, <kbd>7</kbd> and <kbd>8</kbd> ease the left trigger off and on, and <kbd>9</kbd> and <kbd>0</kbd> the right; each press starts again at half. Their actions are `squeeze_lt`, `squeeze_rt`, `squeeze_lt_less`, `squeeze_lt_more`, `squeeze_rt_less` and `squeeze_rt_more`.
-- Swimming and parachuting reuse these keys. <kbd>Shift</kbd> swims fast and opens the parachute.
+- When a puzzle reads both triggers at once, as a drill does, the mouse buttons raise each trigger gradually while held and lower it once let go, so you can hold it partway.
+- Swimming and parachuting reuse these keys. <kbd>Shift</kbd> swims fast and, with <kbd>Space</kbd>, opens the parachute, and in the water <kbd>Ctrl</kbd> dives, as <kbd>Q</kbd> does.
 - <kbd>Left Alt</kbd> does not open the character wheel during <kbd>Alt</kbd>+<kbd>Tab</kbd> or <kbd>Alt</kbd>+<kbd>Enter</kbd>.
 - On the weapon and radio wheels, the mouse points at a slot and the mouse wheel steps through its items. The middle button or <kbd>E</kbd> turns to the next panel and <kbd>Q</kbd> to the one before, on foot and in every vehicle.
 
@@ -566,13 +568,13 @@ handbrake = ["Space"]
 - Each action takes up to four keys. Prompts show the first, and `[]` unbinds the action.
 - The situations are `on_foot`, `aiming`, `passenger`, `driving`, `bicycle`, `aircraft`, `swimming`, `parachute`, `melee`, `unknown`, `wheel`, `phone`, `dialog`, `menu`, `map`, `text_entry` and `overlay`. `unknown` applies when Ravana cannot read the game's state. `dialog` applies over the situation beneath on the game's pop-up screens and further pauses, where <kbd>Enter</kbd> or a left click accepts and <kbd>Backspace</kbd> or a right click goes back; every other key does what it does beneath.
 - `aiming`, `passenger`, `swimming`, `parachute`, `melee` and `unknown` inherit changes to `on_foot`. `driving` inherits the `on_foot` actions it shares. `bicycle` and `aircraft` inherit from `driving`, and `map` from `menu`.
-- Swimming, the parachute and melee are not detected yet, so changes to them have no effect for now. The phone's keys apply while its screen shows: <kbd>Backspace</kbd> goes back, <kbd>Delete</kbd> takes the extra option, and the arrows or the wheel move through its lists. Every other key does what it does beneath, so the keys prompts show keep working with the phone up, in its camera too.
+- Swimming is not detected yet, so changes to it have no effect for now. `parachute` applies while the game reads its parachute's controls: <kbd>Space</kbd> or <kbd>Shift</kbd> opens it. `melee` applies in a fight the game holds that reads its melee attacks and not its attack, as a scripted fight does, while it reads the fight's block, counter or strafe: a left click or <kbd>R</kbd> attacks, <kbd>Space</kbd> dodges, a right click locks on and <kbd>F</kbd> grapples. The phone's keys apply while its screen shows: <kbd>Backspace</kbd> goes back, <kbd>Delete</kbd> takes the extra option, and the arrows or the wheel move through its lists. Every other key does what it does beneath, so the keys prompts show keep working with the phone up, in its camera too.
 - Key names follow a US layout, such as `LShift`, `RCtrl`, `Num0`, `PageDown`, `Mouse4` and `WheelUp`. <kbd>F1</kbd> to <kbd>F4</kbd>, <kbd>F7</kbd>, <kbd>F9</kbd>, the Windows keys and <kbd>Print Screen</kbd> are reserved for Ravana.
 - Ravana reports errors with their line and column before the game starts: a key your file uses twice in one situation, a reserved key, a long press on a wheel notch, or <kbd>Enter</kbd> or <kbd>Esc</kbd> reassigned in menus. A file with an error is not applied.
 - A key you bind takes the place of a default that used it in that situation, so new default keys never break your file. The log names each key taken and any action left with none.
 - Edits apply within a second, during play too.
 
-Ravana learns the controller layout from the game's prompts and keeps it in `cache\controls-layout.toml`.
+Ravana reads the controller layout the game is set to from its live controls, on foot and in vehicles, within half a second. Until it can, it learns the layout from the game's prompts. It keeps the layout in `cache\controls-layout.toml`.
 
 ## Settings
 

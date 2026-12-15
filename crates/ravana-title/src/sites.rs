@@ -53,6 +53,20 @@ pub struct InputSites {
     /// groups, then at 8 a pointer to them, [`SOURCE_GROUP_SIZE`] bytes
     /// each.
     pub input_sources: usize,
+    /// The function tables of the three kinds of mapping that read their
+    /// sources as buttons, a mapping's first pointer: a plain press, one in
+    /// steps and one past a threshold. Every other kind keeps something
+    /// else where these keep their sources.
+    pub mapping_classes: [usize; 3],
+    /// The vehicle components: entries per vehicle (a word), the slot map
+    /// (a pointer to halfwords) and the pools (a pointer to base and size
+    /// pairs).
+    pub vehicle_components: [usize; 3],
+    /// A pointer to the manager of vehicles' tags: at 0x10 a pointer to its
+    /// table, whose word at 0x14 counts the tags and whose pointer at 0x18
+    /// holds their names' hashes, a word each, a tag's bit its place there;
+    /// at 0x3C a word bounding the bits a vehicle keeps.
+    pub vehicle_tags: usize,
 }
 
 /// Where the modal manager counts its open screens.
@@ -104,6 +118,42 @@ pub const MAPPING_INPUT_AT: usize = 0x18;
 /// Where a mapping keeps its byte, 1 while it is live.
 pub const MAPPING_LIVE_AT: usize = 0x41;
 
+/// Where an input value keeps how many mappings of its own feed it, a
+/// word; a pointer to them follows at [`INPUT_MAPPINGS_AT`].
+pub const INPUT_MAPPING_COUNT_AT: usize = 0x04;
+
+/// Where an input value keeps a pointer to its own mappings, a pointer to
+/// each.
+pub const INPUT_MAPPINGS_AT: usize = 0x08;
+
+/// Where a mapping of the kinds [`InputSites::mapping_classes`] names keeps
+/// a pointer to its sources: a word of room, a word count, then at 8 a
+/// pointer to the entries, [`SOURCE_ENTRY_SIZE`] bytes each.
+pub const MAPPING_SOURCES_AT: usize = 0x10;
+
+/// Bytes per entry of a mapping's sources: the source, a second source
+/// held with it or [`NO_SECOND_SOURCE`], and the entry's mode, a word each.
+pub const SOURCE_ENTRY_SIZE: usize = 12;
+
+/// A source entry's second source when the entry reads its source alone.
+pub const NO_SECOND_SOURCE: u32 = 0xF000;
+
+/// The first of the pad's sixteen button sources, in the order: the
+/// d-pad's up, right, down and left, Y, B, A, X, the left shoulder, the
+/// left trigger, the left stick pressed, the right shoulder, the right
+/// trigger, the right stick pressed, View and Menu.
+pub const PAD_BUTTON_SOURCES: u32 = 0x3000;
+
+/// The pad's four stick sources: the left stick across and up, then the
+/// right's.
+pub const STICK_SOURCES: [u32; 4] = [0x3010, 0x3011, 0x3012, 0x3013];
+
+/// The vehicle component that keeps a vehicle's tags, a bit each.
+pub const VEHICLE_TAG_COMPONENT: usize = 0x0D;
+
+/// Where that component keeps the bits of its tags, words of 32.
+pub const VEHICLE_TAG_BITS_AT: usize = 0x680;
+
 /// The name hashes of the screens the input system watches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Screens {
@@ -152,6 +202,9 @@ const RETAIL_1_0_2_1: InputSites = InputSites {
     input_values: 0xAB7_7BD8,
     input_owner: 0xAB7_A315,
     input_sources: 0xAB7_7E80,
+    mapping_classes: [0x65B_4C80, 0x65B_4E00, 0x65B_4F20],
+    vehicle_components: [0xABB_DFE4, 0xABB_DFF0, 0xABB_E000],
+    vehicle_tags: 0x856_6280,
 };
 
 /// A call or jump in a build's code and the function it goes to, as

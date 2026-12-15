@@ -9,10 +9,13 @@ use crate::layer::Layer;
 pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
     match layer {
         Layer::OnFoot => ON_FOOT,
-        Layer::Aiming => AIMING,
+        Layer::Aiming if shoulder_key() => AIMING,
+        Layer::Aiming => AIMING_ARROW_SHOULDER,
         Layer::Driving => DRIVING,
         Layer::Bicycle => BICYCLE,
         Layer::Aircraft => AIRCRAFT,
+        Layer::Melee => MELEE,
+        Layer::Parachute => PARACHUTE,
         Layer::Unknown => UNKNOWN,
         Layer::Wheel => WHEEL,
         Layer::Phone => PHONE,
@@ -29,7 +32,8 @@ pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
 /// prompts the mouse does not reach. U and O pull the left and right
 /// triggers halfway, for the game's trigger puzzles and a gentle throttle;
 /// while one is held, 7 and 8 ease the left trigger off and on, 9 and 0
-/// the right.
+/// the right. While Mouse4 or Right Alt is held the mouse points the right
+/// stick.
 const ON_FOOT: &[(&str, &[&str])] = &[
     ("move_forward", &["W"]),
     ("move_back", &["S"]),
@@ -64,6 +68,7 @@ const ON_FOOT: &[(&str, &[&str])] = &[
     ("look_right", &["L"]),
     ("special", &["CapsLock"]),
     ("walk", &["B"]),
+    ("pointer", &["Mouse4", "RAlt"]),
     ("squeeze_lt", &["U"]),
     ("squeeze_rt", &["O"]),
     ("squeeze_lt_less", &["7"]),
@@ -72,8 +77,9 @@ const ON_FOOT: &[(&str, &[&str])] = &[
     ("squeeze_rt_more", &["0"]),
 ];
 
-/// Aiming, as the game says: G throws, the wheel zooms the scope, and in
-/// the layouts that leave A free while aiming, Left Shift or E talks to the
+/// Aiming, as the game says: G throws, the wheel zooms the scope, X or
+/// the left arrow switches the shoulder the camera looks over, and in the
+/// layouts that leave A free while aiming, Left Shift or E talks to the
 /// person held in the aim.
 const AIMING: &[(&str, &[&str])] = &[
     ("talk", &["LShift", "E"]),
@@ -81,7 +87,25 @@ const AIMING: &[(&str, &[&str])] = &[
     ("detonate", &["Right"]),
     ("zoom_in", &["WheelUp", "Up"]),
     ("zoom_out", &["WheelDown", "Down"]),
+    ("switch_shoulder", &["X", "Left"]),
 ];
+
+/// Aiming with `RAVANA_SHOULDER_KEY=0`: as [`AIMING`], the shoulder
+/// switched with the left arrow alone.
+const AIMING_ARROW_SHOULDER: &[(&str, &[&str])] = &[
+    ("talk", &["LShift", "E"]),
+    ("quick_throw", &["G"]),
+    ("detonate", &["Right"]),
+    ("zoom_in", &["WheelUp", "Up"]),
+    ("zoom_out", &["WheelDown", "Down"]),
+];
+
+/// Whether X switches the shoulder while aiming, `RAVANA_SHOULDER_KEY`, on
+/// unless 0: the key that rests on foot, free while aiming.
+fn shoulder_key() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_SHOULDER_KEY").is_none_or(|value| value != "0"))
+}
 
 /// Driving a car, boat or motorbike.
 const DRIVING: &[(&str, &[&str])] = &[
@@ -138,6 +162,15 @@ const AIRCRAFT: &[(&str, &[&str])] = &[
     ("look_left", &[]),
     ("look_right", &[]),
 ];
+
+/// A fist fight the game holds: the left button and R attack, F grapples;
+/// Space dodges and the right button locks on, as they jump and aim on
+/// foot.
+const MELEE: &[(&str, &[&str])] = &[("melee", &["Mouse1", "R"]), ("grapple", &["F"])];
+
+/// Under a parachute: Space and Left Shift open it, whichever of the two
+/// the layout's open button takes from foot; the rest as on foot.
+const PARACHUTE: &[(&str, &[&str])] = &[("open", &["Space", "LShift"])];
 
 /// A situation Ravana cannot read: the keys on foot, and Backspace to go
 /// back in menus.

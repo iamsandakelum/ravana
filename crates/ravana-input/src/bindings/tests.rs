@@ -261,9 +261,36 @@ fn inheritance() {
         Some(Output::HoldOnly(Control::RightShoulder))
     );
     assert_eq!(table.output(Layer::Aiming, key("LAlt")), None);
+    for shoulder in ["X", "Left"] {
+        assert_eq!(
+            table.output(Layer::Aiming, key(shoulder)),
+            Some(Output::Button(Control::Left)),
+            "{shoulder} switches the shoulder while aiming"
+        );
+    }
     assert_eq!(
         table.output(Layer::Melee, key("Space")),
         Some(Output::Button(Control::X))
+    );
+    for opens in ["Space", "LShift"] {
+        assert_eq!(
+            table.output(Layer::Parachute, key(opens)),
+            Some(Output::Button(Control::A)),
+            "{opens} opens the parachute"
+        );
+    }
+    assert_eq!(
+        table.output(Layer::Melee, key("Mouse1")),
+        Some(Output::Button(Control::B)),
+        "a click attacks in a fist fight, where the trigger grapples"
+    );
+    assert_eq!(
+        table.output(Layer::Melee, key("F")),
+        Some(Output::Button(Control::RightTrigger))
+    );
+    assert_eq!(
+        table.output(Layer::Melee, key("Mouse2")),
+        Some(Output::Button(Control::LeftTrigger))
     );
     let changed =
         built("[controls.on_foot]\njump = [\"C\"]\nlook_behind = [\"V\"]\nview = [\"B\"]\n");
@@ -828,6 +855,7 @@ fn default_keys_land_on_their_actions() {
                     Target::Walk
                     | Target::Sticks
                     | Target::FreeLook
+                    | Target::Pointer
                     | Target::Squeeze(_)
                     | Target::Trim(..)
                     | Target::Nothing => continue,
