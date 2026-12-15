@@ -411,7 +411,9 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 /// user data at rows the driver cannot know unless `RAVANA_USER_ZERO` is
 /// `0`, or with `--rdna` an AMD RDNA
 /// card's float forms and waves of up to 64 lanes, with `--layer` under the
-/// compatibility layer, with `--capped` its view heap's
+/// compatibility layer, an NVIDIA card's raw accesses' bytes then held
+/// below 2 GiB unless `RAVANA_LAYER_BOUNDED_OFFSETS` is `0`, as a game
+/// run's are, with `--capped` its view heap's
 /// null slot and the title slots it keeps as a game run's are, with
 /// `--reports` besides the first title slot whose reads are reported and
 /// with `--events` that programs report their events, tables read through
@@ -428,6 +430,7 @@ pub(crate) fn card_options() -> Options {
     let reported = capped && REPORTED.load(std::sync::atomic::Ordering::Relaxed);
     let events = capped && EVENTS.load(std::sync::atomic::Ordering::Relaxed);
     let amd = RDNA_CARD.load(std::sync::atomic::Ordering::Relaxed);
+    let layered = LAYERED.load(std::sync::atomic::Ordering::Relaxed);
     let (float_forms, widest_wave) = if amd {
         (RDNA, RDNA_WAVE)
     } else {
@@ -439,7 +442,10 @@ pub(crate) fn card_options() -> Options {
             widest_wave,
             amd,
             nvidia: !amd,
-            layered: LAYERED.load(std::sync::atomic::Ordering::Relaxed),
+            layered,
+            bounded_offsets: layered
+                && !amd
+                && read("RAVANA_LAYER_BOUNDED_OFFSETS").as_deref() != Some("0"),
             null_slot: if capped { CAPPED_NULL } else { 0 },
             title_slots: if capped {
                 ravana_programs::emit::binding::title_slots(CAPPED_NULL, None)
