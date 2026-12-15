@@ -11,7 +11,9 @@
 //! are as many threads as logical processors the run's placement leaves
 //! beside the game's fast cores and the submission line's core, eight at
 //! least, as the game's busiest frames hold far more lists than threads
-//! (`RAVANA_THIN_THREADS` sets the count). A
+//! (`RAVANA_THIN_THREADS` sets the count); with `RAVANA_THIN_SMALL_CPU` a
+//! PC of 12 logical processors or fewer has half of them, as more threads
+//! than cores take the game's own threads' cores from them. A
 //! submission writes its own last call into each list's stream, which takes
 //! the list's PC side out once the calls before it are applied, and the
 //! submission waits in the line until every one has; on a queue off the
@@ -66,6 +68,16 @@ static THREADS: Number = Number::new("RAVANA_THIN_THREADS");
 /// The threads where the run's placement leaves them no room of their
 /// own, and the fewest it gives them where it does.
 const THREADS_DEFAULT: usize = 8;
+
+/// Whether a PC of [`SMALL_CPU`] logical processors or fewer has half of
+/// them apply the streams: `RAVANA_THIN_SMALL_CPU`, on unless 0.
+static SMALL_CPU_ON: Flag = Flag::new("RAVANA_THIN_SMALL_CPU", Rule::OnUnlessZero);
+
+/// The most logical processors of a PC whose threads are half of them.
+const SMALL_CPU: usize = 12;
+
+/// The fewest threads a PC of few logical processors has.
+const SMALL_CPU_LEAST: usize = 2;
 
 /// Whether the threads time each call they apply and count it by its
 /// kind, the method that wrote it down: `RAVANA_THIN_COSTS`, only when 1.
@@ -1201,24 +1213,37 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 }
 
 /// How many threads apply the streams, as [`count_of`] counts them from
-/// `RAVANA_THIN_THREADS` and the room the run's placement leaves them,
-/// fixed at the first ask so every ask after agrees with the threads
-/// started.
+/// `RAVANA_THIN_THREADS`, the room the run's placement leaves them and,
+/// with `RAVANA_THIN_SMALL_CPU`, the PC's logical processors, fixed at the
+/// first ask so every ask after agrees with the threads started.
 fn thread_count() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
-    *COUNT.get_or_init(|| count_of(THREADS.get(), ravana_watch::list_room()))
+    *COUNT.get_or_init(|| {
+        let logical = SMALL_CPU_ON
+            .on()
+            .then(|| std::thread::available_parallelism().ok().map(usize::from))
+            .flatten();
+        count_of(THREADS.get(), ravana_watch::list_room(), logical)
+    })
 }
 
-/// The threads for `set`, `RAVANA_THIN_THREADS` as set, and `room`, the
+/// The threads for `set`, `RAVANA_THIN_THREADS` as set, `room`, the
 /// logical processors the run's placement leaves beside the game's fast
-/// cores and the line's core: `set` from 1 to 32 where it is a count, else
-/// `room` from [`THREADS_DEFAULT`] to 32, else [`THREADS_DEFAULT`].
-fn count_of(set: Option<i64>, room: Option<usize>) -> usize {
+/// cores and the line's core, and `logical`, the PC's logical processors
+/// where they count: `set` from 1 to 32 where it is a count; else half of
+/// `logical`, [`SMALL_CPU_LEAST`] at the least, where it is [`SMALL_CPU`]
+/// or fewer, as more threads than cores take the game's threads' cores
+/// from them; else `room` from [`THREADS_DEFAULT`] to 32, else
+/// [`THREADS_DEFAULT`].
+fn count_of(set: Option<i64>, room: Option<usize>, logical: Option<usize>) -> usize {
     match set.and_then(|set| usize::try_from(set).ok()) {
         Some(set) => set.clamp(1, MOST_THREADS),
-        None => room.map_or(THREADS_DEFAULT, |room| {
-            room.clamp(THREADS_DEFAULT, MOST_THREADS)
-        }),
+        None => match logical.filter(|&logical| logical <= SMALL_CPU) {
+            Some(logical) => (logical / 2).max(SMALL_CPU_LEAST),
+            None => room.map_or(THREADS_DEFAULT, |room| {
+                room.clamp(THREADS_DEFAULT, MOST_THREADS)
+            }),
+        },
     }
 }
 
@@ -1232,7 +1257,7 @@ fn workers() -> &'static Workers {
             crate::output::meter::add_speaker(speak_costs);
         }
         let threads = thread_count();
-        tracing::info!(target: "host", threads, set = ?THREADS.get(), room = ?ravana_watch::list_room(), "threads applying the game's list calls: RAVANA_THIN_THREADS where set, else the logical processors the placement leaves beside the game's fast cores and the line's core, 8 at least, or 8 where it leaves none");
+        tracing::info!(target: "host", threads, set = ?THREADS.get(), room = ?ravana_watch::list_room(), small_cpu = SMALL_CPU_ON.on(), "threads applying the game's list calls: RAVANA_THIN_THREADS where set, else half the logical processors of a PC of 12 or fewer (RAVANA_THIN_SMALL_CPU), else the logical processors the placement leaves beside the game's fast cores and the line's core, 8 at least, or 8 where it leaves none");
         let workers: &'static Workers = Box::leak(Box::default());
         for index in 0..threads {
             let started = std::thread::Builder::new()

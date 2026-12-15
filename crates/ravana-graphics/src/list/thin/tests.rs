@@ -594,18 +594,32 @@ fn the_kind_of_core_is_told() {
 
 /// `RAVANA_THIN_THREADS` counts the threads where it is a count, from 1 to
 /// 32; unset or not a count, the room the placement leaves them does, from
-/// 8 to 32, sixteen on an i9-14900HX; with no room, 8.
+/// 8 to 32, sixteen on an i9-14900HX; with no room, 8. A PC of 12 logical
+/// processors or fewer counted by them has half of them, 2 at the least:
+/// 6 on six cores of two threads each, where the room gave 8 or more; 14
+/// or more count by the room as before.
 #[test]
 fn the_threads_are_counted_by_the_switch_or_the_room_left() {
-    assert_eq!(count_of(Some(12), Some(16)), 12);
-    assert_eq!(count_of(Some(0), Some(16)), 1);
-    assert_eq!(count_of(Some(99), None), 32);
-    assert_eq!(count_of(Some(-3), Some(16)), 16);
-    assert_eq!(count_of(None, Some(16)), 16);
-    assert_eq!(count_of(None, Some(12)), 12);
-    assert_eq!(count_of(None, Some(4)), 8);
-    assert_eq!(count_of(None, Some(60)), 32);
-    assert_eq!(count_of(None, None), 8);
+    assert_eq!(count_of(Some(12), Some(16), None), 12);
+    assert_eq!(count_of(Some(0), Some(16), None), 1);
+    assert_eq!(count_of(Some(99), None, None), 32);
+    assert_eq!(count_of(Some(-3), Some(16), None), 16);
+    assert_eq!(count_of(None, Some(16), None), 16);
+    assert_eq!(count_of(None, Some(12), None), 12);
+    assert_eq!(count_of(None, Some(4), None), 8);
+    assert_eq!(count_of(None, Some(60), None), 32);
+    assert_eq!(count_of(None, None, None), 8);
+    for (logical, threads) in [(4, 2), (8, 4), (12, 6), (14, 16), (16, 16), (32, 16)] {
+        assert_eq!(
+            count_of(None, Some(16), Some(logical)),
+            threads,
+            "{logical}"
+        );
+    }
+    assert_eq!(count_of(None, Some(6), Some(12)), 6);
+    assert_eq!(count_of(None, Some(6), None), 8);
+    assert_eq!(count_of(None, None, Some(2)), 2);
+    assert_eq!(count_of(Some(10), Some(6), Some(12)), 10);
 }
 
 /// The calls each bench writer writes down.
