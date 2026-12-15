@@ -41,6 +41,7 @@ pub mod table;
 pub mod tag;
 pub mod taken;
 pub mod uploaded;
+pub mod way;
 pub mod wide;
 
 /// The seconds between card-memory lines.

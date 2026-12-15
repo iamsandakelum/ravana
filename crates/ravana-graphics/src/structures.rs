@@ -100,7 +100,7 @@ mod cache;
 pub(crate) mod chunks;
 mod cost;
 mod decode;
-mod evict;
+pub(crate) mod evict;
 mod frozen;
 mod homes;
 mod instances;

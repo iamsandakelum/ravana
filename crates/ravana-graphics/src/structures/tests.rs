@@ -1,5 +1,6 @@
-//! Host ray-tracing structures: ranges cut and joined, the formats the
-//! host builds from, structures ended by others over their bytes, and, on
+//! Host ray-tracing structures: ranges cut and joined, spare buffers and
+//! unnamed bottom levels let go as the card fills, the formats the host
+//! builds from, structures ended by others over their bytes, and, on
 //! the card, levels built, updated, copied and refused, built from the
 //! console's packed indices and quantised positions, ended as the title
 //! gives their memory back, a block's first range given back alone, memory
@@ -64,15 +65,41 @@ fn ranges_are_cut_first_fit_and_joined() {
 }
 
 /// Of the buffers of structures no range of is taken, those made for one
-/// structure go, and shared ones but the first; buffers in use stay.
+/// structure go, and shared ones but the first; buffers in use stay. While
+/// the caches on the card give way past the spares' line, the look begins
+/// with a spare taken as kept, so the first shared one goes too.
 #[test]
 fn idle_buffers_go_but_one_spare() {
-    let mut spare = false;
-    let gone: Vec<bool> = [(true, false), (false, false), (true, false), (true, true)]
-        .into_iter()
-        .map(|(idle, own)| let_go(idle, own, &mut spare))
-        .collect();
-    assert_eq!(gone, [false, false, true, true]);
+    let gone = |giving: bool| {
+        let mut spare = giving;
+        [(true, false), (false, false), (true, false), (true, true)]
+            .into_iter()
+            .map(|(idle, own)| let_go(idle, own, &mut spare))
+            .collect::<Vec<bool>>()
+    };
+    assert_eq!(gone(false), [false, false, true, true]);
+    assert_eq!(gone(true), [true, false, true, true]);
+}
+
+/// Bottom levels no top level names go past the card's target as before:
+/// what host structures take past three quarters of their quarter of the
+/// target, or the use past the budget, whichever is more. While the caches
+/// on the card give way they go from the structures' line on, under the
+/// target too, until the use is back under it, past the target where that
+/// asks more; with no target known none go.
+#[test]
+fn unnamed_bottom_levels_give_way_past_their_line() {
+    use super::evict::excess_at;
+    let mib = 1_u64 << 20;
+    let card = (6_400 * mib, 7_000 * mib);
+    let line = Some(5_846 * mib);
+    assert_eq!(excess_at(5_800 * mib, card, 0, line), 0);
+    assert_eq!(excess_at(5_900 * mib, card, 0, line), 54 * mib);
+    assert_eq!(excess_at(5_900 * mib, card, 0, None), 0);
+    assert_eq!(excess_at(6_500 * mib, card, 1_500 * mib, None), 300 * mib);
+    assert_eq!(excess_at(6_500 * mib, card, 1_500 * mib, line), 654 * mib);
+    assert_eq!(excess_at(7_100 * mib, card, 0, None), 100 * mib);
+    assert_eq!(excess_at(7_100 * mib, (0, 7_000 * mib), 0, line), 0);
 }
 
 /// Scratch is made the next multiple over its ask of a sixteenth of the

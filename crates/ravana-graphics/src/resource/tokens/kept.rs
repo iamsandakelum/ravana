@@ -14,7 +14,11 @@
 //! the card's use stands over the target either: there the trim asks the
 //! blocks for the reserve and all the use past the target, the next
 //! textures take the room as it frees, and what entered is dropped within
-//! the second, each detail step's old levels in their thousands.
+//! the second, each detail step's old levels in their thousands. While the
+//! caches on the card give way (`crate::memory::way`, the texture detail
+//! `larp mode`), the store keeps nothing past the kept levels' line, three
+//! quarters of the reserve under the target: the trim drops every texture
+//! kept, and one whose users go goes at once, each counted as given way.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -23,6 +27,7 @@ use super::super::pool::Spot;
 use super::detile::Levels;
 use super::record::{Hashes, Name};
 use super::{Count, Counts, Premise};
+use crate::memory::way::{self, Cache};
 
 /// Frames after a drop during which its bytes count as free space: the
 /// slots that showed the texture may keep it for two frames, and its memory
@@ -112,6 +117,13 @@ impl Figures {
     pub fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(LEAST_RESERVE, MOST_RESERVE)
     }
+
+    /// The use past which a store giving way keeps nothing: the kept
+    /// levels' line, three quarters of the reserve under the target
+    /// ([`way::line`]).
+    pub fn kept_line(&self) -> u64 {
+        way::line(Cache::Kept, (self.target(), self.reserve()))
+    }
 }
 
 /// Every complete token texture on the card by its name.
@@ -137,6 +149,9 @@ pub(super) struct Store {
     /// Whether a texture whose users go is let go at once while the last
     /// figures have the card's use over the target.
     under_target: bool,
+    /// Whether the store gives way while the caches on the card do: past
+    /// the kept levels' line it keeps nothing.
+    giving_way: bool,
 }
 
 impl Store {
@@ -224,12 +239,12 @@ impl Store {
 
     /// Whether a trim in frame `frame` would look at the card's memory: the
     /// store was not looked at in that frame and a texture is kept, or the
-    /// store lets textures go at once and its last look is
+    /// store lets textures go at once or gives way and its last look is
     /// [`FIGURES_FRAMES`] old.
     pub(super) fn due(&self, frame: u64) -> bool {
         self.looked != frame + 1
             && (!self.kept.is_empty()
-                || ((self.let_go || self.under_target)
+                || ((self.let_go || self.under_target || self.giving_way)
                     && frame + 1 >= self.looked.saturating_add(FIGURES_FRAMES)))
     }
 
@@ -246,16 +261,29 @@ impl Store {
         self.under_target = under_target;
     }
 
+    /// The store, keeping nothing past the kept levels' line when
+    /// `giving_way`, as the caches on the card give way.
+    pub(super) const fn giving_way(&mut self, giving_way: bool) {
+        self.giving_way = giving_way;
+    }
+
+    /// Whether the store keeps nothing by `figures`: it gives way and the
+    /// card's use stands past the kept levels' line ([`Figures::kept_line`]).
+    fn gives_way(&self, figures: &Figures) -> bool {
+        self.giving_way && figures.used > figures.kept_line()
+    }
+
     /// Whether a texture whose users go is let go at once by `figures`, and
     /// if so whether for the card's use over the target: while the store
-    /// keeps only under the target and the use stands over it, or while it
-    /// lets textures go with no room for them and [`Store::short`] says so;
-    /// none when it is kept.
+    /// keeps only under the target and the use stands over it, while it
+    /// gives way past the kept levels' line, or while it lets textures go
+    /// with no room for them and [`Store::short`] says so; none when it is
+    /// kept.
     fn lets_go(&self, figures: &Figures) -> Option<bool> {
         if self.under_target && figures.used > figures.target() {
             return Some(true);
         }
-        (self.let_go && self.short(figures)).then_some(false)
+        (self.gives_way(figures) || (self.let_go && self.short(figures))).then_some(false)
     }
 
     /// Whether a trim by `figures` would drop every texture kept now and
@@ -280,7 +308,9 @@ impl Store {
     /// is kept, last in line, if the host made it; else it leaves the
     /// store. A store that lets textures go at once has it go, counted, its
     /// bytes going as of the last look, while that look's figures leave no
-    /// room for it or have the card over the target ([`Store::lets_go`]).
+    /// room for it, have the card over the target, or past the kept levels'
+    /// line while the store gives way, counted as given way then
+    /// ([`Store::lets_go`]).
     pub(super) fn release(&mut self, name: Name, levels: &Arc<Levels>, counts: &Counts) {
         let Some(stored) = self
             .by_name
@@ -310,6 +340,9 @@ impl Store {
             counts.add(Count::LetGo, 1);
             counts.add(Count::LetGoBytes, bytes);
             counts.add(Count::LetGoOver, u64::from(over));
+            if self.gives_way(&figures) {
+                way::gave(Cache::Kept, 1, bytes);
+            }
             return;
         }
         let Some(stored) = self.by_name.get_mut(&name) else {
@@ -326,8 +359,9 @@ impl Store {
     /// Drops kept textures, least recently kept first, until the blocks
     /// textures are cut from have the free space `figures` ask for: the
     /// use past the target plus the reserve, the bytes dropped whose
-    /// textures may not have gone yet counted as free. Looked at once a
-    /// frame; with no figures, nothing is kept (said).
+    /// textures may not have gone yet counted as free; every one while the
+    /// store gives way past the kept levels' line, counted as given way.
+    /// Looked at once a frame; with no figures, nothing is kept (said).
     pub(super) fn trim(&mut self, figures: Option<&Figures>, frame: u64, counts: &Counts) {
         if !self.due(frame) {
             return;
@@ -343,6 +377,15 @@ impl Store {
         };
         self.going
             .retain(|going| figures.finished < going.started || frame < going.frame + GOING_FRAMES);
+        if self.gives_way(figures) {
+            let (mut count, mut bytes) = (0, 0);
+            while let Some(dropped) = self.drop_oldest((figures.started, frame), counts) {
+                count += 1;
+                bytes += dropped;
+            }
+            way::gave(Cache::Kept, count, bytes);
+            return;
+        }
         let going: u64 = self.going.iter().map(|going| going.bytes).sum();
         let asked = (figures.used + figures.reserve()).saturating_sub(figures.target());
         let mut free = figures.free + going;

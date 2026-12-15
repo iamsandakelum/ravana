@@ -40,7 +40,11 @@
 //! where each table keeps the one empty heap it has rather than let it go
 //! and have it made again once the card stands under the target
 //! (`RAVANA_CARD_SPARE`; with it 0 the sweep lets them all go), and for
-//! the PC's while it is short, whose empty heaps the sweep lets go.
+//! the PC's while it is short, whose empty heaps the sweep lets go. While
+//! the caches on the card give way (`super::way`, the texture detail `larp
+//! mode`), past the spares' line the card's tables keep no empty heap, and
+//! the keeper makes none of the card's memory ahead until its use stands a
+//! heap under that line.
 //!
 //! Windows on the game's memory, named buffers of 4 MiB that come and go
 //! in bursts, are cut from named tables of their own, unless
@@ -63,6 +67,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{GUID, Interface};
 
+use super::way::{self, Cache};
 use crate::host::Host;
 use crate::residency;
 use crate::resource::pool::Ranges;
@@ -658,6 +663,11 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// makes no heap of the PC's memory ahead.
 static SHORT: AtomicBool = AtomicBool::new(false);
 
+/// Whether the card's use stood within a heap of the spares' line or past
+/// it at the last sweep while the caches give way (`super::way`), so the
+/// keeper makes no heap of the card's memory ahead.
+static NEAR_SPARES: AtomicBool = AtomicBool::new(false);
+
 /// Whether the device refused a heap left unzeroed, so heaps are asked
 /// for zeroed.
 static ZEROED: AtomicBool = AtomicBool::new(false);
@@ -856,17 +866,22 @@ pub fn refuse(cut: Cut) {
 /// whether the card's use stands past the kept textures' target, `over`,
 /// and `short` for the keeper, which makes no heap ahead for those
 /// memories then; past the target the card's tables keep one empty heap
-/// too, or none with `RAVANA_CARD_SPARE=0`. A table another thread holds
-/// is left for the next.
+/// too, or none with `RAVANA_CARD_SPARE=0`. While the caches give way
+/// (`super::way`), past the spares' line the card's tables keep none, what
+/// they let go counted, and within a heap of that line the keeper makes
+/// none of the card's ahead. A table another thread holds is left for the
+/// next.
 pub fn sweep(host: &Host, (over, short): (bool, bool)) {
+    let giving = way::now(Cache::Spares);
     OVER.store(over, Ordering::Relaxed);
     SHORT.store(short, Ordering::Relaxed);
+    NEAR_SPARES.store(way::near(Cache::Spares, HEAP), Ordering::Relaxed);
     let finished = host.finished();
     let now = now_ms();
     let pc = pc_spares();
     for group in GROUPS_ALL {
         for place in ALL {
-            let spares = spares_for(place, (over, short), CARD_SPARE.on(), pc);
+            let spares = spares_for(place, (over, short, giving), CARD_SPARE.on(), pc);
             let trims = place != Place::Card && PC_HEAPS_TRIM.on();
             let gone = match TABLES[group as usize][place as usize].try_lock() {
                 Ok(mut table) => {
@@ -877,24 +892,29 @@ pub fn sweep(host: &Host, (over, short): (bool, bool)) {
                 }
                 Err(_) => Vec::new(),
             };
+            if giving && place == Place::Card {
+                let count = u64::try_from(gone.len()).unwrap_or(u64::MAX);
+                way::gave(Cache::Spares, count, count.saturating_mul(HEAP));
+            }
             let_go(gone);
         }
     }
 }
 
 /// The empty heaps the sweep leaves a table of `place` with the card past
-/// the kept textures' target, `over`, and the PC `short` of memory: none
-/// of the PC's while it is short, none of the card's while it is over
+/// the kept textures' target, `over`, the PC `short` of memory, and the
+/// card's spares giving way, `giving`: none of the PC's while it is short,
+/// none of the card's while its spares give way, or while it is over
 /// unless `card_spare` keeps one there, else [`SPARES`] of the card's and
 /// `pc` of the PC's, its memory tier's.
-const fn spares_for(
+pub(crate) const fn spares_for(
     place: Place,
-    (over, short): (bool, bool),
+    (over, short, giving): (bool, bool, bool),
     card_spare: bool,
     pc: usize,
 ) -> usize {
     match place {
-        Place::Card if over && !card_spare => 0,
+        Place::Card if giving || (over && !card_spare) => 0,
         Place::Card => SPARES,
         _ if short => 0,
         _ => pc,
@@ -903,10 +923,11 @@ const fn spares_for(
 
 /// Whether the keeper may make a heap of `place` ahead now: not of the
 /// card's memory while it stood past the kept textures' target at the
-/// last sweep, nor of the PC's while it was short.
+/// last sweep, or within a heap of the spares' line or past it while the
+/// caches give way, nor of the PC's while it was short.
 fn may_keep(place: Place) -> bool {
     if place == Place::Card {
-        !OVER.load(Ordering::Relaxed)
+        !OVER.load(Ordering::Relaxed) && !NEAR_SPARES.load(Ordering::Relaxed)
     } else {
         !SHORT.load(Ordering::Relaxed)
     }

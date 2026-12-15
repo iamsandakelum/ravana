@@ -1064,6 +1064,52 @@ fn nothing_is_kept_over_the_target() {
     assert_eq!(plain.count(Count::LetGo), 0);
 }
 
+/// A store giving way with the caches on the card keeps nothing past the
+/// kept levels' line, three quarters of the reserve under the target: the
+/// trim drops every texture kept though the blocks have the room it asks,
+/// and one whose users go goes at once; at the line it keeps as before, as
+/// a store that does not give way does past it.
+#[test]
+fn kept_levels_give_way_past_their_line() {
+    let at_line = Figures {
+        used: 576 << 20,
+        budget: 1 << 30,
+        line: 0,
+        free: 600 << 20,
+        started: 10,
+        finished: 5,
+        frame: 1,
+    };
+    assert_eq!(at_line.kept_line(), at_line.used);
+    let past = Figures {
+        used: at_line.used + 1,
+        ..at_line
+    };
+    let layer = kept_layer(&[1 << 20, 2 << 20]).giving_way(true);
+    layer.trim(Some(&at_line), 1);
+    assert_eq!(layer.gauges().kept, 2);
+    layer.trim(Some(&past), 2);
+    assert_eq!(layer.gauges().kept, 0);
+    assert_eq!(
+        (
+            layer.count(Count::Dropped),
+            layer.count(Count::DroppedBytes)
+        ),
+        (2, 3 << 20)
+    );
+    release_one(&layer, 2, 4 << 20);
+    assert_eq!(layer.gauges().kept, 0);
+    assert_eq!(
+        (layer.count(Count::LetGo), layer.count(Count::LetGoBytes)),
+        (1, 4 << 20)
+    );
+    let plain = kept_layer(&[1 << 20, 2 << 20]);
+    plain.trim(Some(&past), 1);
+    release_one(&plain, 2, 4 << 20);
+    assert_eq!(plain.gauges().kept, 3);
+    assert_eq!(plain.count(Count::LetGo), 0);
+}
+
 /// With no figures for the card's memory nothing is kept (said).
 #[test]
 fn no_figures_keep_nothing() {
