@@ -277,6 +277,9 @@ pub enum Count {
     MovedBytes,
     /// Textures to move that found no room in the blocks that stay.
     MoveRefused,
+    /// Textures to move left for a later sweep, the sweep's time for moves
+    /// spent.
+    MoveDeferred,
     /// Kept textures dropped as their blocks leave the card.
     KeptLeft,
     /// Their bytes.
@@ -421,6 +424,10 @@ struct Slot {
     record: Option<Record>,
 }
 
+/// A texture to move out of a block leaving: its levels, its name in the
+/// store, the tokens showing it and the slot it was found at.
+type Moving = (Arc<Levels>, Option<Name>, Vec<u64>, usize);
+
 /// The tokens, their buffers and the store, under the layer's lock.
 #[derive(Debug, Default)]
 struct State {
@@ -432,6 +439,9 @@ struct State {
     buffers: BTreeMap<usize, Buffer>,
     /// The store.
     store: Store,
+    /// The slot the next move out of blocks leaving looks at first: the
+    /// one after the last texture the move before stopped at.
+    leave_from: usize,
 }
 
 /// A buffer whose every byte has landed, with what its detiling needs.
@@ -1349,17 +1359,34 @@ impl Layer {
     /// stays, as does one the store holds for a change not complete yet.
     /// Counted; the textures moved, with their bytes.
     pub fn leave(&self, host: &Host, spots: &[Spot], most: usize) -> (u64, u64) {
+        self.leave_while(host, spots, most, || true)
+    }
+
+    /// As [`Layer::leave`], going on to the next texture after each only
+    /// while `going` says so, one at the least: the textures left are
+    /// counted as left for a later sweep, which looks at the first of them
+    /// first, the slots before it after the rest.
+    pub fn leave_while(
+        &self,
+        host: &Host,
+        spots: &[Spot],
+        most: usize,
+        going: impl Fn() -> bool,
+    ) -> (u64, u64) {
         if spots.is_empty() {
             return (0, 0);
         }
         let started = crate::host::signalled();
         let frame = crate::queue::presents();
         let mut state = self.state();
+        let from = state.leave_from;
         let State { slots, store, .. } = &mut *state;
         store.drop_in(spots, (started, frame), &self.counts);
-        let mut groups: Vec<(Arc<Levels>, Option<Name>, Vec<u64>)> = Vec::new();
+        let mut groups: Vec<Moving> = Vec::new();
         let mut found: HashMap<usize, usize> = HashMap::new();
-        for (index, slot) in slots.iter().enumerate() {
+        let from = if from < slots.len() { from } else { 0 };
+        let order = (from..slots.len()).chain(0..from);
+        for (index, slot) in order.map(|index| (index, &slots[index])) {
             let Some(record) = slot
                 .record
                 .as_ref()
@@ -1384,12 +1411,24 @@ impl Layer {
                 groups[at].2.push(token);
             } else if groups.len() < most {
                 found.insert(key, groups.len());
-                groups.push((Arc::clone(&shown.levels), record.shown_name, vec![token]));
+                let place = usize::try_from(index).unwrap_or(0);
+                groups.push((
+                    Arc::clone(&shown.levels),
+                    record.shown_name,
+                    vec![token],
+                    place,
+                ));
             }
         }
         let reach = self.reach(store);
         let mut moved = (0_u64, 0_u64);
-        for (old, name, tokens) in groups {
+        let total = groups.len();
+        let mut next = None;
+        for (done, (old, name, tokens, place)) in groups.into_iter().enumerate() {
+            if done > 0 && !going() {
+                next = Some((place, total - done));
+                break;
+            }
             let shown_by = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
             if name.is_some_and(|name| reach.store.users(name) != shown_by) {
                 continue;
@@ -1417,6 +1456,13 @@ impl Layer {
         }
         reach.counts.add(Count::Moved, moved.0);
         reach.counts.add(Count::MovedBytes, moved.1);
+        if let Some((_, left)) = next {
+            let left = u64::try_from(left).unwrap_or(u64::MAX);
+            reach.counts.add(Count::MoveDeferred, left);
+        }
+        if let Some((place, _)) = next {
+            state.leave_from = place;
+        }
         moved
     }
 

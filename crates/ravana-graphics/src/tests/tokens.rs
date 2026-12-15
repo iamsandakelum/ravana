@@ -490,6 +490,78 @@ fn textures_move_out_of_blocks_leaving_the_card() {
     drop(room);
 }
 
+/// On the card, as a block of the texture pool leaves the card with the
+/// textures of four tokens in it, each of other texels: a sweep whose time
+/// for moves is spent moves one texture, the next one each sweep, counting
+/// those left as left for later, and four sweeps move all four, a fifth
+/// none; a sweep with no time limit moves all four at once.
+#[test]
+fn moves_out_of_blocks_leaving_go_a_texture_a_spent_sweep() {
+    use crate::resource::pool::{FRESH_TESTED, leaving_tested};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    FRESH_TESTED.store(true, Ordering::Relaxed);
+    let whole_shape = shape(&description(), 0).unwrap();
+    let room: Vec<_> = (0..2)
+        .map(|_| crate::resource::copies::card_levels(host, whole_shape.host(), 0))
+        .collect();
+    FRESH_TESTED.store(false, Ordering::Relaxed);
+    let mut sweeps = Vec::new();
+    for spent in [true, false] {
+        let tokens: &'static Layer = Box::leak(Box::new(Layer::new(false)));
+        let handed: Vec<u64> = (0..4_u8)
+            .map(|index| {
+                let mut whole = image();
+                whole[0] = index;
+                let token = tokens.hand_out(&range(tokens::Kind::InPlace, 0));
+                read(tokens, token, 0, &whole);
+                tokens.issued(token);
+                token
+            })
+            .collect();
+        drain(tokens, host);
+        let old: Vec<_> = handed
+            .iter()
+            .map(|&token| Arc::clone(tokens.shown(token).unwrap().levels.made().unwrap()))
+            .collect();
+        let mut spots: Vec<_> = old.iter().filter_map(|texture| texture.spot()).collect();
+        spots.sort_unstable();
+        spots.dedup();
+        for &spot in &spots {
+            leaving_tested(spot, true);
+        }
+        let deferred = tokens.count(Count::MoveDeferred);
+        let moved: Vec<u64> = if spent {
+            (0..5)
+                .map(|_| tokens.leave_while(host, &spots, 16, || false).0)
+                .collect()
+        } else {
+            vec![tokens.leave(host, &spots, 16).0]
+        };
+        let left = tokens.count(Count::MoveDeferred) - deferred;
+        drain(tokens, host);
+        for &spot in &spots {
+            leaving_tested(spot, false);
+        }
+        let all_moved = handed.iter().zip(&old).all(|(&token, before)| {
+            let now = tokens.shown(token).unwrap();
+            !Arc::ptr_eq(now.levels.made().unwrap(), before)
+        });
+        for token in handed {
+            tokens.release(token);
+        }
+        sweeps.push((moved, left, all_moved));
+    }
+    drop(room);
+    assert_eq!(sweeps[0], (vec![1, 1, 1, 1, 0], 6, true));
+    assert_eq!(sweeps[1], (vec![4], 0, true));
+}
+
 /// On the card, as the texture detail has the game take a level off a
 /// streamed texture and give it back: after the drop the texture shown
 /// holds the levels from the next one on, copied on the card from the one

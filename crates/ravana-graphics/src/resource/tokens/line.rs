@@ -72,10 +72,11 @@ const LOADED: [Count; 12] = [
 ];
 
 /// The counts the moved textures' line tells, in its order.
-const MOVED: [Count; 5] = [
+const MOVED: [Count; 6] = [
     Count::Moved,
     Count::MovedBytes,
     Count::MoveRefused,
+    Count::MoveDeferred,
     Count::KeptLeft,
     Count::KeptLeftBytes,
 ];
@@ -264,19 +265,24 @@ fn tell_kept() {
 
 /// Says, once a meter second in which textures moved out of blocks leaving
 /// the card, the textures tokens show moved with their megabytes, those
-/// that found no room in the blocks that stay, and the kept textures
-/// dropped as their blocks leave with their megabytes, in that second.
+/// that found no room in the blocks that stay, those left to a later sweep
+/// as a sweep's time for moves was spent, the longest a sweep took moving
+/// them, and the kept textures dropped as their blocks leave with their
+/// megabytes, in that second.
 fn tell_moved() {
     let second = MOVED.map(moved);
+    let longest = crate::resource::room::leave_longest();
     if second.iter().all(|&value| value == 0) {
         return;
     }
-    let [moved_now, moved_bytes, refused, kept, kept_bytes] = second;
+    let [moved_now, moved_bytes, refused, deferred, kept, kept_bytes] = second;
     tracing::info!(
         target: "d3d12",
         moved = moved_now,
         moved_mb = format_args!("{:.1}", megabytes(moved_bytes)),
         refused,
+        moves_deferred = deferred,
+        longest_sweep_ms = format_args!("{}.{:02}", longest / 1000, longest % 1000 / 10),
         kept_dropped = kept,
         kept_dropped_mb = format_args!("{:.1}", megabytes(kept_bytes)),
         "textures moved out of blocks leaving the card in the last second"
