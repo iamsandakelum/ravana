@@ -62,7 +62,7 @@ game's own code on your PC.
 
 Ravana runs the Xbox Series version of a supported game on Windows. The game's own x86-64 code runs directly on your CPU. Ravana handles everything around it. It implements the console's system services, translates Direct3D 12 calls and shaders for your GPU, and adds keyboard and mouse support.
 
-On Linux, the same `ravana.exe` runs through a compatibility layer that runs Windows programs, with Direct3D 12 on its D3D12-to-Vulkan layer. Linux is in testing: see [On Linux](#on-linux).
+On Linux, the same `ravana.exe` runs through Wine or Proton, with Direct3D 12 on vkd3d-proton. Linux is in testing: see [On Linux](#on-linux).
 
 You need your own legally obtained copy of the game. Ravana contains no game files and never will. It works offline and never writes to the game folder.
 
@@ -93,7 +93,7 @@ You need your own legally obtained copy of the game. Ravana contains no game fil
 | | Minimum | Recommended |
 |---|---|---|
 | **Windows** | Windows 11 64-bit, build 22000 or later | Current updates |
-| **Linux** (in testing) | A 64-bit distribution with a compatibility layer that runs Windows programs, and its D3D12-to-Vulkan layer. Linux 6.7 or later, and `vm.max_map_count` of 1048576 or more | Linux 6.14 or later. NVIDIA's own driver, or the open-source AMD driver 26.1 or later |
+| **Linux** (in testing) | A 64-bit distribution with Wine or Proton, and vkd3d-proton. Linux 6.7 or later, and `vm.max_map_count` of 1048576 or more | Linux 6.14 or later. NVIDIA's own driver, or the open-source AMD driver 26.1 or later |
 | **GPU** | Direct3D 12 with shader model 6.6, mesh shaders and resource binding tier 3 | NVIDIA GeForce RTX 40 or 50 series |
 | **VRAM** | 8 GB, with the Series S profile | 10 GB or more for the Series X profile |
 | **GPU driver** | NVIDIA 621.47 or later | Current Game Ready driver |
@@ -247,7 +247,7 @@ Double-clicking `ravana.exe` also opens the [launch screen](#launch-screen). Pre
 
 ### On Linux
 
-Linux is in testing. The same `ravana.exe` runs through a compatibility layer that runs Windows programs. Direct3D 12 runs on that layer's D3D12-to-Vulkan layer. There is no Linux build of `ravana.exe` yet: build it on Windows as [step 1](#1-build-ravanaexe) says, then copy it to the Linux PC.
+Linux is in testing. The same `ravana.exe` runs through Wine or Proton. Direct3D 12 runs on vkd3d-proton. There is no Linux build of `ravana.exe` yet: build it on Windows as [step 1](#1-build-ravanaexe) says, then copy it to the Linux PC.
 
 1. Put `ravana.exe` beside `linux/ravana.sh` from the release's source code, or name it with [`RAVANA_EXE`](FLAGS.md#linux).
 2. Name the command that runs Windows programs, and the game's folder, in the script's settings file. Settings the layer itself needs go in the same file.
@@ -279,10 +279,10 @@ What Linux changes:
 - Linux places Ravana's threads on the CPU's cores.
 - The game's memory keeps its bytes while Ravana maps it again: a game thread that touches it then waits a moment.
 - Ravana's own helper shaders come compiled with the build, as the layer's own compiler leaves out their root signatures.
-- The D3D12-to-Vulkan layer keeps its shader cache in Ravana's folder, never in the game folder, and compiled pipelines in Ravana's pipeline library.
-- On NVIDIA GPUs, Ravana avoids what faults are reported with under the D3D12-to-Vulkan layer: no tiled resources, ray tracing structures built for updates are never compacted, structure copies wait on every stage, raw buffer offsets stay below 2 GiB, and the layer's descriptor heap path is off.
+- vkd3d-proton keeps its shader cache in Ravana's folder, never in the game folder, and compiled pipelines in Ravana's pipeline library.
+- On NVIDIA GPUs, Ravana avoids what faults are reported with under vkd3d-proton: no tiled resources, ray tracing structures built for updates are never compacted, structure copies wait on every stage, raw buffer offsets stay below 2 GiB, and the layer's descriptor heap path is off.
 - On AMD GPUs, the workarounds for AMD's own Windows driver are off, as the open-source driver builds the pipelines.
-- The translated shaders take the forms the D3D12-to-Vulkan layer's own translator needs: every loop is gone back to from one block and every shader returns from one block, as the PC's compiler writes them; a compute shader whose group's width no wave divides declares its group as one row; and a texel used as an integer is read as one.
+- The translated shaders take the forms vkd3d-proton's own translator needs: every loop is gone back to from one block and every shader returns from one block, as the PC's compiler writes them; a compute shader whose group's width no wave divides declares its group as one row; and a texel used as an integer is read as one.
 - Every ten seconds the game's log says what mapping the game's memory cost.
 
 Not done yet:
@@ -796,7 +796,7 @@ Mods patch the game's code, so they must be made for build 1.0.2.1. A mod made f
 - **Game folder:** never written to, even with `ravana.exe` inside it. One guard stops Ravana creating folders there, and another refuses every write the game makes outside Ravana's folder.
 - **Network:** Ravana works offline, and the game's network calls fail. Only `ravana get` and the launch screen's `get` rows download anything.
 - **Ravana's folder:** everything else goes to `%LOCALAPPDATA%\Ravana`, or the folder set with `--home` or `[paths] home`.
-- **On Linux:** the script keeps Ravana's folder in `~/.local/share/ravana/home`, outside the compatibility layer's own folders, so your saves stay when those are made again. NVIDIA's shader cache goes to `cache/nvidia` in it, and the D3D12-to-Vulkan layer's to `cache/layer`.
+- **On Linux:** the script keeps Ravana's folder in `~/.local/share/ravana/home`, outside Wine's or Proton's own folders, so your saves stay when those are made again. NVIDIA's shader cache goes to `cache/nvidia` in it, and vkd3d-proton's to `cache/layer`.
 
 | Path | Contents | Safe to delete |
 |---|---|---|
@@ -846,10 +846,10 @@ Reproduce the crash, then send the log with the `.nv-gpudmp`, `.json` and `.nvdb
 
 ### Reporting a problem on Linux
 
-Send the newest game log from `~/.local/share/ravana/home/logs`. Its first lines say what the compatibility layer and Linux report: the layer's version, the kernel, the memory map limit, the fast cores and NVIDIA's driver. Lines after them name:
+Send the newest game log from `~/.local/share/ravana/home/logs`. Its first lines say what Wine or Proton and Linux report: the layer's version, the kernel, the memory map limit, the fast cores and NVIDIA's driver. Lines after them name:
 
 - any Windows function Ravana or the game imports that the layer leaves unimplemented, as a call of one ends the game;
-- the D3D12-to-Vulkan layer's device: the GPU, the Vulkan driver and its version, and the layer's settings;
+- vkd3d-proton's device: the GPU, the Vulkan driver and its version, and the layer's settings;
 - warnings about known driver problems.
 
 After a crash or a lost GPU, send the kernel log too:
@@ -862,10 +862,10 @@ journalctl -k -b | grep -iE "xid|nvrm|amdgpu|gpuvm|ring"
 |---|---|
 | *RAVANA_LAYER is not set* | Name the command that runs Windows programs in `~/.config/ravana/linux.env`. |
 | `ravana doctor` warns in the `memory maps` row | Raise the limit, then keep it in a file under `/etc/sysctl.d`: `sudo sysctl -w vm.max_map_count=1048576` |
-| AMD: the GPU is lost after 10 to 90 minutes, with a compute ring timeout in the kernel log | Add `memory_allocator_skip_clear` to the D3D12-to-Vulkan layer's options. |
+| AMD: the GPU is lost after 10 to 90 minutes, with a compute ring timeout in the kernel log | Add `memory_allocator_skip_clear` to vkd3d-proton's options. |
 | AMD RDNA 4 with ray tracing on the open-source driver 26.2 | Update the driver to 26.3, or turn ray tracing off. |
 | Corruption or a hang only on starts after the first | Start with [`RAVANA_PIPELINE_LIBRARY=0`](FLAGS.md#pipelines-1). |
-| Crashes at once with the open-source AMD driver | Use the newest build of the compatibility layer: older builds crash it. |
+| Crashes at once with the open-source AMD driver | Use the newest build of Wine or Proton: older builds crash it. |
 
 ## FAQ
 
@@ -887,7 +887,7 @@ Intel GPUs with the required Direct3D 12 features should work, but are not teste
 
 ### Does it work on Linux?
 
-In testing. The same `ravana.exe` runs through a compatibility layer that runs Windows programs, with Direct3D 12 on its D3D12-to-Vulkan layer. A tester's AMD Radeon RX 6600 XT built all 28,184 pipelines there with the open-source AMD driver. The first reports' crash at the game's start, the garbled console and the files not found by `./` paths are fixed. The game has not been played end to end on Linux yet. See [On Linux](#on-linux).
+In testing. The same `ravana.exe` runs through Wine or Proton, with Direct3D 12 on vkd3d-proton. A tester's AMD Radeon RX 6600 XT built all 28,184 pipelines there with the open-source AMD driver. The first reports' crash at the game's start, the garbled console and the files not found by `./` paths are fixed. The game has not been played end to end on Linux yet. See [On Linux](#on-linux).
 
 ### Does the game look the same as on the console?
 
@@ -1039,7 +1039,7 @@ cargo xtask dist --pgo-use %LOCALAPPDATA%\Ravana\pgo\ravana.profdata
 - Tests that read game files run only when `RAVANA_GAME_DIR` names a dump.
 - `ravana census [--list]` lists what the game imports.
 - `ravana shaders` translates every shader into Ravana's cache. `--show NAME` prints the code of matching shaders, and `--check` also builds each one on this GPU.
-- `ravana-bench layer GAME_DIR --translator COMMAND` gives every shader, translated as for Linux, to the D3D12-to-Vulkan layer's own translator built as a program of its own, one at a time with a time limit, and names those it fails, crashes on or takes too long on. `--validator COMMAND` also checks its output.
+- `ravana-bench layer GAME_DIR --translator COMMAND` gives every shader, translated as for Linux, to vkd3d-proton's own translator built as a program of its own, one at a time with a time limit, and names those it fails, crashes on or takes too long on. `--validator COMMAND` also checks its output.
 
 ### Contributing
 
