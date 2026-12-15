@@ -184,6 +184,9 @@ struct Input {
     melee: (Micros, bool),
     /// When the game's live mappings were last read for its layout.
     layout_read: Micros,
+    /// Whether the game held its camera on foot at the last step, and how
+    /// many changes of it were logged.
+    held: (bool, u32),
     /// Whether the player aimed at the last read: the aim key held or
     /// latched, or the aim trigger pulled at least halfway.
     aiming: bool,
@@ -249,6 +252,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         stick_read: 0,
         melee: (0, false),
         layout_read: 0,
+        held: (false, 0),
         aiming: false,
         watched: 0,
         unread: None,
@@ -715,11 +719,34 @@ impl Input {
         }
     }
 
+    /// Whether the game holds its camera at `now` with the player on foot
+    /// and nothing over it, as in a minigame, while `RAVANA_CAMERA_LOCK` is
+    /// on: the mouse then points the right stick. The first few changes are
+    /// logged.
+    fn camera_held(&mut self, context: Context, now: Micros) -> bool {
+        let held = context.stack == Stack::Base(Layer::OnFoot, None)
+            && !context.soft_menu
+            && camera::held(now);
+        if held != self.held.0 {
+            self.held.0 = held;
+            self.held.1 = self.held.1.saturating_add(1);
+            if self.held.1 <= HELD_TOLD {
+                if held {
+                    tracing::info!(target: "input", "the game holds its camera still; the mouse points the right stick (RAVANA_CAMERA_LOCK)");
+                } else {
+                    tracing::info!(target: "input", "the game's camera is free again");
+                }
+            }
+        }
+        held
+    }
+
     /// Hands the mouse's `motion` on where the situation gives it a place,
     /// the situation being `context`, whether the player aims, and the
     /// stick the game looks with, `looks_with`: on the wheels the pointer on
     /// that stick; in play, while the game gives the right stick to an input
-    /// other than its camera's look, the pointer on the right stick; else
+    /// other than its camera's look, or holds its camera on foot, the
+    /// pointer on the right stick; else
     /// the game's camera while it takes the motion,
     /// else that stick by the mouse's speed over the frame the game is in;
     /// in menus whose pointer is hidden that stick by the mouse's speed too,
@@ -735,7 +762,8 @@ impl Input {
     ) {
         let mouse = table.settings().mouse;
         let wheel = matches!(context.stack, Stack::Base(_, Some(Layer::Wheel)));
-        let given = self.stick.is_some()
+        let held = self.camera_held(context, now);
+        let given = (self.stick.is_some() || held)
             && matches!(context.stack, Stack::Base(_, None))
             && !context.soft_menu;
         let steering = match context.stack {
@@ -812,6 +840,9 @@ const STICK_EVERY: Micros = 50_000;
 /// How often the game's live mappings are read for its layout: twice a
 /// second.
 const LAYOUT_EVERY: Micros = 500_000;
+
+/// How many changes of the game holding its camera are logged.
+const HELD_TOLD: u32 = 16;
 
 /// Whether the keys follow the layout the game's live mappings are in,
 /// `RAVANA_LIVE_LAYOUT`, on unless 0: the buttons the game reads its

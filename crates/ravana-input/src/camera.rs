@@ -8,6 +8,10 @@
 //! the mouse moves, and in a vehicle the camera stays where the mouse put
 //! it, its swing back held, for as long as the recentre setting says.
 //! While the game's cameras stop asking, the mouse pushes the stick again.
+//! A camera whose look the game holds still, as in a minigame, never
+//! turns; while the game holds still every camera it fills, or asks for no
+//! turn while it reads the pad, the camera counts as held
+//! (`RAVANA_CAMERA_LOCK`), and on foot the mouse points the right stick.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -37,6 +41,14 @@ const BLOCKS: usize = 4;
 
 /// How often the turn is reported while the trace is on.
 const REPORT: Micros = 1_000_000;
+
+/// How long the game asks for no turn while it reads the pad before its
+/// camera counts as held.
+const UNASKED: Micros = 250_000;
+
+/// How lately the game must have read the pad for a camera it does not
+/// ask about to count as held rather than the game stalled.
+const READING: Micros = 100_000;
 
 /// A frame's turn for a camera's look block.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -116,6 +128,38 @@ struct Latch {
     turn: Turn,
 }
 
+/// Whether the game holds its cameras' look still, frame by frame: every
+/// block it fills in a whole frame held still holds the camera, and a block
+/// it turns lets it go at once.
+#[derive(Debug, Clone, Copy, Default)]
+struct Stillness {
+    /// The frame being filled, when it could be read.
+    frame: Option<u32>,
+    /// Whether every block filled in that frame so far was held still.
+    all: bool,
+    /// Whether the camera is held.
+    held: bool,
+}
+
+impl Stillness {
+    /// Notes a block filled in `frame`, held `still` or not: whether the
+    /// camera is held now. Without the frame, each block starts a frame.
+    const fn note(&mut self, frame: Option<u32>, still: bool) -> bool {
+        let new = match (frame, self.frame) {
+            (Some(frame), Some(before)) => frame != before,
+            _ => true,
+        };
+        if new {
+            self.held = self.all;
+            self.frame = frame;
+            self.all = true;
+        }
+        self.all &= still;
+        self.held &= still;
+        self.held
+    }
+}
+
 /// The turn reported each second while the trace is on.
 #[derive(Debug, Clone, Copy, Default)]
 struct Report {
@@ -149,6 +193,8 @@ struct Shared {
     asked_at: Option<Micros>,
     /// Whether the camera took the mouse's motion when last looked at.
     taking: bool,
+    /// Whether the game holds its cameras' look still.
+    stillness: Stillness,
     /// The turn since the last report.
     report: Report,
     /// When the turn was last reported.
@@ -178,6 +224,11 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     },
     asked_at: None,
     taking: false,
+    stillness: Stillness {
+        frame: None,
+        all: false,
+        held: false,
+    },
     report: Report {
         counts: (0, 0),
         frames: 0,
@@ -267,10 +318,20 @@ impl Shared {
     }
 
     /// The turn for the look block at `block`, filled in the game's frame
-    /// `frame` at `now`: the frame's turn when another camera took it this
-    /// frame, else what came since the last.
-    fn take(&mut self, block: usize, frame: Option<u32>, now: Micros) -> Turn {
+    /// `frame` at `now`, its look held `still` or not: none while held
+    /// still, the turn gathered dropped once every camera is; the frame's
+    /// turn when another camera took it this frame, else what came since
+    /// the last.
+    fn take(&mut self, block: usize, frame: Option<u32>, still: bool, now: Micros) -> Turn {
         self.asked_at = Some(now);
+        let held = self.stillness.note(frame, still);
+        if still {
+            if held {
+                self.pending = (0.0, 0.0);
+                self.moved = false;
+            }
+            return Turn::default();
+        }
         let latch = &mut self.latch;
         let given = latch.blocks.get(..latch.given).unwrap_or(&[]);
         if latch.given > 0
@@ -307,6 +368,22 @@ impl Shared {
         self.takes(hooked, now) && self.held(now)
     }
 
+    /// Whether the game holds its camera at `now`, the look input `hooked`
+    /// or not and the game having last read the pad at `read`: it held
+    /// still every camera it filled in its last whole frame and none since,
+    /// or it asked before and has asked for no turn for [`UNASKED`] while
+    /// it read the pad in the last [`READING`], as the game runs then and
+    /// does not stall.
+    fn held_still(&self, hooked: bool, now: Micros, read: Micros) -> bool {
+        let Some(asked) = self.asked_at.filter(|_| hooked) else {
+            return false;
+        };
+        let unasked = now.saturating_sub(asked) >= UNASKED
+            && now.saturating_sub(read) <= READING
+            && read > asked;
+        self.stillness.held || unasked
+    }
+
     /// Whether the game's camera takes the mouse's motion at `now`, the
     /// look input `hooked` or not.
     fn takes(&self, hooked: bool, now: Micros) -> bool {
@@ -341,6 +418,28 @@ pub(crate) fn takes(now: Micros) -> bool {
     taking
 }
 
+/// Whether a camera the game holds still never turns and the mouse points
+/// the right stick on foot while the game holds every camera,
+/// `RAVANA_CAMERA_LOCK`, on unless 0.
+fn camera_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_CAMERA_LOCK").is_none_or(|value| value != "0"))
+}
+
+/// Whether the game holds its camera at `now`, as in a minigame: it held
+/// still every camera it filled in its last whole frame, or it has asked
+/// for no turn for a quarter of a second while it reads the pad; never
+/// before its look input has Ravana's code after it, nor with
+/// `RAVANA_CAMERA_LOCK=0`.
+pub(crate) fn held(now: Micros) -> bool {
+    camera_lock()
+        && shared().held_still(
+            HOOKED.load(Ordering::Acquire),
+            now,
+            crate::gameinput::delivery().at,
+        )
+}
+
 /// Adds the motion `(dx, dy)`, right and down, at `now`, as `look` turns,
 /// with the hold and zoom `mouse` asks for on the base layer `layer`.
 pub(crate) fn feed(motion: (i32, i32), look: Look, situation: (Layer, &Mouse), now: Micros) {
@@ -353,10 +452,16 @@ pub(crate) fn clear() {
 }
 
 /// The turn for the camera whose look block is at `block`, filled in the
-/// game's frame `frame`: called by Ravana's code after the game's look
-/// input, on the game's thread.
-pub fn take(block: usize, frame: Option<u32>) -> Turn {
-    shared().take(block, frame, crate::gameinput::now())
+/// game's frame `frame`, its look held `still` by the game or not, which
+/// counts only while `RAVANA_CAMERA_LOCK` is on: called by Ravana's code
+/// after the game's look input, on the game's thread.
+pub fn take(block: usize, frame: Option<u32>, still: bool) -> Turn {
+    shared().take(
+        block,
+        frame,
+        still && camera_lock(),
+        crate::gameinput::now(),
+    )
 }
 
 /// Whether a vehicle's camera is to stay where the mouse put it now, its
@@ -400,7 +505,7 @@ pub(crate) fn report(now: Micros, trace: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hold, LIVE, Shared, Turn, clear, feed, hooked, report, take, takes, turned};
+    use super::{Hold, LIVE, Shared, Turn, clear, feed, held, hooked, report, take, takes, turned};
     use crate::layer::Layer;
     use crate::motion::Look;
     use crate::settings::{Mouse, Recentre};
@@ -416,6 +521,7 @@ mod tests {
             latch: super::Latch::default(),
             asked_at: None,
             taking: false,
+            stillness: super::Stillness::default(),
             report: super::Report::default(),
             reported_at: 0,
         }
@@ -434,7 +540,7 @@ mod tests {
         let (look, mouse) = on_foot();
         let mut shared = fresh();
         shared.feed((100, -50), look, (Layer::OnFoot, &mouse), 1_000);
-        let turn = shared.take(0x1000, Some(7), 2_000);
+        let turn = shared.take(0x1000, Some(7), false, 2_000);
         assert!(
             (turn.heading + (8.8_f32).to_radians()).abs() < 1e-6,
             "{turn:?}"
@@ -449,7 +555,7 @@ mod tests {
             ..look
         };
         shared.feed((0, -50), inverted, (Layer::OnFoot, &mouse), 3_000);
-        let turn = shared.take(0x1000, Some(8), 4_000);
+        let turn = shared.take(0x1000, Some(8), false, 4_000);
         assert!(
             (turn.pitch + (4.4_f32).to_radians()).abs() < 1e-6,
             "{turn:?}"
@@ -463,18 +569,18 @@ mod tests {
         let (look, mouse) = on_foot();
         let mut shared = fresh();
         shared.feed((10, 0), look, (Layer::OnFoot, &mouse), 1_000);
-        let first = shared.take(0x1000, Some(5), 2_000);
-        let second = shared.take(0x2000, Some(5), 2_100);
+        let first = shared.take(0x1000, Some(5), false, 2_000);
+        let second = shared.take(0x2000, Some(5), false, 2_100);
         assert!(first.turns() && first == second, "{first:?} {second:?}");
-        let again = shared.take(0x1000, Some(5), 2_200);
+        let again = shared.take(0x1000, Some(5), false, 2_200);
         assert!(!again.turns(), "{again:?}");
         shared.feed((20, 0), look, (Layer::OnFoot, &mouse), 3_000);
-        let next = shared.take(0x2000, Some(6), 4_000);
+        let next = shared.take(0x2000, Some(6), false, 4_000);
         assert!(
             (next.heading - 2.0 * first.heading).abs() < 1e-6,
             "{next:?}"
         );
-        let other = shared.take(0x1000, Some(6), 4_100);
+        let other = shared.take(0x1000, Some(6), false, 4_100);
         assert_eq!(other, next);
     }
 
@@ -485,9 +591,9 @@ mod tests {
         let (look, mouse) = on_foot();
         let mut shared = fresh();
         shared.feed((10, 0), look, (Layer::OnFoot, &mouse), 1_000);
-        assert!(shared.take(0x1000, None, 2_000).turns());
-        assert!(!shared.take(0x1000, None, 2_100).turns());
-        assert!(!shared.take(0x1000, None, 2_200).turns());
+        assert!(shared.take(0x1000, None, false, 2_000).turns());
+        assert!(!shared.take(0x1000, None, false, 2_100).turns());
+        assert!(!shared.take(0x1000, None, false, 2_200).turns());
     }
 
     /// In a vehicle the player counts as looking around while the mouse
@@ -505,9 +611,11 @@ mod tests {
             let look = Look::new(&mouse, layer, false);
             let mut shared = fresh();
             shared.feed((5, 0), look, (layer, &mouse), 1_000_000);
-            let moving = shared.take(0x1000, Some(1), 1_010_000).looking;
+            let moving = shared.take(0x1000, Some(1), false, 1_010_000).looking;
             shared.feed((0, 0), look, (layer, &mouse), 1_000_000 + after);
-            let still = shared.take(0x1000, Some(2), 1_000_000 + after).looking;
+            let still = shared
+                .take(0x1000, Some(2), false, 1_000_000 + after)
+                .looking;
             (moving, still)
         };
         assert_eq!(
@@ -567,7 +675,7 @@ mod tests {
             };
             let look = Look::new(&mouse, layer, false);
             let mut shared = fresh();
-            shared.take(0x1000, Some(1), 1_000_000);
+            shared.take(0x1000, Some(1), false, 1_000_000);
             shared.feed((5, 0), look, (layer, &mouse), 1_000_000);
             shared.holds(true, 1_000_000 + after)
         };
@@ -582,7 +690,7 @@ mod tests {
             ..Mouse::default()
         };
         let mut shared = fresh();
-        shared.take(0x1000, Some(1), 1_000);
+        shared.take(0x1000, Some(1), false, 1_000);
         shared.feed(
             (0, 0),
             Look::new(&mouse, Layer::Driving, false),
@@ -601,34 +709,104 @@ mod tests {
         let (look, mouse) = on_foot();
         let mut shared = fresh();
         assert!(!shared.takes(true, 1_000));
-        shared.take(0x1000, Some(1), 1_000);
+        shared.take(0x1000, Some(1), false, 1_000);
         assert!(shared.takes(true, 1_000 + LIVE));
         assert!(!shared.takes(false, 1_000));
         assert!(!shared.takes(true, 2_000 + LIVE));
         shared.feed((100, 0), look, (Layer::OnFoot, &mouse), 3_000);
         shared.clear();
-        assert!(!shared.take(0x1000, Some(2), 4_000).turns());
+        assert!(!shared.take(0x1000, Some(2), false, 4_000).turns());
     }
 
     /// Through the shared state, once hooked: a camera asking makes the
     /// camera take the motion, the motion fed reaches the next camera to
-    /// ask, a clear drops it, and the second's report goes out.
+    /// ask, a clear drops it, a camera turned is not held, and the second's
+    /// report goes out.
     #[test]
     fn a_turn_goes_from_the_input_thread_to_the_camera() {
         let (look, mouse) = on_foot();
         hooked();
         assert!(!takes(crate::gameinput::now()));
-        assert!(!take(0x1000, Some(1)).turns());
+        assert!(!take(0x1000, Some(1), false).turns());
         let now = crate::gameinput::now();
         assert!(takes(now));
         feed((10, -5), look, (Layer::OnFoot, &mouse), now);
-        let turn = take(0x1000, Some(2));
+        let turn = take(0x1000, Some(2), false);
         assert!(turn.turns() && turn.looking && turn.heading < 0.0 && turn.pitch > 0.0);
         turned(turn.heading, turn.pitch);
         feed((10, 0), look, (Layer::OnFoot, &mouse), now);
         clear();
-        assert!(!take(0x1000, Some(3)).turns());
+        assert!(!take(0x1000, Some(3), false).turns());
+        assert!(
+            !held(crate::gameinput::now()),
+            "a camera the game turns is not held"
+        );
         report(now + 2 * super::REPORT, true);
+    }
+
+    /// A camera the game holds still gets no turn; once every camera it
+    /// fills in a whole frame is held still the camera is held and the turn
+    /// gathered is dropped, and a camera it turns lets it go at once and
+    /// takes what came since.
+    #[test]
+    fn a_camera_held_still_never_turns() {
+        let (look, mouse) = on_foot();
+        let mut shared = fresh();
+        shared.feed((100, 0), look, (Layer::OnFoot, &mouse), 1_000);
+        assert!(!shared.take(0x1000, Some(1), true, 2_000).turns());
+        assert!(!shared.take(0x2000, Some(1), true, 2_100).turns());
+        assert!(
+            !shared.held_still(true, 2_100, 2_000),
+            "a frame not yet whole"
+        );
+        assert!(!shared.take(0x1000, Some(2), true, 3_000).turns());
+        assert!(shared.held_still(true, 3_000, 2_900));
+        assert!(
+            !shared.held_still(false, 3_000, 2_900),
+            "the look input not hooked"
+        );
+        shared.feed((10, 0), look, (Layer::OnFoot, &mouse), 3_050);
+        let turn = shared.take(0x2000, Some(2), false, 3_100);
+        assert!(turn.turns(), "{turn:?}");
+        assert!(
+            (turn.heading + (0.88_f32).to_radians()).abs() < 1e-6,
+            "only what came after the hold: {turn:?}"
+        );
+        assert!(!shared.held_still(true, 3_100, 3_000));
+    }
+
+    /// Without the game's frame each camera starts a frame: the camera is
+    /// held from the second camera held still in a row.
+    #[test]
+    fn without_frames_each_camera_is_a_frame() {
+        let mut shared = fresh();
+        shared.take(0x1000, None, true, 1_000);
+        assert!(!shared.held_still(true, 1_000, 900));
+        shared.take(0x1000, None, true, 2_000);
+        assert!(shared.held_still(true, 2_000, 1_900));
+        shared.take(0x1000, None, false, 3_000);
+        assert!(!shared.held_still(true, 3_000, 2_900));
+    }
+
+    /// The camera counts as held once the game has asked for no turn for a
+    /// quarter of a second while it reads the pad; not while it stalls,
+    /// reading nothing since it last asked or nothing lately, nor before it
+    /// ever asked, nor unhooked.
+    #[test]
+    fn an_unasked_camera_is_held_while_the_game_runs() {
+        use super::{READING, UNASKED};
+        let mut shared = fresh();
+        assert!(!shared.held_still(true, 1_000_000, 999_000), "never asked");
+        shared.take(0x1000, Some(1), false, 1_000_000);
+        let later = 1_000_000 + UNASKED;
+        assert!(!shared.held_still(true, later - 1, later - 2));
+        assert!(shared.held_still(true, later, later - 1));
+        assert!(!shared.held_still(true, later, 1_000_000), "stalled");
+        assert!(
+            !shared.held_still(true, later + READING + 1, later),
+            "the pad unread lately"
+        );
+        assert!(!shared.held_still(false, later, later - 1));
     }
 
     /// The turn waiting never passes a whole turn each way.
@@ -639,7 +817,7 @@ mod tests {
         for _ in 0..100 {
             shared.feed((10_000, 0), look, (Layer::OnFoot, &mouse), 1_000);
         }
-        let turn = shared.take(0x1000, Some(1), 2_000);
+        let turn = shared.take(0x1000, Some(1), false, 2_000);
         assert!(
             (turn.heading + std::f32::consts::TAU).abs() < 1e-5,
             "{turn:?}"
