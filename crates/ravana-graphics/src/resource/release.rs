@@ -10,13 +10,17 @@
 //! submissions in the air to land: none of them meets memory given back
 //! under it. Past a bound of objects waiting there, or with no such
 //! thread, the caller waits for the card as that thread would and drops
-//! its own.
+//! its own. With `RAVANA_RELEASE_BOUND`, on unless 0, the thread runs below
+//! normal, so handing memory back never takes a processor from the game's
+//! threads or Ravana's lines, and past 512 MiB waiting there callers drop
+//! their own too, so memory let go is not held back long.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 
 use ravana_core::switches::{Flag, Rule};
+use ravana_sys::cpu::Priority;
 
 use crate::residency::Event;
 
@@ -25,16 +29,40 @@ use crate::residency::Event;
 /// `RAVANA_SWEEP_IN_AIR`, on unless 0.
 static IN_AIR: Flag = Flag::new("RAVANA_SWEEP_IN_AIR", Rule::OnUnlessZero);
 
-/// Something let go, and the number of the submission the card must have
-/// run before it is dropped, 0 for none.
-type Gone = (u64, Box<dyn Send>);
+/// Whether the releasing thread runs below normal and takes no more while
+/// 512 MiB wait on it: `RAVANA_RELEASE_BOUND`, on unless 0.
+static BOUND: Flag = Flag::new("RAVANA_RELEASE_BOUND", Rule::OnUnlessZero);
+
+/// Whether the blocks for textures and the buffers of allotments let go
+/// under their pool's lock are dropped once it is let go, and a block a
+/// texture needs is made with it let go: `RAVANA_HEAPS_UNLOCKED`, on unless
+/// 0.
+static UNLOCKED: Flag = Flag::new("RAVANA_HEAPS_UNLOCKED", Rule::OnUnlessZero);
+
+/// Whether memory let go under a pool's lock is dropped once the lock is
+/// let go, `RAVANA_HEAPS_UNLOCKED`.
+pub fn unlocked() -> bool {
+    UNLOCKED.on()
+}
+
+/// Something let go: the number of the submission the card must have run
+/// before it is dropped, 0 for none, its bytes as its caller told them,
+/// and it.
+type Gone = (u64, u64, Box<dyn Send>);
 
 /// The most objects let go and not dropped yet before callers drop their
 /// own.
 const MOST_WAITING: u64 = 1 << 16;
 
+/// The most bytes let go and not dropped yet before callers drop their own,
+/// with `RAVANA_RELEASE_BOUND`.
+const MOST_BYTES: u64 = 512 << 20;
+
 /// Objects handed to the releasing thread and not dropped yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// Their bytes, as their callers told them.
+static WAITING_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Objects their callers dropped, the releasing thread being behind or
 /// missing.
@@ -56,7 +84,8 @@ pub fn in_air() -> bool {
     !cfg!(test) && IN_AIR.on()
 }
 
-/// The releasing thread's way in, the thread started the first time.
+/// The releasing thread's way in, the thread started the first time, below
+/// normal with `RAVANA_RELEASE_BOUND`.
 fn releaser() -> Option<&'static Sender<Gone>> {
     RELEASER
         .get_or_init(|| {
@@ -64,19 +93,30 @@ fn releaser() -> Option<&'static Sender<Gone>> {
             std::thread::Builder::new()
                 .name("ravana-release".into())
                 .spawn(move || {
+                    if BOUND.on() {
+                        let _ = ravana_sys::cpu::set_current_thread_priority(Priority::BelowNormal);
+                    }
                     let event = Event::new().ok();
-                    for (number, gone) in receiver {
+                    for (number, bytes, gone) in receiver {
                         AWAITED.store(number, Ordering::Release);
                         card_past(number, event.as_ref());
                         AWAITED.store(0, Ordering::Release);
                         drop(gone);
                         WAITING.fetch_sub(1, Ordering::Relaxed);
+                        WAITING_BYTES.fetch_sub(bytes, Ordering::Relaxed);
                     }
                 })
                 .ok()
                 .map(|_| sender)
         })
         .as_ref()
+}
+
+/// Whether the releasing thread takes more with `waiting` objects of
+/// `bytes` on it: while fewer than 65,536 wait, and with `bound` while
+/// their bytes stay under 512 MiB.
+fn takes(waiting: u64, bytes: u64, bound: bool) -> bool {
+    waiting < MOST_WAITING && (!bound || bytes < MOST_BYTES)
 }
 
 /// Waits on `event`, or on one made for the wait, until the card has run
@@ -95,30 +135,49 @@ fn card_past(number: u64, event: Option<&Event>) {
 
 /// Lets go of `gone` on the releasing thread, with `RAVANA_SWEEP_IN_AIR`
 /// once the card has run every submission numbered now; past the bound of
-/// objects waiting there, or with no such thread, the caller waits for the
-/// card itself and drops it here and now.
+/// what waits there, or with no such thread, the caller waits for the card
+/// itself and drops it here and now.
 pub fn elsewhere(gone: impl Send + 'static) {
+    elsewhere_bytes(0, gone);
+}
+
+/// The same for `gone` holding `bytes` of memory, which count against the
+/// bound of bytes waiting.
+pub fn elsewhere_bytes(bytes: u64, gone: impl Send + 'static) {
     let number = if in_air() { crate::host::numbered() } else { 0 };
-    after(number, gone);
+    after_bytes(number, bytes, gone);
 }
 
 /// Lets go of `gone` on the releasing thread once the card has run every
-/// submission up to the one numbered `number`, 0 for none; while more than
-/// 65,536 objects wait there, or when there is no such thread, the caller
-/// waits for the card itself and drops it here and now.
+/// submission up to the one numbered `number`, 0 for none; past the bound
+/// of what waits there, or when there is no such thread, the caller waits
+/// for the card itself and drops it here and now.
 pub(crate) fn after(number: u64, gone: impl Send + 'static) {
-    let Some(sender) = releaser().filter(|_| WAITING.load(Ordering::Relaxed) < MOST_WAITING) else {
+    after_bytes(number, 0, gone);
+}
+
+/// The same for `gone` holding `bytes` of memory: while 65,536 objects
+/// wait there, or with `RAVANA_RELEASE_BOUND` 512 MiB, the caller drops its
+/// own.
+pub(crate) fn after_bytes(number: u64, bytes: u64, gone: impl Send + 'static) {
+    let waiting = (
+        WAITING.load(Ordering::Relaxed),
+        WAITING_BYTES.load(Ordering::Relaxed),
+    );
+    let Some(sender) = releaser().filter(|_| takes(waiting.0, waiting.1, BOUND.on())) else {
         DROPPED_HERE.fetch_add(1, Ordering::Relaxed);
         card_past(number, None);
         drop(gone);
         return;
     };
     WAITING.fetch_add(1, Ordering::Relaxed);
-    if let Err(back) = sender.send((number, Box::new(gone))) {
+    WAITING_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    if let Err(back) = sender.send((number, bytes, Box::new(gone))) {
         WAITING.fetch_sub(1, Ordering::Relaxed);
+        WAITING_BYTES.fetch_sub(bytes, Ordering::Relaxed);
         DROPPED_HERE.fetch_add(1, Ordering::Relaxed);
         card_past(number, None);
-        drop(back.0);
+        drop(back.0.2);
     }
 }
 

@@ -12,8 +12,13 @@ pub struct MipLevels {
     /// pages, 2 its ring full`.
     pub add_entry: Function,
     /// `eligible(class, slot, job, target, force) -> bool`, the fifth
-    /// argument on the stack.
+    /// argument on the stack: unless forced, false when the job's fresh
+    /// loads or entries reached the game's per-frame limits for them, or
+    /// its pages passed theirs. It reads the job and keeps no pointer to
+    /// it.
     pub eligible: Function,
+    /// The counts of a job `eligible` compares with the per-frame limits.
+    pub job: JobCounts,
     /// `lower_caps(&saved, shortfall, lo, hi)`: lowers owners' level caps
     /// for a shortfall of the budget, adding to `saved`.
     pub lower_caps: Function,
@@ -66,6 +71,21 @@ pub struct MipLevels {
     pub calls: LevelCalls,
     /// The globals the card levels read and write.
     pub globals: LevelGlobals,
+}
+
+/// The counts of a mip job the eligibility check compares with the game's
+/// per-frame limits, by their offsets in the job, u32 each, and the bytes
+/// of the job from its start through the last the check reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobCounts {
+    /// The entries the job took, against the second limit.
+    pub entries: usize,
+    /// The pages, against the third.
+    pub pages: usize,
+    /// The fresh loads, against the first.
+    pub fresh: usize,
+    /// The bytes the check reads of the job.
+    pub bytes: usize,
 }
 
 /// The game's functions the card levels call, by their offsets from the
@@ -173,6 +193,12 @@ pub(super) const MIP_LEVELS_1_0_2_1: MipLevels = MipLevels {
         offset: 0xF_CF00,
         start: &[0x56, 0x57, 0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00],
         moved: &[],
+    },
+    job: JobCounts {
+        entries: 0x70,
+        pages: 0x74,
+        fresh: 0x90,
+        bytes: 0x94,
     },
     lower_caps: Function {
         offset: 0x3E4_5000,

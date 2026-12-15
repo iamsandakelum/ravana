@@ -52,7 +52,7 @@ pub use game_settings::{
 };
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use interface::{InterfaceMovies, NAME_CHARS, NO_BORDER, SCALE_MODES, VIEWPORT_WORDS};
-pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
+pub use levels::{JobCounts, LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use loaded::{LoadedCalls, LoadedGlobals, LoadedTextures};
 pub use map::{
     CAMERA_CURSOR_MODE as MAP_CAMERA_CURSOR_MODE, CAMERA_DEPTH as MAP_CAMERA_DEPTH,
@@ -890,8 +890,9 @@ mod tests {
 
     /// The mip streaming's functions lie in the code with starts a jump fits
     /// in, the address getter and the functions the card levels call too,
-    /// its globals in the data, and its check names a differing function,
-    /// the address getter among them.
+    /// its globals in the data, a job's counts as aligned words within the
+    /// bytes its eligibility check reads, and its check names a differing
+    /// function, the address getter among them.
     #[test]
     fn the_mip_streaming_entries_lie_where_they_belong() {
         let levels = &HOOKS_1_0_2_1.mip_levels;
@@ -923,6 +924,12 @@ mod tests {
             .all(|&at| at >= DATA_START)
         );
         assert_eq!((g.classes, g.slots), (levels.classes, levels.slots));
+        let job = levels.job;
+        assert!(
+            [job.entries, job.pages, job.fresh]
+                .iter()
+                .all(|&at| at % 4 == 0 && at + 4 <= job.bytes)
+        );
         let base = 0x1_4000_0000;
         assert_eq!(levels.verify(base, |_, _| true), None);
         let address = base + levels.address.offset;

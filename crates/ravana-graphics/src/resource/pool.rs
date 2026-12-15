@@ -64,7 +64,11 @@
 //! leave a sweep on the same terms. So the free space textures leave
 //! behind as the game drops them is given back to the card rather than
 //! standing in blocks some pieces still hold. The meter's longer line tells
-//! the blocks and what lies in them.
+//! the blocks and what lies in them. With `RAVANA_HEAPS_UNLOCKED`, on unless
+//! 0, the blocks a pool lets go are dropped on the releasing thread once its
+//! lock is let go, and a block a texture needs is made with the lock let
+//! go, so no texture taking or giving back a piece waits on the pool for
+//! the driver to make or free a block.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
@@ -805,11 +809,11 @@ struct Block<H = ID3D12Heap> {
 }
 
 /// The blocks of one memory and the pieces resting before they are used
-/// again.
+/// again, their memory heaps but in tests.
 #[derive(Debug)]
-struct Pool {
+struct Pool<H = ID3D12Heap> {
     /// The blocks; none where one was let go, its place used again.
-    blocks: Vec<Option<Block>>,
+    blocks: Vec<Option<Block<H>>>,
     /// The pieces given back, each with when it may be used again.
     resting: VecDeque<Rest>,
     /// The bytes of the pieces resting.
@@ -821,9 +825,22 @@ struct Pool {
     size: u64,
     /// When the next block may be made after the host refused one.
     retry_at: u64,
+    /// The memory of the blocks let go, to drop once the lock is let go.
+    gone: Vec<H>,
 }
 
-impl Pool {
+/// What a pool found for a piece.
+#[derive(Debug)]
+enum Found<H> {
+    /// The piece and its block's memory.
+    Piece(Piece, H),
+    /// No place, and a block may be made for it.
+    Room,
+    /// No place, and none may be made.
+    Nothing,
+}
+
+impl<H: Clone> Pool<H> {
     /// An empty pool of blocks of `size` bytes, 0 for the card's.
     const fn new(size: u64) -> Self {
         Self {
@@ -833,6 +850,7 @@ impl Pool {
             held: 0,
             size,
             retry_at: 0,
+            gone: Vec::new(),
         }
     }
 
@@ -857,11 +875,35 @@ impl Pool {
         &mut self,
         (len, align): (u64, u64),
         (now, kept): (u64, usize),
-        (may_make, make): (bool, impl FnOnce() -> Option<ID3D12Heap>),
-    ) -> Option<(Piece, ID3D12Heap)> {
+        (may_make, make): (bool, impl FnOnce() -> Option<H>),
+    ) -> Option<(Piece, H)> {
+        match self.find((len, align), (now, kept), may_make) {
+            Found::Piece(piece, heap) => Some((piece, heap)),
+            Found::Nothing => None,
+            Found::Room => {
+                let Some(heap) = make() else {
+                    self.refused(now);
+                    return None;
+                };
+                self.take_made(heap, len, align)
+            }
+        }
+    }
+
+    /// What [`Pool::take`] finds before it makes a block: a piece from the
+    /// first block staying with a place for it, else, where one may be
+    /// made, from a block leaving, which stays then; else [`Found::Room`]
+    /// where one may be made and the host refused none lately; nothing for
+    /// nothing or more than half a block.
+    fn find(
+        &mut self,
+        (len, align): (u64, u64),
+        (now, kept): (u64, usize),
+        may_make: bool,
+    ) -> Found<H> {
         let size = self.block_size();
         if len == 0 || len > size / 2 {
-            return None;
+            return Found::Nothing;
         }
         self.reclaim(now, kept, false);
         let found = if fresh_block() {
@@ -880,22 +922,32 @@ impl Pool {
             }
             self.take_leaving(len, align)
         });
-        let (at, start) = if let Some(found) = found {
-            found
-        } else {
-            if !may_make || now < self.retry_at {
-                return None;
-            }
-            let Some(heap) = make() else {
-                self.retry_at = now + RETRY_MS;
-                return None;
-            };
-            let at = self.add(heap, size);
-            (
-                at,
-                self.blocks.get_mut(at)?.as_mut()?.free.take(len, align)?,
-            )
-        };
+        match found {
+            Some((at, start)) => self
+                .held_piece(at, start, len)
+                .map_or(Found::Nothing, |(piece, heap)| Found::Piece(piece, heap)),
+            None if may_make && now >= self.retry_at => Found::Room,
+            None => Found::Nothing,
+        }
+    }
+
+    /// A piece of `len` bytes at a multiple of `align` from a block over
+    /// `heap`, made for it and added in the first place free.
+    fn take_made(&mut self, heap: H, len: u64, align: u64) -> Option<(Piece, H)> {
+        let size = self.block_size();
+        let at = self.add(heap, size);
+        let start = self.blocks.get_mut(at)?.as_mut()?.free.take(len, align)?;
+        self.held_piece(at, start, len)
+    }
+
+    /// The host refused a block at `now`: none is made for [`RETRY_MS`].
+    fn refused(&mut self, now: u64) {
+        self.retry_at = now + RETRY_MS;
+    }
+
+    /// The piece of `len` bytes cut at `start` of the block at `at`, held,
+    /// and the block's memory.
+    fn held_piece(&mut self, at: usize, start: u64, len: u64) -> Option<(Piece, H)> {
         let heap = self.blocks.get(at)?.as_ref()?.heap.clone();
         self.held += len;
         Some((
@@ -929,7 +981,7 @@ impl Pool {
 
     /// Adds a block of `size` bytes over `heap`, in the first place free:
     /// its place.
-    fn add(&mut self, heap: ID3D12Heap, size: u64) -> usize {
+    fn add(&mut self, heap: H, size: u64) -> usize {
         let block = Some(Block {
             heap,
             free: Ranges::new(size),
@@ -960,7 +1012,8 @@ impl Pool {
     /// Frees the pieces that rested long enough by `now`, the card having
     /// finished what they waited for, and lets go of the empty blocks past
     /// `kept` when one became empty or on a `sweep`, every empty block
-    /// chosen to leave among them, counted.
+    /// chosen to leave among them, counted, their memory kept to drop once
+    /// the lock is let go ([`unlock`]).
     fn reclaim(&mut self, now: u64, kept: usize, sweep: bool) {
         let size = self.block_size();
         let finished = crate::host::made().map_or(0, Host::finished);
@@ -985,13 +1038,13 @@ impl Pool {
                 continue;
             };
             if whole.leaving.is_some() {
-                *block = None;
+                self.gone.extend(block.take().map(|block| block.heap));
                 left += 1;
                 continue;
             }
             empty += 1;
             if empty > kept {
-                *block = None;
+                self.gone.extend(block.take().map(|block| block.heap));
             }
         }
         if left > 0 {
@@ -1162,6 +1215,36 @@ static PC: Mutex<Pool> = Mutex::new(Pool::new(PC_BLOCK));
 /// `pool`, locked.
 fn lock(pool: &'static Mutex<Pool>) -> MutexGuard<'static, Pool> {
     pool.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Lets go of `held`, a pool's lock, and of the memory of the blocks the
+/// pool let go under it: when `unlocked`, on the releasing thread once the
+/// lock is let go; else under the lock, as before.
+fn unlock<H: Clone + Send + 'static>(mut held: MutexGuard<'_, Pool<H>>, unlocked: bool) {
+    let gone = std::mem::take(&mut held.gone);
+    if !unlocked {
+        drop(gone);
+        return;
+    }
+    let count = u64::try_from(gone.len()).unwrap_or(u64::MAX);
+    let bytes = held.block_size().saturating_mul(count);
+    drop(held);
+    if !gone.is_empty() {
+        super::release::elsewhere_bytes(bytes, gone);
+    }
+}
+
+/// What `work` does with `pool` locked, the memory of the blocks it let go
+/// let go as [`unlock`] says.
+fn locked<H: Clone + Send + 'static, R>(
+    pool: &Mutex<Pool<H>>,
+    unlocked: bool,
+    work: impl FnOnce(&mut Pool<H>) -> R,
+) -> R {
+    let mut held = pool.lock().unwrap_or_else(PoisonError::into_inner);
+    let done = work(&mut held);
+    unlock(held, unlocked);
+    done
 }
 
 /// The methods of `IUnknown`, in their order.
@@ -1441,6 +1524,33 @@ fn make_block(host: &Host, size: u64, in_pc: bool) -> Option<ID3D12Heap> {
     heap
 }
 
+/// A piece of `pool` as [`Pool::take`] takes it, with `RAVANA_HEAPS_UNLOCKED`
+/// the block made for it made with the lock let go and the blocks let go
+/// dropped after it.
+fn take_piece(
+    pool: &'static Mutex<Pool>,
+    (len, align): (u64, u64),
+    times: (u64, usize),
+    (may_make, make): (bool, impl FnOnce() -> Option<ID3D12Heap>),
+) -> Option<(Piece, ID3D12Heap)> {
+    if !super::release::unlocked() {
+        return locked(pool, false, |pool| {
+            pool.take((len, align), times, (may_make, make))
+        });
+    }
+    match locked(pool, true, |pool| pool.find((len, align), times, may_make)) {
+        Found::Piece(piece, heap) => Some((piece, heap)),
+        Found::Nothing => None,
+        Found::Room => {
+            let Some(heap) = make() else {
+                locked(pool, true, |pool| pool.refused(times.0));
+                return None;
+            };
+            locked(pool, true, |pool| pool.take_made(heap, len, align))
+        }
+    }
+}
+
 /// A texture of `shape` in `state`, cut from a block of `pool`, in the
 /// PC's memory when `in_pc`, on `host`, or of the card's blocks of
 /// textures placed on 4 KiB when it is one; a block made for it when none
@@ -1481,19 +1591,21 @@ fn texture_in(
         grow && (!in_pc || pc_grows(blocks, super::room::short(), super::room::uploads_refused()));
     let past = !in_pc && !block_fits(budget(), super::room::accounts()[0], size);
     let may_pass = !super::copies::pool_only();
-    let taken = lock(pool).take(
+    let new_block = || {
+        let made = make_block(host, size, in_pc);
+        if past && made.is_some() {
+            COUNTS[6].fetch_add(1, Ordering::Relaxed);
+        }
+        if made.is_some() && !in_pc && crate::memory::keeper::on() {
+            BY_TEXTURES.fetch_add(1, Ordering::Relaxed);
+        }
+        made
+    };
+    let taken = take_piece(
+        pool,
         (info.SizeInBytes, info.Alignment.max(1)),
         (now, kept),
-        (grows && (!past || may_pass), || {
-            let made = make_block(host, size, in_pc);
-            if past && made.is_some() {
-                COUNTS[6].fetch_add(1, Ordering::Relaxed);
-            }
-            if made.is_some() && !in_pc && crate::memory::keeper::on() {
-                BY_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            }
-            made
-        }),
+        (grows && (!past || may_pass), new_block),
     );
     if !in_pc && crate::memory::keeper::on() && short_of_blocks(pool) {
         crate::memory::keeper::wake();
@@ -1570,15 +1682,18 @@ pub fn sweep(card: Option<(u64, u64)>, short: bool) -> Vec<Spot> {
     SPARES.store(kept, Ordering::Relaxed);
     PC_SPARES.store(pc_kept, Ordering::Relaxed);
     let now = now_ms();
+    let unlocked = super::release::unlocked();
     for (pool, free) in [(&CARD, &CARD_FREE), (&SMALL_POOL, &SMALL_FREE)] {
         if let Ok(mut pool) = pool.try_lock() {
             pool.reclaim(now, kept, true);
             let (_, lying, _, resting) = pool.figures();
             free.store(lying + resting, Ordering::Relaxed);
+            unlock(pool, unlocked);
         }
     }
     if let Ok(mut pool) = PC.try_lock() {
         pool.reclaim(now, pc_kept, true);
+        unlock(pool, unlocked);
     }
     give_back(card);
     leave(card, now)

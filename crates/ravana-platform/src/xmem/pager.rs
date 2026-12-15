@@ -54,12 +54,17 @@
 //! from the free ones until it is done, as the pager's count of a block's
 //! users does. Every hand-out comes from free space, so no two overlap;
 //! every release is checked against what is handed out there, and one that
-//! does not match is refused and logged.
+//! does not match is refused and logged. With `RAVANA_PAGER_EXACT` (on
+//! unless 0) a block goes back only for a size whose 64 KiB pages are the
+//! ones committed for it, its committed bytes coming off both counts, and
+//! the pool's count stops at none, a release past it logged, where it went
+//! back for any size it had room for, the count lowered by the size asked,
+//! and a release past the count wrapped it to nearly 2^64 bytes in use.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use ravana_core::switches::Number;
+use ravana_core::switches::{Flag, Number, Rule};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use arena::{Arena, Calls, SLOT, SLOTS, Side};
@@ -307,6 +312,30 @@ pub fn committed() -> u64 {
 /// Broken invariants since the start.
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a block goes back only for its committed pages and the pool's
+/// count stops at none: `RAVANA_PAGER_EXACT`, on unless 0.
+static EXACT: Flag = Flag::new("RAVANA_PAGER_EXACT", Rule::OnUnlessZero);
+
+/// Whether the counts are exact, `RAVANA_PAGER_EXACT`.
+fn exact() -> bool {
+    EXACT.on()
+}
+
+/// The pool's count of `used` bytes after a release of `bytes`: when
+/// `exact` none at the least, a release past the count a breach; else
+/// wrapping, as before.
+fn used_after(used: u64, bytes: u64, exact: bool) -> u64 {
+    if !exact {
+        return used.wrapping_sub(bytes);
+    }
+    if bytes > used {
+        breach(format_args!(
+            "a release of {bytes:#x} bytes past the {used:#x} in use; the use stops at none"
+        ));
+    }
+    used.saturating_sub(bytes)
+}
+
 /// Adds `n` to `count` for this second.
 fn add(count: Count, n: u64) {
     SECOND[count as usize].fetch_add(n, Ordering::Relaxed);
@@ -386,6 +415,12 @@ impl Locked {
     /// Sets the pool's bytes in use.
     fn set_used(&self, bytes: u64) {
         unsafe { std::ptr::with_exposed_provenance_mut::<u64>(self.0.used).write_volatile(bytes) };
+    }
+
+    /// Takes `bytes` released off the pool's bytes in use, as
+    /// [`used_after`] says.
+    fn release_used(&self, bytes: u64) {
+        self.set_used(used_after(self.used(), bytes, exact()));
     }
 
     /// The pool's budget.
@@ -794,13 +829,11 @@ fn block_out(arena: &mut Arena, size: u64) -> usize {
 /// `size` bytes; an address outside the arena is let be.
 fn block_back(arena: &mut Arena, address: usize, size: u64) {
     released(address, size);
+    let what = "a block for texture levels";
     if arena.holds(address)
-        && arena.unblock(
-            address,
-            round_page(size.max(1)),
-            Side::Card,
-            "a block for texture levels",
-        )
+        && arena
+            .unblock(address, size.max(1), Side::Card, what)
+            .is_some()
     {
         add(Count::GivenLevelBlocks, 1);
     }
@@ -861,7 +894,7 @@ fn map_chunks(arena: &mut Arena, title: &Locked, map: ResourceMap, past: u64) ->
             if size < BIG {
                 arena.unslot(title, at, slots_for(size), what);
             } else {
-                arena.unblock(at, round_page(size), Side::of(index >= processor), what);
+                arena.unblock(at, size, Side::of(index >= processor), what);
             }
         }
         add(Count::RefusedMaps, 1);
@@ -938,9 +971,8 @@ fn unmap_chunks(arena: &mut Arena, title: &Locked, map: ResourceMap) {
             );
             continue;
         }
-        let bytes = round_page(size);
-        if arena.unblock(at, bytes, Side::of(on_card), "a map's chunk") {
-            title.set_used(title.used().wrapping_sub(bytes));
+        if let Some(bytes) = arena.unblock(at, size, Side::of(on_card), "a map's chunk") {
+            title.release_used(bytes);
             add(
                 if on_card {
                     Count::GivenCard

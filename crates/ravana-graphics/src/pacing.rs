@@ -10,6 +10,10 @@
 //! no wait at all, else `RAVANA_FRAME_INTERVAL_US`'s, else the title's,
 //! 16,667 µs when it gives 0. The title measures time itself, so a
 //! shorter interval raises the frame rate without speeding the game up.
+//! Each frame begun is measured against the interval for the scale of the
+//! title's per-frame streaming limits ([`limits`]).
+
+pub mod limits;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -224,6 +228,7 @@ pub unsafe extern "system" fn wait(
     };
     if kind == ORIGIN && (result == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         let frame = crate::frame_begun();
+        limits::frame(Instant::now(), frame_interval());
         if !token.is_null() {
             unsafe { token.write_unaligned(frame) };
         }

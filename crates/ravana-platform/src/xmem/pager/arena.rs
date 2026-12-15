@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::buddy::{Buddy, order_for};
-use super::{Count, Locked, PAGE_BYTES, add, breach, round_page};
+use super::{Count, Locked, PAGE_BYTES, add, breach, exact, round_page};
 
 /// The allocator's page.
 pub(super) const PAGE: usize = 0x1_0000;
@@ -290,27 +290,38 @@ impl Arena {
         Some(self.address(page))
     }
 
-    /// Gives back the block at `address` handed out for `side` and `bytes`:
-    /// whether one was, as `what` says loudly when none matches.
-    pub(super) fn unblock(&mut self, address: usize, bytes: u64, side: Side, what: &str) -> bool {
+    /// Gives back the block at `address` handed out for `side` and `bytes`,
+    /// as [`given_back`] matches them: the bytes that come off the counts,
+    /// none when no block matches, as `what` says loudly.
+    pub(super) fn unblock(
+        &mut self,
+        address: usize,
+        bytes: u64,
+        side: Side,
+        what: &str,
+    ) -> Option<u64> {
         let Some((page, block)) = self.block_at(address) else {
             breach(format_args!(
                 "{what}: {address:#x}+{bytes:#x} is no block handed out; nothing is given back"
             ));
-            return false;
+            return None;
         };
         let room = u64::try_from(PAGE << block.order).unwrap_or(u64::MAX);
-        if block.side != side || room < round_page(bytes) {
+        let committed = u64::try_from(block.committed)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(PAGE_BYTES);
+        let freed = given_back(bytes, room, committed, exact()).filter(|_| block.side == side);
+        let Some(freed) = freed else {
             breach(format_args!(
-                "{what}: {address:#x}+{bytes:#x} does not match the block handed out there ({:?}, {room:#x} bytes); nothing is given back",
+                "{what}: {address:#x}+{bytes:#x} does not match the block handed out there ({:?}, {room:#x} bytes, {committed:#x} committed); nothing is given back",
                 block.side
             ));
-            return false;
-        }
+            return None;
+        };
         self.blocks.remove(&page);
         self.give(page, block.order, block.committed);
-        self.counted = self.counted.saturating_sub(round_page(bytes));
-        true
+        self.counted = self.counted.saturating_sub(freed);
+        Some(freed)
     }
 
     /// Indexes `page` by its longest run of free slots when `on`, else
@@ -455,9 +466,22 @@ impl Arena {
             self.index(page, old, false);
         }
         self.give(page, 0, 1);
-        title.set_used(title.used().wrapping_sub(PAGE_BYTES));
+        title.release_used(PAGE_BYTES);
         self.counted = self.counted.saturating_sub(PAGE_BYTES);
         add(Count::SmallEmptied, 1);
+    }
+}
+
+/// The bytes a give-back of `bytes` takes off the counts of a block of
+/// `room` bytes, `committed` of them committed: when `exact` its committed
+/// bytes, for `bytes` that fill its committed 64 KiB pages and no more;
+/// else `bytes` rounded up to 64 KiB, for any it has room for, as before.
+/// None for `bytes` that do not match.
+pub(super) fn given_back(bytes: u64, room: u64, committed: u64, exact: bool) -> Option<u64> {
+    if exact {
+        (bytes.div_ceil(PAGE_BYTES) == committed / PAGE_BYTES).then_some(committed)
+    } else {
+        (room >= round_page(bytes)).then_some(round_page(bytes))
     }
 }
 
