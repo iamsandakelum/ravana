@@ -49,6 +49,9 @@ const RDNA: u32 = MAX_MIN | LEGACY | MED3 | FRACT;
 /// The most lanes an RDNA card's waves have.
 const RDNA_WAVE: u32 = 64;
 
+/// The RDNA generation an RDNA card is told of: 2, an RX 6000 card's.
+const RDNA_GENERATION: u8 = 2;
+
 /// Whether translations are told of an RDNA card, its waves of up to 64
 /// lanes and its float forms, as `--rdna` asks, rather than of this
 /// machine's NVIDIA one.
@@ -409,7 +412,7 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 /// What the translation is told of this machine's card, an NVIDIA one:
 /// its float forms, waves of 32 lanes and graphics stages that read their
 /// user data at rows the driver cannot know unless `RAVANA_USER_ZERO` is
-/// `0`, or with `--rdna` an AMD RDNA
+/// `0`, or with `--rdna` an AMD RDNA 2
 /// card's float forms and waves of up to 64 lanes, with `--layer` under the
 /// compatibility layer, with `--capped` its view heap's
 /// null slot and the title slots it keeps as a game run's are, with
@@ -439,6 +442,7 @@ pub(crate) fn card_options() -> Options {
             widest_wave,
             amd,
             nvidia: !amd,
+            rdna: if amd { RDNA_GENERATION } else { 0 },
             layered: LAYERED.load(std::sync::atomic::Ordering::Relaxed),
             null_slot: if capped { CAPPED_NULL } else { 0 },
             title_slots: if capped {

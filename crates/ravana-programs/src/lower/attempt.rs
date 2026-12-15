@@ -425,7 +425,10 @@ impl<'a> Attempt<'a> {
         let refused = |reason| (Refusal { offset: 0, reason }, BTreeSet::new());
         let shape = shape(native, input).map_err(refused)?;
         let mesh = shape.mesh();
-        let mut out = Builder::new(shape, input.host.null_slot).with_heaps(amd_heaps(input));
+        let mut out = Builder::new(shape, input.host.null_slot)
+            .with_heaps(amd_heaps(input))
+            .per_lane_heaps(heaps_per_lane(input))
+            .plain_branches(input.host.takes(&input.switches, AmdForms::PLAIN_BRANCHES));
         let ir = &input.prepared.program;
         let defs = ir.defs();
         let host_mask_reads = host_mask_reads(native.stage, ir, &input.prepared.lanes, &defs);
@@ -999,6 +1002,13 @@ fn amd_heaps(input: &LowerInput<'_>) -> (bool, bool, bool, bool) {
         && input.host.layered
         && input.host.takes(&input.switches, AmdForms::WRITTEN_VIEWS);
     (first_lane, coherent, edges, written)
+}
+
+/// Whether every heap index but a constant is marked as differing between
+/// lanes: in the programs `RAVANA_AMD_PER_LANE_HEAPS` names, on an AMD card
+/// of RDNA 2, whose driver needs it there.
+fn heaps_per_lane(input: &LowerInput<'_>) -> bool {
+    input.host.amd && input.host.rdna == 2 && input.switches.per_lane_heaps.holds(input.program)
 }
 
 /// Whether `ir` writes memory, meets its group at a barrier and reads

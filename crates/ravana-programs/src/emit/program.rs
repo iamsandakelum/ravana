@@ -280,6 +280,9 @@ pub struct Program {
     /// lanes, and no constant, is read from the wave's first lane before
     /// its clamp, as a pixel program for an AMD card's compiler takes it.
     pub heap_first_lane: bool,
+    /// Whether every heap index but a constant is marked as differing
+    /// between lanes, as an RDNA 2 card's driver needs in some programs.
+    pub heap_per_lane: bool,
     /// Whether every view for writing the lowering takes from the heaps is
     /// globally coherent, as an AMD card's compute program that writes
     /// memory, meets at a barrier and reads memory takes them.
@@ -344,6 +347,7 @@ impl Program {
             wave_size: None,
             inexact: BTreeSet::new(),
             heap_first_lane: false,
+            heap_per_lane: false,
             coherent_views: false,
             written: None,
             null_slot,
@@ -377,6 +381,23 @@ impl Program {
         self.coherent_views = coherent;
         self.module.fold_edges = edges;
         self.written = written.then(FastSet::default);
+        self
+    }
+
+    /// The same with every heap index but a constant marked as differing
+    /// between lanes where `on`, as an RDNA 2 card's driver needs in some
+    /// programs.
+    #[must_use]
+    pub fn per_lane_heaps(mut self, on: bool) -> Self {
+        self.heap_per_lane = on;
+        self
+    }
+
+    /// The same with each branch on a negated bit made a branch on that
+    /// bit, its ways swapped, as the module is finished, where `on`.
+    #[must_use]
+    pub fn plain_branches(mut self, on: bool) -> Self {
+        self.module.plain_branches = on;
         self
     }
 
@@ -821,8 +842,15 @@ impl Program {
     /// a sampler index to the last sampler a program reaches, a view index
     /// to the null slot when there is one; before that, where
     /// [`Program::heap_first_lane`] asks, an index not marked as differing
-    /// between lanes, and no constant, is the wave's first lane's.
+    /// between lanes, and no constant, is the wave's first lane's. Where
+    /// [`Program::heap_per_lane`] asks, every index but a constant is
+    /// marked as differing between lanes first.
     pub fn heap(&mut self, block: Block, index: Value, access: HeapAccess) -> Value {
+        let access = HeapAccess {
+            non_uniform: access.non_uniform
+                || (self.heap_per_lane && self.module.int_value(index).is_none()),
+            ..access
+        };
         let index = if self.heap_first_lane
             && !access.non_uniform
             && self.module.int_value(index).is_none()
@@ -1039,6 +1067,9 @@ impl Program {
         self.module.tidy(passes);
         if passes.contains(Passes::GATES) && kind != Kind::Pixel {
             self.module.gate();
+        }
+        if self.module.plain_branches {
+            self.module.branch_on_plain_bits();
         }
         let resources = self.resource_lists(user_bytes);
         let usage = self.usage();

@@ -24,7 +24,7 @@ use windows::core::{Interface, PCWSTR};
 
 use crate::commands::Commands;
 use crate::error::check;
-use crate::probe::{Vendor, wide_text};
+use crate::probe::{Chip, Vendor, wide_text};
 use crate::{D3dError, D3dResult};
 
 /// The longest [`Gpu::run`] waits for the GPU, in milliseconds: work that
@@ -264,6 +264,19 @@ impl Gpu {
         Ok(Vendor::of_adapter(description.VendorId, &name))
     }
 
+    /// The chip of the AMD card the device is on, by its device id or its
+    /// name; none on another maker's card, for a chip the table lacks, or
+    /// where DXGI cannot name the device's adapter.
+    pub fn chip(&self) -> Option<Chip> {
+        let luid = unsafe { self.device.GetAdapterLuid() };
+        let adapter: IDXGIAdapter4 = unsafe { factory().ok()?.EnumAdapterByLuid(luid) }.ok()?;
+        let description = unsafe { adapter.GetDesc3() }.ok()?;
+        let name = wide_text(&description.Description);
+        (Vendor::of_adapter(description.VendorId, &name) == Vendor::Amd)
+            .then(|| Chip::of(description.DeviceId, &name))
+            .flatten()
+    }
+
     /// Whether the device still answers.
     ///
     /// # Errors
@@ -329,7 +342,7 @@ mod tests {
     use windows::Win32::Foundation::LUID;
 
     use super::{Gpu, luid_of};
-    use crate::probe::adapters;
+    use crate::probe::{Vendor, adapters};
 
     /// Compiles only for a type threads may share.
     fn shared<T: Send + Sync>() {}
@@ -361,6 +374,9 @@ mod tests {
         {
             let gpu = Gpu::on_card(card.luid).unwrap();
             assert_eq!(gpu.vendor().unwrap(), card.vendor, "{}", card.name);
+            if card.vendor != Vendor::Amd {
+                assert_eq!(gpu.chip(), None, "{}", card.name);
+            }
         }
         assert!(Gpu::on_card(u64::MAX).is_err());
     }
