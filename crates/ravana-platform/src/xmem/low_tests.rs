@@ -191,3 +191,66 @@ fn kept_pieces_serve_a_refused_request() {
     };
     assert!(status.is_some_and(|status| status.success()), "{status:?}");
 }
+
+/// The bytes of the game's 32-bit graphics heap, one reservation.
+const GAME_HEAP: usize = 185 * MIB;
+
+/// The child of the game heap's case, run only with
+/// `RAVANA_TEST_LOW_HEAP` set: the pieces kept as the runtime keeps them
+/// as it starts, up to 512 MiB in pieces of 16 MiB, hold the game's 32-bit
+/// graphics heap in one run below 4 GiB, and the heap's request, which no
+/// free run is told to hold, takes the first of them.
+#[test]
+fn game_heap_child() {
+    if std::env::var_os("RAVANA_TEST_LOW_HEAP").is_none() {
+        return;
+    }
+    let mut kept = Kept::keep(512 * MIB, 16 * MIB);
+    let starts = kept.starts().to_vec();
+    assert!(
+        starts.len() * 16 * MIB >= GAME_HEAP,
+        "{} pieces",
+        starts.len()
+    );
+    let placed = kept.place(
+        GAME_HEAP,
+        0,
+        || None,
+        |at| commit_at(at, GAME_HEAP),
+        || "refused",
+    );
+    assert_eq!(placed, Ok(starts[0]));
+    assert!(starts[0] + GAME_HEAP <= 1 << 32);
+    unsafe { vm::free(starts[0], 0, RELEASE) }.unwrap();
+}
+
+/// The address space kept below 4 GiB as the runtime starts holds the
+/// game's 32-bit graphics heap of 185 MiB, as the child finds: on Windows,
+/// and in the test lane on Linux under the compatibility layer, whose own
+/// memory takes room below 4 GiB first.
+#[test]
+fn the_kept_room_holds_the_game_heap() {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "xmem::low_tests::game_heap_child",
+            "--exact",
+            "--test-threads=1",
+        ])
+        .env("RAVANA_TEST_LOW_HEAP", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if started.elapsed() > DEADLINE {
+            let _ = child.kill();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.is_some_and(|status| status.success()), "{status:?}");
+}

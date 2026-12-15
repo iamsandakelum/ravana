@@ -13,10 +13,11 @@ use crate::lower::options::{AmdForms, LayerForms, LowerSwitches, NodeTests};
 
 /// The forms a program is given under the compatibility layer by the
 /// switch that leaves each out with `0`.
-const LAYER_SWITCHES: [(LayerForms, &str); 3] = [
+const LAYER_SWITCHES: [(LayerForms, &str); 4] = [
     (LayerForms::ONE_LATCH, "RAVANA_LAYER_ONE_LATCH"),
     (LayerForms::ONE_RETURN, "RAVANA_LAYER_ONE_RETURN"),
     (LayerForms::FLAT_GROUPS, "RAVANA_LAYER_FLAT_GROUPS"),
+    (LayerForms::INTEGER_LOADS, "RAVANA_LAYER_INTEGER_LOADS"),
 ];
 
 /// The AMD card's forms by the switch that leaves each out with `0`.
@@ -1061,6 +1062,27 @@ mod tests {
         assert!(
             off.layer
                 .keeps(LayerForms::ONE_LATCH.union(LayerForms::ONE_RETURN))
+        );
+    }
+
+    /// Texel loads of integers are read as integers under the
+    /// compatibility layer unless `RAVANA_LAYER_INTEGER_LOADS` is `0`,
+    /// apart from the other forms.
+    #[test]
+    fn integer_loads_are_on_unless_switched_off() {
+        use crate::lower::options::LayerForms;
+        assert!(
+            lower_switches(|_| None)
+                .layer
+                .keeps(LayerForms::INTEGER_LOADS)
+        );
+        let off = lower_switches(|name| {
+            (name == "RAVANA_LAYER_INTEGER_LOADS").then(|| String::from("0"))
+        });
+        assert!(!off.layer.keeps(LayerForms::INTEGER_LOADS));
+        assert_eq!(
+            off.layer,
+            LayerForms::ALL.without(LayerForms::INTEGER_LOADS)
         );
     }
 

@@ -1,7 +1,9 @@
 //! The game's virtual memory. A request without a base is placed
 //! bottom-up within the addresses its XMem flags allow: below 4 GiB when
 //! it asks for a 32-bit address, else from 4 GiB, so the low 4 GiB stay
-//! free for 32-bit requests, to 2^40, where the console keeps game memory
+//! free for 32-bit requests, or from 8 GiB under the compatibility layer
+//! that runs Windows programs on Linux, to 2^40, where the console keeps
+//! game memory
 //! and above which the game's ray-tracing builder refuses it, or to the
 //! width the flags name. Such memory is write-watched so the GPU side can
 //! ask Windows which pages were written. The console's page-size and
@@ -16,6 +18,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use ravana_core::switches::{Flag, Rule};
 use ravana_sys::vm::{self, Placement};
 use ravana_watch::notices;
 
@@ -111,8 +114,31 @@ type Protections = HashMap<(u32, u32, u64), (u64, u64)>;
 /// fixed address: (base, bytes).
 static RESERVATIONS_32: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
+/// `RAVANA_LAYER_GAME_FLOOR`: `0` places the game's memory from 4 GiB under
+/// the compatibility layer too, among the memory the layer places there
+/// of its own.
+static GAME_FLOOR: Flag = Flag::new("RAVANA_LAYER_GAME_FLOOR", Rule::OnUnlessZero);
+
+/// 8 GiB.
+const EIGHT_GIB: usize = 8 << 30;
+
+/// The lowest address of the game's memory for more than 32 bits: 8 GiB
+/// under the compatibility layer (`layered`) with the floor's switch on
+/// (`raised`), as the layer places memory of its own asked for with no
+/// address from the bottom up to 8 GiB, so the game's never lies among
+/// it; 4 GiB otherwise, as on Windows.
+pub(crate) const fn floor(layered: bool, raised: bool) -> usize {
+    if layered && raised {
+        EIGHT_GIB
+    } else {
+        FOUR_GIB
+    }
+}
+
 /// The addresses a request may take, from its XMem flags: lowest and
-/// highest, inclusive.
+/// highest, inclusive; the lowest of one for more than 32 bits 8 GiB under
+/// the compatibility layer, unless `RAVANA_LAYER_GAME_FLOOR` is `0`, and
+/// 4 GiB on Windows.
 pub fn range(flags: u64) -> (usize, usize) {
     if flags & ADDRESS_32 != 0 {
         return (0, 0xFFFF_FFFF);
@@ -123,7 +149,8 @@ pub fn range(flags: u64) -> (usize, usize) {
     } else {
         1 << (47 - field)
     };
-    (FOUR_GIB, top - 1)
+    let lowest = floor(ravana_sys::layer::layered(), GAME_FLOOR.on());
+    (lowest, top - 1)
 }
 
 /// Whether memory placed at `address` for `size` bytes, asked for with

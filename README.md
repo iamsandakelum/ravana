@@ -282,11 +282,11 @@ What Linux changes:
 - The D3D12-to-Vulkan layer keeps its shader cache in Ravana's folder, never in the game folder, and compiled pipelines in Ravana's pipeline library.
 - On NVIDIA GPUs, Ravana avoids what faults are reported with under the D3D12-to-Vulkan layer: no tiled resources, ray tracing structures built for updates are never compacted, structure copies wait on every stage, raw buffer offsets stay below 2 GiB, and the layer's descriptor heap path is off.
 - On AMD GPUs, the workarounds for AMD's own Windows driver are off, as the open-source driver builds the pipelines.
+- The translated shaders take the forms the D3D12-to-Vulkan layer's own translator needs: every loop is gone back to from one block and every shader returns from one block, as the PC's compiler writes them; a compute shader whose group's width no wave divides declares its group as one row; and a texel used as an integer is read as one.
 - Every ten seconds the game's log says what mapping the game's memory cost.
 
 Not done yet:
 
-- Forms of the translated shaders made for the D3D12-to-Vulkan layer's own translator.
 - A Linux build of `ravana.exe`.
 - Frame rate, DLSS, Frame Generation and ray tracing are not measured on Linux yet.
 
@@ -1039,6 +1039,7 @@ cargo xtask dist --pgo-use %LOCALAPPDATA%\Ravana\pgo\ravana.profdata
 - Tests that read game files run only when `RAVANA_GAME_DIR` names a dump.
 - `ravana census [--list]` lists what the game imports.
 - `ravana shaders` translates every shader into Ravana's cache. `--show NAME` prints the code of matching shaders, and `--check` also builds each one on this GPU.
+- `ravana-bench layer GAME_DIR --translator COMMAND` gives every shader, translated as for Linux, to the D3D12-to-Vulkan layer's own translator built as a program of its own, one at a time with a time limit, and names those it fails, crashes on or takes too long on. `--validator COMMAND` also checks its output.
 
 ### Contributing
 
