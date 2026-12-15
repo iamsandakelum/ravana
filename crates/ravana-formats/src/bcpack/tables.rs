@@ -165,6 +165,8 @@ pub(super) struct Bc7Entry {
 pub struct Tables {
     /// The rANS models.
     pub(super) models: Box<[Model; MODELS]>,
+    /// The same laid out a word an entry for lanes stepped side by side.
+    pub(super) wide: super::wide::WideTables,
     /// BC1 colour index quads by symbol.
     pub(super) bc1_quads: [u8; 256],
     /// BC3 alpha index pairs by symbol.
@@ -389,8 +391,10 @@ impl Tables {
                 indices,
             }
         });
+        let wide = super::wide::WideTables::of(&models);
         Ok(Self {
             models,
+            wide,
             bc1_quads,
             bc3_pairs,
             bc3_quads,

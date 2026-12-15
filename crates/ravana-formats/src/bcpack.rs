@@ -9,14 +9,20 @@
 //! first block, an entry of the format's dictionary, then the residuals of
 //! the block's endpoints and indices against the blocks they name. The
 //! records make blocks bit for bit as the console's hardware writes them.
+//! Unless `RAVANA_BCPACK_LANES` is 0, a processor with AVX2 steps the lanes
+//! side by side, eight to a register (`wide`), as the lane-by-lane
+//! schedule does them one after another.
 
 mod bc6;
 mod bc7;
 mod lanes;
 mod plain;
 mod tables;
+mod wide;
 
 pub use tables::{TABLES_BYTES, Tables};
+
+use std::sync::OnceLock;
 
 use lanes::{Schedule, Stream};
 
@@ -28,6 +34,13 @@ pub const TABLES_SHA256: &str = "1F1D4760419202BB5672F0C428CE51E456B5D08FBAEC8F3
 
 /// Blocks a reference reaches back.
 const HISTORY: usize = 256;
+
+/// Whether the lanes are stepped side by side: `RAVANA_BCPACK_LANES` not
+/// 0, on a processor with AVX2.
+fn side_by_side() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RAVANA_BCPACK_LANES").as_deref() != Ok("0") && wide::usable())
+}
 
 /// Blocks whose records the lanes fill at a time.
 const STRIP: usize = 256;
@@ -135,12 +148,16 @@ fn records<const N: usize, const PER: usize, const STRIDE: usize>(
     mut each: impl FnMut(usize, &[u8; STRIDE], &mut [u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut lanes = Schedule::new(widths, Stream::new(packed));
+    let mut beside = wide::Wide::new(&widths, packed).filter(|_| side_by_side());
     let mut strip = [[0_u8; STRIDE]; STRIP];
     let mut first = 0;
     for out in blocks.chunks_mut(STRIP * size) {
         let count = out.len() / size;
         let filled = &mut strip[..count];
-        lanes.fill::<PER, STRIDE>(&tables.models, filled)?;
+        match beside.as_mut() {
+            Some(beside) => unsafe { beside.fill::<PER, STRIDE>(&tables.wide, filled) }?,
+            None => lanes.fill::<PER, STRIDE>(&tables.models, filled)?,
+        }
         for (offset, (record, block)) in filled.iter().zip(out.chunks_exact_mut(size)).enumerate() {
             each(first + offset, record, block)?;
         }

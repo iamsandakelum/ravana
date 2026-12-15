@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 
 use super::lanes::{Schedule, Source, Stream};
 use super::tables::TABLES_BYTES;
+use super::wide::Wide;
 use super::{Error, Packing, Tables, bc6, bc7, plain, unpack};
 
 /// The state a lane's rANS starts and ends a fragment at.
@@ -492,4 +493,212 @@ fn formats_by_number() {
     assert_eq!(Packing::from_number(2), None);
     assert_eq!(Packing::from_number(1).map(Packing::block_bytes), Some(8));
     assert_eq!(Packing::from_number(6).map(Packing::block_bytes), Some(16));
+}
+
+/// Not a check: how fast streams unpack, `cargo test --release -p
+/// ravana-formats -- --ignored --nocapture unpacking_speed`. A stream of
+/// 65,536 BC4 blocks and one of 16,384 BC7 mode 6 blocks, as many as one
+/// fragment a lane holds, packed here with uniform models, each unpacked
+/// 25 times: the median megabytes of blocks a second and nanoseconds a
+/// block.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release"]
+#[expect(clippy::print_stdout, reason = "a bench tells its figures")]
+fn unpacking_speed() {
+    const BLOCKS: u64 = 65_536;
+    const BC7_BLOCKS: u64 = 16_384;
+    const RUNS: usize = 25;
+    let timed = |name: &str, (packing, count): (Packing, u64), packed: &[u8], tables: &Tables| {
+        let bytes = usize::try_from(count).unwrap() * packing.block_bytes();
+        let mut blocks = vec![0_u8; bytes];
+        let mut taken: Vec<f64> = (0..RUNS)
+            .map(|_| {
+                let began = std::time::Instant::now();
+                unpack(packing, packed, &mut blocks, tables).unwrap();
+                began.elapsed().as_secs_f64()
+            })
+            .collect();
+        taken.sort_by(f64::total_cmp);
+        let median = taken[RUNS / 2];
+        #[expect(clippy::cast_precision_loss, reason = "a bench's figures")]
+        let (megabytes, nanos) = (bytes as f64 / median / 1e6, median * 1e9 / count as f64);
+        println!(
+            "{name}: {megabytes:.0} MB/s of blocks, {nanos:.0} ns a block, from {} packed bytes",
+            packed.len()
+        );
+    };
+    let tables = Tables::parse(&table_bytes(&[])).unwrap();
+    let records: Vec<[u8; 12]> = (0..BLOCKS)
+        .map(|block| {
+            let mut record = [0; 12];
+            record[2] = symbol(i32::try_from(block % 200).unwrap() - 100);
+            record[3] = symbol(i32::try_from(block * 7 % 256).unwrap() - 128);
+            record[4..].copy_from_slice(&pair_symbols(|pixel| (block + 3 * pixel) % 8));
+            record
+        })
+        .collect();
+    let packed = pack::<12, 1, 12>(plain::BC4_LANES, &records, &tables);
+    timed("BC4", (Packing::Bc4, BLOCKS), &packed, &tables);
+    let tables = Tables::parse(&table_bytes(&[(5, 6 | 1 << 6)])).unwrap();
+    let records: Vec<[u8; 32]> = (0..BC7_BLOCKS)
+        .map(|block| {
+            let mut record = [0_u8; 32];
+            let shift = i32::try_from(block % 64).unwrap();
+            record[4..12]
+                .copy_from_slice(&[-127 + shift, 66, 16, 32, 48, 64, 127 - shift, 0].map(symbol));
+            record[22..30].copy_from_slice(&index_bytes(|pixel| (pixel + block) % 16));
+            record[30] = 5;
+            record
+        })
+        .collect();
+    let packed = pack::<16, 2, 32>(bc7::LANES, &records, &tables);
+    timed("BC7", (Packing::Bc7, BC7_BLOCKS), &packed, &tables);
+}
+
+/// A generator of numbers for the tests that are not cases by hand:
+/// xorshift, from a seed of the test's.
+struct Draws(u64);
+
+impl Draws {
+    /// The next number.
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A number below `bound`.
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound.max(1)
+    }
+}
+
+/// Tables whose models have frequencies drawn from `draws`, each tiling
+/// its slots, the rest as [`table_bytes`] makes them.
+fn drawn_tables(draws: &mut Draws) -> Tables {
+    let mut bytes = table_bytes(&[]);
+    for model in 0..128_usize {
+        let used = model / 16 + 2;
+        let mut frequencies = [0_u64; 9];
+        let mut taken = 0;
+        for (bucket, frequency) in frequencies.iter_mut().enumerate().take(used).skip(1) {
+            *frequency = 1 + draws.below(256);
+            taken += *frequency << (bucket - 1);
+        }
+        frequencies[0] = 65_536 - taken;
+        for (bucket, frequency) in frequencies.iter().enumerate() {
+            let at = (model * 9 + bucket) * 2;
+            let word = u16::try_from(*frequency).unwrap();
+            bytes[at..at + 2].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    Tables::parse(&bytes).unwrap()
+}
+
+/// The records lanes of `widths` fill from `stream` with `tables`, `PER`
+/// symbols a lane a block, in strips of `strips` blocks, lane by lane and
+/// side by side: each way's records and whether each strip filled.
+fn both_ways<const N: usize, const PER: usize, const STRIDE: usize>(
+    widths: [u8; N],
+    stream: &[u8],
+    tables: &Tables,
+    strips: &[usize],
+) -> [(Vec<[u8; STRIDE]>, Vec<bool>); 2] {
+    let mut schedule = Schedule::new(widths, Stream::new(stream));
+    let mut beside = Wide::new(&widths, stream).unwrap();
+    let mut ways: [(Vec<[u8; STRIDE]>, Vec<bool>); 2] = Default::default();
+    for &count in strips {
+        let mut one = vec![[0_u8; STRIDE]; count];
+        let filled = schedule
+            .fill::<PER, STRIDE>(&tables.models, &mut one)
+            .is_ok();
+        ways[0].0.extend(one);
+        ways[0].1.push(filled);
+        let mut other = vec![[0_u8; STRIDE]; count];
+        let filled = unsafe { beside.fill::<PER, STRIDE>(&tables.wide, &mut other) }.is_ok();
+        ways[1].0.extend(other);
+        ways[1].1.push(filled);
+        if !filled {
+            break;
+        }
+    }
+    ways
+}
+
+/// On a processor with AVX2, lanes stepped side by side fill the records
+/// the lane-by-lane schedule fills, bit for bit, strip after strip, and
+/// fail where it fails: from drawn tables, for the lanes of each format, on
+/// streams of drawn bytes, which decode symbols into thousands of records
+/// before they fail, and on packed streams whole, which fill every record,
+/// cut short or with drawn bytes changed.
+#[test]
+fn lanes_side_by_side_fill_what_the_schedule_fills() {
+    if !super::wide::usable() {
+        return;
+    }
+    let mut draws = Draws(0x9E37_79B9_7F4A_7C15);
+    let mut decoded = 0;
+    for case in 0..400_u64 {
+        let tables = drawn_tables(&mut draws);
+        let length = usize::try_from(draws.below(6000)).unwrap();
+        let noise: Vec<u8> = (0..length)
+            .map(|_| u8::try_from(draws.below(256)).unwrap())
+            .collect();
+        let strips: Vec<usize> = (0..3)
+            .map(|_| 1 + usize::try_from(draws.below(300)).unwrap())
+            .collect();
+        let [one, other] = both_ways::<16, 2, 32>(bc7::LANES, &noise, &tables, &strips);
+        assert_eq!(one, other, "case {case}: BC7 lanes on drawn bytes");
+        decoded += one
+            .0
+            .iter()
+            .filter(|record| record.iter().any(|&symbol| symbol != 0))
+            .count();
+        let [one, other] = both_ways::<16, 2, 32>(bc6::LANES, &noise, &tables, &strips);
+        assert_eq!(one, other, "case {case}: BC6 lanes on drawn bytes");
+        let [one, other] = both_ways::<12, 1, 12>(plain::BC1_LANES, &noise, &tables, &strips);
+        assert_eq!(one, other, "case {case}: BC1 lanes on drawn bytes");
+        let [one, other] = both_ways::<12, 1, 12>(plain::BC4_LANES, &noise, &tables, &strips);
+        assert_eq!(one, other, "case {case}: BC4 lanes on drawn bytes");
+        let [one, other] = both_ways::<12, 2, 24>(plain::BC3_LANES, &noise, &tables, &strips);
+        assert_eq!(one, other, "case {case}: BC3 lanes on drawn bytes");
+    }
+    assert!(decoded > 1000, "{decoded} records with a symbol decoded");
+    let tables = Tables::parse(&table_bytes(&[])).unwrap();
+    for case in 0..60_u64 {
+        let count = 1 + usize::try_from(draws.below(700)).unwrap();
+        let records: Vec<[u8; 12]> = (0..count)
+            .map(|_| {
+                let mut record = [0_u8; 12];
+                for (lane, symbol) in record.iter_mut().enumerate() {
+                    let width = u32::from(plain::BC4_LANES[lane]) + 1;
+                    *symbol = u8::try_from(draws.below(1 << width)).unwrap();
+                }
+                record
+            })
+            .collect();
+        let mut packed = pack::<12, 1, 12>(plain::BC4_LANES, &records, &tables);
+        let half = count / 2 + 1;
+        let strips = [half, count - half];
+        let [one, other] = both_ways::<12, 1, 12>(plain::BC4_LANES, &packed, &tables, &strips);
+        assert_eq!(one, other, "case {case}: a packed stream");
+        assert!(
+            one.1.iter().all(|&filled| filled),
+            "case {case}: a packed stream fills"
+        );
+        let cut = usize::try_from(draws.below(packed.len() as u64)).unwrap();
+        let [one, other] =
+            both_ways::<12, 1, 12>(plain::BC4_LANES, &packed[..cut], &tables, &strips);
+        assert_eq!(one, other, "case {case}: a packed stream cut at {cut}");
+        for _ in 0..4 {
+            let at = usize::try_from(draws.below(packed.len() as u64)).unwrap();
+            packed[at] = u8::try_from(draws.below(256)).unwrap();
+        }
+        let [one, other] = both_ways::<12, 1, 12>(plain::BC4_LANES, &packed, &tables, &strips);
+        assert_eq!(
+            one, other,
+            "case {case}: a packed stream with bytes changed"
+        );
+    }
 }
