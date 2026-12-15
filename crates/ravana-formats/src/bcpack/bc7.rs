@@ -6,7 +6,10 @@
 //! a field of modes 4 and 5 only.
 
 use super::tables::{Bc7Entry, Tables};
-use super::{Bits, Error, HISTORY, anchors, index_set, pick, records, references, zigzag16};
+use super::{
+    Bits, Error, HISTORY, anchors, fields, index_field, index_set, pick, records, references,
+    zigzag16,
+};
 
 /// Symbol bits less one of the lanes.
 pub(super) const LANES: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
@@ -225,24 +228,31 @@ fn pack(
             continue;
         }
         let dropped = u32::from(channel == 0 && has_p_bits(mode));
-        for row in rows.iter().take(subsets) {
-            for end in 0..2 {
-                let field = row[2 * channel + end] >> (16 - bits + dropped);
-                out.put(u64::from(field), bits - dropped);
-            }
-        }
+        let ends = rows
+            .iter()
+            .take(subsets)
+            .flat_map(|row| [row[2 * channel], row[2 * channel + 1]]);
+        let (field, width) = fields(
+            ends.map(|end| u64::from(end >> (16 - bits + dropped))),
+            bits - dropped,
+        );
+        out.put(field, width);
     }
     let red = 16 - u32::from(control.precision[0]);
-    if mode == 1 {
-        for row in rows.iter().take(subsets) {
-            out.put(u64::from(row[0] >> red & 1), 1);
-        }
+    let ends = if mode == 1 {
+        1
     } else if has_p_bits(mode) {
-        for row in rows.iter().take(subsets) {
-            out.put(u64::from(row[0] >> red & 1), 1);
-            out.put(u64::from(row[1] >> red & 1), 1);
-        }
-    }
+        2
+    } else {
+        0
+    };
+    let p_bits = rows
+        .iter()
+        .take(subsets)
+        .flat_map(|row| row.iter().take(ends))
+        .map(|&end| u64::from(end >> red & 1));
+    let (field, width) = fields(p_bits, 1);
+    out.put(field, width);
     let anchors = anchors(control.subsets, usize::from(control.partition));
     let sets: &[usize] = match mode {
         4 => &[1, 0],
@@ -250,11 +260,11 @@ fn pack(
         _ => &[0],
     };
     for &set in sets {
-        let bits = u32::from(bits[set]);
-        for (pixel, &index) in indices[set].iter().enumerate() {
-            let short = u32::from(anchors >> pixel & 1);
-            out.put(u64::from(index.cast_unsigned()), bits.saturating_sub(short));
-        }
+        let values = indices[set]
+            .iter()
+            .map(|&index| u64::from(index.cast_unsigned()));
+        let (field, width) = index_field(values, u32::from(bits[set]), anchors);
+        out.put(field, width);
     }
     out.bytes()
 }

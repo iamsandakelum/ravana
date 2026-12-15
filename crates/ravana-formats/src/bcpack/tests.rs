@@ -702,3 +702,63 @@ fn lanes_side_by_side_fill_what_the_schedule_fills() {
         );
     }
 }
+
+/// The FNV-1a 64 digest of `bytes`.
+fn digest(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+    })
+}
+
+/// `count` records of drawn symbols for lanes of `widths`, `PER` a lane,
+/// each below its lane's alphabet, the last but one set below `last`.
+fn drawn_records<const N: usize, const PER: usize, const STRIDE: usize>(
+    draws: &mut Draws,
+    widths: [u8; N],
+    (count, last): (usize, u64),
+) -> Vec<[u8; STRIDE]> {
+    (0..count)
+        .map(|_| {
+            let mut record = [0; STRIDE];
+            for (place, symbol) in record.iter_mut().enumerate() {
+                let width = u32::from(widths[place / PER]) + 1;
+                *symbol = u8::try_from(draws.below(1 << width)).unwrap();
+            }
+            record[STRIDE - 2] = u8::try_from(draws.below(last)).unwrap();
+            record
+        })
+        .collect()
+}
+
+/// BC7 and BC6H blocks made from drawn records, with a drawn control word
+/// for every code and dictionaries of drawn bytes, so every mode,
+/// rotation, partition and subset count and words no encoder writes, keep
+/// the bytes this decoder has written: their digests.
+#[test]
+fn drawn_bc7_and_bc6_blocks_keep_their_bytes() {
+    let mut draws = Draws(0x2545_F491_4F6C_DD1D);
+    let controls: Vec<(usize, u16)> = (0..512)
+        .map(|code| (code, 1 + u16::try_from(draws.below(0xFFFF)).unwrap()))
+        .collect();
+    let mut bytes = table_bytes(&controls);
+    for byte in &mut bytes[BC4_DICTIONARY + 255 * 18 + 255 * 36..] {
+        *byte = u8::try_from(draws.below(256)).unwrap();
+    }
+    let tables = Tables::parse(&bytes).unwrap();
+    let mut digests = Vec::new();
+    for (packing, lanes, last) in [
+        (Packing::Bc7, bc7::LANES, 32),
+        (Packing::Bc6, bc6::LANES, 14),
+    ] {
+        let records = drawn_records::<16, 2, 32>(&mut draws, lanes, (3000, last));
+        let packed = pack::<16, 2, 32>(lanes, &records, &tables);
+        let mut blocks = vec![0; 16 * records.len()];
+        unpack(packing, &packed, &mut blocks, &tables).unwrap();
+        digests.push(digest(&blocks));
+    }
+    assert_eq!(
+        digests,
+        [0x6DD0_2B4A_5118_62F6, 0x423F_B385_7993_2526],
+        "{digests:x?}"
+    );
+}
