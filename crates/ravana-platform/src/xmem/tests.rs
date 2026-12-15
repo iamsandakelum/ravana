@@ -289,6 +289,36 @@ fn virtual_memory_is_placed_and_watched() {
     assert_ne!(unsafe { virt::virtual_free(reserved, 0, MEM_RELEASE) }, 0);
 }
 
+/// The game's memory for more than 32 bits starts at 8 GiB under the
+/// compatibility layer with the floor's switch on, and at 4 GiB with it
+/// at 0 and on Windows; a thread taking the process to run under the
+/// layer finds requests placed so, and 32-bit ones below 4 GiB either
+/// way. In the test lane on Linux a reservation for 40 bits lands at
+/// 8 GiB or above.
+#[test]
+fn game_memory_starts_past_the_layers_own() {
+    let gib = 1_usize << 30;
+    assert_eq!(virt::floor(true, true), 8 * gib);
+    assert_eq!(virt::floor(true, false), 4 * gib);
+    assert_eq!(virt::floor(false, true), 4 * gib);
+    for (layered, lowest) in [(true, 8 * gib), (false, 4 * gib)] {
+        std::thread::spawn(move || {
+            ravana_sys::layer::pretend(Some(layered));
+            assert_eq!(virt::range(3), (lowest, (1 << 40) - 1));
+            assert_eq!(virt::range(virt::ADDRESS_32), (0, 0xFFFF_FFFF));
+        })
+        .join()
+        .unwrap();
+    }
+    if std::env::var_os("RAVANA_LANE").is_some() {
+        let _serial = serial();
+        let reserved =
+            unsafe { virt::virtual_alloc(std::ptr::null_mut(), gib, MEM_RESERVE, 3, NO_ACCESS) };
+        assert!(reserved.addr() >= 8 * gib, "{:#x}", reserved.addr());
+        assert_ne!(unsafe { virt::virtual_free(reserved, 0, MEM_RELEASE) }, 0);
+    }
+}
+
 /// Cases 8.4.3 and 8.4.6: the game reads its use; a transfer of almost
 /// 128 MiB takes 128 MiB off its limit, one of tools memory or past the
 /// standard budget fails, and one of 0 bytes succeeds and changes
