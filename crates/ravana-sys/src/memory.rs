@@ -290,6 +290,9 @@ pub fn tiered() -> Tiered {
 pub struct Pagefile {
     /// The root of its volume, as `C:\`.
     pub root: String,
+    /// The size it starts at in bytes, when set by hand; `None` when
+    /// Windows manages its size.
+    pub initial: Option<u64>,
     /// The most it may grow to in bytes, when set by hand; `None` when
     /// Windows manages its size.
     pub most: Option<u64>,
@@ -331,13 +334,18 @@ fn parse_pagefile(entry: &str, system_drive: &str) -> Option<Pagefile> {
         [letter, b':', ..] => *letter,
         _ => return None,
     };
-    let most = words
-        .nth(1)
-        .and_then(|most| most.parse::<u64>().ok())
-        .filter(|&most| most > 0)
-        .map(|most| most << 20);
+    let mut size = || {
+        words
+            .next()
+            .and_then(|size| size.parse::<u64>().ok())
+            .filter(|&size| size > 0)
+            .map(|size| size << 20)
+    };
+    let initial = size();
+    let most = size();
     letter.is_ascii_alphabetic().then(|| Pagefile {
         root: format!("{}:\\", char::from(letter.to_ascii_uppercase())),
+        initial: most.and(initial),
         most,
     })
 }
@@ -570,6 +578,7 @@ mod tests {
     fn pagefile_entries_parse() {
         let file = |root: &str, most: Option<u64>| Pagefile {
             root: String::from(root),
+            initial: most.map(|_| 16384 << 20),
             most,
         };
         assert_eq!(

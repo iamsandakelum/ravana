@@ -678,16 +678,43 @@ fn memory_rows(memory: &Result<MemoryStatus, String>, card_budget: Option<u64>) 
     ]
 }
 
-/// The page file row, on a PC of 16 GiB or less, which leans on it, and
-/// on Windows: a warning for none, for those set by hand under 16 GB in
-/// all with none Windows manages, and for those Windows manages on drives
-/// with under 20 GB free; none on larger PCs and under the `layered`
-/// Linux.
+/// The page file row, on Windows: on any PC a warning for one set by hand
+/// that starts below the most it may grow to, as Windows refuses memory
+/// while it grows one, which stops the game; and on a PC of 16 GiB or
+/// less, which leans on it, a warning for none, for those set by hand
+/// under 16 GB in all with none Windows manages, and for those Windows
+/// manages on drives with under 20 GB free; none otherwise on larger PCs,
+/// and none under the `layered` Linux.
 fn pagefile_row(small: bool, layered: bool, files: &[(Pagefile, Option<u64>)]) -> Option<Row> {
-    if !small || layered {
+    let gib = panel::gib;
+    if layered {
         return None;
     }
-    let gib = panel::gib;
+    if let Some((initial, most)) = files.iter().find_map(|(file, _)| {
+        file.initial
+            .zip(file.most)
+            .filter(|&(initial, most)| initial < most)
+    }) {
+        return Some(Row::status(
+            Mark::Warning,
+            "page file",
+            vec![
+                plain(format!(
+                    "{} GiB set by hand, growing to {} GiB",
+                    gib(initial),
+                    gib(most)
+                )),
+                plain(format!(
+                    ": Windows refuses memory while it grows one, which stops the game; set \
+                     its initial size to {} GiB",
+                    gib(most)
+                )),
+            ],
+        ));
+    }
+    if !small {
+        return None;
+    }
     let managed: Vec<(&str, Option<u64>)> = files
         .iter()
         .filter(|(file, _)| file.most.is_none())
@@ -1735,6 +1762,7 @@ pub(crate) mod tests {
             (
                 Pagefile {
                     root: String::from(root),
+                    initial: None,
                     most: None,
                 },
                 Some(gib(free)),
@@ -1744,6 +1772,7 @@ pub(crate) mod tests {
             (
                 Pagefile {
                     root: String::from(root),
+                    initial: Some(gib(most)),
                     most: Some(gib(most)),
                 },
                 Some(gib(200.0)),
@@ -1775,6 +1804,39 @@ pub(crate) mod tests {
         facts.small = true;
         facts.layer = Some(linux(None));
         assert_eq!(with(&mut facts, Vec::new()), None);
+    }
+
+    /// On any PC a page file set by hand that starts below the most it may
+    /// grow to warns, naming both sizes and the initial size to set; one
+    /// set to a single size, and one Windows manages, do not on a larger
+    /// PC, and Linux shows no such row.
+    #[test]
+    fn warns_of_a_page_file_that_must_grow() {
+        let growing = (
+            Pagefile {
+                root: String::from(r"C:\"),
+                initial: Some(gib(32.0)),
+                most: Some(gib(48.0)),
+            },
+            Some(gib(200.0)),
+        );
+        let mut facts = fixture();
+        facts.small = false;
+        facts.pagefiles = vec![growing.clone()];
+        let (mark, text) = row(&facts, "page file").unwrap();
+        assert_eq!(mark, Mark::Warning, "{text}");
+        assert!(
+            text.contains("32.0 GiB set by hand, growing to 48.0 GiB"),
+            "{text}"
+        );
+        assert!(text.contains("set its initial size to 48.0 GiB"), "{text}");
+        let mut fixed = growing.clone();
+        fixed.0.initial = Some(gib(48.0));
+        facts.pagefiles = vec![fixed];
+        assert_eq!(row(&facts, "page file"), None);
+        facts.layer = Some(linux(None));
+        facts.pagefiles = vec![growing];
+        assert_eq!(row(&facts, "page file"), None);
     }
 
     /// Tables missing warn and tables that are not the ones Ravana knows

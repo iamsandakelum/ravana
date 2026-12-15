@@ -101,7 +101,7 @@ You need your own legally obtained copy of the game. Ravana contains no game fil
 | **GPU driver** | NVIDIA 621.47 or later | Current Game Ready driver |
 | **CPU** | x86-64 with AVX2, FMA3, BMI2, F16C and MOVBE | 8 or more fast cores |
 | **RAM** | 16 GB. Below 32 GB, Windows moves parts of the game to the page file, which can cause hitches | 32 GB |
-| **Page file** | System-managed. The game commits about 15 GB by the start screen and up to 24 GB in the city | System-managed, on an SSD |
+| **Page file** | System-managed, or set by hand with its initial size equal to its maximum. The game commits about 15 GB by the start screen and up to 24 GB in the city | System-managed, on an SSD |
 | **Storage** | 209 GB for the dump, about 4 GB for Ravana's cache, several GB for the driver's shader cache | NVMe SSD |
 | **Display** | Any | A refresh rate that is a multiple of 30 Hz, or variable refresh |
 | **Laptop** | Plugged in | MUX switch or Advanced Optimus |
@@ -141,7 +141,7 @@ rem From another folder, name the game folder
 ravana --game-dir "D:\Games\MyDump" doctor
 ```
 
-The doctor checks Windows, the CPU, memory, the page file on PCs with 16 GB of memory, power, the sound device, the GPU and its driver, each display, the game dump and the BCPack tables. It changes nothing, and it marks anything that needs attention.
+The doctor checks Windows, the CPU, memory, the page file, power, the sound device, the GPU and its driver, each display, the game dump and the BCPack tables. It changes nothing, and it marks anything that needs attention.
 
 <details>
 <summary><b>Sample report</b></summary>
@@ -840,7 +840,7 @@ When the game stops, Ravana shows the reason and saves the log in `%LOCALAPPDATA
 | A driver warning, or a stop while pipelines build | NVIDIA driver older than 621.47 | Update the driver. |
 | A stop at the story's loading screen with *no sound device* | No playback device in Windows | Turn on any playback device. A virtual one works. |
 | *the PC ran out of memory* or *the PC reached its commit limit* | Not enough commit | Close other programs and use a system-managed page file. |
-| `ravana doctor` warns in the `page file` row | With 16 GB of memory, the page file is too small or its drive is nearly full | Let Windows manage the page file size, on a drive with 20 GB or more free. |
+| `ravana doctor` warns in the `page file` row | A page file set by hand starts below its maximum, so Windows must grow it during play and refuses memory meanwhile. Or, with 16 GB of memory, the page file is too small or its drive is nearly full | Set its initial size to its maximum. With 16 GB, let Windows manage the page file size, on a drive with 20 GB or more free. |
 | *the game's own data check failed* or *damaged game files of the right size* | Incomplete or damaged dump | Copy the dump again. |
 | *the card's device was removed* with `ray_tracing = "hardware"` | A structure build stopped the GPU in earlier tests; hours of play since ran without it | Send the log and a crash dump (below). `off` or `software` avoids it. |
 | DLSS Frame Generation does not run | Hardware-accelerated GPU scheduling is off | Turn on **Hardware-accelerated GPU scheduling** in **Settings > System > Display > Graphics**, then restart the PC. The `scheduling` row of `ravana doctor` shows its state. |
