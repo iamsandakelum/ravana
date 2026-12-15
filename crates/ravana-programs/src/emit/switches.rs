@@ -9,7 +9,11 @@ use crate::dxil::Passes;
 use crate::dxil::container::Kind;
 use crate::emit::early_depth::early_depth_switch;
 use crate::lift::{SeeThrough, Steps};
-use crate::lower::options::{AmdForms, LowerSwitches, NodeTests};
+use crate::lower::options::{AmdForms, LayerForms, LowerSwitches, NodeTests};
+
+/// The forms a program is given under the compatibility layer by the
+/// switch that leaves each out with `0`.
+const LAYER_SWITCHES: [(LayerForms, &str); 1] = [(LayerForms::ONE_LATCH, "RAVANA_LAYER_ONE_LATCH")];
 
 /// The AMD card's forms by the switch that leaves each out with `0`.
 const AMD_SWITCHES: [(AmdForms, &str); 11] = [
@@ -205,9 +209,10 @@ impl LoopLimit {
 /// each triangle's own opacity of those `RAVANA_RT_STEPS` lists stepping
 /// too unless `RAVANA_RT_STEPS_BOUNDED` is `0`; the bodies of stepped
 /// walks taking each lane's own value where the console reads a wave's
-/// first lane unless `RAVANA_RT_STEPS_OWN_LANES` is `0`; and an NVIDIA
+/// first lane unless `RAVANA_RT_STEPS_OWN_LANES` is `0`; an NVIDIA
 /// card's vertex, pixel and mesh programs reading their user data at rows
-/// the driver cannot know unless `RAVANA_USER_ZERO` is `0`. The loop limit
+/// the driver cannot know unless `RAVANA_USER_ZERO` is `0`; and each of the
+/// compatibility layer's forms unless its switch is `0`. The loop limit
 /// keeps its default, as only a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
@@ -264,6 +269,15 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         amd: AMD_SWITCHES
             .iter()
             .fold(AmdForms::ALL, |forms, &(form, name)| {
+                if read(name).as_deref() == Some("0") {
+                    forms.without(form)
+                } else {
+                    forms
+                }
+            }),
+        layer: LAYER_SWITCHES
+            .iter()
+            .fold(LayerForms::ALL, |forms, &(form, name)| {
                 if read(name).as_deref() == Some("0") {
                     forms.without(form)
                 } else {
@@ -990,6 +1004,29 @@ mod tests {
             },
             super::LowerSwitches::default()
         );
+    }
+
+    /// Every loop gets one latch under the compatibility layer unless
+    /// `RAVANA_LAYER_ONE_LATCH` is `0`, and the host takes it only under
+    /// the layer.
+    #[test]
+    fn one_latch_is_on_unless_switched_off() {
+        use crate::lower::options::{HostFacts, LayerForms};
+        assert!(lower_switches(|_| None).layer.keeps(LayerForms::ONE_LATCH));
+        let set = |value: &str| {
+            lower_switches(|name| (name == "RAVANA_LAYER_ONE_LATCH").then(|| String::from(value)))
+        };
+        assert!(!set("0").layer.keeps(LayerForms::ONE_LATCH));
+        assert!(set("1").layer.keeps(LayerForms::ONE_LATCH));
+        let windows = HostFacts::default();
+        let layered = HostFacts {
+            layered: true,
+            ..HostFacts::default()
+        };
+        let on = lower_switches(|_| None);
+        assert!(!windows.takes_layer(&on, LayerForms::ONE_LATCH));
+        assert!(layered.takes_layer(&on, LayerForms::ONE_LATCH));
+        assert!(!layered.takes_layer(&set("0"), LayerForms::ONE_LATCH));
     }
 
     /// More lane pairs are on unless `RAVANA_LANE_PAIRS_MORE` is `0`, apart

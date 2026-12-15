@@ -433,6 +433,9 @@ pub struct Module {
     /// Whether blocks that only jump on to a later block are left out as
     /// the module is written, as empty latches are.
     pub fold_edges: bool,
+    /// Whether empty latches are written as blocks of their own, where
+    /// they are left out otherwise.
+    pub keep_latches: bool,
 }
 
 impl Module {

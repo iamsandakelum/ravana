@@ -21,6 +21,7 @@ use crate::dxil::{
     Passes, Predicate, Signatures, Type, Usage, Value,
 };
 use crate::hash::FastSet;
+use crate::lower::options::LayerForms;
 
 /// The address space of the memory a thread group shares.
 const GROUP_SHARED: u32 = 3;
@@ -289,6 +290,9 @@ pub struct Program {
     /// coherent compute program under the compatibility layer takes them,
     /// the handles stored through so far; none where they are not.
     pub(crate) written: Option<FastSet<Value>>,
+    /// The compatibility layer's forms its body is given as it is
+    /// finished; none on Windows.
+    layer: LayerForms,
     /// The view heap's slot of a view of nothing, which indices past the
     /// heap read; 0 for none.
     null_slot: u32,
@@ -346,6 +350,7 @@ impl Program {
             heap_first_lane: false,
             coherent_views: false,
             written: None,
+            layer: LayerForms::NONE,
             null_slot,
             user_dwords: 0,
             user_data: None,
@@ -377,6 +382,14 @@ impl Program {
         self.coherent_views = coherent;
         self.module.fold_edges = edges;
         self.written = written.then(FastSet::default);
+        self
+    }
+
+    /// The same, its body given the compatibility layer's `forms` as it is
+    /// finished.
+    #[must_use]
+    pub const fn with_layer(mut self, forms: LayerForms) -> Self {
+        self.layer = forms;
         self
     }
 
@@ -1019,9 +1032,10 @@ impl Program {
             .map_or(0, |(&slot, _)| slot + 1)
     }
 
-    /// The finished program: the body tidied by `passes`, what it still
-    /// uses declared, and the module wrapped in the container the driver
-    /// takes, under its hash. The body's last blocks must have ended.
+    /// The finished program: the body tidied by `passes`, given the
+    /// compatibility layer's forms it was told, what it still uses
+    /// declared, and the module wrapped in the container the driver takes,
+    /// under its hash. The body's last blocks must have ended.
     pub fn finish(mut self, passes: Passes) -> Finished {
         let kind = self.kind();
         if kind == Kind::Pixel {
@@ -1039,6 +1053,10 @@ impl Program {
         self.module.tidy(passes);
         if passes.contains(Passes::GATES) && kind != Kind::Pixel {
             self.module.gate();
+        }
+        if self.layer.keeps(LayerForms::ONE_LATCH) {
+            self.module.one_latch();
+            self.module.keep_latches = true;
         }
         let resources = self.resource_lists(user_bytes);
         let usage = self.usage();

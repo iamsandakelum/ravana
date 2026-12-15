@@ -317,7 +317,7 @@ impl Module {
     }
 
     /// The instructions of `block` that lead it: its phis.
-    fn phis(&self, block: usize) -> &[u32] {
+    pub(super) fn phis(&self, block: usize) -> &[u32] {
         let instructions = &self.blocks[block].instructions;
         let count = instructions
             .iter()
