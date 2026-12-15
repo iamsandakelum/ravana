@@ -5,8 +5,6 @@
 //! stage's waves, which tiny programs measure once, on a thread of their
 //! own, as the device is made, unless `RAVANA_AMD_WAVE_PROBE=0`.
 
-pub(crate) mod waves;
-
 #[cfg(test)]
 mod tests;
 
@@ -14,6 +12,8 @@ use std::time::Instant;
 
 use ravana_core::switches::{Flag, Rule};
 use ravana_d3d::probe::{Chip, Driver, driver_of};
+use ravana_d3d::waves::{self, Makers};
+use ravana_programs::probes;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, IDXGIAdapter3};
 
@@ -22,6 +22,16 @@ use crate::adapter::wide;
 /// Whether an AMD card's waves are measured as its device is made: on
 /// unless `0`.
 static WAVE_PROBE: Flag = Flag::new("RAVANA_AMD_WAVE_PROBE", Rule::OnUnlessZero);
+
+/// Ravana's own writer of the wave probe's programs.
+pub(crate) const MAKERS: Makers = Makers {
+    compute: probes::compute,
+    vertex: probes::vertex,
+    pixel: probes::pixel,
+    mesh: probes::mesh,
+    quiet_pixel: probes::quiet_pixel,
+    space: probes::WORDS_SPACE,
+};
 
 /// What the log says of the card's chip: its generation and name, or that
 /// the table lacks it.
@@ -59,7 +69,7 @@ fn probe_waves(device: &ID3D12Device, lanes: (u32, u32), meshes: bool) {
         .name(String::from("ravana wave probe"))
         .spawn(move || {
             let started = Instant::now();
-            match waves::measure(&device, lanes, meshes) {
+            match waves::measure(&device, lanes, meshes, &MAKERS) {
                 Ok(seen) => {
                     tracing::info!(target: "d3d12", ms = started.elapsed().as_millis(), lanes = %waves::told(&seen), "the lanes the driver gives each stage's waves");
                 }

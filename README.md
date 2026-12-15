@@ -881,7 +881,7 @@ In `%LOCALAPPDATA%\Ravana\data\<title ID>\saves`. Each save is written in full a
 
 AMD Radeon RX 6000, 7000 and 9000 GPUs are supported and in testing. They are not tested on Ravana's own machine, so reports from testers decide what works. Ravana translates the shaders for AMD's 64-lane waves and works around known AMD driver faults. With the FSR files, `upscaling = "auto"` uses AMD FSR, and AMD Radeon Anti-Lag 2 is on by default.
 
-To test an AMD GPU, run `ravana doctor`, press <kbd>D</kbd> on the launch screen to get FSR, then play with the defaults. If the GPU is lost or the picture is wrong, send the newest log, the output of `ravana doctor`, the GPU model and the AMD Software version. Setting one `RAVANA_AMD_*` switch to `0` at a time, or `RAVANA_HOST_WAVE=32`, shows which change is at fault.
+To test an AMD GPU, run `ravana doctor`, press <kbd>D</kbd> on the launch screen to get FSR, then play with the defaults. On an AMD GPU the doctor also runs a few small shaders: it shows the wave sizes the driver picks and whether translated shaders read lanes and do float math as the console does. If the GPU is lost or the picture is wrong, send the newest log, the output of `ravana doctor`, the GPU model and the AMD Software version. Setting one `RAVANA_AMD_*` switch to `0` at a time, or `RAVANA_HOST_WAVE=32`, shows which change is at fault.
 
 Intel GPUs with the required Direct3D 12 features should work, but are not tested. `ravana doctor` warns on GPUs other than NVIDIA.
 

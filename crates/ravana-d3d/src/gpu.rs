@@ -8,7 +8,7 @@
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::ThreadId;
 
-use windows::Win32::Foundation::{CloseHandle, E_POINTER, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, E_POINTER, HANDLE, LUID, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
@@ -89,6 +89,16 @@ fn factory() -> D3dResult<IDXGIFactory6> {
     })
 }
 
+/// The locally unique id `luid`, numbered as [`crate::probe::Adapter::luid`]
+/// numbers it, its high part over its low part, as Windows takes it.
+fn luid_of(luid: u64) -> LUID {
+    let [low, high] = [luid, luid >> 32].map(|part| u32::try_from(part & 0xFFFF_FFFF).unwrap_or(0));
+    LUID {
+        LowPart: low,
+        HighPart: high.cast_signed(),
+    }
+}
+
 /// The completion event's handle, which any thread may wait on or close.
 #[derive(Debug)]
 struct Event(HANDLE);
@@ -153,6 +163,22 @@ impl Gpu {
         Self::on(&adapter)
     }
 
+    /// Creates a device on the card whose locally unique id is `luid`, as
+    /// [`crate::probe::Adapter::luid`] gives it, once no other thread's
+    /// device lives.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no card has that id or it makes no Direct3D 12
+    /// device.
+    pub fn on_card(luid: u64) -> D3dResult<Self> {
+        let _turn = Turn::take();
+        let adapter: IDXGIAdapter4 = check("EnumAdapterByLuid", unsafe {
+            factory()?.EnumAdapterByLuid(luid_of(luid))
+        })?;
+        Self::on(&adapter)
+    }
+
     /// Creates a device on `adapter`, with what runs work on it.
     ///
     /// # Errors
@@ -175,7 +201,7 @@ impl Gpu {
     /// # Errors
     ///
     /// Returns an error when the device refuses the queue or its parts.
-    pub fn with_device(device: ID3D12Device) -> D3dResult<Self> {
+    pub(crate) fn with_device(device: ID3D12Device) -> D3dResult<Self> {
         let turn = Turn::take();
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -300,7 +326,10 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use super::Gpu;
+    use windows::Win32::Foundation::LUID;
+
+    use super::{Gpu, luid_of};
+    use crate::probe::adapters;
 
     /// Compiles only for a type threads may share.
     fn shared<T: Send + Sync>() {}
@@ -309,6 +338,31 @@ mod tests {
     #[test]
     fn threads_share_a_device() {
         shared::<Gpu>();
+    }
+
+    /// A locally unique id numbered as the probe numbers it goes back to
+    /// its low and high parts, a high part with its top bit set negative.
+    #[test]
+    fn ids_go_back_to_their_parts() {
+        let parts = |luid: LUID| (luid.LowPart, luid.HighPart);
+        assert_eq!(parts(luid_of((7 << 32) | 9)), (9, 7));
+        assert_eq!(parts(luid_of(0xFFFF_FFFF_0000_0001)), (1, -1));
+    }
+
+    /// A device is made on each hardware card that makes one by its locally
+    /// unique id, on a card of that card's maker, and none on an id no card
+    /// has.
+    #[test]
+    fn devices_are_made_on_a_card_by_its_id() {
+        for card in adapters()
+            .unwrap()
+            .iter()
+            .filter(|card| !card.software && card.capabilities.is_some())
+        {
+            let gpu = Gpu::on_card(card.luid).unwrap();
+            assert_eq!(gpu.vendor().unwrap(), card.vendor, "{}", card.name);
+        }
+        assert!(Gpu::on_card(u64::MAX).is_err());
     }
 
     /// Devices made on several threads at once take turns: no two threads'

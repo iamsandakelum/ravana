@@ -22,6 +22,7 @@ use ravana_sys::scheduling::{Scheduling, Standing, Switch};
 use ravana_title::{dump, identity};
 use sha2::{Digest, Sha256};
 
+use crate::radeon::{self, Tested};
 use crate::report::Report;
 use crate::words;
 
@@ -122,6 +123,9 @@ struct Facts {
     /// The pipelines AMD's own driver, as it is now, failed to compile in
     /// two runs, which runs leave out.
     struck: usize,
+    /// What the self-test found of the card the game runs on, an AMD
+    /// card; none on another card or with the self-test off.
+    amd_test: Option<Tested>,
 }
 
 /// What the checks found of the game.
@@ -196,6 +200,12 @@ fn probe(config: &Config) -> Facts {
             || Scheduling::Switch(Switch::read()),
             |(card, _)| Scheduling::read(card.luid),
         );
+    let amd_test = cards
+        .as_deref()
+        .ok()
+        .and_then(|cards| preferred(cards, game_card))
+        .filter(|(card, _)| card.vendor == Vendor::Amd)
+        .and_then(|(card, _)| radeon::run(card.luid));
     Facts {
         console: config.console.name().to_owned(),
         windows: os::version(),
@@ -227,6 +237,7 @@ fn probe(config: &Config) -> Facts {
         layer: ravana_sys::layer::facts(),
         stubs: own_stubs(),
         struck: struck(config),
+        amd_test,
     }
 }
 
@@ -349,8 +360,8 @@ fn tables(path: &Path) -> Tables {
     }
 }
 
-/// The report `facts` make: the system, the graphics, the displays, the
-/// game and Ravana's home, a block each.
+/// The report `facts` make: the system, the graphics, the self-test of an
+/// AMD card, the displays, the game and Ravana's home, a block each.
 fn report(facts: &Facts) -> Report {
     let mut report = Report::default();
     let mut system = match &facts.layer {
@@ -385,6 +396,7 @@ fn report(facts: &Facts) -> Report {
     let mut graphics = graphics_rows(&facts.cards, facts.game_card, scheduling);
     graphics.extend(struck_row(facts.struck));
     report.block(graphics);
+    report.block(facts.amd_test.as_ref().map_or_else(Vec::new, radeon::rows));
     report.block(display_rows(&facts.cards, facts.game_card, &facts.monitors));
     report.block(game_rows(&facts.game));
     report.block(vec![
@@ -1339,6 +1351,7 @@ pub(crate) mod tests {
     use ravana_core::panel::{Mark, PLAIN, Tone, stray_glyphs};
     use ravana_core::sheet::{Row, Sheet};
     use ravana_d3d::probe::{Adapter, Capabilities, DriverVersion, Output, Vendor};
+    use ravana_programs::probes::Check;
     use ravana_sys::cpu::{CoreLayout, Extension};
     use ravana_sys::memory::{MemoryStatus, Pagefile};
     use ravana_sys::os::OsVersion;
@@ -1346,6 +1359,7 @@ pub(crate) mod tests {
     use ravana_sys::scheduling::{Scheduling, Standing, Switch};
 
     use super::{Build, Facts, Game, LayerFacts, Tables, context, memory_rows, report};
+    use crate::radeon::{Outcome, Tested};
 
     /// Bytes in a gibibyte.
     const GIB: f64 = 1_073_741_824.0;
@@ -1585,6 +1599,7 @@ pub(crate) mod tests {
             layer: None,
             stubs: Vec::new(),
             struck: 0,
+            amd_test: None,
         }
     }
 
@@ -1962,6 +1977,40 @@ pub(crate) mod tests {
             ),
             "{old}"
         );
+    }
+
+    /// An AMD card's self-test makes a block of its own after the graphics
+    /// and before the displays, its rows counted among the checks; with no
+    /// self-test, as on another card, there is none.
+    #[test]
+    fn tells_the_self_test_of_an_amd_card() {
+        let mut facts = fixture();
+        let plain = lines(&facts);
+        assert!(plain.iter().all(|line| !line.contains("wave sizes")));
+        facts.amd_test = Some(Tested {
+            waves: Err(String::from("no device")),
+            checks: vec![(Check::Floats, Outcome::Held)],
+        });
+        let (mark, sizes) = row(&facts, "wave sizes").unwrap();
+        assert_eq!(mark, Mark::Warning);
+        assert_eq!(sizes, "not measured: no device");
+        let (mark, floats) = row(&facts, "floats").unwrap();
+        assert_eq!(mark, Mark::Done);
+        assert_eq!(
+            floats,
+            "zeros' order, fractions and medians as the console's"
+        );
+        let tested = lines(&facts);
+        let at = |name: &str| {
+            tested
+                .iter()
+                .position(|line| line.chars().skip(2).collect::<String>().starts_with(name))
+                .unwrap()
+        };
+        assert!(at("scheduling") < at("wave sizes"));
+        assert!(at("floats") < at("display 1"));
+        let sheet = report(&facts).sheet("");
+        assert_eq!(sheet.worst(), Mark::Warning);
     }
 
     /// Hardware-accelerated GPU scheduling reads on, as the README's PC's
