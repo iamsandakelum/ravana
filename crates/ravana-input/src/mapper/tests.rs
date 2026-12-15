@@ -794,7 +794,12 @@ fn starting_to_aim_lets_no_held_key_go() {
 /// situation Ravana cannot read comes in and goes again.
 #[test]
 fn the_on_foot_family_lets_no_held_key_go() {
-    for layer in [Layer::Melee, Layer::Swimming, Layer::Parachute, Layer::Unknown] {
+    for layer in [
+        Layer::Melee,
+        Layer::Swimming,
+        Layer::Parachute,
+        Layer::Unknown,
+    ] {
         for name in ["LAlt", "G"] {
             let mut run = Run::new(ON_FOOT);
             run.step(&[Event::Down(key(name))]);
