@@ -320,6 +320,11 @@ pub struct Mapper {
     /// Whether a script reads both triggers at once, as a drill does: keys
     /// holding a trigger then raise it gradually and lower it once let go.
     drill: bool,
+    /// A change of the drill the host asked for while a key held a
+    /// trigger, taken once none does.
+    drill_asked: Option<bool>,
+    /// The triggers keys held at the last step, in [`SQUEEZED`]'s order.
+    triggers_held: [bool; 2],
     /// How far each trigger is raised in a drill, of 1, in [`SQUEEZED`]'s
     /// order.
     drilled: [f32; 2],
@@ -413,6 +418,8 @@ impl Default for Mapper {
             squeezes: [None; 2],
             stepped: None,
             drill: false,
+            drill_asked: None,
+            triggers_held: [false; 2],
             drilled: [0.0; 2],
             held_over: [false; 2],
             pulses: Pulses::default(),
@@ -915,9 +922,18 @@ impl Mapper {
 
     /// Keeps the triggers the keys hold, of `held`, from the pad in a drill,
     /// where they rise and fall by a step of `step` instead, and while a
-    /// trigger held as a drill ended stays held.
+    /// trigger held as a drill ended stays held. The drill asked for is
+    /// taken once no key holds a trigger, both triggers from rest.
     fn drill_triggers(&mut self, held: &mut [bool; CONTROLS], step: Micros) {
         let pulled = SQUEEZED.map(|trigger| held[trigger.index()]);
+        self.triggers_held = pulled;
+        if let Some(wanted) = self.drill_asked.filter(|_| !pulled.contains(&true)) {
+            self.drill_asked = None;
+            if wanted != self.drill {
+                self.drill = wanted;
+                self.drilled = [0.0; 2];
+            }
+        }
         if self.drill {
             self.held_over = pulled;
         } else {
@@ -986,13 +1002,24 @@ impl Mapper {
     }
 
     /// Has keys holding a trigger raise it gradually, and lower it once let
-    /// go, while `on`, as a drill whose script reads both triggers asks; a
-    /// change starts both triggers from rest, and a trigger a key holds as
-    /// the drill ends stays from the game until that key lets go.
-    pub(crate) fn drill(&mut self, on: bool) {
-        if on != self.drill {
-            self.drill = on;
+    /// go, while a script reads both triggers, `script`, as a drill does,
+    /// where the situation `fits` one: on foot, no menu. A change of the
+    /// script's reading waits while a key holds a trigger, as the game's
+    /// pulls that ask both triggers held read them now and then, so a
+    /// trigger held through it stays as it was; the situation's end of a
+    /// drill is at once, and a trigger a key holds then stays from the
+    /// game until that key lets go. A change starts both triggers from
+    /// rest.
+    pub(crate) fn drill(&mut self, script: bool, fits: bool) {
+        let wanted = script && fits;
+        if wanted == self.drill {
+            self.drill_asked = None;
+        } else if !fits || !self.triggers_held.contains(&true) {
+            self.drill = wanted;
             self.drilled = [0.0; 2];
+            self.drill_asked = None;
+        } else {
+            self.drill_asked = Some(wanted);
         }
     }
 

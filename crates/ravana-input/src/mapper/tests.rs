@@ -230,12 +230,16 @@ fn squeezes_pull_the_triggers_partway() {
 /// While a script reads both triggers, as a drill does, the left button
 /// raises the right trigger gradually, about 0.8 of its travel a second,
 /// and it falls at 0.6 once let go, where it otherwise pulls it fully at
-/// once; O still holds it exactly halfway. A trigger held as the drill
-/// ends stays from the game until its key lets go, then pulls fully again.
+/// once; O still holds it exactly halfway. The script's reading stopping
+/// while the button holds the trigger, as the game's pulls that ask both
+/// triggers held do now and then, leaves it rising and held, and once let
+/// go the next press pulls it fully at once. A menu or a seat ends the
+/// drill at once, and a trigger held then stays from the game until its
+/// key lets go.
 #[test]
 fn a_drill_ramps_the_triggers() {
     let mut run = Run::new(ON_FOOT);
-    run.mapper.drill(true);
+    run.mapper.drill(true, true);
     run.step(&[Event::Down(key("Mouse1"))]);
     run.wait(500_000);
     let raised = run.last.right_trigger;
@@ -253,7 +257,34 @@ fn a_drill_ramps_the_triggers() {
     );
     run.step(&[Event::Up(key("O")), Event::Down(key("Mouse1"))]);
     run.wait(100_000);
-    run.mapper.drill(false);
+    let before = run.last.right_trigger;
+    run.mapper.drill(false, true);
+    run.wait(200_000);
+    assert!(
+        run.last.right_trigger > before,
+        "held through the script's change: {} after {before}",
+        run.last.right_trigger
+    );
+    run.wait(1_500_000);
+    assert!(
+        is(run.last.right_trigger, 1.0),
+        "{}",
+        run.last.right_trigger
+    );
+    run.step(&[Event::Up(key("Mouse1"))]);
+    run.step(&[Event::Down(key("Mouse1"))]);
+    run.wait(100_000);
+    assert!(
+        is(run.last.right_trigger, 1.0),
+        "{}",
+        run.last.right_trigger
+    );
+    run.step(&[Event::Up(key("Mouse1"))]);
+    run.mapper.drill(true, true);
+    run.wait(100_000);
+    run.step(&[Event::Down(key("Mouse1"))]);
+    run.wait(200_000);
+    run.mapper.drill(true, false);
     run.wait(200_000);
     assert!(
         is(run.last.right_trigger, 0.0),
@@ -268,6 +299,27 @@ fn a_drill_ramps_the_triggers() {
         "{}",
         run.last.right_trigger
     );
+}
+
+/// The game's pull asks both triggers held and reads them now and then:
+/// with the mouse buttons held through its reading starting and stopping,
+/// both triggers stay held, never let go between.
+#[test]
+fn a_pull_read_now_and_then_keeps_both_triggers_held() {
+    let mut run = Run::new(ON_FOOT);
+    run.mapper.drill(true, true);
+    run.step(&[Event::Down(key("Mouse1")), Event::Down(key("Mouse2"))]);
+    run.wait(1_500_000);
+    let mut lowest = [1.0_f32; 2];
+    for reading in [false, true, false, true, false] {
+        run.mapper.drill(reading, true);
+        for _ in 0..10 {
+            run.wait(100_000);
+            lowest[0] = lowest[0].min(run.last.left_trigger);
+            lowest[1] = lowest[1].min(run.last.right_trigger);
+        }
+    }
+    assert!(lowest.iter().all(|&level| is(level, 1.0)), "{lowest:?}");
 }
 
 /// With empty hands the left button holds the melee button too, for as

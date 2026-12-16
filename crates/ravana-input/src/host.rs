@@ -496,7 +496,7 @@ impl Input {
             Stack::Base(Layer::OnFoot | Layer::Aiming, None)
         );
         self.mapper
-            .drill(self.drill.1 && on_foot && !context.soft_menu);
+            .drill(self.drill.1, on_foot && !context.soft_menu);
         self.mapper.sprint_taps(sprint_taps());
         self.mapper.smooth_steering(smooth_steering());
     }
