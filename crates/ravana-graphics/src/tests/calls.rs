@@ -44,7 +44,8 @@
 //! view of the next 256 bytes of a 64 MiB ring, which comes round after 32
 //! frames, and each frame ends as a present ends one, the views no list
 //! asked for in eight frames then ended: about 70,000 stand, as in the busy
-//! streets.
+//! streets. With `RAVANA_BENCH_SAMPLES=1` the whole-frames bench samples
+//! the list threads' stacks (`super::sampler`).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1106,12 +1107,14 @@ fn whole_frame(
     let work = crowd.work.load(Ordering::Relaxed);
     probes.window.store(window, Ordering::Relaxed);
     let began = Instant::now();
+    super::sampler::APPLYING.store(window != 0, Ordering::Relaxed);
     hold.release();
     for writer in writers {
         for &(_, list) in &writer.lists {
             unsafe { crate::list::thin::settle(std::ptr::with_exposed_provenance_mut(list)) };
         }
     }
+    super::sampler::APPLYING.store(false, Ordering::Relaxed);
     let wall = began.elapsed();
     probes.window.store(0, Ordering::Relaxed);
     let quiet = crowd.work.load(Ordering::Relaxed);
@@ -1255,6 +1258,16 @@ fn tell_frames(spent: &[FrameSpent], load: Load, late: &mut [u64]) {
     );
 }
 
+/// The blocks the threads applying list calls took so far, all of them.
+fn blocks_taken() -> u64 {
+    let total = Arc::new(AtomicU64::new(0));
+    let summed = Arc::clone(&total);
+    crate::list::thin::on_every_thread(move || {
+        summed.fetch_add(super::allocator::taken(), Ordering::Relaxed);
+    });
+    total.load(Ordering::Relaxed)
+}
+
 /// Tells what the staged views did a frame in the block of whole frames
 /// just run with `load`: made, of them at the game's calls, found, of them
 /// made at its calls, the game's calls whose view stood already, its
@@ -1282,6 +1295,22 @@ fn tell_staged(load: Load) {
     );
 }
 
+/// Tells the blocks of memory the threads applying list calls took a draw
+/// in the block of whole frames just run with `load`, `taken` in all.
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a bench's counts are far below 2^52"
+)]
+fn tell_blocks(load: Load, taken: u64) {
+    let draws = (FRAMES_EACH * FRAME_WRITERS * FRAME_DRAWS) as f64;
+    println!(
+        "blocks taken, whole frames, {}: {:.2} a draw by the threads applying list calls",
+        load.told(),
+        taken as f64 / draws
+    );
+}
+
 /// Runs whole frames of `calls`, [`FRAMES_WARMING`] first, then idle and
 /// with the fast cores crowded in turn, [`FRAME_BLOCKS`] times, the probes
 /// waking beside, and tells each kind; lets the lists, the writers' heaps
@@ -1296,6 +1325,7 @@ fn bench_frames(calls: Calls<'_>) {
         return;
     };
     let ways = Ways::GAME;
+    crate::output::tally::GAME_BATCHES.store(true, Ordering::Relaxed);
     crate::list::thin::on_every_thread(move || ways.take());
     let writers: Vec<Writer> = (0..FRAME_WRITERS)
         .map(|part| Writer {
@@ -1332,12 +1362,15 @@ fn bench_frames(calls: Calls<'_>) {
         }
         let _ = crate::draw::run::told_run_parts();
         let _ = crate::descriptor::staged::take_told();
+        let sampler = super::sampler::Sampler::started();
         let mut first = FRAMES_WARMING;
         for _ in 0..FRAME_BLOCKS {
             for (&load, told) in loads.iter().zip(spent.iter_mut()) {
+                let taken = blocks_taken();
                 let block = frame_block(calls, &writers, (first, load), (&probes, &sets));
                 told.extend(block.into_iter().skip(FRAMES_SETTLING));
                 tell_staged(load);
+                tell_blocks(load, blocks_taken().saturating_sub(taken));
                 if crate::list::thin::costs_on() {
                     println!(
                         "parts, whole frames, {}: {}",
@@ -1352,12 +1385,16 @@ fn bench_frames(calls: Calls<'_>) {
         for thread in probing {
             thread.join().unwrap();
         }
+        if let Some(sampler) = sampler {
+            sampler.tell();
+        }
     });
     for ((&load, told), late) in loads.iter().zip(&spent).zip(&probes.late) {
         let mut late = late.lock().unwrap_or_else(PoisonError::into_inner);
         tell_frames(told, load, &mut late);
     }
     crate::list::thin::on_every_thread(|| Ways::NONE.take());
+    crate::output::tally::GAME_BATCHES.store(false, Ordering::Relaxed);
     let place = std::ptr::with_exposed_provenance_mut::<c_void>;
     for &(allocator, list) in writers.iter().flat_map(|writer| &writer.lists) {
         let (allocator, list) = (place(allocator), place(list));

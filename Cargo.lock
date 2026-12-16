@@ -498,6 +498,7 @@ version = "0.8.0-beta4"
 dependencies = [
  "blake3",
  "memchr",
+ "mimalloc",
  "ravana-core",
  "ravana-d3d",
  "ravana-formats",

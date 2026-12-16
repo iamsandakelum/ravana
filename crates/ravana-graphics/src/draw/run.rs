@@ -2203,7 +2203,7 @@ thread_local! {
 /// A call's parts timed as it runs, with `RAVANA_THIN_COSTS=1`: its kind,
 /// when the part being timed began, its laps and whether it was run;
 /// handed to the thread's held laps when it goes, which reach the totals
-/// every [`crate::output::tally::BATCH`]th call of the thread's; nothing
+/// every [`crate::output::tally::batch`]th call of the thread's; nothing
 /// timed without the switch.
 struct Timed {
     /// Its place among the kinds.
@@ -2255,7 +2255,7 @@ impl Timed {
 impl Drop for Timed {
     /// Hands the call's laps, and the call when it was run, to the
     /// thread's held ones, adding those to the totals at every
-    /// [`crate::output::tally::BATCH`]th call.
+    /// [`crate::output::tally::batch`]th call.
     fn drop(&mut self) {
         if self.at.is_none() {
             return;
@@ -2270,7 +2270,7 @@ impl Drop for Timed {
                 }
             }
             calls += 1;
-            if calls >= crate::output::tally::BATCH {
+            if calls >= crate::output::tally::batch() {
                 for (totals, kept) in PART_SPENT.iter().zip(&mut held) {
                     for (total, value) in totals.iter().zip(kept.iter_mut()) {
                         if *value != 0 {

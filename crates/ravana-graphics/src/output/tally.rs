@@ -1,22 +1,38 @@
 //! Counts kept on each thread and added to shared totals in batches, so
 //! the list threads counting at once do not meet on one count's line of
 //! memory at every call: a thread adds what it holds to the totals at
-//! every [`BATCH`]th count of its own, so a total read meanwhile lacks at
+//! every [`batch`]th count of its own, so a total read meanwhile lacks at
 //! most that many of each thread's, which shows up at a later reading.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::LocalKey;
 
-/// The counts a thread holds before adding them to the totals; one in
-/// tests, whose figures are read at once.
-pub const BATCH: u32 = if cfg!(test) { 1 } else { 64 };
+/// The counts a thread holds before adding them to the totals.
+pub const BATCH: u32 = 64;
+
+/// Whether tests hold counts as the game does, [`BATCH`] at a time, for
+/// benches that time the threads counting: else one at a time, so a test
+/// reads its figures at once.
+#[cfg(test)]
+pub(crate) static GAME_BATCHES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The counts a thread holds before adding them to the totals: [`BATCH`];
+/// in tests one, unless a bench asked for the game's ([`GAME_BATCHES`]).
+pub fn batch() -> u32 {
+    #[cfg(test)]
+    if !GAME_BATCHES.load(Ordering::Relaxed) {
+        return 1;
+    }
+    BATCH
+}
 
 /// A thread's held counts of `N` kinds, and how many it holds.
 pub type Held<const N: usize> = Cell<([u64; N], u32)>;
 
 /// Counts one of kind `which` in this thread's `held`, adding everything
-/// held to `totals` at every [`BATCH`]th.
+/// held to `totals` at every [`batch`]th.
 pub fn add<const N: usize>(
     held: &'static LocalKey<Held<N>>,
     totals: &[AtomicU64; N],
@@ -27,7 +43,7 @@ pub fn add<const N: usize>(
 
 /// Counts `amount` of kind `which` in this thread's `held`, as one count
 /// toward the batch, adding everything held to `totals` at every
-/// [`BATCH`]th.
+/// [`batch`]th.
 pub fn add_many<const N: usize>(
     held: &'static LocalKey<Held<N>>,
     totals: &[AtomicU64; N],
@@ -40,7 +56,7 @@ pub fn add_many<const N: usize>(
             *count += amount;
         }
         since += 1;
-        if since >= BATCH {
+        if since >= batch() {
             for (total, count) in totals.iter().zip(&mut counts) {
                 if *count != 0 {
                     total.fetch_add(*count, Ordering::Relaxed);
