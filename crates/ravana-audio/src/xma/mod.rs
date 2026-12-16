@@ -26,13 +26,20 @@
 //! packets. With `RAVANA_XMA_FIELDS` a field is written by compare and
 //! exchange, so a write the game makes to the word between Ravana's read
 //! and write, an input refilled and marked valid among them, is kept.
+//!
+//! With `RAVANA_XMA_PENDING` the game's enable or disable of a voice never
+//! waits for the decoding pass: it is left with the voice's slot and
+//! carried out at once while no other thread holds the slot, else by the
+//! pass before it lets the slot go, the pass ending the voice's filling as
+//! soon as one is left. Without, the game's thread waits for the slot while
+//! the pass decodes frames into the voice's ring.
 
 mod decoder;
 mod stream;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock, TryLockError};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
@@ -99,6 +106,10 @@ static NEXT_CARRY: AtomicU32 = AtomicU32::new(1);
 /// `RAVANA_XMA_FIELDS`, on unless 0.
 static FIELDS: Flag = Flag::new("RAVANA_XMA_FIELDS", Rule::OnUnlessZero);
 
+/// `RAVANA_XMA_PENDING`, on unless 0: the game's enable and disable of a
+/// voice are left with its slot, never waiting for the decoding pass.
+static PENDING: Flag = Flag::new("RAVANA_XMA_PENDING", Rule::OnUnlessZero);
+
 /// A voice's context words in audio memory, 64-byte aligned.
 #[derive(Debug, Clone, Copy)]
 struct Context(*mut u32);
@@ -156,13 +167,42 @@ struct Voice {
     ended: bool,
 }
 
+/// A context's voice behind its own lock, and the enable or disable the
+/// game left with it.
+#[derive(Debug)]
+struct Slot {
+    /// The voice, while it is enabled.
+    voice: Mutex<Option<Voice>>,
+    /// [`ENABLE`] or [`DISABLE`], left and not carried out yet; 0 for none.
+    pending: AtomicU32,
+}
+
+impl Slot {
+    /// A slot with no voice and nothing left.
+    const fn new() -> Self {
+        Self {
+            voice: Mutex::new(None),
+            pending: AtomicU32::new(0),
+        }
+    }
+
+    /// The voice, locked, when no other thread holds it.
+    fn try_voice(&self) -> Option<MutexGuard<'_, Option<Voice>>> {
+        match self.voice.try_lock() {
+            Ok(voice) => Some(voice),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+}
+
 /// The XMA array and its voices.
 #[derive(Debug)]
 struct Voices {
     /// The array's host address.
     array: usize,
-    /// Each context's voice, while it is enabled, each behind its own lock.
-    slots: Vec<Mutex<Option<Voice>>>,
+    /// Each context's slot.
+    slots: Vec<Slot>,
 }
 
 /// The XMA array, set when the context arrays are made.
@@ -183,7 +223,7 @@ fn lock(slot: &Mutex<Option<Voice>>) -> MutexGuard<'_, Option<Voice>> {
 pub(crate) fn attach(array: usize, count: u32) {
     let mut voices = VOICES.write().unwrap_or_else(PoisonError::into_inner);
     voices.array = array;
-    voices.slots = (0..count).map(|_| Mutex::new(None)).collect();
+    voices.slots = (0..count).map(|_| Slot::new()).collect();
 }
 
 /// Lets go of the XMA array.
@@ -204,32 +244,45 @@ impl Voices {
         })
     }
 
-    /// Starts voice `index` from its context.
+    /// Starts voice `index` from its context, as `RAVANA_XMA_PENDING` has
+    /// it.
     fn enable(&self, index: u32) {
+        self.enable_as(index, PENDING.on());
+    }
+
+    /// Starts voice `index` from its context: with `pending` left with its
+    /// slot ([`leave`]), else once the slot is free.
+    fn enable_as(&self, index: u32, pending: bool) {
         let (Some(context), Some(slot)) = (self.context(index), self.slots.get(index as usize))
         else {
             return;
         };
         context.set_field(2, 26, 6, 0);
         stats::voice_started();
-        let decoder = carried(context);
-        if decoder.is_some() {
-            tracing::debug!(target: "audio", index, "an XMA voice goes on from its overlap buffer");
+        if pending {
+            leave(index, context, slot, ENABLE);
+        } else {
+            *stats::lock(&slot.voice) = Some(start(index, context));
         }
-        *stats::lock(slot) = Some(Voice {
-            decoder,
-            damaged: 0,
-            pcm: VecDeque::new(),
-            skip: context.field(1, 24, 3) as usize * SUBFRAME_SAMPLES,
-            ended: false,
-        });
         wake();
     }
 
-    /// Stops voice `index`.
+    /// Stops voice `index`, as `RAVANA_XMA_PENDING` has it.
     fn disable(&self, index: u32) {
-        if let Some(slot) = self.slots.get(index as usize) {
-            *stats::lock(slot) = None;
+        self.disable_as(index, PENDING.on());
+    }
+
+    /// Stops voice `index`: with `pending` left with its slot
+    /// ([`leave`]), else once the slot is free.
+    fn disable_as(&self, index: u32, pending: bool) {
+        let (Some(context), Some(slot)) = (self.context(index), self.slots.get(index as usize))
+        else {
+            return;
+        };
+        if pending {
+            leave(index, context, slot, DISABLE);
+        } else {
+            *stats::lock(&slot.voice) = None;
         }
     }
 
@@ -240,7 +293,7 @@ impl Voices {
         else {
             return;
         };
-        let guard = stats::lock(slot);
+        let guard = stats::lock(&slot.voice);
         let size = context.field(0, 22, 5).max(1);
         let read = context.field(9, 0, 5) % size;
         let write = context.field(0, 27, 5) % size;
@@ -257,16 +310,58 @@ impl Voices {
         wake();
     }
 
-    /// Fills every enabled voice's ring as far as there is room.
+    /// Fills every enabled voice's ring as far as there is room, carrying
+    /// out the enable or disable left with its slot before and after.
     fn pump(&self) {
         for (index, slot) in (0_u32..).zip(&self.slots) {
             let Some(context) = self.context(index) else {
                 continue;
             };
-            if let Some(voice) = lock(slot).as_mut() {
-                fill(context, voice);
+            let mut voice = lock(&slot.voice);
+            settle(index, context, slot, &mut voice);
+            if let Some(playing) = voice.as_mut() {
+                fill(context, playing, &slot.pending);
             }
+            settle(index, context, slot, &mut voice);
         }
+    }
+}
+
+/// Leaves `command`, [`ENABLE`] or [`DISABLE`], with voice `index`'s
+/// `slot`, of `context`, and carries it out at once when no other thread
+/// holds the slot; else the decoding pass holding it carries it out before
+/// it lets the slot go, counted.
+fn leave(index: u32, context: Context, slot: &Slot, command: u32) {
+    slot.pending.store(command, Ordering::Release);
+    match slot.try_voice() {
+        Some(mut voice) => settle(index, context, slot, &mut voice),
+        None => stats::left_for_pass(),
+    }
+}
+
+/// Carries out the enable or disable left with voice `index`'s `slot` on
+/// its `voice`, held: a voice started from `context`, or none.
+fn settle(index: u32, context: Context, slot: &Slot, voice: &mut Option<Voice>) {
+    match slot.pending.swap(0, Ordering::AcqRel) {
+        ENABLE => *voice = Some(start(index, context)),
+        DISABLE => *voice = None,
+        _ => {}
+    }
+}
+
+/// Voice `index` started from `context`, going on from what a voice before
+/// kept for its overlap buffer.
+fn start(index: u32, context: Context) -> Voice {
+    let decoder = carried(context);
+    if decoder.is_some() {
+        tracing::debug!(target: "audio", index, "an XMA voice goes on from its overlap buffer");
+    }
+    Voice {
+        decoder,
+        damaged: 0,
+        pcm: VecDeque::new(),
+        skip: context.field(1, 24, 3) as usize * SUBFRAME_SAMPLES,
+        ended: false,
     }
 }
 
@@ -309,7 +404,7 @@ pub(crate) fn enabled() -> usize {
     voices
         .slots
         .iter()
-        .filter(|slot| !matches!(slot.try_lock(), Ok(voice) if voice.is_none()))
+        .filter(|slot| !matches!(slot.voice.try_lock(), Ok(voice) if voice.is_none()))
         .count()
 }
 
@@ -356,13 +451,14 @@ fn wake() {
         .unpark();
 }
 
-/// Writes whole blocks of `voice` into its ring while there is room.
-fn fill(context: Context, voice: &mut Voice) {
+/// Writes whole blocks of `voice` into its ring while there is room and
+/// no enable or disable is left with its slot, `pending`.
+fn fill(context: Context, voice: &mut Voice, pending: &AtomicU32) {
     let size = context.field(0, 22, 5);
     if size == 0 {
         return;
     }
-    while context.field(1, 31, 1) == 1 {
+    while context.field(1, 31, 1) == 1 && pending.load(Ordering::Acquire) == 0 {
         for _ in 0..8 {
             if voice.pcm.len() >= BLOCK_SAMPLES || !decode(context, voice) {
                 break;
@@ -526,8 +622,10 @@ fn carried(context: Context) -> Option<Box<Decoder>> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
 
-    use super::{unread, update};
+    use super::{Slot, Voices, settle, unread, update};
 
     /// The write block's bits in word 0.
     const WRITE_BLOCK: u32 = 0x1F << 27;
@@ -562,6 +660,70 @@ mod tests {
             assert_eq!(now & (1 << 20) != 0, exchange);
             assert_eq!(met, exchange);
         }
+    }
+
+    /// Voices of two contexts laid out in `words`.
+    fn voices(words: &mut [u32; 32]) -> Voices {
+        Voices {
+            array: words.as_mut_ptr().expose_provenance(),
+            slots: vec![Slot::new(), Slot::new()],
+        }
+    }
+
+    /// While the decoding pass holds a voice's slot, the game's enable and
+    /// disable return at once, left for the pass, which carries them out
+    /// before it lets the slot go; with the slot free they are carried out
+    /// at once.
+    #[test]
+    fn enables_wait_for_no_pass() {
+        let mut words = [0_u32; 32];
+        let voices = voices(&mut words);
+        let (context, slot) = (voices.context(0).unwrap(), &voices.slots[0]);
+        std::thread::scope(|scope| {
+            let mut pass = slot.voice.lock().unwrap();
+            for (enable, started) in [(true, true), (false, false)] {
+                let (told, heard) = channel();
+                let game = &voices;
+                scope.spawn(move || {
+                    if enable {
+                        game.enable_as(0, true);
+                    } else {
+                        game.disable_as(0, true);
+                    }
+                    told.send(()).unwrap();
+                });
+                heard.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(pass.is_some(), !started);
+                settle(0, context, slot, &mut pass);
+                assert_eq!(pass.is_some(), started);
+            }
+        });
+        voices.enable_as(0, true);
+        assert!(slot.voice.lock().unwrap().is_some());
+        voices.disable_as(0, true);
+        assert!(slot.voice.lock().unwrap().is_none());
+    }
+
+    /// Without leaving them with the slot, the game's enable waits for the
+    /// decoding pass to let the slot go.
+    #[test]
+    fn enables_wait_for_the_pass_without_leaving() {
+        let mut words = [0_u32; 32];
+        let voices = voices(&mut words);
+        let slot = &voices.slots[1];
+        std::thread::scope(|scope| {
+            let pass = slot.voice.lock().unwrap();
+            let (told, heard) = channel();
+            let game = &voices;
+            scope.spawn(move || {
+                game.enable_as(1, false);
+                told.send(()).unwrap();
+            });
+            assert!(heard.recv_timeout(Duration::from_millis(100)).is_err());
+            drop(pass);
+            heard.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        assert!(slot.voice.lock().unwrap().is_some());
     }
 
     /// A thread flipping input 1's valid bit 100,000 times while another
