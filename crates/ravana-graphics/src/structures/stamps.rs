@@ -13,7 +13,10 @@
 //! Past the stamps the buffer holds each slot's mark: the frame an
 //! instance pass last found the bottom level of that slot in its table, a
 //! top level naming it, which the slot takes as it is taken, so a
-//! structure just made counts as named (`evict`).
+//! structure just made counts as named (`evict`). With
+//! `RAVANA_RT_AT_CALL` on no stamp is written or read and no slot is
+//! marked: the book names a bottom level only once the list building it is
+//! sent, and the card runs it before the lists sent after.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -208,8 +211,12 @@ pub(super) fn read(place: u32) -> u32 {
 /// Records on `list` of `host` the writes of `written`, each slot's new
 /// stamp, after what was recorded before them once the card waits for
 /// every unordered access; the pairs read from upload memory `list` holds.
-/// Nothing without the pass or upload memory.
+/// Nothing without the pass or upload memory, or with `RAVANA_RT_AT_CALL`
+/// on, where no instance pass reads a stamp.
 pub(super) fn record(host: &Host, list: &mut HostList, written: &[(u32, u32)]) {
+    if super::at_call() {
+        return;
+    }
     #[cfg(test)]
     for &pair in written {
         super::ledger::note(list.number(), true, pair);

@@ -10,8 +10,12 @@
 //! levels built again in the range a dispatch bound before, what a
 //! dispatch's range holds as its top level moves on, a ray traced through
 //! the submission line, and held builds built from their inputs as they
-//! were at their call; each card test ends with the debug layer, when it
-//! is on, having said nothing.
+//! were at their call; with structure work at its call, a structure traced
+//! by the next dispatch on its list, an update in place at its
+//! destination, runs cut by an update's destination, the least memory for
+//! bottom levels on a small card, and the bottom levels put on lists not
+//! sent counted; each card test ends with the debug layer, when it is on,
+//! having said nothing.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -3587,5 +3591,340 @@ fn a_list_counts_its_structure_work_on_the_card() {
     assert_eq!(list.structure_work(), (60_000_000, true));
     ran(host, list);
     assert_eq!(HostList::fresh(host).unwrap().structure_work(), (0, false));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// The program of [`TRACE`] on `host`, its root signature and its
+/// pipeline; none without the PC's shader compiler.
+fn tracer(host: &crate::host::Host) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let code = crate::pipeline::host_build::card_tests::compiled(TRACE, "cs_6_5")?;
+    let root: ID3D12RootSignature = unsafe { host.device().CreateRootSignature(0, &code) }.unwrap();
+    let pipeline = super::positions::pipeline(host.device(), &root, &code).unwrap();
+    Some((root, pipeline))
+}
+
+/// A ray traced through the top level at title address `top` by a
+/// dispatch recorded on `list` of `host` after what is recorded on it, by
+/// the program of `root` and `pipeline`, the list then run through the
+/// submission line: how far it went to the triangle it met, to a quarter,
+/// -1 for none.
+fn traced_on(
+    host: &crate::host::Host,
+    (root, pipeline): (&ID3D12RootSignature, &ID3D12PipelineState),
+    mut list: HostList,
+    top: u64,
+) -> f32 {
+    let bound = super::top::bound_on(host, &mut list, Some(top)).unwrap();
+    let hit = make(host, Kind::Shared, 256).unwrap();
+    let newest = list.newest().cloned().unwrap();
+    unsafe { newest.SetComputeRootSignature(root) };
+    unsafe { newest.SetPipelineState(pipeline) };
+    unsafe { newest.SetComputeRootShaderResourceView(0, bound) };
+    unsafe { newest.SetComputeRootUnorderedAccessView(1, hit.gpu) };
+    unsafe { newest.Dispatch(1, 1, 1) };
+    run_in_line(host, vec![list]);
+    let distance = unsafe { std::ptr::with_exposed_provenance::<f32>(hit.cpu).read_volatile() };
+    (distance * 4.0).round() / 4.0
+}
+
+/// On the card, through the submission line, the card past its memory
+/// target: with `RAVANA_RT_AT_CALL` on, a bottom level and a top level
+/// naming it one unit along, each asked by a call of its own on one list,
+/// are built at their calls, nothing waiting, and a dispatch after them on
+/// that list traces a ray through the top level that meets the triangle.
+/// With the switch at 0 the bottom level waits for a later frame, held for
+/// memory, the top level's instance names none, and the ray meets nothing.
+/// Without the PC's shader compiler it checks nothing.
+#[test]
+fn a_structure_built_at_its_call_is_traced_by_the_next_dispatch_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() || !super::frozen::ready(host) {
+        return;
+    }
+    let Some((root, pipeline)) = tracer(host) else {
+        return;
+    };
+    super::budget::forget(0, u64::MAX);
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let traced = |base: u64, at_call: bool| {
+        let (bottom, top) = (base, base + 0x10_0000);
+        let built = job(
+            bottom,
+            0,
+            0,
+            Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+        );
+        let named = job(
+            top,
+            0,
+            0,
+            Inputs::Top(Instances {
+                at: 0,
+                count: 1,
+                read: vec![moved_instance(bottom, 1.0)],
+            }),
+        );
+        super::AT_CALL_TESTED.set(at_call);
+        super::OVER_TARGET_TESTED.set(true);
+        crate::frame_begun();
+        let mut list = HostList::fresh(host).unwrap();
+        super::called(host, &mut list, vec![built], false);
+        super::called(host, &mut list, vec![named], false);
+        super::OVER_TARGET_TESTED.set(false);
+        let waiting = super::budget::waits_within(bottom, bottom + 1);
+        brought_up(
+            host,
+            vertices.as_ptr().expose_provenance(),
+            size_of_val(&vertices),
+        );
+        brought_up(
+            host,
+            indices.as_ptr().expose_provenance(),
+            size_of_val(&indices),
+        );
+        let met = traced_on(host, (&root, &pipeline), list, top);
+        super::AT_CALL_TESTED.set(false);
+        super::budget::forget(base, base + 0x100_0000);
+        (met, waiting)
+    };
+    assert_eq!(traced(0x7DC0_0000_0000, true), (2.0, false));
+    assert_eq!(traced(0x7DC0_1000_0000, false), (-1.0, true));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card, through the submission line: with `RAVANA_RT_AT_CALL` on,
+/// a bottom level built for updates, asked again by an update out of place
+/// from the one beside it, as the game updates a moving thing, is updated
+/// where it stands, in its own range, counted as an update, and a ray
+/// traced through a top level naming it meets the triangle where the
+/// update put it; such an update at an address where nothing stands is
+/// built whole, counted as a build. With the switch at 0 the update reads
+/// the one beside it and writes a range of its own, counted as an update,
+/// and so does the one where nothing stands. Without the PC's shader
+/// compiler it checks nothing.
+#[test]
+fn an_update_at_its_call_runs_in_place_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let Some((root, pipeline)) = tracer(host) else {
+        return;
+    };
+    let before = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let after = [0.0_f32, 0.0, 2.0, 1.0, 0.0, 2.0, 0.0, 1.0, 2.0];
+    let indices = [0_u16, 1, 2, 0];
+    let bring_up = |vertices: &[f32]| {
+        brought_up(
+            host,
+            vertices.as_ptr().expose_provenance(),
+            size_of_val(vertices),
+        );
+        brought_up(
+            host,
+            indices.as_ptr().expose_provenance(),
+            size_of_val(&indices),
+        );
+    };
+    let counted = || [UPDATES, BUILDS].map(|kind| COUNTS[kind].load(Ordering::Relaxed));
+    let traced = |base: u64, at_call: bool, standing: bool| {
+        let (beside, moving, top) = (base, base + 0x10_0000, base + 0x20_0000);
+        let shaped = |vertices: &[f32]| Inputs::Bottom(vec![triangle(vertices, &indices)]);
+        super::AT_CALL_TESTED.set(at_call);
+        let mut made = HostList::fresh(host).unwrap();
+        let mut built = vec![job(beside, ALLOW_UPDATE, 0, shaped(&before))];
+        if standing {
+            built.push(job(moving, ALLOW_UPDATE, 0, shaped(&before)));
+        }
+        recorded(host, &mut made, &built, false);
+        bring_up(&before);
+        ran(host, made);
+        let range = at(moving).map(|(gpu, _)| gpu);
+        let first = counted();
+        let mut list = HostList::fresh(host).unwrap();
+        let asked = job(moving, ALLOW_UPDATE | UPDATE, beside, shaped(&after));
+        super::called(host, &mut list, vec![asked], false);
+        let then = counted();
+        let named = job(
+            top,
+            0,
+            0,
+            Inputs::Top(Instances {
+                at: 0,
+                count: 1,
+                read: vec![instance(moving)],
+            }),
+        );
+        super::called(host, &mut list, vec![named], false);
+        bring_up(&after);
+        let met = traced_on(host, (&root, &pipeline), list, top);
+        let kept = at(moving).map(|(gpu, _)| gpu) == range;
+        super::AT_CALL_TESTED.set(false);
+        (met, kept, then[0] - first[0], then[1] - first[1])
+    };
+    assert_eq!(traced(0x7DD0_0000_0000, true, true), (3.0, true, 1, 0));
+    assert_eq!(traced(0x7DD0_1000_0000, true, false), (3.0, false, 0, 1));
+    assert_eq!(traced(0x7DD0_2000_0000, false, true), (3.0, false, 1, 0));
+    assert_eq!(traced(0x7DD0_3000_0000, false, false), (3.0, false, 1, 0));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// With `RAVANA_RT_AT_CALL` on an update starts from its destination and
+/// writes it in place, whatever source its call names: it begins a run of
+/// its own where a job before it in the run put a structure at its
+/// destination, a build or an update, and shares the run with work at
+/// other destinations. With the switch at 0 the same jobs share one run,
+/// each update reading the source its call names.
+#[test]
+fn updates_at_their_call_are_cut_apart_by_their_destination() {
+    let (x, y, z) = (0x7E78_0000_0000_u64, 0x7E78_0010_0000, 0x7E78_0020_0000);
+    let update = |destination, source| {
+        job(
+            destination,
+            ALLOW_UPDATE | UPDATE,
+            source,
+            Inputs::Bottom(Vec::new()),
+        )
+    };
+    let built = |destination| job(destination, 0, 0, Inputs::Bottom(Vec::new()));
+    let jobs = [built(x), update(x, y), update(y, x), built(z), update(z, z)];
+    let level: Vec<&Job> = jobs.iter().collect();
+    let runs = || -> Vec<Vec<u64>> {
+        super::apart(&level, |job| job)
+            .iter()
+            .map(|run| run.iter().map(|job| job.destination).collect())
+            .collect()
+    };
+    super::AT_CALL_TESTED.set(true);
+    assert_eq!(runs(), [vec![x], vec![x, y, z], vec![z]]);
+    super::AT_CALL_TESTED.set(false);
+    assert_eq!(runs(), [vec![x, x, y, z, z]]);
+}
+
+/// A bottom level takes the least memory only where bottom levels do, and
+/// a top level never: the host's flags otherwise.
+#[test]
+fn only_bottom_levels_take_the_least_memory() {
+    use crate::rays::{built_flags_for, host_flags};
+    for flags in [0, ALLOW_UPDATE, ALLOW_COMPACTION, 0x4, 0x0C, 0x7F] {
+        assert_eq!(
+            built_flags_for(flags, false, true),
+            host_flags(flags) | 0x10
+        );
+        assert_eq!(built_flags_for(flags, true, true), host_flags(flags));
+        assert_eq!(built_flags_for(flags, false, false), host_flags(flags));
+    }
+    assert!(!super::minimized());
+}
+
+/// On the card: bottom levels take the least memory while structure work
+/// goes at its call on a card of less than 9 GiB of its own, and the sizes
+/// told the title for a bottom level of 4,096 triangles are then no more
+/// than with the game's flags, its scratch for a build and for an update
+/// too; a top level's are the same either way, as are a bottom level's on
+/// a larger card.
+#[test]
+fn bottom_levels_at_their_call_take_the_least_memory_on_small_cards_on_the_card() {
+    use crate::rays::{Geometry, Holds, Shape, host_sizes};
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let small = host
+        .adapter()
+        .and_then(crate::video::own_memory)
+        .is_some_and(|own| own < 9 << 30);
+    let bottom = |flags| Shape {
+        flags,
+        holds: Holds::Geometries(vec![Some(Geometry::Triangles {
+            indices: 3 * 4096,
+            vertices: 4096,
+        })]),
+    };
+    let top = Shape {
+        flags: 0,
+        holds: Holds::Instances(4096),
+    };
+    for flags in [0, ALLOW_UPDATE, ALLOW_COMPACTION] {
+        let plain = host_sizes(&bottom(flags)).unwrap();
+        super::AT_CALL_TESTED.set(true);
+        assert_eq!(super::minimized(), small);
+        let least = host_sizes(&bottom(flags)).unwrap();
+        let top_sizes = host_sizes(&top).unwrap();
+        super::AT_CALL_TESTED.set(false);
+        assert_eq!(top_sizes, host_sizes(&top).unwrap());
+        if small {
+            assert!(
+                least.result <= plain.result
+                    && least.scratch <= plain.scratch
+                    && least.update <= plain.update,
+                "{flags:#x}: {least:?} against {plain:?}"
+            );
+        } else {
+            assert_eq!(least, plain);
+        }
+    }
+}
+
+/// On the card: a bottom level put on a list not sent yet counts among the
+/// puts of lists not sent until the list is sent, or let go unsent, and a
+/// top level never does; a table made with `RAVANA_RT_AT_CALL` on takes
+/// room for those and [`super::book::AHEAD`] more past what the book and
+/// the list's own work reach.
+#[test]
+fn bottom_levels_put_on_lists_not_sent_are_counted_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, other, top) = (
+        0x7DE0_0000_0000_u64,
+        0x7DE0_0010_0000_u64,
+        0x7DE0_0020_0000_u64,
+    );
+    let shaped = || Inputs::Bottom(vec![triangle(&vertices, &indices)]);
+    let before = super::book::unsent_puts();
+    let mut first = HostList::fresh(host).unwrap();
+    let jobs = [job(bottom, 0, 0, shaped()), tops_of(top, bottom, 1)];
+    record_jobs(host, &mut first, &jobs, false);
+    assert_eq!(super::book::unsent_puts(), before + 1);
+    let second = HostList::fresh(host).unwrap();
+    assert_eq!(
+        super::book::reach_ahead(&second),
+        super::book::reach(&second) + before + 1 + super::book::AHEAD
+    );
+    submitted(&mut first);
+    assert_eq!(super::book::unsent_puts(), before);
+    let mut unsent = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut unsent, &[job(other, 0, 0, shaped())], false);
+    assert_eq!(super::book::unsent_puts(), before + 1);
+    unsent.recycle();
+    assert_eq!(super::book::unsent_puts(), before);
+    for list in [first, second] {
+        list.recycle();
+    }
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }

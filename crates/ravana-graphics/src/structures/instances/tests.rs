@@ -7,7 +7,9 @@
 //! the sample, one naming a bottom level whose slot holds another stamp
 //! than the table's none too, counted as named before built, of the flags
 //! only the host's four stay, and the array holds the count and each
-//! instance's transform, the debug layer, when it is on, saying nothing.
+//! instance's transform; with `RAVANA_RT_AT_CALL` on one naming none has
+//! no structure and a mask of 0, never the stand-in, and no stamp is read;
+//! the debug layer, when it is on, saying nothing.
 
 use std::sync::{Arc, PoisonError};
 
@@ -279,5 +281,149 @@ fn instances_with_unbounded_transforms_name_none_on_the_card() {
     );
     assert_eq!(missed().0.wrapping_sub(counted), 0);
     assert_eq!(unbounded().wrapping_sub(wild), 1);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// What the pass made of the five instances of
+/// [`instances_are_made_on_the_card`] on `host`, with `RAVANA_RT_AT_CALL`
+/// as `at_call` says: the instances' words, the array's words, how many
+/// more the pass counted as naming none, of them with a mask of 0 already,
+/// as named before built and as given the stand-in, and the addresses of
+/// those naming none in the sample, sorted.
+fn made_of_five(
+    host: &crate::host::Host,
+    at_call: bool,
+) -> (Vec<u32>, Vec<u32>, [u32; 4], Vec<u64>) {
+    let (stamped, unstamped) = (stamps::take(host).unwrap(), stamps::take(host).unwrap());
+    let (stamp, other) = (stamps::next(), stamps::next());
+    let standing = Standing {
+        names: vec![
+            0x1000,
+            0xAAAA_0000,
+            0x2000,
+            0xBBBB_0000,
+            0x3000,
+            0xCCCC_0000,
+        ],
+        offsets: vec![64, NONE, 128],
+        expect: vec![
+            stamped.place(),
+            stamp,
+            stamps::NO_SLOT,
+            0,
+            unstamped.place(),
+            other,
+        ],
+        ..Standing::default()
+    };
+    let table = table(host, 3).unwrap();
+    table.write(Arc::new(standing));
+    let written = titled(&[
+        (0x2000, 0x0F, 0xFF),
+        (0x1234, 0xC5, 0xFF),
+        (0x1000, 0x03, 0xFF),
+        (0x3000, 0x01, 0xFF),
+        (0x5678, 0x00, 0x00),
+    ]);
+    let source = factory::upload(host, 512).unwrap();
+    super::super::write(&source, 0, written.as_flattened());
+    let (made, array) = (
+        make(host, Kind::Shared, 512).unwrap(),
+        make(host, Kind::Shared, 512).unwrap(),
+    );
+    let (counted, turns) = missed();
+    let before = [masked(), unbuilt(), stood_in()];
+    super::super::AT_CALL_TESTED.set(at_call);
+    let mut list = HostList::fresh(host).unwrap();
+    let making = Making {
+        source: source.gpu,
+        count: 5,
+        into: made.gpu,
+        array: Some(array.gpu),
+    };
+    stamps::record(host, &mut list, &[(stamped.place(), stamp)]);
+    let wait = [crate::list::barrier::every_access()];
+    unsafe { list.list().ResourceBarrier(&wait) };
+    record(host, list.list(), &table, &[making]);
+    super::super::AT_CALL_TESTED.set(false);
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    assert_eq!(host.removed(), None);
+    list.recycle();
+    factory::give_back(source);
+    factory::give_back(table.upload().clone());
+    let (now, turned) = missed();
+    let mut named_none = sampled(turns, turned);
+    named_none.sort_unstable();
+    let counts = [
+        now.wrapping_sub(counted),
+        masked().wrapping_sub(before[0]),
+        unbuilt().wrapping_sub(before[1]),
+        stood_in().wrapping_sub(before[2]),
+    ];
+    (
+        words(made.cpu, 320),
+        words(array.cpu, 264),
+        counts,
+        named_none,
+    )
+}
+
+/// On the card, with `RAVANA_RT_AT_CALL` on: of the five instances of
+/// [`instances_are_made_on_the_card`], the two naming no bottom level the
+/// table holds name no structure, their mask 0 and no stand-in, counted
+/// with their addresses in the sample, the one whose own mask was 0
+/// counted apart too; the one naming a bottom level whose slot holds
+/// another stamp than the table's takes its structure and its copy, no
+/// stamp being read; nothing is counted as named before built or as given
+/// the stand-in. With the switch at 0 the same pass gives the three naming
+/// none the stand-in where it can be built, and counts the one of the
+/// other stamp as named before built.
+#[test]
+fn instances_naming_none_are_masked_at_call_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    assert!(super::ready(host));
+    let transform: Vec<u32> = (1..=12).collect();
+    let (instances, entries, counts, named_none) = made_of_five(host, true);
+    for (place, (name, mask, flags)) in [
+        ([0xBBBB_0000_u32, 0], 0xFF_u32, 0x0F_u32),
+        ([0, 0], 0, 0x05),
+        ([0xAAAA_0000, 0], 0xFF, 0x03),
+        ([0xCCCC_0000, 0], 0xFF, 0x01),
+        ([0, 0], 0, 0x00),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let instance = &instances[16 * place..16 * place + 16];
+        assert_eq!(instance[..12], transform);
+        assert_eq!(instance[12], mask << 24 | 7, "instance {place}");
+        assert_eq!(instance[13] >> 24, flags, "instance {place}");
+        assert_eq!(instance[14..], name, "instance {place}");
+    }
+    assert_eq!(entries[0], 5);
+    for (place, copy) in [NONE, NONE, 64, 128, NONE].into_iter().enumerate() {
+        let entry = &entries[1 + 13 * place..14 + 13 * place];
+        assert_eq!((entry[0], &entry[1..]), (copy, transform.as_slice()));
+    }
+    assert_eq!(counts, [2, 1, 0, 0]);
+    assert_eq!(named_none, [0x1234, 0x5678]);
+    let (old, _, old_counts, _) = made_of_five(host, false);
+    let none = stood_words(host);
+    for place in [1, 3, 4] {
+        let instance = &old[16 * place..16 * place + 16];
+        assert_eq!(
+            (instance[12] >> 24, &instance[14..]),
+            (0, &none[..]),
+            "instance {place}"
+        );
+    }
+    let given = if none == [0, 0] { 0 } else { 3 };
+    assert_eq!(old_counts, [2, 1, 1, given]);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }

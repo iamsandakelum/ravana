@@ -17,9 +17,10 @@
 //!    tokens go goes at once.
 //! 3. The texture blocks, from half the reserve under it: the emptiest leave
 //!    the card, their textures moved to the others, as past the target.
-//! 4. The ray-tracing structures, from a quarter of the reserve under it:
-//!    the bottom levels no top level named for 900 frames go until the use
-//!    is back under the line.
+//! 4. The ray-tracing structures, from a quarter of the reserve under it,
+//!    with `RAVANA_RT_AT_CALL=0` only: the bottom levels no top level named
+//!    for 900 frames go until the use is back under the line. With it on
+//!    no bottom level is let go for room.
 //!
 //! On the 8 GB laptop GPU, its budget planned at 6,611 MiB, the target is
 //! 5,949 MiB and the reserve 413, so the lines stand at 5,536, 5,640, 5,743
@@ -47,7 +48,8 @@ pub enum Cache {
     Kept = 1,
     /// The room lying free in the emptiest texture blocks.
     Blocks = 2,
-    /// Ray-tracing bottom levels no top level named for 900 frames.
+    /// Ray-tracing bottom levels no top level named for 900 frames, with
+    /// `RAVANA_RT_AT_CALL=0`.
     Structures = 3,
 }
 
