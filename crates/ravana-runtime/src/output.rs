@@ -185,7 +185,7 @@ mod tests {
     use ravana_core::graphics::{DlssMode, FsrMode, Upscaling};
     use ravana_title::identity::KNOWN_BUILDS;
     use ravana_title::output::{Request, Scene, patches, scene_scale, takes};
-    use ravana_title::upscaler::{changes, dlss_bias, holds};
+    use ravana_title::upscaler::{changes, holds};
     use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc,
@@ -357,7 +357,7 @@ mod tests {
             let written = patches(&request).unwrap();
             for &(quality, scale, _) in &upscalers {
                 let (checks, _) = changes(quality, scale);
-                for check in checks.iter().chain([&dlss_bias().0]) {
+                for check in &checks {
                     let checked = span(check.rva, check.length);
                     for patch in &written {
                         let place = span(patch.rva, patch.bytes.len());

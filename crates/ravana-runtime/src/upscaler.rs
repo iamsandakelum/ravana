@@ -37,7 +37,7 @@ use ravana_core::Console;
 use ravana_core::graphics::{self, Grid, Upscaling};
 use ravana_core::switches::Text;
 use ravana_sys::patch::detour;
-use ravana_title::upscaler::{Check, SIZING_FUNCTION, changes, dlss_bias, holds, temporal_pass};
+use ravana_title::upscaler::{Check, SIZING_FUNCTION, changes, holds, temporal_pass};
 
 use crate::image::LoadedImage;
 
@@ -87,9 +87,6 @@ pub(crate) fn apply(image: LoadedImage, console: Console) {
     if !share(image, upscaling, &mode, known) {
         return;
     }
-    if takes_dlss_bias(upscaling) {
-        unbias(image, known);
-    }
     let grid = graphics::render_grid();
     if upscaling.on_grid_lines(grid) || graphics::tiles_held() {
         follow_sizing(image, upscaling, grid);
@@ -126,8 +123,7 @@ fn share(image: LoadedImage, upscaling: Upscaling, mode: &str, known: bool) -> b
 /// takes its FidelityFX path at two thirds of the output. A mode with a
 /// smaller share draws its scene at that share, on the grid as on a
 /// Series X, unless `RAVANA_S_SCENE=0`. A larger scene is never drawn:
-/// the render targets have no room for it. With DLSS, the DLSS bias
-/// applies either way.
+/// the render targets have no room for it.
 fn series_s(image: LoadedImage, upscaling: Upscaling, mode: &str, known: bool) {
     let grid = graphics::render_grid();
     let drawn = upscaling.series_s_size_on(grid, graphics::s_scene_shared());
@@ -138,9 +134,6 @@ fn series_s(image: LoadedImage, upscaling: Upscaling, mode: &str, known: bool) {
         }
     } else {
         tracing::info!(target: "display", "the Series S upscales through its own path at two thirds of its output, which Ravana's upscaler takes as it is");
-    }
-    if takes_dlss_bias(upscaling) {
-        unbias(image, known);
     }
 }
 
@@ -168,30 +161,6 @@ fn holds_at(image: LoadedImage, check: &Check) -> bool {
     let at = std::ptr::with_exposed_provenance::<u8>(image.address(check.rva));
     let found = unsafe { std::slice::from_raw_parts(at, check.length) };
     holds(found, &check.stock)
-}
-
-/// Whether the game's samplers take the bias DLSS asks for while
-/// `upscaling` runs: with DLSS in any mode, DLAA too; FSR keeps the game's,
-/// which is the one FSR asks for.
-const fn takes_dlss_bias(upscaling: Upscaling) -> bool {
-    matches!(upscaling, Upscaling::Dlss(_))
-}
-
-/// Makes the level-of-detail bias the FidelityFX path in `image` gives the
-/// game's samplers the one DLSS asks for, once the image is the known
-/// build, `known`, and the place holds that build's bytes; said either way,
-/// a refusal leaving the game's own, a level sharper.
-fn unbias(image: LoadedImage, known: bool) {
-    let (check, write) = dlss_bias();
-    if !known || !holds_at(image, &check) {
-        tracing::warn!(target: "display", known, "the game's texture bias is not the known build's here; textures keep the one its upscaler works out for FSR, a level sharper than DLSS asks");
-        return;
-    }
-    if let Err(error) = crate::output::write_bytes(image, write.rva, &write.bytes) {
-        tracing::error!(target: "display", rva = format_args!("{:#x}", write.rva), %error, "the change of the game's texture bias for DLSS could not be written");
-        return;
-    }
-    tracing::info!(target: "display", "the game's textures take the level-of-detail bias DLSS asks for, the log2 of the scene's width over the output's");
 }
 
 /// Puts Ravana's code after the upscaler's sizing function in `image`, so
@@ -289,29 +258,7 @@ extern "system" fn sizing(upscaler: u64, width: u64, height: u64, across: i32, d
 mod tests {
     use ravana_core::graphics::{DlssMode, FsrMode, Grid, Upscaling};
 
-    use super::{lined_size, packed, takes_dlss_bias};
-
-    /// The bias DLSS asks for is taken with DLSS in every mode, DLAA too,
-    /// and never with FSR, whose bias the game's is, or the game's own
-    /// upscaler, which sets none.
-    #[test]
-    fn dlss_takes_its_own_bias() {
-        let taking: Vec<Upscaling> = Upscaling::ALL
-            .into_iter()
-            .filter(|&upscaling| takes_dlss_bias(upscaling))
-            .collect();
-        assert_eq!(
-            taking,
-            [
-                Upscaling::Dlss(DlssMode::Dlaa),
-                Upscaling::Dlss(DlssMode::Quality),
-                Upscaling::Dlss(DlssMode::Balanced),
-                Upscaling::Dlss(DlssMode::Performance),
-                Upscaling::Dlss(DlssMode::UltraPerformance),
-            ]
-        );
-        assert!(!takes_dlss_bias(Upscaling::Fsr(FsrMode::Native)));
-    }
+    use super::{lined_size, packed};
 
     /// The game's 1484x835 for DLSS Balanced at 2560x1440 is written over
     /// with 1472x832, and FSR Balanced's 1505x847 with 1504x832; DLSS
