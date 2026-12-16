@@ -98,4 +98,3 @@ dead crates/ravana-sys leave_interrupts
 dead crates/ravana-sys map_read_only
 dead crates/ravana-sys read_string
 dead crates/ravana-sys read_strings
-dead crates/ravana-sys rel32

@@ -597,16 +597,14 @@ fn extensions(missing: &[Extension]) -> Row {
     Row::status(Mark::Failed, "extensions", text)
 }
 
-/// The row of the AMD-only instruction sets: those absent, which Ravana
-/// patches where they fault.
+/// The row of the AMD-only instruction sets: those absent, whose
+/// instructions Ravana rewrites in the game's code before it runs.
 fn amd_only(absent: &[Extension]) -> Row {
     let text = if absent.is_empty() {
         vec![plain("all present: nothing to patch")]
     } else {
         let mut text = listed(absent.iter().map(|set| set.name()));
-        text.push(plain(
-            " absent: Ravana patches each once, where it first faults",
-        ));
+        text.push(plain(" absent: Ravana rewrites them before the game runs"));
         text
     };
     Row::status(Mark::Info, "amd-only", text)

@@ -76,7 +76,6 @@ mod views;
 mod waits;
 mod watchdog;
 mod weather;
-mod zeroing;
 
 #[cfg(test)]
 mod tests;
@@ -463,8 +462,9 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
     })
 }
 
-/// Puts Ravana's hooks into the title's executable mapped at `base`, for
-/// the build it is: input, prompts, the pager, streamed levels, heaps,
+/// Rewrites the console's instructions in the title's executable `image`,
+/// then puts Ravana's hooks into it, for the build it is: input, prompts,
+/// the pager, streamed levels, heaps,
 /// combined passes, rays, settings, render phases, the rain's height
 /// range, structures, the pager's releases, the mouse's camera, map and
 /// menus, the game's keyboard device, the reader of the game's camera for
@@ -476,7 +476,9 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// # Errors
 ///
 /// A message when the pager's hooks cannot go in.
-fn install_hooks(base: usize) -> Result<(), String> {
+fn install_hooks(image: LoadedImage) -> Result<(), String> {
+    cpu::rewrite(image);
+    let base = image.base_address();
     ravana_input::install(base, BUILD.get());
     ravana_prompts::install(base, BUILD.get());
     pager::install(base, BUILD.get())?;
@@ -497,7 +499,6 @@ fn install_hooks(base: usize) -> Result<(), String> {
     tables::install(base, BUILD.get());
     waits::install(base, BUILD.get());
     unbuilt::install(base, BUILD.get());
-    zeroing::install(base, BUILD.get());
     slots::install(base, BUILD.get());
     video::install(base, BUILD.get());
     records::install(base, BUILD.get());
@@ -599,7 +600,7 @@ fn bootstrap() -> Result<u32, String> {
     }
     let report = bind::bind(image, boot.imports, &libraries::mapped(), places.policy)?;
     tracing::info!(target: "imports", ravana = report.ravana, pc = report.host, game = report.game, missing = report.missing, "the executable's imports are bound");
-    install_hooks(image.base_address())?;
+    install_hooks(image)?;
     output::apply(image, console);
     upscaler::apply(image, console);
     changes::write_sites(image);

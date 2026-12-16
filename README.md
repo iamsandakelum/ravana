@@ -156,7 +156,7 @@ The doctor checks Windows, the CPU, memory, the page file, power, the sound devi
 │               performance cores                                              │
 │ √ extensions  AVX2 · FMA3 · BMI2 · F16C · MOVBE                              │
 │ » amd-only    CLZERO · MONITORX/MWAITX · RDPRU · SSE4a absent: Ravana        │
-│               patches each once, where it first faults                       │
+│               rewrites them before the game runs                             │
 │ √ memory      ━━━━━━━━━━━━────────── 17.3 of 31.6 GiB in use · 14.3 GiB free │
 │ √ commit      ━━━━━━━━━───────────── 28.4 of 67.6 GiB · 39.2 GiB left        │
 │ √ power       on mains power                                                 │
@@ -958,7 +958,7 @@ Frames from frame generation do not count toward the 30 fps goal.
 
 | Area | Approach |
 |---|---|
-| CPU | Native execution. AMD-only instructions (CLZERO, MONITORX/MWAITX, RDPRU, SSE4a) are emulated or rewritten. About 90 game functions are hooked after a byte-for-byte check. |
+| CPU | Native execution. AMD-only instructions (CLZERO, MONITORX/MWAITX, RDPRU, SSE4a) are rewritten into native code before the game runs, and emulated where one cannot be. About 90 game functions are hooked after a byte-for-byte check. |
 | Memory | Game memory sits at the game's own addresses. Console physical pages are slices of Windows sections. Shaders read copies of game memory, refreshed from a write log, with the busiest copies in VRAM. |
 | Graphics | Console Direct3D 12 is translated to PC Direct3D 12, with each shader-visible descriptor heap mirrored slot for slot. |
 | Shaders | RDNA 2 (GFX10.3) machine code is translated to DXIL. Wave64 programs run as two 32-lane halves that share data through group memory. |

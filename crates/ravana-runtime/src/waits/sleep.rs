@@ -4,9 +4,9 @@
 //! own method, and sleeps on that address until the value reaches the
 //! wait's target, every setting of a value waking it. The game's own loop
 //! watches the value's line with the console's monitor and wait
-//! instructions, each a fault on this processor that `crate::cpu`
-//! answers, and sleeps no time between looks, so it holds a core for the
-//! whole wait. A sleep ends after [`LOOK_MS`] at most to look again. A
+//! instructions, which `crate::cpu` rewrites into this processor's own
+//! short waits or answers at each fault, so it holds a core for the whole
+//! wait. A sleep ends after [`LOOK_MS`] at most to look again. A
 //! value of all ones, a lost device, and a fence whose method cannot be
 //! read go on to the game's own wait, which reports a lost device.
 

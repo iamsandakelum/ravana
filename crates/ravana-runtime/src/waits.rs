@@ -9,8 +9,8 @@
 //! elsewhere. Each meter second one line tells, a frame, the calls and
 //! milliseconds of each, the card's waits within the frame-end wait, the
 //! flushes that wait and the async batches, and the faults the processor
-//! took on the console's monitor and wait instructions, which the card
-//! wait spins on and `crate::cpu` answers one at a time. With
+//! took on the console's monitor and wait instructions the card wait
+//! spins on, where `crate::cpu` left them to its handler. With
 //! `RAVANA_FENCE_SLEEP=1` the fence wait behind the card wait sleeps on the
 //! fence value's address instead of spinning ([`sleep`]).
 

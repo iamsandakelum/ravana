@@ -383,15 +383,24 @@ const LOWER_STACK: [u8; 5] = [0x48, 0x8D, 0x64, 0x24, 0xF0];
 /// `lea rsp, [rsp + 16]`.
 const RAISE_STACK: [u8; 5] = [0x48, 0x8D, 0x64, 0x24, 0x10];
 
+/// `lea rsp, [rsp - 64]`.
+const LOWER_STACK_FOUR: [u8; 5] = [0x48, 0x8D, 0x64, 0x24, 0xC0];
+
+/// `lea rsp, [rsp + 64]`.
+const RAISE_STACK_FOUR: [u8; 5] = [0x48, 0x8D, 0x64, 0x24, 0x40];
+
+/// The six bits of a field's length or index.
+const SIX_BITS: u64 = 63;
+
 /// The bytes of a trampoline at `at` that does `instruction`'s work with
 /// SSE2 and jumps on to `next`, keeping the flags and every other register;
-/// `None` for an instruction without one (the register forms and the
+/// `None` for an instruction without one (`EXTRQ`'s register form and the
 /// stores, which are left to the handler) or a jump out of reach.
 ///
 /// Its instructions are legacy SSE, as the instruction's own, so bits above
-/// 127 are kept. `INSERTQ` borrows a third XMM register, kept on the stack
-/// meanwhile; the masks follow the code, 16-byte aligned for `pand`, as the
-/// trampoline itself must be.
+/// 127 are kept. `INSERTQ` borrows XMM registers, a third one, or four for
+/// its register form, kept on the stack meanwhile; the masks follow the
+/// code, 16-byte aligned for `pand`, as the trampoline itself must be.
 pub(super) fn trampoline(instruction: Sse4a, at: u64, next: u64) -> Option<Vec<u8>> {
     let mut code = Vec::with_capacity(128);
     let mut masks = Vec::new();
@@ -428,6 +437,11 @@ pub(super) fn trampoline(instruction: Sse4a, at: u64, next: u64) -> Option<Vec<u
             code.push(0x24);
             code.extend(RAISE_STACK);
         }
+        Sse4a::Insert {
+            dest,
+            source,
+            field: Field::Register,
+        } => insert_by_register(&mut code, &mut masks, dest, source)?,
         _ => return None,
     }
     let end = at.checked_add(u64::try_from(code.len() + 5).ok()?)?;
@@ -463,6 +477,62 @@ fn mask(code: &mut Vec<u8>, masks: &mut Vec<(usize, u64)>, register: u8, value: 
     encode(code, 0x66, 0xDB, 0, register, 5);
     code.extend([0; 4]);
     masks.push((code.len(), value));
+}
+
+/// Appends `movdqu [rsp + at], xmm(register)` (`op` 0x7F) or the load back
+/// (`op` 0x6F).
+fn stack_slot(code: &mut Vec<u8>, op: u8, register: u8, at: u8) {
+    encode(code, 0xF3, op, 1, register, 4);
+    code.extend([0x24, at]);
+}
+
+/// Appends `INSERTQ`'s register form, `dest` taking the field of `source`:
+/// the length and index are read from bits 5:0 and 13:8 of `source`'s
+/// high quadword, the length's ones are all ones shifted up and back down
+/// by 64 less the length, and the field and the source's bits are shifted
+/// up to the index, which a length of 0 leaves at all 64 bits. Four other
+/// XMM registers are borrowed, kept on the stack meanwhile; `None` only
+/// when four are not free, which they always are.
+fn insert_by_register(
+    code: &mut Vec<u8>,
+    masks: &mut Vec<(usize, u64)>,
+    dest: u8,
+    source: u8,
+) -> Option<()> {
+    let mut free = (0..16).filter(|&number| number != dest && number != source);
+    let borrowed = [free.next()?, free.next()?, free.next()?, free.next()?];
+    let [bits, index, count, field] = borrowed;
+    code.extend(LOWER_STACK_FOUR);
+    for (&register, at) in borrowed.iter().zip((0_u8..).step_by(16)) {
+        stack_slot(code, 0x7F, register, at);
+    }
+    encode(code, 0x66, 0x6F, 3, bits, source);
+    encode(code, 0x66, 0x73, 3, 3, bits);
+    code.push(8);
+    encode(code, 0x66, 0x6F, 3, index, bits);
+    encode(code, 0x66, 0x73, 3, 2, index);
+    code.push(8);
+    mask(code, masks, index, SIX_BITS);
+    mask(code, masks, bits, SIX_BITS);
+    encode(code, 0x66, 0xEF, 3, count, count);
+    encode(code, 0x66, 0xFB, 3, count, bits);
+    mask(code, masks, count, SIX_BITS);
+    encode(code, 0x66, 0x76, 3, field, field);
+    encode(code, 0x66, 0xF3, 3, field, count);
+    encode(code, 0x66, 0xD3, 3, field, count);
+    encode(code, 0x66, 0xF3, 3, field, index);
+    encode(code, 0xF3, 0x7E, 3, bits, source);
+    encode(code, 0x66, 0xF3, 3, bits, count);
+    encode(code, 0x66, 0xD3, 3, bits, count);
+    encode(code, 0x66, 0xF3, 3, bits, index);
+    encode(code, 0x66, 0xDF, 3, field, dest);
+    encode(code, 0x66, 0xEB, 3, field, bits);
+    encode(code, 0xF3, 0x7E, 3, dest, field);
+    for (&register, at) in borrowed.iter().zip((0_u8..).step_by(16)) {
+        stack_slot(code, 0x6F, register, at);
+    }
+    code.extend(RAISE_STACK_FOUR);
+    Some(())
 }
 
 #[cfg(test)]

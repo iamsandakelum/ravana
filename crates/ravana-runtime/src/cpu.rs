@@ -1,11 +1,12 @@
-//! Instructions of the console's AMD CPU that other CPUs lack, which fault
-//! as illegal instructions elsewhere and are answered by doing their work:
+//! Instructions of the console's AMD CPU that other CPUs lack. Before the
+//! game runs, each one found in its code is rewritten into native code
+//! ([`ahead`], `RAVANA_CONSOLE_REWRITE`). Those left, and all of them with
+//! `RAVANA_CONSOLE_REWRITE=0`, fault as illegal instructions and are
+//! answered here by doing their work:
 //!
-//! - `CLZERO` zeroes a 64-byte line. Two loop shapes are finished in one
-//!   fault: a loop that starts at the `CLZERO` (`clzero; add rax, step;
-//!   cmp rax, end; jb head`), and a loop that moves its own pointer
-//!   (`mov rax, p; add p, step; clzero; cmp p, end; jb head`). The second
-//!   shape is handled only while `RAVANA_ZERO_LOOPS` is not 0;
+//! - `CLZERO` zeroes a 64-byte line. A loop that starts at the `CLZERO`
+//!   (`clzero; add rax, step; cmp rax, end; jb head`) is finished in one
+//!   fault;
 //! - `MONITORX` arms an address monitor for `MWAITX`: nothing to do;
 //! - `MWAITX` waits for the monitored line or a timeout: the thread yields,
 //!   so a spin-wait built on it still gives the processor away;
@@ -14,19 +15,20 @@
 //!   faulting thread's registers ([`sse4a`]), and the busy ones among them
 //!   are rewritten into jumps to the same work in SSE2 ([`rewrite`]).
 //!
-//! Nothing else in the game's code is rewritten. Every handled fault is
-//! counted by kind and by site, with the handler's time ([`tally`]).
+//! Every handled fault is counted by kind and by site, with the handler's
+//! time ([`tally`]).
 
+mod ahead;
 mod rewrite;
 mod sse4a;
 mod tally;
 #[cfg(test)]
 mod testing;
 
+pub(crate) use ahead::rewrite;
+
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
-
-use ravana_core::switches::{Flag, Rule};
 
 use windows::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS,
@@ -61,17 +63,6 @@ const LINE: u64 = 64;
 
 /// Bytes of a cache line, as a length.
 const LINE_BYTES: usize = 64;
-
-/// Bytes before the `CLZERO` in a pointer loop: `mov rax, p` and
-/// `add p, step`.
-const TAIL_BEFORE: u64 = 7;
-
-/// Bytes from the `CLZERO` in a pointer loop to the end of the loop.
-const TAIL_AFTER: u64 = 8;
-
-/// Whether a pointer loop is finished at its first fault:
-/// `RAVANA_ZERO_LOOPS`, on unless 0.
-static ZERO_LOOPS: Flag = Flag::new("RAVANA_ZERO_LOOPS", Rule::OnUnlessZero);
 
 /// Flag bits a compare sets: carry, parity, adjust, zero, sign, overflow.
 const COMPARE_FLAGS: u32 = 0x8D5;
@@ -143,115 +134,6 @@ fn zeroing_loop(code: &[u8; 12]) -> Option<Loop> {
         end: high + ((cmp_modrm >> 3) & 7),
         length: 12,
     })
-}
-
-/// A pointer loop found at its `CLZERO`: the pointer register, the end
-/// register and the step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Tail {
-    /// The general register number of the pointer.
-    pointer: u8,
-    /// The general register number holding the end.
-    end: u8,
-    /// Bytes the pointer grows by each line.
-    step: u64,
-}
-
-/// The source register of a `mov rax, r64` in either encoding. `None` for
-/// any other instruction.
-const fn moved_into_rax(rex: u8, op: u8, modrm: u8) -> Option<u8> {
-    if modrm & 0xC0 != 0xC0 {
-        return None;
-    }
-    let reg = (modrm >> 3) & 7;
-    let rm = modrm & 7;
-    match (rex, op) {
-        (0x48, 0x89) if rm == 0 => Some(reg),
-        (0x4C, 0x89) if rm == 0 => Some(8 + reg),
-        (0x48, 0x8B) if reg == 0 => Some(rm),
-        (0x49, 0x8B) if reg == 0 => Some(8 + rm),
-        _ => None,
-    }
-}
-
-/// The left and right registers of a `cmp r64, r64` in either encoding.
-/// `None` for any other instruction.
-const fn compared(rex: u8, op: u8, modrm: u8) -> Option<(u8, u8)> {
-    if modrm & 0xC0 != 0xC0 || rex & 0xF8 != 0x48 || rex & 0x02 != 0 {
-        return None;
-    }
-    let reg = ((rex & 0x04) << 1) | ((modrm >> 3) & 7);
-    let rm = ((rex & 0x01) << 3) | (modrm & 7);
-    match op {
-        0x39 => Some((rm, reg)),
-        0x3B => Some((reg, rm)),
-        _ => None,
-    }
-}
-
-/// Recognizes `mov rax, p; add p, imm8; clzero; cmp p, end; jb head`.
-/// `code` starts at the loop head, so the `CLZERO` is [`TAIL_BEFORE`]
-/// bytes in.
-fn zeroing_tail(code: &[u8; 15]) -> Option<Tail> {
-    let [
-        mov_rex,
-        mov_op,
-        mov_modrm,
-        add_rex,
-        add_op,
-        add_modrm,
-        step,
-        zero_0,
-        zero_1,
-        zero_2,
-        cmp_rex,
-        cmp_op,
-        cmp_modrm,
-        jump,
-        back,
-    ] = *code;
-    let pointer = moved_into_rax(mov_rex, mov_op, mov_modrm)?;
-    let added = match add_rex {
-        0x48 => add_modrm & 7,
-        0x49 => 8 + (add_modrm & 7),
-        _ => return None,
-    };
-    let (left, end) = compared(cmp_rex, cmp_op, cmp_modrm)?;
-    let shape = add_op == 0x83
-        && add_modrm & 0xF8 == 0xC0
-        && [zero_0, zero_1, zero_2] == CLZERO
-        && jump == 0x72
-        && back == 0xF1;
-    let registers =
-        pointer != 0 && added == pointer && left == pointer && end != pointer && end != 0;
-    (shape && registers && step & 0x80 == 0 && step != 0).then_some(Tail {
-        pointer,
-        end,
-        step: u64::from(step),
-    })
-}
-
-/// Sets general register `number` of `context` to `value`. Registers are
-/// numbered as in the instruction encoding.
-const fn set_register(context: &mut CONTEXT, number: u8, value: u64) {
-    match number {
-        0 => context.Rax = value,
-        1 => context.Rcx = value,
-        2 => context.Rdx = value,
-        3 => context.Rbx = value,
-        4 => context.Rsp = value,
-        5 => context.Rbp = value,
-        6 => context.Rsi = value,
-        7 => context.Rdi = value,
-        8 => context.R8 = value,
-        9 => context.R9 = value,
-        10 => context.R10 = value,
-        11 => context.R11 = value,
-        12 => context.R12 = value,
-        13 => context.R13 = value,
-        14 => context.R14 = value,
-        _ => context.R15 = value,
-    }
 }
 
 /// General register `number` of `context`, in the instruction set's order.
@@ -433,59 +315,10 @@ unsafe fn answer(context: &mut CONTEXT) -> (i32, Option<tally::Kind>, u64) {
         note(site, "a CLZERO zeroing loop");
         return (CONTINUE_EXECUTION, Some(tally::Kind::Loop), lines);
     }
-    if let Some(tail) = ZERO_LOOPS.on().then(|| unsafe { tail_at(site) }).flatten() {
-        let lines = unsafe { finish_tail(context, tail) };
-        note(site, "a CLZERO zeroing loop of its own pointer");
-        return (CONTINUE_EXECUTION, Some(tally::Kind::Loop), lines);
-    }
     unsafe { zero_line(context.Rax) };
     context.Rip = site + 3;
     note(site, "a CLZERO line");
     (CONTINUE_EXECUTION, Some(tally::Kind::Line), 1)
-}
-
-/// The pointer loop whose `CLZERO` is at `site`, if the code around it is
-/// one. `None` when the bytes before it are on a page that cannot be read.
-///
-/// # Safety
-///
-/// `site` is a faulting instruction's, so its own page can be read.
-unsafe fn tail_at(site: u64) -> Option<Tail> {
-    let head = site.checked_sub(TAIL_BEFORE)?;
-    let start = usize::try_from(head).ok()?;
-    if (head & !0xFFF) != (site & !0xFFF) && !ravana_sys::vm::readable(start, 1) {
-        return None;
-    }
-    let code = unsafe { code_at(head) };
-    zeroing_tail(code.first_chunk::<15>()?)
-}
-
-/// Finishes the pointer loop `tail` whose `CLZERO` faulted in `context`.
-/// Zeroes the line in `rax` and every line the loop would still zero. Sets
-/// `rax`, the pointer and the flags as the last pass does, and moves past
-/// the loop. Returns the number of lines zeroed.
-///
-/// # Safety
-///
-/// The lines are writable game memory, as they are for the loop's own
-/// `CLZERO`.
-unsafe fn finish_tail(context: &mut CONTEXT, tail: Tail) -> u64 {
-    let end = register(context, tail.end);
-    let mut pointer = register(context, tail.pointer);
-    let mut line = context.Rax;
-    unsafe { zero_line(line) };
-    let mut lines = 1;
-    while pointer < end {
-        line = pointer;
-        pointer = pointer.wrapping_add(tail.step);
-        unsafe { zero_line(line) };
-        lines += 1;
-    }
-    context.Rax = line;
-    set_register(context, tail.pointer, pointer);
-    context.EFlags = compare_flags(context.EFlags, pointer, end);
-    context.Rip += TAIL_AFTER;
-    lines
 }
 
 /// Logs console instruction sites the first times they are met.
@@ -502,7 +335,7 @@ mod tests {
     use ravana_sys::cpu::Extension;
 
     use super::testing::Page;
-    use super::{Loop, Tail, compare_flags, install, tally, zeroing_loop, zeroing_tail};
+    use super::{Loop, compare_flags, install, tally, zeroing_loop};
 
     /// The handler, installed once for these tests.
     static INSTALLED: Once = Once::new();
@@ -535,82 +368,6 @@ mod tests {
             .map(|line| line.iter().all(|&byte| byte == 0))
             .collect();
         (returned, start, read)
-    }
-
-    /// The pointer's zeroing loop is recognized in both forms of its move
-    /// and its compare, with the upper registers; a loop of another shape,
-    /// a pointer the add or the compare does not name, an end that is the
-    /// pointer, `rax` as the pointer and a step of nothing are not.
-    #[test]
-    fn pointer_loops() {
-        let high = [
-            0x4C, 0x89, 0xC0, 0x49, 0x83, 0xC0, 0x40, 0x0F, 0x01, 0xFC, 0x49, 0x39, 0xD0, 0x72,
-            0xF1,
-        ];
-        assert_eq!(
-            zeroing_tail(&high),
-            Some(Tail {
-                pointer: 8,
-                end: 2,
-                step: 64
-            })
-        );
-        let low = [
-            0x48, 0x8B, 0xC1, 0x48, 0x83, 0xC1, 0x40, 0x0F, 0x01, 0xFC, 0x49, 0x3B, 0xC9, 0x72,
-            0xF1,
-        ];
-        assert_eq!(
-            zeroing_tail(&low),
-            Some(Tail {
-                pointer: 1,
-                end: 9,
-                step: 64
-            })
-        );
-        let mut other = high;
-        other[14] = 0xF0;
-        assert_eq!(zeroing_tail(&other), None);
-        let mut added = high;
-        added[3] = 0x48;
-        assert_eq!(zeroing_tail(&added), None);
-        let mut itself = high;
-        itself[10] = 0x4D;
-        itself[12] = 0xC0;
-        assert_eq!(zeroing_tail(&itself), None);
-        let mut nothing = high;
-        nothing[6] = 0;
-        assert_eq!(zeroing_tail(&nothing), None);
-        let rax = [
-            0x48, 0x89, 0xC0, 0x48, 0x83, 0xC0, 0x40, 0x0F, 0x01, 0xFC, 0x48, 0x39, 0xD0, 0x72,
-            0xF1,
-        ];
-        assert_eq!(zeroing_tail(&rax), None);
-    }
-
-    /// On a processor without `CLZERO`, a zeroing loop of its own pointer
-    /// faults once at its `CLZERO` and is done whole: every line from the
-    /// start to the end is zero, the line after it kept, `rax` the last line
-    /// zeroed, and its site counted once a call.
-    #[test]
-    fn pointer_loops_are_done_whole() {
-        if Extension::Clzero.is_supported() {
-            return;
-        }
-        INSTALLED.call_once(install);
-        let (page, tail) = function(&[
-            0x4C, 0x8B, 0xC1, 0x4C, 0x89, 0xC0, 0x49, 0x83, 0xC0, 0x40, 0x0F, 0x01, 0xFC, 0x49,
-            0x39, 0xD0, 0x72, 0xF1, 0xC3,
-        ]);
-        let site = page.at(10);
-        let (returned, start, read) = zeroed(tail, 16);
-        assert_eq!(returned, (start + 64 * 15) as u64);
-        assert!(read[..16].iter().all(|&zero| zero), "{read:?}");
-        assert!(!read[16]);
-        assert_eq!(tally::faults_at(site), Some(1));
-        let (_, _, read) = zeroed(tail, 1);
-        assert!(read[0] && !read[1]);
-        assert_eq!(tally::faults_at(site), Some(2));
-        std::mem::forget(page);
     }
 
     /// On a processor without `CLZERO`, the zeroing loop at its `CLZERO`

@@ -338,8 +338,9 @@ fn stores_on_a_context() {
 }
 
 /// Trampolines do what the emulation does, for every pair of registers
-/// and fields from whole bytes to fields past bit 63, and keep the flags
-/// and every other register.
+/// and fields from whole bytes to fields past bit 63, and for the register
+/// form of `INSERTQ` the fields its source's high quadword happens to
+/// hold, and keep the flags and every other register.
 #[test]
 fn trampolines_match_the_emulation() {
     let page = Page::new();
@@ -359,6 +360,15 @@ fn trampolines_match_the_emulation() {
         (0x50, 0xC4),
     ];
     let mut instructions = Vec::new();
+    for &dest in &registers {
+        for &source in &registers {
+            instructions.push(Sse4a::Insert {
+                dest,
+                source,
+                field: Field::Register,
+            });
+        }
+    }
     for &(length, index) in &fields {
         for &dest in &registers {
             instructions.push(Sse4a::Extract {
@@ -400,16 +410,83 @@ fn trampolines_match_the_emulation() {
     }
 }
 
-/// The register forms and the stores have no trampoline, and a jump out of
-/// reach makes none.
+/// The trampoline of `INSERTQ`'s register form reads its field from the
+/// source's high quadword as the emulation does, the other bits of the
+/// quadword set: a length of 0, which is 64, fields from bit 0 to 63, and
+/// fields running past bit 63.
+#[test]
+fn register_fields_match_the_emulation() {
+    let page = Page::new();
+    let (entry, back, at) = (0, 0x400, 0x800);
+    page.write(back, &epilogue());
+    let instruction = Sse4a::Insert {
+        dest: 3,
+        source: 9,
+        field: Field::Register,
+    };
+    page.write(
+        at,
+        &trampoline(instruction, page.at(at), page.at(back)).unwrap(),
+    );
+    let mut start = prologue();
+    let jump = i32::try_from(at - (entry + start.len() + 5)).unwrap();
+    start.push(0xE9);
+    start.extend(jump.to_le_bytes());
+    page.write(entry, &start);
+    for (seed, (length, index)) in (1..).zip([
+        (0, 0),
+        (0, 8),
+        (1, 63),
+        (63, 1),
+        (8, 60),
+        (16, 16),
+        (32, 40),
+    ]) {
+        let mut before = file(seed, 0x8D7);
+        before[19] = 0xFFFF_FFFF_FFFF_C0C0 | length | (index << 8);
+        let mut after = before;
+        page.call(entry, &mut after);
+        let mut context = context_of(&before);
+        unsafe { run(instruction, &mut context, 0) };
+        assert_eq!(
+            after[..32].to_vec(),
+            registers_of(&context),
+            "{length} {index}"
+        );
+        let field = [length, index].map(|bits| u8::try_from(bits).unwrap());
+        let expected = insert(before[6], before[18], field[0], field[1]);
+        assert_eq!([after[6], after[7]], [expected, 0], "{length} {index}");
+    }
+}
+
+/// `EXTRQ`'s register form and the stores have no trampoline, `INSERTQ`'s
+/// register form has one, and a jump out of reach makes none.
 #[test]
 fn some_forms_have_no_trampoline() {
+    let extract = Sse4a::Extract {
+        dest: 0,
+        source: 1,
+        field: Field::Register,
+    };
+    assert_eq!(trampoline(extract, 0x1000, 0x2000), None);
+    let store = Sse4a::Store {
+        source: 0,
+        bytes: 8,
+        address: Memory {
+            base: Base::Register(1),
+            index: None,
+            scale: 0,
+            displacement: 0,
+            narrow: false,
+        },
+    };
+    assert_eq!(trampoline(store, 0x1000, 0x2000), None);
     let register = Sse4a::Insert {
         dest: 0,
         source: 1,
         field: Field::Register,
     };
-    assert_eq!(trampoline(register, 0x1000, 0x2000), None);
+    assert!(trampoline(register, 0x1000, 0x2000).is_some_and(|code| code.len() % 16 == 0));
     let immediate = Sse4a::Insert {
         dest: 0,
         source: 1,
