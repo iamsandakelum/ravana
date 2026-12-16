@@ -47,6 +47,7 @@ mod pad_effects;
 mod pad_shown;
 mod pager;
 mod phases;
+mod pools;
 mod private;
 mod process_heaps;
 mod rain_range;
@@ -509,6 +510,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     keyboard::install(base, BUILD.get());
     pad_effects::install(base, BUILD.get());
     first_person::install(base, BUILD.get());
+    pools::install(base, BUILD.get());
     views::install(base, BUILD.get());
     graph::install(base, BUILD.get());
     shape::install(base, BUILD.get());
