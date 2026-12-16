@@ -15,8 +15,10 @@
 //! request writes is asked of the streamed levels' tokens at its enqueue:
 //! a request into one of their buffers holds its memory to its end and
 //! says what it brought before any status after it is written, and one at
-//! a token or straddling a buffer is refused unrun. Each command keeps when
-//! it came to where it stands, for the line a second ([`super::second`]).
+//! a token or straddling a buffer is refused unrun. A read holds its file
+//! until it has run or is dropped unrun ([`super::hold`]). Each command
+//! keeps when it came to where it stands, for the line a second
+//! ([`super::second`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -30,6 +32,7 @@ use windows::core::PCWSTR;
 
 use ravana_graphics::resource::tokens::{self, Destination};
 
+use super::hold::FileHold;
 use super::request::Request;
 use super::{StatusArray, execute, log, read, second, tables};
 use crate::com::{self, E_INVALIDARG, S_OK, Shared};
@@ -143,9 +146,9 @@ pub enum Mark {
 /// A command a queue holds.
 #[derive(Debug)]
 pub enum Command {
-    /// A read request, when it was enqueued, for the streaming log, and
-    /// where its bytes go, asked at its enqueue.
-    Read(Request, u64, Destination),
+    /// A read request, when it was enqueued, for the streaming log, where
+    /// its bytes go, asked at its enqueue, and its hold on its file.
+    Read(Request, u64, Destination, FileHold),
     /// A mark.
     Mark(Mark),
 }
@@ -178,6 +181,8 @@ struct Waiting {
     since: Instant,
     /// Where its bytes go.
     destination: Destination,
+    /// Its hold on its file.
+    file: FileHold,
 }
 
 /// A read running.
@@ -279,6 +284,8 @@ pub struct Job {
     pub submitted: u64,
     /// Where its bytes go, asked at its enqueue.
     pub destination: Destination,
+    /// Its hold on its file, let go once the job is dropped.
+    pub file: FileHold,
 }
 
 /// The scheduler's state.
@@ -423,7 +430,7 @@ impl State {
             let sequence = self.next_sequence;
             self.next_sequence += 1;
             match command {
-                Command::Read(request, enqueued, destination) => {
+                Command::Read(request, enqueued, destination, file) => {
                     lane.reads.push_back(Waiting {
                         sequence,
                         request,
@@ -431,6 +438,7 @@ impl State {
                         submitted,
                         since,
                         destination,
+                        file,
                     });
                 }
                 Command::Mark(mark) => lane.marks.push_back((sequence, mark, since)),
@@ -489,6 +497,7 @@ impl State {
             enqueued: read.enqueued,
             submitted: read.submitted,
             destination: read.destination,
+            file: read.file,
         })
     }
 
@@ -637,12 +646,12 @@ fn writes_to(request: &Request) -> Option<(usize, usize)> {
 }
 
 /// Drops a command that will never run, letting go of what it holds, a
-/// read's hold on a buffer of the tokens' among it.
+/// read's hold on a buffer of the tokens' and on its file among it.
 fn drop_command(command: Command, out: &mut Vec<Completion>) {
     match command {
         Command::Mark(Mark::Status { array, .. }) => out.push(Completion::ReleaseArray(array)),
         Command::Mark(Mark::Signal { fence, .. }) => out.push(Completion::ReleaseFence(fence)),
-        Command::Read(_, _, destination) => drop(destination),
+        Command::Read(_, _, destination, file) => drop((destination, file)),
         Command::Mark(Mark::Event(_)) => {}
     }
 }

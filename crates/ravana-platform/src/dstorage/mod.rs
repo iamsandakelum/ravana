@@ -3,7 +3,8 @@
 //! status arrays; queues take read requests that may inflate zlib data
 //! or unpack BCPack data on the way, and write an address or physical
 //! pages by number. Requests start when the game submits them, run side
-//! by side on the platform's workers, and complete in queue order. This
+//! by side on the platform's workers, and complete in queue order. Each
+//! read holds its file from its enqueue until it has run ([`hold`]). This
 //! is the platform's own implementation over Windows file reads; no
 //! DirectStorage runtime is involved.
 
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
 
+use self::hold::FileHold;
 use self::read::Reader;
 use self::request::Request;
 use self::scheduler::{Command, Mark};
@@ -22,6 +24,7 @@ use crate::com::{
 use crate::{ffi, files};
 
 pub mod execute;
+pub mod hold;
 pub mod log;
 pub mod read;
 pub mod request;
@@ -448,8 +451,8 @@ unsafe extern "system" fn get_stats(_this: *mut c_void, out: *mut [u8; 0x100]) {
     }
 }
 
-/// A file's close: reads already running hold the file, so its handle
-/// closes with the last reference.
+/// A file's close: its handle closes with the last reference, which a read
+/// queued or running holds ([`hold`]).
 extern "system" fn close_file(_this: *mut c_void) {}
 
 /// A file's handle: a new one the game closes itself.
@@ -507,7 +510,8 @@ unsafe fn lane(this: *mut c_void) -> u64 {
 }
 
 /// Enqueues a copy of the request at `request`, with where its bytes go as
-/// the streamed levels' tokens answer at its enqueue; null does nothing.
+/// the streamed levels' tokens answer at its enqueue and a hold on its file
+/// ([`hold`]); null does nothing.
 ///
 /// # Safety
 ///
@@ -519,9 +523,10 @@ unsafe extern "system" fn enqueue_request(this: *mut c_void, request: *const Req
     }
     let request = unsafe { request.read_unaligned() };
     let destination = scheduler::destination_of(&request);
+    let file = FileHold::of(&request);
     scheduler::enqueue(
         unsafe { lane(this) },
-        Command::Read(request, log::stamp(), destination),
+        Command::Read(request, log::stamp(), destination, file),
     );
 }
 
