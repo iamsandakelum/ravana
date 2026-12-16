@@ -228,6 +228,9 @@ struct Input {
     /// Whether the player's hands were empty at the last read of the game;
     /// `None` when that could not be read.
     unarmed: Option<bool>,
+    /// Whether the left button pressed the melee attack too at the last
+    /// step; none before the first.
+    punching: Option<bool>,
     /// The phone's screen as last read, for the log.
     phone: context::Phone,
     /// How many keys were let go for Windows saying they were up, for the
@@ -296,6 +299,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         let_go: 0,
         switches: 0,
         unarmed: None,
+        punching: None,
         phone: context::Phone::default(),
     };
     if let Some(window) = input.window {
@@ -458,7 +462,9 @@ impl Input {
         } else {
             self.unarmed
         };
-        let punch = unarmed_click() && motion::punches(&table.settings().mouse, context, hands);
+        let wanted = unarmed_click() && motion::punches(&table.settings().mouse, context, hands);
+        let punch = motion::punch_held(wanted, self.gate.holds(Key::mouse(1)), self.punching);
+        self.punching = Some(punch);
         self.routes.clear();
         if punch && let Some(control) = melee_control(table) {
             self.routes.push(Route {

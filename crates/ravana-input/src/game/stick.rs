@@ -178,20 +178,16 @@ impl Readers {
     /// input that reads it, or, while none looks around, the wheel's
     /// selection on foot, `seated` saying whether the player sits in a
     /// vehicle, where a pointer held on the radio's list would keep
-    /// changing the station, else another input.
+    /// changing the station. Another input leaves the mouse to the camera.
     #[must_use]
     pub(crate) const fn given_to(self, seated: bool) -> Option<u32> {
         if let Some(hash) = self.minigame {
             return Some(hash);
         }
-        if self.look {
+        if self.look || seated {
             return None;
         }
-        match (self.wheel, self.other) {
-            (Some(_), _) if seated => None,
-            (Some(hash), _) | (None, Some(hash)) => Some(hash),
-            (None, None) => None,
-        }
+        self.wheel
     }
 
     /// The inputs that read the stick, by their names' hashes, the first
@@ -492,9 +488,9 @@ mod tests {
             "the camera keeps it while it looks"
         );
         set_live(&mut memory, 1, false);
-        assert_eq!(
-            live.stick_readers().unwrap().given_to(false),
-            Some(0x1234_5678)
+        assert!(
+            live.stick_readers().unwrap().given_to(false).is_none(),
+            "an input of no minigame leaves the mouse to the camera"
         );
         turn_off(&mut memory, 3);
         assert!(

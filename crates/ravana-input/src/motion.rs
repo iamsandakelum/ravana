@@ -274,9 +274,20 @@ fn counts_f32(counts: i32) -> f32 {
     counts as f32
 }
 
+/// Whether the left button presses the melee attack too, as `wanted` asks
+/// now: a change waits while the button is `held`, keeping what it
+/// pressed `before`, so a held button never starts or stops punching as
+/// the game turns its fight's inputs on and off under it.
+pub(crate) const fn punch_held(wanted: bool, held: bool, before: Option<bool>) -> bool {
+    match before {
+        Some(before) if held => before,
+        _ => wanted,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Look, Pointer, Speed, Wheel, aims, pull, punches, steers};
+    use super::{Look, Pointer, Speed, Wheel, aims, pull, punch_held, punches, steers};
     use crate::action::Control;
     use crate::context::Context;
     use crate::context::Micros;
@@ -548,5 +559,18 @@ mod tests {
         ));
         mouse.unarmed_click = UnarmedClick::Attack;
         assert!(!punches(&mouse, on_foot, Some(true)));
+    }
+
+    /// The melee route follows what is asked while the left button is up,
+    /// and keeps what it pressed while the button is held, the first
+    /// step taking what is asked either way.
+    #[test]
+    fn a_held_button_keeps_its_route() {
+        assert!(punch_held(true, false, Some(false)));
+        assert!(!punch_held(false, false, Some(true)));
+        assert!(!punch_held(true, true, Some(false)));
+        assert!(punch_held(false, true, Some(true)));
+        assert!(punch_held(true, true, None));
+        assert!(!punch_held(false, true, None));
     }
 }
