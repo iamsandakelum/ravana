@@ -5,6 +5,8 @@
 //! and, where fields are loaded, by address arithmetic; and that the code
 //! kept outside the walks runs under no condition a walk makes.
 
+use std::collections::BTreeSet;
+
 use super::Listed;
 use super::checks::{End, Range, data_sources, reads_of, status_test, walk_defs};
 use super::lanes::{ANYWHERE, Lanes, Live, Reads, TOO_LARGE, other_lanes};
@@ -16,6 +18,13 @@ use crate::lanes::bdd::Node;
 
 /// EXEC's low dword.
 const EXEC_LOW: Register = Register::scalar(EXEC as u16);
+
+/// Which reads the live analysis passes over: an instruction's read of a
+/// register.
+type Skip<'a> = &'a dyn Fn(&Op, Register) -> bool;
+
+/// Which registers the live analysis follows.
+type Tracked<'a> = &'a dyn Fn(Register) -> bool;
 
 /// EXEC's high dword, the upper lanes of a wave of 64.
 const EXEC_HIGH: Register = Register::scalar(EXEC as u16 + 1);
@@ -41,7 +50,11 @@ fn add_read(lanes: &mut Lanes<'_>, live: &mut Live, register: Register, at: usiz
 }
 
 /// The checks made on the lane conditions: check four, the reads of the
-/// node pointers the walks leave, and the structure memory's.
+/// node pointers the walks leave, and the structure memory's. Each walk's
+/// registers are followed apart from the others', as no register's reads
+/// change another's, and the conditions a walk's check makes are given
+/// back after it, so a program of many walks needs no more room than its
+/// largest walk.
 pub(super) fn lane_checks(
     listed: &Listed,
     program: &Program,
@@ -54,6 +67,7 @@ pub(super) fn lane_checks(
         if lanes.walk_of[block].is_some() || lanes.index[block] == usize::MAX {
             continue;
         }
+        let mark = lanes.mark();
         for place in 0..program.blocks[block].ops.len() {
             if let Some(guard) = lanes.guards[block][place]
                 && lanes.forget_walks(guard) != guard
@@ -64,10 +78,23 @@ pub(super) fn lane_checks(
                 ));
             }
         }
+        lanes.rollback(mark);
     }
-    let (live, at_c) = lane_live_in(program, lanes, ends, &|_, _| false)?;
     for (walk, (inside, end)) in walks.iter().zip(ends).enumerate() {
         let defined = walk_defs(program, inside, end.body.as_ref(), end.vcc_kept);
+        let mark = lanes.mark();
+        let tracked = |register: Register| defined.contains(&register);
+        let starts: Vec<usize> = std::iter::once(end.x)
+            .chain(end.body.as_ref().map(|range| range.c.0))
+            .collect();
+        let domain = reached_from(program, &starts);
+        let (live, at_c) = lane_live_in(
+            program,
+            lanes,
+            ends,
+            (&|_, _| false, &tracked),
+            Some(&domain),
+        )?;
         let x = x_reach(lanes, walk, end.x);
         let read = live[end.x].iter().find(|&(register, reads)| {
             !exec_dword(*register)
@@ -86,13 +113,18 @@ pub(super) fn lane_checks(
             ));
         }
         if let Some(range) = &end.body {
+            let across = across_body(program, lanes, range);
             let into = at_c[walk].iter().find(|&(register, reads)| {
                 !exec_dword(*register)
                     && defined.contains(register)
                     && !end.walk.candidate(*register)
-                    && reads
-                        .keys()
-                        .any(|&block| block == ANYWHERE || range.blocks[block])
+                    && reads.keys().any(|&block| {
+                        if block == ANYWHERE {
+                            across.contains(register)
+                        } else {
+                            range.blocks[block]
+                        }
+                    })
             });
             if let Some((register, _)) = into {
                 return Err(format!(
@@ -101,10 +133,48 @@ pub(super) fn lane_checks(
                 ));
             }
         }
+        lanes.rollback(mark);
     }
+    let mark = lanes.mark();
     pointer_reads(listed, program, lanes, ends)?;
+    lanes.rollback(mark);
     super::memory::check(listed, program, lanes, walks, ranges)
         .map_err(|why| format!("structure memory: {why}"))
+}
+
+/// The blocks reached from `starts`, themselves among them.
+fn reached_from(program: &Program, starts: &[usize]) -> Vec<bool> {
+    let mut reached = vec![false; program.blocks.len()];
+    let mut waiting: Vec<usize> = starts.to_vec();
+    while let Some(block) = waiting.pop() {
+        if !std::mem::replace(&mut reached[block], true) {
+            waiting.extend(program.blocks[block].exit.successors());
+        }
+    }
+    reached
+}
+
+/// The VGPRs the instructions of the body `range` read from other lanes:
+/// what another lane holds while the body runs, which for a lane still at
+/// C is what the walk left it. A read of other lanes outside the body runs
+/// while no lane stands in it, and sees what the walk leaves after X.
+fn across_body(program: &Program, lanes: &Lanes<'_>, range: &Range) -> BTreeSet<Register> {
+    let mut read = BTreeSet::new();
+    for (block, held) in program.blocks.iter().enumerate() {
+        for (place, op) in held.ops.iter().enumerate() {
+            if range.contains(block, place)
+                && other_lanes(op, &lanes.own)
+                && !op.machine.name().starts_with("v_readfirstlane")
+            {
+                read.extend(
+                    reads_of(program, op)
+                        .into_iter()
+                        .filter(|register| register.is_vector()),
+                );
+            }
+        }
+    }
+    read
 }
 
 /// A node pointer a walk leaves is read after X only by the status test
@@ -134,7 +204,8 @@ fn pointer_reads(
             && (status_test(op, register)
                 || fields && data_sources(op).is_some_and(|data| data.contains(&register)))
     };
-    let other = lane_live_in(program, lanes, ends, &skip)?.0;
+    let tracked = |register: Register| pointers.contains(&register);
+    let other = lane_live_in(program, lanes, ends, (&skip, &tracked), None)?.0;
     for (walk, end) in ends.iter().enumerate() {
         let held = end.walk;
         let hits = held
@@ -188,13 +259,19 @@ fn pointer_reads(
 /// the commit step reads it there alone. Each read keeps the lanes
 /// in which it still sees the value: a vector write under a guard takes the
 /// guard's lanes out of them, any other write ends it. A read `skip` holds
-/// for does not count. Also, per walk, what is live at its body's C.
+/// for does not count, and only the registers `tracked` holds are followed,
+/// each register's reads being followed apart from the others'; where a
+/// `domain` is given, only its blocks are, which must take in every
+/// successor of each of them, as what is live at a block comes from its
+/// successors alone. Also, per walk, what is live at its body's C.
 pub(super) fn lane_live_in(
     program: &Program,
     lanes: &mut Lanes<'_>,
     ends: &[End<'_>],
-    skip: &dyn Fn(&Op, Register) -> bool,
+    (skip, tracked): (Skip<'_>, Tracked<'_>),
+    domain: Option<&[bool]>,
 ) -> Result<(Vec<Live>, Vec<Live>), String> {
+    let skip = |op: &Op, register: Register| skip(op, register) || !tracked(register);
     let guarded: Vec<bool> = ends
         .iter()
         .map(|end| entry_guarded(program, &lanes.guards, end.e))
@@ -208,10 +285,15 @@ pub(super) fn lane_live_in(
         }
         changed = false;
         for block in (0..program.blocks.len()).rev() {
+            if domain.is_some_and(|domain| !domain[block]) {
+                continue;
+            }
             if let Some(walk) = ends.iter().position(|end| end.e == block) {
                 let mut now = head(lanes, ends, &guarded, &live, &at_c, walk);
                 for register in ends[walk].walk.inputs().into_iter().chain([EXEC_LOW]) {
-                    add_read(lanes, &mut now, register, block, Node::TRUE);
+                    if tracked(register) {
+                        add_read(lanes, &mut now, register, block, Node::TRUE);
+                    }
                 }
                 if now != live[block] {
                     live[block] = now;
@@ -235,7 +317,9 @@ pub(super) fn lane_live_in(
                         .as_ref()
                         .map_or(0, |body| body.decision);
                     let at_j = lanes.guards[block][range.j.1].unwrap_or(Node::TRUE);
-                    add_read(lanes, &mut after, vector(decision), block, at_j);
+                    if tracked(vector(decision)) {
+                        add_read(lanes, &mut after, vector(decision), block, at_j);
+                    }
                     (range.j.1, after)
                 } else {
                     (
@@ -243,7 +327,7 @@ pub(super) fn lane_live_in(
                         successors(program, lanes, &live, block)?,
                     )
                 };
-                backward(program, lanes, block, from..to, &mut now, skip);
+                backward(program, lanes, block, from..to, &mut now, &skip);
                 let into = if block == range.c.0 {
                     &mut at_c[walk]
                 } else {
@@ -265,7 +349,7 @@ pub(super) fn lane_live_in(
                 block,
                 0..program.blocks[block].ops.len(),
                 &mut now,
-                skip,
+                &skip,
             );
             if now != live[block] {
                 live[block] = now;

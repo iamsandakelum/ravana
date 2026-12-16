@@ -13,11 +13,11 @@ use std::collections::BTreeSet;
 use super::lanes::Lanes;
 use super::query::{QueryOp, Step};
 use super::{
-    Body, COMMITTED_FIELDS, Commit, Listed, Mask, Meaning, Minimum, SPARES, STRUCTURE_VIEWS, Walk,
-    first_ordinal, program_views, vector,
+    Body, COMMITTED_FIELDS, Commit, FIELD_REGISTERS, Listed, Mask, Meaning, Minimum, SPARES,
+    STRUCTURE_VIEWS, Walk, first_ordinal, group, program_views, reloads, vector, view_slot,
 };
 use crate::front::graph::reverse_postorder;
-use crate::front::ir::{Op, Program, Value};
+use crate::front::ir::{Op, Program, Site, Value};
 use crate::isa::Encoding;
 use crate::isa::effects::{Register, effects};
 use crate::isa::fields::{EXEC, Field, VCC};
@@ -140,47 +140,25 @@ pub(super) struct End<'a> {
 pub(super) fn plan(listed: &Listed, prepared: &Prepared) -> Result<Plan, String> {
     let program = &prepared.program;
     let first = first_ordinal(listed.key);
-    let mut spare = program
-        .vgprs
-        .max(highest_vgpr(program).map_or(0, |vgpr| u16::from(vgpr) + 1));
+    let blocks = spare_blocks(listed, spare_start(program))?;
     let mut planned: Vec<Planned> = Vec::new();
     let mut walks: Vec<Vec<bool>> = Vec::new();
     let mut ranges: Vec<Option<Range>> = Vec::new();
-    for (place, walk) in listed.walks.iter().enumerate() {
+    reloaded(listed, prepared)?;
+    for ((place, walk), &(spare, fields)) in listed.walks.iter().enumerate().zip(&blocks) {
         let at = |why: String| format!("walk {place} (E {:#x}): {why}", walk.entry);
         let inside = check_walk(walk, program).map_err(at)?;
         meanings(walk).map_err(at)?;
-        if let Some(other) = walk.pair
-            && (other == place
-                || listed
-                    .walks
-                    .get(other)
-                    .is_none_or(|found| found.pair != Some(place)))
-        {
-            return Err(at(String::from(
-                "pair: the other walk does not name this one",
-            )));
-        }
+        grouped(listed, place).map_err(at)?;
         let range = match &walk.body {
             Some(body) => Some(check_body(walk, body, program, &inside).map_err(at)?),
             None => None,
         };
         let (vcc, serve) = loop_registers(walk, program, &inside, range.as_ref()).map_err(at)?;
-        if (walk.body.is_some() || !walk.loads.is_empty()) && spare + u16::from(SPARES) > 256 {
-            return Err(String::from("no spare VGPRs for the queries"));
-        }
-        let spare_at =
-            u8::try_from(spare).map_err(|_| String::from("no spare VGPRs for the queries"))?;
-        let fields = match walk.pair {
-            Some(other) if other < place => planned
-                .get(other)
-                .map_or(spare_at + COMMITTED_FIELDS, |earlier| earlier.fields),
-            _ => spare_at + COMMITTED_FIELDS,
-        };
         planned.push(Planned {
             ordinal: first + u32::try_from(place).unwrap_or(u32::MAX),
             walk,
-            spare: spare_at,
+            spare,
             fields,
             e: block_at(program, walk.entry).unwrap_or(0),
             x: block_at(program, walk.exit).unwrap_or(0),
@@ -192,7 +170,6 @@ pub(super) fn plan(listed: &Listed, prepared: &Prepared) -> Result<Plan, String>
         });
         walks.push(inside);
         ranges.push(range);
-        spare += u16::from(SPARES);
     }
     for (a, first_walk) in walks.iter().enumerate() {
         for (b, second_walk) in walks.iter().enumerate().skip(a + 1) {
@@ -219,11 +196,12 @@ pub(super) fn plan(listed: &Listed, prepared: &Prepared) -> Result<Plan, String>
             ));
         }
     }
-    if program_views(listed.walks).len() > STRUCTURE_VIEWS as usize {
+    if program_views(listed).len() > STRUCTURE_VIEWS as usize {
         return Err(format!(
             "more structure views than the {STRUCTURE_VIEWS} structure registers"
         ));
     }
+    copies_viewed(listed)?;
     let mut lanes = Lanes::new(prepared)?;
     lanes.set_walks(&walks);
     let checked = super::live::lane_checks(listed, program, &mut lanes, &walks, &ends, &ranges);
@@ -232,6 +210,152 @@ pub(super) fn plan(listed: &Listed, prepared: &Prepared) -> Result<Plan, String>
     }
     checked?;
     Ok(Plan { walks: planned })
+}
+
+/// The first VGPR above every register `program` names.
+fn spare_start(program: &Program) -> u16 {
+    program
+        .vgprs
+        .max(highest_vgpr(program).map_or(0, |vgpr| u16::from(vgpr) + 1))
+}
+
+/// The first spare VGPR and the first committed field VGPR of each walk
+/// of `listed`, its spares starting at `first`: where they fit below 256,
+/// [`SPARES`] of its own for each walk, a group's later walks writing the
+/// committed fields of its first; else, as a lane runs a program's walks
+/// one after another and reads a walk's other spares only inside it, one
+/// set of [`SPARES`] for every walk, the committed fields of the first
+/// group among them and those of each later group, with the view after
+/// them, past them. None where neither fits.
+pub(super) fn spare_blocks(listed: &Listed, first: u16) -> Result<Vec<(u8, u8)>, String> {
+    let walks = listed.walks;
+    let spares = u16::from(SPARES);
+    let needs = |walk: &Walk| walk.body.is_some() || !walk.loads.is_empty();
+    let own = walks.iter().enumerate().all(|(place, walk)| {
+        let spare = first + spares * u16::try_from(place).unwrap_or(u16::MAX);
+        spare < 256 && (!needs(walk) || spare + spares <= 256)
+    });
+    let narrow = |value: u16| u8::try_from(value).ok();
+    let mut blocks: Vec<(u8, u8)> = Vec::with_capacity(walks.len());
+    if own {
+        for place in 0..walks.len() {
+            let spare = first + spares * u16::try_from(place).unwrap_or(u16::MAX);
+            let fields = match group(walks, place).into_iter().min() {
+                Some(earlier) if earlier < place => blocks.get(earlier).map(|&(_, fields)| fields),
+                _ => narrow(spare + u16::from(COMMITTED_FIELDS)),
+            };
+            let block = narrow(spare).zip(fields);
+            blocks.push(block.ok_or("no spare VGPRs for the queries")?);
+        }
+        return Ok(blocks);
+    }
+    let firsts: Vec<usize> = (0..walks.len())
+        .filter_map(|place| group(walks, place).into_iter().min())
+        .fold(Vec::new(), |mut found, earliest| {
+            if !found.contains(&earliest) {
+                found.push(earliest);
+            }
+            found
+        });
+    let held = u16::from(FIELD_REGISTERS) + 1;
+    let groups = u16::try_from(firsts.len()).unwrap_or(u16::MAX);
+    if first + spares + held * groups.saturating_sub(1) > 256 {
+        return Err(String::from("no spare VGPRs for the queries"));
+    }
+    for place in 0..walks.len() {
+        let earliest = group(walks, place).into_iter().min().unwrap_or(place);
+        let rank = firsts
+            .iter()
+            .position(|&found| found == earliest)
+            .unwrap_or(0);
+        let rank = u16::try_from(rank).unwrap_or(u16::MAX);
+        let fields = if rank == 0 {
+            first + u16::from(COMMITTED_FIELDS)
+        } else {
+            first + spares + held * (rank - 1)
+        };
+        let block = narrow(first).zip(narrow(fields));
+        blocks.push(block.ok_or("no spare VGPRs for the queries")?);
+    }
+    Ok(blocks)
+}
+
+/// The check of the walk at `place` of `listed` against its group: a walk
+/// of no group is named by none; a walk of a group names another, and
+/// following each walk's next from it comes round to it, each walk named
+/// by one.
+fn grouped(listed: &Listed, place: usize) -> Result<(), String> {
+    let walks = listed.walks;
+    let named = walks.iter().filter(|walk| walk.pair == Some(place)).count();
+    let members = group(walks, place);
+    let fits = if walks.get(place).and_then(|walk| walk.pair).is_some() {
+        let last = members.last().copied().unwrap_or(place);
+        named == 1 && members.len() > 1 && walks[last].pair == Some(place)
+    } else {
+        named == 0
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err(String::from(
+            "group: following each walk's next does not come round to this one, each named once",
+        ))
+    }
+}
+
+/// The check of the loads of `listed` that load a view again: each and the
+/// earlier load it is listed with are the one `s_load_dwordx4` at their
+/// offsets, and the trace finds both reading one place, a constant offset
+/// of one base.
+fn reloaded(listed: &Listed, prepared: &Prepared) -> Result<(), String> {
+    let program = &prepared.program;
+    let place = |offset: u32| {
+        let (block, op) = unique_op(program, offset)?;
+        (program.blocks[block].ops[op].machine.name() == "s_load_dwordx4")
+            .then(|| prepared.trace.accesses.get(&Site { block, op }))
+            .flatten()
+            .filter(|address| address.computed.is_none())
+            .map(|address| (address.base, address.offset))
+    };
+    for &(again, earlier) in reloads(listed.key) {
+        let same = again != earlier && place(again).is_some() && place(again) == place(earlier);
+        if !same {
+            return Err(format!(
+                "views: the load at {again:#x} does not load the view the load at {earlier:#x} loads"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The check of the groups of `listed` whose loads read the host's copies:
+/// the walks of each trace at most two views, as a field step reads the
+/// copies of its own walk's view or of the one other view a lane's walk
+/// traced.
+fn copies_viewed(listed: &Listed) -> Result<(), String> {
+    let first = first_ordinal(listed.key);
+    for (place, walk) in listed.walks.iter().enumerate() {
+        let copied = walk.loads.iter().any(|(_, field)| field.copied().is_some());
+        if !copied {
+            continue;
+        }
+        let mut views: Vec<u32> = Vec::new();
+        for member in group(listed.walks, place) {
+            let ordinal = first + u32::try_from(member).unwrap_or(u32::MAX);
+            if let Some(slot) = view_slot(ordinal)
+                && !views.contains(&slot)
+            {
+                views.push(slot);
+            }
+        }
+        if views.len() > 2 {
+            return Err(format!(
+                "walk {place} (E {:#x}): its group traces more than two views and reads the host's copies",
+                walk.entry
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The scalar registers the replacement of a walk with a body takes: the

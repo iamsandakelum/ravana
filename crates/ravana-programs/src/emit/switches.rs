@@ -206,7 +206,9 @@ impl LoopLimit {
 /// states left without a round counter unless `RAVANA_COUNTED_LOOPS` is
 /// `0`; every walk with a body and every walk splitting its candidates by
 /// facing taking the candidates the card shows it, capped, unless
-/// `RAVANA_RT_CANDIDATES` is `0`, and while it is `0` the queries of the
+/// `RAVANA_RT_CANDIDATES` is `0`, the traced shadows' programs and the
+/// traced V-buffers' 32-bit builds lifted while it is on unless
+/// `RAVANA_RT_LIFT_TRACES` is `0`, and while it is `0` the queries of the
 /// listed programs whose walks of candidates not
 /// opaque hang the card taking every triangle as opaque unless
 /// `RAVANA_RT_OPAQUE` is `0`, the walks with a body of those of them
@@ -302,6 +304,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
             }),
         candidates: read("RAVANA_RT_CANDIDATES").as_deref() != Some("0"),
         opaque_rays: read("RAVANA_RT_OPAQUE").as_deref() != Some("0"),
+        lift_traces: read("RAVANA_RT_LIFT_TRACES").as_deref() != Some("0"),
         see_through: SeeThrough::parse(read("RAVANA_RT_SEE_THROUGH").as_deref()),
         steps: Steps::parse(read("RAVANA_RT_STEPS").as_deref()),
         see_through_steps: read("RAVANA_RT_SEE_THROUGH_STEPS").as_deref() != Some("0"),
@@ -869,6 +872,27 @@ mod tests {
         let both = set(&[("RAVANA_RT_CANDIDATES", "0"), ("RAVANA_RT_OPAQUE", "0")]);
         assert!(!both.candidates && !both.opaque_queries());
         assert!(!set(&[("RAVANA_RT_OPAQUE", "0")]).opaque_queries());
+    }
+
+    /// The traced shadows and V-buffers are lifted unless
+    /// `RAVANA_RT_LIFT_TRACES` is `0`, any other value keeping them, the
+    /// switch changing nothing else.
+    #[test]
+    fn traces_are_lifted_unless_switched_off() {
+        let read = |value: &'static str| {
+            lower_switches(move |name| (name == "RAVANA_RT_LIFT_TRACES").then(|| value.into()))
+        };
+        assert!(lower_switches(|_| None).lift_traces);
+        assert!(read("1").lift_traces);
+        let off = read("0");
+        assert!(!off.lift_traces);
+        assert_eq!(
+            super::LowerSwitches {
+                lift_traces: true,
+                ..off
+            },
+            super::LowerSwitches::default()
+        );
     }
 
     /// The ladder's switches read by name: nothing set gives the defaults;

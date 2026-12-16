@@ -460,9 +460,13 @@ pub(super) fn check(
             what.field() == Some(NodeField::Base)
         }),
     };
+    let mark = lanes.mark();
     unlisted_accesses(program, &kept, lanes, (&views, &pointers), &at)?;
+    lanes.rollback(mark);
     load_sources(program, &kept, lanes, (&views, &pointers), &at)?;
+    let mark = lanes.mark();
     pointer_uses(program, &kept, lanes, &at, &pointers)?;
+    lanes.rollback(mark);
     unknown_bits(program, &kept, lanes, &at)
 }
 
@@ -707,9 +711,30 @@ fn trail(
     steps.join(" < ")
 }
 
+/// The committed node pointers of the walks of `members` and the bases
+/// their listed loads read through them.
+fn group_pointers(
+    program: &Program,
+    pointers: &Pointers,
+    at: &BTreeMap<u32, Found>,
+    members: &[usize],
+) -> FastSet<Value> {
+    let mut from: FastSet<Value> = members
+        .iter()
+        .flat_map(|&member| pointers.committed[member].iter().copied())
+        .collect();
+    from.extend(loaded(program, at, &|member, loaded| {
+        members.contains(&member) && loaded == Loaded::Committed(NodeField::Base)
+    }));
+    from
+}
+
 /// Each listed load takes its address from its own walk: a root from its
-/// view, followed outside the walks; a field from its walk's or pair's
-/// pointers and the bases loaded through them.
+/// view, followed outside the walks; a field from the pointers of its
+/// walk's group and the bases loaded through them, and in no lane from
+/// another walk's, whose committed fields its group's registers do not
+/// hold; a candidate's field from its walk's candidate pointers. The
+/// conditions each group's or walk's loads take are given back after them.
 fn load_sources(
     program: &Program,
     kept: &Kept<'_>,
@@ -719,55 +744,86 @@ fn load_sources(
 ) -> Result<(), String> {
     let walks = kept.walks;
     let inside = |block: usize| kept.sets.iter().any(|set| set[block]);
-    let group =
-        |walk: usize| -> Vec<usize> { std::iter::once(walk).chain(walks[walk].pair).collect() };
     for (&offset, &(walk, what, block, place)) in at {
-        let (from, whose) = match what {
-            Loaded::Root => (views[walk].clone(), "view"),
-            Loaded::Committed(_) => {
-                let members = group(walk);
-                let mut from: FastSet<Value> = members
-                    .iter()
-                    .flat_map(|&member| pointers.committed[member].iter().copied())
-                    .collect();
-                from.extend(loaded(program, at, &|member, loaded| {
-                    members.contains(&member) && loaded == Loaded::Committed(NodeField::Base)
-                }));
-                (from, "committed pointers")
-            }
-            Loaded::Candidate(_) => {
-                let mut from = pointers.candidate[walk].clone();
-                from.extend(loaded(program, at, &|member, loaded| {
-                    member == walk && loaded == Loaded::Candidate(NodeField::Base)
-                }));
-                (from, "candidate's pointers")
-            }
-        };
-        let derived = if what == Loaded::Root {
-            let mut from = from;
-            while kept
-                .order
-                .iter()
-                .filter(|&&block| !inside(block))
-                .fold(false, |changed, &block| {
-                    follow(&program.blocks[block], &mut from) | changed
-                })
-            {}
-            reads_any(program, &program.blocks[block].ops[place], &from)
-        } else {
-            let from = kept.derive(lanes, &from);
-            kept.reads(lanes, &from, block, place)
-        };
-        if !derived {
-            return Err(match what {
-                Loaded::Root => format!(
-                    "the root load at {offset:#x} does not take its address from its walk's view"
-                ),
-                _ => format!(
-                    "the load at {offset:#x} does not take its address from its walk's {whose}"
-                ),
-            });
+        if what != Loaded::Root {
+            continue;
         }
+        let mut from = views[walk].clone();
+        while kept
+            .order
+            .iter()
+            .filter(|&&block| !inside(block))
+            .fold(false, |changed, &block| {
+                follow(&program.blocks[block], &mut from) | changed
+            })
+        {}
+        if !reads_any(program, &program.blocks[block].ops[place], &from) {
+            return Err(format!(
+                "the root load at {offset:#x} does not take its address from its walk's view"
+            ));
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for &(walk, what, _, _) in at.values() {
+        if let Loaded::Committed(_) = what {
+            let mut members = super::group(walks, walk);
+            members.sort_unstable();
+            if !groups.contains(&members) {
+                groups.push(members);
+            }
+        }
+    }
+    for members in groups {
+        let others: Vec<usize> = (0..walks.len())
+            .filter(|other| !members.contains(other))
+            .collect();
+        let mark = lanes.mark();
+        let own = group_pointers(program, pointers, at, &members);
+        let own = kept.derive(lanes, &own);
+        let foreign = group_pointers(program, pointers, at, &others);
+        let foreign = kept.derive(lanes, &foreign);
+        for (&offset, &(walk, what, block, place)) in at {
+            if !matches!(what, Loaded::Committed(_)) || !members.contains(&walk) {
+                continue;
+            }
+            if kept.reads(lanes, &foreign, block, place) {
+                return Err(format!(
+                    "the load at {offset:#x} may take its address from the pointers of a walk outside its walk's group"
+                ));
+            }
+            if !kept.reads(lanes, &own, block, place) {
+                return Err(format!(
+                    "the load at {offset:#x} does not take its address from its walk's committed pointers"
+                ));
+            }
+        }
+        lanes.rollback(mark);
+    }
+    for (walk, candidates) in pointers.candidate.iter().enumerate() {
+        let loads: Vec<(u32, usize, usize)> = at
+            .iter()
+            .filter(|&(_, &(owner, what, _, _))| {
+                owner == walk && matches!(what, Loaded::Candidate(_))
+            })
+            .map(|(&offset, &(_, _, block, place))| (offset, block, place))
+            .collect();
+        if loads.is_empty() {
+            continue;
+        }
+        let mark = lanes.mark();
+        let mut from = candidates.clone();
+        from.extend(loaded(program, at, &|member, loaded| {
+            member == walk && loaded == Loaded::Candidate(NodeField::Base)
+        }));
+        let from = kept.derive(lanes, &from);
+        for (offset, block, place) in loads {
+            if !kept.reads(lanes, &from, block, place) {
+                return Err(format!(
+                    "the load at {offset:#x} does not take its address from its walk's candidate's pointers"
+                ));
+            }
+        }
+        lanes.rollback(mark);
     }
     Ok(())
 }
@@ -1070,6 +1126,7 @@ fn unknown_bits(
         if unknown == 0 {
             continue;
         }
+        let mark = lanes.mark();
         derived_uses(program, kept, lanes, ((load_block, load_place), unknown, 0)).map_err(
             |refused| match refused {
                 Refused::TooLarge => String::from(TOO_LARGE),
@@ -1078,6 +1135,7 @@ fn unknown_bits(
                 ),
             },
         )?;
+        lanes.rollback(mark);
     }
     Ok(())
 }

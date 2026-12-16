@@ -1,33 +1,39 @@
 //! Tests of the lift's table and query steps.
 
 use super::checks::meanings;
+use super::checks::spare_blocks;
 use super::query::{LANE_VIEW, QueryOp, Step};
-use super::table::{OPAQUE, ROOTED, SEE_THROUGH, STEPS, TABLE};
+use super::table::{OPAQUE, RELOADS, ROOTED, SEE_THROUGH, STEPS, SWITCHED, TABLE};
 use super::{
-    CULL_BACK_FACING_TRIANGLES, CULL_FRONT_FACING_TRIANGLES, CULL_NON_OPAQUE, FORCE_NON_OPAQUE,
-    FORCE_OPAQUE, Lift, Lifted, Meaning, OPACITY, SKIP_PROCEDURAL_PRIMITIVES, STEP,
-    STRUCTURE_VIEWS, SeeThrough, Steps, bound_flags, bounded, capped, first_ordinal, key, keys,
-    listed, made_flags, pair_view, program_views, query_flags, step_flags, stepped, vector,
-    view_slot, walk,
+    COMMITTED_FIELDS, CULL_BACK_FACING_TRIANGLES, CULL_FRONT_FACING_TRIANGLES, CULL_NON_OPAQUE,
+    FIELD_REGISTERS, FORCE_NON_OPAQUE, FORCE_OPAQUE, Lift, Lifted, Meaning, OPACITY,
+    SKIP_PROCEDURAL_PRIMITIVES, SPARES, STEP, STRUCTURE_VIEWS, SeeThrough, Steps, bound_flags,
+    bounded, capped, first_ordinal, group, group_view, key, keys, listed, made_flags,
+    program_views, query_flags, step_flags, stepped, taken, vector, view_slot, viewed, walk,
 };
 use crate::emit::switches::{LadderSwitches, host_float};
 use crate::emit::translate::{Options, translate_lifted};
 use crate::isa::effects::Register;
 use crate::lower::options::{HostFacts, LowerSwitches};
 
-/// Every listed walk gives what its query can give, and each pair names
-/// the other.
+/// Every listed walk gives what its query can give, and the walks of each
+/// group name the next round to the first, a walk of a pair the other.
 #[test]
 fn listed_walks_give_what_queries_can() {
     for listed in TABLE {
         for (place, held) in listed.walks.iter().enumerate() {
             assert_eq!(meanings(held), Ok(()), "{:016x} walk {place}", listed.key);
-            if let Some(other) = held.pair {
-                assert_ne!(other, place);
-                assert_eq!(listed.walks[other].pair, Some(place));
+            let members = group(listed.walks, place);
+            if let Some(next) = held.pair {
+                assert_ne!(next, place);
+                assert_eq!(members[1], next);
+                let last = *members.last().unwrap();
+                assert_eq!(listed.walks[last].pair, Some(place));
+            } else {
+                assert_eq!(members, [place]);
             }
         }
-        assert!(program_views(listed.walks).len() <= STRUCTURE_VIEWS as usize);
+        assert!(program_views(listed).len() <= STRUCTURE_VIEWS as usize);
     }
 }
 
@@ -62,27 +68,49 @@ fn keys_read_as_short_hashes() {
     assert_eq!(format!("{:016x}", key(data)), printed);
 }
 
-/// Walks share a structure register exactly when they trace one view,
-/// ordinals count through the table, and a walk of a pair knows the other
-/// walk's view where it is another.
+/// Walks share a structure register exactly when they trace one view, a
+/// load of a view again standing for the earlier load of it, ordinals count
+/// through the table, and a walk of a group knows the one other view its
+/// group's walks trace.
 #[test]
 fn views_take_registers_in_order() {
     let mut ordinal = 0;
     for listed in TABLE {
-        let views = program_views(listed.walks);
+        let views = program_views(listed);
         let first = ordinal;
-        for held in listed.walks {
+        for (place, held) in listed.walks.iter().enumerate() {
             let slot = view_slot(ordinal).unwrap();
-            assert_eq!(views[slot as usize], held.view);
+            assert_eq!(views[slot as usize], viewed(listed.key, held.view));
             assert_eq!(walk(ordinal).map(|found| found.entry), Some(held.entry));
-            let other = held
-                .pair
-                .map(|place| view_slot(first + u32::try_from(place).unwrap()).unwrap());
-            assert_eq!(pair_view(ordinal), other.filter(|&view| view != slot));
+            let mut others: Vec<u32> = group(listed.walks, place)
+                .into_iter()
+                .map(|member| view_slot(first + u32::try_from(member).unwrap()).unwrap())
+                .filter(|&view| view != slot)
+                .collect();
+            others.dedup();
+            let other = (others.len() == 1).then(|| others[0]);
+            assert_eq!(group_view(ordinal), other);
             ordinal += 1;
         }
     }
     assert_eq!(walk(ordinal).map(|found| found.entry), None);
+}
+
+/// A program's loads of a view again each name an earlier load of its
+/// walks' views, which is no load again itself, and the reload list names
+/// listed programs once each.
+#[test]
+fn reloads_name_earlier_views() {
+    for (place, &(key, pairs)) in RELOADS.iter().enumerate() {
+        assert!(RELOADS[..place].iter().all(|&(other, _)| other != key));
+        let listed = TABLE.iter().find(|listed| listed.key == key).unwrap();
+        for &(again, earlier) in pairs {
+            assert!(earlier < again, "{key:016x} {again:#x}");
+            assert!(listed.walks.iter().any(|held| held.view == again));
+            assert!(listed.walks.iter().any(|held| held.view == earlier));
+            assert!(pairs.iter().all(|&(other, _)| other != earlier));
+        }
+    }
 }
 
 /// A query step reads back from its op, and says what it reads and
@@ -918,7 +946,7 @@ fn stepped_programs_lift_and_validate() {
 
 /// With the switch of candidate walks, the walks capped are those whose
 /// queries decide candidates: every walk with a body and every walk without
-/// one that splits its candidates by facing, 86 through the table; none
+/// one that splits its candidates by facing, 242 through the table; none
 /// without the switch. Under the default switches no query is made opaque
 /// and no walk steps, whatever the opaque, see-through and steps switches
 /// say: each traces with its walk's own flags, which D3D12 takes.
@@ -953,7 +981,7 @@ fn capped_walks_trace_with_their_own_flags() {
             ordinal += 1;
         }
     }
-    assert_eq!(capping, 86);
+    assert_eq!(capping, 242);
 }
 
 /// A capped walk's steps read back with their mark, apart from a stepped
@@ -1085,5 +1113,124 @@ fn capped_programs_lift_and_validate() {
     }
     for key in OPAQUE {
         assert!(lifted.contains(key), "{key:016x}");
+    }
+}
+
+/// The programs the switch of the traced shadows and V-buffers covers are
+/// listed, each named once, and taken only while that switch and the switch
+/// of candidate walks are on; every other listed program is taken whatever
+/// they say.
+#[test]
+fn switched_programs_need_their_switches() {
+    let on = LowerSwitches::default();
+    let off = LowerSwitches {
+        lift_traces: false,
+        ..LowerSwitches::default()
+    };
+    let uncapped = LowerSwitches {
+        candidates: false,
+        ..LowerSwitches::default()
+    };
+    for (place, &short) in SWITCHED.iter().enumerate() {
+        assert!(listed(short), "{short:016x}");
+        assert!(!SWITCHED[..place].contains(&short));
+        assert!(taken(short, &on));
+        assert!(!taken(short, &off));
+        assert!(!taken(short, &uncapped));
+    }
+    for short in keys().filter(|short| !SWITCHED.contains(short)) {
+        assert!(taken(short, &on) && taken(short, &off) && taken(short, &uncapped));
+    }
+    assert_eq!(SWITCHED.len(), 20);
+}
+
+/// Each listed walk's spares and committed fields: below 256 for every
+/// walk of every listed program whose own registers end at 128; a set of
+/// [`SPARES`] for each walk where they fit, a group's walks writing the
+/// fields of its first; else one set for every walk, and the committed
+/// fields of each group apart from every other group's and from the
+/// registers a walk keeps for itself, a group's walks sharing them.
+#[test]
+fn walks_share_spares_where_their_own_run_out() {
+    let mut shared = 0;
+    for listed in TABLE {
+        let blocks = spare_blocks(listed, 128).unwrap();
+        assert_eq!(blocks.len(), listed.walks.len());
+        let own = 128 + usize::from(SPARES) * listed.walks.len() <= 256;
+        for (place, &(spare, fields)) in blocks.iter().enumerate() {
+            let first = *group(listed.walks, place).iter().min().unwrap();
+            assert_eq!(fields, blocks[first].1, "{:016x} {place}", listed.key);
+            assert!(usize::from(fields) + usize::from(FIELD_REGISTERS) < 256);
+            if own {
+                let at = 128 + usize::from(SPARES) * place;
+                assert_eq!(usize::from(spare), at);
+                if first == place {
+                    assert_eq!(fields, spare + COMMITTED_FIELDS);
+                }
+            } else {
+                assert_eq!(spare, 128);
+                let kept =
+                    |register: u8| (0..=FIELD_REGISTERS).any(|field| fields + field == register);
+                assert!(!kept(spare) && !kept(spare + STEP));
+            }
+        }
+        if !own {
+            shared += 1;
+            for (place, &(_, fields)) in blocks.iter().enumerate() {
+                for (other, &(_, theirs)) in blocks.iter().enumerate() {
+                    let apart = !group(listed.walks, place).contains(&other);
+                    assert!(
+                        !apart || fields.abs_diff(theirs) > FIELD_REGISTERS,
+                        "{:016x} {place} {other}",
+                        listed.key
+                    );
+                }
+            }
+        }
+    }
+    assert!(shared >= 7, "{shared}");
+}
+
+/// The programs the switch of the traced shadows and V-buffers covers, read
+/// from the game's archive and translated for a card of 32-lane waves under
+/// the default switches, lift every walk and lower to programs the
+/// validator takes; with the switch at `0` they keep their walks as
+/// programs the lift does not list do. Skipped without `RAVANA_GAME_DIR`.
+#[test]
+fn switched_programs_lift_and_validate() {
+    let Some(archive) = crate::pack::tests::game_archive() else {
+        return;
+    };
+    let found: std::collections::BTreeMap<u64, Vec<u8>> = crate::archive::records(&archive)
+        .filter_map(|record| record.unpack().ok())
+        .map(|data| (key(&data), data))
+        .filter(|(short, _)| SWITCHED.contains(short))
+        .collect();
+    assert_eq!(found.len(), SWITCHED.len());
+    let host = HostFacts {
+        float_forms: host_float(None),
+        widest_wave: 32,
+        ..HostFacts::default()
+    };
+    let options = |lift_traces| Options {
+        host,
+        switches: LowerSwitches {
+            lift_traces,
+            ..LowerSwitches::default()
+        },
+        ladder: LadderSwitches::default(),
+    };
+    for (short, data) in found {
+        let walks = TABLE
+            .iter()
+            .find(|entry| entry.key == short)
+            .map(|entry| u32::try_from(entry.walks.len()).unwrap());
+        let program = translate_lifted(&data, &options(true), Lift::On).0.unwrap();
+        assert_eq!(program.lift, walks.map(Lifted::Walks), "{short:016x}");
+        crate::dxil::tests::signed(&program.finished.container);
+        let kept = translate_lifted(&data, &options(false), Lift::On)
+            .0
+            .unwrap();
+        assert_eq!(kept.lift, None, "{short:016x}");
     }
 }

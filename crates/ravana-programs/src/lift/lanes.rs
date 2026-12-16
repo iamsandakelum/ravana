@@ -6,7 +6,10 @@
 //! pass to another, or between a pass and code outside the loop that does
 //! not see it, forgets its atoms born in the loop. It then holds for any
 //! value of them and takes in every lane it took in before: that errs
-//! toward "live" and "derived", never away from them.
+//! toward "live" and "derived", never away from them. The lane form's
+//! conditions are taken with the decided atoms set at once, and the store
+//! then keeps only what they reach; each check gives back the conditions it
+//! made, so a program of many walks needs room for one check at a time.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,7 +21,7 @@ use crate::isa::Encoding;
 use crate::isa::Operand;
 use crate::isa::effects::Register;
 use crate::isa::fields::{EXEC, Field};
-use crate::lanes::bdd::{Atom, MeetCache, Node, Store};
+use crate::lanes::bdd::{Atom, Mark, MeetCache, Node, Store};
 use crate::lanes::form::LaneExit;
 use crate::prepare::Prepared;
 
@@ -97,12 +100,9 @@ impl<'a> Lanes<'a> {
         let (order, index) = reverse_postorder(program);
         let served = served(program, &order);
         let decided = decided(prepared, &served, &mut store);
-        let lowered = |store: &mut Store, node: Node| {
-            decided
-                .iter()
-                .fold(node, |node, &(atom, by)| store.compose(node, atom, by))
-        };
-        let guards = form
+        let mut lowering = Lowering::of(&decided, &store);
+        let mut lowered = |store: &mut Store, node: Node| lowering.lower(store, node);
+        let mut guards: Vec<Vec<Option<Node>>> = form
             .guards
             .iter()
             .map(|block| {
@@ -112,12 +112,12 @@ impl<'a> Lanes<'a> {
                     .collect()
             })
             .collect();
-        let reach = form
+        let mut reach: Vec<Node> = form
             .reach
             .iter()
             .map(|&reach| lowered(&mut store, reach))
             .collect();
-        let when = form
+        let mut when: Vec<Option<Node>> = form
             .exits
             .iter()
             .map(|exit| match *exit {
@@ -137,7 +137,7 @@ impl<'a> Lanes<'a> {
             );
         }
         let gone: FastSet<Value> = served.iter().flat_map(|served| served.joins).collect();
-        let mut joins = vec![Vec::new(); count];
+        let mut joins: Vec<Vec<(Node, Vec<Node>)>> = vec![Vec::new(); count];
         for (id, brought) in form.joins.iter().filter(|(id, _)| !gone.contains(id)) {
             if let (Some(&block), Some(atom)) = (defs.get(id), store.existing(Atom::Join(*id))) {
                 let brought = brought
@@ -157,6 +157,9 @@ impl<'a> Lanes<'a> {
         }
         let loops = natural_loops(program, &order, &index);
         let within = loops_within(&loops, &index);
+        if !store.overflowed() {
+            compacted(&mut store, &mut guards, &mut reach, &mut when, &mut joins);
+        }
         if store.overflowed() {
             return Err(String::from(TOO_LARGE));
         }
@@ -190,6 +193,19 @@ impl<'a> Lanes<'a> {
     /// Whether the store overflowed.
     pub(super) const fn overflowed(&self) -> bool {
         self.store.overflowed()
+    }
+
+    /// The store's place now, for [`Self::rollback`].
+    pub(super) fn mark(&self) -> Mark {
+        self.store.mark()
+    }
+
+    /// The conditions as they were at `mark`: those made since forgotten,
+    /// with the searches that named them. Every condition the lanes keep
+    /// was made before any mark a check takes.
+    pub(super) fn rollback(&mut self, mark: Mark) {
+        self.store.rollback(mark);
+        self.meets.forget_from(mark.first());
     }
 
     /// Takes the walks, each the blocks of one; what lanes reach of the code
@@ -787,6 +803,86 @@ fn proven_atoms(prepared: &Prepared, store: &mut Store) -> Vec<Node> {
         }
     }
     proven
+}
+
+/// The lane form's conditions taken with the decided atoms: those decided
+/// constant set at once, then each decided by a condition composed in.
+struct Lowering {
+    /// The variables of the atoms decided as constants, with their values.
+    fixed: FastMap<u32, bool>,
+    /// The atoms decided by conditions, in order, with those conditions.
+    joined: Vec<(Node, Node)>,
+    /// The results of setting the constants so far.
+    memo: FastMap<Node, Node>,
+}
+
+impl Lowering {
+    /// The lowering of the decided atoms `decided`, of `store`: those it
+    /// decides as constants come first.
+    fn of(decided: &[(Node, Node)], store: &Store) -> Self {
+        Self {
+            fixed: decided
+                .iter()
+                .filter(|(atom, by)| !atom.is_constant() && by.is_constant())
+                .map(|&(atom, by)| (store.variable(atom), by == Node::TRUE))
+                .collect(),
+            joined: decided
+                .iter()
+                .copied()
+                .filter(|(_, by)| !by.is_constant())
+                .collect(),
+            memo: FastMap::default(),
+        }
+    }
+
+    /// `node` with the decided atoms taken in.
+    fn lower(&mut self, store: &mut Store, node: Node) -> Node {
+        let node = store.restrict_all(node, &self.fixed, &mut self.memo);
+        self.joined
+            .iter()
+            .fold(node, |node, &(atom, by)| store.compose(node, atom, by))
+    }
+}
+
+/// `store` kept to what the conditions `guards`, `reach`, `when` and the
+/// joins' atoms and conditions reach, each renamed as its node was.
+fn compacted(
+    store: &mut Store,
+    guards: &mut [Vec<Option<Node>>],
+    reach: &mut [Node],
+    when: &mut [Option<Node>],
+    joins: &mut [Vec<(Node, Vec<Node>)>],
+) {
+    let roots: Vec<Node> = guards
+        .iter()
+        .flatten()
+        .flatten()
+        .chain(reach.iter())
+        .chain(when.iter().flatten())
+        .copied()
+        .chain(
+            joins
+                .iter()
+                .flatten()
+                .flat_map(|(atom, brought)| std::iter::once(*atom).chain(brought.iter().copied())),
+        )
+        .collect();
+    let renamed = store.compact(roots);
+    for node in guards
+        .iter_mut()
+        .flatten()
+        .flatten()
+        .chain(reach.iter_mut())
+        .chain(when.iter_mut().flatten())
+    {
+        *node = renamed.of(*node);
+    }
+    for (atom, brought) in joins.iter_mut().flatten() {
+        *atom = renamed.of(*atom);
+        for node in brought {
+            *node = renamed.of(*node);
+        }
+    }
 }
 
 /// The atoms of `store` whose value the checks know, each with what it is:

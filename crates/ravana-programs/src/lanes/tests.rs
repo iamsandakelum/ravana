@@ -120,6 +120,128 @@ fn operations_follow_truth_tables() {
     assert_eq!(store.support(c), vec![0, 1, 2, 3]);
 }
 
+/// A store gone back to a mark holds the nodes it held there and no more,
+/// each of them keeping its function and its place, and functions made
+/// again after it are the same functions: random functions made past the
+/// mark, forgotten and made again, have the same truth over every lane, a
+/// function held before the mark is found again in its own place, and the
+/// searches the cache still remembers once it forgets those past the mark
+/// answer as plain ones.
+#[test]
+fn stores_go_back_to_a_mark() {
+    let mut random = Random(0x2545_F491_4F6C_DD1D);
+    let (mut store, held) = random_functions(&mut random);
+    let truth = |store: &Store, node: Node| -> u16 {
+        (0..4096_u16).fold(0_u16, |bits, lanes| {
+            let mut at = node;
+            while !at.is_constant() {
+                let variable = store.variable(at);
+                let (low, high) = store.cofactors(at, variable);
+                at = if lanes >> variable & 1 == 1 {
+                    high
+                } else {
+                    low
+                };
+            }
+            bits.rotate_left(1) ^ u16::from(at == Node::TRUE) ^ (lanes & 0xFF)
+        })
+    };
+    let before: Vec<u16> = held.iter().map(|&node| truth(&store, node)).collect();
+    let nodes = store.nodes();
+    let mark = store.mark();
+    let mut cache = MeetCache::default();
+    let mut made: Vec<(usize, usize, u16)> = Vec::new();
+    for _ in 0..60 {
+        let (a, b) = (random.below(held.len()), random.below(held.len()));
+        let both = store.xor(held[a], held[b]);
+        let either = store.or(both, held[a]);
+        let _ = store.meet(&[(either, true), (held[b], false)], &mut cache);
+        made.push((a, b, truth(&store, either)));
+    }
+    assert!(store.nodes() > nodes);
+    let remembered = cache.len();
+    store.rollback(mark);
+    cache.forget_from(mark.first());
+    assert_eq!(store.nodes(), nodes);
+    assert!(cache.len() <= remembered);
+    for (&node, &bits) in held.iter().zip(&before) {
+        assert_eq!(truth(&store, node), bits);
+        let variable = store.variable(node);
+        let (low, high) = store.cofactors(node, variable);
+        assert_eq!(store.make(variable, low, high), node);
+    }
+    for (a, b, bits) in made {
+        let both = store.xor(held[a], held[b]);
+        let either = store.or(both, held[a]);
+        assert_eq!(truth(&store, either), bits);
+        let conditions = [(either, true), (held[b], false)];
+        for budget in [1, 5, 60, 1_000] {
+            assert_eq!(
+                store.meet_inside(&conditions, budget, None),
+                store.meet_inside(&conditions, budget, Some(&mut cache))
+            );
+        }
+    }
+}
+
+/// A store kept to what some roots reach holds fewer nodes, each root
+/// becoming a node of the same function, and functions made again from the
+/// atoms find the kept nodes: half of a set of random functions kept, their
+/// truth over every lane unchanged, and each made again from its operands
+/// the node it became.
+#[test]
+fn stores_keep_what_their_roots_reach() {
+    let mut random = Random(0x6A09_E667_F3BC_C909);
+    let mut store = Store::new();
+    let atoms: Vec<Node> = (0..10)
+        .map(|index| store.atom(Atom::Constant(index), 0))
+        .collect();
+    let mut made: Vec<(usize, usize, Node)> = Vec::new();
+    for _ in 0..200 {
+        let (a, b) = (random.below(atoms.len()), random.below(atoms.len()));
+        let both = store.and(atoms[a], atoms[b]);
+        let node = store.xor(both, atoms[(a + b) % atoms.len()]);
+        made.push((a, b, node));
+    }
+    let truth = |store: &Store, node: Node| -> Vec<bool> {
+        (0..1024_u32)
+            .map(|lanes| {
+                let mut at = node;
+                while !at.is_constant() {
+                    let variable = store.variable(at);
+                    let (low, high) = store.cofactors(at, variable);
+                    at = if lanes >> variable & 1 == 1 {
+                        high
+                    } else {
+                        low
+                    };
+                }
+                at == Node::TRUE
+            })
+            .collect()
+    };
+    let kept: Vec<(usize, usize, Node)> = made.iter().copied().step_by(2).collect();
+    let before: Vec<Vec<bool>> = kept
+        .iter()
+        .map(|&(_, _, node)| truth(&store, node))
+        .collect();
+    let nodes = store.nodes();
+    let renamed = store.compact(
+        kept.iter()
+            .map(|&(_, _, node)| node)
+            .chain(atoms.iter().copied()),
+    );
+    assert!(store.nodes() <= nodes);
+    for ((a, b, node), bits) in kept.into_iter().zip(before) {
+        let now = renamed.of(node);
+        assert_eq!(truth(&store, now), bits);
+        let (first, second) = (renamed.of(atoms[a]), renamed.of(atoms[b]));
+        let both = store.and(first, second);
+        let third = renamed.of(atoms[(a + b) % atoms.len()]);
+        assert_eq!(store.xor(both, third), now);
+    }
+}
+
 /// Scalar register `code`.
 const fn s(code: u16) -> Register {
     Register::scalar(code)
