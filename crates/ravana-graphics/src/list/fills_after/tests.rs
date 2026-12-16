@@ -72,6 +72,25 @@ fn fills_after_writes_are_counted_by_kind() {
     assert!(!readers.contains(&0xAB));
 }
 
+/// A fill after an earlier list's write that the card copies in front of
+/// its list is no longer counted as taken before that write; the others
+/// of the list still are.
+#[test]
+fn fills_copied_in_front_are_not_counted() {
+    let mut writer = Own::default();
+    writer.written.add(0x5000, 0x5100);
+    let mut reader = Own::default();
+    reader.filled((0x5000, 0x40), 31, 0xAB);
+    reader.filled((0x5080, 0x40), 32, 0xCD);
+    reader.behind.insert(31);
+    let (kinds, readers) = found([
+        (Vec::new(), &writer),
+        (vec![(0x5000, 0x40, 31), (0x5080, 0x40, 32)], &reader),
+    ]);
+    assert_eq!(kinds, [1, 0]);
+    assert_eq!(readers, [0xCD]);
+}
+
 /// The first list whose fills read bytes an earlier list writes is found:
 /// not the first list, whatever it reads, nor one reading only what itself
 /// or a later list writes, nor one reading next to an earlier write.

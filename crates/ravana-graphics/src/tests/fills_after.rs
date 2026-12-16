@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use crate::host::Host;
+use crate::list::fills_after::behind;
 use crate::list::handoff::{LATE_TESTED, Run, Side};
 use crate::list::host::{HostList, Step};
 use crate::list::{card_steps, fills_after, flights};
@@ -295,22 +296,36 @@ fn fills_after_their_own_lists_write_read_what_it_wrote() {
     assert_eq!(old_fills, 2);
 }
 
+/// Records on `reader` the reads of [`earlier_list`]: the words at title
+/// `base + READ_AT` through a fill bound as a root constant view and as a
+/// table's view, then constants no one writes, at places 0 to 2.
+fn read_three(host: &Host, reader: &mut HostList, kit: &Kit, base: u64) {
+    read_filled(host, reader, kit, (base + READ_AT, 256), 0);
+    read_tabled(host, reader, kit, base + READ_AT, 1);
+    read_filled(host, reader, kit, (base + UNWRITTEN_AT, 256), 2);
+}
+
 /// Two lists of one submission, the first writing constants by a dispatch,
 /// the second reading them through fills, bound as a root constant view
-/// and as a table's view, and reading constants no one writes, with the
-/// switch `on`: what each read stored, and title memory where the words
+/// and as a table's view, and reading constants no one writes, with
+/// `RAVANA_FILLS_AFTER_WRITES` and `RAVANA_FILLS_BEHIND_WRITES` as
+/// `switches` say: what each read stored, and title memory where the words
 /// were written once the submission landed.
-fn earlier_list(host: &Host, on: bool, object: usize) -> (Vec<[u8; 16]>, [u8; 16]) {
-    fills_after::force(Some(on));
+fn earlier_list(
+    host: &Host,
+    (after, in_front): (bool, bool),
+    object: usize,
+) -> (Vec<[u8; 16]>, [u8; 16]) {
+    fills_after::force(Some(after));
+    behind::force(Some(in_front));
     let kit = kit(host);
     let mut writer = HostList::fresh(host).unwrap();
     let (memory, base, copy) = title(host, &mut writer, object);
     write_words(&mut writer, &kit, &copy, base + READ_AT);
     let mut reader = HostList::fresh(host).unwrap();
-    read_filled(host, &mut reader, &kit, (base + READ_AT, 256), 0);
-    read_tabled(host, &mut reader, &kit, base + READ_AT, 1);
-    read_filled(host, &mut reader, &kit, (base + UNWRITTEN_AT, 256), 2);
+    read_three(host, &mut reader, &kit, base);
     submit(host, vec![writer, reader]);
+    behind::force(None);
     fills_after::force(None);
     let read = seen(&kit, 3);
     let mut landed = [0_u8; 16];
@@ -323,12 +338,14 @@ fn earlier_list(host: &Host, on: bool, object: usize) -> (Vec<[u8; 16]>, [u8; 16
 
 /// On the card, each submission waited for: a dispatch of a submission's
 /// first list writes constants that its second list reads through fills,
-/// bound as a root constant view and as a table's view. With the switch
-/// the submission goes to the card in two, the second list's fills taken
-/// once the first has landed, so both read the words written, and
-/// constants no one writes read the title's bytes; on the old path the
-/// fills were taken as the submission was, before the first list ran, and
-/// read the title's bytes. Title memory holds the words either way once the
+/// bound as a root constant view and as a table's view. With the cut the
+/// submission goes to the card in two, the second list's fills taken once
+/// the first has landed, so both read the words written, and constants no
+/// one writes read the title's bytes; with the fills copied in front of
+/// their list alone, the card copies them behind the first list, to the
+/// same bytes; with both, the cut comes first. On the old path the fills
+/// were taken as the submission was, before the first list ran, and read
+/// the title's bytes. Title memory holds the words in every case once the
 /// submission landed.
 #[test]
 fn fills_after_an_earlier_lists_write_read_what_it_wrote() {
@@ -339,12 +356,186 @@ fn fills_after_an_earlier_lists_write_read_what_it_wrote() {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let (read, landed) = earlier_list(host, true, 0x5150_00F3);
-    assert_eq!(read, vec![words(), words(), [TITLE; 16]]);
-    assert_eq!(landed, words());
-    let (old, old_landed) = earlier_list(host, false, 0x5150_00F4);
+    let wanted = vec![words(), words(), [TITLE; 16]];
+    for (switches, object) in [
+        ((true, false), 0x5150_00F3),
+        ((false, true), 0x5150_00F6),
+        ((true, true), 0x5150_00F7),
+    ] {
+        let (read, landed) = earlier_list(host, switches, object);
+        assert_eq!(read, wanted, "{switches:?}");
+        assert_eq!(landed, words(), "{switches:?}");
+    }
+    let (old, old_landed) = earlier_list(host, (false, false), 0x5150_00F4);
     assert_eq!(old, vec![[TITLE; 16]; 3]);
     assert_eq!(old_landed, words());
+}
+
+/// Two lists of one submission over 2 MiB of write-combined title memory
+/// whose copy has a card side, so what shaders write there stays on the
+/// card: the first writes constants by a dispatch, the second reads them
+/// through fills as [`read_three`] does, with `RAVANA_FILLS_BEHIND_WRITES`
+/// as `in_front` says; the cut, `RAVANA_FILLS_AFTER_WRITES`, on. What each
+/// read stored; none where the copy has no card side here.
+fn left_on_card(host: &Host, in_front: bool, object: usize) -> Option<Vec<[u8; 16]>> {
+    let length = 2_usize << 20;
+    let memory = vec![TITLE; length];
+    let start = memory.as_ptr().expose_provenance();
+    let base = start as u64;
+    ravana_watch::notices::write_combined(start, length);
+    crate::memory::table::register(base, length as u64, object);
+    let copy = crate::memory::table::find(host, base, 64)
+        .filter(|copy| copy.card().is_some() && copy.combined());
+    let read = copy.as_ref().map(|copy| {
+        fills_after::force(Some(true));
+        behind::force(Some(in_front));
+        let kit = kit(host);
+        let mut writer = HostList::fresh(host).unwrap();
+        assert!(writer.find(host, base, 64 << 10).is_some());
+        write_words(&mut writer, &kit, copy, base + READ_AT);
+        assert!(writer.declared().is_empty());
+        let mut reader = HostList::fresh(host).unwrap();
+        read_three(host, &mut reader, &kit, base);
+        submit(host, vec![writer, reader]);
+        behind::force(None);
+        fills_after::force(None);
+        seen(&kit, 3)
+    });
+    drop(copy);
+    crate::memory::table::unregister(base, object);
+    ravana_watch::notices::freed(start, length);
+    drop(memory);
+    read
+}
+
+/// On the card, each submission waited for: a dispatch of a submission's
+/// first list writes constants into write-combined memory whose writes
+/// stay on the card, which nothing declares and no landing brings back,
+/// so no cut is made for them, and its second list reads them through
+/// fills. With the fills copied in front of their list the card copies
+/// them out of the copy's card side behind the first list, and both read
+/// the words written while constants no one writes read the title's
+/// bytes; on the old path both read the title's bytes, which title memory
+/// keeps.
+#[test]
+fn fills_after_an_earlier_lists_write_left_on_the_card_read_what_it_wrote() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(read) = left_on_card(host, true, 0x5150_00F8) else {
+        return;
+    };
+    assert_eq!(read, vec![words(), words(), [TITLE; 16]]);
+    let old = left_on_card(host, false, 0x5150_00F9);
+    assert_eq!(old, Some(vec![[TITLE; 16]; 3]));
+}
+
+/// The child test of the fed heap's fills, in a process of its own, as the
+/// heap's card buffer is made once a process.
+const FED_CHILD: &str = "tests::fills_after::fed_child";
+
+/// On the card, in a process of its own: fills of the title's graphics heap
+/// fed on the card, whose shaders' writes stay in its card buffer and
+/// never reach title memory, read what the card wrote there with the fills
+/// copied in front of their list, and the title's bytes on the old path,
+/// [`fed_child`].
+#[test]
+fn fills_of_the_fed_heap_read_what_the_card_wrote() {
+    crate::tests::in_own_process(FED_CHILD);
+}
+
+/// Records on a fresh list a dispatch writing [`WORDS`] at title `address`
+/// of the fed heap's `copy`, declared written by nothing, and runs it as a
+/// submission of its own on `host`.
+fn write_alone(host: &Host, kit: &Kit, copy: &Arc<Copy>, address: u64) {
+    let writer = HostList::fresh(host).unwrap();
+    store(
+        &writer,
+        &kit.store,
+        kit.words.gpu,
+        copy.gpu_at(address).unwrap(),
+    );
+    submit(host, vec![writer]);
+}
+
+/// The body of [`fills_of_the_fed_heap_read_what_the_card_wrote`]. It makes
+/// the fed heap over 256 KiB of title memory holding [`TITLE`]. With each
+/// way, the fills copied in front of their list and the old path, at
+/// title memory of their own: a submission's first list writes constants
+/// in the heap by a dispatch and its second reads them through fills, as
+/// [`read_three`] does; and with a range of the heap told as only the
+/// card's, a submission writes constants there by a dispatch nothing
+/// declares, and a later submission reads them through a fill bound as a
+/// root constant view. The fills read the words written in both cases
+/// with the fills copied in front of their list, constants no one writes
+/// the title's bytes, and every fill the title's bytes on the old path.
+#[test]
+fn fed_child() {
+    if !crate::tests::own_process(FED_CHILD) {
+        return;
+    }
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 256 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1D_4000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement) else {
+        return;
+    };
+    let heap = u64::try_from(memory).unwrap();
+    assert!(ravana_sys::safe::write(memory, &vec![TITLE; size]));
+    ravana_watch::notices::reserved(memory, size, (crate::memory::feed::HEAP_FLAGS, 0x04));
+    crate::memory::feed::TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::memory::feed::hooked();
+    let copy = crate::memory::table::find(host, heap + 0x1000, 0x100).unwrap();
+    assert!(copy.is_fed());
+    let kit = kit(host);
+    for (in_front, at) in [(true, 0x1_0000), (false, 0x2_0000)] {
+        behind::force(Some(in_front));
+        let base = heap + at;
+        let mut writer = HostList::fresh(host).unwrap();
+        write_words(&mut writer, &kit, &copy, base + READ_AT);
+        assert!(writer.declared().is_empty());
+        let mut reader = HostList::fresh(host).unwrap();
+        read_three(host, &mut reader, &kit, base);
+        submit(host, vec![writer, reader]);
+        let read = seen(&kit, 3);
+        let wanted = if in_front {
+            vec![words(), words(), [TITLE; 16]]
+        } else {
+            vec![[TITLE; 16]; 3]
+        };
+        assert_eq!(
+            read, wanted,
+            "an earlier list's write, in front: {in_front}"
+        );
+        let owned = base + 0x8000;
+        let from = usize::try_from(owned).unwrap();
+        crate::memory::feed::cards_own(&[(from, from + 0x100)]);
+        write_alone(host, &kit, &copy, owned + 0x10);
+        let mut later = HostList::fresh(host).unwrap();
+        read_filled(host, &mut later, &kit, (owned + 0x10, 256), 3);
+        submit(host, vec![later]);
+        crate::memory::feed::cards_own(&[]);
+        let read = seen(&kit, 4)[3];
+        let wanted = if in_front { words() } else { [TITLE; 16] };
+        assert_eq!(read, wanted, "the card's own range, in front: {in_front}");
+    }
+    behind::force(None);
 }
 
 /// Lets the card go on at drop: signals the fence a blocked queue waits

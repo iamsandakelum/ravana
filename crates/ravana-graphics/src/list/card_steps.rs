@@ -631,7 +631,9 @@ pub fn card_only(from: u64, to: u64) -> bool {
 /// each with which step it is, `writers` what flights write: a title copy
 /// done at its place in a list is never one they stop, and a step that
 /// reads or writes bytes only the card has, [`card_only`], is asked to go
-/// on the card whatever they write.
+/// on the card whatever they write. A fill copied on the card in front of
+/// its list, behind what wrote its bytes, is none: the steps on the card
+/// go in front of the submission, before the writes it is copied behind.
 fn items_of(sides: &[Side], order: &[usize], writers: &Writers) -> (Vec<Item>, Vec<Seen>) {
     let mut items = Vec::new();
     let mut seen = Vec::new();
@@ -641,6 +643,7 @@ fn items_of(sides: &[Side], order: &[usize], writers: &Writers) -> (Vec<Item>, V
         };
         for (step, at) in held.host.steps().iter().zip(0..) {
             let (kind, read, write, into) = match step {
+                Step::Fill { into, .. } if held.host.copied_behind(*into) => continue,
                 Step::Copy { to, from, length } => (
                     plan::Kind::TitleCopy,
                     (*from, from + length),
