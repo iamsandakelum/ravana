@@ -423,3 +423,119 @@ fn fills_after_an_earlier_lists_write_meet_it_as_a_flight() {
     );
     assert_eq!(read, vec![words(), words()]);
 }
+
+/// The write-combined heap's flags and protection, which takes are made in.
+const COMBINED: (u64, u32) = (0x283, 0x2404);
+
+/// The bytes of the take of [`over_take`].
+const TAKE_BYTES: usize = 64 << 10;
+
+/// Memory of the write-combined heap holding [`TITLE`], made a buffer the
+/// card writes, by unordered access, with initial data, and so taken as
+/// the card's: its address, or none where it cannot be had.
+fn taken_title() -> Option<usize> {
+    use crate::memory::finals::Buffer as Made;
+    use crate::memory::uploaded::{Creating, create_ended, created, creating, registering};
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1E_D000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, TAKE_BYTES, 0x3000, 0x04, placement).ok()?;
+    ravana_watch::notices::reserved(memory, TAKE_BYTES, COMBINED);
+    assert!(ravana_sys::safe::write(memory, &vec![TITLE; TAKE_BYTES]));
+    creating(Creating {
+        bind: 0x80,
+        flags: 0,
+        allocates: true,
+        initial_data: true,
+        ring: false,
+        object_ring: false,
+        taken_ring: false,
+    });
+    registering(u64::try_from(memory).ok()?, u64::try_from(TAKE_BYTES).ok()?);
+    let held = created(Made {
+        flags: 4,
+        memory,
+        length: TAKE_BYTES,
+    });
+    create_ended();
+    held.then_some(memory)
+}
+
+/// A take whose initial data is [`TITLE`]: a dispatch of a first submission
+/// writes [`WORDS`] into its copy on the card, as the game's shaders write
+/// takes; a second list of that submission and a later submission read
+/// them through fills, a root constant view and a table's view, with
+/// `RAVANA_FILLS_OVER_TAKES` `on`: what each read stored, and how many fills
+/// went to the submission.
+fn over_take(host: &Host, on: bool) -> Option<(Vec<[u8; 16]>, usize)> {
+    fills_after::force(Some(true));
+    fills_after::takes::force(Some(on));
+    crate::memory::taken::TESTED.set(true);
+    let memory = taken_title()?;
+    let base = u64::try_from(memory).ok()?;
+    let kit = kit(host);
+    let copy = crate::memory::taken::copy_for(host, base + READ_AT, 16)?;
+    crate::memory::uploaded::send(host);
+    let writer = HostList::fresh(host).ok()?;
+    store(
+        &writer,
+        &kit.store,
+        kit.words.gpu,
+        copy.gpu_at(base + READ_AT)?,
+    );
+    let mut reader = HostList::fresh(host).ok()?;
+    read_filled(host, &mut reader, &kit, (base + READ_AT, 256), 0);
+    read_tabled(host, &mut reader, &kit, base + READ_AT, 1);
+    let mut fills = reader
+        .steps()
+        .iter()
+        .filter(|step| matches!(step, Step::Fill { .. }))
+        .count();
+    submit(host, vec![writer, reader]);
+    let mut later = HostList::fresh(host).ok()?;
+    read_filled(host, &mut later, &kit, (base + READ_AT, 256), 2);
+    fills += later
+        .steps()
+        .iter()
+        .filter(|step| matches!(step, Step::Fill { .. }))
+        .count();
+    submit(host, vec![later]);
+    fills_after::takes::force(None);
+    fills_after::force(None);
+    let read = seen(&kit, 3);
+    crate::memory::taken::released(memory);
+    crate::memory::taken::TESTED.set(false);
+    drop(copy);
+    Some((read, fills))
+}
+
+/// On the card: a dispatch writes constants into a buffer taken as the
+/// card's, whose title memory keeps its initial bytes, and a later list of
+/// its submission and a later submission read them through fills. With
+/// the switch each fill is copied by the card at its bind out of the take's
+/// copy and reads the words written, no fill left to the submission; on
+/// the old path each list's fill was taken from title memory, the table's
+/// view sharing the root view's, and every read gave the initial bytes,
+/// which the card's write never reaches.
+#[test]
+fn fills_over_takes_read_what_the_card_wrote() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((read, fills)) = over_take(host, true) else {
+        return;
+    };
+    assert_eq!(read, vec![words(); 3]);
+    assert_eq!(fills, 0);
+    let (old, old_fills) = over_take(host, false).unwrap();
+    assert_eq!(old, vec![[TITLE; 16]; 3]);
+    assert_eq!(old_fills, 2);
+}

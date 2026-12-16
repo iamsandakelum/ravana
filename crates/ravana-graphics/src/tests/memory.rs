@@ -3066,12 +3066,13 @@ fn title_block(lowest: usize, size: usize) -> Option<usize> {
     Some(memory)
 }
 
-/// On the card, with flights at stage 2 for this thread and buffers taken
-/// as the card's: a fill of a table slot over a take, after a list wrote
-/// into the take's copy what its title memory never holds, is done on the
-/// card from that copy though no flight writes it, so the slot reads the
-/// card's bytes where they were written and the take's first bytes beside
-/// them, not the title memory's.
+/// On the card, with flights at stage 2 for this thread, buffers taken as
+/// the card's and fills over takes left to the submission, as
+/// `RAVANA_FILLS_OVER_TAKES` copies them at their bind instead: a fill of a
+/// table slot over a take, after a list wrote into the take's copy what its
+/// title memory never holds, is done on the card from that copy though no
+/// flight writes it, so the slot reads the card's bytes where they were
+/// written and the take's first bytes beside them, not the title memory's.
 #[test]
 fn fills_over_takes_read_their_copies() {
     use crate::list::host::HostList;
@@ -3125,12 +3126,14 @@ fn fills_over_takes_read_their_copies() {
         flights::drain();
         flights::force_stage(2);
         card_steps::force(Some(2));
+        crate::list::fills_after::takes::force(Some(false));
         let (slots, slot) = one_slot(host);
         let mut list = HostList::fresh(host).unwrap();
         let filled = list.fill_for_slot(host, (at + 0x100, 256), (slot, 256, 256));
         submit_alone(host, list);
         let made = card_steps::last();
         flights::drain();
+        crate::list::fills_after::takes::force(None);
         card_steps::force(None);
         flights::force(false);
         drop((upload, slots));

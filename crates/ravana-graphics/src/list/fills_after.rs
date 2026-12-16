@@ -27,6 +27,7 @@
 //! fills copied on the card and the submissions cut.
 
 pub mod card;
+pub mod takes;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

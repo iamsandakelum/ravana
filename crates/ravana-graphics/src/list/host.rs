@@ -2381,11 +2381,15 @@ impl HostList {
     /// `length` bytes of title memory at `from`, filled at submission
     /// after the steps asked before it, spec 03's scratch fills: the same
     /// bytes are filled once until the list next writes title memory. Where
-    /// a write of the list's own meets them, a copy the card makes at this
-    /// place instead, as `fill_after_write` says. None when no scratch can
+    /// a write of the list's own meets them, or a buffer taken as the
+    /// card's holds them, a copy the card makes at this place instead, as
+    /// `fill_after_write` and `fill_over_take` say. None when no scratch can
     /// be had.
     pub fn fill(&mut self, host: &Host, from: u64, length: u64) -> Option<u64> {
         if let Some(gpu) = self.fill_after_write(host, from, length, length) {
+            return Some(gpu);
+        }
+        if let Some(gpu) = self.fill_over_take(host, from, length, length) {
             return Some(gpu);
         }
         let gpu = self.fill_piece(host, from, length)?;
@@ -2400,7 +2404,8 @@ impl HostList {
     /// whose constant view reads `size` bytes of it, of which the title's
     /// view reads `read`: noted, so that the fill may be done on the card
     /// and the slot pointed there. A copy the card makes at this place
-    /// where a write of the list's own meets what the title's view reads.
+    /// where a write of the list's own meets what the title's view reads,
+    /// or a buffer taken as the card's holds it.
     pub fn fill_for_slot(
         &mut self,
         host: &Host,
@@ -2409,6 +2414,9 @@ impl HostList {
     ) -> Option<u64> {
         let reads = u64::from(read).min(length);
         if let Some(gpu) = self.fill_after_write(host, from, length, reads) {
+            return Some(gpu);
+        }
+        if let Some(gpu) = self.fill_over_take(host, from, length, reads) {
             return Some(gpu);
         }
         let gpu = self.fill_piece(host, from, length)?;
@@ -2457,6 +2465,42 @@ impl HostList {
         )?;
         self.worked = true;
         super::fills_after::taken_on_card();
+        Some(gpu)
+    }
+
+    /// The card address of a copy on 256 bytes of `length` bytes of title
+    /// memory at `from`, of which what reads it reads `read`, made by the
+    /// card at this place, with `RAVANA_FILLS_OVER_TAKES`, where one buffer
+    /// taken as the card's holds those `read` bytes: out of the take's copy
+    /// on the card, which is the buffer, so the piece holds what the card
+    /// wrote there before this place, in this list, an earlier one of its
+    /// submission or an earlier submission, and what the processor's closes
+    /// sent up, as the console's card reads it; title memory there holds
+    /// none of the card's writes. The piece made for the same bytes since
+    /// the list last wrote them where there is one. None, the fill left to
+    /// the submission as before, where no one take holds them, its copy
+    /// cannot be had or no card memory can be.
+    fn fill_over_take(&mut self, host: &Host, from: u64, length: u64, read: u64) -> Option<u64> {
+        if read == 0 || !super::fills_after::takes::on() {
+            return None;
+        }
+        let copy = memory::taken::copy_for(host, from, read)?;
+        if let Some(gpu) = self.fills.own.pieces.taken(from, length) {
+            return Some(gpu);
+        }
+        let (start, bytes) = copy.range();
+        let copied = length.min(start.saturating_add(bytes).saturating_sub(from));
+        self.refresh(&copy, from, copied);
+        let list = counted(&self.list, &self.uses);
+        let gpu = self.fills.own.pieces.copy(
+            host,
+            list,
+            (copy.shader_buffer(), from - start),
+            (from, length, copied),
+        )?;
+        self.keep_alive(copy);
+        self.worked = true;
+        super::fills_after::takes::copied(self.reading);
         Some(gpu)
     }
 
