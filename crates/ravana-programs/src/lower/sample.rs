@@ -678,11 +678,10 @@ impl Attempt<'_> {
 
     /// `inputs`, a sample at `level` of an image of `shape` whose operands
     /// lie as `layout` says, its coordinates moved up by a 512th of a texel
-    /// of the level the host reads, as
-    /// [`rounded_points`](super::rounded_points::rounded_points) says, where the
-    /// program's point samples move so: at coordinates of the texture's
-    /// size of an image that is not a cube, through the one immediate
-    /// sampler of the console, which rounds them.
+    /// of the level the host reads, with `RAVANA_ROUNDED_POINTS`: at
+    /// coordinates of the texture's size of an image that is not a cube,
+    /// through the one immediate sampler of the console, which rounds
+    /// them.
     fn rounded(
         &mut self,
         memory: &Memory,

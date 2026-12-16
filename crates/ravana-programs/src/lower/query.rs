@@ -512,16 +512,18 @@ impl Attempt<'_> {
         })
     }
 
-    /// `minimum`, a ray's least distance, as +0 where it is negative or
-    /// -0, a NaN left as it is, in the current block.
+    /// `minimum`, a ray's least distance, as +0 where it lies below the
+    /// least normal float: negative, -0 or a positive subnormal, its bits
+    /// as a signed number below the least normal's; a NaN left as it is,
+    /// in the current block.
     pub(super) fn started(&mut self, minimum: dxil::Value) -> dxil::Value {
         let int = self.out.types.int;
         let bits = self
             .out
             .module
             .cast(self.current, Cast::Bitcast, minimum, int);
-        let zero = self.int(0);
-        let signed = self.compare(Predicate::SLt, bits, zero);
+        let least_normal = self.int(0x0080_0000);
+        let signed = self.compare(Predicate::SLt, bits, least_normal);
         let ordered = self.compare(Predicate::Ord, minimum, minimum);
         let negative = self.binary(Binary::And, signed, ordered);
         let start = self.out.module.f32(0);
@@ -602,7 +604,7 @@ impl Attempt<'_> {
                 self.float_of(bits)
             }
         };
-        let minimum = if self.host.takes(&self.switches, AmdForms::RAY_START) {
+        let minimum = if self.switches.ray_start {
             self.started(minimum)
         } else {
             minimum

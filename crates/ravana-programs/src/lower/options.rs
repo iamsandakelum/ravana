@@ -213,10 +213,6 @@ impl AmdForms {
     /// buffer view and no constant buffer: AMD's cards can fault reading a
     /// texture's descriptor as a buffer's.
     pub const BUFFER_SLOTS: Self = Self(256);
-    /// A ray query's least distance below 0, or -0, is +0, a NaN left to
-    /// make the ray invalid: a negative start is undefined in Direct3D 12,
-    /// and AMD's walk of the structures is given none.
-    pub const RAY_START: Self = Self(512);
     /// Every ray query skips procedural primitives, which the host's
     /// structures never hold, unless it skips triangles: the driver's walk
     /// then tests triangles alone.
@@ -234,7 +230,7 @@ impl AmdForms {
     /// its loops.
     pub const LOOP_EXIT: Self = Self(4096);
     /// Every form.
-    pub const ALL: Self = Self(8191);
+    pub const ALL: Self = Self(7679);
 
     /// Whether every form of `forms` is kept.
     pub const fn keeps(self, forms: Self) -> bool {
@@ -518,10 +514,15 @@ pub struct LowerSwitches {
     /// view through a handle of one unsigned integer, as the classifier
     /// and its two passes do, rather than of four floats.
     pub tile_words: bool,
-    /// Whether the point samples of the programs listed for it, through a
-    /// console sampler that rounds, move up by a 512th of a texel of the
-    /// level the host reads, onto the texel the console reads.
+    /// Whether the point samples of every program, through a console
+    /// sampler that rounds, move up by a 512th of a texel of the level the
+    /// host reads, onto the texel the console reads.
     pub rounded_points: bool,
+    /// Whether a ray query's least distance below the least normal float,
+    /// negative, -0 or a positive subnormal, starts the ray at +0, a NaN
+    /// left to make the ray invalid, on every card: Direct3D 12 leaves a
+    /// negative start undefined.
+    pub ray_start: bool,
     /// Whether an LDS access whose order matters, of a compute program
     /// whose console waves each run as one host wave, takes a fence of the
     /// memory the group shares first, as the console's wave keeps its
@@ -644,6 +645,7 @@ impl Default for LowerSwitches {
             skipped_scalars: true,
             tile_words: true,
             rounded_points: true,
+            ray_start: true,
             lds_wave_fence: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),

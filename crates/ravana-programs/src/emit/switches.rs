@@ -21,7 +21,7 @@ const LAYER_SWITCHES: [(LayerForms, &str); 4] = [
 ];
 
 /// The AMD card's forms by the switch that leaves each out with `0`.
-const AMD_SWITCHES: [(AmdForms, &str); 13] = [
+const AMD_SWITCHES: [(AmdForms, &str); 12] = [
     (AmdForms::SIZE_HANDLES, "RAVANA_AMD_SIZE_HANDLES"),
     (AmdForms::HEAP_FIRST_LANE, "RAVANA_AMD_HEAP_FIRST_LANE"),
     (AmdForms::COHERENT_VIEWS, "RAVANA_AMD_COHERENT_VIEWS"),
@@ -31,7 +31,6 @@ const AMD_SWITCHES: [(AmdForms, &str); 13] = [
     (AmdForms::HALF_WAVES, "RAVANA_AMD_HALF_WAVES"),
     (AmdForms::WRITTEN_VIEWS, "RAVANA_AMD_WRITTEN_VIEWS"),
     (AmdForms::BUFFER_SLOTS, "RAVANA_AMD_BUFFER_SLOTS"),
-    (AmdForms::RAY_START, "RAVANA_AMD_RAY_START"),
     (AmdForms::TRIANGLE_QUERIES, "RAVANA_AMD_TRIANGLE_QUERIES"),
     (AmdForms::PLAIN_BRANCHES, "RAVANA_AMD_PLAIN_BRANCHES"),
     (AmdForms::LOOP_EXIT, "RAVANA_AMD_LOOP_EXIT"),
@@ -278,6 +277,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         skipped_scalars: read("RAVANA_SKIPPED_SCALARS").as_deref() != Some("0"),
         tile_words: read("RAVANA_TILE_WORDS").as_deref() != Some("0"),
         rounded_points: read("RAVANA_ROUNDED_POINTS").as_deref() != Some("0"),
+        ray_start: read("RAVANA_RAY_START").as_deref() != Some("0"),
         lds_wave_fence: read("RAVANA_LDS_WAVE_FENCE").as_deref() != Some("0"),
         amd: AMD_SWITCHES
             .iter()
@@ -930,6 +930,17 @@ mod tests {
         let off = lower_switches(|name| (name == "RAVANA_TILE_WORDS").then(|| String::from("0")));
         assert!(!off.tile_words);
         assert!(off.skipped_scalars);
+    }
+
+    /// A ray's least distance below the least normal float starts at +0 on
+    /// every card unless `RAVANA_RAY_START` is `0`.
+    #[test]
+    fn ray_starts_are_held_unless_switched_off() {
+        assert!(super::LowerSwitches::default().ray_start);
+        assert!(lower_switches(|_| None).ray_start);
+        let off = lower_switches(|name| (name == "RAVANA_RAY_START").then(|| String::from("0")));
+        assert!(!off.ray_start);
+        assert!(off.rounded_points);
     }
 
     /// The listed programs' point samples move onto the console's texel
