@@ -21,14 +21,16 @@
 //! flight, copied by the steps on the card behind it or taken once it has
 //! landed, as any fill a flight writes is. Writes no landing brings back,
 //! into the fed heap or left on the card, are not cut at: with
-//! `RAVANA_FILLS_BEHIND_WRITES` (`behind`) such fills, and those of the
-//! fed heap's ranges only the card writes, are copied on the card right in
-//! front of the reading list instead.
+//! `RAVANA_FILLS_BEHIND_WRITES` (`behind`) such fills, those of the fed
+//! heap's ranges only the card writes and those of buffers taken as the
+//! card's the bind could not copy are copied on the card right in front of
+//! the reading list instead, run by run out of the copy holding each part.
 //!
 //! The line every ten seconds tells, a frame, the fills of each kind still
 //! taken before such a write, the programs reading them the most, the
 //! fills copied on the card, the submissions cut, and the fills copied in
-//! front of their lists, with the programs reading those the most.
+//! front of their lists, by why, with those left and the programs reading
+//! those copied the most.
 
 pub mod behind;
 pub mod card;
@@ -96,10 +98,15 @@ enum Counted {
     /// Fills of bytes the card wrote where title memory does not see it
     /// that could not be copied in front of their list.
     Left = 6,
+    /// Fills of a buffer taken as the card's copied on the card in front of
+    /// their list, no earlier list of their submission writing them.
+    Takes = 7,
+    /// Of those left, the fills after a write of their own list.
+    LeftOwn = 8,
 }
 
 /// Since the line, each of [`Counted`].
-static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// Since the line: the fills still taken after a write of their bytes, by
 /// the short hash of the program reading them.
@@ -147,6 +154,36 @@ impl Spans {
             self.0.remove(&at);
         }
         self.0.insert(start, end);
+    }
+
+    /// The ranges held that meet `[from, to)`, cut to it, in order.
+    pub fn within(&self, from: u64, to: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let first = self
+            .0
+            .range(..=from)
+            .next_back()
+            .filter(|&(_, &past)| past > from)
+            .map_or(from, |(&at, _)| at);
+        self.0
+            .range(first..to.max(first))
+            .map(move |(&at, &past)| (at.max(from), past.min(to)))
+            .filter(|&(at, past)| at < past)
+    }
+
+    /// The parts of `[from, to)` no range held meets, in order.
+    pub fn missing(&self, from: u64, to: u64) -> Vec<(u64, u64)> {
+        let mut gaps = Vec::new();
+        let mut at = from;
+        for (start, past) in self.within(from, to) {
+            if start > at {
+                gaps.push((at, start));
+            }
+            at = at.max(past);
+        }
+        if at < to {
+            gaps.push((at, to));
+        }
+        gaps
     }
 
     /// Whether `[from, to)` meets a range held.
@@ -322,6 +359,7 @@ pub fn copied_behind(why: behind::Why, reader: u64) {
     note(match why {
         behind::Why::Lists => Counted::Behind,
         behind::Why::CardOwn => Counted::CardOwn,
+        behind::Why::Takes => Counted::Takes,
     });
     *SERVED
         .lock()
@@ -338,6 +376,16 @@ pub fn left_behind(fills: u64) {
     }
     speaking();
     COUNTS[Counted::Left as usize].fetch_add(fills, Ordering::Relaxed);
+}
+
+/// Counts `fills` of the fills left that come after a write of their own
+/// list before them.
+pub fn left_own(fills: u64) {
+    if fills == 0 {
+        return;
+    }
+    speaking();
+    COUNTS[Counted::LeftOwn as usize].fetch_add(fills, Ordering::Relaxed);
 }
 
 /// Adds one to the count of `what`, the line given to the meter the first
@@ -383,8 +431,9 @@ fn most_read(held: &Mutex<BTreeMap<u64, u64>>) -> String {
 /// programs reading them the most, each with its fills, the fills after a
 /// write of their own list copied on the card, the submissions cut before
 /// a list filling what an earlier one writes, the fills copied on the card
-/// in front of their list behind an earlier list's write and of the fed
-/// heap's ranges only the card writes, those that could not be, and the
+/// in front of their list behind an earlier list's write, of the fed
+/// heap's ranges only the card writes and of the takes, those that could
+/// not be and of them those after a write of their own list, and the
 /// programs reading those copied the most.
 fn speak(frames: u64, long: bool) {
     static FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -393,11 +442,21 @@ fn speak(frames: u64, long: bool) {
         return;
     }
     FRAMES.store(0, Ordering::Relaxed);
-    let [lists, own, on_card, cut, behind, card_own, left] = COUNTS
+    let [
+        lists,
+        own,
+        on_card,
+        cut,
+        behind,
+        card_own,
+        left,
+        takes,
+        left_own,
+    ] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let per = |count: u64| format!("{:.2}", per_frame(count, frames));
-    tracing::info!(target: "host", after_lists = per(lists), after_own = per(own), readers = most_read(&READERS), on_card = per(on_card), cut = per(cut), behind = per(behind), card_own = per(card_own), left = per(left), served = most_read(&SERVED), "constant fills a frame taken before a write of their bytes in their own submission: after a write of an earlier list of it, and of their own list before the bind, with the programs reading them the most; and those read where the card wrote them (RAVANA_FILLS_AFTER_WRITES): fills after a write of their own list copied on the card at the bind, and submissions cut before a list filling what an earlier one writes; and (RAVANA_FILLS_BEHIND_WRITES) fills copied on the card in front of their list behind a write of an earlier list of it, and those of the fed heap's ranges only the card writes, those of either kind the card could not copy, and the programs reading those copied the most");
+    tracing::info!(target: "host", after_lists = per(lists), after_own = per(own), readers = most_read(&READERS), on_card = per(on_card), cut = per(cut), behind = per(behind), card_own = per(card_own), takes = per(takes), left = per(left), left_own = per(left_own), served = most_read(&SERVED), "constant fills a frame taken before a write of their bytes in their own submission: after a write of an earlier list of it, and of their own list before the bind, with the programs reading them the most; and those read where the card wrote them (RAVANA_FILLS_AFTER_WRITES): fills after a write of their own list copied on the card at the bind, and submissions cut before a list filling what an earlier one writes; and (RAVANA_FILLS_BEHIND_WRITES) fills copied on the card in front of their list, run by run out of the copy holding each, behind a write of an earlier list of it, those of the fed heap's ranges only the card writes and those of buffers taken as the card's, those the card could not copy and of them those after a write of their own list, and the programs reading those copied the most");
 }
 
 #[cfg(test)]

@@ -625,6 +625,12 @@ const TAKE_BYTES: usize = 64 << 10;
 /// card writes, by unordered access, with initial data, and so taken as
 /// the card's: its address, or none where it cannot be had.
 fn taken_title() -> Option<usize> {
+    taken_title_of(TAKE_BYTES)
+}
+
+/// [`taken_title`] of `bytes` bytes of memory, of which the first
+/// [`TAKE_BYTES`] are taken.
+fn taken_title_of(bytes: usize) -> Option<usize> {
     use crate::memory::finals::Buffer as Made;
     use crate::memory::uploaded::{Creating, create_ended, created, creating, registering};
     let placement = ravana_sys::vm::Placement {
@@ -633,9 +639,9 @@ fn taken_title() -> Option<usize> {
         alignment: 64 << 10,
         top_down: false,
     };
-    let memory = ravana_sys::vm::allocate(None, TAKE_BYTES, 0x3000, 0x04, placement).ok()?;
-    ravana_watch::notices::reserved(memory, TAKE_BYTES, COMBINED);
-    assert!(ravana_sys::safe::write(memory, &vec![TITLE; TAKE_BYTES]));
+    let memory = ravana_sys::vm::allocate(None, bytes, 0x3000, 0x04, placement).ok()?;
+    ravana_watch::notices::reserved(memory, bytes, COMBINED);
+    assert!(ravana_sys::safe::write(memory, &vec![TITLE; bytes]));
     creating(Creating {
         bind: 0x80,
         flags: 0,
@@ -736,6 +742,83 @@ fn fills_over_takes_read_what_the_card_wrote() {
         assert_eq!(
             over_take(host, switches),
             Some((read, fills)),
+            "{switches:?}"
+        );
+    }
+}
+
+/// The last sixteen bytes of a take, whose title memory holds [`TITLE`]
+/// as does the memory past it: a first submission's first list writes
+/// [`WORDS`] there into the take's copy on the card by a dispatch, and its
+/// second list and a later submission read them through a root constant
+/// view's fill of 256 bytes, which runs past the take, with
+/// `RAVANA_FILLS_OVER_TAKES` and `RAVANA_FILLS_BEHIND_WRITES` as
+/// `switches` say: what each read stored, and how many fills went to the
+/// submissions.
+fn over_part_take(host: &Host, (over, in_front): (bool, bool)) -> Option<(Vec<[u8; 16]>, usize)> {
+    fills_after::force(Some(true));
+    behind::force(Some(in_front));
+    fills_after::takes::force(Some(over));
+    crate::memory::taken::TESTED.set(true);
+    let memory = taken_title_of(2 * TAKE_BYTES)?;
+    let at = u64::try_from(memory + TAKE_BYTES - 16).ok()?;
+    let kit = kit(host);
+    let copy = crate::memory::taken::copy_for(host, at, 16)?;
+    crate::memory::uploaded::send(host);
+    let mut writer = HostList::fresh(host).ok()?;
+    write_words(&mut writer, &kit, &copy, at);
+    let mut reader = HostList::fresh(host).ok()?;
+    read_filled(host, &mut reader, &kit, (at, 256), 0);
+    let mut fills = fill_steps(&reader);
+    submit(host, vec![writer, reader]);
+    let mut later = HostList::fresh(host).ok()?;
+    read_filled(host, &mut later, &kit, (at, 256), 1);
+    fills += fill_steps(&later);
+    submit(host, vec![later]);
+    fills_after::takes::force(None);
+    behind::force(None);
+    fills_after::force(None);
+    let read = seen(&kit, 2);
+    crate::memory::taken::released(memory);
+    crate::memory::taken::TESTED.set(false);
+    drop(copy);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+    Some((read, fills))
+}
+
+/// On the card: a dispatch writes constants into the last bytes of a
+/// buffer taken as the card's, and a later list of its submission and a
+/// later submission read them through a fill that runs past the take, so
+/// the bind cannot copy it out of the take and both fills go to their
+/// submissions. With both switches each is copied in front of its list,
+/// the take's part out of the take's copy, and reads the words written,
+/// the later submission's too, though nothing of it writes them; with the
+/// copies in front of the lists alone the later list reads the words, as
+/// an earlier list wrote them, and the later submission the initial
+/// bytes; without them every read gives the initial bytes.
+#[test]
+fn fills_running_past_a_take_read_what_the_card_wrote() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(both) = over_part_take(host, (true, true)) else {
+        return;
+    };
+    assert_eq!(both, (vec![words(), words()], 2));
+    let wanted = [
+        ((false, true), vec![words(), [TITLE; 16]]),
+        ((true, false), vec![[TITLE; 16]; 2]),
+        ((false, false), vec![[TITLE; 16]; 2]),
+    ];
+    for (switches, read) in wanted {
+        assert_eq!(
+            over_part_take(host, switches),
+            Some((read, 2)),
             "{switches:?}"
         );
     }
