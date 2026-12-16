@@ -1,7 +1,10 @@
 //! Wide snapshots and compares, and the order landings merge their pieces
 //! in, with values of our own.
 
-use super::{WIDE_PIECE, keeps, move_wide, pieces_of_range, snapshots_most_for};
+use super::{
+    WIDE_PIECE, drain_snapshots, give_back_snapshot, give_snapshots, keeps, move_wide,
+    pieces_of_range, snapshots_most_for,
+};
 
 /// The snapshot buffers kept hold 512 MiB at most, or 64 MiB with 16 GiB
 /// of memory or less, a switch set winning; a buffer is kept only while
@@ -102,4 +105,18 @@ fn landing_jobs_end_at_blocks() {
     );
     let jobs = super::landing_jobs(&shared, &parts);
     assert_eq!((jobs.len(), jobs.first()), (1, Some(&(0..5))));
+}
+
+/// Every snapshot buffer kept goes as Windows refuses the game a commit,
+/// whatever the PC's memory, where a PC not short of it keeps them; the
+/// card's turn is held, as the card's tests take and keep buffers too.
+#[test]
+fn a_refused_commit_lets_the_snapshot_buffers_go() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    give_back_snapshot(Vec::with_capacity(1 << 20));
+    give_back_snapshot(Vec::with_capacity(1 << 20));
+    assert_eq!(drain_snapshots(false), 0);
+    assert!(give_snapshots() >= 2 << 20);
 }

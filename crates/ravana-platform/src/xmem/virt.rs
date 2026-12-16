@@ -11,7 +11,9 @@
 //! for 64 KiB pages without a commit is a placeholder for physical pages,
 //! never write-watched, as no placeholder is. A 32-bit request Windows'
 //! own placement refuses is made once more in the address space the
-//! runtime kept below 4 GiB at start ([`low`]).
+//! runtime kept below 4 GiB at start ([`low`]). A commit Windows refuses
+//! for its commit limit is asked again after Ravana gives memory back
+//! ([`again`]).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -22,6 +24,7 @@ use ravana_core::switches::{Flag, Rule};
 use ravana_sys::vm::{self, Placement};
 use ravana_watch::notices;
 
+use super::again;
 use super::books::{self, Touch};
 use super::low;
 use super::refused::{self, Commit};
@@ -249,6 +252,33 @@ const fn committed_heap(kind: u32, flags: u64, protect: u32) -> bool {
             || protect & COHERENT != 0)
 }
 
+/// Makes a request of `size` bytes of `kind` and `protect` below 4 GiB at
+/// `alignment`, as [`low::place`] places it.
+fn place_low(
+    size: usize,
+    alignment: usize,
+    kind: u32,
+    protect: u32,
+) -> ravana_sys::SysResult<usize> {
+    let at = |start| vm::allocate(Some(start), size, kind, protect, Placement::ANYWHERE);
+    low::place(size, alignment, at, no_room_below_4_gib)
+}
+
+/// Makes a request of `size` bytes of `kind` and `protect` at `given` or
+/// where `placement` allows, waiting while Ravana holds the game's address
+/// window.
+fn place_in_window(
+    given: Option<usize>,
+    size: usize,
+    (kind, protect): (u32, u32),
+    placement: Placement,
+) -> ravana_sys::SysResult<usize> {
+    let _gate = vm::WINDOW_GATE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    vm::allocate(given, size, kind, protect, placement)
+}
+
 /// `XMemVirtualAlloc(base, size, kind, flags, protect)`.
 ///
 /// # Safety
@@ -305,22 +335,17 @@ pub unsafe extern "system" fn virtual_alloc(
     };
     let given = (!constrained).then_some(base);
     let below_4_gib = constrained && flags & ADDRESS_32 != 0;
-    let placed = if below_4_gib {
-        let at = |start| {
-            vm::allocate(
-                Some(start),
-                size,
-                host_kind,
-                host_protect,
-                Placement::ANYWHERE,
-            )
-        };
-        low::place(size, alignment, at, no_room_below_4_gib)
+    let place = || {
+        if below_4_gib {
+            place_low(size, alignment, host_kind, host_protect)
+        } else {
+            place_in_window(given, size, (host_kind, host_protect), placement)
+        }
+    };
+    let placed = if host_kind & MEM_COMMIT != 0 {
+        again::asked(Commit::VirtualMemory, size, refused_code, place)
     } else {
-        let _gate = vm::WINDOW_GATE
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        vm::allocate(given, size, host_kind, host_protect, placement)
+        place()
     };
     let address = match placed {
         Ok(address) => address,
@@ -497,16 +522,25 @@ pub unsafe extern "system" fn virtual_protect(
     unsafe { change(address, size, protect, old) }
 }
 
-/// Commits `[at, at + len)` read-write: `false` when Windows refuses,
-/// which is reported as physical pages.
+/// The Win32 error of a call Windows refused.
+pub(crate) fn refused_code(error: &ravana_sys::SysError) -> u32 {
+    refused::code(&error.source)
+}
+
+/// Commits `[at, at + len)` read-write, asked again after a refusal for
+/// the commit limit ([`again`]): `false` when Windows refuses, which is
+/// reported as physical pages.
 pub(crate) fn commit(at: usize, len: usize) -> bool {
-    match vm::allocate(
-        Some(at),
-        len,
-        MEM_COMMIT,
-        PAGE_READWRITE,
-        Placement::ANYWHERE,
-    ) {
+    let committed = again::asked(Commit::PhysicalPages, len, refused_code, || {
+        vm::allocate(
+            Some(at),
+            len,
+            MEM_COMMIT,
+            PAGE_READWRITE,
+            Placement::ANYWHERE,
+        )
+    });
+    match committed {
         Ok(_) => true,
         Err(error) => {
             refused::report(len, Commit::PhysicalPages, refused::code(&error.source));

@@ -16,14 +16,17 @@ pub enum Commit {
     VirtualMemory,
     /// The game's physical pages, committed through a view.
     PhysicalPages,
+    /// A block of the game's general allocator.
+    Block,
 }
 
 impl Commit {
     /// The words for the message.
-    fn words(self) -> &'static str {
+    pub(crate) fn words(self) -> &'static str {
         match self {
             Self::VirtualMemory => "virtual memory",
             Self::PhysicalPages => "physical pages",
+            Self::Block => "a block of the game's allocator",
         }
     }
 }

@@ -1,8 +1,8 @@
 //! What the runtime plugs into the platform at start, so the platform
 //! never depends on the crate above it: whether a title image's thread
 //! notices may be left out, where the title's debug output is noted for
-//! crash reports, the crash log the platform writes notes to, and the
-//! crash report itself.
+//! crash reports, the crash log the platform writes notes to, the crash
+//! report itself, and Ravana's own heap giving back what it holds free.
 
 use std::sync::OnceLock;
 
@@ -19,6 +19,8 @@ pub struct Hooks {
     /// Reports an unhandled exception, given its `EXCEPTION_POINTERS`'
     /// address.
     pub crash: fn(usize),
+    /// Has Ravana's own heap give back to Windows all it holds free.
+    pub heap_give_back: fn(),
 }
 
 /// The hooks, once installed.
@@ -51,6 +53,14 @@ pub fn crash(pointers: usize) {
         (hooks.crash)(pointers);
     }
     ravana_core::logging::flush(ravana_core::logging::LAST_LINES);
+}
+
+/// Has Ravana's own heap give back to Windows all it holds free; nothing
+/// when no runtime answers.
+pub fn heap_give_back() {
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.heap_give_back)();
+    }
 }
 
 /// Writes `text` to the crash log, and to the log as an error, which is

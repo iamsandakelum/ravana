@@ -26,6 +26,11 @@
 //! and 5,846 MiB. What each cache let go is counted, and the room's sweep
 //! tells it with the card's use and the lines whenever any did. With any
 //! other texture detail the caches keep as before.
+//!
+//! The spares give way for five seconds whatever the card's use and the
+//! texture detail once pressed (`press`), as Windows refused the game a
+//! commit: every byte the card's memory holds counts in the process's
+//! commit too.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -73,6 +78,47 @@ thread_local! {
     /// Whether the caches give way on this test thread, in place of the
     /// texture detail; not on any other.
     pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Until when the spares give way on this test thread for a press, in
+    /// the room's milliseconds, in place of [`PRESSED_UNTIL`]; 0 for none.
+    pub(crate) static PRESSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How long the spares give way after a press, in milliseconds.
+const PRESS_MS: u64 = 5_000;
+
+/// Until when the spares give way for a press, in the room's milliseconds;
+/// 0 before the first.
+#[cfg(not(test))]
+static PRESSED_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Until when the spares give way for a press, in the room's milliseconds:
+/// in a test as its thread has it.
+fn pressed_until() -> u64 {
+    #[cfg(test)]
+    {
+        PRESSED.get()
+    }
+    #[cfg(not(test))]
+    {
+        PRESSED_UNTIL.load(Ordering::Relaxed)
+    }
+}
+
+/// Has the spares give way for the next five seconds, whatever the card's
+/// use and the texture detail: Windows refused the game a commit.
+pub(crate) fn press() {
+    let until = crate::resource::room::now_ms().saturating_add(PRESS_MS);
+    #[cfg(test)]
+    PRESSED.set(PRESSED.get().max(until));
+    #[cfg(not(test))]
+    PRESSED_UNTIL.fetch_max(until, Ordering::Relaxed);
+}
+
+/// Whether the spares give way now for a press; the clock is read only
+/// once one was made.
+pub(crate) fn pressed() -> bool {
+    let until = pressed_until();
+    until != 0 && crate::resource::room::now_ms() < until
 }
 
 /// Whether the caches give way: with the texture detail `larp mode`, read
@@ -128,9 +174,10 @@ pub fn line_now(cache: Cache) -> Option<u64> {
 }
 
 /// Whether `cache` gives way on a card using `used` bytes of `budget`: past
-/// its line while the caches give way.
+/// its line while the caches give way, and the spares whatever the use
+/// while they are pressed (`press`).
 pub fn gives_way(cache: Cache, used: u64, budget: u64) -> bool {
-    line_on(cache, budget).is_some_and(|line| used > line)
+    (cache == Cache::Spares && pressed()) || line_on(cache, budget).is_some_and(|line| used > line)
 }
 
 /// Whether `cache` gives way with `more` bytes on the card besides its use
@@ -180,7 +227,8 @@ pub fn told(gave: &[[u64; 2]; COUNT]) -> String {
 
 /// Tells what each cache let go giving way since the last telling, when any
 /// did, with the card's use of `used` bytes of `budget`, the kept textures'
-/// target and each cache's line; the counts start again.
+/// target, each cache's line and whether the spares are pressed; the counts
+/// start again.
 pub fn tell(used: u64, budget: u64) {
     let gave = GAVE.each_ref().map(|counts| {
         counts
@@ -188,6 +236,10 @@ pub fn tell(used: u64, budget: u64) {
             .map(|count| count.swap(0, Ordering::Relaxed))
     });
     if gave.iter().all(|&[count, _]| count == 0) {
+        return;
+    }
+    if pressed() {
+        tracing::info!(target: "d3d12", used_mib = used >> 20, budget_mib = budget >> 20, gave = %told(&gave), "caches on the card gave way, pressed as Windows refused the game a commit (RAVANA_COMMIT_RETRY)");
         return;
     }
     let aims = aims(budget);

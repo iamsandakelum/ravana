@@ -238,6 +238,12 @@ pub fn drain_snapshots(short: bool) -> usize {
     if !short || !ravana_sys::memory::tiered().snapshots_kept.1 {
         return 0;
     }
+    give_snapshots()
+}
+
+/// Lets go of every snapshot buffer kept, whatever the PC's memory, as
+/// Windows refused the game a commit: the bytes let go.
+pub(crate) fn give_snapshots() -> usize {
     let gone = std::mem::take(&mut *SNAPSHOTS.lock().unwrap_or_else(PoisonError::into_inner));
     gone.iter().map(Vec::capacity).sum()
 }

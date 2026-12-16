@@ -39,6 +39,7 @@ fn trap_child() {
         title_output: crash::title_output,
         crash_note: crash::note,
         crash: crash::unhandled,
+        heap_give_back: || {},
     });
     crash::title_output("the stand-in title's last words");
     let thunks = stubs::make(&[String::from("nowhere.dll!Absent")], Policy::Trap).unwrap();

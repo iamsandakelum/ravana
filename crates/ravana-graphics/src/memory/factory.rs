@@ -627,8 +627,8 @@ pub fn upload(host: &Host, size: u64) -> Option<Buffer> {
 
 /// Lets go of upload buffers the pool keeps until it holds `floor` bytes
 /// or less, the largest first, dropped on the releasing thread, for a test
-/// that needs the pool's bytes: the bytes let go.
-#[cfg(test)]
+/// that needs the pool's bytes or as Windows refused the game a commit:
+/// the bytes let go.
 pub(crate) fn trim_uploads(floor: u64) -> u64 {
     let mut gone = Vec::new();
     {

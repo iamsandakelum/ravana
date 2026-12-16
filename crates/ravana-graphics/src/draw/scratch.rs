@@ -10,7 +10,8 @@
 //! back when the list is reset; `RAVANA_SCRATCH_POOL=0` keeps a list's
 //! chunks for its life instead. Every ten seconds the spare chunks no list
 //! took in that time go, the least recently given back first, all but
-//! 16 MiB, unless `RAVANA_SCRATCH_TRIM=0`. They lie in write-back memory, so the
+//! 16 MiB, unless `RAVANA_SCRATCH_TRIM=0`, and all at once when Windows
+//! refuses the game a commit. They lie in write-back memory, so the
 //! processor's fills hit its cache, or in the upload heap with
 //! `RAVANA_SCRATCH_WB=0` or where write-back memory is refused. The list
 //! remembers what it filled from title memory, so the same bytes are
@@ -194,6 +195,18 @@ pub fn trim_spare(now: u64) -> u64 {
     let bytes: u64 = gone.iter().map(|chunk| chunk.size).sum();
     TRIMMED.fetch_add(bytes, Ordering::Relaxed);
     bytes
+}
+
+/// Lets go of every spare chunk, as Windows refused the game a commit: no
+/// list holds them, so nothing the card runs reads them. The bytes let go.
+pub(crate) fn give_spare() -> u64 {
+    let gone = {
+        let mut spare = SPARE.lock().unwrap_or_else(PoisonError::into_inner);
+        spare.bytes = 0;
+        std::mem::take(&mut spare.chunks)
+    };
+    SPARE_LOW.store(0, Ordering::Relaxed);
+    gone.iter().map(|(_, chunk)| chunk.size).sum()
 }
 
 /// The spare bytes held now and those the trim let go since the start.

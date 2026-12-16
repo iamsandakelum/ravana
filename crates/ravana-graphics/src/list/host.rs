@@ -11,7 +11,8 @@
 //! next, at most 512, as making them cost tens of milliseconds a frame;
 //! while the PC is short of memory, those no submission took in ten
 //! seconds go, the least recently used, 32 kept, as each one's allocator
-//! keeps the memory of the largest list it ever recorded.
+//! keeps the memory of the largest list it ever recorded, and all past
+//! those 32 at once when Windows refuses the game a commit.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -212,6 +213,24 @@ pub fn trim_pool(short: bool, now: u64) -> usize {
     let count = gone.len();
     if count > 0 {
         TRIMMED.fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
+        crate::resource::release::elsewhere(gone);
+    }
+    count
+}
+
+/// Lets go of the pool's lists past the trim's floor, the least recently
+/// used first, dropped on the releasing thread, as Windows refused the game
+/// a commit: they have run and were reset, so nothing the card runs names
+/// them. The lists let go.
+pub(crate) fn give_pool() -> usize {
+    let (floor, _) = trim_rule();
+    let gone: Vec<HostList> = {
+        let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);
+        let past = idle.len().saturating_sub(floor);
+        idle.drain(..past).collect()
+    };
+    let count = gone.len();
+    if count > 0 {
         crate::resource::release::elsewhere(gone);
     }
     count
