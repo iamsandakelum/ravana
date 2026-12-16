@@ -7,10 +7,13 @@ use windows::Win32::Foundation::HANDLE;
 use zlib_rs::{DeflateConfig, compress_bound, compress_slice};
 
 use super::execute::{self, END_OF_FILE, INVALID_DATA};
+use super::hold::FileHold;
 use super::read::{Mode, Reader};
 use super::request::{MEMORY_SOURCE, PAGE_DESTINATION, Request, ZLIB};
 use super::scheduler::{Command, Job, Mark, State};
-use super::{FACTORIES, QueueDescription, STATUS_TABLE, StatusArray, get_factory, tables};
+use super::{
+    FACTORIES, FileState, QueueDescription, STATUS_TABLE, StatusArray, get_factory, tables,
+};
 use crate::com::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_PENDING, S_OK, Shared};
 use crate::testing::{serial, wide};
 use ravana_graphics::resource::tokens::{self, Count, Destination, Kind, Range};
@@ -383,6 +386,57 @@ fn reads_raw_and_zlib() {
     }
 }
 
+/// The references the file object at `file` holds now.
+fn references(file: *mut c_void) -> u32 {
+    let held = unsafe { crate::com::add_ref::<FileState>(file) };
+    let _ = unsafe { crate::com::release::<FileState>(file) };
+    held - 1
+}
+
+/// A read held takes a reference to its file object and lets it go when
+/// dropped; one from memory, or with the switch off, takes none. A read
+/// queued from a file the game lets go of before the queue is submitted
+/// still reads it whole, the hold keeping the file open until it ran.
+#[test]
+fn queued_reads_hold_their_file() {
+    let _serial = serial();
+    let data = pattern(64 << 10);
+    let (_folder, path) = file_of(&data);
+    let game = Game::new();
+    let file = game.open(&path);
+    let mut out = vec![0_u8; 4096];
+    let read = Request {
+        destination: out.as_mut_ptr().cast(),
+        destination_size: 4096,
+        source: file,
+        offset: 8192,
+        source_size: 4096,
+        ..request()
+    };
+    assert_eq!(references(file), 1);
+    let hold = FileHold::taken(&read, true);
+    assert!(hold.holds());
+    assert_eq!(references(file), 2);
+    drop(hold);
+    assert_eq!(references(file), 1);
+    assert!(!FileHold::taken(&read, false).holds());
+    let mut copied = vec![0_u8; 16];
+    assert!(!FileHold::taken(&from_memory(&data[..16], &mut copied), true).holds());
+    assert_eq!(references(file), 1);
+    let array = game.statuses(1);
+    let queue = game.queue(16, 0);
+    enqueue(queue, &read);
+    enqueue_status(queue, array, 0);
+    release(file);
+    submit(queue);
+    assert_eq!(wait(array, 0), S_OK);
+    assert_eq!(&out[..], &data[8192..8192 + 4096]);
+    close(queue);
+    for object in [queue, array] {
+        release(object);
+    }
+}
+
 /// Case 8.10.4: each status takes the first failure in queue order since
 /// the one before; a BCPack request with no source fails to decode.
 #[test]
@@ -575,7 +629,12 @@ fn priority_classes_share_by_weight() {
         for _ in 0..400 {
             let added = state.add(
                 lane,
-                Command::Read(job_request(0, 4096, 4096), 0, Destination::Title),
+                Command::Read(
+                    job_request(0, 4096, 4096),
+                    0,
+                    Destination::Title,
+                    FileHold::NONE,
+                ),
                 &mut out,
             );
             assert!(matches!(added, Ok(true)));
@@ -609,7 +668,7 @@ fn staging_bounds_buffered_reads() {
         state
             .add(
                 lane,
-                Command::Read(request, 0, Destination::Title),
+                Command::Read(request, 0, Destination::Title, FileHold::NONE),
                 &mut out,
             )
             .unwrap();
@@ -626,7 +685,12 @@ fn staging_bounds_buffered_reads() {
     state
         .add(
             lane,
-            Command::Read(job_request(ZLIB, 500, 1000), 0, Destination::Title),
+            Command::Read(
+                job_request(ZLIB, 500, 1000),
+                0,
+                Destination::Title,
+                FileHold::NONE,
+            ),
             &mut out,
         )
         .unwrap();
@@ -653,7 +717,7 @@ fn reads_write_their_destination_until_done() {
         state
             .add(
                 lane,
-                Command::Read(request, 0, Destination::Title),
+                Command::Read(request, 0, Destination::Title, FileHold::NONE),
                 &mut out,
             )
             .unwrap();
@@ -680,7 +744,14 @@ fn statuses_complete_in_queue_order() {
     status.set(0, E_PENDING);
     status.set(1, E_PENDING);
     let mut out = Vec::new();
-    let read = || Command::Read(job_request(0, 16, 16), 0, Destination::Title);
+    let read = || {
+        Command::Read(
+            job_request(0, 16, 16),
+            0,
+            Destination::Title,
+            FileHold::NONE,
+        )
+    };
     let mark = |index| {
         Command::Mark(Mark::Status {
             array: array.addr(),
@@ -717,7 +788,12 @@ fn standing_follows_commands_through_each_place() {
     let began = Instant::now();
     assert!(state.standing(began).idle());
     for command in [
-        Command::Read(job_request(ZLIB, 40, 4096), 0, Destination::Title),
+        Command::Read(
+            job_request(ZLIB, 40, 4096),
+            0,
+            Destination::Title,
+            FileHold::NONE,
+        ),
         Command::Mark(Mark::Event(0)),
     ] {
         state.add(lane, command, &mut out).unwrap();

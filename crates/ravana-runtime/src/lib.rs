@@ -300,6 +300,7 @@ fn install_handlers(home: &Path) {
         title_output: crash::title_output,
         crash_note: crash::note,
         crash: crash::unhandled,
+        heap_give_back: || allocator::give_back(true),
     });
 }
 

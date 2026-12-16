@@ -1,9 +1,12 @@
 //! The process's heaps of Windows' heap manager, which the game's C
-//! runtime and the drivers allocate from: their sizes. Under the
-//! compatibility layer they are read only where the layer has the calls.
+//! runtime and the drivers allocate from: their sizes, and the default
+//! heap's free memory given back. Under the compatibility layer they are
+//! read only where the layer has the calls.
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Memory::{GetProcessHeaps, HEAP_SUMMARY, HeapSummary};
+use windows::Win32::System::Memory::{
+    GetProcessHeap, GetProcessHeaps, HEAP_FLAGS, HEAP_SUMMARY, HeapCompact, HeapSummary,
+};
 
 /// The heaps first asked for.
 const FIRST_ASK: usize = 64;
@@ -33,6 +36,21 @@ pub fn sizes() -> Option<Heaps> {
         heaps.committed += committed;
     }
     Some(heaps)
+}
+
+/// Has the process's default heap, which the game's C runtime and the
+/// drivers allocate from, join its free blocks and give back to Windows
+/// the memory they leave free: the largest free block it holds then, in
+/// bytes; 0 where it holds none, or where it cannot be asked, under the
+/// layer where the call is a stub.
+pub fn compact() -> usize {
+    if !crate::layer::callable("HeapCompact") {
+        return 0;
+    }
+    let Ok(heap) = (unsafe { GetProcessHeap() }) else {
+        return 0;
+    };
+    unsafe { HeapCompact(heap, HEAP_FLAGS(0)) }
 }
 
 /// The process's heaps.
@@ -69,10 +87,10 @@ mod tests {
     use std::ffi::c_void;
 
     use windows::Win32::System::Memory::{
-        HEAP_FLAGS, HeapAlloc, HeapCreate, HeapDestroy, HeapFree,
+        GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapCreate, HeapDestroy, HeapFree,
     };
 
-    use super::{handles, sizes, summary};
+    use super::{compact, handles, sizes, summary};
 
     /// The process's heaps are read, the process's own among them, and
     /// they hold committed at least what they handed out; under the layer
@@ -112,5 +130,35 @@ mod tests {
         let (allocated, committed) = counted.unwrap();
         assert!(allocated >= 8 << 20, "{allocated}");
         assert!(committed >= allocated, "{committed} for {allocated}");
+    }
+
+    /// Compacting the process's default heap, half of 64 blocks of it
+    /// freed first, leaves the other half as they were written.
+    #[test]
+    fn compacting_keeps_the_blocks_handed_out() {
+        const BYTES: usize = 64 << 10;
+        let heap = unsafe { GetProcessHeap() }.unwrap();
+        let blocks: Vec<*mut c_void> = (0..64)
+            .map(|_| unsafe { HeapAlloc(heap, HEAP_FLAGS(0), BYTES) })
+            .collect();
+        assert!(blocks.iter().all(|block| !block.is_null()));
+        for (index, block) in blocks.iter().enumerate() {
+            let fill = u8::try_from(index).unwrap();
+            unsafe { block.cast::<u8>().write_bytes(fill, BYTES) };
+        }
+        for block in blocks.iter().step_by(2) {
+            unsafe { HeapFree(heap, HEAP_FLAGS(0), Some(block.cast_const())) }.unwrap();
+        }
+        let _ = compact();
+        let kept: Vec<(usize, *mut c_void)> =
+            blocks.into_iter().enumerate().skip(1).step_by(2).collect();
+        let intact = kept.iter().all(|&(index, block)| {
+            let bytes = unsafe { std::slice::from_raw_parts(block.cast::<u8>(), BYTES) };
+            bytes.iter().all(|&byte| usize::from(byte) == index)
+        });
+        for &(_, block) in &kept {
+            unsafe { HeapFree(heap, HEAP_FLAGS(0), Some(block.cast_const())) }.unwrap();
+        }
+        assert!(intact);
     }
 }

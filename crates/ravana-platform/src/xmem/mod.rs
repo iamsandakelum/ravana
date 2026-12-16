@@ -8,10 +8,12 @@
 //! DirectStorage's writes into pages by number; and the arena that takes
 //! the place of the game's streaming pager. Every mapping change
 //! holds the write watch's mapping lock, so no reader of game memory in
-//! place sees a page go from under it.
+//! place sees a page go from under it. A commit Windows refuses for its
+//! commit limit is asked again after Ravana gives memory back ([`again`]).
 
 use ravana_core::switches::{Flag, Rule, Text};
 
+pub mod again;
 pub mod alloc;
 pub mod arrange;
 pub mod books;
@@ -38,6 +40,9 @@ mod books_tests;
 
 #[cfg(test)]
 mod low_tests;
+
+#[cfg(test)]
+mod again_tests;
 
 /// The console's page: 64 KiB.
 pub const PAGE: usize = 0x1_0000;

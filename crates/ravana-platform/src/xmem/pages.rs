@@ -6,7 +6,9 @@
 //! `number >> 4` and rebuilds it with `<< 4`. Numbers start at
 //! `0x10_0000` and are never reused, and 0 never names a page: the game
 //! passes 0 to mean "unmap". A page still mapped stays readable through
-//! its views after it is freed, as views hold their section.
+//! its views after it is freed, as views hold their section. A section or
+//! a commit Windows refuses for its commit limit is asked again after
+//! Ravana gives memory back ([`super::again`]).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +18,8 @@ use ravana_core::switches::{Flag, Rule};
 use ravana_sys::section::{Section, View};
 use windows::Win32::Foundation::HANDLE;
 
-use super::{PAGE, layered, virt};
+use super::refused::Commit;
+use super::{PAGE, again, layered, virt};
 
 /// The first page number.
 const FIRST_NUMBER: u64 = 0x10_0000;
@@ -101,20 +104,32 @@ fn last_page_committed(section: &Section, bytes: usize) -> bool {
 
 /// A section of `bytes` bytes made as `making` says, one committed whole
 /// with [`TAIL`] past them; a section that could not be committed whole is
-/// made committed instead.
+/// made committed instead. Each section Windows refuses for its commit
+/// limit is asked again ([`again`]).
 fn made(bytes: usize, making: Making) -> ravana_sys::SysResult<Section> {
     match making {
-        Making::AsShown => Section::reserved(bytes),
-        Making::Committed => Section::new(bytes),
+        Making::AsShown => section_of(bytes, Section::reserved),
+        Making::Committed => section_of(bytes, Section::new),
         Making::Whole => {
-            let section = Section::reserved(bytes + TAIL)?;
+            let section = section_of(bytes + TAIL, Section::reserved)?;
             if commit_whole(&section, bytes) {
                 return Ok(section);
             }
             tracing::warn!(target: "xmem", bytes, "physical pages made committed: not committed whole");
-            Section::new(bytes)
+            section_of(bytes, Section::new)
         }
     }
+}
+
+/// The section of `bytes` bytes `make` makes, asked again after a refusal
+/// for the commit limit ([`again`]).
+fn section_of(
+    bytes: usize,
+    make: fn(usize) -> ravana_sys::SysResult<Section>,
+) -> ravana_sys::SysResult<Section> {
+    again::asked(Commit::PhysicalPages, bytes, virt::refused_code, || {
+        make(bytes)
+    })
 }
 
 /// The next section's id, for the GPU side.

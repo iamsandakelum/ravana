@@ -6,12 +6,15 @@
 //! from Ravana's own allocator, as the spec's do, at the alignment the
 //! attributes ask for, with four words before the game's pointer that
 //! give the block back, or for a 32-bit address from console virtual
-//! memory.
+//! memory. A block Ravana's allocator refuses is asked again after Ravana
+//! gives memory back ([`super::again`]).
 
 use std::alloc::Layout;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
+use super::again::{self, NOT_ENOUGH_MEMORY};
+use super::refused::Commit;
 use super::virt::{self, ADDRESS_32, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
 use crate::process::record;
 
@@ -113,7 +116,8 @@ pub fn alignment(attributes: u64) -> usize {
 /// console memory below 4 GiB. Else the block comes from Ravana's own
 /// allocator, aligned as the attributes ask and at least to the header,
 /// with the game's pointer that far into it and four words before the
-/// pointer: the block's start, bytes and alignment, and their vouch.
+/// pointer: the block's start, bytes and alignment, and their vouch; a
+/// refused block is asked again after Ravana gives memory back.
 ///
 /// # Safety
 ///
@@ -158,15 +162,27 @@ unsafe fn default_block(size: usize, attributes: u64, zeroed: bool) -> *mut c_vo
     else {
         return std::ptr::null_mut();
     };
-    let block = if zeroed {
-        unsafe { std::alloc::alloc_zeroed(layout) }
-    } else {
-        unsafe { std::alloc::alloc(layout) }
-    };
-    if block.is_null() {
+    let asked = again::asked(
+        Commit::Block,
+        layout.size(),
+        |code: &u32| *code,
+        || {
+            let block = if zeroed {
+                unsafe { std::alloc::alloc_zeroed(layout) }
+            } else {
+                unsafe { std::alloc::alloc(layout) }
+            };
+            if block.is_null() {
+                Err(NOT_ENOUGH_MEMORY)
+            } else {
+                Ok(block)
+            }
+        },
+    );
+    let Ok(block) = asked else {
         tracing::warn!(target: "xmem", size, alignment = offset, "Ravana's allocator refused a block");
         return std::ptr::null_mut();
-    }
+    };
     let start = block.expose_provenance();
     let words = [
         start,

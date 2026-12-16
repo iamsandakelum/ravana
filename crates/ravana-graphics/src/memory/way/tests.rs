@@ -6,7 +6,9 @@
 
 use ravana_core::graphics::TextureDetail;
 
-use super::{CACHES, Cache, TESTED, aims, gives_way, line, line_on, told};
+use super::{
+    CACHES, Cache, PRESS_MS, PRESSED, TESTED, aims, gives_way, line, line_on, press, told,
+};
 use crate::memory::heaps::{self, Place};
 use crate::resource::tokens::Figures;
 use crate::resource::{pool, room};
@@ -62,6 +64,27 @@ fn the_caches_give_way_in_their_order() {
         assert_eq!(line_on(cache, 0), None);
     }
     TESTED.set(false);
+}
+
+/// A press has the spares give way for five seconds whatever the card's
+/// use and the texture detail, and no other cache; once it ends they keep
+/// again.
+#[test]
+fn a_press_has_the_spares_give_way() {
+    let budget = laptop();
+    PRESSED.set(0);
+    assert!(!gives_way(Cache::Spares, budget, budget));
+    let before = room::now_ms();
+    press();
+    assert!(PRESSED.get() >= before + PRESS_MS);
+    assert!(gives_way(Cache::Spares, 0, budget));
+    assert!(gives_way(Cache::Spares, 0, 0));
+    for cache in [Cache::Kept, Cache::Blocks, Cache::Structures] {
+        assert!(!gives_way(cache, budget, budget));
+    }
+    PRESSED.set(room::now_ms());
+    assert!(!gives_way(Cache::Spares, budget, budget));
+    PRESSED.set(0);
 }
 
 /// The line names each cache that let anything go with its count and MiB,

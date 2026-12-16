@@ -4,7 +4,8 @@
 //! when the game's mixer fell behind. Waits the game had for a lock of
 //! Ravana's are timed, XMA passes are timed, the XMA voices started and
 //! the blocks the game read are counted, with the reads that left a ring
-//! with nothing written and the XMA field writes a write of the game's met,
+//! with nothing written, the XMA field writes a write of the game's met
+//! and the enables and disables left for the decoding pass,
 //! the DSP streams open are kept, and the first call
 //! of each kind from a thread names the thread, its priority and its
 //! processors. Nothing is logged per call.
@@ -91,6 +92,10 @@ static FIELDS_KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// XMA voices started.
 static VOICES_STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// XMA enables and disables left for the decoding pass, which held the
+/// voice's slot.
+static LEFT_FOR_PASS: AtomicU64 = AtomicU64::new(0);
 
 /// XMA blocks the game read.
 static BLOCKS: AtomicU64 = AtomicU64::new(0);
@@ -198,6 +203,11 @@ pub(crate) fn voice_started() {
     VOICES_STARTED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Counts an XMA enable or disable left for the decoding pass.
+pub(crate) fn left_for_pass() {
+    LEFT_FOR_PASS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Counts `blocks` XMA blocks the game read.
 pub(crate) fn blocks_read(blocks: u32) {
     BLOCKS.fetch_add(u64::from(blocks), Ordering::Relaxed);
@@ -241,6 +251,7 @@ fn report() {
     let ran_dry = RAN_DRY.swap(0, Ordering::Relaxed);
     let kept = FIELDS_KEPT.swap(0, Ordering::Relaxed);
     let started = VOICES_STARTED.swap(0, Ordering::Relaxed);
+    let left = LEFT_FOR_PASS.swap(0, Ordering::Relaxed);
     let blocks = BLOCKS.swap(0, Ordering::Relaxed);
     if opus.count + commands.count + dsp.count + passes.count == 0 {
         return;
@@ -261,6 +272,7 @@ fn report() {
         dsp_streams = STREAMS.load(Ordering::Relaxed),
         xma_voices = crate::xma::enabled(),
         xma_started = started,
+        xma_left_for_pass = left,
         xma_blocks = blocks,
         xma_passes = passes.count,
         xma_pass_us_p99 = passes.p99,
