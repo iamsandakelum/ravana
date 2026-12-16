@@ -1951,10 +1951,11 @@ impl HostList {
     /// copies, and taken by its own submission alone; nothing for a range
     /// outside the copy, nor for the title's graphics heap fed on the card,
     /// where what shaders write stays; in a read-back object, kept for the
-    /// copy behind its submission.
+    /// copy behind its submission. Whatever the copy, the range is noted
+    /// with it for its fills and those of the lists after it.
     pub fn declare_written(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         let end = address.saturating_add(length);
-        self.fills.own.written.add(address, end);
+        self.fills.own.wrote(copy, address, end);
         self.fills.own.pieces.written(address, end);
         if copy.is_fed() {
             if let Some(span) = memory::readbacks::declared(copy, address, length) {
@@ -2533,6 +2534,55 @@ impl HostList {
             return None;
         }
         self.fills.slots.get(&into).map(Vec::as_slice)
+    }
+
+    /// Its fills whose pieces' title bytes `[from, from + length)` meet
+    /// what `reach` says, those done on the card at this submission left
+    /// out, as the plan of fills copied in front of it takes them,
+    /// [`super::fills_after::behind`]: what reads a fill reads no more than
+    /// its piece, so the bytes it reads are worked out only for these.
+    pub fn behind_fills<'a>(
+        &'a self,
+        reach: impl Fn(u64, u64) -> bool + 'a,
+    ) -> impl Iterator<Item = super::fills_after::behind::Fill> + 'a {
+        self.steps.iter().filter_map(move |step| match step {
+            Step::Fill { from, into, length }
+                if reach(*from, from.saturating_add(*length))
+                    && !self.fills.card.contains(into) =>
+            {
+                Some(super::fills_after::behind::Fill {
+                    from: *from,
+                    read: self.fill_read(*into, *length),
+                    length: *length,
+                    into: *into,
+                })
+            }
+            _ => None,
+        })
+    }
+
+    /// What it knows of its fills against its own writes.
+    pub fn own_fills(&self) -> &super::fills_after::Own {
+        &self.fills.own
+    }
+
+    /// The buffer the piece at processor address `into` of its scratch lies
+    /// in, with the piece's offset there, where the card may write it.
+    pub fn fill_holder(&self, into: usize) -> Option<(memory::factory::Buffer, u64)> {
+        self.scratch.holder(into)
+    }
+
+    /// Notes that the fill into the piece at processor address `into` is
+    /// copied on the card in front of it at this submission, behind what
+    /// wrote its bytes: the steps on the card leave it.
+    pub fn copy_behind(&mut self, into: usize) {
+        self.fills.own.behind.insert(into);
+    }
+
+    /// Whether the fill into the piece at processor address `into` is
+    /// copied on the card in front of it at this submission.
+    pub fn copied_behind(&self, into: usize) -> bool {
+        self.fills.own.behind.contains(&into)
     }
 
     /// Notes that the fill into the piece at processor address `into` is
