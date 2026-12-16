@@ -115,99 +115,6 @@ impl std::hash::Hasher for Spread {
 /// Places in a list's own records by key, through [`Spread`].
 type Places<K> = HashMap<K, usize, std::hash::BuildHasherDefault<Spread>>;
 
-/// Whether a list's own maps of its refreshes, declared writes, fills and
-/// one-view tables hash their keys through [`Spread`]:
-/// `RAVANA_LIST_MAPS_SPREAD`, on unless 0; else through the standard
-/// hasher, whose rounds cost more than the look they serve.
-static MAPS_SPREAD: Flag = Flag::new("RAVANA_LIST_MAPS_SPREAD", Rule::OnUnlessZero);
-
-/// The hashers of a list's own maps keyed by serials, addresses and
-/// views: [`Spread`] with `RAVANA_LIST_MAPS_SPREAD`, else the standard
-/// hasher, as the switch stood when the map was made, which it keeps.
-#[derive(Debug, Clone, Copy)]
-pub struct ListMaps {
-    /// Whether the map's keys go through [`Spread`].
-    spread: bool,
-}
-
-impl Default for ListMaps {
-    /// As `RAVANA_LIST_MAPS_SPREAD` says.
-    fn default() -> Self {
-        Self {
-            spread: MAPS_SPREAD.on(),
-        }
-    }
-}
-
-/// A key's hasher in a list's own map, as [`ListMaps`] made it.
-#[derive(Debug, Clone)]
-pub struct ListHasher(Hashing);
-
-/// How a list's own map hashes its keys: through [`Spread`], or the
-/// standard hasher.
-#[derive(Debug, Clone)]
-enum Hashing {
-    /// One multiplication a word.
-    Spread(Spread),
-    /// The standard hasher.
-    Standard(std::hash::DefaultHasher),
-}
-
-impl std::hash::BuildHasher for ListMaps {
-    type Hasher = ListHasher;
-
-    fn build_hasher(&self) -> ListHasher {
-        ListHasher(if self.spread {
-            Hashing::Spread(Spread::default())
-        } else {
-            Hashing::Standard(std::hash::DefaultHasher::new())
-        })
-    }
-}
-
-impl std::hash::Hasher for ListHasher {
-    fn finish(&self) -> u64 {
-        match &self.0 {
-            Hashing::Spread(spread) => spread.finish(),
-            Hashing::Standard(standard) => standard.finish(),
-        }
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        match &mut self.0 {
-            Hashing::Spread(spread) => spread.write(bytes),
-            Hashing::Standard(standard) => standard.write(bytes),
-        }
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        match &mut self.0 {
-            Hashing::Spread(spread) => spread.write_u64(value),
-            Hashing::Standard(standard) => standard.write_u64(value),
-        }
-    }
-
-    fn write_u32(&mut self, value: u32) {
-        match &mut self.0 {
-            Hashing::Spread(spread) => spread.write_u32(value),
-            Hashing::Standard(standard) => standard.write_u32(value),
-        }
-    }
-
-    fn write_usize(&mut self, value: usize) {
-        match &mut self.0 {
-            Hashing::Spread(spread) => spread.write_usize(value),
-            Hashing::Standard(standard) => standard.write_usize(value),
-        }
-    }
-}
-
-/// A list's own map, hashed as [`ListMaps`] says.
-type ListMap<K, V> = HashMap<K, V, ListMaps>;
-
-/// A list's own set, hashed as [`ListMaps`] says.
-type ListSet<K> = HashSet<K, ListMaps>;
-
 /// Lists made so far, which number them in the device's removal records.
 static LISTS_MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -397,23 +304,23 @@ pub enum Step {
 #[derive(Debug, Default)]
 struct FillUses {
     /// Each piece's processor address by its card address.
-    into: ListMap<u64, usize>,
+    into: HashMap<u64, usize>,
     /// The table slots that read each piece, by its processor address:
     /// each slot's processor handle and its constant view's bytes.
-    slots: ListMap<usize, Vec<(usize, u32)>>,
+    slots: HashMap<usize, Vec<(usize, u32)>>,
     /// The bytes of each piece the title's views of its table slots read,
     /// the most of any, by processor address: the piece is longer, as the
     /// PC's views are made on 256 bytes.
-    read: ListMap<usize, u64>,
+    read: HashMap<usize, u64>,
     /// The pieces something else reads, root views among them, by
     /// processor address.
-    plain: ListSet<usize>,
+    plain: HashSet<usize>,
     /// The pieces filled on the card at this submission, by processor
     /// address, which the processor leaves.
-    card: ListSet<usize>,
+    card: HashSet<usize>,
     /// The title copies done on the card at this submission, by their
     /// place among the steps, which the processor leaves.
-    copies: ListSet<usize>,
+    copies: HashSet<usize>,
     /// What it knows of its fills against its own writes.
     own: super::fills_after::Own,
 }
@@ -611,13 +518,13 @@ pub struct HostList {
     steps: Vec<Step>,
     /// Where the refresh of each copy asked since the last title copy lies
     /// among the steps, by the copy's serial.
-    refreshing: ListMap<u64, usize>,
+    refreshing: HashMap<u64, usize>,
     /// The ranges of copies its commands' shaders write, each declared
     /// once since the last title copy, for its own submission alone.
     declared: Vec<memory::back::Declared>,
     /// The ranges declared since the last title copy, by copy serial and
     /// offsets.
-    declaring: ListSet<(u64, u64, u64)>,
+    declaring: HashSet<(u64, u64, u64)>,
     /// The short hash, as a number, of the program whose call is being
     /// bound, which the fills taken for it are counted under.
     reading: u64,
@@ -663,7 +570,7 @@ pub struct HostList {
     /// The scratch slots of one-view tables its root views were bound
     /// through, by the view each shows, with the resource the view names,
     /// kept while the list may run.
-    one_views: ListMap<OneView, (u32, Option<ID3D12Resource>)>,
+    one_views: HashMap<OneView, (u32, Option<ID3D12Resource>)>,
     /// The targets it bound last, which its draws take back to the states
     /// they render in.
     pub targets: crate::draw::targets::TargetStates,
@@ -919,7 +826,7 @@ fn speak_early(_frames: u64, _long: bool) {
 /// The parts of a list a refresh changes: the buffer objects its commands
 /// read with a write lock open and those the readying under way read, the
 /// step of each copy it brings up to date, and its steps.
-type Refreshing<'a> = (OpenUses<'a>, &'a mut ListMap<u64, usize>, &'a mut Vec<Step>);
+type Refreshing<'a> = (OpenUses<'a>, &'a mut HashMap<u64, usize>, &'a mut Vec<Step>);
 
 /// The buffer objects a list's commands read with a write lock open, and
 /// what the readying under way asked.
@@ -1035,9 +942,9 @@ impl HostList {
             asked: Asked::default(),
             copy_read: None,
             steps: Vec::new(),
-            refreshing: ListMap::default(),
+            refreshing: HashMap::new(),
             declared: Vec::new(),
-            declaring: ListSet::default(),
+            declaring: HashSet::new(),
             reading: 0,
             read_back: Vec::new(),
             open_uses: Vec::new(),
@@ -1053,7 +960,7 @@ impl HostList {
             pooled: Vec::new(),
             fills: FillUses::default(),
             twins: Vec::new(),
-            one_views: ListMap::default(),
+            one_views: HashMap::new(),
             targets: crate::draw::targets::TargetStates::default(),
             laid: Vec::new(),
             pass_left: false,
