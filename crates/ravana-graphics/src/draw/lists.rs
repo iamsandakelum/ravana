@@ -63,11 +63,23 @@ static BY_RECORDS_CHECK: Flag = Flag::new("RAVANA_LISTS_BY_RECORDS_CHECK", Rule:
 /// `RAVANA_LISTS_BY_ADDRESS`, on unless 0.
 static BY_ADDRESS: Flag = Flag::new("RAVANA_LISTS_BY_ADDRESS", Rule::OnUnlessZero);
 
+/// `0` keeps the deferred lighting's tile depth program and the sun
+/// shadow's tile classifier reading their tables' constant buffers as root
+/// constant views on an NVIDIA GPU.
+static TILE_VIEWS: Flag = Flag::new("RAVANA_TILE_VIEWS", Rule::OnUnlessZero);
+
 /// Whether programs are translated to read the constant buffers their
 /// tables hold as root constant views, as `RAVANA_LISTS_BY_ADDRESS` says,
 /// on unless 0.
 pub fn by_address() -> bool {
     BY_ADDRESS.on()
+}
+
+/// Whether, on an NVIDIA GPU, the deferred lighting's tile depth program
+/// and the sun shadow's tile classifier read their tables' constant buffers
+/// through views, as `RAVANA_TILE_VIEWS` says, on unless 0.
+pub fn tile_views() -> bool {
+    TILE_VIEWS.on()
 }
 
 #[cfg(test)]

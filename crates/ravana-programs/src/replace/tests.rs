@@ -485,3 +485,29 @@ fn an_amd_card_leaves_reads_across_barriers_to_translations() {
         assert_ne!(digest(&amd), digest(&capped));
     }
 }
+
+/// On an NVIDIA GPU the deferred lighting's tile depth program and the sun
+/// shadow's tile classifier read their tables' constants through views
+/// unless the switch says not, on any other GPU never; another program only
+/// where a built-in replacement it takes is written for it.
+#[test]
+fn tile_programs_read_through_views_on_nvidia() {
+    let nvidia = HostFacts {
+        nvidia: true,
+        ..HostFacts::default()
+    };
+    let other = HostFacts::default();
+    for short in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
+        assert!(super::through_views(&nvidia, short, true), "{short}");
+        assert!(!super::through_views(&nvidia, short, false), "{short}");
+        assert!(!super::through_views(&other, short, true), "{short}");
+    }
+    assert!(!super::through_views(&nvidia, "0123456789abcdef", true));
+    for &(short, _, _, _) in BUILT_IN {
+        assert_eq!(
+            super::through_views(&other, short, false),
+            super::built_in_for(&other, short),
+            "{short}"
+        );
+    }
+}

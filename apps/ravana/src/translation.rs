@@ -64,6 +64,11 @@ static SHADER_EVENTS: Flag = Flag::new("RAVANA_SHADER_EVENTS", Rule::OnlyIfOne);
 /// the runtime holds it: on unless `0`.
 static AMD_CAPPED: Flag = Flag::new("RAVANA_AMD_CAPPED_VIEWS", Rule::OnUnlessZero);
 
+/// Whether, on an NVIDIA GPU, the tile programs read their tables' constant
+/// buffers through views, as the runtime translates them with
+/// `RAVANA_TILE_VIEWS`: on unless `0`.
+static TILE_VIEWS: Flag = Flag::new("RAVANA_TILE_VIEWS", Rule::OnUnlessZero);
+
 /// The translator as the commands run it.
 #[derive(Debug)]
 pub(crate) struct Translator {
@@ -90,12 +95,14 @@ impl Translator {
 
     /// The translation of the container `data`, or why it is refused, and
     /// whether it was kept before: a program a built-in replacement is
-    /// written for reads its tables' constant buffers through views, as the
-    /// runtime translates it.
+    /// written for reads its tables' constant buffers through views, and on
+    /// an NVIDIA GPU the tile programs too, with `RAVANA_TILE_VIEWS`, as the
+    /// runtime translates them.
     pub(crate) fn translate(&self, data: &[u8]) -> (Result<HostProgram, String>, bool) {
         let mut options = self.options;
         let short = blake3::hash(data).to_hex()[..16].to_string();
-        if options.host.lists_by_address && replace::built_in_for(&options.host, &short) {
+        let tiles = TILE_VIEWS.on();
+        if options.host.lists_by_address && replace::through_views(&options.host, &short, tiles) {
             options.host.lists_by_address = false;
         }
         match &self.cache {
