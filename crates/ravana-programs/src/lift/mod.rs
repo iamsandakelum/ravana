@@ -49,6 +49,14 @@
 //! body; a walk without a body that splits its candidates by facing steps
 //! the same way, each triangle facing the ray lowering its distance and
 //! the first facing away committing.
+//!
+//! With the switch of candidate walks (`RAVANA_RT_CANDIDATES`), no walk is
+//! made opaque or stepped: each walk with a body and each one splitting
+//! its candidates by facing takes the candidates the card shows it with
+//! the walk's own flags, and counts them, as the console's walk counts its
+//! passes. Where the count reaches the console walk's own cap, 0xFFFF, the
+//! query ends its walk with what it committed, and the walk's loop goes
+//! without the round counter that stops a lane at the stage's limit.
 
 mod checks;
 mod edit;
@@ -123,7 +131,8 @@ pub(crate) const COMMITTED_FIELDS: u8 = CANDIDATE_FIELDS + FIELD_REGISTERS;
 /// Among a walk's spares, past the committed hit's fields and the view of
 /// the walk that committed it, the step word of a walk that steps through
 /// its candidates: 0 at E, then how many candidates its body was shown, or
-/// [`STEP_DONE`].
+/// [`STEP_DONE`]; of a walk of candidates capped at [`CANDIDATE_CAP`], 0 at
+/// E, then how many candidates the card showed it.
 pub(crate) const STEP: u8 = COMMITTED_FIELDS + FIELD_REGISTERS + 1;
 
 const _: () = assert!(STEP < SPARES);
@@ -135,6 +144,16 @@ pub(crate) const STEP_DONE: u32 = u32::MAX;
 /// The most candidates a stepped walk shows its body; at the cap it takes
 /// the nearest triangle whatever it is, as an opaque query does.
 pub(crate) const STEP_CAP: u32 = 16;
+
+/// The count of candidates at which a walk of candidates ends with what it
+/// committed, its query's walk ended before that candidate's body: the
+/// console's walks count their passes, one a node visited, and end at
+/// 0xFFFF of them, a constant of their code or a word of the title's
+/// constants that it sets so. A ray meets no more candidates than its walk
+/// visits nodes, so the cap ends no such walk the console's would not have
+/// ended. The few walks the console ends only at 2^32 - 1 passes end here
+/// at the same cap.
+pub(crate) const CANDIDATE_CAP: u32 = 0xFFFF;
 
 /// Whether a translation lifts the listed programs' walks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -735,13 +754,15 @@ impl Default for Steps {
 }
 
 /// The ray flags a query of the walk of ordinal `ordinal`, whose walk's
-/// flags are `flags`, traces with: the walk's, or where `opaque` holds
-/// and its program walks candidates not opaque that hang the card in play
+/// flags are `flags`, traces with: the walk's, or where `opaque` holds and
+/// its program walks candidates not opaque that hang the card in play
 /// ([`table::OPAQUE`]), every triangle taken as opaque in their place, or
 /// for a walk with a body of a program `see_through` holds, the triangles
 /// not opaque skipped and its culling of faces kept, so its body runs for
 /// no candidate either way; a query that culls triangles not opaque keeps
-/// its flags, as D3D12 takes one flag of a triangle's opacity a query.
+/// its flags, as D3D12 takes one flag of a triangle's opacity a query. The
+/// lowering's `opaque` holds only without the switch of candidate walks
+/// ([`crate::lower::options::LowerSwitches::opaque_queries`]).
 pub(crate) fn query_flags(ordinal: u32, flags: u32, opaque: bool, see_through: SeeThrough) -> u32 {
     let Some(listed) = program_of(ordinal).filter(|listed| {
         opaque && flags & CULL_NON_OPAQUE == 0 && table::OPAQUE.contains(&listed.key)
@@ -768,21 +789,23 @@ pub(crate) fn made_flags(ordinal: u32, flags: u32, opaque: bool, see_through: Se
     }
 }
 
-/// Whether the walk of ordinal `ordinal` steps through its candidates,
-/// with the opaque switch `opaque`, the programs `see_through` and `steps`
-/// hold, `seen`, whether the programs `see_through` holds step in place
-/// of skipping (`RAVANA_RT_SEE_THROUGH_STEPS`), and `own`, whether the
-/// programs `steps` holds step their walks that keep each triangle's own
-/// opacity too (`RAVANA_RT_STEPS_BOUNDED`): a walk of the 64-bit form
-/// whose lanes name no flags of their own and that culls no opacity, of a
-/// program whose queries take every triangle as opaque while `opaque`
-/// holds ([`table::OPAQUE`]); of a program `see_through` holds only with
-/// `seen`. Of a program `steps` or `see_through` holds, a walk with a body
-/// that takes every triangle as not opaque; of one `see_through` holds,
-/// or with `own` one `steps` holds, also a walk with a body that keeps
-/// each triangle's own opacity ([`bounded`]); of one `see_through` holds,
-/// a walk without one that takes every triangle as not opaque and splits
-/// them by facing.
+/// Whether the walk of ordinal `ordinal` steps through its candidates, with
+/// the opaque switch `opaque`, off while the switch of candidate walks is
+/// on ([`crate::lower::options::LowerSwitches::opaque_queries`]), the
+/// programs `see_through` and `steps` hold, `seen`, whether the programs
+/// `see_through` holds step in place of skipping
+/// (`RAVANA_RT_SEE_THROUGH_STEPS`), and `own`, whether the programs `steps`
+/// holds step their walks that keep each triangle's own opacity too
+/// (`RAVANA_RT_STEPS_BOUNDED`): a walk of the 64-bit form whose lanes name
+/// no flags of their own and that culls no opacity, of a program whose
+/// queries take every triangle as opaque while `opaque` holds
+/// ([`table::OPAQUE`]); of a program `see_through` holds only with `seen`.
+/// Of a program `steps` or `see_through` holds, a walk with a body that
+/// takes every triangle as not opaque; of one `see_through` holds, or with
+/// `own` one `steps` holds, also a walk with a body that keeps each
+/// triangle's own opacity ([`bounded`]); of one `see_through` holds, a walk
+/// without one that takes every triangle as not opaque and splits them by
+/// facing.
 pub(crate) fn stepped(
     ordinal: u32,
     opaque: bool,
@@ -812,6 +835,17 @@ pub(crate) fn stepped(
         Some(_) => (through || (own && gathers)) && bounded(held.flags),
         None => through && every && held.front_distance().is_some(),
     }
+}
+
+/// Whether the walk of ordinal `ordinal` walks the candidates the card
+/// shows it, capped at [`CANDIDATE_CAP`], with `candidates`, the switch of
+/// candidate walks (`RAVANA_RT_CANDIDATES`): a walk with a body, its body
+/// deciding each candidate, or one without a body that splits its
+/// candidates by facing; none without the switch, nor a walk whose query
+/// can have no candidate to decide.
+pub(crate) fn capped(ordinal: u32, candidates: bool) -> bool {
+    candidates
+        && walk(ordinal).is_some_and(|held| held.body.is_some() || held.front_distance().is_some())
 }
 
 /// Whether a stepped walk with a body whose walk's flags are `flags`
@@ -950,7 +984,8 @@ pub(crate) fn rooted(key: u64, prepared: &Prepared, root: u8) -> Option<Program>
 
 /// The program of key `key`, readied as `prepared`, with its
 /// listed walks made queries when every check passes, those [`stepped`]
-/// gives under `switches` stepping through their candidates.
+/// gives under `switches` stepping through their candidates and those
+/// [`capped`] gives walking them capped.
 pub(crate) fn lifted(key: u64, prepared: &Prepared, switches: &LowerSwitches) -> Outcome {
     let Some(listed) = table::TABLE.iter().find(|listed| listed.key == key) else {
         return Outcome::Unlisted;
@@ -962,11 +997,12 @@ pub(crate) fn lifted(key: u64, prepared: &Prepared, switches: &LowerSwitches) ->
     for planned in &mut plan.walks {
         planned.stepped = stepped(
             planned.ordinal,
-            switches.opaque_rays,
+            switches.opaque_queries(),
             switches.see_through,
             switches.steps,
             (switches.see_through_steps, switches.steps_bounded),
         );
+        planned.capped = !planned.stepped && capped(planned.ordinal, switches.candidates);
     }
     let walks = plan.len();
     match edit::apply(&plan, &prepared.program) {

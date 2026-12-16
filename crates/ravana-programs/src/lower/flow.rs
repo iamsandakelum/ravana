@@ -1,7 +1,7 @@
 //! Control flow: each block's exit as a branch per lane, the round counter
-//! of every loop but one whose rounds its code states and the block a lane
-//! cut off at its limit leaves by, the blocks on critical edges, and the
-//! joins filled once every block is lowered.
+//! of every loop but one whose rounds its code states or a capped walk's
+//! and the block a lane cut off at its limit leaves by, the blocks on
+//! critical edges, and the joins filled once every block is lowered.
 
 use super::attempt::{Attempt, DataJoin, Failure, Form, refused};
 use super::options::AmdForms;
@@ -16,6 +16,7 @@ use crate::front::ir::{Def, Exit, Op, Site, Value};
 use crate::hash::FastSet;
 use crate::lanes::bdd::Node;
 use crate::lanes::form::LaneExit;
+use crate::lift::query::{QueryOp, Step};
 
 /// Why a block leaving by an address in registers is refused.
 const INDIRECT: &str = "an indirect jump";
@@ -62,7 +63,8 @@ impl Attempt<'_> {
     /// Gives a round counter to every loop header: a reached block that a
     /// reached block at or after it in reverse postorder goes to; with
     /// counted loops on, not to one whose rounds its code states, closed by
-    /// one such block, or whose rounds a ruled test of its own count ends.
+    /// one such block, or whose rounds a ruled test of its own count ends;
+    /// nor to the head of a capped walk, [`Attempt::capped_head`].
     pub(super) fn loop_headers(&mut self, order: &[usize]) {
         let ir = self.ir;
         for &block in order {
@@ -82,12 +84,24 @@ impl Attempt<'_> {
                 && (stated_rounds(ir, &self.defs, block, closer, entered).is_some()
                     || counted_out(self.program, ir, &self.defs, (block, closer), entered)
                         .is_some());
-            if !stated {
+            if !stated && !self.capped_head(block) {
                 let int = self.out.types.int;
                 let counter = self.out.module.phi(self.made(block), int);
                 self.counters.insert(block, counter);
             }
         }
+    }
+
+    /// Whether `block` holds the head of a walk that walks its candidates
+    /// capped, the proceed step that ends the walk at
+    /// [`crate::lift::CANDIDATE_CAP`] candidates: the loop it heads ends
+    /// there with what the walk committed, as the console's walk ends at its
+    /// cap, rather than cutting the lane off at the stage's limit, which
+    /// would drop what the lane stores after the walk.
+    fn capped_head(&self, block: usize) -> bool {
+        self.ir.blocks[block].ops.iter().any(|op| {
+            QueryOp::of(op).is_some_and(|query| query.step == Step::Proceed && query.capped)
+        })
     }
 
     /// The byte offset `block`'s exit is refused at: its last

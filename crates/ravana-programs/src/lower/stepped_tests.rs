@@ -49,11 +49,11 @@ use crate::native;
 use crate::prepare::{Prepared, prepare, prepare_form};
 
 /// The probes' gather, whose walks the tests take the registers of.
-const PROBES: u64 = 0x3592_426e_3e91_42d8;
+pub(super) const PROBES: u64 = 0x3592_426e_3e91_42d8;
 
 /// The place among its walks of its first, whose body reads the
 /// candidate's record.
-const RECORDED: usize = 0;
+pub(super) const RECORDED: usize = 0;
 
 /// The place of its walk that keeps the nearest front face and commits a
 /// back face.
@@ -127,7 +127,7 @@ const BACK_FACE: u32 = 0xFF;
 /// Where the query steps go, by the offsets of the instructions marking
 /// them, and the structure view's load.
 #[derive(Debug, Clone, Copy)]
-struct Marks {
+pub(super) struct Marks {
     /// The load of the structure view, given the listed view's offset.
     view: u32,
     /// E: the trace.
@@ -331,7 +331,7 @@ fn branch_to(from: usize, to: usize) -> i16 {
 /// `shape`'s body, or with none in one query, marked where the query steps
 /// go, and store their results; and its marks, those of steps it has none
 /// of past every word.
-fn walk_program(shape: &Shape) -> (native::Program, Marks) {
+pub(super) fn walk_program(shape: &Shape) -> (native::Program, Marks) {
     let walked = walk(shape.ordinal()).unwrap();
     let mut words = descriptor(Around::Plain);
     words.push(vop2("v_lshlrev_b32", BYTE, int(5), 0));
@@ -409,10 +409,15 @@ fn walk_program(shape: &Shape) -> (native::Program, Marks) {
 }
 
 /// `native`'s program form with its marks made the query steps of
-/// `shape`'s walk, stepping through its candidates where `stepped`, its
-/// mark at E the one query of a walk without a body, and its structure
-/// view's load given the listed view's offset.
-fn walked_form(native: &native::Program, marks: Marks, shape: &Shape, stepped: bool) -> Prepared {
+/// `shape`'s walk as `way` lowers it, stepping through its candidates or
+/// walking them capped, its mark at E the one query of a walk without a
+/// body, and its structure view's load given the listed view's offset.
+pub(super) fn walked_form(
+    native: &native::Program,
+    marks: Marks,
+    shape: &Shape,
+    way: Way,
+) -> Prepared {
     let prepared = prepare(native).unwrap();
     let ordinal = shape.ordinal();
     let listed_view = walk(ordinal).unwrap().view;
@@ -422,7 +427,8 @@ fn walked_form(native: &native::Program, marks: Marks, shape: &Shape, stepped: b
         spare: SPARE,
         fields: SPARE + COMMITTED_FIELDS,
         target: 0,
-        stepped,
+        stepped: way.stepped(),
+        capped: way == Way::Candidates,
     };
     let whole = shape.body.is_none();
     let steps = [
@@ -461,8 +467,14 @@ pub(super) enum Way {
     /// Stepping through its candidates, its body's first-lane reads giving
     /// the first lane's value as elsewhere.
     SteppedFirstLane,
-    /// Walking candidates not opaque as the card shows them.
+    /// Walking candidates not opaque as the card shows them, with the
+    /// switch of candidate walks: with the walk's own flags, counted and
+    /// ended at the cap, the loop without a round counter.
     Candidates,
+    /// Walking candidates not opaque as the card shows them without the
+    /// switch of candidate walks, the opaque switch off: no cap, the
+    /// loop's round counter cutting a lane off at the stage's limit.
+    Uncapped,
     /// One query taking every triangle as opaque, no program held to skip
     /// the triangles not opaque.
     Opaque,
@@ -480,9 +492,10 @@ impl Way {
 }
 
 /// The lowering's switches for a walk lowered `way`.
-fn switches_of(way: Way) -> LowerSwitches {
+pub(super) fn switches_of(way: Way) -> LowerSwitches {
     LowerSwitches {
-        opaque_rays: way != Way::Candidates,
+        candidates: way == Way::Candidates,
+        opaque_rays: way != Way::Uncapped,
         see_through: if way == Way::Opaque {
             SeeThrough::NONE
         } else {
@@ -498,7 +511,7 @@ fn switches_of(way: Way) -> LowerSwitches {
 /// validator takes it.
 pub(super) fn lowered(shape: &Shape, way: Way, host: HostFacts) -> LowerOutput {
     let (native, marks) = walk_program(shape);
-    let prepared = walked_form(&native, marks, shape, way.stepped());
+    let prepared = walked_form(&native, marks, shape, way);
     let output = lower_program(&LowerInput {
         native: &native,
         prepared: &prepared,
@@ -553,7 +566,7 @@ fn operations_with(
     amd: AmdForms,
 ) -> Vec<(u32, Vec<Vec<i64>>)> {
     let (native, marks) = walk_program(shape);
-    let prepared = walked_form(&native, marks, shape, way.stepped());
+    let prepared = walked_form(&native, marks, shape, way);
     let input = LowerInput {
         native: &native,
         prepared: &prepared,
@@ -1434,7 +1447,7 @@ fn amd_queries_skip_procedural_primitives() {
 fn negative_ray_starts_are_zero() {
     let shape = recorded();
     let (native, marks) = walk_program(&shape);
-    let prepared = walked_form(&native, marks, &shape, true);
+    let prepared = walked_form(&native, marks, &shape, Way::Stepped);
     let input = LowerInput {
         native: &native,
         prepared: &prepared,

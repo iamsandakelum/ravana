@@ -1,19 +1,21 @@
 //! The events translated programs report, `RAVANA_SHADER_EVENTS=1`, off by
 //! default: each lane a program cut off at a loop's limit, which then
-//! returns and loses what it would have stored after the loop, each
-//! meeting of a console wave's halves that one host wave gave up waiting
-//! for the other, each stepped walk that showed its body as many
-//! candidates as it may and took the nearest triangle whatever it was
-//! (`RAVANA_RT_STEPS`), and each lane whose float store or colour export
-//! held a NaN or an infinity, a finite value of 1024 or more, or one of
-//! 65024 or more, the top of 16-bit floats. The translations are told to
-//! report them (`HostFacts::events`), so turning the switch on translates
-//! every program again. Each program adds its events at its place in a raw
-//! view that the view heaps keep two below their null slot, over a buffer
-//! the processor reads. A line a second tells the lanes cut off, the
-//! meetings given up and the walks capped in the second, and another the
-//! lanes whose stored floats were not finite, bright or at the top, each
-//! with the programs that had the most, by short hash.
+//! returns and loses what it would have stored after the loop, each meeting
+//! of a console wave's halves that one host wave gave up waiting for the
+//! other, each walk that reached its cap, a stepped walk that showed its
+//! body as many candidates as it may and took the nearest triangle whatever
+//! it was (`RAVANA_RT_STEPS`) or a walk of candidates that ended its query
+//! at 65,535 of them (`RAVANA_RT_CANDIDATES`), and each lane whose float
+//! store or colour export held a NaN or an infinity, a finite value of 1024
+//! or more, or one of 65024 or more, the top of 16-bit floats. The
+//! translations are told to report them (`HostFacts::events`), so turning
+//! the switch on translates every program again. Each program adds its
+//! events at its place in a raw view that the view heaps keep two below
+//! their null slot, over a buffer the processor reads. A line a second
+//! tells the lanes cut off, the meetings given up and the walks capped in
+//! the second, and another the lanes whose stored floats were not finite,
+//! bright or at the top, each with the programs that had the most, by short
+//! hash.
 
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
@@ -63,7 +65,7 @@ pub fn events_view(host: &Host, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 }
 
 /// The kinds of events a program counts, in the order [`moved`] gives
-/// them: lanes cut off, meetings given up, stepped walks capped, and
+/// them: lanes cut off, meetings given up, walks capped, and
 /// lanes whose stored floats were not finite, bright or at the top.
 const KINDS: [u32; 6] = [CUT_OFF, GIVEN_UP, STEPS_CAPPED, NOT_FINITE, BRIGHT, AT_TOP];
 
@@ -124,7 +126,7 @@ fn summed(programs: &[(u64, [u64; 6])], kinds: [usize; 3]) -> ([u64; 3], String)
 }
 
 /// Says, once a meter second with any, the lanes cut off at a loop's
-/// limit, the meetings given up and the stepped walks capped in the
+/// limit, the meetings given up and the walks capped in the
 /// second, and the programs with the most, by short hash, lanes, meetings
 /// then walks; and the lanes whose float stores or colour exports held a
 /// NaN or an infinity, a value of 1024 or more and one of 65024 or more,
@@ -139,7 +141,7 @@ fn speak(_frames: u64, _long: bool) {
     );
     let ([lanes, meetings, capped], named) = summed(&programs, [0, 1, 2]);
     if lanes + meetings + capped > 0 {
-        tracing::info!(target: "d3d12", lanes_cut_off = lanes, meetings_given_up = meetings, walks_capped = capped, programs = named, "translated programs' events in the last second: lanes cut off at a loop's limit, which return and lose their later stores, meetings of a console wave's halves given up, and stepped walks that showed their bodies as many candidates as they may and took the nearest triangle whatever it was (RAVANA_RT_STEPS); by program, most first, lanes/meetings/walks (RAVANA_SHADER_EVENTS)");
+        tracing::info!(target: "d3d12", lanes_cut_off = lanes, meetings_given_up = meetings, walks_capped = capped, programs = named, "translated programs' events in the last second: lanes cut off at a loop's limit, which return and lose their later stores, meetings of a console wave's halves given up, and walks that reached their cap: stepped walks that showed their bodies as many candidates as they may and took the nearest triangle whatever it was (RAVANA_RT_STEPS), and walks of candidates that ended their queries at 65,535 of them (RAVANA_RT_CANDIDATES); by program, most first, lanes/meetings/walks (RAVANA_SHADER_EVENTS)");
     }
     let ([not_finite, bright, top], named) = summed(&programs, [3, 4, 5]);
     if not_finite + bright + top > 0 {

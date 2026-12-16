@@ -311,9 +311,10 @@ pub(super) struct Attempt<'a> {
     /// whose first-lane reads give the lane's own value.
     pub(super) own_alike: FastSet<Value>,
     /// The console offsets of the bodies of the walks that step through
-    /// their triangles, each from its first instruction to where its walk
-    /// takes over again, whose first-lane reads give the lane's own value
-    /// and whose descriptor loads each lane's own descriptor; none where
+    /// their triangles, and of the capped walks of the 64-bit form, each
+    /// from its first instruction to where its walk takes over again, whose
+    /// first-lane reads give the lane's own value and whose descriptor
+    /// loads each lane's own descriptor; none of stepped walks where
     /// [`LowerSwitches::steps_own_lanes`] is off.
     pub(super) stepped_bodies: Vec<(u32, u32)>,
     /// The blocks where code needed every lane of a console wave and did

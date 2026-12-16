@@ -87,6 +87,8 @@ pub(super) struct Planned {
     pub(super) serve: Option<[u8; 3]>,
     /// Whether it steps through its candidates ([`super::stepped`]).
     pub(super) stepped: bool,
+    /// Whether it walks its candidates capped ([`super::capped`]).
+    pub(super) capped: bool,
 }
 
 impl Planned {
@@ -99,6 +101,7 @@ impl Planned {
             fields: self.fields,
             target: 0,
             stepped: self.stepped,
+            capped: self.capped,
         }
     }
 }
@@ -185,6 +188,7 @@ pub(super) fn plan(listed: &Listed, prepared: &Prepared) -> Result<Plan, String>
             vcc,
             serve,
             stepped: false,
+            capped: false,
         });
         walks.push(inside);
         ranges.push(range);
@@ -532,7 +536,9 @@ fn check_body(
 /// read, as the lanes running the body together are others on the host,
 /// or in a walk stepping through its triangles each lane's own while the
 /// lowering's switch for it holds, as stepping shows every lane its next
-/// triangle at once.
+/// triangle at once, and in a walk of the 64-bit form walking its
+/// candidates capped each lane's own, as the card shows every lane its
+/// next candidate at once too.
 fn body_ops(walk: &Walk, program: &Program, range: &Range) -> Result<(), String> {
     for op in range_ops(program, range) {
         let offset = op.machine.offset;

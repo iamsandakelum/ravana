@@ -584,9 +584,9 @@ impl Attempt<'_> {
     }
 
     /// Lowers a first-lane read `op` of a value alike in every lane, or one
-    /// in the body of a walk stepping through its triangles
-    /// ([`Attempt::in_stepped_body`]): the lane's own value, into the SGPRs
-    /// without a guard.
+    /// in the body of a walk stepping through its triangles or of a capped
+    /// walk of the 64-bit form ([`Attempt::in_stepped_body`]): the lane's
+    /// own value, into the SGPRs without a guard.
     ///
     /// # Errors
     ///

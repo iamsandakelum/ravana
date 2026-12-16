@@ -6,9 +6,9 @@ use super::table::{OPAQUE, ROOTED, SEE_THROUGH, STEPS, TABLE};
 use super::{
     CULL_BACK_FACING_TRIANGLES, CULL_FRONT_FACING_TRIANGLES, CULL_NON_OPAQUE, FORCE_NON_OPAQUE,
     FORCE_OPAQUE, Lift, Lifted, Meaning, OPACITY, SKIP_PROCEDURAL_PRIMITIVES, STEP,
-    STRUCTURE_VIEWS, SeeThrough, Steps, bound_flags, bounded, first_ordinal, key, keys, listed,
-    made_flags, pair_view, program_views, query_flags, step_flags, stepped, vector, view_slot,
-    walk,
+    STRUCTURE_VIEWS, SeeThrough, Steps, bound_flags, bounded, capped, first_ordinal, key, keys,
+    listed, made_flags, pair_view, program_views, query_flags, step_flags, stepped, vector,
+    view_slot, walk,
 };
 use crate::emit::switches::{LadderSwitches, host_float};
 use crate::emit::translate::{Options, translate_lifted};
@@ -97,6 +97,7 @@ fn query_steps_read_back() {
         fields: 70,
         target: 0,
         stepped: false,
+        capped: false,
     };
     let op = step.op(0x438, false);
     assert_eq!(QueryOp::of(&op), Some(step));
@@ -178,6 +179,7 @@ fn copied_rays_are_read_from_their_scalars() {
         fields: 102,
         target: 0,
         stepped: false,
+        capped: false,
     };
     let op = step.op(held.entry, false);
     let read = |register: Register| op.reads.iter().any(|&(read, _)| read == register);
@@ -211,6 +213,7 @@ fn candidate_steps_write_body_scalars() {
         fields: 102,
         target: 0,
         stepped: false,
+        capped: false,
     };
     let op = step.op(body.c, false);
     for &(sgpr, _) in body.scalars {
@@ -360,9 +363,10 @@ fn see_through_reads_program_keys() {
 const GRID_GATHER: u64 = 0x36f0_4a4e_d0ad_1d9b;
 
 /// The programs the see-through switch holds by default, read from the
-/// game's archive and translated for a card of 32-lane waves, lift every
-/// walk and lower to programs the validator takes, with the switch's
-/// default stepping and skipping and with it at `0`, the three differing;
+/// game's archive and translated for a card of 32-lane waves without the
+/// switch of candidate walks, lift every walk and lower to programs the
+/// validator takes, with the switch's default stepping and skipping and
+/// with it at `0`, the three differing;
 /// stepping with the bodies' first-lane reads giving the first lane's
 /// value, the reflections' two V-buffers, whose bodies read the buffer of
 /// their triangles' texture coordinates so, lower otherwise, and the grid
@@ -393,6 +397,7 @@ fn see_through_programs_lift_and_validate() {
             let options = Options {
                 host,
                 switches: LowerSwitches {
+                    candidates: false,
                     see_through,
                     see_through_steps,
                     steps_own_lanes,
@@ -454,6 +459,7 @@ fn whole_queries_fill_the_fields_their_loads_read() {
         fields: 70,
         target: 0,
         stepped: false,
+        capped: false,
     };
     let (reads, writes) = step.effects(false);
     let held = walk(loaded).unwrap();
@@ -510,6 +516,7 @@ fn lane_flags_are_read_with_the_ray() {
                     fields: 70,
                     target: 0,
                     stepped: false,
+                    capped: false,
                 };
                 assert!(step.operand_reads(false).contains(&vector(vgpr)));
             } else {
@@ -542,6 +549,7 @@ fn candidate_steps_write_the_face_and_winding() {
         fields: 70,
         target: 0,
         stepped: false,
+        capped: false,
     };
     let (_, writes) = step.effects(false);
     for &(register, meaning) in body.candidates {
@@ -786,6 +794,7 @@ fn stepped_steps_keep_a_step_word() {
             fields: 70,
             target: 0,
             stepped: false,
+            capped: false,
         };
         let marked = QueryOp {
             stepped: true,
@@ -840,8 +849,9 @@ fn steps_read_program_keys() {
 }
 
 /// The programs the steps switch holds by default, read from the game's
-/// archive and translated for a card of 32-lane waves, lift every walk and
-/// lower to programs the validator takes with the switch's default and at
+/// archive and translated for a card of 32-lane waves without the switch
+/// of candidate walks, lift every walk and lower to programs the validator
+/// takes with the switch's default and at
 /// `0`, the two differing; the reflections' V-buffer, which it does not
 /// hold, lowers to the same bytes either way. With the bounded switch at
 /// `0` the screen probes' two programs lower otherwise than with it on,
@@ -876,6 +886,7 @@ fn stepped_programs_lift_and_validate() {
             let options = Options {
                 host,
                 switches: LowerSwitches {
+                    candidates: false,
                     steps,
                     steps_bounded,
                     steps_own_lanes,
@@ -902,5 +913,177 @@ fn stepped_programs_lift_and_validate() {
         }
         let first_lanes = made(Steps::default(), (true, false));
         assert_eq!(first_lanes == on, short != unheld, "{short:016x}");
+    }
+}
+
+/// With the switch of candidate walks, the walks capped are those whose
+/// queries decide candidates: every walk with a body and every walk without
+/// one that splits its candidates by facing, 86 through the table; none
+/// without the switch. Under the default switches no query is made opaque
+/// and no walk steps, whatever the opaque, see-through and steps switches
+/// say: each traces with its walk's own flags, which D3D12 takes.
+#[test]
+fn capped_walks_trace_with_their_own_flags() {
+    let switches = LowerSwitches::default();
+    let opaque = switches.opaque_queries();
+    assert!(switches.candidates && switches.opaque_rays && !opaque);
+    let held_steps = (switches.see_through_steps, switches.steps_bounded);
+    let (mut ordinal, mut capping) = (0_u32, 0);
+    for listed in TABLE {
+        for held in listed.walks {
+            let decides = held.body.is_some() || held.front_distance().is_some();
+            assert_eq!(
+                capped(ordinal, true),
+                decides,
+                "{:016x} {ordinal}",
+                listed.key
+            );
+            assert!(!capped(ordinal, false));
+            let traced = query_flags(ordinal, held.flags, opaque, switches.see_through);
+            assert_eq!(traced, held.flags, "{:016x} {ordinal}", listed.key);
+            assert!(d3d12_takes(traced), "{:016x}: {traced:#x}", listed.key);
+            assert!(!stepped(
+                ordinal,
+                opaque,
+                switches.see_through,
+                switches.steps,
+                held_steps
+            ));
+            capping += usize::from(decides);
+            ordinal += 1;
+        }
+    }
+    assert_eq!(capping, 86);
+}
+
+/// A capped walk's steps read back with their mark, apart from a stepped
+/// walk's and with it; its trace and head read and write its step word,
+/// the count of its candidates, besides what an uncapped step does, and its
+/// other steps do as an uncapped walk's. A capped whole query counts in a
+/// loop of its own and writes no step word.
+#[test]
+fn capped_steps_keep_a_count() {
+    let ordinal = first_ordinal(0x3592_426e_3e91_42d8);
+    let steps = [
+        Step::Init,
+        Step::Trace,
+        Step::Proceed,
+        Step::Candidate,
+        Step::Commit,
+        Step::Committed,
+    ];
+    for step in steps {
+        let plain = QueryOp {
+            step,
+            walk: ordinal,
+            spare: 64,
+            fields: 70,
+            target: 0,
+            stepped: false,
+            capped: false,
+        };
+        let marked = QueryOp {
+            capped: true,
+            ..plain
+        };
+        let op = marked.op(0x1494, false);
+        assert_eq!(QueryOp::of(&op), Some(marked));
+        assert_ne!(op.machine.words(), plain.op(0x1494, false).machine.words());
+        let both = QueryOp {
+            stepped: true,
+            ..marked
+        };
+        assert_eq!(QueryOp::of(&both.op(0x1494, false)), Some(both));
+        let word = marked.step_word();
+        assert_eq!(word, vector(64 + STEP));
+        let (reads, writes) = plain.effects(false);
+        let (marked_reads, marked_writes) = marked.effects(false);
+        if matches!(step, Step::Trace | Step::Proceed) {
+            assert_eq!(marked_writes, [writes, vec![word]].concat(), "{step:?}");
+            assert!(marked_reads.contains(&word), "{step:?}");
+            let others: Vec<Register> = marked_reads
+                .into_iter()
+                .filter(|&read| read != word)
+                .collect();
+            assert_eq!(others, reads, "{step:?}");
+        } else {
+            assert_eq!((marked_reads, marked_writes), (reads, writes), "{step:?}");
+        }
+    }
+    let split = ordinal_of(|held| held.front_distance().is_some());
+    let whole = QueryOp {
+        step: Step::Query,
+        walk: split,
+        spare: 64,
+        fields: 70,
+        target: 0,
+        stepped: false,
+        capped: true,
+    };
+    assert_eq!(QueryOp::of(&whole.op(0x4d20, false)), Some(whole));
+    assert_eq!(
+        whole.effects(false),
+        QueryOp {
+            capped: false,
+            ..whole
+        }
+        .effects(false)
+    );
+}
+
+/// Every listed program found in the game's archive, translated for a card
+/// of 32-lane waves with the switch of candidate walks, lifts as it does
+/// without it, and every program lifted lowers to one the validator takes;
+/// a lifted program holding a walk the switch caps lowers otherwise than
+/// with the switch at `0`, every other the same. The eleven programs whose
+/// queries were made opaque are among those lifted. Skipped without
+/// `RAVANA_GAME_DIR`.
+#[test]
+fn capped_programs_lift_and_validate() {
+    let Some(archive) = crate::pack::tests::game_archive() else {
+        return;
+    };
+    let found: std::collections::BTreeMap<u64, Vec<u8>> = crate::archive::records(&archive)
+        .filter_map(|record| record.unpack().ok())
+        .map(|data| (key(&data), data))
+        .filter(|(short, _)| listed(*short))
+        .collect();
+    let host = HostFacts {
+        float_forms: host_float(None),
+        widest_wave: 32,
+        ..HostFacts::default()
+    };
+    let made = |data: &[u8], candidates| {
+        let options = Options {
+            host,
+            switches: LowerSwitches {
+                candidates,
+                ..LowerSwitches::default()
+            },
+            ladder: LadderSwitches::default(),
+        };
+        translate_lifted(data, &options, Lift::On).0.unwrap()
+    };
+    let mut lifted = Vec::new();
+    for (&short, data) in &found {
+        let walks = TABLE
+            .iter()
+            .find(|entry| entry.key == short)
+            .map_or(0, |entry| entry.walks.len());
+        let holds = (first_ordinal(short)..)
+            .take(walks)
+            .any(|ordinal| capped(ordinal, true));
+        let (on, off) = (made(data, true), made(data, false));
+        assert_eq!(on.lift, off.lift, "{short:016x}");
+        let whole = matches!(on.lift, Some(Lifted::Walks(_)));
+        if whole {
+            lifted.push(short);
+        }
+        let [on, off] =
+            [on, off].map(|program| crate::dxil::tests::signed(&program.finished.container));
+        assert_eq!(on != off, whole && holds, "{short:016x}");
+    }
+    for key in OPAQUE {
+        assert!(lifted.contains(key), "{key:016x}");
     }
 }

@@ -74,6 +74,18 @@
 //! holds three traces: E's, the loop's and that of the query looking for a
 //! triangle facing the ray, or for a bounded walk, which looks for none,
 //! E's two and the loop's; and lanes in different phases trace together.
+//!
+//! A capped walk takes the candidates the card shows it, traced with its
+//! walk's own flags, and counts them in its step word from 0 at E, as the
+//! console's walk counts its passes: where the count reaches
+//! [`CANDIDATE_CAP`] at the loop's head, the query's walk is ended with
+//! what it committed before that candidate's body runs, and the walk
+//! leaves to X with it, the lane counted where the program reports its
+//! events. A whole query splitting its candidates by facing counts them
+//! in its own loop and ends there alike. The loop of a capped walk with a
+//! body has no round counter, the cap ending it, and its body, in the
+//! 64-bit form, reads each lane's own value where the console reads the
+//! first lane's, as every lane holds its own candidate.
 
 use super::LowerInput;
 use super::attempt::{Attempt, Form};
@@ -85,9 +97,10 @@ use crate::front::ir::{Op, Site};
 use crate::isa::effects::Register;
 use crate::lift::query::{QueryOp, Step};
 use crate::lift::{
-    Commit, Mask, Meaning, Minimum, OPACITY, SKIP_PROCEDURAL_PRIMITIVES, SKIP_TRIANGLES, STEP_CAP,
-    STEP_DONE, STRUCTURE_VIEWS, Walk, back_flags, both_facings, bound_flags, bounded, front_flags,
-    made_flags, pair_view, query_flags, step_flags, vector, view_slot,
+    CANDIDATE_CAP, Commit, Mask, Meaning, Minimum, OPACITY, SKIP_PROCEDURAL_PRIMITIVES,
+    SKIP_TRIANGLES, STEP_CAP, STEP_DONE, STRUCTURE_VIEWS, Walk, back_flags, both_facings,
+    bound_flags, bounded, front_flags, made_flags, pair_view, query_flags, step_flags, vector,
+    view_slot,
 };
 use crate::native::RootKind;
 use crate::trace::Base;
@@ -171,14 +184,14 @@ enum Phase {
 /// The console offsets of the bodies of the walks of `input`'s program that
 /// step through their triangles, where its switches take the first-lane
 /// reads there as each lane's own
-/// ([`crate::lower::options::LowerSwitches::steps_own_lanes`]), each from
+/// ([`crate::lower::options::LowerSwitches::steps_own_lanes`]), and of the
+/// walks of the 64-bit form that walk their candidates capped, each from
 /// its candidate step, on the edge into the body at its first instruction,
 /// to its commit step at J, where the walk takes over again; none
-/// otherwise.
+/// otherwise. The 32-bit form's capped walks run their bodies for one
+/// instance at a time, as the console's do, and keep its first lanes.
 pub(super) fn stepped_bodies(input: &LowerInput<'_>) -> Vec<(u32, u32)> {
-    if !input.switches.steps_own_lanes {
-        return Vec::new();
-    }
+    let own = input.switches.steps_own_lanes;
     let steps: Vec<(QueryOp, u32)> = input
         .prepared
         .program
@@ -187,7 +200,10 @@ pub(super) fn stepped_bodies(input: &LowerInput<'_>) -> Vec<(u32, u32)> {
         .flat_map(|block| &block.ops)
         .filter_map(|op| {
             QueryOp::of(op)
-                .filter(|query| query.stepped)
+                .filter(|query| {
+                    (query.stepped && own)
+                        || (query.capped && query.walk().is_some_and(|held| held.bottom.is_none()))
+                })
                 .map(|query| (query, op.machine.offset))
         })
         .collect();
@@ -318,6 +334,7 @@ impl Attempt<'_> {
             }
             Step::Trace => self.trace_step(op, query, walk),
             Step::Proceed if query.stepped => self.stepped_proceed(op, query),
+            Step::Proceed if query.capped => self.capped_proceed(op, query),
             Step::Proceed => self.proceed_step(op, query),
             Step::Candidate => self.candidate_step(op, query, walk),
             Step::Commit => self.commit_step(op, query, walk),
@@ -683,13 +700,14 @@ impl Attempt<'_> {
         } else {
             let walking = self.out.module.block();
             let done = self.out.module.block();
-            let (opaque, see_through) = (self.switches.opaque_rays, self.switches.see_through);
+            let (opaque, see_through) = (self.switches.opaque_queries(), self.switches.see_through);
             let flags = query_flags(query.walk, walk.flags, opaque, see_through);
             let made = self.allocate_query(made_flags(query.walk, walk.flags, opaque, see_through));
             self.trace_ray(made, flags, &ray);
             let entered = self.current;
             self.out.module.jump(entered, walking);
-            let front = self.walking_loop(made, [entered, walking, done], front_entry);
+            let front =
+                self.walking_loop(made, [entered, walking, done], front_entry, query.capped);
             self.current = done;
             let status = self.query_word(Operation::RayQueryCommittedStatus, made);
             let triangle = self.int(TRIANGLE_HIT);
@@ -852,13 +870,16 @@ impl Attempt<'_> {
     /// and left to `done`. For a walk splitting its candidates, from
     /// `front`, the least distance of one facing the ray so far: each
     /// non-opaque candidate facing away is committed and each facing the
-    /// ray lowers that distance, which the loop leaves; else the steps
+    /// ray lowers that distance, which the loop leaves; where `capped`,
+    /// the candidates counted and the query's walk ended at
+    /// [`CANDIDATE_CAP`] of them, [`Attempt::capped_walk`]; else the steps
     /// alone.
     fn walking_loop(
         &mut self,
         query: dxil::Value,
         [entered, walking, done]: [dxil::Block; 3],
         front: Option<dxil::Value>,
+        capped: bool,
     ) -> Option<dxil::Value> {
         self.current = walking;
         let Some(entry) = front else {
@@ -866,20 +887,37 @@ impl Attempt<'_> {
             self.out.module.branch(walking, more, walking, done);
             return None;
         };
-        let least = self.out.module.phi(walking, self.out.types.float);
+        let types = self.out.types;
+        let least = self.out.module.phi(walking, types.float);
+        let count = capped.then(|| self.out.module.phi(walking, types.int));
         let more = self.proceed(query);
         let candidate = self.out.module.block();
         self.out.module.branch(walking, more, candidate, done);
         self.current = candidate;
+        let next = count.map(|count| {
+            let one = self.int(1);
+            let next = self.binary(Binary::Add, count, one);
+            let cap = self.int(CANDIDATE_CAP);
+            let full = self.compare(Predicate::UGe, next, cap);
+            let (ended, going) = (self.out.module.block(), self.out.module.block());
+            self.out.module.branch(candidate, full, ended, going);
+            self.current = ended;
+            self.capped_walk(query);
+            let left = self.current;
+            self.out.module.jump(left, done);
+            self.current = going;
+            next
+        });
+        let deciding = self.current;
         let facing = self.query_bit(Operation::RayQueryCandidateTriangleFrontFace, query);
         let distance = self.query_float(Operation::RayQueryCandidateTriangleRayT, query);
         let (keep, commit) = (self.out.module.block(), self.out.module.block());
-        self.out.module.branch(candidate, facing, keep, commit);
+        self.out.module.branch(deciding, facing, keep, commit);
         self.current = keep;
         let lowered = self.float_binary(Operation::FMin, least, distance);
         self.out.module.jump(keep, walking);
         self.current = commit;
-        let (void, int) = (self.out.types.void, self.out.types.int);
+        let (void, int) = (types.void, types.int);
         self.ray_operation(
             Operation::RayQueryCommitNonOpaqueTriangleHit,
             (void, void),
@@ -890,14 +928,33 @@ impl Attempt<'_> {
         self.out.module.incoming(least, entry, entered);
         self.out.module.incoming(least, lowered, keep);
         self.out.module.incoming(least, least, commit);
+        if let (Some(count), Some(next)) = (count, next) {
+            let zero = self.int(0);
+            self.out.module.incoming(count, zero, entered);
+            self.out.module.incoming(count, next, keep);
+            self.out.module.incoming(count, next, commit);
+        }
         Some(least)
+    }
+
+    /// Ends the walk of `query`, a capped walk's at [`CANDIDATE_CAP`]
+    /// candidates, in the current block: its next step finds no candidate,
+    /// and what it committed stays its hit. The lane is counted where the
+    /// program reports its events.
+    fn capped_walk(&mut self, query: dxil::Value) {
+        let (void, int) = (self.out.types.void, self.out.types.int);
+        self.ray_operation(Operation::RayQueryAbort, (void, void), &[int], &[query]);
+        if self.reports_events() {
+            self.report_event(self.current, STEPS_CAPPED, None);
+        }
     }
 
     /// A walk with a body, at E: its query made, the ray traced in the
     /// lanes of the step's guard whose ray is valid; for a stepped walk,
     /// stepped to its end, so it holds the nearest triangle, and the step
     /// word 0 in the guard's lanes; for a bounded one,
-    /// [`Attempt::bounded_trace`].
+    /// [`Attempt::bounded_trace`]; for a capped one, the step word 0 in the
+    /// guard's lanes, the count of the candidates the card shows it.
     fn trace_step(&mut self, op: &Op, query: QueryOp, walk: &Walk) -> Result<(), &'static str> {
         let guard = self.guard()?;
         let ray = self.walk_ray(op, query, walk)?;
@@ -905,7 +962,7 @@ impl Attempt<'_> {
             let flags = step_flags(walk.flags);
             (flags, flags)
         } else {
-            let (opaque, see_through) = (self.switches.opaque_rays, self.switches.see_through);
+            let (opaque, see_through) = (self.switches.opaque_queries(), self.switches.see_through);
             (
                 query_flags(query.walk, walk.flags, opaque, see_through),
                 made_flags(query.walk, walk.flags, opaque, see_through),
@@ -930,7 +987,7 @@ impl Attempt<'_> {
             });
             (ray, None)
         };
-        if stepped {
+        if stepped || query.capped {
             let zero = self.int(0);
             self.write_vgpr(op, query.step_word(), zero, guard);
         }
@@ -1337,7 +1394,7 @@ impl Attempt<'_> {
         let walking = self.out.module.block();
         let done = self.out.module.block();
         self.out.module.jump(entered, walking);
-        self.walking_loop(query, [entered, walking, done], None);
+        self.walking_loop(query, [entered, walking, done], None, false);
         self.current = done;
     }
 
@@ -1407,9 +1464,10 @@ impl Attempt<'_> {
 
     /// Whether the console instruction at `offset` lies in the body of a
     /// walk stepping through its triangles while
-    /// [`crate::lower::options::LowerSwitches::steps_own_lanes`] holds, so
-    /// that a first-lane read there gives the lane's own value and a
-    /// descriptor loaded there is each lane's own.
+    /// [`crate::lower::options::LowerSwitches::steps_own_lanes`] holds, or
+    /// of a capped walk of the 64-bit form, so that a first-lane read there
+    /// gives the lane's own value and a descriptor loaded there is each
+    /// lane's own.
     pub(super) fn in_stepped_body(&self, offset: u32) -> bool {
         self.stepped_bodies
             .iter()
@@ -1417,8 +1475,8 @@ impl Attempt<'_> {
     }
 
     /// Whether the instruction at `site` lies in the body of a walk
-    /// stepping through its triangles, as [`Attempt::in_stepped_body`]
-    /// says.
+    /// stepping through its triangles, or of a capped walk of the 64-bit
+    /// form, as [`Attempt::in_stepped_body`] says.
     pub(super) fn site_in_stepped_body(&self, site: Site) -> bool {
         self.ir
             .blocks
@@ -1444,6 +1502,36 @@ impl Attempt<'_> {
         let int = self.out.types.int;
         let flag = self.out.module.cast(self.current, Cast::ZExt, more, int);
         self.write_vgpr(op, query.proceed(), flag, None);
+        Ok(())
+    }
+
+    /// At the loop's head of a capped walk, in every lane: where the lane
+    /// traced, the query's next step, and where it has a candidate, its step
+    /// word counting it; where that count reaches [`CANDIDATE_CAP`], the
+    /// query's walk ended with what it committed, [`Attempt::capped_walk`],
+    /// before the candidate's body. The proceed flag 1 where the query has a
+    /// candidate short of the cap, else 0.
+    fn capped_proceed(&mut self, op: &Op, query: QueryOp) -> Result<(), &'static str> {
+        let open = self.open_query(query)?;
+        let held = op.read(query.step_word()).ok_or(UNREAD)?;
+        let count = self.number(held)?;
+        let zero = self.int(0);
+        let found = self.guarded_values(Some(open.traced), &[zero, count], |attempt| {
+            let more = attempt.proceed(open.query);
+            let one = attempt.int(1);
+            let next = attempt.binary(Binary::Add, count, one);
+            let cap = attempt.int(CANDIDATE_CAP);
+            let full = attempt.compare(Predicate::UGe, next, cap);
+            let ended = attempt.binary(Binary::And, more, full);
+            attempt.guarded(Some(ended), |inner| inner.capped_walk(open.query));
+            let room = attempt.not(full);
+            let shown = attempt.binary(Binary::And, more, room);
+            let flag = attempt.widen(shown);
+            let counted = attempt.select(more, next, count);
+            Ok(vec![flag, counted])
+        })?;
+        self.write_vgpr(op, query.proceed(), found[0], None);
+        self.write_vgpr(op, query.step_word(), found[1], None);
         Ok(())
     }
 

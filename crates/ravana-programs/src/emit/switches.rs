@@ -204,7 +204,10 @@ impl LoopLimit {
 /// `0`; each descriptor's handle made once where no value moves its place
 /// unless `RAVANA_HANDLES_ONCE` is `0`; loops whose rounds their code
 /// states left without a round counter unless `RAVANA_COUNTED_LOOPS` is
-/// `0`; the queries of the listed programs whose walks of candidates not
+/// `0`; every walk with a body and every walk splitting its candidates by
+/// facing taking the candidates the card shows it, capped, unless
+/// `RAVANA_RT_CANDIDATES` is `0`, and while it is `0` the queries of the
+/// listed programs whose walks of candidates not
 /// opaque hang the card taking every triangle as opaque unless
 /// `RAVANA_RT_OPAQUE` is `0`, the walks with a body of those of them
 /// `RAVANA_RT_STEPS` lists stepping through their candidates and those
@@ -297,6 +300,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
                     forms
                 }
             }),
+        candidates: read("RAVANA_RT_CANDIDATES").as_deref() != Some("0"),
         opaque_rays: read("RAVANA_RT_OPAQUE").as_deref() != Some("0"),
         see_through: SeeThrough::parse(read("RAVANA_RT_SEE_THROUGH").as_deref()),
         steps: Steps::parse(read("RAVANA_RT_STEPS").as_deref()),
@@ -834,6 +838,37 @@ mod tests {
         let first =
             lower_switches(|name| (name == "RAVANA_RT_STEPS_OWN_LANES").then(|| "0".into()));
         assert!(!first.steps_own_lanes && first.see_through_steps);
+    }
+
+    /// Candidate walks are on unless `RAVANA_RT_CANDIDATES` is `0`, any
+    /// other value keeping them; while they are on no query is made opaque,
+    /// whatever `RAVANA_RT_OPAQUE` says, and at `0` that switch decides
+    /// again.
+    #[test]
+    fn candidate_walks_are_on_unless_switched_off() {
+        let set = |values: &[(&str, &str)]| {
+            lower_switches(|name| {
+                values
+                    .iter()
+                    .find(|(asked, _)| *asked == name)
+                    .map(|(_, value)| String::from(*value))
+            })
+        };
+        let none = set(&[]);
+        assert!(none.candidates && none.opaque_rays && !none.opaque_queries());
+        assert!(set(&[("RAVANA_RT_CANDIDATES", "1")]).candidates);
+        let off = set(&[("RAVANA_RT_CANDIDATES", "0")]);
+        assert!(!off.candidates && off.opaque_queries());
+        assert_eq!(
+            super::LowerSwitches {
+                candidates: true,
+                ..off
+            },
+            super::LowerSwitches::default()
+        );
+        let both = set(&[("RAVANA_RT_CANDIDATES", "0"), ("RAVANA_RT_OPAQUE", "0")]);
+        assert!(!both.candidates && !both.opaque_queries());
+        assert!(!set(&[("RAVANA_RT_OPAQUE", "0")]).opaque_queries());
     }
 
     /// The ladder's switches read by name: nothing set gives the defaults;
