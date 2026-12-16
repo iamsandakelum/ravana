@@ -63,7 +63,7 @@ static TOTALS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
 thread_local! {
     /// This thread's counts not yet in [`TOTALS`].
-    static HELD: Held<KINDS> = const { std::cell::Cell::new(([0; KINDS], 0)) };
+    static HELD: Held<KINDS> = const { Held::new() };
 }
 
 /// Whether the first mask leaving pixels out was said.

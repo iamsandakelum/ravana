@@ -612,7 +612,7 @@ static SPEAKING: AtomicBool = AtomicBool::new(false);
 thread_local! {
     /// This thread's counts not yet added to [`COUNTS`].
     static HELD: crate::output::tally::Held<COUNTED> =
-        const { std::cell::Cell::new(([0; COUNTED], 0)) };
+        const { crate::output::tally::Held::new() };
 }
 
 /// Counts `amount` of `what`, through this thread's held counts, which

@@ -57,7 +57,7 @@ const TAKEN_OUT: usize = 2;
 
 thread_local! {
     /// This thread's counts not yet added to [`COUNTS`].
-    static HELD: crate::output::tally::Held<4> = const { std::cell::Cell::new(([0; 4], 0)) };
+    static HELD: crate::output::tally::Held<4> = const { crate::output::tally::Held::new() };
 }
 
 /// Counts one at `which` of [`COUNTS`], held on this thread a while.
@@ -84,7 +84,7 @@ const CHECKED_ONE_IN: u32 = 16;
 
 thread_local! {
     /// This thread's mark counts not yet added to [`MARK_COUNTS`].
-    static MARK_HELD: crate::output::tally::Held<3> = const { std::cell::Cell::new(([0; 3], 0)) };
+    static MARK_HELD: crate::output::tally::Held<3> = const { crate::output::tally::Held::new() };
 
     /// This thread's slots marked since its last check.
     static MARKED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };

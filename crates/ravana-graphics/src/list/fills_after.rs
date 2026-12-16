@@ -222,14 +222,14 @@ pub struct Own {
     /// The same ranges, by the copy each write goes through.
     pub through: Vec<(Arc<Copy>, Spans)>,
     /// The pieces filled after a write of their own bytes in the list.
-    pub after: HashSet<usize>,
+    pub after: HashSet<usize, crate::list::host::ListMaps>,
     /// The short hash of the program reading each piece last.
-    pub reader: HashMap<usize, u64>,
+    pub reader: HashMap<usize, u64, crate::list::host::ListMaps>,
     /// The card memory fills after its own writes are copied into.
     pub pieces: card::Pieces,
     /// The pieces copied on the card in front of it at its submission,
     /// behind what wrote their bytes, by processor address.
-    pub behind: HashSet<usize>,
+    pub behind: HashSet<usize, crate::list::host::ListMaps>,
 }
 
 impl Own {

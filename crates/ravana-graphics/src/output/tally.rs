@@ -28,8 +28,32 @@ pub fn batch() -> u32 {
     BATCH
 }
 
-/// A thread's held counts of `N` kinds, and how many it holds.
-pub type Held<const N: usize> = Cell<([u64; N], u32)>;
+/// A thread's held counts of `N` kinds, and how many it holds, each in a
+/// cell of its own, so a count adds to its kind where it lies.
+#[derive(Debug)]
+pub struct Held<const N: usize> {
+    /// The counts of each kind held.
+    counts: [Cell<u64>; N],
+    /// How many counts it holds.
+    since: Cell<u32>,
+}
+
+impl<const N: usize> Held<N> {
+    /// None held.
+    pub const fn new() -> Self {
+        Self {
+            counts: [const { Cell::new(0) }; N],
+            since: Cell::new(0),
+        }
+    }
+}
+
+impl<const N: usize> Default for Held<N> {
+    /// None held.
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Counts one of kind `which` in this thread's `held`, adding everything
 /// held to `totals` at every [`batch`]th.
@@ -50,22 +74,22 @@ pub fn add_many<const N: usize>(
     which: usize,
     amount: u64,
 ) {
-    held.with(|cell| {
-        let (mut counts, mut since) = cell.get();
-        if let Some(count) = counts.get_mut(which) {
-            *count += amount;
+    held.with(|held| {
+        if let Some(count) = held.counts.get(which) {
+            count.set(count.get() + amount);
         }
-        since += 1;
-        if since >= batch() {
-            for (total, count) in totals.iter().zip(&mut counts) {
-                if *count != 0 {
-                    total.fetch_add(*count, Ordering::Relaxed);
-                    *count = 0;
-                }
+        let since = held.since.get() + 1;
+        if since < batch() {
+            held.since.set(since);
+            return;
+        }
+        for (total, count) in totals.iter().zip(&held.counts) {
+            let value = count.replace(0);
+            if value != 0 {
+                total.fetch_add(value, Ordering::Relaxed);
             }
-            since = 0;
         }
-        cell.set((counts, since));
+        held.since.set(0);
     });
 }
 
@@ -77,7 +101,7 @@ mod tests {
 
     thread_local! {
         /// The test's held counts.
-        static HELD: Held<3> = const { std::cell::Cell::new(([0; 3], 0)) };
+        static HELD: Held<3> = const { Held::new() };
     }
 
     /// Counts reach the totals by kind, a kind past the counts adding to

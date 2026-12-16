@@ -9,7 +9,6 @@
 //! and adds them to the totals in batches, [`crate::output::tally`]. The
 //! counts are logged once a second and passed to F3.
 
-use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::output::tally::{self, Held};
@@ -52,7 +51,7 @@ static SPEAKING: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// This thread's counts not yet added to [`COUNTS`].
-    static HELD: Held<COUNTED> = const { Cell::new(([0; COUNTED], 0)) };
+    static HELD: Held<COUNTED> = const { Held::new() };
 }
 
 /// Adds `amount` to the count of `what`, through this thread's held

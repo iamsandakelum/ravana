@@ -44,8 +44,11 @@
 //! view of the next 256 bytes of a 64 MiB ring, which comes round after 32
 //! frames, and each frame ends as a present ends one, the views no list
 //! asked for in eight frames then ended: about 70,000 stand, as in the busy
-//! streets. With `RAVANA_BENCH_SAMPLES=1` the whole-frames bench samples
-//! the list threads' stacks (`super::sampler`).
+//! streets. With `RAVANA_BENCH_FED=1` the game-shaped scene's buffers lie
+//! in the title's graphics heap fed on the card, as most of the game's
+//! buffers do, so the copy every find of them gives is the heap's one; with
+//! `RAVANA_BENCH_SAMPLES=1` the whole-frames bench samples the list
+//! threads' stacks (`super::sampler`).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -104,6 +107,11 @@ const PRESSED_WORDS: usize = 8 << 20;
 
 /// The materials of the game-shaped frames.
 const GAME_MATERIALS: u32 = 2_048;
+
+/// Whether the game-shaped scene's buffers lie in the title's graphics heap
+/// fed on the card: `RAVANA_BENCH_FED=1`.
+static BENCH_FED: ravana_core::switches::Flag =
+    ravana_core::switches::Flag::new("RAVANA_BENCH_FED", ravana_core::switches::Rule::OnlyIfOne);
 
 /// The buffers they read.
 const GAME_BUFFERS: u32 = 1_024;
@@ -1442,13 +1450,24 @@ fn one_signature(kind: u32, stride: u32) -> *mut c_void {
 }
 
 /// The game-shaped scene: [`GAME_BUFFERS`] buffers to read and
-/// [`GAME_WRITTEN`] to write in fresh title memory, [`GAME_MATERIALS`]
-/// materials' records over them, and a ring of `slots` slots with a staged
-/// region.
+/// [`GAME_WRITTEN`] to write in fresh title memory, which with
+/// `RAVANA_BENCH_FED=1` is a reservation of the title's graphics heap, fed
+/// on the card, [`GAME_MATERIALS`] materials' records over them, and a ring
+/// of `slots` slots with a staged region.
 fn game_scene(slots: u32) -> Scene {
     let pieces = u64::from(GAME_BUFFERS + GAME_WRITTEN) + 1;
     let memory = vec![0_u8; usize::try_from(pieces * PIECE).unwrap_or(0)];
     let first = (memory.as_ptr().expose_provenance() as u64).next_multiple_of(PIECE);
+    if BENCH_FED.on() {
+        let bytes = u64::from(GAME_BUFFERS + GAME_WRITTEN) * PIECE;
+        ravana_watch::notices::reserved(
+            usize::try_from(first).unwrap_or(0),
+            usize::try_from(bytes).unwrap_or(0),
+            (crate::memory::feed::HEAP_FLAGS, 0x04),
+        );
+        crate::memory::feed::TESTED.store(true, Ordering::Relaxed);
+        crate::memory::feed::hooked();
+    }
     let at = |piece: u32| first + u64::from(piece) * PIECE;
     let buffers: Vec<u64> = (0..GAME_BUFFERS).map(at).collect();
     let written: Vec<u64> = (GAME_BUFFERS..GAME_BUFFERS + GAME_WRITTEN)

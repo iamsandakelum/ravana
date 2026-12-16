@@ -13,7 +13,13 @@
 //! fed; with that check one standing so alone is found again and
 //! compared. With `RAVANA_FIND_MEMO_CHECK=1`
 //! every kept answer used is found again, the found one used, and a
-//! difference counted and said.
+//! difference counted and said. With `RAVANA_FED_FIRST`, on unless 0, an
+//! address the title's graphics heap holds while it is fed, and no
+//! streamed buffer's allotment holds, is answered first by the heap's one
+//! copy, borrowed where it lies, as the table would answer it: no place
+//! taken, no count of the copy taken and no lock of the table met, where
+//! each draw's own constants and records, at addresses of their own,
+//! missed the kept answers and were asked of the table one by one.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,10 +45,39 @@ static MEMO: Flag = Flag::new("RAVANA_FIND_MEMO", Rule::OnUnlessZero);
 /// `RAVANA_FIND_MEMO_CHECK`, only with 1.
 static CHECK: Flag = Flag::new("RAVANA_FIND_MEMO_CHECK", Rule::OnlyIfOne);
 
+/// Whether the fed graphics heap answers first, by its one copy borrowed
+/// where it lies: `RAVANA_FED_FIRST`, on unless 0.
+static FED_FIRST: Flag = Flag::new("RAVANA_FED_FIRST", Rule::OnUnlessZero);
+
 #[cfg(test)]
 thread_local! {
     /// What the tests take [`on`] to say on their thread.
     pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What [`fed_first`] says on this test thread; as the switch says
+    /// where none.
+    pub(crate) static FED_TESTED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether the fed graphics heap answers first, `RAVANA_FED_FIRST`; in
+/// tests the test thread's word first.
+fn fed_first() -> bool {
+    #[cfg(test)]
+    if let Some(tested) = FED_TESTED.get() {
+        return tested;
+    }
+    FED_FIRST.on()
+}
+
+/// The fed graphics heap's one copy, borrowed, where [`table::find`] gives
+/// it for `length` bytes from `address`: where no streamed buffer's
+/// allotment holds the address, which the table asks first, and the heap
+/// is fed and holds the bytes; none otherwise.
+fn fed_answer(address: u64, length: u64) -> Option<&'static Arc<Copy>> {
+    if crate::memory::allotted::holds(address) || !crate::memory::feed::on() {
+        return None;
+    }
+    crate::memory::feed::copy_holding(address, length.max(1))
 }
 
 /// Whether lists keep the copies their binds found: `RAVANA_FIND_MEMO`,
@@ -59,9 +94,10 @@ pub fn on() -> bool {
     }
 }
 
-/// Answers kept and used, answers found, and kept answers a check found
-/// to differ, by [`KEPT`], [`ASKED`] and [`DIFFERED`].
-static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Answers kept and used, answers found, kept answers a check found to
+/// differ, and answers the fed heap gave first, by [`KEPT`], [`ASKED`],
+/// [`DIFFERED`] and [`FED`].
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The place in [`COUNTS`] of kept answers used.
 const KEPT: usize = 0;
@@ -72,9 +108,12 @@ const ASKED: usize = 1;
 /// The place in [`COUNTS`] of kept answers a check found to differ.
 const DIFFERED: usize = 2;
 
+/// The place in [`COUNTS`] of answers the fed heap gave first.
+const FED: usize = 3;
+
 thread_local! {
     /// This thread's counts not yet added to [`COUNTS`].
-    static HELD: crate::output::tally::Held<3> = const { std::cell::Cell::new(([0; 3], 0)) };
+    static HELD: crate::output::tally::Held<4> = const { crate::output::tally::Held::new() };
 }
 
 /// Whether the line was given to the meter.
@@ -94,21 +133,22 @@ fn count(which: usize) {
     crate::output::tally::add(&HELD, &COUNTS, which);
 }
 
-/// The line each meter second: kept answers used and answers found a
-/// frame, and kept answers a check found to differ.
+/// The line each meter second: kept answers used, answers found and
+/// answers the fed heap gave first a frame, and kept answers a check found
+/// to differ.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
     let frames = frames.max(1) as f64;
-    let [kept, asked, differed] = COUNTS
+    let [kept, asked, differed, fed] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
-    if kept + asked == 0 {
+    if kept + asked + fed == 0 {
         return;
     }
-    tracing::info!(target: "host", kept = format_args!("{:.1}", kept as f64 / frames), asked = format_args!("{:.1}", asked as f64 / frames), differed, "copies of title memory binds found, kept by their lists and asked of the table, a frame (RAVANA_FIND_MEMO)");
+    tracing::info!(target: "host", kept = format_args!("{:.1}", kept as f64 / frames), asked = format_args!("{:.1}", asked as f64 / frames), fed = format_args!("{:.1}", fed as f64 / frames), differed, "copies of title memory binds found, kept by their lists and asked of the table, a frame (RAVANA_FIND_MEMO), and those the fed graphics heap gave first (RAVANA_FED_FIRST)");
 }
 
 /// An answer kept: the address and bytes asked, the copy found, and the
@@ -197,8 +237,15 @@ impl Found {
     }
 
     /// As [`Found::find`], the copy the list keeps borrowed rather than
-    /// counted again.
+    /// counted again; with `RAVANA_FED_FIRST` the fed graphics heap's one
+    /// copy, borrowed, where the table gives it ([`fed_answer`]).
     pub fn answer(&mut self, host: &Host, address: u64, length: u64) -> Option<Answer<'_>> {
+        if fed_first()
+            && let Some(fed) = fed_answer(address, length)
+        {
+            count(FED);
+            return Some(Answer::Kept(fed));
+        }
         if !on() {
             return table::find(host, address, length).map(Answer::Found);
         }

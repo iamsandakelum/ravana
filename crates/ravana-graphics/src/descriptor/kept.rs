@@ -169,7 +169,7 @@ const DIFFERED: usize = 3;
 
 thread_local! {
     /// This thread's counts not yet added to [`COUNTS`].
-    static HELD: crate::output::tally::Held<4> = const { std::cell::Cell::new(([0; 4], 0)) };
+    static HELD: crate::output::tally::Held<4> = const { crate::output::tally::Held::new() };
 }
 
 /// Whether the line was given to the meter.

@@ -192,9 +192,10 @@ impl Sampler {
     }
 
     /// Stops it and tells the functions the samples fell in, those they
-    /// were the innermost of and those they were on the stack of, and for
-    /// each function `RAVANA_BENCH_SAMPLES_FOCUS` names, a list of names'
-    /// ends, the functions it called in them.
+    /// were the innermost of and those they were on the stack of, for each
+    /// function `RAVANA_BENCH_SAMPLES_FOCUS` names, a list of names' ends,
+    /// the functions it called in them, and for each one
+    /// `RAVANA_BENCH_SAMPLES_CALLERS` names the functions that called it.
     #[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
     #[expect(
         clippy::cast_precision_loss,
@@ -225,54 +226,87 @@ impl Sampler {
         }
         let all = stacks.len().max(1) as f64;
         println!("samples of the list threads applying: {}", stacks.len());
-        let focus = std::env::var("RAVANA_BENCH_SAMPLES_FOCUS").unwrap_or_default();
-        for wanted in focus.split(',').filter(|name| !name.is_empty()) {
-            let mut callees: HashMap<&str, u64> = HashMap::new();
-            let mut within = 0_u64;
-            for stack in &stacks {
-                let depth = stack.iter().take_while(|&&pc| pc != 0).count();
-                let at = (0..depth).rev().find(|&at| {
-                    names
-                        .get(&stack[at])
-                        .is_some_and(|name| name.ends_with(wanted))
-                });
-                let Some(at) = at else {
-                    continue;
-                };
-                within += 1;
-                let callee = if at == 0 {
-                    "(self)"
-                } else {
-                    names.get(&stack[at - 1]).map_or("?", String::as_str)
-                };
-                *callees.entry(callee).or_default() += 1;
-            }
-            let mut sorted: Vec<(&&str, &u64)> = callees.iter().collect();
-            sorted.sort_by(|a, b| b.1.cmp(a.1));
-            println!(
-                "callees of {wanted}: {within} samples, {:.2}% of all",
-                within as f64 * 100.0 / all
-            );
-            for (name, count) in sorted.into_iter().take(40) {
-                let shown: String = name.chars().take(150).collect();
+        for (variable, callers) in [
+            ("RAVANA_BENCH_SAMPLES_FOCUS", false),
+            ("RAVANA_BENCH_SAMPLES_CALLERS", true),
+        ] {
+            let asked = std::env::var(variable).unwrap_or_default();
+            for wanted in asked.split(',').filter(|name| !name.is_empty()) {
+                let (within, by) = neighbours(&stacks, &names, wanted, callers);
+                let told = if callers { "callers" } else { "callees" };
                 println!(
-                    "  {:6.2}% {count:7} {shown}",
-                    *count as f64 * 100.0 / within.max(1) as f64
+                    "{told} of {wanted}: {within} samples, {:.2}% of all",
+                    within as f64 * 100.0 / all
                 );
+                tell_counts(&by, 40, within.max(1) as f64);
             }
         }
         for (title, counts, most) in [
             ("innermost", &innermost, 70),
             ("on the stack", &inclusive, 120),
         ] {
-            let mut sorted: Vec<(&&str, &u64)> = counts.iter().collect();
-            sorted.sort_by(|a, b| b.1.cmp(a.1));
             println!("samples by function, {title}:");
-            for (name, count) in sorted.into_iter().take(most) {
-                let shown: String = name.chars().take(150).collect();
-                println!("  {:6.2}% {count:7} {shown}", *count as f64 * 100.0 / all);
-            }
+            tell_counts(counts, most, all);
         }
+    }
+}
+
+/// The samples of `stacks` whose names `names` give that hold a function
+/// whose name ends with `wanted`, and how many of them each function held
+/// beside it: the one it called, innermost first, `(self)` where it is the
+/// innermost; with `callers` the one that called it, outermost first.
+fn neighbours<'a>(
+    stacks: &[[u64; DEPTH]],
+    names: &'a HashMap<u64, String>,
+    wanted: &str,
+    callers: bool,
+) -> (u64, HashMap<&'a str, u64>) {
+    let mut by: HashMap<&str, u64> = HashMap::new();
+    let mut within = 0_u64;
+    for stack in stacks {
+        let depth = stack.iter().take_while(|&&pc| pc != 0).count();
+        let is_wanted = |at: &usize| {
+            names
+                .get(&stack[*at])
+                .is_some_and(|name| name.ends_with(wanted))
+        };
+        let at = if callers {
+            (0..depth).find(is_wanted)
+        } else {
+            (0..depth).rev().find(is_wanted)
+        };
+        let Some(at) = at else {
+            continue;
+        };
+        within += 1;
+        let beside = if callers {
+            stack.get(at + 1).filter(|&&pc| pc != 0)
+        } else {
+            at.checked_sub(1).and_then(|inner| stack.get(inner))
+        };
+        let name = match beside {
+            Some(pc) => names.get(pc).map_or("?", String::as_str),
+            None if callers => "?",
+            None => "(self)",
+        };
+        *by.entry(name).or_default() += 1;
+    }
+    (within, by)
+}
+
+/// Tells the `most` functions of `counts` with the most samples, each with
+/// its share of `whole`.
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a bench's counts are far below 2^52"
+)]
+fn tell_counts(counts: &HashMap<&str, u64>, most: usize, whole: f64) {
+    let mut sorted: Vec<(&&str, &u64)> = counts.iter().collect();
+    sorted.sort_by(|a, b| b.1.cmp(a.1));
+    for (name, count) in sorted.into_iter().take(most) {
+        let shown: String = name.chars().take(150).collect();
+        println!("  {:6.2}% {count:7} {shown}", *count as f64 * 100.0 / whole);
     }
 }
 
