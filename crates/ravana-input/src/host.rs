@@ -1167,11 +1167,12 @@ fn minigame_stick() -> bool {
 }
 
 /// Whether keys raise the triggers gradually while a script of the game
-/// reads both at once on foot, as a drill does, `RAVANA_TRIGGER_PAIRS`, on
-/// unless 0.
+/// reads both at once on foot, as a drill does, `RAVANA_TRIGGER_PAIRS`,
+/// off unless 1: a pull asking both triggers held read the slow rise of
+/// the left one as aiming and turned to the nearest character.
 fn trigger_pairs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RAVANA_TRIGGER_PAIRS").is_none_or(|value| value != "0"))
+    *ON.get_or_init(|| std::env::var_os("RAVANA_TRIGGER_PAIRS").is_some_and(|value| value == "1"))
 }
 
 /// Whether the keys follow the fist fight's layer while the game holds a
