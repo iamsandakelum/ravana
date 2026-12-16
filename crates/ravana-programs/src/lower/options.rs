@@ -559,6 +559,11 @@ pub struct LowerSwitches {
     /// candidates not opaque hang the card in play take every triangle
     /// as opaque, while [`Self::candidates`] is off.
     pub opaque_rays: bool,
+    /// Whether the traced shadows' programs and the traced V-buffers'
+    /// 32-bit builds the lift lists last are lifted, while
+    /// [`Self::candidates`] is on: their walks have no opaque or stepped
+    /// way, so with it off they keep their walks.
+    pub lift_traces: bool,
     /// The programs among those whose walks with a body skip the
     /// triangles not opaque instead, so see-through surfaces stop none
     /// of their rays.
@@ -672,6 +677,7 @@ impl Default for LowerSwitches {
             colour_exports: ColourExports::default(),
             candidates: true,
             opaque_rays: true,
+            lift_traces: true,
             see_through: SeeThrough::default(),
             steps: Steps::default(),
             see_through_steps: true,

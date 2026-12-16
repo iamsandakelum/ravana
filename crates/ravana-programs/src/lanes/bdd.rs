@@ -21,6 +21,22 @@ const MEMO_LIMIT: usize = 1 << 20;
 /// The variable of the constants, past every real one.
 const NO_VARIABLE: u32 = u32::MAX;
 
+/// What [`Store::compact`] made of each node of the store before it.
+#[derive(Debug)]
+pub(crate) struct Renamed(Vec<Node>);
+
+impl Renamed {
+    /// The node `node` became; FALSE for one no root reached.
+    pub(crate) fn of(&self, node: Node) -> Node {
+        self.0.get(node.index()).copied().unwrap_or(Node::FALSE)
+    }
+}
+
+/// A place in a store: how many nodes it held, those made later forgotten
+/// when the store goes back to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mark(usize);
+
 /// A function of the store, by node: 0 is FALSE and 1 is TRUE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Node(u32);
@@ -116,6 +132,73 @@ impl Store {
             variables: FastMap::default(),
             overflow: false,
         }
+    }
+
+    /// The store's place now, to come back to with [`Self::rollback`]: how
+    /// many nodes it holds.
+    pub(crate) fn mark(&self) -> Mark {
+        Mark(self.nodes.len())
+    }
+
+    /// The store as it was at `mark`: the nodes made since forgotten with
+    /// the if-then-else results, every node made before keeping its
+    /// function, so a node of a later function may take a forgotten one's
+    /// place. The atoms made since keep their variables; whether it
+    /// overflowed stays.
+    pub(crate) fn rollback(&mut self, mark: Mark) {
+        if self.nodes.len() <= mark.0 {
+            return;
+        }
+        for test in self.nodes.drain(mark.0..) {
+            self.unique.remove(&(test.variable, test.low, test.high));
+        }
+        self.memo.clear();
+    }
+
+    /// Keeps only the nodes `roots` reach, the constants and the atoms'
+    /// variables kept, each kept node renumbered in the order it was made,
+    /// so its children still come before it; the if-then-else results are
+    /// forgotten. What became of each old node.
+    pub(crate) fn compact(&mut self, roots: impl IntoIterator<Item = Node>) -> Renamed {
+        let mut reached = vec![false; self.nodes.len()];
+        let mut waiting: Vec<Node> = roots.into_iter().collect();
+        while let Some(node) = waiting.pop() {
+            let Some(seen) = reached.get_mut(node.index()) else {
+                continue;
+            };
+            if *seen {
+                continue;
+            }
+            *seen = true;
+            if !node.is_constant() {
+                let test = self.test(node);
+                waiting.push(test.low);
+                waiting.push(test.high);
+            }
+        }
+        let mut renamed = vec![Node::FALSE; self.nodes.len()];
+        let mut kept: Vec<Test> = vec![CONSTANT, CONSTANT];
+        renamed[1] = Node::TRUE;
+        for (place, test) in self.nodes.iter().enumerate().skip(2) {
+            if reached[place] {
+                renamed[place] = Node(u32::try_from(kept.len()).unwrap_or(0));
+                kept.push(Test {
+                    variable: test.variable,
+                    low: renamed[test.low.index()],
+                    high: renamed[test.high.index()],
+                });
+            }
+        }
+        self.unique = (2..kept.len())
+            .map(|place| {
+                let test = kept[place];
+                let node = Node(u32::try_from(place).unwrap_or(0));
+                ((test.variable, test.low, test.high), node)
+            })
+            .collect();
+        self.nodes = kept;
+        self.memo.clear();
+        Renamed(renamed)
     }
 
     /// Empties the store for another program, keeping its tables' room.
@@ -340,9 +423,40 @@ impl Store {
             return f;
         }
         let variable = self.variable(atom);
+        if by.is_constant() {
+            return self.restrict(f, variable, by == Node::TRUE);
+        }
         let high = self.restrict(f, variable, true);
         let low = self.restrict(f, variable, false);
         self.ite(by, high, low)
+    }
+
+    /// `f` with each variable `fixed` holds set to its value, the results
+    /// kept in `memo` for later calls with the same `fixed`.
+    pub(crate) fn restrict_all(
+        &mut self,
+        f: Node,
+        fixed: &FastMap<u32, bool>,
+        memo: &mut FastMap<Node, Node>,
+    ) -> Node {
+        if f.is_constant() {
+            return f;
+        }
+        if let Some(&node) = memo.get(&f) {
+            return node;
+        }
+        let test = self.test(f);
+        let node = match fixed.get(&test.variable) {
+            Some(&true) => self.restrict_all(test.high, fixed, memo),
+            Some(&false) => self.restrict_all(test.low, fixed, memo),
+            None => {
+                let low = self.restrict_all(test.low, fixed, memo);
+                let high = self.restrict_all(test.high, fixed, memo);
+                self.make(test.variable, low, high)
+            }
+        };
+        memo.insert(f, node);
+        node
     }
 
     /// `f` with `variable` set to `value`.
@@ -573,7 +687,21 @@ mod meet {
         pub(crate) fn len(&self) -> usize {
             self.sets.len()
         }
+
+        /// The sets naming a node at or past `first` forgotten, as a store
+        /// going back to that place forgets those nodes.
+        pub(crate) fn forget_from(&mut self, first: Node) {
+            self.sets
+                .retain(|set, _| set.iter().all(|&condition| condition >> 1 < first.0));
+        }
     }
 }
 
 pub use meet::{Meet, MeetCache};
+
+impl Mark {
+    /// The first node made after it.
+    pub(crate) fn first(self) -> Node {
+        Node(u32::try_from(self.0).unwrap_or(u32::MAX))
+    }
+}

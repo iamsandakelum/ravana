@@ -92,13 +92,16 @@ pub(super) fn roots(offsets: &[u32], program: &Program, root: u8) -> Result<Prog
     .map_err(|error| error.to_string())
 }
 
-/// The replacement on the blocks, their joins and values taken out.
+/// The replacement on the blocks, their joins and values taken out; the
+/// program's start makes each set of spares and committed fields walks
+/// with a body take 0 once, walks sharing a set sharing its step.
 fn edit(
     plan: &Plan,
     blocks: &mut Vec<Block>,
     wave64: bool,
     vgprs: u16,
 ) -> Result<(), &'static str> {
+    let mut zeroed: Vec<(u8, u8)> = Vec::new();
     for planned in &plan.walks {
         let walk = planned.walk;
         if let Some(range) = &planned.body {
@@ -106,10 +109,13 @@ fn edit(
                 replace_load(blocks, root, Source::Constant(1), wave64, vgprs)?;
             }
             body_loop(planned, range, blocks, wave64, vgprs)?;
-            let init = planned.query(Step::Init);
-            let start = blocks.first().map_or(0, |block| block.offset);
-            if let Some(first) = blocks.first_mut() {
-                first.ops.insert(0, init.op(start, wave64));
+            if !zeroed.contains(&(planned.spare, planned.fields)) {
+                zeroed.push((planned.spare, planned.fields));
+                let init = planned.query(Step::Init);
+                let start = blocks.first().map_or(0, |block| block.offset);
+                if let Some(first) = blocks.first_mut() {
+                    first.ops.insert(0, init.op(start, wave64));
+                }
             }
         } else {
             let e = position(blocks, walk.entry).ok_or("E")?;
@@ -227,7 +233,7 @@ fn replace_load(
 /// The listed field loads of the walk `planned`, after X and in its body,
 /// each made a copy of its field's register, 0 for a base and the other
 /// constants, or a field step for a field the host's copies hold; after X
-/// of a pair whose walks trace two views, one that reads the lane's view.
+/// of a group whose walks trace two views, one that reads the lane's view.
 fn field_loads(
     planned: &Planned,
     blocks: &mut [Block],
@@ -237,7 +243,7 @@ fn field_loads(
     let walk = planned.walk;
     let candidate = planned.query(Step::Candidate);
     let first = candidate.spare + CANDIDATE_FIELDS;
-    let views = if super::pair_view(planned.ordinal).is_some() {
+    let views = if super::group_view(planned.ordinal).is_some() {
         LANE_VIEW
     } else {
         0

@@ -31,7 +31,13 @@
 //!   again, the register deciding a commit and the value that commits, the
 //!   candidate registers the body reads, and its loads of the candidate's
 //!   fields;
-//! - the other walk of a pair: two walks one block after both reads.
+//! - the next walk of its group: walks one block after all of them reads,
+//!   two of them a pair.
+//!
+//! A program whose code loads a structure view again before a later walk
+//! lists each such load with the earlier load of the same view, so that the
+//! walks of both trace one structure register; both loads are checked to
+//! read one place.
 //!
 //! Every one of these is checked against the code before anything is
 //! replaced, each check named in the reason a program keeps its walks. A
@@ -114,6 +120,9 @@ pub use crate::emit::binding::{FIRST_STRUCTURE, STRUCTURE_VIEWS};
 /// The spare VGPRs a walk with a body takes, above every register the
 /// program names: the proceed flag, then the candidate's fields, then the
 /// committed hit's and the structure view of the walk that committed it.
+/// Where a program's walks do not fit below 256 so, they share one set,
+/// as a lane runs them one after another, each group's committed fields
+/// and view past it.
 pub(crate) const SPARES: u8 = 16;
 
 /// The registers of a query's node fields, in [`NodeField::slot`] order.
@@ -417,13 +426,16 @@ pub(crate) struct Walk {
     pub(crate) minimum: Minimum,
     /// The registers the code after X reads of what W wrote.
     pub(crate) outputs: &'static [(u8, Meaning)],
-    /// The loads of committed fields after X; for a pair, those after both
-    /// walks, listed with the first.
+    /// The loads of committed fields after X; for a group, those after its
+    /// walks, listed with its first.
     pub(crate) loads: &'static [(u32, NodeField)],
     /// The body, if the walk runs title code for its candidates.
     pub(crate) body: Option<Body>,
-    /// The other walk of a pair, by its place in the program's list: the
-    /// two write the same field registers, each in its own lanes.
+    /// The next walk of its group, by its place in the program's list, the
+    /// last naming the first, so that each of a pair names the other: the
+    /// walks of a group write the same field registers, each in its own
+    /// lanes, and the code after them reads the pointers of whichever of
+    /// them a lane ran last.
     pub(crate) pair: Option<usize>,
 }
 
@@ -598,49 +610,83 @@ pub(crate) fn walk(ordinal: u32) -> Option<&'static Walk> {
 }
 
 /// The structure view of the walk of ordinal `ordinal`: the place of its
-/// view load among the distinct view loads of its program's walks, in
-/// table order, so walks tracing one view share its register.
+/// view among the distinct views of its program's walks, in table order, so
+/// walks tracing one view share its register.
 pub(crate) fn view_slot(ordinal: u32) -> Option<u32> {
-    let mut first = 0_usize;
-    let wanted = usize::try_from(ordinal).ok()?;
-    for listed in table::TABLE {
-        let count = listed.walks.len();
-        if wanted < first + count {
-            let views = program_views(listed.walks);
-            let walk = listed.walks.get(wanted - first)?;
-            return views
-                .iter()
-                .position(|&view| view == walk.view)
-                .and_then(|place| u32::try_from(place).ok());
-        }
-        first += count;
-    }
-    None
+    let listed = program_of(ordinal)?;
+    let walk = walk(ordinal)?;
+    let view = viewed(listed.key, walk.view);
+    program_views(listed)
+        .iter()
+        .position(|&found| found == view)
+        .and_then(|place| u32::try_from(place).ok())
 }
 
-/// The structure view of the other walk of the pair the walk of ordinal
-/// `ordinal` is in, where that walk traces another view than this one.
-pub(crate) fn pair_view(ordinal: u32) -> Option<u32> {
-    let mut first = 0_u32;
-    for listed in table::TABLE {
-        let count = u32::try_from(listed.walks.len()).ok()?;
-        if ordinal < first + count {
-            let walk = listed.walks.get(usize::try_from(ordinal - first).ok()?)?;
-            let other = first + u32::try_from(walk.pair?).ok()?;
-            let (own, theirs) = (view_slot(ordinal)?, view_slot(other)?);
-            return (own != theirs).then_some(theirs);
+/// The structure view, other than its own, that the walks of the group of
+/// the walk of ordinal `ordinal` trace, where they trace two views; none
+/// where they trace one, or more than two, which the checks refuse for a
+/// group whose loads read the host's copies.
+pub(crate) fn group_view(ordinal: u32) -> Option<u32> {
+    let listed = program_of(ordinal)?;
+    let first = first_ordinal(listed.key);
+    let place = usize::try_from(ordinal.checked_sub(first)?).ok()?;
+    let own = view_slot(ordinal)?;
+    let mut others: Vec<u32> = Vec::new();
+    for member in group(listed.walks, place) {
+        let slot = view_slot(first + u32::try_from(member).ok()?)?;
+        if slot != own && !others.contains(&slot) {
+            others.push(slot);
         }
-        first += count;
     }
-    None
+    match others.as_slice() {
+        &[other] => Some(other),
+        _ => None,
+    }
 }
 
-/// The distinct view loads of a program's walks, in table order.
-fn program_views(walks: &[Walk]) -> Vec<u32> {
+/// The places of the walks of the group of the walk at `place` of
+/// `walks`, from it on in the order each names the next, until one names a
+/// walk already met; it alone for a walk of no group.
+pub(crate) fn group(walks: &[Walk], place: usize) -> Vec<usize> {
+    let mut members = vec![place];
+    let mut at = place;
+    while let Some(next) = walks.get(at).and_then(|walk| walk.pair) {
+        if members.contains(&next) || next >= walks.len() {
+            break;
+        }
+        members.push(next);
+        at = next;
+    }
+    members
+}
+
+/// The view load `view` of the program of key `key` stands for: the
+/// earlier load of the same view where the program loads it again
+/// ([`table::RELOADS`]), else itself.
+pub(crate) fn viewed(key: u64, view: u32) -> u32 {
+    reloads(key)
+        .iter()
+        .find(|&&(again, _)| again == view)
+        .map_or(view, |&(_, earlier)| earlier)
+}
+
+/// The loads of the program of key `key` that load a view again, each
+/// with the earlier load of that view.
+pub(crate) fn reloads(key: u64) -> &'static [(u32, u32)] {
+    table::RELOADS
+        .iter()
+        .find(|&&(listed, _)| listed == key)
+        .map_or(&[], |&(_, pairs)| pairs)
+}
+
+/// The distinct views of a listed program's walks, in table order, each as
+/// the load [`viewed`] gives.
+fn program_views(listed: &Listed) -> Vec<u32> {
     let mut views: Vec<u32> = Vec::new();
-    for walk in walks {
-        if !views.contains(&walk.view) {
-            views.push(walk.view);
+    for walk in listed.walks {
+        let view = viewed(listed.key, walk.view);
+        if !views.contains(&view) {
+            views.push(view);
         }
     }
     views
@@ -982,12 +1028,24 @@ pub(crate) fn rooted(key: u64, prepared: &Prepared, root: u8) -> Option<Program>
     edit::roots(&roots, program, root).ok()
 }
 
+/// Whether `switches` let the lift take the program of key `key`: one of
+/// [`table::SWITCHED`] only while the switch of these programs
+/// (`RAVANA_RT_LIFT_TRACES`) and that of candidate walks are on, any other
+/// listed program always.
+pub(crate) fn taken(key: u64, switches: &LowerSwitches) -> bool {
+    !table::SWITCHED.contains(&key) || (switches.lift_traces && switches.candidates)
+}
+
 /// The program of key `key`, readied as `prepared`, with its
 /// listed walks made queries when every check passes, those [`stepped`]
 /// gives under `switches` stepping through their candidates and those
-/// [`capped`] gives walking them capped.
+/// [`capped`] gives walking them capped; unlisted where `switches` do not
+/// let the lift take it ([`taken`]).
 pub(crate) fn lifted(key: u64, prepared: &Prepared, switches: &LowerSwitches) -> Outcome {
-    let Some(listed) = table::TABLE.iter().find(|listed| listed.key == key) else {
+    let Some(listed) = table::TABLE
+        .iter()
+        .find(|listed| listed.key == key && taken(key, switches))
+    else {
         return Outcome::Unlisted;
     };
     let mut plan = match checks::plan(listed, prepared) {

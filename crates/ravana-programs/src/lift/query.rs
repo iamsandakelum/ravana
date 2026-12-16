@@ -28,7 +28,7 @@ const PRIMITIVE: u8 = 4;
 
 /// Among a walk's committed field registers, the one after the fields:
 /// the structure view its walk traced, which the committed step writes so
-/// that a field step after a pair of walks tracing two views reads the
+/// that a field step after a group of walks tracing two views reads the
 /// lane's own walk's copies.
 const VIEW: u8 = FIELD_REGISTERS;
 
@@ -43,7 +43,7 @@ pub(crate) enum Step {
     /// in the lanes that run it.
     Query,
     /// At the program's start, for a walk with a body: the spare registers
-    /// 0 in every lane.
+    /// and the committed field registers it writes 0 in every lane.
     Init,
     /// A walk with a body, at E: the query made and the ray traced in the
     /// lanes that run it whose ray is valid; writes nothing but, for a
@@ -95,7 +95,7 @@ const CAPPED: u32 = 1 << 25;
 
 /// A query step of the walk of ordinal `walk`, with the first of its
 /// spare registers and the first committed field register it writes (its
-/// own, or for the second walk of a pair the first walk's); a field step
+/// own, or for a later walk of a group the first walk's); a field step
 /// with the first field register it reads, its field's code and the first
 /// VGPR it writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +236,23 @@ impl QueryOp {
             .collect()
     }
 
+    /// The registers its program's start makes 0: its spare registers, and
+    /// the committed field registers and view it writes where they lie
+    /// past them.
+    pub(crate) fn zeroed(self) -> Vec<Register> {
+        let mut registers = self.spares();
+        for register in self
+            .committed_fields()
+            .into_iter()
+            .chain(std::iter::once(self.committed_view()))
+        {
+            if !registers.contains(&register) {
+                registers.push(register);
+            }
+        }
+        registers
+    }
+
     /// EXEC's dwords in a wave of 64 lanes when `wave64`.
     fn exec(wave64: bool) -> impl Iterator<Item = Register> {
         (0..=u16::from(wave64)).map(|dword| Register::scalar(u16::from(EXEC) + dword))
@@ -285,7 +302,7 @@ impl QueryOp {
         };
         let (reads, writes) = match self.step {
             Step::Query => (and(&queried), queried),
-            Step::Init => (Vec::new(), self.spares()),
+            Step::Init => (Vec::new(), self.zeroed()),
             Step::Trace => (and(&counting), counting),
             Step::Commit => (and(&stepping), stepping),
             Step::Proceed => {

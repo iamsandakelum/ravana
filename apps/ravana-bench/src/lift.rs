@@ -7,7 +7,8 @@
 //! With `RAVANA_BENCH_LIST` naming a folder, each listed program's machine
 //! code is written there as a listing, `<key>.txt`, and so is that of each
 //! program whose key `RAVANA_BENCH_KEYS` names, a comma list of 16 hex
-//! digits each.
+//! digits each. With `RAVANA_BENCH_ONLY` naming keys alike, only those
+//! listed programs are translated.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -38,11 +39,7 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
     let path = game_dir.join(ARCHIVE);
     let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let records: Vec<Record<'_>> = archive::records(&data).collect();
-    let extra: Vec<u64> = std::env::var("RAVANA_BENCH_KEYS")
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|key| u64::from_str_radix(key.trim(), 16).ok())
-        .collect();
+    let extra = keys_named("RAVANA_BENCH_KEYS");
     let next = AtomicUsize::new(0);
     let found: Mutex<BTreeMap<u64, Vec<u8>>> = Mutex::new(BTreeMap::new());
     let workers = std::thread::available_parallelism().map_or(4, usize::from);
@@ -75,7 +72,10 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
     let options = card_options();
     let mut out = String::new();
     let (mut lifted, mut walks, mut valid) = (0_usize, 0_u32, 0_usize);
-    let keys: Vec<u64> = lift::keys().collect();
+    let only = keys_named("RAVANA_BENCH_ONLY");
+    let keys: Vec<u64> = lift::keys()
+        .filter(|key| only.is_empty() || only.contains(key))
+        .collect();
     for key in &keys {
         let Some(container) = found.get(key) else {
             let _ = writeln!(out, "{key:016x}: not in the archive");
@@ -132,6 +132,16 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
     );
     print!("{out}");
     Ok(())
+}
+
+/// The program keys the environment variable `name` lists, 16 hex digits
+/// each, comma-separated; none where it is unset.
+fn keys_named(name: &str) -> Vec<u64> {
+    std::env::var(name)
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|key| u64::from_str_radix(key.trim(), 16).ok())
+        .collect()
 }
 
 /// Writes the listing of the machine code of the program the container

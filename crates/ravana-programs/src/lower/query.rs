@@ -99,7 +99,7 @@ use crate::lift::query::{QueryOp, Step};
 use crate::lift::{
     CANDIDATE_CAP, Commit, Mask, Meaning, Minimum, OPACITY, SKIP_PROCEDURAL_PRIMITIVES,
     SKIP_TRIANGLES, STEP_CAP, STEP_DONE, STRUCTURE_VIEWS, Walk, back_flags, both_facings,
-    bound_flags, bounded, front_flags, made_flags, pair_view, query_flags, step_flags, vector,
+    bound_flags, bounded, front_flags, group_view, made_flags, query_flags, step_flags, vector,
     view_slot,
 };
 use crate::native::RootKind;
@@ -304,7 +304,7 @@ impl Attempt<'_> {
         match query.step {
             Step::Init => {
                 let zero = self.int(0);
-                for spare in query.spares() {
+                for spare in query.zeroed() {
                     self.write_vgpr(op, spare, zero, None);
                 }
                 Ok(())
@@ -1571,9 +1571,9 @@ impl Attempt<'_> {
     /// A field step, in its guard: the transform's row or the corner it
     /// names, read from the host's copies by the instance's index, the
     /// geometry and the primitive its field registers hold, of its walk's
-    /// structure view or, where it reads the lane's view, of the pair's
-    /// other walk's in the lanes that walk committed in, written to its
-    /// VGPRs.
+    /// structure view or, where it reads the lane's view, of the other
+    /// view its group's walks trace in the lanes a walk of it committed in,
+    /// written to its VGPRs.
     fn field_step(&mut self, op: &Op, query: QueryOp) -> Result<(), &'static str> {
         let guard = self.guard()?;
         let view = view_slot(query.walk).ok_or(UNLISTED)?;
@@ -1589,7 +1589,7 @@ impl Attempt<'_> {
         let sources = [index, geometry, primitive];
         let mut values = self.copied_field(view, sources, query.code());
         if let Some(register) = query.view_source() {
-            let other = pair_view(query.walk).ok_or(UNLISTED)?;
+            let other = group_view(query.walk).ok_or(UNLISTED)?;
             let value = op.read(register).ok_or(UNREAD)?;
             let lane = self.number(value)?;
             let theirs = self.int(other);
