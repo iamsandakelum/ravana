@@ -48,6 +48,37 @@ fn trap_child() {
     let _ = unsafe { call() };
 }
 
+/// The game's own assertions the crash report names: its per-frame
+/// graphics pool out of room at either side, a resource's pointer outside
+/// its data blocks and a pool of its worker threads' objects full, each
+/// where the game's executable holds an `int3`, read from the executable
+/// in the game's folder `RAVANA_GAME_DIR` names where it is set.
+#[test]
+fn the_games_assertions_are_named() {
+    let assertions = [
+        (0x3_1F50, "per-frame graphics pool"),
+        (0x3_202C, "per-frame graphics pool"),
+        (0x4DA_6315, "outside its data blocks"),
+        (0x524_8F91, "RAVANA_POOL_ROOM"),
+    ];
+    for (offset, named) in assertions {
+        let known = crash::known_stop(offset).unwrap_or_default();
+        assert!(known.contains(named), "{offset:#x}: {known}");
+    }
+    assert_eq!(crash::known_stop(0x3_1F51), None);
+    let Some(game) = super::game_executable() else {
+        return;
+    };
+    for (offset, _) in assertions {
+        let rva = u32::try_from(offset).unwrap();
+        assert_eq!(
+            super::image_bytes(&game, rva, 1),
+            Some(vec![0xCC]),
+            "{offset:#x}"
+        );
+    }
+}
+
 /// Case 8.4.1, in a child: a call of a missing import under the trap
 /// policy ends the process unsuccessfully, and the crash log names the
 /// import, with the title's last output.

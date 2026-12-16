@@ -36,21 +36,7 @@ fn lines_follow_the_loops_steps() {
 /// The game's executable's bytes at `rva`, `len` of them, read from the
 /// file in the game's folder `RAVANA_GAME_DIR` names; none without one.
 fn game_bytes(rva: u32, len: usize) -> Option<Vec<u8>> {
-    let folder = std::env::var_os("RAVANA_GAME_DIR")?;
-    let data =
-        std::fs::read(std::path::Path::new(&folder).join("game_scarlett_master.exe")).ok()?;
-    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
-    let half = |at: usize| usize::from(u16::from_le_bytes(data[at..at + 2].try_into().unwrap()));
-    let header = usize::try_from(word(0x3C)).unwrap();
-    let table = header + 24 + half(header + 20);
-    (0..half(header + 6)).find_map(|index| {
-        let entry = table + 40 * index;
-        let (address, size, raw) = (word(entry + 12), word(entry + 16), word(entry + 20));
-        (address..address + size).contains(&rva).then(|| {
-            let at = usize::try_from(raw + rva - address).unwrap();
-            data[at..at + len].to_vec()
-        })
-    })
+    crate::tests::image_bytes(&crate::tests::game_executable()?, rva, len)
 }
 
 /// `code` on an executable page of its own: its address.

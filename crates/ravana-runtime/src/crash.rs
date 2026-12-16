@@ -8,7 +8,8 @@
 //! lies at a faulting address, the type a C++ throw threw, the bytes of an
 //! illegal instruction, the registers and the frames, every address as
 //! module and offset, and the known stops of the supported build by what
-//! they mean. From main's `crash.rs`.
+//! they mean, the game's own assertions among them. From main's
+//! `crash.rs`.
 
 use std::ffi::c_void;
 use std::fmt::Write as _;
@@ -62,8 +63,9 @@ const ENDING: [(u32, &str); 6] = [
 ];
 
 /// Known stops of the supported build, by offset in the title's
-/// executable.
-const KNOWN: [(usize, &str); 9] = [
+/// executable, the game's own assertions among them with the registers
+/// that tell what they found.
+const KNOWN: [(usize, &str); 13] = [
     (
         0x221_9650,
         "Series S with a 1920x1080 (DLAA) scene stops at boot",
@@ -97,7 +99,32 @@ const KNOWN: [(usize, &str); 9] = [
         0x23C_F683,
         "the game's hang watchdog: its main loop had not moved for 30 seconds",
     ),
+    (
+        0x3_1F50,
+        "the game's own assertion: a per-frame graphics pool ran out of room at its top; r12 is the pool, r14 its bottom and its top in the high half, r15 the top asked for",
+    ),
+    (
+        0x3_202C,
+        "the game's own assertion: a per-frame graphics pool ran out of room at its bottom; r12 is the pool, r14 its bottom and its top in the high half, rsi the bottom asked for",
+    ),
+    (
+        0x4DA_6315,
+        "the game's own assertion: a resource's pointer lay outside its data blocks; rdx is the pointer, rax the blocks",
+    ),
+    (
+        0x524_8F91,
+        "the game's own assertion: a pool of the objects its worker threads take was full, its free list empty; rcx is the pool, eax the list's head, 0x1fffe when empty; RAVANA_POOL_ROOM, on unless 0, makes these pools twice as large",
+    ),
 ];
+
+/// What the known stop at `offset` in the title's executable means, if it
+/// is one.
+pub(crate) fn known_stop(offset: usize) -> Option<&'static str> {
+    KNOWN
+        .iter()
+        .find(|&&(known, _)| known == offset)
+        .map(|&(_, meaning)| meaning)
+}
 
 /// `MEM_FREE`.
 const FREE: u32 = 0x1_0000;
@@ -263,10 +290,7 @@ unsafe fn report(pointers: *mut EXCEPTION_POINTERS, ending_only: bool) -> Option
         )
     };
     details(&mut text, code, address, parameters);
-    if let Some(&(_, known)) = KNOWN
-        .iter()
-        .find(|&&(offset, _)| Some(offset) == title_offset(address))
-    {
+    if let Some(known) = title_offset(address).and_then(known_stop) {
         let _ = writeln!(text, "  known stop: {known}");
     }
     let _ = writeln!(text, "  {}", registers(context));
