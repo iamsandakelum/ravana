@@ -35,6 +35,7 @@ mod graph;
 mod heap;
 mod image;
 mod interface_movies;
+mod join_wake;
 mod keyboard;
 mod levels;
 mod libraries;
@@ -515,6 +516,7 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     pad_effects::install(base, BUILD.get());
     first_person::install(base, BUILD.get());
     pools::install(base, BUILD.get());
+    join_wake::install(base, BUILD.get());
     views::install(base, BUILD.get());
     graph::install(base, BUILD.get());
     shape::install(base, BUILD.get());
