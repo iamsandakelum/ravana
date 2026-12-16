@@ -157,9 +157,10 @@ pub const GIVEN_UP: u32 = 4;
 /// The byte of a program's events where its key begins.
 pub const EVENT_KEY: u32 = 8;
 
-/// The byte of a program's events that counts the stepped walks that
-/// showed their bodies as many candidates as they may and took the nearest
-/// triangle whatever it was.
+/// The byte of a program's events that counts the walks that reached
+/// their cap: the stepped walks that showed their bodies as many candidates
+/// as they may and took the nearest triangle whatever it was, and the walks
+/// of candidates that ended their queries at 65,535 of them.
 pub const STEPS_CAPPED: u32 = 16;
 
 /// The byte of a program's events that counts the lanes whose float

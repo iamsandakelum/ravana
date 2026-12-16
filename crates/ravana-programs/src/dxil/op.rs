@@ -190,6 +190,9 @@ pub enum Operation {
     /// A ray query takes its next step: whether it has a candidate to
     /// decide on.
     RayQueryProceed = 180,
+    /// A ray query ends its walk, its committed hit kept: its next step
+    /// finds no candidate.
+    RayQueryAbort = 181,
     /// A ray query takes its candidate triangle as its committed hit.
     RayQueryCommitNonOpaqueTriangleHit = 182,
     /// What a ray query's committed hit is: none, a triangle or a
@@ -381,6 +384,7 @@ impl Operation {
             | Self::AllocateRayQuery
             | Self::RayQueryTraceRayInline
             | Self::RayQueryProceed
+            | Self::RayQueryAbort
             | Self::RayQueryCommitNonOpaqueTriangleHit => Attributes::NoUnwind,
             _ => Attributes::ReadNone,
         }
@@ -411,6 +415,7 @@ impl Operation {
                 | Self::EmitIndices
                 | Self::AllocateRayQuery
                 | Self::RayQueryTraceRayInline
+                | Self::RayQueryAbort
                 | Self::RayQueryCommitNonOpaqueTriangleHit
         )
     }
@@ -423,6 +428,7 @@ impl Operation {
             Self::AllocateRayQuery => "allocateRayQuery",
             Self::RayQueryTraceRayInline => "rayQuery_TraceRayInline",
             Self::RayQueryProceed => "rayQuery_Proceed",
+            Self::RayQueryAbort => "rayQuery_Abort",
             Self::RayQueryCommitNonOpaqueTriangleHit => "rayQuery_CommitNonOpaqueTriangleHit",
             Self::RayQueryCandidateTriangleBarycentrics
             | Self::RayQueryCommittedTriangleBarycentrics => "rayQuery_StateVector",
@@ -438,6 +444,7 @@ impl Operation {
             Self::AllocateRayQuery
                 | Self::RayQueryTraceRayInline
                 | Self::RayQueryProceed
+                | Self::RayQueryAbort
                 | Self::RayQueryCommitNonOpaqueTriangleHit
                 | Self::RayQueryCommittedStatus
                 | Self::RayQueryCandidateTriangleFrontFace

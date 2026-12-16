@@ -4510,17 +4510,18 @@ const SCREEN_PROBE_RAYS_NARROW_NEAR: Listed = Listed {
 };
 
 /// The listed programs whose walks take candidates not opaque and, as
-/// queries walking them, hold the card until Windows takes it back at
-/// places in play: the screen probes', the V-buffer's and the irradiance
-/// cache's gathers and the sun's distant shadows. While
-/// `RAVANA_RT_OPAQUE` is on, their queries take every triangle as opaque,
-/// so alpha-tested casters such as leaves and fences stop their rays
-/// whole, but for the walks of the programs `RAVANA_RT_SEE_THROUGH` lists,
-/// which step through every triangle, an opaque one committing without
-/// the body where the walk keeps each triangle's own opacity, or with
-/// `RAVANA_RT_SEE_THROUGH_STEPS` at 0 skip the triangles not opaque in
-/// their walks with a body, and those of the programs `RAVANA_RT_STEPS`
-/// lists that take every triangle as not opaque, which step through them.
+/// queries walking them with no cap of their own, held the card until
+/// Windows took it back at places in play: the screen probes', the
+/// V-buffer's and the irradiance cache's gathers and the sun's distant
+/// shadows. While `RAVANA_RT_CANDIDATES` is `0` and `RAVANA_RT_OPAQUE` is
+/// on, their queries take every triangle as opaque, so alpha-tested casters
+/// such as leaves and fences stop their rays whole, but for the walks of
+/// the programs `RAVANA_RT_SEE_THROUGH` lists, which step through every
+/// triangle, an opaque one committing without the body where the walk keeps
+/// each triangle's own opacity, or with `RAVANA_RT_SEE_THROUGH_STEPS` at 0
+/// skip the triangles not opaque in their walks with a body, and those of
+/// the programs `RAVANA_RT_STEPS` lists that take every triangle as not
+/// opaque, which step through them.
 pub(super) const OPAQUE: &[u64] = &[
     0xf22a_76fc_b967_ee59,
     0x6d7f_e774_5ab9_c6d8,
@@ -4537,12 +4538,13 @@ pub(super) const OPAQUE: &[u64] = &[
 
 /// The programs of [`OPAQUE`] whose walks step through every triangle in
 /// place of taking every triangle as opaque while `RAVANA_RT_SEE_THROUGH`
-/// is unset, their bodies deciding for each triangle not opaque as on the
-/// console, or with `RAVANA_RT_SEE_THROUGH_STEPS` at 0 whose walks with a
-/// body skip those triangles: the grid gather that lights see-through
-/// surfaces and the reflections' two traced V-buffers, so the game's own
-/// test, not the forced opacity, decides which leaves, fences and panes
-/// of glass stop the rays that light them or that they reflect.
+/// is unset and `RAVANA_RT_CANDIDATES` is `0`, their bodies deciding for
+/// each triangle not opaque as on the console, or with
+/// `RAVANA_RT_SEE_THROUGH_STEPS` at 0 whose walks with a body skip those
+/// triangles: the grid gather that lights see-through surfaces and the
+/// reflections' two traced V-buffers, so the game's own test, not the
+/// forced opacity, decides which leaves, fences and panes of glass stop the
+/// rays that light them or that they reflect.
 pub(super) const SEE_THROUGH: &[u64] = &[
     0x36f0_4a4e_d0ad_1d9b,
     0x41d9_4341_5588_0e8a,
@@ -4551,18 +4553,18 @@ pub(super) const SEE_THROUGH: &[u64] = &[
 
 /// The programs of [`OPAQUE`] whose walks with a body that take every
 /// triangle as not opaque step through their candidates nearest first, an
-/// opaque query a step, while `RAVANA_RT_STEPS` is unset: the probes' and
-/// the irradiance cache's gathers and the screen probes' rays in both
-/// builds, whose bodies tell back faces, see-through classes and the
-/// inside of geometry apart. Unless `RAVANA_RT_STEPS_BOUNDED` is `0`, the
-/// screen probes' walks that cull back faces and keep each triangle's own
-/// opacity step too, bounded by the nearest opaque triangle: their code
-/// sends a triangle to the body only where the instance's opacity bits or
-/// the triangle's own bit leave it not opaque (`f22a76fcb967ee59` 0xeb4
-/// and 0xedc, 0x1d34 and 0x1d5c, 0x28e4 and 0x290c; `9ac4b1d124bf5473`
-/// 0xf58 and 0xf84), and the body passes over the record classes of bits
-/// 9, 11, 12 and 14 to 17, which every triangle taken as opaque stopped
-/// the probes' rays at.
+/// opaque query a step, while `RAVANA_RT_STEPS` is unset and
+/// `RAVANA_RT_CANDIDATES` is `0`: the probes' and the irradiance cache's
+/// gathers and the screen probes' rays in both builds, whose bodies tell
+/// back faces, see-through classes and the inside of geometry apart. Unless
+/// `RAVANA_RT_STEPS_BOUNDED` is `0`, the screen probes' walks that cull
+/// back faces and keep each triangle's own opacity step too, bounded by the
+/// nearest opaque triangle: their code sends a triangle to the body only
+/// where the instance's opacity bits or the triangle's own bit leave it not
+/// opaque (`f22a76fcb967ee59` 0xeb4 and 0xedc, 0x1d34 and 0x1d5c, 0x28e4
+/// and 0x290c; `9ac4b1d124bf5473` 0xf58 and 0xf84), and the body passes
+/// over the record classes of bits 9, 11, 12 and 14 to 17, which every
+/// triangle taken as opaque stopped the probes' rays at.
 pub(super) const STEPS: &[u64] = &[
     0x3592_426e_3e91_42d8,
     0xb58e_b3ca_6ee4_6427,

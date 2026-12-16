@@ -47,12 +47,13 @@ pub(crate) enum Step {
     Init,
     /// A walk with a body, at E: the query made and the ray traced in the
     /// lanes that run it whose ray is valid; writes nothing but, for a
-    /// stepped walk, its step word, 0.
+    /// stepped walk or a capped one, its step word, 0.
     Trace,
     /// At the loop's head: the proceed flag 1 where the query has a
     /// candidate, only in lanes that traced, else 0, in every lane; for a
     /// stepped walk, the next opaque query's hit the candidate, its step
-    /// word counting the candidates shown.
+    /// word counting the candidates shown; for a capped walk, its step word
+    /// counting the candidates the card showed, the walk ended at the cap.
     Proceed,
     /// On the edge into the body: the candidate registers and the
     /// candidate's field registers, for a stepped walk of its query's hit.
@@ -88,6 +89,10 @@ const STEPS: [Step; 8] = [
 /// walk that steps through its candidates.
 const STEPPED: u32 = 1 << 24;
 
+/// The bit of a query step's last dword's top byte marking a step of a
+/// walk that walks its candidates capped.
+const CAPPED: u32 = 1 << 25;
+
 /// A query step of the walk of ordinal `walk`, with the first of its
 /// spare registers and the first committed field register it writes (its
 /// own, or for the second walk of a pair the first walk's); a field step
@@ -111,6 +116,10 @@ pub(crate) struct QueryOp {
     /// query whose hit is the candidate, with a step word among its spares
     /// ([`super::stepped`]).
     pub(crate) stepped: bool,
+    /// Whether its walk walks the candidates the card shows it, ended at
+    /// [`super::CANDIDATE_CAP`] of them: a walk with a body counting them
+    /// in its step word, a whole query in its own loop ([`super::capped`]).
+    pub(crate) capped: bool,
 }
 
 impl QueryOp {
@@ -135,6 +144,7 @@ impl QueryOp {
             fields,
             target,
             stepped: words[4] & STEPPED != 0,
+            capped: words[4] & CAPPED != 0,
         })
     }
 
@@ -157,7 +167,8 @@ impl QueryOp {
                 u32::from(self.spare)
                     | (u32::from(self.fields) << 8)
                     | (u32::from(self.target) << 16)
-                    | if self.stepped { STEPPED } else { 0 },
+                    | if self.stepped { STEPPED } else { 0 }
+                    | if self.capped { CAPPED } else { 0 },
             ],
             len: u8::try_from(LONGEST).unwrap_or(0),
         }
@@ -211,7 +222,8 @@ impl QueryOp {
         vector(self.fields + VIEW)
     }
 
-    /// The step word of a walk that steps through its candidates.
+    /// The step word of a walk that steps through its candidates, or that
+    /// counts them capped.
     pub(crate) fn step_word(self) -> Register {
         vector(self.spare + STEP)
     }
@@ -266,13 +278,19 @@ impl QueryOp {
         } else {
             Vec::new()
         };
+        let counting = if self.stepped || (self.capped && walk.body.is_some()) {
+            vec![self.step_word()]
+        } else {
+            Vec::new()
+        };
         let (reads, writes) = match self.step {
             Step::Query => (and(&queried), queried),
             Step::Init => (Vec::new(), self.spares()),
-            Step::Trace | Step::Commit => (and(&stepping), stepping),
+            Step::Trace => (and(&counting), counting),
+            Step::Commit => (and(&stepping), stepping),
             Step::Proceed => {
                 let written: Vec<Register> =
-                    std::iter::once(self.proceed()).chain(stepping).collect();
+                    std::iter::once(self.proceed()).chain(counting).collect();
                 (and(&written), written)
             }
             Step::Candidate => {
@@ -304,6 +322,7 @@ impl QueryOp {
             fields: code,
             target,
             stepped: false,
+            capped: false,
         }
     }
 

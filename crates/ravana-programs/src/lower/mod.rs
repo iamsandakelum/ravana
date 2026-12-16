@@ -4,8 +4,9 @@
 //! dword is a 32-bit integer and SCC a bit; a lane mask exists only as the
 //! lane boolean the lane form gives it; a value the program cannot have is
 //! missing with a reason, which fails the program only where an effect or
-//! a branch needs it. Every block branches per lane, and every loop counts
-//! its rounds so that a lane leaves it at the stage's limit. A join is
+//! a branch needs it. Every block branches per lane, and every loop but one
+//! whose rounds its code states or a capped walk's counts its rounds so
+//! that a lane leaves it at the stage's limit. A join is
 //! made before the values flowing into it are known; when one of them
 //! turns out to be missing and the join is read, the program is lowered
 //! again with that join missing from the start.
@@ -21,6 +22,8 @@ mod bounded_tests;
 mod buffer;
 #[cfg(test)]
 mod buffer_tests;
+#[cfg(test)]
+mod capped_tests;
 #[cfg(test)]
 pub(crate) mod card;
 #[cfg(test)]

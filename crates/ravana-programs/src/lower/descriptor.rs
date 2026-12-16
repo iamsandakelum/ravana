@@ -541,7 +541,8 @@ impl<'a> Attempt<'a> {
 
     /// Whether each lane loads its own descriptor at the descriptor load
     /// `load`: one a waterfall loop serves, or one in the body of a walk
-    /// stepping through its triangles ([`Attempt::site_in_stepped_body`]).
+    /// stepping through its triangles or of a capped walk of the 64-bit
+    /// form ([`Attempt::site_in_stepped_body`]).
     fn per_lane_load(&self, load: Site) -> bool {
         self.trace.waterfall.loads.contains(&load) || self.site_in_stepped_body(load)
     }

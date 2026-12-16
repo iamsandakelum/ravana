@@ -88,7 +88,7 @@ const fn committed_primitive() -> u32 {
 /// [`PASSED_CLASS`] keeping the nearest it passes over in [`PASSED_KEPT`],
 /// and commits the rest; each lane stores whether it hit, the distance,
 /// the committed geometry and primitive, and the kept distance.
-fn bounded() -> Shape {
+pub(super) fn bounded() -> Shape {
     let shape = Shape {
         program: GRID,
         place: GRID_BOUNDED,
@@ -152,7 +152,7 @@ fn bounded() -> Shape {
 
 /// The reflections' far walk as its one query: each lane stores whether it
 /// committed, the distance and the nearest front face's distance.
-fn split() -> Shape {
+pub(super) fn split() -> Shape {
     let shape = Shape {
         program: REFLECTIONS,
         place: REFLECTIONS_FAR,
@@ -179,7 +179,7 @@ fn split() -> Shape {
 
 /// A scene of [`squares`]' layers, each also opaque or not as `opaque`
 /// says.
-fn layered(layers: &[(f32, bool, u32, bool)]) -> Scene {
+pub(super) fn layered(layers: &[(f32, bool, u32, bool)]) -> Scene {
     let plain: Vec<(f32, bool, u32)> = layers
         .iter()
         .map(|&(z, front, class, _)| (z, front, class))
@@ -195,10 +195,10 @@ fn layered(layers: &[(f32, bool, u32, bool)]) -> Scene {
 /// The geometry of the opaque triangles of a scene with triangles not
 /// opaque, shifted left 8 as the committed field gives it, and of the
 /// others.
-const OPAQUE_GEOMETRY: u32 = 0;
+pub(super) const OPAQUE_GEOMETRY: u32 = 0;
 
 /// The geometry of the triangles not opaque, shifted left 8.
-const SEE_THROUGH_GEOMETRY: u32 = 1 << 8;
+pub(super) const SEE_THROUGH_GEOMETRY: u32 = 1 << 8;
 
 /// Stepped, the bounded walk and the far walk call no candidate's getter
 /// and commit no candidate. The bounded walk makes its walk's query,
@@ -328,7 +328,7 @@ fn an_opaque_square_commits_without_the_body() {
 /// not opaque that every ray of [`squares`] crosses up to a depth of 11,
 /// where `x + y` is above 0, so that more such layers than a geometry has
 /// classes for fit in one.
-fn crossed_halves(scene: Scene) -> Scene {
+pub(super) fn crossed_halves(scene: Scene) -> Scene {
     let kept: Vec<usize> = (0..scene.triangles.len())
         .filter(|&at| !scene.see_through[at] || at % 2 == 1)
         .collect();
@@ -493,7 +493,7 @@ const FIRST_LANE: u32 = 30;
 /// address from the wave's first lane, as the reflections' bodies take the
 /// descriptor and offsets of the buffer of each triangle's texture
 /// coordinates.
-fn bounded_first_lane() -> Shape {
+pub(super) fn bounded_first_lane() -> Shape {
     let shape = bounded();
     let mut words = shape.body.clone().unwrap();
     words.splice(
@@ -511,7 +511,7 @@ fn bounded_first_lane() -> Shape {
 
 /// A rectangle from `left` to `right` across x and from -2 to 2 across y
 /// at depth `z`, facing a ray along +z, as two triangles.
-fn rectangle(z: f32, (left, right): (f32, f32)) -> [[f32; 9]; 2] {
+pub(super) fn rectangle(z: f32, (left, right): (f32, f32)) -> [[f32; 9]; 2] {
     let triangle = |corners: [[f32; 2]; 3]| {
         let mut out = [0.0; 9];
         for (place, [x, y]) in out.as_chunks_mut::<3>().0.iter_mut().zip(corners) {
@@ -526,7 +526,7 @@ fn rectangle(z: f32, (left, right): (f32, f32)) -> [[f32; 9]; 2] {
 }
 
 /// The lanes of [`squares`]' rays that cross depth 2 left of x = 0.5.
-const LEFT_LANES: usize = 15;
+pub(super) const LEFT_LANES: usize = 15;
 
 /// Before an opaque wall at 4, two rectangles not opaque side by side at
 /// 2, the left one of the class the body passes over and the right one of

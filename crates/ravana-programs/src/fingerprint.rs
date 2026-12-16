@@ -227,6 +227,8 @@ mod tests {
         forced.switches.steps_bounded = false;
         let mut first_lanes = options;
         first_lanes.switches.steps_own_lanes = false;
+        let mut uncapped = options;
+        uncapped.switches.candidates = false;
         let mut layered = options;
         layered.host.layered = true;
         let mut nvidia = options;
@@ -256,6 +258,7 @@ mod tests {
             ("see-through walks skipping", skipped),
             ("bounded walks forced opaque", forced),
             ("stepped walks' first lanes", first_lanes),
+            ("walks of candidates uncapped", uncapped),
             ("nvidia", nvidia),
             ("layered", layered),
             ("rows as named", plain_rows),

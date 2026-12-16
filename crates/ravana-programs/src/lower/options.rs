@@ -542,9 +542,21 @@ pub struct LowerSwitches {
     /// target's format: four 32-bit values each unless the host sets it
     /// for a pipeline; no switch reads it.
     pub colour_exports: ColourExports,
+    /// Whether every walk with a body, and every walk without one that
+    /// splits its candidates by facing, takes the candidates the card shows
+    /// it with its walk's own flags, its body or its facing deciding each
+    /// one, counts them, and at 0xFFFF of them, the console walks' own cap,
+    /// ends its query's walk with what it committed, in place of the round
+    /// counter that stops a lane at the stage's limit; the bodies of the
+    /// walks of the 64-bit form take each lane's own value where the
+    /// console reads a wave's first lane, as each lane holds a candidate of
+    /// its own. With it no query is made opaque and no walk steps or skips,
+    /// whatever [`Self::opaque_rays`], [`Self::see_through`],
+    /// [`Self::steps`] and the stepping switches say.
+    pub candidates: bool,
     /// Whether the queries of the listed programs whose walks of
     /// candidates not opaque hang the card in play take every triangle
-    /// as opaque.
+    /// as opaque, while [`Self::candidates`] is off.
     pub opaque_rays: bool,
     /// The programs among those whose walks with a body skip the
     /// triangles not opaque instead, so see-through surfaces stop none
@@ -605,6 +617,15 @@ pub struct LowerSwitches {
     pub helper_lanes: bool,
 }
 
+impl LowerSwitches {
+    /// Whether the listed programs' queries are made opaque, or step or
+    /// skip as the switches of those say: [`Self::opaque_rays`] while
+    /// [`Self::candidates`] is off, never while it is on.
+    pub(crate) const fn opaque_queries(&self) -> bool {
+        self.opaque_rays && !self.candidates
+    }
+}
+
 impl Default for LowerSwitches {
     fn default() -> Self {
         Self {
@@ -647,6 +668,7 @@ impl Default for LowerSwitches {
             lds_wave_fence: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
+            candidates: true,
             opaque_rays: true,
             see_through: SeeThrough::default(),
             steps: Steps::default(),
