@@ -2,21 +2,24 @@
 //! default: each lane a program cut off at a loop's limit, which then
 //! returns and loses what it would have stored after the loop, each
 //! meeting of a console wave's halves that one host wave gave up waiting
-//! for the other, and each stepped walk that showed its body as many
+//! for the other, each stepped walk that showed its body as many
 //! candidates as it may and took the nearest triangle whatever it was
-//! (`RAVANA_RT_STEPS`). The translations are told to report them
-//! (`HostFacts::events`), so turning the switch on translates every program
-//! again. Each program adds its events at its place in a raw view that the
-//! view heaps keep two below their null slot, over a buffer the processor
-//! reads. A line a second tells the lanes cut off, the meetings given up
-//! and the walks capped in the second, and the programs with the most, by
-//! short hash.
+//! (`RAVANA_RT_STEPS`), and each lane whose float store or colour export
+//! held a NaN or an infinity, a finite value of 1024 or more, or one of
+//! 65024 or more, the top of 16-bit floats. The translations are told to
+//! report them (`HostFacts::events`), so turning the switch on translates
+//! every program again. Each program adds its events at its place in a raw
+//! view that the view heaps keep two below their null slot, over a buffer
+//! the processor reads. A line a second tells the lanes cut off, the
+//! meetings given up and the walks capped in the second, and another the
+//! lanes whose stored floats were not finite, bright or at the top, each
+//! with the programs that had the most, by short hash.
 
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 use ravana_programs::emit::binding::{
-    CUT_OFF, EVENT_BYTES, EVENT_KEY, EVENTS, GIVEN_UP, STEPS_CAPPED,
+    AT_TOP, BRIGHT, CUT_OFF, EVENT_BYTES, EVENT_KEY, EVENTS, GIVEN_UP, NOT_FINITE, STEPS_CAPPED,
 };
 use windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE;
 
@@ -59,22 +62,28 @@ pub fn events_view(host: &Host, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     }
 }
 
+/// The kinds of events a program counts, in the order [`moved`] gives
+/// them: lanes cut off, meetings given up, stepped walks capped, and
+/// lanes whose stored floats were not finite, bright or at the top.
+const KINDS: [u32; 6] = [CUT_OFF, GIVEN_UP, STEPS_CAPPED, NOT_FINITE, BRIGHT, AT_TOP];
+
 /// The events each program reported since `seen`, the events' dwords at
 /// the last look, from `events`, their dwords now: by the program's short
-/// hash, the lanes cut off at a loop's limit, the meetings given up and
-/// the stepped walks capped, for each place whose counts moved, wrapping
-/// past 2^32, most first; `seen` takes the dwords now.
-pub fn moved(events: &[u32], seen: &mut Vec<u32>) -> Vec<(u64, [u64; 3])> {
+/// hash, the counts of each kind of event in their order, the lanes cut
+/// off, the meetings given up, the walks capped, and the lanes whose stored
+/// floats were not finite, bright or at the top, for each place whose counts
+/// moved, wrapping past 2^32, most first; `seen` takes the dwords now.
+pub fn moved(events: &[u32], seen: &mut Vec<u32>) -> Vec<(u64, [u64; 6])> {
     let dwords = usize::try_from(EVENT_BYTES / 4).unwrap_or(8);
-    let [cut_off, given_up, capped, key] = [CUT_OFF, GIVEN_UP, STEPS_CAPPED, EVENT_KEY]
-        .map(|byte| usize::try_from(byte / 4).unwrap_or(0));
+    let kinds = KINDS.map(|byte| usize::try_from(byte / 4).unwrap_or(0));
+    let key = usize::try_from(EVENT_KEY / 4).unwrap_or(0);
     let read = |words: &[u32], at: usize| words.get(at).copied().unwrap_or(0);
     let mut programs = Vec::new();
     for (place, entry) in events.chunks_exact(dwords).enumerate() {
         let at = place * dwords;
-        let counts = [cut_off, given_up, capped]
-            .map(|count| u64::from(read(entry, count).wrapping_sub(read(seen, at + count))));
-        if counts == [0; 3] {
+        let counts =
+            kinds.map(|count| u64::from(read(entry, count).wrapping_sub(read(seen, at + count))));
+        if counts == [0; 6] {
             continue;
         }
         let program = u64::from(read(entry, key)) | u64::from(read(entry, key + 1)) << 32;
@@ -88,10 +97,38 @@ pub fn moved(events: &[u32], seen: &mut Vec<u32>) -> Vec<(u64, [u64; 3])> {
     programs
 }
 
+/// The sums of the counts `kinds` picks from `programs`, as [`moved`]
+/// gives them, and the programs with the most of them, most first, at
+/// most [`NAMED`], each by short hash with its counts a slash between.
+fn summed(programs: &[(u64, [u64; 6])], kinds: [usize; 3]) -> ([u64; 3], String) {
+    let picked = |counts: &[u64; 6]| kinds.map(|kind| counts[kind]);
+    let sums = programs.iter().fold([0; 3], |sums, (_, counts)| {
+        let counts = picked(counts);
+        std::array::from_fn(|at| sums[at] + counts[at])
+    });
+    let mut most: Vec<(u64, [u64; 3])> = programs
+        .iter()
+        .map(|(program, counts)| (*program, picked(counts)))
+        .filter(|(_, counts)| counts.iter().any(|&count| count > 0))
+        .collect();
+    most.sort_by_key(|&(program, counts)| (std::cmp::Reverse(counts.iter().sum::<u64>()), program));
+    let named = most
+        .iter()
+        .take(NAMED)
+        .map(|&(program, [first, second, third])| {
+            format!("{program:016x} {first}/{second}/{third}")
+        })
+        .collect::<Vec<String>>()
+        .join(", ");
+    (sums, named)
+}
+
 /// Says, once a meter second with any, the lanes cut off at a loop's
 /// limit, the meetings given up and the stepped walks capped in the
 /// second, and the programs with the most, by short hash, lanes, meetings
-/// then walks.
+/// then walks; and the lanes whose float stores or colour exports held a
+/// NaN or an infinity, a value of 1024 or more and one of 65024 or more,
+/// and the programs with the most, by short hash, in that order.
 fn speak(_frames: u64, _long: bool) {
     let Some(now) = tallies::now(&EVENTS_BUFFER, EVENTS * EVENT_BYTES) else {
         return;
@@ -100,28 +137,24 @@ fn speak(_frames: u64, _long: bool) {
         &now,
         &mut SEEN.lock().unwrap_or_else(PoisonError::into_inner),
     );
-    let [lanes, meetings, capped] = programs.iter().fold([0; 3], |sums, (_, counts)| {
-        std::array::from_fn(|at| sums[at] + counts[at])
-    });
-    if lanes + meetings + capped == 0 {
-        return;
+    let ([lanes, meetings, capped], named) = summed(&programs, [0, 1, 2]);
+    if lanes + meetings + capped > 0 {
+        tracing::info!(target: "d3d12", lanes_cut_off = lanes, meetings_given_up = meetings, walks_capped = capped, programs = named, "translated programs' events in the last second: lanes cut off at a loop's limit, which return and lose their later stores, meetings of a console wave's halves given up, and stepped walks that showed their bodies as many candidates as they may and took the nearest triangle whatever it was (RAVANA_RT_STEPS); by program, most first, lanes/meetings/walks (RAVANA_SHADER_EVENTS)");
     }
-    let named = programs
-        .iter()
-        .take(NAMED)
-        .map(|&(program, [cut, given, walks])| format!("{program:016x} {cut}/{given}/{walks}"))
-        .collect::<Vec<String>>()
-        .join(", ");
-    tracing::info!(target: "d3d12", lanes_cut_off = lanes, meetings_given_up = meetings, walks_capped = capped, programs = named, "translated programs' events in the last second: lanes cut off at a loop's limit, which return and lose their later stores, meetings of a console wave's halves given up, and stepped walks that showed their bodies as many candidates as they may and took the nearest triangle whatever it was (RAVANA_RT_STEPS); by program, most first, lanes/meetings/walks (RAVANA_SHADER_EVENTS)");
+    let ([not_finite, bright, top], named) = summed(&programs, [3, 4, 5]);
+    if not_finite + bright + top > 0 {
+        tracing::info!(target: "d3d12", not_finite, bright, top, programs = named, "translated programs' float stores and colour exports in the last second: lanes holding a NaN or an infinity, which RAVANA_NAN_SCRUB stores as 0, a finite value of 1024 or more, and one of 65024 or more, the top of 16-bit floats; by program, most first, not finite/bright/top (RAVANA_SHADER_EVENTS)");
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::moved;
+    use super::{moved, summed};
 
     /// Each place whose counts moved since the last look gives its program
-    /// and what moved, wrapping past 2^32, most first; a place that did not
-    /// move gives nothing, and the look is kept for the next.
+    /// and what moved, wrapping past 2^32, most first, the stored floats'
+    /// counts after the walks capped; a place that did not move gives
+    /// nothing, and the look is kept for the next.
     #[test]
     fn tells_what_moved_by_program() {
         let mut now = vec![0; 24];
@@ -130,22 +163,50 @@ mod tests {
         let mut seen = Vec::new();
         assert_eq!(
             moved(&now, &mut seen),
-            [(0x12_0000_00AB, [3, 0, 0]), (0xCD, [0, 1, 0])]
+            [
+                (0x12_0000_00AB, [3, 0, 0, 0, 0, 0]),
+                (0xCD, [0, 1, 0, 0, 0, 0])
+            ]
         );
         assert_eq!(seen, now);
         now[0] = 4;
         now[17] = 2;
         now[18] = 0xEF;
         now[20] = 5;
+        now[21] = 7;
+        now[23] = 1;
         assert_eq!(
             moved(&now, &mut seen),
-            [(0xEF, [0, 2, 5]), (0x12_0000_00AB, [1, 0, 0])]
+            [
+                (0xEF, [0, 2, 5, 7, 0, 1]),
+                (0x12_0000_00AB, [1, 0, 0, 0, 0, 0])
+            ]
         );
         assert_eq!(moved(&now, &mut seen), []);
         now[0] = 1;
         assert_eq!(
             moved(&now, &mut seen),
-            [(0x12_0000_00AB, [u64::from(1_u32.wrapping_sub(4)), 0, 0])]
+            [(
+                0x12_0000_00AB,
+                [u64::from(1_u32.wrapping_sub(4)), 0, 0, 0, 0, 0]
+            )]
         );
+    }
+
+    /// Each line sums its own three kinds and names only the programs that
+    /// had any of them, most first, with their three counts.
+    #[test]
+    fn each_line_sums_and_names_its_own_kinds() {
+        let programs = [
+            (0xA, [2, 0, 0, 0, 0, 0]),
+            (0xB, [0, 0, 0, 1, 9, 3]),
+            (0xC, [0, 0, 1, 0, 2, 0]),
+        ];
+        let (walks, named) = summed(&programs, [0, 1, 2]);
+        assert_eq!(walks, [2, 0, 1]);
+        assert_eq!(named, "000000000000000a 2/0/0, 000000000000000c 0/0/1");
+        let (floats, named) = summed(&programs, [3, 4, 5]);
+        assert_eq!(floats, [1, 11, 3]);
+        assert_eq!(named, "000000000000000b 1/9/3, 000000000000000c 0/2/0");
     }
 }

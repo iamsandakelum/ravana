@@ -5,7 +5,9 @@
 //! signature compiling, the counts each reading adds, and on WARP and the
 //! card, in a process of its own, the pass over colours and motion vectors
 //! with NaNs and infinities in the components it checks and in those it
-//! does not, and a motion texture of four channels left as before at 0.
+//! does not, a colour's bright texels and those at the top of 16-bit
+//! floats counted, and a motion texture of four channels left as before at
+//! 0.
 
 use std::sync::atomic::Ordering;
 
@@ -24,9 +26,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use super::{
-    COLOUR, COUNTS, DEPTH, INPUTS, Kept, LEFT, LEFT_SAID, MOTION, SIGNATURE, SOURCE, added,
-    components, finite_exposure, finite_jitter, finite_motion, formats, readable, record_on,
-    replaced, scalars,
+    BRIGHT_AT, COLOUR, COUNTS, DEPTH, INPUTS, Kept, LEFT, LEFT_SAID, MOTION, READINGS, SIGNATURE,
+    SOURCE, TOP_AT, added, components, finite_exposure, finite_jitter, finite_motion, floors,
+    formats, readable, record_on, replaced, scalars,
 };
 use crate::draw::clamp::moved;
 use crate::host::Host;
@@ -151,11 +153,22 @@ fn the_pass_compiles() {
 /// and is not taken.
 #[test]
 fn readings_add_what_grew() {
-    let mut last = [0; INPUTS];
-    assert_eq!(added(&mut last, [3, 0, 5]), [3, 0, 5]);
-    assert_eq!(added(&mut last, [4, 0, 5]), [1, 0, 0]);
-    assert_eq!(added(&mut last, [2, 1, 9]), [0, 1, 4]);
-    assert_eq!(last, [4, 1, 9]);
+    let mut last = [0; READINGS];
+    assert_eq!(added(&mut last, [3, 0, 5, 2, 1]), [3, 0, 5, 2, 1]);
+    assert_eq!(added(&mut last, [4, 0, 5, 2, 1]), [1, 0, 0, 0, 0]);
+    assert_eq!(added(&mut last, [2, 1, 9, 6, 0]), [0, 1, 4, 4, 0]);
+    assert_eq!(last, [4, 1, 9, 6, 1]);
+}
+
+/// The colour's texels are counted bright from 1024 and at the top from
+/// 65024, the floors of the shaders' events; the depth's and the motion
+/// vectors' never are.
+#[test]
+fn counts_only_the_colour_bright() {
+    assert_eq!(floors(COLOUR), [1024.0, 65024.0]);
+    for place in [DEPTH, MOTION] {
+        assert_eq!(floors(place), [f32::INFINITY; 2]);
+    }
 }
 
 /// The name of [`finite_child`], which runs in a process of its own.
@@ -197,6 +210,17 @@ const IN_X_AND_Y: [Broken; 2] = [(3, 2, 0, NOT_A_NUMBER), (10, 7, 1, INFINITY)];
 /// A NaN in z of one texel and an infinity in w of another, the two
 /// components of the motion vectors DLSS does not read.
 const IN_Z_AND_W: [Broken; 2] = [(5, 4, 2, NOT_A_NUMBER), (12, 9, 3, INFINITY)];
+
+/// Finite halves other than 1 a colour holds as they are: 2000 in red, the
+/// largest half in green, 65024 in blue, the largest half in alpha alone,
+/// and 255.875 in red, so three texels bright, two of them at the top.
+const LIT: [Broken; 5] = [
+    (1, 1, 0, 0x67D0),
+    (2, 2, 1, 0x7BFF),
+    (3, 3, 2, 0x7BF0),
+    (4, 4, 3, 0x7BFF),
+    (5, 5, 0, 0x5BFF),
+];
 
 /// The format and channels of a test texture of four half floats.
 const FOUR_HALVES: (i32, usize) = (HALVES, 4);
@@ -260,12 +284,12 @@ fn place(x: u32, y: u32, channel: usize, channels: usize) -> usize {
 }
 
 /// A test texture on `host` of `format` and `channels`, every component 1
-/// but those `broken` names, in `state`.
+/// but those `broken` and `glowing` name, in `state`.
 fn broken_texture(
     (host, upload, list): (&Host, &Buffer, &ID3D12GraphicsCommandList),
     (format, channels): (i32, usize),
     state: D3D12_RESOURCE_STATES,
-    broken: &[Broken],
+    (broken, glowing): (&[Broken], &[Broken]),
 ) -> ID3D12Resource {
     let start = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
     for y in 0..SIDE {
@@ -273,6 +297,7 @@ fn broken_texture(
             for channel in 0..channels {
                 let half = broken
                     .iter()
+                    .chain(glowing)
                     .find(|&&(bx, by, bc, _)| (bx, by, bc) == (x, y, channel))
                     .map_or(ONE, |&(.., value)| value);
                 let at = place(x, y, channel, channels);
@@ -377,6 +402,10 @@ struct Case {
     state: D3D12_RESOURCE_STATES,
     /// Its components that are not finite.
     broken: &'static [Broken],
+    /// Its finite components other than 1.
+    lit: &'static [Broken],
+    /// The texels the pass counts bright and at the top.
+    bright: [u32; 2],
     /// Whether the pass runs as with `RAVANA_DLSS_MOTION_CHECKED`.
     checked: bool,
     /// The texels the pass replaces, none where it leaves the input.
@@ -384,11 +413,11 @@ struct Case {
 }
 
 /// The runs of [`finite_child`]. With the switch: colours of four half
-/// floats in the state compute shaders read, all four components checked;
-/// motion vectors of two half floats and of four in the common state,
-/// checked in x and y alone. At 0: motion vectors of two half floats in
-/// that state taken as before, and of four left.
-fn cases() -> [Case; 7] {
+/// floats in the state compute shaders read, all four components checked,
+/// one with bright texels; motion vectors of two half floats and of four in
+/// the common state, checked in x and y alone. At 0: motion vectors of two
+/// half floats in that state taken as before, and of four left.
+fn cases() -> [Case; 8] {
     let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     let common = D3D12_RESOURCE_STATE_COMMON;
     let case = |place, shape, state, broken, checked, replaced| Case {
@@ -396,10 +425,17 @@ fn cases() -> [Case; 7] {
         shape,
         state,
         broken,
+        lit: &[],
+        bright: [0, 0],
         checked,
         replaced,
     };
     [
+        Case {
+            lit: &LIT,
+            bright: [3, 2],
+            ..case(COLOUR, FOUR_HALVES, read, &IN_X_AND_Y, true, Some(2))
+        },
         case(COLOUR, FOUR_HALVES, read, &IN_X_AND_Y, true, Some(2)),
         case(COLOUR, FOUR_HALVES, read, &IN_Z_AND_W, true, Some(2)),
         case(MOTION, TWO_HALVES, common, &IN_X_AND_Y, true, Some(2)),
@@ -412,12 +448,18 @@ fn cases() -> [Case; 7] {
 
 /// Whether the half float `half` is what component `channel` of a texel
 /// holds after a pass checking the first `checks` components: 0 for one of
-/// them `broken` names, not finite still for another it names, else 1.
-fn as_wanted(half: u16, (channel, checks): (usize, usize), broken: Option<&Broken>) -> bool {
-    match broken {
-        Some(_) if channel < checks => half == 0,
-        Some(_) => half & HALF_EXPONENT == HALF_EXPONENT,
-        None => half == ONE,
+/// them `broken` names, not finite still for another it names, the half
+/// `lit` names as it is, else 1.
+fn as_wanted(
+    half: u16,
+    (channel, checks): (usize, usize),
+    (broken, lit): (Option<&Broken>, Option<&Broken>),
+) -> bool {
+    match (broken, lit) {
+        (Some(_), _) if channel < checks => half == 0,
+        (Some(_), _) => half & HALF_EXPONENT == HALF_EXPONENT,
+        (None, Some(&(.., value))) => half == value,
+        (None, None) => half == ONE,
     }
 }
 
@@ -425,10 +467,11 @@ fn as_wanted(half: u16, (channel, checks): (usize, usize), broken: Option<&Broke
 /// card, each of [`cases`]. A case the pass takes comes out in a copy of
 /// its own, told in the state compute shaders read: the components it
 /// checks that were not finite are 0, those it does not check are copied
-/// as they are, every other is 1, and its counts give the texels replaced,
-/// none for a motion texture of four half floats whose z and w alone are
-/// not finite. The case it leaves at 0 makes no copy, is counted as left
-/// and has no line said. In any other run nothing runs.
+/// as they are, finite ones other than 1 as they are, every other is 1, and
+/// its counts give the texels replaced, none for a motion texture of four
+/// half floats whose z and w alone are not finite, and the colour's texels
+/// bright and at the top. The case it leaves at 0 makes no copy, is
+/// counted as left and has no line said. In any other run nothing runs.
 #[test]
 fn finite_child() {
     if !crate::tests::own_process(FINITE_CHILD) {
@@ -441,7 +484,12 @@ fn finite_child() {
             let upload = factory::make(&host, Kind::Upload, bytes).unwrap();
             let mut list = HostList::make(&host).unwrap();
             let pc: ID3D12GraphicsCommandList = list.list().clone();
-            let source = broken_texture((&host, &upload, &pc), case.shape, case.state, case.broken);
+            let source = broken_texture(
+                (&host, &upload, &pc),
+                case.shape,
+                case.state,
+                (case.broken, case.lit),
+            );
             let mut kept = Kept::new();
             let mut given = [None, None, None];
             given[case.place] = Some((&source, case.state.0.cast_unsigned()));
@@ -474,12 +522,16 @@ fn finite_child() {
                 for x in 0..SIDE {
                     for channel in 0..channels {
                         let at = usize::try_from(y * SIDE + x).unwrap() * channels + channel;
-                        let broken = case
-                            .broken
-                            .iter()
-                            .find(|&&(bx, by, bc, _)| (bx, by, bc) == (x, y, channel));
+                        let named = |list: &'static [Broken]| {
+                            list.iter()
+                                .find(|&&(bx, by, bc, _)| (bx, by, bc) == (x, y, channel))
+                        };
                         assert!(
-                            as_wanted(halves[at], (channel, checks), broken),
+                            as_wanted(
+                                halves[at],
+                                (channel, checks),
+                                (named(case.broken), named(case.lit))
+                            ),
                             "{place}: {x} {y} {channel}: {:#x}",
                             halves[at]
                         );
@@ -487,10 +539,15 @@ fn finite_child() {
                 }
             }
             let counts = kept.counts.as_ref().unwrap();
-            let counted = unsafe {
-                std::ptr::with_exposed_provenance::<u32>(counts.mapped + 4 * place).read_volatile()
+            let counted = |at: usize| unsafe {
+                std::ptr::with_exposed_provenance::<u32>(counts.mapped + 4 * at).read_volatile()
             };
-            assert_eq!(counted, replaced, "{place}");
+            assert_eq!(counted(place), replaced, "{place}");
+            assert_eq!(
+                [counted(BRIGHT_AT), counted(TOP_AT)],
+                case.bright,
+                "{place}"
+            );
         }
     }
 }

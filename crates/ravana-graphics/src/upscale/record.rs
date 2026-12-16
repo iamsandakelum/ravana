@@ -147,14 +147,18 @@ pub struct Spread {
     /// The dispatches' frame times' least and most, in milliseconds; none
     /// before the first.
     pub frame_ms: Option<[f32; 2]>,
+    /// The exposures the game drew the colour at, least and most; none
+    /// before the first.
+    pub pre_exposure: Option<[f32; 2]>,
 }
 
 impl Spread {
     /// `self` with one upscaling more, which started its history again when
-    /// `reset`, was jittered by `jitter` and told a frame of `frame_ms`;
-    /// a NaN leaves the least and most as they were.
+    /// `reset`, was jittered by `jitter`, told a frame of `frame_ms` and a
+    /// colour drawn at the exposure `pre_exposure`; a NaN leaves the least
+    /// and most as they were.
     #[must_use]
-    pub fn with(self, reset: bool, jitter: [f32; 2], frame_ms: f32) -> Self {
+    pub fn with(self, reset: bool, jitter: [f32; 2], (frame_ms, pre_exposure): (f32, f32)) -> Self {
         let jitter = Some(self.jitter.map_or([jitter, jitter], |[least, most]| {
             [
                 [least[0].min(jitter[0]), least[1].min(jitter[1])],
@@ -164,10 +168,17 @@ impl Spread {
         let frame_ms = Some(self.frame_ms.map_or([frame_ms, frame_ms], |[least, most]| {
             [least.min(frame_ms), most.max(frame_ms)]
         }));
+        let pre_exposure = Some(
+            self.pre_exposure
+                .map_or([pre_exposure, pre_exposure], |[least, most]| {
+                    [least.min(pre_exposure), most.max(pre_exposure)]
+                }),
+        );
         Self {
             resets: self.resets + u64::from(reset),
             jitter,
             frame_ms,
+            pre_exposure,
         }
     }
 
@@ -193,6 +204,15 @@ impl Spread {
             |[least, most]| format!("{least:.1}..{most:.1}"),
         )
     }
+
+    /// The exposures' spread in words.
+    #[must_use]
+    pub fn pre_exposure_words(&self) -> String {
+        self.pre_exposure.map_or_else(
+            || String::from("-"),
+            |[least, most]| format!("{least:.4}..{most:.4}"),
+        )
+    }
 }
 
 /// The spread of the upscalings DLSS recorded since the last line.
@@ -200,6 +220,7 @@ static SPREAD: Mutex<Spread> = Mutex::new(Spread {
     resets: 0,
     jitter: None,
     frame_ms: None,
+    pre_exposure: None,
 });
 
 /// The spread of the upscalings DLSS recorded since the last time asked,
@@ -626,7 +647,11 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
     }
     {
         let mut spread = SPREAD.lock().unwrap_or_else(PoisonError::into_inner);
-        *spread = spread.with(view.reset, constants.offsets[0], request.frame_ms);
+        *spread = spread.with(
+            view.reset,
+            constants.offsets[0],
+            (request.frame_ms, request.pre_exposure),
+        );
     }
     if super::generation::noting()
         && let (Some(depth), Some(motion)) = (&textures[DEPTH], &textures[MOTION])

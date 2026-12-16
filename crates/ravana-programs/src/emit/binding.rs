@@ -142,8 +142,9 @@ pub const EVENTS: u32 = 4096;
 
 /// The bytes of a program's events: the lanes cut off at a loop's limit,
 /// the meetings of a console wave's halves given up, the program's key,
-/// its short hash, low dword then high, and the stepped walks capped,
-/// three dwords left 0 after them.
+/// its short hash, low dword then high, the stepped walks capped, and the
+/// lanes whose float stores held a value not finite, one of
+/// [`BRIGHT_FLOOR`] or more, and one at [`HALF_TOP`] or past it.
 pub const EVENT_BYTES: u32 = 32;
 
 /// The byte of a program's events that counts the lanes cut off at a
@@ -160,6 +161,31 @@ pub const EVENT_KEY: u32 = 8;
 /// showed their bodies as many candidates as they may and took the nearest
 /// triangle whatever it was.
 pub const STEPS_CAPPED: u32 = 16;
+
+/// The byte of a program's events that counts the lanes whose float
+/// stores or colour exports held a NaN or an infinity, each such store
+/// once.
+pub const NOT_FINITE: u32 = 20;
+
+/// The byte of a program's events that counts the lanes whose float
+/// stores or colour exports held a finite value of [`BRIGHT_FLOOR`] or
+/// more, each such store once.
+pub const BRIGHT: u32 = 24;
+
+/// The byte of a program's events that counts the lanes whose float
+/// stores or colour exports held a finite value of [`HALF_TOP`] or more,
+/// each such store once.
+pub const AT_TOP: u32 = 28;
+
+/// The least magnitude a float store or a colour export counts as bright
+/// at: 1024, ten stops past 1.
+pub const BRIGHT_FLOOR: f32 = 1024.0;
+
+/// The least magnitude a float store or a colour export counts as at the
+/// top of 16-bit floats at: 65024, the largest the 11-bit and 10-bit
+/// floats hold and 480 below the largest half, so a value stored into
+/// either kind of target lands at or near its largest.
+pub const HALF_TOP: f32 = 65024.0;
 
 /// The view heap slot of the raw view the programs' events land in: two
 /// below the null slot, which the host's view heaps keep out of their

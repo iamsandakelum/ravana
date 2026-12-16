@@ -12,11 +12,14 @@
 //! register, leaves the register's old word where it does not write, which
 //! must be made so too. A dword the lowering made as a float value's bits
 //! is scrubbed as well, unless a lane keeps an old word it did not make as
-//! a float.
+//! a float. Where the program reports its events, the same floats of each
+//! store and colour export are counted: the lanes holding a NaN or an
+//! infinity, a bright value, and one at the top of 16-bit floats.
 
 use super::attempt::{Attempt, Form};
 use super::operand::inline;
-use crate::dxil;
+use crate::dxil::{self, Binary, Predicate};
+use crate::emit::binding::{AT_TOP, BRIGHT, BRIGHT_FLOOR, HALF_TOP, NOT_FINITE};
 use crate::front::ir::{Def, Op, Site, Value};
 use crate::hash::FastSet;
 use crate::isa::effects::Register;
@@ -25,6 +28,9 @@ use crate::isa::{Encoding, Ty};
 
 /// The exponent bits of a 32-bit float, all set in a NaN or an infinity.
 const EXPONENT: u32 = 0x7F80_0000;
+
+/// The bits of a 32-bit float but its sign.
+const MAGNITUDE: u32 = 0x7FFF_FFFF;
 
 /// The exponent bits of a 16-bit float, all set in a NaN or an infinity.
 const HALF_EXPONENT: u32 = 0x7C00;
@@ -96,19 +102,71 @@ impl Attempt<'_> {
     /// store writes it: 0 where it is a NaN or an infinity, if the switches
     /// scrub them and it is float-made, or a float value's bits whose lanes
     /// keep no old word the lowering did not make as a float; as it is
-    /// otherwise.
+    /// otherwise. Beside it, whether it is such a float, as far as the
+    /// switches scrub or the program reports its events, for
+    /// [`Self::note_floats`].
     pub(super) fn stored_dword(
         &mut self,
         op: &Op,
         field: Field,
         dword: u8,
         bits: dxil::Value,
-    ) -> dxil::Value {
-        let made = self.switches.nan_scrub
+    ) -> (dxil::Value, bool) {
+        let made = (self.switches.nan_scrub || self.reports_events())
             && (self.float_made(op, field, dword)
                 || (self.out.module.bits_taken(bits).is_some()
                     && !self.keeps_unfloated_word(op, field, dword)));
-        if made { self.scrubbed(bits) } else { bits }
+        let stored = if made && self.switches.nan_scrub {
+            self.scrubbed(bits)
+        } else {
+            bits
+        };
+        (stored, made)
+    }
+
+    /// Counts, where the program reports its events, each lane `guard`
+    /// holds in whose floats `channels`, the bits of the float channels a
+    /// store or a colour export writes before any guard against NaNs and
+    /// infinities, hold a NaN or an infinity, a finite value of
+    /// [`BRIGHT_FLOOR`] or more, or one of [`HALF_TOP`] or more, at the
+    /// program's events of each kind: one count a lane and kind for the
+    /// whole store, made in a block only those lanes enter.
+    pub(super) fn note_floats(&mut self, channels: &[dxil::Value], guard: Option<dxil::Value>) {
+        if !self.reports_events() || channels.is_empty() {
+            return;
+        }
+        let floors = [EXPONENT, BRIGHT_FLOOR.to_bits(), HALF_TOP.to_bits()];
+        let mut held: [Option<dxil::Value>; 3] = [None; 3];
+        for &bits in channels {
+            let magnitude = self.masked(bits, MAGNITUDE);
+            let infinity = self.int(EXPONENT);
+            let finite = self.compare(Predicate::ULt, magnitude, infinity);
+            for (kind, floor) in floors.into_iter().enumerate() {
+                let least = self.int(floor);
+                let past = self.compare(Predicate::UGe, magnitude, least);
+                let found = if kind == 0 {
+                    past
+                } else {
+                    self.binary(Binary::And, past, finite)
+                };
+                held[kind] = Some(match held[kind] {
+                    Some(earlier) => self.binary(Binary::Or, earlier, found),
+                    None => found,
+                });
+            }
+        }
+        for (kind, place) in [NOT_FINITE, BRIGHT, AT_TOP].into_iter().enumerate() {
+            let Some(found) = held[kind] else {
+                continue;
+            };
+            let counted = match guard {
+                Some(guard) => self.binary(Binary::And, found, guard),
+                None => found,
+            };
+            self.guarded(Some(counted), |attempt| {
+                attempt.report_event(attempt.current, place, None);
+            });
+        }
     }
 
     /// Whether dword `dword` of the source `field` of `op`, a store, is

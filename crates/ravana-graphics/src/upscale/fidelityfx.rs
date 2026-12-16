@@ -304,7 +304,7 @@ unsafe extern "C" fn create(
         unsafe { put_words(description, MAKE_RENDER, render) };
         unsafe { put_words(description, MAKE_OUTPUT, output) };
     }
-    tracing::info!(target: "d3d12", ?render, ?output, fitted, code, "the game made its upscaler; Ravana's upscales to the sizes it asked");
+    tracing::info!(target: "d3d12", ?render, ?output, fitted, code, flags = format_args!("{flags:#x}"), "the game made its upscaler; Ravana's upscales to the sizes it asked, its creation flags as the game gave them");
     if code != OK || context.is_null() {
         return code;
     }

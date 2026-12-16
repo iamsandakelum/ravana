@@ -12,7 +12,10 @@
 //!   textures of Ravana's, each component that is not finite replaced, the
 //!   colour's and the motion vectors' by 0 and the depth's by the far
 //!   plane's depth, and counts the texels it changed; DLSS reads the
-//!   copies.
+//!   copies. It counts too the colour's texels whose largest finite channel
+//!   of red, green and blue is bright, 1024 or more, and at the top of
+//!   16-bit floats, 65024 or more, values far past any lit surface's that
+//!   DLSS keeps as specks and the game's bloom spreads.
 //!
 //! The counts come back a few evaluations later, and a line a second tells
 //! the values replaced a frame. An input in a format or state the pass
@@ -33,6 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
+use ravana_programs::emit::binding::{BRIGHT_FLOOR, HALF_TOP};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -80,10 +84,13 @@ static LEFT_SAID: [AtomicBool; INPUTS] = [const { AtomicBool::new(false) }; INPU
 /// The pass's program: a thread a texel, its components among those
 /// checked, a bit each from x's, that are not finite replaced by the fill,
 /// the texel counted at its input's place; the others copied as they are.
+/// A texel whose largest finite channel of red, green and blue is at the
+/// bright floor, or at the top, its constants, is counted at
+/// [`BRIGHT_AT`] or [`TOP_AT`], a group's texels added once.
 const SOURCE: &str = include_str!("finite.hlsl");
 
-/// The pass's root signature: its five constants, the input's view and its
-/// copy's, and the counts.
+/// The pass's root signature: its seven constants, the input's view and
+/// its copy's, and the counts.
 const SIGNATURE: &str = include_str!("finite_signature.hlsl");
 
 /// The components the pass checks of an input, a bit each from x's: all
@@ -113,8 +120,19 @@ pub const MOTION: usize = 2;
 /// Slot pairs in the pass's descriptor heap, used in turn.
 const PAIRS: u32 = 96;
 
-/// The bytes of one slot of the counts' read-back.
-const SLOT_BYTES: u64 = 16;
+/// The bytes of one slot of the counts' read-back: the texels replaced in
+/// each input, then the colour's bright texels and those at the top, the
+/// rest left 0.
+const SLOT_BYTES: u64 = 32;
+
+/// The counts a slot holds that a reading takes.
+const READINGS: usize = 5;
+
+/// Where a slot holds the colour's bright texels: its fourth dword.
+const BRIGHT_AT: usize = 3;
+
+/// Where a slot holds the colour's texels at the top: its fifth dword.
+const TOP_AT: usize = 4;
 
 /// Slots of the counts' read-back, used in turn; the one read is the
 /// oldest, written that many evaluations before.
@@ -125,9 +143,9 @@ const SLOTS: u64 = 8;
 const SHADER_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// Since the last line: texels replaced by input, jitter sides, motion
-/// scale sides and exposures replaced, and inputs left as the game made
-/// them by input.
-static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// scale sides and exposures replaced, inputs left as the game made them
+/// by input, and the colour's bright texels and those at the top.
+static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// Where [`COUNTS`] counts the jitter sides replaced.
 const JITTER: usize = 3;
@@ -140,6 +158,24 @@ const EXPOSURE: usize = 5;
 
 /// Where [`COUNTS`] counts the inputs left as made, from the colour's on.
 const LEFT: usize = 6;
+
+/// Where [`COUNTS`] counts the colour's bright texels.
+const BRIGHT_TEXELS: usize = 9;
+
+/// Where [`COUNTS`] counts the colour's texels at the top of 16-bit
+/// floats.
+const TOP_TEXELS: usize = 10;
+
+/// Where [`COUNTS`] takes the count a reading holds at `place` of its
+/// slot: an input's texels replaced at the input's own place, the colour's
+/// bright texels and those at the top at theirs.
+const fn read_into(place: usize) -> usize {
+    match place {
+        BRIGHT_AT => BRIGHT_TEXELS,
+        TOP_AT => TOP_TEXELS,
+        _ => place,
+    }
+}
 
 /// Whether the pass was given up for the run.
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
@@ -366,7 +402,7 @@ struct Counts {
     /// The evaluations counted so far.
     taken: u64,
     /// The counts the last reading gave.
-    last: [u32; INPUTS],
+    last: [u32; READINGS],
 }
 
 /// Ravana's finite copies of the inputs, each with the state DLSS is told
@@ -458,7 +494,7 @@ impl Kept {
                 back,
                 mapped: mapped.expose_provenance(),
                 taken: 0,
-                last: [0; INPUTS],
+                last: [0; READINGS],
             });
         }
         self.counts
@@ -747,12 +783,15 @@ fn record_on(
         );
         let width = u32::try_from(input.size.0).unwrap_or(u32::MAX);
         let fill = if input.place == DEPTH { far } else { 0.0 };
+        let [bright, top] = floors(input.place);
         let words = [
             width,
             input.size.1,
             u32::try_from(input.place).unwrap_or(0),
             fill.to_bits(),
             components(input.place, checked),
+            bright.to_bits(),
+            top.to_bits(),
         ];
         let count = u32::try_from(words.len()).unwrap_or(0);
         unsafe { list.SetComputeRoot32BitConstants(0, count, words.as_ptr().cast(), 0) };
@@ -809,18 +848,29 @@ fn read_oldest(counts: &mut Counts) {
     }
     let slot = counts.taken % SLOTS;
     let at = counts.mapped + usize::try_from(slot * SLOT_BYTES).unwrap_or(0);
-    let read: [u32; INPUTS] = std::array::from_fn(|place| unsafe {
+    let read: [u32; READINGS] = std::array::from_fn(|place| unsafe {
         std::ptr::with_exposed_provenance::<u32>(at + place * 4).read_volatile()
     });
     for (place, added) in added(&mut counts.last, read).into_iter().enumerate() {
-        COUNTS[place].fetch_add(added, Ordering::Relaxed);
+        COUNTS[read_into(place)].fetch_add(added, Ordering::Relaxed);
     }
 }
 
-/// What the reading `read` adds to each input's count past `last`, which
-/// takes it: a count below the last, of a slot not landed yet, adds nothing
-/// and is not taken.
-fn added(last: &mut [u32; INPUTS], read: [u32; INPUTS]) -> [u64; INPUTS] {
+/// The floors at which the pass counts a texel of input `place` bright and
+/// at the top: those of the shaders' events for the colour, none for the
+/// other inputs, whose finite values never reach an infinity.
+fn floors(place: usize) -> [f32; 2] {
+    if place == COLOUR {
+        [BRIGHT_FLOOR, HALF_TOP]
+    } else {
+        [f32::INFINITY; 2]
+    }
+}
+
+/// What the reading `read` adds to each count past `last`, which takes
+/// it: a count below the last, of a slot not landed yet, adds nothing and
+/// is not taken.
+fn added(last: &mut [u32; READINGS], read: [u32; READINGS]) -> [u64; READINGS] {
     std::array::from_fn(|place| {
         let now = read[place];
         if now < last[place] {
@@ -883,14 +933,15 @@ pub fn textures(
 /// Says after the frame line, for a second of `frames` frames, the values
 /// made finite for DLSS a frame: the texels replaced in its colour, depth
 /// and motion vectors, the jitter and motion scale sides and the exposures
-/// replaced, and the inputs left as the game made them; nothing for a
-/// second without frames.
+/// replaced, and the inputs left as the game made them; and the colour's
+/// texels of 1024 or more and of 65024 or more; nothing for a second
+/// without frames.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and frames are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
-    let counts: [u64; 9] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    let counts: [u64; 11] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     if frames == 0 {
         return;
     }
@@ -906,7 +957,9 @@ fn speak(frames: u64, _long: bool) {
         colour_left = %rate(counts[LEFT + COLOUR]),
         depth_left = %rate(counts[LEFT + DEPTH]),
         motion_left = %rate(counts[LEFT + MOTION]),
-        "values made finite for DLSS a frame: texels of its colour, depth and motion vectors, jitter and motion scale sides, exposures; and inputs left as the game made them (RAVANA_DLSS_FINITE)"
+        colour_bright = %rate(counts[BRIGHT_TEXELS]),
+        colour_top = %rate(counts[TOP_TEXELS]),
+        "values made finite for DLSS a frame: texels of its colour, depth and motion vectors, jitter and motion scale sides, exposures; inputs left as the game made them; and the colour's texels of 1024 or more and of 65024 or more, the top of 16-bit floats, in red, green or blue (RAVANA_DLSS_FINITE)"
     );
 }
 

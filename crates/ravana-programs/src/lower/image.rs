@@ -200,7 +200,10 @@ impl Attempt<'_> {
     /// dword ([`Attempt::float_made`]), and a half of a 16-bit store's
     /// float halves, is stored as 0 where it is a NaN or an infinity and
     /// the switches scrub them; one integer work made, which may hold an
-    /// integer's bits for an integer view, is stored as it is.
+    /// integer's bits for an integer view, is stored as it is. Where the
+    /// program reports its events, the lanes whose float channels hold a
+    /// NaN or an infinity, a bright value or one at the top of 16-bit
+    /// floats are counted ([`Attempt::note_floats`]).
     ///
     /// # Errors
     ///
@@ -219,6 +222,7 @@ impl Attempt<'_> {
         let coordinates = self.coordinates(op, memory, shape)?;
         let data = memory.data.ok_or(name)?;
         let mut values = Vec::with_capacity(4);
+        let mut floats = Vec::with_capacity(4);
         for channel in 0..4 {
             let value = if memory.flags.d16 {
                 let dword = self.dword(op, data, channel / 2)?;
@@ -229,21 +233,32 @@ impl Attempt<'_> {
                     self.masked(dword, 0xFFFF)
                 };
                 let widened = self.widened(half);
-                if self.switches.nan_scrub && self.half_floats_made(op, data, channel / 2) {
+                let made = (self.switches.nan_scrub || self.reports_events())
+                    && self.half_floats_made(op, data, channel / 2);
+                if made {
                     let bits = self.bits_of(widened);
-                    let bits = self.scrubbed(bits);
-                    self.float_of(bits)
+                    floats.push(bits);
+                    if self.switches.nan_scrub {
+                        let bits = self.scrubbed(bits);
+                        self.float_of(bits)
+                    } else {
+                        widened
+                    }
                 } else {
                     widened
                 }
             } else {
                 let bits = self.dword(op, data, channel)?;
-                let bits = self.stored_dword(op, data, channel, bits);
-                self.float_of(bits)
+                let (stored, made) = self.stored_dword(op, data, channel, bits);
+                if made {
+                    floats.push(bits);
+                }
+                self.float_of(stored)
             };
             values.push(value);
         }
         let guard = self.guard()?;
+        self.note_floats(&floats, guard);
         self.guarded(guard, |attempt| {
             attempt.texture_store(handle, coordinates, &values);
         });

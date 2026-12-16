@@ -417,7 +417,9 @@ impl<'a> Attempt<'a> {
     /// by its sign for a signed format. A stored channel the program's
     /// float work made, a float value's bits or a float-made dword, or a
     /// half of float halves going to a float format, is stored as 0 where
-    /// it is a NaN or an infinity and the switches scrub them. At the
+    /// it is a NaN or an infinity and the switches scrub them, and counted
+    /// with bright values and those at the top of 16-bit floats where the
+    /// program reports its events ([`Attempt::note_floats`]). At the
     /// program's view of one unsigned 32-bit channel, as
     /// [`Attempt::word_view_at`] finds it, 32-bit channels go as integers,
     /// bit for bit.
@@ -469,22 +471,31 @@ impl<'a> Attempt<'a> {
         let integer = format.map(|word| self.format_kind(word));
         if access.store {
             let mut channels = Vec::with_capacity(4);
+            let mut floats = Vec::with_capacity(4);
             for place in 0..4 {
                 let value = if word {
                     self.dword(op, data, place)?
                 } else if access.d16 {
                     let dword = self.dword(op, data, place / 2)?;
-                    let scrub =
-                        self.switches.nan_scrub && self.half_floats_made(op, data, place / 2);
-                    self.stored_half(dword, (place & 1 == 1, scrub), integer)
+                    let high = place & 1 == 1;
+                    let made = (self.switches.nan_scrub || self.reports_events())
+                        && self.half_floats_made(op, data, place / 2);
+                    if made && self.reports_events() {
+                        floats.push(self.half_bits(dword, high));
+                    }
+                    self.stored_half(dword, (high, made && self.switches.nan_scrub), integer)
                 } else {
                     let bits = self.dword(op, data, place)?;
-                    let bits = self.stored_dword(op, data, place, bits);
-                    self.float_of(bits)
+                    let (stored, made) = self.stored_dword(op, data, place, bits);
+                    if made {
+                        floats.push(bits);
+                    }
+                    self.float_of(stored)
                 };
                 channels.push(value);
             }
             let guard = self.guard()?;
+            self.note_floats(&floats, guard);
             self.guarded(guard, |attempt| {
                 attempt.store_typed(resource.handle, index, &channels, channel);
             });
@@ -559,6 +570,19 @@ impl<'a> Attempt<'a> {
             let set = self.masked(word, bit);
             self.compare(Predicate::Ne, set, zero)
         })
+    }
+
+    /// The bits of the float the high half of `dword` holds where `high`,
+    /// else its low half, widened exactly.
+    fn half_bits(&mut self, dword: dxil::Value, high: bool) -> dxil::Value {
+        let half = if high {
+            let sixteen = self.int(16);
+            self.binary(Binary::LShr, dword, sixteen)
+        } else {
+            self.masked(dword, HALF_BITS)
+        };
+        let widened = self.widened(half);
+        self.bits_of(widened)
     }
 
     /// The channel a 16-bit typed store gives from the high half of

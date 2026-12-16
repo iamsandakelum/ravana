@@ -266,7 +266,10 @@ impl Attempt<'_> {
     /// element covering its channel of the render target's row, a channel
     /// no element covers dropped; where its channels hold `halves`, 16-bit
     /// floats, each widened exactly to the float it holds; a float element's
-    /// NaN or infinity stored as 0 where the switches scrub them.
+    /// NaN or infinity stored as 0 where the switches scrub them. Where the
+    /// program reports its events, the lanes whose float elements hold a
+    /// NaN or an infinity, a bright value or one at the top of 16-bit
+    /// floats are counted ([`Attempt::note_floats`]).
     ///
     /// # Errors
     ///
@@ -279,6 +282,7 @@ impl Attempt<'_> {
         halves: bool,
     ) -> Result<(), &'static str> {
         let row = self.target_row(index).ok_or(NO_OUTPUT)?;
+        let mut floats = Vec::with_capacity(4);
         for (channel, value) in (0..).zip(channels) {
             let (Some(value), Some((id, offset, column))) =
                 (value, covering(&self.out.outputs, row, channel))
@@ -298,12 +302,20 @@ impl Attempt<'_> {
                 .outputs
                 .get(id)
                 .is_some_and(|element| element.component == Component::F32);
+            if float {
+                floats.push(bits);
+            }
             let bits = if float && self.switches.nan_scrub {
                 self.scrubbed(bits)
             } else {
                 bits
             };
             self.store_output(id, offset, column, bits);
+        }
+        if self.reports_events()
+            && let Ok(guard) = self.guard()
+        {
+            self.note_floats(&floats, guard);
         }
         Ok(())
     }

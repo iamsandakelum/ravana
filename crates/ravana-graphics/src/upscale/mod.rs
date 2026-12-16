@@ -348,8 +348,9 @@ pub fn shut_down() {
 /// Tells, over `frames` frames, the upscalings DLSS recorded, those of them
 /// with the scene jittered, with the card over its budget and sharpened by
 /// NIS, those it failed to record and scaled plainly, and those left to the
-/// game's own, with the second's resets, the jitter's least and most and the
-/// dispatches' frame times' least and most; with FSR, the upscalings AMD's recorded, failed, scaled
+/// game's own, with the second's resets, the jitter's least and most, the
+/// dispatches' frame times' least and most and the exposures the game drew
+/// the colour at, least and most; with FSR, the upscalings AMD's recorded, failed, scaled
 /// plainly and left, and the errors AMD's runtime said; with either, the
 /// upscalings whose history the Series X console's field-of-view rule
 /// started again; then the presents of the frame generation that runs;
@@ -397,6 +398,7 @@ pub fn line(frames: u64) {
             fov_resets,
             jitter = %spread.jitter_words(),
             frame_ms = %spread.frame_ms_words(),
+            pre_exposure = %spread.pre_exposure_words(),
             "DLSS upscalings per frame"
         );
     }

@@ -36,7 +36,8 @@
 //! each form, and a run whose halves of a console wave gave up a meeting
 //! tells how many. With `--base`, its settings, `name=value` with a comma
 //! between, make today's form, and the switched form where the switch
-//! settings do not name them. With `--seeds`, each program runs on that
+//! settings do not name them; `RAVANA_HOST_FLOAT` among either sets an
+//! NVIDIA card's float forms for the form it makes. With `--seeds`, each program runs on that
 //! many sets of random inputs in place of the made-up ones, the same
 //! places and kinds of views holding 0, 1.0, floats from -8 to 8, whole
 //! numbers below 64, bytes, every bit set or any bits, and its root
@@ -64,7 +65,7 @@ use ravana_programs::dxil::container::Kind;
 use ravana_programs::emit::binding::{
     CUT_OFF, DIRECTORY_SLOT, EVENT_BYTES, FAULTS_SLOT, GIVEN_UP, HostWord, WordKind,
 };
-use ravana_programs::emit::switches::{ladder_switches, lower_switches};
+use ravana_programs::emit::switches::{host_float, ladder_switches, lower_switches};
 use ravana_programs::emit::translate::{HostProgram, Options, translate};
 use ravana_programs::lower::options::HostFacts;
 use ravana_programs::lower::reads::{Reads, collected};
@@ -438,14 +439,20 @@ fn number(text: &str) -> Result<u32> {
 /// What the translation is told for the check: this machine's card, its
 /// view indices past the made-up heap sent to its view of nothing, its
 /// events reported where `cut_offs`, and the switches `read` gives by
-/// name.
+/// name, `RAVANA_HOST_FLOAT` among them setting an NVIDIA card's float
+/// forms as a game run's switch does.
 fn options(read: impl Fn(&str) -> Option<String> + Copy, cut_offs: bool) -> Options {
     let card = card_options();
+    let float_forms = match read("RAVANA_HOST_FLOAT") {
+        Some(text) if card.host.nvidia => host_float(Some(&text)),
+        _ => card.host.float_forms,
+    };
     Options {
         host: HostFacts {
             null_slot: NULL_SLOT,
             raw_twins: 0,
             events: cut_offs,
+            float_forms,
             ..card.host
         },
         switches: lower_switches(read),

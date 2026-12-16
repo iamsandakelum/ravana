@@ -1,11 +1,12 @@
 //! The events a program reports where the host takes them,
 //! [`super::options::HostFacts::events`]: each lane cut off at a loop's
 //! limit, each meeting of a console wave's halves that one host wave gave
-//! up waiting for the other, and each stepped walk capped. Each adds 1 at
-//! the program's place in the raw view at
-//! [`crate::emit::binding::events_slot`] of the null slot and leaves the
-//! program's key beside it, without a branch: a lane not to report writes
-//! past the view's end, which drops it.
+//! up waiting for the other, each stepped walk capped, and each lane whose
+//! float store or colour export held a NaN or an infinity, a bright value
+//! or one at the top of 16-bit floats. Each adds 1 at the program's place
+//! in the raw view at [`crate::emit::binding::events_slot`] of the null
+//! slot and leaves the program's key beside it, without a branch: a lane
+//! not to report writes past the view's end, which drops it.
 
 use super::attempt::Attempt;
 use crate::dxil::op::properties;
