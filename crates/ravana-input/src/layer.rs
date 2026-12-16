@@ -290,7 +290,34 @@ pub fn actions(layer: Layer, layout: Layout, view: ViewButton) -> Vec<Action> {
     if layer == Layer::Unknown {
         actions.push(action("back", Target::Press(Control::B, Side::Both)));
     }
+    actions.extend(carried(layer, layout, view, &actions));
     actions
+}
+
+/// The presses of the layer `layer` inherits from, under `layout` and
+/// `view`, on buttons none of its own `actions` uses: a base layer whose
+/// situation's layout leaves a button out keeps the keys pressing it
+/// beneath, as the water keeps the interact button its prompts show, so
+/// every button has a key in every situation of play.
+fn carried(layer: Layer, layout: Layout, view: ViewButton, own: &[Action]) -> Vec<Action> {
+    let Some((parent, _)) = layer.parent().filter(|_| layer.kind() == Kind::Base) else {
+        return Vec::new();
+    };
+    let used: Vec<Control> = own
+        .iter()
+        .filter_map(|known| known.target.control())
+        .collect();
+    actions(parent, layout, view)
+        .into_iter()
+        .filter(|known| matches!(known.target, Target::Press(..)))
+        .filter(|known| {
+            known
+                .target
+                .control()
+                .is_some_and(|control| !used.contains(&control))
+        })
+        .filter(|known| own.iter().all(|mine| mine.name != known.name))
+        .collect()
 }
 
 /// An action.

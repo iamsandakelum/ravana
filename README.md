@@ -148,7 +148,7 @@ The doctor checks Windows, the CPU, memory, the page file, power, the sound devi
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.8.0-beta2 · doctor                          1.0.2.1 · Xbox Series X │
+│ RAVANA 0.8.0-beta3 · doctor                          1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ windows     Windows 11 Pro 26H2 · build 26300.10075                        │
 │ » processor   Intel(R) Core(TM) i9-14900HX · 16 performance and 16           │
@@ -216,7 +216,7 @@ ravana get bcpack "D:\Files\bcpack-tables.bin"
 ```text
 > ravana get bcpack D:\Files\bcpack-tables.bin
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.8.0-beta2 · get bcpack                        BCPack decoder tables │
+│ RAVANA 0.8.0-beta3 · get bcpack                        BCPack decoder tables │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      D:\Files\bcpack-tables.bin                                         │
 │ into      %LOCALAPPDATA%\Ravana\data                                         │
@@ -300,7 +300,7 @@ The launch screen shows your PC and game, and lists Ravana's settings with the v
 
 ```text
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.8.0-beta2 · ready to play                                  1.0.2.1 · Xbox Series X │
+│ RAVANA 0.8.0-beta3 · ready to play                                  1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Ravana keeps the console's picture and gets its frame rate from efficient work.             │
@@ -366,7 +366,7 @@ One row of workers follows the step at hand: the workers busy, the count done, t
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.8.0-beta2 · warming pipelines               1.0.2.1 · Xbox Series X │
+│ RAVANA 0.8.0-beta3 · warming pipelines               1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -386,7 +386,7 @@ The window then shows the run panel:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.8.0-beta2 · start screen                    1.0.2.1 · Xbox Series X │
+│ RAVANA 0.8.0-beta3 · start screen                    1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 │ display   2560x1600 @ 240 Hz · ASUS ROG Strix G16 display · 1440p output     │
@@ -580,6 +580,7 @@ handbrake = ["Space"]
 - Each action takes up to four keys. Prompts show the first, and `[]` unbinds the action.
 - The situations are `on_foot`, `aiming`, `passenger`, `driving`, `bicycle`, `aircraft`, `swimming`, `parachute`, `melee`, `unknown`, `wheel`, `phone`, `dialog`, `menu`, `map`, `text_entry` and `overlay`. `unknown` applies when Ravana cannot read the game's state. `dialog` applies over the situation beneath on the game's pop-up screens and further pauses, where <kbd>Enter</kbd> or a left click accepts and <kbd>Backspace</kbd>, <kbd>Esc</kbd> or a right click goes back; every other key does what it does beneath.
 - `aiming`, `passenger`, `swimming`, `parachute`, `melee` and `unknown` inherit changes to `on_foot`. `driving` inherits the `on_foot` actions it shares. `bicycle` and `aircraft` inherit from `driving`, and `map` from `menu`.
+- A situation keeps the keys of every button its own layout leaves out, from the situation it inherits from. In the water, <kbd>F</kbd> still takes what the game offers on its interact button.
 - `swimming` applies while the game reads its dive, as in the water: <kbd>Ctrl</kbd> or <kbd>Q</kbd> dives, <kbd>Space</kbd> surfaces and <kbd>Shift</kbd> swims fast. `parachute` applies while the game reads its parachute's controls: <kbd>Space</kbd> or <kbd>Shift</kbd> opens it. `melee` applies with `RAVANA_FIGHT_KEYS=1` in a fight the game holds that reads its melee attacks and not its attack, as a scripted fight does: a left click or <kbd>R</kbd> attacks, <kbd>Space</kbd> dodges, a right click locks on and <kbd>F</kbd> grapples. By default the keys stay as on foot there, and a left click still attacks. The phone's keys apply while its screen shows: <kbd>Backspace</kbd> goes back, <kbd>Delete</kbd> takes the extra option, and the arrows or the wheel move through its lists. Every other key does what it does beneath, so the keys prompts show keep working with the phone up, in its camera too.
 - Key names follow a US layout, such as `LShift`, `RCtrl`, `Num0`, `PageDown`, `Mouse4` and `WheelUp`. <kbd>F1</kbd> to <kbd>F5</kbd>, <kbd>F7</kbd>, <kbd>F9</kbd>, the Windows keys and <kbd>Print Screen</kbd> are reserved for Ravana.
 - Ravana reports errors with their line and column before the game starts: a key your file uses twice in one situation, a reserved key, a long press on a wheel notch, or <kbd>Enter</kbd> or <kbd>Esc</kbd> reassigned in menus. A file with an error is not applied.

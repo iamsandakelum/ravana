@@ -10,8 +10,9 @@
 //! a write of its own list is: it reads what the card wrote there before
 //! it, in its list, an earlier list of its submission or an earlier
 //! submission. The fill goes to the card at the bind, so no step of the
-//! submission takes it again: where a write of its own list meets the
-//! bytes, the copy after that write serves it first.
+//! submission takes it again and [`super::behind`] finds none to copy in
+//! front of its list; where a write of its own list meets the bytes, the
+//! copy after that write serves it first.
 //!
 //! A line every ten seconds tells, a frame, the fills so copied and the
 //! programs reading them the most.
@@ -21,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
+
+use super::{LONGER_LINES, most_read, per_frame};
 
 /// Whether a fill whose bytes a buffer taken as the card's holds is copied
 /// by the card at its bind out of the take's copy:
@@ -33,12 +36,6 @@ thread_local! {
     /// says.
     static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
-
-/// The programs the line names at most.
-const NAMED: usize = 6;
-
-/// The meter's longer lines between two of this line's.
-const LONGER_LINES: u64 = 2;
 
 /// Since the line, the fills over takes copied on the card.
 static COPIED: AtomicU64 = AtomicU64::new(0);
@@ -85,28 +82,6 @@ pub fn copied(reader: u64) {
         .or_default() += 1;
 }
 
-/// `count` a frame of `frames` frames.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "counts and frames stay far below 2^52"
-)]
-fn per_frame(count: u64, frames: u64) -> f64 {
-    count as f64 / frames.max(1) as f64
-}
-
-/// The programs of `held`, by short hash, with their fills, the most first,
-/// at most [`NAMED`], each as its hash and its fills, a comma between.
-fn named(held: BTreeMap<u64, u64>) -> String {
-    let mut readers: Vec<(u64, u64)> = held.into_iter().collect();
-    readers.sort_by_key(|&(reader, fills)| (std::cmp::Reverse(fills), reader));
-    readers
-        .iter()
-        .take(NAMED)
-        .map(|&(reader, fills)| format!("{reader:016x}:{fills}"))
-        .collect::<Vec<String>>()
-        .join(",")
-}
-
 /// Tells every second longer line of the meter, a frame of `frames` frames
 /// since it last spoke, the fills over takes copied on the card and the
 /// programs reading them the most, each with its fills.
@@ -118,27 +93,5 @@ fn speak(frames: u64, long: bool) {
     }
     FRAMES.store(0, Ordering::Relaxed);
     let copied = COPIED.swap(0, Ordering::Relaxed);
-    let readers = named(std::mem::take(
-        &mut *READERS.lock().unwrap_or_else(PoisonError::into_inner),
-    ));
-    tracing::info!(target: "host", over_takes = format_args!("{:.2}", per_frame(copied, frames)), take_readers = readers.as_str(), "constant fills a frame over buffers taken as the card's, copied by the card at their bind out of the take's copy, with the programs reading them the most (RAVANA_FILLS_OVER_TAKES)");
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use super::named;
-
-    /// The line names the programs with the most fills first, a hash
-    /// breaking ties, at most six.
-    #[test]
-    fn names_the_programs_reading_the_most() {
-        let held: BTreeMap<u64, u64> = (1..=8).map(|reader| (reader, reader % 3)).collect();
-        assert_eq!(
-            named(held),
-            "0000000000000002:2,0000000000000005:2,0000000000000008:2,0000000000000001:1,\
-             0000000000000004:1,0000000000000007:1"
-        );
-    }
+    tracing::info!(target: "host", over_takes = format_args!("{:.2}", per_frame(copied, frames)), take_readers = most_read(&READERS), "constant fills a frame over buffers taken as the card's, copied by the card at their bind out of the take's copy, with the programs reading them the most (RAVANA_FILLS_OVER_TAKES)");
 }

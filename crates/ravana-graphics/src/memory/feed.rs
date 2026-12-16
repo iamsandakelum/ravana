@@ -233,6 +233,13 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The heap's copy once made, held for the run.
 static FED: OnceLock<Arc<Copy>> = OnceLock::new();
 
+/// Title address ranges `[from, to)`, sorted and apart, shared.
+pub type Ranges = Arc<Vec<(u64, u64)>>;
+
+/// The ranges only the card writes as the last flip told them, by title
+/// address, for readers off the feed's lock; none while there are none.
+static CARDS: Mutex<Option<Ranges>> = Mutex::new(None);
+
 /// Whether copies wait for a submission.
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -547,6 +554,18 @@ pub fn copy_holding(at: u64, length: u64) -> Option<&'static Arc<Copy>> {
         return None;
     }
     FED.get()
+}
+
+/// The heap's copy, once made.
+pub fn heap_copy() -> Option<&'static Arc<Copy>> {
+    FED.get()
+}
+
+/// The ranges `[from, to)` of the heap only the card writes, by title
+/// address, sorted and apart, as the last flip told them; none while there
+/// are none.
+pub fn card_owned() -> Option<Ranges> {
+    CARDS.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// The heap's copy for the title buffer `[start, start + length)`, made
@@ -967,7 +986,9 @@ pub fn layer_wrote(at: usize, length: usize) {
 }
 
 /// The title address ranges `[from, to)` only the card writes are now
-/// `ranges`: what an announcement holds there is refused.
+/// `ranges`: what an announcement holds there is refused, and fills of
+/// their bytes are copied out of the card's buffer, as title memory never
+/// holds what the card wrote there.
 pub fn cards_own(ranges: &[(usize, usize)]) {
     let mut own: Vec<(usize, usize)> = ranges
         .iter()
@@ -983,6 +1004,17 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
         }
     }
     seen::cards_own(&joined);
+    let told: Vec<(u64, u64)> = joined
+        .iter()
+        .map(|&(from, to)| {
+            (
+                u64::try_from(from).unwrap_or(u64::MAX),
+                u64::try_from(to).unwrap_or(u64::MAX),
+            )
+        })
+        .collect();
+    *CARDS.lock().unwrap_or_else(PoisonError::into_inner) =
+        (!told.is_empty()).then(|| Arc::new(told));
     feed().cards_own = joined;
 }
 

@@ -14,13 +14,16 @@
 //! processor's fills hit its cache, or in the upload heap with
 //! `RAVANA_SCRATCH_WB=0` or where write-back memory is refused. The list
 //! remembers what it filled from title memory, so the same bytes are
-//! filled once until it next writes title memory.
+//! filled once until it next writes title memory. A piece in write-back
+//! memory may also take a copy the card makes in front of the list, over
+//! what the processor filled (`crate::list::fills_after::behind`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
+use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD};
 use windows::core::Interface;
 
 use crate::host::Host;
@@ -278,6 +281,27 @@ impl Scratch {
             .chain(&self.own)
             .find(|chunk| chunk.gpu <= piece.gpu && piece.gpu < chunk.gpu + chunk.size)?;
         Some((piece, holder.clone(), piece.gpu - holder.gpu))
+    }
+
+    /// The buffer the piece at processor address `cpu` lies in, with the
+    /// piece's offset there, where the card may write it: none for a piece
+    /// in the upload heap, which the card only reads, or one this scratch
+    /// does not hold.
+    pub fn holder(&self, cpu: usize) -> Option<(Buffer, u64)> {
+        let holder = self.chunks.iter().chain(&self.own).find(|chunk| {
+            chunk.cpu != 0
+                && cpu >= chunk.cpu
+                && u64::try_from(cpu - chunk.cpu).is_ok_and(|offset| offset < chunk.size)
+        })?;
+        let mut properties = D3D12_HEAP_PROPERTIES::default();
+        let writable = unsafe {
+            holder
+                .resource
+                .GetHeapProperties(Some(&raw mut properties), None)
+        }
+        .is_ok_and(|()| properties.Type != D3D12_HEAP_TYPE_UPLOAD);
+        let offset = u64::try_from(cpu - holder.cpu).ok()?;
+        writable.then(|| (holder.clone(), offset))
     }
 
     /// The card address of the piece `bytes` of title memory at `from`

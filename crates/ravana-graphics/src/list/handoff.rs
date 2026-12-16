@@ -22,6 +22,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12Resource};
 
 use super::beside::Reach;
+use super::fills_after::behind::InFront;
 use super::flights::{Reached, Why};
 use super::host::{HostList, Noted, Step};
 use super::object::List;
@@ -965,9 +966,14 @@ impl Run {
     /// Runs the lists as [`Run::run`] says, the turn of submissions held,
     /// with the round `early` asked as the submission came, each part of
     /// its preparing counted, a part of submissions prepared together
-    /// beginning at each place of `order` in `parts`.
+    /// beginning at each place of `order` in `parts`. Before anything asks
+    /// what its lists bring up, the fills the card copies in front of their
+    /// lists are planned and recorded,
+    /// [`super::fills_after::behind::take`], and the steps on the card
+    /// leave those fills.
     fn run_in_turn(mut self, host: &Host, early: Option<Ticket>, parts: &[usize]) {
         let started = Instant::now();
+        let mut behind = costs::timed(Part::Clearing, || self.fills_in_front(host));
         let flying = super::flights::on();
         let apart = flying && super::send::begin(host);
         let (begun, ahead) = self.begin_question(flying);
@@ -1011,7 +1017,7 @@ impl Run {
             mut lists,
             mut cuts,
             firsts,
-        } = costs::timed(Part::LeadIns, || self.lead_ins(host, parts));
+        } = costs::timed(Part::LeadIns, || self.lead_ins(host, parts, &mut behind));
         costs::timed_outer(Part::Ahead, || {
             if let Some(overlay) = self.overlay_takes(host) {
                 leads.push(overlay);
@@ -1066,6 +1072,13 @@ impl Run {
         }
         costs::add(Cost::Card, running.elapsed(), 0);
         landing.land(host);
+    }
+
+    /// The lists on `host` copying its lists' fills on the card in front of
+    /// them, behind what wrote their bytes where title memory does not see
+    /// it, [`super::fills_after::behind::take`].
+    fn fills_in_front(&mut self, host: &Host) -> InFront {
+        super::fills_after::behind::take(host, &mut self.sides, &self.order)
     }
 
     /// What goes ahead of its lists on `host` before their lead-ins: the
@@ -1278,16 +1291,18 @@ impl Run {
     /// lead-in too where it would only move copies, [`Needs::moves_only`],
     /// and makes no transition of the title's own,
     /// [`HostList::leads_title_moves`]: nothing is named, moved or settled
-    /// for it.
-    fn lead_ins(&self, host: &Host, parts: &[usize]) -> LeadIns {
+    /// for it. The list copying a list's fills in front of it, of
+    /// `behind`, goes right in front of it, behind its lead-in, and is
+    /// kept with the lead-ins until the submission has landed.
+    fn lead_ins(&self, host: &Host, parts: &[usize], behind: &mut InFront) -> LeadIns {
         let mut made = LeadIns::default();
-        let placed: Vec<(usize, &HostList)> = self
+        let placed: Vec<(usize, usize, &HostList)> = self
             .order
             .iter()
             .enumerate()
-            .filter_map(|(position, &index)| Some((position, &self.sides.get(index)?.host)))
+            .filter_map(|(position, &index)| Some((position, index, &self.sides.get(index)?.host)))
             .collect();
-        let running: Vec<&HostList> = placed.iter().map(|&(_, side)| side).collect();
+        let running: Vec<&HostList> = placed.iter().map(|&(_, _, side)| side).collect();
         let staging = Instant::now();
         let staged = stage_once(host, copies::carried(), &running);
         let recording = Instant::now();
@@ -1299,7 +1314,7 @@ impl Run {
         let mut shared = Shared::at(0);
         let (mut leads, mut joined, mut began, mut state_only) = (0, 0, 0, 0);
         let mut unled = 0;
-        for (&(position, side), staged) in placed.iter().zip(staged) {
+        for (&(position, index, side), staged) in placed.iter().zip(staged) {
             if parts.contains(&position) {
                 if !whole {
                     let ended = std::mem::replace(&mut shared, Shared::at(0));
@@ -1349,6 +1364,10 @@ impl Run {
             if leaving && !side.card_work() {
                 state_only += 1;
                 continue;
+            }
+            if let Some(fills) = behind.front_of(index) {
+                made.lists.push(fills.command_list());
+                made.leads.push(fills);
             }
             made.lists.push(side.command_list());
         }
