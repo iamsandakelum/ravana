@@ -430,6 +430,7 @@ fn look_and_tell() {
     tracing::info!(target: "host", private_mib = mib(process.private), pc_in_use_mib = mib(in_use), card_charge_mib = mib(card), working_set_mib = mib(process.working_set), title_private_mib = mib(walked.title_private), title_mapped_mib = mib(walked.title_mapped), other_private_mib = mib(walked.other_private), other_mapped_mib = mib(walked.other_mapped), image_mib = mib(walked.image), ravana_heap_mib = mib(heap), ravana_heap_committed_mib = mib(walked.heap), mimalloc_committed_mib = mib(committed), ravana_pc_d3d12_mib = mib(pc), arena_mib = mib(arena), lists_pooled = pooled, lists_trimmed = trimmed, shader_containers = shaders.containers, shader_containers_mib = mib(shaders.container_bytes), translations = shaders.translations, translations_mib = mib(shaders.translation_bytes), containers_let_go = let_go, containers_read_back = read_back, other_private_less_heap_mib = mib(rest), largest = %told(&walked.largest), mapped = %mapped, resident_mib = %told_resident(resident.as_ref(), look), resident_looked = looked, resident_ms, process_heaps_mib = %process_heaps_mib, process_heaps_allocated_mib = %process_heaps_allocated_mib, process_heaps_us, pc_commit_mib = mib(commit), pc_commit_limit_mib = mib(commit_limit), page_sections_committed_mib = mib(sections), "the process's private memory: who holds it");
     crate::pools::tell();
     crate::join_wake::tell();
+    crate::frame_watch::tell();
 }
 
 /// Starts the thread that tells the line every ten seconds, and the one

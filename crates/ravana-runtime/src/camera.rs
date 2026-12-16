@@ -191,7 +191,8 @@ extern "system" fn recentre(swing: u64, reset: u64, r8: u64, r9: u64) -> u64 {
 
 /// In place of the game's look input: the fill as it was, then the
 /// mouse's turn for the frame added to the block it filled, unless the
-/// game holds that camera's look still.
+/// game holds that camera's look still, and the camera's turn limit told
+/// whether the mouse turned it.
 extern "system" fn fill(block: u64, first: u64, r8: u64, r9: u64) -> u64 {
     let at = ORIGINAL.load(Ordering::Acquire);
     let original = unsafe { std::mem::transmute::<usize, Fill>(at) };
@@ -201,6 +202,7 @@ extern "system" fn fill(block: u64, first: u64, r8: u64, r9: u64) -> u64 {
     {
         let frame = word(FRAME_COUNT_AT.load(Ordering::Relaxed));
         let turn = camera::take(block, frame, held_still(block));
+        crate::turn_limit::looked(frame, turn.turns());
         let clock = word(CLOCK_AT.load(Ordering::Relaxed));
         if let Some((heading, pitch)) = apply(block, turn, clock) {
             camera::turned(heading, pitch);

@@ -215,9 +215,9 @@ unsafe fn code_at(address: u64) -> [u8; 16] {
     code
 }
 
-/// Answers a fault of a console instruction by doing its work, and the
+/// Answers a fault of a console instruction by doing its work, the
 /// breakpoint of an instruction being rewritten by going on to its
-/// trampoline.
+/// trampoline, and the game's frame watch breakpoint by passing over it.
 ///
 /// # Safety
 ///
@@ -233,7 +233,12 @@ unsafe extern "system" fn handler(pointers: *mut EXCEPTION_POINTERS) -> i32 {
     let record = unsafe { &*pointers.ExceptionRecord };
     let context = unsafe { &mut *pointers.ContextRecord };
     match record.ExceptionCode.0.cast_unsigned() {
-        BREAKPOINT => rewrite::breakpoint(context, record.ExceptionAddress.addr() as u64),
+        BREAKPOINT => match rewrite::breakpoint(context, record.ExceptionAddress.addr() as u64) {
+            CONTINUE_SEARCH => {
+                crate::frame_watch::pass(context, record.ExceptionAddress.addr() as u64)
+            }
+            answer => answer,
+        },
         ILLEGAL_INSTRUCTION => unsafe { console_instruction(context) },
         _ => CONTINUE_SEARCH,
     }
