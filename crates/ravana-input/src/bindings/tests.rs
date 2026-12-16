@@ -987,3 +987,66 @@ fn the_look_stick_and_aim_trigger_follow_the_layout_in_effect() {
         (Stick::Right, Control::LeftTrigger)
     );
 }
+
+/// Every pad button has a key in every situation of play, under every
+/// layout the game offers: where a situation's own layout leaves a button
+/// out, as the water's leaves out the interact button its prompts still
+/// show, the key pressing it beneath presses it there too. Two buttons the
+/// game's layouts leave unused have none, as the keys that would reach
+/// them do the situation's own work: A in an aircraft, whose Space fires,
+/// and X under a parachute in the standard layout, whose Space opens it.
+#[test]
+fn every_button_has_a_key_in_every_situation() {
+    let unused = |layout: Layout, layer: Layer, button: Control| {
+        matches!(
+            (layout, layer, button),
+            (_, Layer::Aircraft, Control::A) | (Layout::Standard, Layer::Parachute, Control::X)
+        )
+    };
+    let buttons = [
+        Control::A,
+        Control::B,
+        Control::X,
+        Control::Y,
+        Control::LeftShoulder,
+        Control::RightShoulder,
+        Control::LeftTrigger,
+        Control::RightTrigger,
+        Control::LeftStickPress,
+        Control::RightStickPress,
+        Control::Up,
+        Control::Down,
+        Control::Left,
+        Control::Right,
+    ];
+    let layers = [
+        Layer::OnFoot,
+        Layer::Aiming,
+        Layer::Passenger,
+        Layer::Melee,
+        Layer::Swimming,
+        Layer::Parachute,
+        Layer::Driving,
+        Layer::Bicycle,
+        Layer::Aircraft,
+    ];
+    let mut gaps = String::new();
+    for layout in Layout::ALL {
+        let (mut controls, problems) = parse("");
+        assert_eq!(problems, Vec::new());
+        controls.settings.layout = layout;
+        controls.settings.vehicle_layout = layout;
+        let table = Table::build(&controls).unwrap();
+        for layer in layers {
+            for button in buttons {
+                let pressed = (0..crate::key::KEYS)
+                    .filter_map(Key::from_index)
+                    .any(|key| table.output(layer, key).and_then(Output::control) == Some(button));
+                if !pressed && !unused(layout, layer, button) {
+                    let _ = write!(gaps, "{layout:?} {layer:?} {button:?}; ");
+                }
+            }
+        }
+    }
+    assert!(gaps.is_empty(), "buttons with no key: {gaps}");
+}
