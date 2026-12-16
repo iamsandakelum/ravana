@@ -722,8 +722,9 @@ fn told(job: &Job) -> u64 {
     told
 }
 
-/// The key of the bottom level `job` builds: [`VERSION`], its host build
-/// flags, and for each geometry its description, its transform's bytes
+/// The key of the bottom level `job` builds: [`VERSION`], the host's
+/// flags it is built with, the least memory among them where bottom levels
+/// take it, and for each geometry its description, its transform's bytes
 /// and the bytes of title memory its indices and positions lie in, as its
 /// build reads them; none for another job, a format the host does not
 /// build from, inputs past [`MOST`] or memory that does not read.
@@ -733,7 +734,7 @@ pub(super) fn key_of(job: &Job) -> Option<Key> {
     };
     let mut hasher = blake3::Hasher::new();
     hasher.update(&VERSION.to_le_bytes());
-    hasher.update(&crate::rays::host_flags(job.flags).to_le_bytes());
+    hasher.update(&crate::rays::built_flags(job.flags, false).to_le_bytes());
     let mut read = 0_u64;
     let mut piece = Vec::new();
     for triangles in geometries {

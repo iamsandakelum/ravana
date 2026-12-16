@@ -1,6 +1,7 @@
 //! The inputs of the bottom levels the frame's budget holds back, kept as
 //! they were at their call (`budget`), unless
-//! `RAVANA_RT_HELD_SNAPSHOTS=0`. Recorded frames later, a held build would
+//! `RAVANA_RT_HELD_SNAPSHOTS=0`; with `RAVANA_RT_AT_CALL` on no build is
+//! held, and nothing here is used. Recorded frames later, a held build would
 //! read the title's vertices and indices as they stand then, which the
 //! title may have written again or given back; so at the call the build is
 //! made ready, and each byte range of title memory's copies its passes and

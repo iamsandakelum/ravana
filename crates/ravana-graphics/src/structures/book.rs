@@ -9,7 +9,10 @@
 //! what it did. The tables of the bottom levels standing that a list's top
 //! levels read are filled as it is sent (`instances`), each from the book
 //! with the list's own changes made before that top level, so a top level
-//! names no bottom level the card has not built yet in its order. Lists
+//! names no bottom level the card has not built yet in its order. Each
+//! list counts the bottom levels it put until it is sent or let go, so a
+//! table made with `RAVANA_RT_AT_CALL` on, every build of a call going at
+//! once, takes room for those other lists may send before it. Lists
 //! Ravana records and runs at once are sent so by [`submitted`] before
 //! they run. Where the title gives its memory back the book changes once
 //! every list holding work of a structure call made before it is sent or
@@ -33,6 +36,7 @@
 //! and a table is filled as its top level is, as before.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
@@ -124,6 +128,9 @@ pub(crate) struct Pending {
     /// The bottom levels the frame's budget gave on it, noted until it is
     /// sent or let go.
     handed: Vec<Handing>,
+    /// The bottom levels it put, counted among those of every list not
+    /// sent yet until it is sent or let go.
+    puts: Puts,
 }
 
 impl Pending {
@@ -131,6 +138,39 @@ impl Pending {
     pub(crate) fn is_empty(&self) -> bool {
         self.changes.is_empty() && self.tables.is_empty() && self.witnesses.is_empty()
     }
+}
+
+/// The bottom levels put on lists not sent yet, every list's together.
+static UNSENT_PUTS: AtomicUsize = AtomicUsize::new(0);
+
+/// The entries a table filled as its list is sent takes room for with
+/// `RAVANA_RT_AT_CALL` on, past those the book and every list not sent yet
+/// reach: the bottom levels lists recorded after it may put and send
+/// first, an area streaming in at once.
+pub(super) const AHEAD: usize = 8_192;
+
+/// The bottom levels a list put and has not sent, counted in
+/// [`UNSENT_PUTS`] until the list is sent or let go.
+#[derive(Debug, Default)]
+struct Puts(usize);
+
+impl Puts {
+    /// Counts one more.
+    fn add(&mut self) {
+        self.0 += 1;
+        UNSENT_PUTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Puts {
+    fn drop(&mut self) {
+        UNSENT_PUTS.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// The bottom levels put on lists not sent yet, every list's together.
+pub(super) fn unsent_puts() -> usize {
+    UNSENT_PUTS.load(Ordering::Relaxed)
 }
 
 /// The bottom levels the frame's budget gave on lists not sent yet, by
@@ -318,6 +358,8 @@ pub(super) fn put(list: &mut HostList, at: u64, mut structure: Structure) {
         pending
             .unsent
             .push(Unsent::noted(at, structure.range.gpu()));
+    } else {
+        pending.puts.add();
     }
     pending.changes.push(Change::Put(at, structure));
 }
@@ -349,6 +391,8 @@ pub(super) fn copied(
         pending
             .unsent
             .push(Unsent::noted(at, structure.range.gpu()));
+    } else {
+        pending.puts.add();
     }
     pending
         .changes
@@ -456,6 +500,16 @@ pub(super) fn open_chunk(list: &mut HostList) -> &mut Option<Arc<frozen::Chunk>>
 /// levels and the list's own changes.
 pub(super) fn reach(list: &HostList) -> usize {
     locked().len() + list.structures().view.len()
+}
+
+/// The entries a table filled as `list` is sent may need with
+/// `RAVANA_RT_AT_CALL` on, every build of a call going at once: [`reach`],
+/// the bottom levels put on every list not sent yet, which may be sent
+/// first, and [`AHEAD`] more for those lists recorded after it may put.
+pub(super) fn reach_ahead(list: &HostList) -> usize {
+    reach(list)
+        .saturating_add(unsent_puts())
+        .saturating_add(AHEAD)
 }
 
 /// Sends what `list` did to the book: each table it noted filled from the

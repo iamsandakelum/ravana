@@ -13,12 +13,13 @@
 // pool offset of each one's copy, 4 bytes an entry; after those, on 16
 // bytes, each one's slot and stamp, 8 bytes an entry. Found, the instance
 // takes the card address and its array entry the pool offset, unless the
-// slot of u3 holds another stamp than the entry's: the card has not built
-// that structure yet in its order. Not found, or 0, the instance names no
-// structure and its mask is 0, its entry takes NONE, and the tally at u2
-// counts it: dword 0 every such instance, dword 1 the places written, and
-// from byte 16 the address each such instance named, 8 bytes a place, in
-// turn over PLACES places, a group's in one run of places taken at once;
+// slot of u3 holds another stamp than the entry's while CHECKED is not 0:
+// the card has not built that structure yet in its order. Not found, or 0,
+// the instance names no structure and its mask is 0, its entry takes NONE,
+// and the tally at u2 counts it: dword 0 every such instance, dword 1 the
+// places written, and from byte 16 the address each such instance named, 8
+// bytes a place, in turn over PLACES places, a group's in one run of places
+// taken at once;
 // the dword at MASKED_AT, past the places, counts those of them whose own
 // mask was 0 already, which no ray of the title's meets.
 // Found but not built yet, it names no
@@ -40,7 +41,7 @@
 // lie outside its buffer sits in a branch of its own, its place clamped:
 // the views here are bare addresses the card does not bound.
 
-#define SIGNATURE "RootConstants(num32BitConstants = 7, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+#define SIGNATURE "RootConstants(num32BitConstants = 8, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
 
 cbuffer Asked : register(b0)
 {
@@ -50,6 +51,7 @@ cbuffer Asked : register(b0)
     uint ARRAYED;
     uint FRAME;
     uint2 STAND_IN;
+    uint CHECKED;
 };
 
 ByteAddressBuffer written : register(t0);
@@ -137,7 +139,7 @@ bool built(uint entry)
 {
     uint2 slot = table.Load2(expect_at() + 8u * within(entry));
     bool same = true;
-    [branch] if (slot.x < SLOTS)
+    [branch] if (CHECKED != 0u && slot.x < SLOTS)
     {
         same = stamps.Load(4u * min(slot.x, SLOTS - 1u)) == slot.y;
     }

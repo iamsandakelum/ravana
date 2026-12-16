@@ -10,14 +10,22 @@
 //! each bottom level named by its title address given as the host
 //! structure built there, or with no structure and a mask of 0 where none
 //! was (`instances`). Bottom levels are recorded before top
-//! levels, a wait for every unordered access before and after each, as
-//! many a frame as the frame's budget gives the card, the rest waiting for
-//! a later frame (`budget`) with the bytes they read copied on the card as
-//! they were at their call (`frozen`). An
-//! update of a structure built for updates and of its shape (as many
-//! instances, or geometries of the same flags, formats, counts and
-//! transforms) updates it, in place when the title updates in place; any
-//! other is a full build, as a rehydrate is, from its descriptions. A copy
+//! levels, a wait for every unordered access before and after each. With
+//! `RAVANA_RT_AT_CALL`, on unless 0, every build and update of a call is
+//! recorded at the call, none held for a later frame; an update updates
+//! the structure standing at its destination, in place, where that one
+//! was built for updates and is of its shape (as many instances, or
+//! geometries of the same flags, formats, counts and transforms); an
+//! instance naming no structure has a mask of 0 and no stand-in; no stamp
+//! is checked and no bottom level is let go for room; and bottom levels
+//! take the least memory on a card of less than 9 GiB of its own, unless
+//! `RAVANA_RT_MINIMIZE=0`. With it at 0, as many bottom levels a frame as
+//! the frame's budget gives the card are recorded, the rest waiting for a
+//! later frame (`budget`) with the bytes they read copied on the card as
+//! they were at their call (`frozen`), and an update of a structure built
+//! for updates and of its shape updates it, in place when the title
+//! updates in place. Any other update is a full build, as a rehydrate is,
+//! from its descriptions. A copy
 //! clones the source's structure; a copy
 //! the title asks to compact, of a structure built to be compacted, takes
 //! the compacted size the card wrote as its build ended (`posted`) and
@@ -205,6 +213,22 @@ pub(super) fn copy_wait(host: &Host, list: &ID3D12GraphicsCommandList4) {
     }
 }
 
+/// Whether the title's structure work goes to the card at its call, in its
+/// list: every build and update of a call recorded there, none held for a
+/// later frame, an update in place at its destination, an instance naming
+/// none masked with no stand-in, no stamp checked and no bottom level let
+/// go for room: `RAVANA_RT_AT_CALL`, on unless 0.
+static AT_CALL: Flag = Flag::new("RAVANA_RT_AT_CALL", Rule::OnUnlessZero);
+
+/// Whether bottom levels are built with the least memory on a card of less
+/// than [`MINIMIZE_UNDER`] of its own while structure work goes at its
+/// call: `RAVANA_RT_MINIMIZE`, on unless 0.
+static MINIMIZE: Flag = Flag::new("RAVANA_RT_MINIMIZE", Rule::OnUnlessZero);
+
+/// The card memory of its own under which bottom levels are built with the
+/// least memory: 9 GiB.
+const MINIMIZE_UNDER: u64 = 9 << 30;
+
 /// Whether host structures' memory is bound by the card's:
 /// `RAVANA_RT_MEMORY_BOUND`, on unless 0.
 static MEMORY_BOUND: Flag = Flag::new("RAVANA_RT_MEMORY_BOUND", Rule::OnUnlessZero);
@@ -298,6 +322,42 @@ thread_local! {
     /// reckoned to take, as `RAVANA_RT_FREE_ROOM=0` has it; off for every
     /// other test.
     pub(super) static FREE_ROOM_LEFT_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a test on this thread has structure work go at its call, as
+    /// `RAVANA_RT_AT_CALL` says; off for every other test.
+    pub(super) static AT_CALL_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the title's structure work goes to the card at its call: the
+/// switch, and in a test only on the thread that asks for it.
+fn at_call() -> bool {
+    #[cfg(test)]
+    if !AT_CALL_TESTED.get() {
+        return false;
+    }
+    AT_CALL.on()
+}
+
+/// Whether bottom levels are built with the least memory: while structure
+/// work goes at its call, with `RAVANA_RT_MINIMIZE` on, on a card of less
+/// than [`MINIMIZE_UNDER`] of its own memory, as nothing holds a build back
+/// for memory then. Their sizes told the title follow, so its own memory
+/// for structures counts them as built.
+pub(crate) fn minimized() -> bool {
+    at_call() && MINIMIZE.on() && small_card()
+}
+
+/// Whether the host's card has less than [`MINIMIZE_UNDER`] of its own
+/// memory, as its adapter tells, found once the host device is made; no
+/// before, or where the adapter tells none.
+fn small_card() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&small) = SMALL.get() {
+        return small;
+    }
+    let own = crate::host::made()
+        .and_then(Host::adapter)
+        .and_then(crate::video::own_memory);
+    own.is_some_and(|own| *SMALL.get_or_init(|| own < MINIMIZE_UNDER))
 }
 
 /// The bottom levels Ravana compacts on its own once the card writes their
@@ -1064,16 +1124,21 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
 /// Records on `current` of `host` what a call asking `jobs`, rehydrates
 /// when `rehydrate`, gives the card, as [`build`] tells: the quarantined
 /// refused, the rest split by the frame's budget, the bottom levels it
-/// gave from those waiting noted until the list is sent (`book`). The pool
-/// of triangle copies first gives back the memory past its pieces, and the
-/// bottom levels no top level named lately go while host structures press
-/// on the card, each at most once a second (`positions`, `evict`).
+/// gave from those waiting noted until the list is sent (`book`); with
+/// `RAVANA_RT_AT_CALL` on every one at once, as [`budget::at_call`] tells.
+/// The pool of triangle copies first gives back the memory past its
+/// pieces, and, with the switch at 0, the bottom levels no top level named
+/// lately go while host structures press on the card, each at most once a
+/// second (`positions`, `evict`).
 fn called(host: &Host, current: &mut HostList, jobs: Vec<Job>, rehydrate: bool) {
     if record::on() {
         record::builds(current.number(), &jobs, rehydrate);
     }
     positions::trim(host);
-    evict::run();
+    let at_call = at_call();
+    if !at_call {
+        evict::run();
+    }
     let (quarantined, jobs): (Vec<Job>, Vec<Job>) = jobs
         .into_iter()
         .partition(|job| timing::quarantined(job.destination));
@@ -1084,6 +1149,20 @@ fn called(host: &Host, current: &mut HostList, jobs: Vec<Job>, rehydrate: bool) 
         for job in &jobs {
             cache::prepare(job);
         }
+    }
+    if at_call {
+        let calling = Calling {
+            host,
+            list: current,
+        };
+        let (now, costly) = budget::at_call(jobs, &calling);
+        for job in &costly {
+            refuse_costly(current, job);
+        }
+        if !now.is_empty() {
+            record_jobs(host, current, &now, rehydrate);
+        }
+        return;
     }
     let (earlier, now, costly) = budget::split(
         (jobs, rehydrate),
@@ -1128,9 +1207,10 @@ impl budget::Ways for Calling<'_> {
         if let Some(bytes) = cache::restorable(job) {
             return (timing::learnt(cost::copy(bytes)), false);
         }
+        let from = updated_from(job);
         let refit = job.flags & UPDATE != 0
-            && job.source != 0
-            && book::get(self.list, job.source).is_some_and(|standing| {
+            && from != 0
+            && book::get(self.list, from).is_some_and(|standing| {
                 refits(job, (standing.top, standing.flags, standing.called))
             });
         budget::weighed(job, refit)
@@ -1687,29 +1767,36 @@ fn record_given(host: &Host, list: &mut HostList, jobs: Vec<Given<'_>>, rehydrat
 /// so may any top level, at its destination, as one built whole there
 /// does. Every other build writes a range of its own and an update reads
 /// its source as the list found it before the run, so no other pair
-/// meets.
+/// meets. With `RAVANA_RT_AT_CALL` on an update starts from its
+/// destination and writes it in place ([`updated_from`]), and it begins a
+/// new run where a job of the run put any structure there too, so it
+/// updates the one that job put once the run is recorded.
 fn apart<'a, T: Copy>(items: &[T], job: impl Fn(T) -> &'a Job) -> Vec<Vec<T>> {
     let mut runs: Vec<Vec<T>> = Vec::new();
-    let (mut in_place, mut read) = (HashSet::new(), HashSet::new());
+    let (mut in_place, mut read, mut put) = (HashSet::new(), HashSet::new(), HashSet::new());
     let rebuilt = tops_in_place();
+    let at_call = at_call();
     for &item in items {
         let job = job(item);
-        let update = job.flags & UPDATE != 0 && job.source != 0;
+        let from = updated_from(job);
+        let update = job.flags & UPDATE != 0 && from != 0;
         let top = rebuilt && matches!(job.inputs, Ok(Inputs::Top(_)));
-        let writes = (update && job.source == job.destination) || top;
-        let meets = (update && in_place.contains(&job.source))
+        let writes = (update && from == job.destination) || top;
+        let meets = (update && (in_place.contains(&from) || (at_call && put.contains(&from))))
             || (writes && (read.contains(&job.destination) || in_place.contains(&job.destination)));
         if meets || runs.is_empty() {
             runs.push(Vec::new());
             in_place.clear();
             read.clear();
+            put.clear();
         }
         if writes {
             in_place.insert(job.destination);
         }
         if update {
-            read.insert(job.source);
+            read.insert(from);
         }
+        put.insert(job.destination);
         if let Some(run) = runs.last_mut() {
             run.push(item);
         }
@@ -2246,9 +2333,11 @@ fn written(host: &Host, list: &mut HostList, ready: &mut Vec<(&Job, Ready)>) -> 
 /// The table of the bottom levels standing in which `ready`'s top levels,
 /// recorded on `list`, look up their instances' bottom levels on `host`,
 /// made with room for every bottom level the book and the list's own work
-/// may leave standing when the list is sent, and filled then; each top
-/// level holds it, and with it what it names. None without top levels, or
-/// with them refused when the table or the pass cannot be had.
+/// may leave standing when the list is sent, with `RAVANA_RT_AT_CALL` on
+/// those other lists put before it is sent too ([`book::reach_ahead`]),
+/// and filled then; each top level holds it, and with it what it names.
+/// None without top levels, or with them refused when the table or the
+/// pass cannot be had.
 fn standing_table(
     host: &Host,
     list: &mut HostList,
@@ -2257,7 +2346,11 @@ fn standing_table(
     if !ready.iter().any(|(_, made)| made.top) {
         return None;
     }
-    let reach = book::reach(list);
+    let reach = if at_call() {
+        book::reach_ahead(list)
+    } else {
+        book::reach(list)
+    };
     let table = instances::ready(host)
         .then(|| instances::table(host, reach))
         .flatten()
@@ -2429,22 +2522,24 @@ impl Placed {
 
 /// `job`, made ready as `made`, placed on `device` of `host` for `list`:
 /// an update of the structure the list finds at its source where it was
-/// built for updates with the same flags, in place when its destination is
-/// its source, else a full build; any but an update in place in a range of
-/// its own, as a list the card runs before this one may still read the one
-/// standing there, but a top level built whole while top levels are built
-/// in place, which lies where the one built whole last recorded at its
-/// address lies, else where the top level the list finds there lies, when
-/// that range and its instance array take it ([`over_standing`]), else in
-/// a range and an array with room for [`top_room`] instances, noted as
-/// where the next one there lies (`homes`). A dispatch binds a top level's
-/// range as it is recorded, which may be before the list building it
-/// again is sent, and the card runs that dispatch after the build, so
-/// there it traces what the title built last at that address, as on the
-/// console. A rehydrate the cache holds is restored into a range of its
-/// size in place of a build, and one it does not is kept once built, with
-/// its compacted size written for it, unless it takes updates (`cache`).
-/// None, refused, without room.
+/// built for updates with the same flags and shape, in place when its
+/// destination is its source, else a full build; with `RAVANA_RT_AT_CALL`
+/// on an update of the structure the list finds at its destination, in
+/// place, the source its call names not read ([`updated_from`]). Any but an
+/// update in place lies in a range of its own, as a list the card runs
+/// before this one may still read the one standing there, but a top level
+/// built whole while top levels are built in place, which lies where the
+/// one built whole last recorded at its address lies, else where the top
+/// level the list finds there lies, when that range and its instance array
+/// take it ([`over_standing`]), else in a range and an array with room for
+/// [`top_room`] instances, noted as where the next one there lies
+/// (`homes`). A dispatch binds a top level's range as it is recorded,
+/// which may be before the list building it again is sent, and the card
+/// runs that dispatch after the build, so there it traces what the title
+/// built last at that address, as on the console. A rehydrate the cache
+/// holds is restored into a range of its size in place of a build, and one
+/// it does not is kept once built, with its compacted size written for it,
+/// unless it takes updates (`cache`). None, refused, without room.
 fn placed(
     host: &Host,
     list: &mut HostList,
@@ -2452,7 +2547,7 @@ fn placed(
     rehydrate: bool,
 ) -> Option<Placed> {
     let top = made.top;
-    let flags = crate::rays::host_flags(job.flags) & !UPDATE;
+    let flags = crate::rays::built_flags(job.flags, top) & !UPDATE;
     let Cached { restore, key } = cached(job, made, (top, rehydrate));
     let own = !top
         && (rehydrate || job.flags & UPDATE == 0)
@@ -2471,15 +2566,16 @@ fn placed(
         device.GetRaytracingAccelerationStructurePrebuildInfo(&raw const inputs, &raw mut info);
     };
     let shape = made.shape();
+    let updates = updated_from(job);
     let standing = (!rehydrate && job.flags & UPDATE != 0)
-        .then(|| updatable(list, job.source, (top, flags, shape)))
+        .then(|| updatable(list, updates, (top, flags, shape)))
         .flatten();
     #[cfg(test)]
     if let Some((source, stamp)) = &standing {
         ledger::note(list.number(), false, (source.slot(), *stamp));
     }
     let alike = top && standing.is_none() && over_alike(list, job.destination, flags, shape);
-    let in_place = standing.is_some() && job.source == job.destination;
+    let in_place = standing.is_some() && updates == job.destination;
     let stamp = standing
         .as_ref()
         .filter(|_| in_place)
@@ -2531,7 +2627,7 @@ fn placed(
         shape,
         called: called_shape(job),
         span: job.span,
-        source: if from.is_some() { job.source } else { 0 },
+        source: if from.is_some() { updates } else { 0 },
         range,
         from,
         inputs,
@@ -3158,6 +3254,17 @@ fn found(
     Ok(gpu)
 }
 
+/// The title address of the structure an update `job` starts from: with
+/// `RAVANA_RT_AT_CALL` on its destination, which it updates in place, else
+/// the source its call names.
+fn updated_from(job: &Job) -> u64 {
+    if at_call() {
+        job.destination
+    } else {
+        job.source
+    }
+}
+
 /// The range and the stamp of the structure built for updates that `list`
 /// finds at title address `source`, of the same level as `top`, built with
 /// the host's `flags` and of `shape`: one a list sent before it built, or
@@ -3210,15 +3317,15 @@ fn called_shape(job: &Job) -> u64 {
     }
 }
 
-/// Whether `job` runs as an update of the structure its list finds at its
-/// source, `standing` that structure's level, host flags and call shape:
-/// as [`placed`] finds it [`updatable`], as far as the call tells, an
-/// update of the job's level, built for updates with the job's host flags,
-/// whose call named the geometries the job's names ([`called_shape`]).
-/// [`placed`] builds any other whole, a bottom level in a range of its
-/// own, so it weighs as a build.
+/// Whether `job` runs as an update of the structure its list finds where
+/// it starts from ([`updated_from`]), `standing` that structure's level,
+/// host flags and call shape: as [`placed`] finds it [`updatable`], as far
+/// as the call tells, an update of the job's level, built for updates with
+/// the job's host flags, whose call named the geometries the job's names
+/// ([`called_shape`]). [`placed`] builds any other whole, a bottom level in
+/// a range of its own, so it weighs as a build.
 fn refits(job: &Job, (top, flags, called): (bool, u32, u64)) -> bool {
-    let wanted = crate::rays::host_flags(job.flags) & !UPDATE;
+    let wanted = crate::rays::built_flags(job.flags, top) & !UPDATE;
     job.flags & UPDATE != 0
         && matches!(&job.inputs, Ok(inputs) if matches!(inputs, Inputs::Top(_)) == top)
         && flags == wanted
@@ -3617,10 +3724,11 @@ pub fn overlapping<T>(
 }
 
 /// The report's lines past the structures' own, of `counts` as
-/// [`COUNTS`] holds them: the levels recorded, each with its waits, the
-/// bottom levels waiting and held, those given first as top levels named
-/// them unbuilt and as they waited long, those held as their memory would
-/// pass its bound, the frames whose waiting builds stayed for it, those
+/// [`COUNTS`] holds them: the levels recorded, each with its waits,
+/// whether structure work goes at its call, the bottom levels waiting and
+/// held, those given first as top levels named them unbuilt and as they
+/// waited long, those held as their memory would pass its bound, the
+/// frames whose waiting builds stayed for it, those
 /// that went past it as their inputs could not be kept and the waiting
 /// ones given past the card's target as top levels named them or as they
 /// waited long, the moving things' bottom levels given at their call where
@@ -3642,6 +3750,7 @@ fn speak_levels_and_given(counts: &[u64; 26]) {
         tracing::info!(
             target: "d3d12",
             levels = counts[LEVELS],
+            at_call = at_call(),
             waiting,
             held,
             given_wanted,
@@ -3662,7 +3771,7 @@ fn speak_levels_and_given(counts: &[u64; 26]) {
             tops_for_updates = counts[TOP_UPDATABLE],
             top_instances = counts[TOP_INSTANCES],
             instances_stood_in = instances::stood_in(),
-            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, those held as their memory would pass its bound, the frames whose waiting builds stayed for it, those that went past it as their inputs could not be kept and the waiting ones given past the card's target as top levels named them or as they waited long, the moving things' bottom levels given at their call where they would have waited, those dropped as memory given back or released after their call holds their address, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances, of which those naming none given the stand-in (RAVANA_RT_STAND_IN)"
+            "host structures' levels recorded since the start, each with its waits, whether every build and update goes at its call (RAVANA_RT_AT_CALL), the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, those held as their memory would pass its bound, the frames whose waiting builds stayed for it, those that went past it as their inputs could not be kept and the waiting ones given past the card's target as top levels named them or as they waited long, the moving things' bottom levels given at their call where they would have waited, those dropped as memory given back or released after their call holds their address, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances, of which those naming none given the stand-in (RAVANA_RT_STAND_IN)"
         );
     }
     let given = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));

@@ -1,7 +1,10 @@
 //! Bottom levels no top level named lately let go while host structures
 //! press on the card, the least lately named first, and built again once a
-//! top level names one again, unless `RAVANA_RT_EVICT_UNNAMED=0`. Each
-//! instance pass marks the bottom levels it finds with the frame its top
+//! top level names one again, unless `RAVANA_RT_EVICT_UNNAMED=0`; with
+//! `RAVANA_RT_AT_CALL` on none is let go: a bottom level stands until the
+//! title gives its memory back or releases the streamed memory it lies in,
+//! as on the console, and no instance pass marks a slot. Each instance
+//! pass marks the bottom levels it finds with the frame its top
 //! level was recorded at, and a range's slot takes the frame it is taken
 //! at (`stamps`), so a bottom level's mark tells the frame a top level last
 //! named it, or that it was made. At most once a second, with the card's

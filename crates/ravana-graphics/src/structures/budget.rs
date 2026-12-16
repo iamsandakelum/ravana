@@ -62,7 +62,10 @@
 //! the ring full or snapshots off, goes at its call past the bound,
 //! counted, as a build from inputs the
 //! game has since written again would stand wrong where a short overshoot
-//! is only paged through.
+//! is only paged through. With `RAVANA_RT_AT_CALL` on none of this holds:
+//! every job of a call goes at the call, whatever the share and the
+//! memory, those in memory given back after their call dropped and, with
+//! the cost budget, those past 250 ms refused as before ([`at_call`]).
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
@@ -691,6 +694,33 @@ impl Queue {
     pub(super) const fn moving(&self) -> u64 {
         self.moving
     }
+    /// What a call asking `jobs` gives the card with `RAVANA_RT_AT_CALL` on,
+    /// weighed in the `ways` given: every job at once, nothing held for a
+    /// later frame and nothing counted against the frame's share. A bottom
+    /// level is dropped, counted as gone, where memory given back or
+    /// released after its call holds its address, and with the cost budget,
+    /// `costed`, one estimated past [`MOST_NANOS`] goes apart, to be
+    /// refused.
+    pub(super) fn at_call(
+        &mut self,
+        jobs: Vec<Job>,
+        costed: bool,
+        ways: &dyn Ways,
+    ) -> (Vec<Job>, Vec<Job>) {
+        let asked = ways.call();
+        let mut now = Vec::with_capacity(jobs.len());
+        let mut refused = Vec::new();
+        for job in jobs {
+            if held(&job) && ways.given_back(job.destination, asked) {
+                self.gone += 1;
+            } else if costed && held(&job) && ways.weigh(&job).0 > MOST_NANOS {
+                refused.push(job);
+            } else {
+                now.push(job);
+            }
+        }
+        (now, refused)
+    }
 }
 
 /// The run's queue.
@@ -709,6 +739,15 @@ pub(super) fn split((jobs, rehydrate): (Vec<Job>, bool), ways: &mut dyn Ways) ->
         caps,
         ways,
     )
+}
+
+/// What a call asking `jobs` gives the card with `RAVANA_RT_AT_CALL` on,
+/// as [`Queue::at_call`] tells, the cost budget as its switch says.
+pub(super) fn at_call(jobs: Vec<Job>, ways: &dyn Ways) -> (Vec<Job>, Vec<Job>) {
+    QUEUE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .at_call(jobs, costed(), ways)
 }
 
 /// The estimate of `job`'s card time, an update where `refit`, times the
@@ -1121,6 +1160,43 @@ mod tests {
         let (earlier, _, _) = queue.split(3, (Vec::new(), false), COSTED, ways);
         assert_eq!(kept(&earlier), [(0x50, false)]);
         assert_eq!(queue.figures().0, 0);
+    }
+
+    /// With `RAVANA_RT_AT_CALL` on every job of a call goes at once,
+    /// however much of the frame's share it takes and whatever room is
+    /// left, and nothing waits; a bottom level whose address memory given
+    /// back after its call holds is dropped, counted as gone; with the cost
+    /// budget one estimated past what the card may run at once goes apart
+    /// to be refused, and without it that one goes too.
+    #[test]
+    fn jobs_at_their_call_all_go_at_once() {
+        let great = 3 * 1_000_000;
+        let greater = 3 * u32::try_from(MOST_NANOS / 20).unwrap_or(u32::MAX);
+        let jobs = || {
+            vec![
+                top(0x10, 10),
+                bottom(0x20, great, false),
+                bottom(0x30, great, true),
+                bottom(0x40, greater, false),
+                bottom(0x50, 3, false),
+                bottom(0x60, 3, false),
+            ]
+        };
+        let mut ways = plainly(flagged);
+        ways.room = false;
+        ways.own = false;
+        ways.call = 5;
+        ways.gone = vec![(0x50, 6), (0x60, 4)];
+        let mut queue = Queue::new();
+        let (now, refused) = queue.at_call(jobs(), true, &ways);
+        assert_eq!(at(&now), [0x10, 0x20, 0x30, 0x60]);
+        assert_eq!(at(&refused), [0x40]);
+        assert_eq!((queue.figures(), queue.gone()), ((0, 0, [0, 0]), 1));
+        let (now, refused) = queue.at_call(jobs(), false, &ways);
+        assert_eq!(at(&now), [0x10, 0x20, 0x30, 0x40, 0x60]);
+        assert_eq!(at(&refused), Vec::<u64>::new());
+        assert_eq!(queue.gone(), 2);
+        assert_eq!(queue.given, Queue::new().given);
     }
 
     /// A build asked again for an address replaces the one waiting there;

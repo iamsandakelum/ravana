@@ -39,6 +39,10 @@ const FAST_TRACE_AND_BUILD: u32 = 0x0C;
 /// The fast build flag.
 const FAST_BUILD: u32 = 0x08;
 
+/// The least memory flag, which builds a structure smaller at some cost to
+/// its build and its traces.
+const MINIMIZE_MEMORY: u32 = 0x10;
+
 /// The update flag, which changes how a structure is built but not its
 /// size, and is left out of a size's question.
 const PERFORM_UPDATE: u32 = 0x20;
@@ -99,6 +103,26 @@ pub const fn host_flags(flags: u32) -> u32 {
     let flags = flags & HOST_FLAGS;
     if flags & FAST_TRACE_AND_BUILD == FAST_TRACE_AND_BUILD {
         flags & !FAST_BUILD
+    } else {
+        flags
+    }
+}
+
+/// The host's build flags for the console's `flags` of a top level when
+/// `top`, else of a bottom level, as the host builds it: [`host_flags`],
+/// with the least memory for a bottom level where structures take it
+/// (`structures::minimized`). A structure's size told the title is asked
+/// with these, so the title's own memory for structures holds it as built.
+pub(crate) fn built_flags(flags: u32, top: bool) -> u32 {
+    built_flags_for(flags, top, crate::structures::minimized())
+}
+
+/// [`built_flags`] with `minimized` saying whether bottom levels take the
+/// least memory.
+pub(crate) const fn built_flags_for(flags: u32, top: bool, minimized: bool) -> u32 {
+    let flags = host_flags(flags);
+    if minimized && !top {
+        flags | MINIMIZE_MEMORY
     } else {
         flags
     }
@@ -247,7 +271,11 @@ pub fn host_sizes(shape: &Shape) -> Option<HostSizes> {
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: kind,
         Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
-            i32::try_from(host_flags(shape.flags) & !PERFORM_UPDATE).ok()?,
+            i32::try_from(
+                built_flags(shape.flags, matches!(shape.holds, Holds::Instances(_)))
+                    & !PERFORM_UPDATE,
+            )
+            .ok()?,
         ),
         NumDescs: count,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,

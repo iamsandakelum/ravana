@@ -24,7 +24,11 @@
 //! that structure yet in its order, and is counted apart, named before
 //! built (`stamps`), and marks each bottom level it finds, built or not,
 //! with the frame it was recorded at, in its range's slot (`stamps`), so
-//! the bottom levels no top level named lately are known (`evict`). The
+//! the bottom levels no top level named lately are known (`evict`). With
+//! `RAVANA_RT_AT_CALL` on there is no stand-in, no stamp check and no
+//! mark: an instance naming a bottom level the table does not hold names
+//! no structure, its mask 0, and one it holds takes it, the book naming
+//! only what a list sent before built. The
 //! same pass writes the top level's instance array in the pool. A top level built so holds every bottom level the table
 //! names and their copies, as any of them may be named, and so do its
 //! range and its array while it is what the card finds built there last
@@ -482,7 +486,9 @@ pub(super) struct Making {
 /// marking the bottom levels they find with the frame now where the slots
 /// can be had, and giving those naming none the stand-in with
 /// `RAVANA_RT_STAND_IN`; one of no instances only writes its array's count,
-/// and one of no instances and no array is passed over.
+/// and one of no instances and no array is passed over. With
+/// `RAVANA_RT_AT_CALL` on nothing is marked, no stamp is checked and those
+/// naming none name no structure, their mask 0.
 pub(super) fn record(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
@@ -496,11 +502,18 @@ pub(super) fn record(
     unsafe { list.SetPipelineState(&pass.pipeline) };
     unsafe { list.SetComputeRootShaderResourceView(2, table.upload.gpu) };
     unsafe { list.SetComputeRootUnorderedAccessView(5, pass.tally.gpu) };
+    let checked = !super::at_call();
     let slots = super::stamps::address();
-    let frame = slots.map_or(0, |_| super::stamps::mark_now());
+    let frame = slots
+        .filter(|_| checked)
+        .map_or(0, |_| super::stamps::mark_now());
     let slots = slots.unwrap_or(pass.tally.gpu);
     unsafe { list.SetComputeRootUnorderedAccessView(6, slots) };
-    let stood = if stands_in() { stand_in(host) } else { 0 };
+    let stood = if checked && stands_in() {
+        stand_in(host)
+    } else {
+        0
+    };
     let [stood_low, stood_high] =
         [stood & u64::from(u32::MAX), stood >> 32].map(|half| u32::try_from(half).unwrap_or(0));
     for one in making {
@@ -521,8 +534,9 @@ pub(super) fn record(
             frame,
             stood_low,
             stood_high,
+            u32::from(checked),
         ];
-        unsafe { list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0) };
+        unsafe { list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0) };
         unsafe { list.SetComputeRootShaderResourceView(1, source & !15) };
         unsafe { list.SetComputeRootUnorderedAccessView(3, into) };
         unsafe { list.SetComputeRootUnorderedAccessView(4, one.array.unwrap_or(into)) };
