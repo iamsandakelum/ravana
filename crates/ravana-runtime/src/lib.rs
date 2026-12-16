@@ -27,6 +27,7 @@ mod constants;
 mod copy_back;
 mod cpu;
 mod crash;
+mod driver_threads;
 mod exit;
 mod first_person;
 mod frame_loop;
@@ -67,6 +68,7 @@ mod stubs;
 mod subscriptions;
 mod tables;
 mod text_entry;
+mod threads;
 mod title_pace;
 mod title_sync;
 mod unbuilt;
@@ -522,6 +524,14 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     Ok(())
 }
 
+/// Starts what watches the process's threads: the stack reports asked
+/// for, the stall reports and the driver's background threads' placement.
+fn watch_threads() {
+    stacks::schedule();
+    stacks::report_stalls();
+    driver_threads::schedule();
+}
+
 /// Runs the title; its exit code.
 ///
 /// # Errors
@@ -614,8 +624,7 @@ fn bootstrap() -> Result<u32, String> {
     let paced = ravana_platform::process::pace::pace();
     tracing::info!(target: "host", ?paced, "the process's pace");
     libraries::hook_late_loads(places);
-    stacks::schedule();
-    stacks::report_stalls();
+    watch_threads();
     exit::register();
     ravana_platform::kernel::placing::started();
     for library in libraries {

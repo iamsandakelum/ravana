@@ -59,6 +59,14 @@ pub fn list_room() -> Option<usize> {
     place::list_room()
 }
 
+/// The CPU sets the graphics driver's background threads keep to: the
+/// last two logical processors the game's threads and the line's core
+/// leave, or the last two beside the line's core where the game's take
+/// every other; none where the process may not run on every processor.
+pub fn parked_sets() -> Vec<ravana_sys::cpu::CpuSet> {
+    place::parked()
+}
+
 /// Places the calling thread as a helper of Ravana's that a frame waits
 /// for one by one: at the helpers' priority and, from `RAVANA_FAST_CORES`
 /// 1, on the fast cores, as the write watch's own askers are placed.

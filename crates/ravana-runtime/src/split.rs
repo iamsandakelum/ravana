@@ -35,18 +35,14 @@ use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Wdk::System::Threading::{NtQueryInformationThread, THREADINFOCLASS};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_FLAGS, GetThreadContext};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
 use windows::Win32::System::Kernel::PROCESSOR_NUMBER;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentProcessorNumberEx, GetCurrentThreadId, GetThreadDescription,
-    GetThreadIdealProcessorEx, GetThreadTimes, OpenThread, ResumeThread, SuspendThread,
-    THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
-    THREAD_SUSPEND_RESUME,
+    GetCurrentProcessorNumberEx, GetCurrentThreadId, GetThreadIdealProcessorEx, GetThreadTimes,
+    OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
+    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 use windows::core::{PCSTR, s, w};
 
@@ -495,7 +491,7 @@ impl Sampler {
     fn read_threads(&mut self) {
         let second = self.read_at.elapsed();
         self.read_at = Instant::now();
-        let ids = thread_ids();
+        let ids = crate::threads::ids();
         self.threads.retain(|id, watched| {
             let alive = ids.contains(id);
             if !alive {
@@ -560,28 +556,6 @@ impl Sampler {
     }
 }
 
-/// The ids of this process's threads.
-fn thread_ids() -> Vec<u32> {
-    let mut ids = Vec::new();
-    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
-        return ids;
-    };
-    let process = unsafe { GetCurrentProcessId() };
-    let mut entry = THREADENTRY32 {
-        dwSize: u32::try_from(size_of::<THREADENTRY32>()).unwrap_or(0),
-        ..THREADENTRY32::default()
-    };
-    let mut more = unsafe { Thread32First(snapshot, &raw mut entry) }.is_ok();
-    while more {
-        if entry.th32OwnerProcessID == process {
-            ids.push(entry.th32ThreadID);
-        }
-        more = unsafe { Thread32Next(snapshot, &raw mut entry) }.is_ok();
-    }
-    let _ = unsafe { CloseHandle(snapshot) };
-    ids
-}
-
 /// Thread `id` opened to be watched: its name and whose code started it,
 /// as `map` tells; none when it cannot be opened.
 fn watch(id: u32, map: &Map) -> Option<Watched> {
@@ -594,20 +568,10 @@ fn watch(id: u32, map: &Map) -> Option<Watched> {
     };
     Some(Watched {
         handle,
-        name: name_of(handle),
+        name: crate::threads::name_of(handle),
         origin,
         spent: spent_of(handle).unwrap_or(0),
     })
-}
-
-/// The name `thread` was given; empty for none.
-fn name_of(thread: HANDLE) -> String {
-    let Ok(name) = (unsafe { GetThreadDescription(thread) }) else {
-        return String::new();
-    };
-    let text = unsafe { name.to_string() }.unwrap_or_default();
-    let _ = unsafe { LocalFree(Some(HLOCAL(name.0.cast::<c_void>()))) };
-    text
 }
 
 /// `time` as one count of 100 nanoseconds.

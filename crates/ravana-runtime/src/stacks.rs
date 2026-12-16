@@ -18,12 +18,9 @@ use ravana_core::switches::{Flag, Rule, Text};
 use windows::Wdk::System::Threading::{NtQueryInformationThread, THREADINFOCLASS};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_FLAGS, GetThreadContext};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
-    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT,
+    THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
 use crate::crash::{FRAMES, Registers, place, walk};
@@ -162,27 +159,15 @@ pub(crate) fn report_stalls() {
     }
 }
 
-/// The ids of this process's threads, but the calling one.
+/// The ids of this process's threads, but the calling one, at most
+/// [`MAX_THREADS`].
 fn threads() -> Vec<u32> {
-    let mut ids = Vec::new();
-    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
-        return ids;
-    };
-    let process = unsafe { GetCurrentProcessId() };
     let me = unsafe { GetCurrentThreadId() };
-    let mut entry = THREADENTRY32 {
-        dwSize: u32::try_from(size_of::<THREADENTRY32>()).unwrap_or(0),
-        ..THREADENTRY32::default()
-    };
-    let mut more = unsafe { Thread32First(snapshot, &raw mut entry) }.is_ok();
-    while more && ids.len() < MAX_THREADS {
-        if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
-            ids.push(entry.th32ThreadID);
-        }
-        more = unsafe { Thread32Next(snapshot, &raw mut entry) }.is_ok();
-    }
-    let _ = unsafe { CloseHandle(snapshot) };
-    ids
+    crate::threads::ids()
+        .into_iter()
+        .filter(|&id| id != me)
+        .take(MAX_THREADS)
+        .collect()
 }
 
 /// What Windows says of `thread`.
@@ -237,14 +222,6 @@ pub(crate) fn frames_of(
     count
 }
 
-/// The name a thread was given, if any.
-fn name_of(thread: HANDLE) -> String {
-    unsafe { GetThreadDescription(thread) }
-        .ok()
-        .and_then(|name| unsafe { name.to_string() }.ok())
-        .unwrap_or_default()
-}
-
 /// One thread's report line, opened with `access`: `None` when it cannot
 /// be opened.
 pub(crate) fn thread_report(id: u32, frames: &mut [u64; FRAMES]) -> Option<String> {
@@ -256,7 +233,7 @@ pub(crate) fn thread_report(id: u32, frames: &mut [u64; FRAMES]) -> Option<Strin
         .and_then(|information| stack_of(information.teb))
         .unwrap_or((0, usize::MAX));
     let count = frames_of(thread, stack, frames);
-    let name = name_of(thread);
+    let name = crate::threads::name_of(thread);
     let start = start_routine_of(thread).map_or_else(String::new, |start| place(start as u64));
     let _ = unsafe { CloseHandle(thread) };
     let places: Vec<String> = frames[..count]

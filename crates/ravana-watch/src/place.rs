@@ -109,6 +109,13 @@ const LOWEST: i32 = -2;
 /// game's threads are placed on.
 const TITLE_FAST: usize = 10;
 
+/// The logical processors the driver's background threads keep to.
+const PARKED: usize = 2;
+
+/// The fewest logical processors in group 0 for the driver's background
+/// threads to keep to [`PARKED`] of them rather than one.
+const PARKED_FROM: usize = 4;
+
 /// Group 0's fastest cores, asked once where no plan was made; empty on a
 /// processor of one kind.
 static FAST: OnceLock<Vec<u32>> = OnceLock::new();
@@ -343,6 +350,55 @@ pub(crate) fn title_sets() -> &'static [u32] {
 /// game's threads.
 pub(crate) fn list_room() -> Option<usize> {
     PLAN.get().and_then(|plan| plan.room)
+}
+
+/// The CPU sets the graphics driver's background threads keep to, from
+/// the processor's `sets`, those the game's threads keep to, `title`, and
+/// the line's core's, `kept`: the last two logical processors of group 0
+/// outside both, or outside the line's core alone where the game's take
+/// every other, passing over sets allocated to some processes alone; the
+/// last one on a group of fewer than four. None where the process may not
+/// run on every processor (`whole` false), as what it may run on is then
+/// its own.
+fn parked_of(sets: &[CpuSet], title: &[u32], kept: &[u32], whole: bool) -> Vec<CpuSet> {
+    if !whole {
+        return Vec::new();
+    }
+    let group: Vec<&CpuSet> = sets
+        .iter()
+        .filter(|set| set.group == 0 && set.flags & ravana_sys::cpu::ALLOCATED == 0)
+        .collect();
+    let left = |outside: &dyn Fn(&CpuSet) -> bool| -> Vec<CpuSet> {
+        let mut left: Vec<CpuSet> = group
+            .iter()
+            .filter(|set| outside(set))
+            .map(|set| **set)
+            .collect();
+        left.sort_unstable_by_key(|set| std::cmp::Reverse(set.logical));
+        left
+    };
+    let mut parked = left(&|set| !title.contains(&set.id) && !kept.contains(&set.id));
+    if parked.is_empty() {
+        parked = left(&|set| !kept.contains(&set.id));
+    }
+    parked.truncate(if group.len() >= PARKED_FROM {
+        PARKED
+    } else {
+        1
+    });
+    parked
+}
+
+/// The CPU sets the graphics driver's background threads keep to, as
+/// [`parked_of`] reads the processor and the plan: with none made, as if no
+/// core were kept and the game's threads were not placed.
+pub(crate) fn parked() -> Vec<CpuSet> {
+    let sets = ravana_sys::cpu::cpu_set_list().unwrap_or_default();
+    let whole = ravana_sys::process::affinity_is_whole();
+    match PLAN.get() {
+        Some(plan) => parked_of(&sets, &plan.title, &plan.kept, whole),
+        None => parked_of(&sets, &[], &[], whole),
+    }
 }
 
 /// The core kept for the line and the fast sets less its own: the plan's,
@@ -590,7 +646,7 @@ mod tests {
 
     use super::{
         Kept, Placement, Role, Switches, Unkept, chosen, fast_first_of, kept_for_line,
-        list_room_of, mask_of, streaming, title_sets_of, without,
+        list_room_of, mask_of, parked_of, streaming, title_sets_of, without,
     };
 
     /// The fast sets the tests place threads on.
@@ -915,6 +971,36 @@ mod tests {
         assert_eq!(title_sets_of(&uniform, &fast, false), [] as [u32; 0]);
         assert_eq!(title_sets_of(&uniform, &fast, true), fast);
         assert_eq!(title_sets_of(&uniform, &fast[..9], true), [] as [u32; 0]);
+    }
+
+    /// The driver's background threads keep to the last two efficiency
+    /// cores of an i9-14900HX, 30 and 31; where the game's threads take
+    /// every processor but the line's core, to the last two beside it; to
+    /// the last one of a processor of two; to none where the process was
+    /// started held to some processors; and never to a set allocated to
+    /// some processes alone.
+    #[test]
+    fn driver_threads_keep_to_the_last_processors_left() {
+        let logical =
+            |parked: Vec<CpuSet>| -> Vec<u8> { parked.iter().map(|set| set.logical).collect() };
+        let hx = raptor_lake_hx();
+        let title: Vec<u32> = (256..270).collect();
+        let kept = [270, 271];
+        assert_eq!(logical(parked_of(&hx, &title, &kept, true)), [31, 30]);
+        assert_eq!(logical(parked_of(&hx, &title, &[], true)), [31, 30]);
+        assert_eq!(logical(parked_of(&hx, &[], &[], true)), [31, 30]);
+        assert_eq!(parked_of(&hx, &title, &kept, false), Vec::<CpuSet>::new());
+        let small = &hx[..16];
+        assert_eq!(logical(parked_of(small, &title, &kept, true)), [13, 12]);
+        assert_eq!(logical(parked_of(&hx[..2], &[], &[], true)), [1]);
+        let mut allocated = hx.clone();
+        for set in &mut allocated[30..] {
+            set.flags = ravana_sys::cpu::ALLOCATED;
+        }
+        assert_eq!(
+            logical(parked_of(&allocated, &title, &kept, true)),
+            [29, 28]
+        );
     }
 
     /// An i7-12700H's CPU sets: six performance cores of two logical
