@@ -1,13 +1,15 @@
 //! The kernel module of Ravana's import table: module handles, paths,
 //! procedures and library loads; debug output, exits and the unhandled-
 //! exception filter; thread priorities and wake boosts, the processors
-//! threads are placed on and the argument list. Every export is bound for
-//! every DLL the module serves.
+//! threads are placed on and the argument list; the waits on one object,
+//! asked before they block. Every export is bound for every DLL the module
+//! serves.
 
 pub mod exits;
 pub mod modules;
 pub mod placing;
 pub mod threads;
+pub mod waits;
 
 /// The module's exports, by name.
 pub fn exports() -> Vec<(&'static str, usize)> {
@@ -94,6 +96,14 @@ pub fn exports() -> Vec<(&'static str, usize)> {
         ),
         ("__p___argc", threads::argc_address as *const () as usize),
         ("__p___argv", threads::argv_address as *const () as usize),
+        (
+            "WaitForSingleObject",
+            waits::wait_for_single_object as *const () as usize,
+        ),
+        (
+            "WaitForSingleObjectEx",
+            waits::wait_for_single_object_ex as *const () as usize,
+        ),
     ]
 }
 #[cfg(test)]

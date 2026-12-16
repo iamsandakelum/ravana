@@ -54,6 +54,32 @@ fn passes_through_only_listed_dlls() {
     );
 }
 
+/// The game's waits on one object are Ravana's, asked before they block,
+/// while its other waits stay Windows' own.
+#[test]
+fn single_object_waits_are_answered() {
+    for symbol in ["WaitForSingleObject", "WaitForSingleObjectEx"] {
+        assert_eq!(
+            classify(
+                "api-ms-win-core-synch-l1-1-0.dll",
+                symbol,
+                PassThrough::Default
+            ),
+            Provenance::Ravana
+        );
+    }
+    for symbol in ["Sleep", "WaitForMultipleObjects"] {
+        assert_eq!(
+            classify(
+                "api-ms-win-core-synch-l1-2-1.dll",
+                symbol,
+                PassThrough::Default
+            ),
+            Provenance::Host
+        );
+    }
+}
+
 /// Case 8.1.4: an override wins over Windows.
 #[test]
 fn overrides_win() {
