@@ -127,22 +127,14 @@ uint mul_hi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u
 void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
     uint heap0_1 = 0u;
-    uint heap1_1 = 0u;
     precise float s0_1 = 0.0f;
     precise float s0_10 = 0.0f;
     uint s0_11 = 0u;
     uint s0_12 = 0u;
     precise float s0_2 = 0.0f;
     precise float s0_29 = 0.0f;
-    precise float s0_30 = 0.0f;
-    uint s0_32 = 0u;
-    uint s0_33 = 0u;
-    precise float s0_34 = 0.0f;
-    uint s0_35 = 0u;
-    uint s0_36 = 0u;
     precise float s0_4 = 0.0f;
     precise float s0_5 = 0.0f;
-    precise float s0_53 = 0.0f;
     precise float s0_6 = 0.0f;
     uint s0_8 = 0u;
     uint s0_9 = 0u;
@@ -152,72 +144,39 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float s10_4 = 0.0f;
     precise float s10_5 = 0.0f;
     precise float s10_6 = 0.0f;
-    precise float s10_7 = 0.0f;
-    precise float s10_8 = 0.0f;
-    precise float s10_9 = 0.0f;
     precise float s11_1 = 0.0f;
     precise float s11_2 = 0.0f;
     precise float s11_3 = 0.0f;
     precise float s11_4 = 0.0f;
     precise float s11_5 = 0.0f;
-    precise float s11_6 = 0.0f;
-    precise float s11_7 = 0.0f;
-    precise float s11_8 = 0.0f;
     precise float s12_1 = 0.0f;
-    precise float s12_10 = 0.0f;
-    precise float s12_11 = 0.0f;
-    precise float s12_12 = 0.0f;
     precise float s12_2 = 0.0f;
     precise float s12_3 = 0.0f;
     precise float s12_4 = 0.0f;
     precise float s12_5 = 0.0f;
     precise float s12_6 = 0.0f;
     precise float s12_7 = 0.0f;
-    precise float s12_8 = 0.0f;
-    precise float s12_9 = 0.0f;
     precise float s13_1 = 0.0f;
-    precise float s13_10 = 0.0f;
-    precise float s13_11 = 0.0f;
-    precise float s13_12 = 0.0f;
     precise float s13_2 = 0.0f;
     precise float s13_3 = 0.0f;
     precise float s13_4 = 0.0f;
     precise float s13_5 = 0.0f;
     precise float s13_6 = 0.0f;
     precise float s13_7 = 0.0f;
-    precise float s13_8 = 0.0f;
-    precise float s13_9 = 0.0f;
     precise float s14_1 = 0.0f;
-    precise float s14_10 = 0.0f;
-    precise float s14_11 = 0.0f;
-    precise float s14_12 = 0.0f;
     precise float s14_2 = 0.0f;
     precise float s14_3 = 0.0f;
     precise float s14_4 = 0.0f;
     precise float s14_5 = 0.0f;
     precise float s14_6 = 0.0f;
     precise float s14_7 = 0.0f;
-    precise float s14_8 = 0.0f;
-    precise float s14_9 = 0.0f;
     precise float s15_1 = 0.0f;
     precise float s15_10 = 0.0f;
     uint s15_11 = 0u;
     precise float s15_12 = 0.0f;
     precise float s15_13 = 0.0f;
     precise float s15_14 = 0.0f;
-    precise float s15_15 = 0.0f;
-    precise float s15_16 = 0.0f;
-    precise float s15_17 = 0.0f;
-    precise float s15_18 = 0.0f;
-    uint s15_19 = 0u;
     precise float s15_2 = 0.0f;
-    precise float s15_20 = 0.0f;
-    uint s15_21 = 0u;
-    precise float s15_22 = 0.0f;
-    uint s15_23 = 0u;
-    precise float s15_24 = 0.0f;
-    precise float s15_25 = 0.0f;
-    precise float s15_26 = 0.0f;
     precise float s15_3 = 0.0f;
     precise float s15_4 = 0.0f;
     precise float s15_5 = 0.0f;
@@ -234,23 +193,8 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float s16_16 = 0.0f;
     precise float s16_17 = 0.0f;
     precise float s16_2 = 0.0f;
-    precise float s16_26 = 0.0f;
-    uint s16_27 = 0u;
-    precise float s16_28 = 0.0f;
-    precise float s16_29 = 0.0f;
     uint s16_3 = 0u;
-    precise float s16_30 = 0.0f;
-    uint s16_31 = 0u;
-    uint s16_32 = 0u;
-    precise float s16_33 = 0.0f;
-    precise float s16_34 = 0.0f;
-    precise float s16_35 = 0.0f;
-    precise float s16_36 = 0.0f;
-    uint s16_38 = 0u;
-    precise float s16_39 = 0.0f;
     precise float s16_4 = 0.0f;
-    precise float s16_40 = 0.0f;
-    precise float s16_41 = 0.0f;
     precise float s16_5 = 0.0f;
     precise float s16_6 = 0.0f;
     uint s16_7 = 0u;
@@ -262,19 +206,7 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float s17_13 = 0.0f;
     precise float s17_14 = 0.0f;
     precise float s17_2 = 0.0f;
-    precise float s17_22 = 0.0f;
-    precise float s17_23 = 0.0f;
-    precise float s17_24 = 0.0f;
-    precise float s17_25 = 0.0f;
-    precise float s17_26 = 0.0f;
-    precise float s17_27 = 0.0f;
-    precise float s17_28 = 0.0f;
-    precise float s17_29 = 0.0f;
     precise float s17_3 = 0.0f;
-    precise float s17_31 = 0.0f;
-    precise float s17_32 = 0.0f;
-    precise float s17_33 = 0.0f;
-    precise float s17_34 = 0.0f;
     precise float s17_4 = 0.0f;
     precise float s17_5 = 0.0f;
     precise float s17_6 = 0.0f;
@@ -288,20 +220,7 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float s18_14 = 0.0f;
     precise float s18_15 = 0.0f;
     precise float s18_2 = 0.0f;
-    precise float s18_23 = 0.0f;
-    precise float s18_24 = 0.0f;
-    precise float s18_25 = 0.0f;
-    uint s18_26 = 0u;
-    uint s18_27 = 0u;
-    precise float s18_28 = 0.0f;
-    precise float s18_29 = 0.0f;
     precise float s18_3 = 0.0f;
-    precise float s18_30 = 0.0f;
-    precise float s18_31 = 0.0f;
-    uint s18_33 = 0u;
-    uint s18_34 = 0u;
-    precise float s18_35 = 0.0f;
-    precise float s18_36 = 0.0f;
     precise float s18_4 = 0.0f;
     uint s18_5 = 0u;
     uint s18_6 = 0u;
@@ -314,18 +233,7 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float s19_12 = 0.0f;
     precise float s19_13 = 0.0f;
     precise float s19_2 = 0.0f;
-    precise float s19_21 = 0.0f;
-    precise float s19_22 = 0.0f;
-    precise float s19_23 = 0.0f;
-    precise float s19_24 = 0.0f;
-    precise float s19_25 = 0.0f;
-    precise float s19_26 = 0.0f;
-    precise float s19_27 = 0.0f;
-    precise float s19_29 = 0.0f;
     precise float s19_3 = 0.0f;
-    precise float s19_30 = 0.0f;
-    precise float s19_31 = 0.0f;
-    precise float s19_32 = 0.0f;
     precise float s19_4 = 0.0f;
     precise float s19_5 = 0.0f;
     precise float s19_6 = 0.0f;
@@ -333,8 +241,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float s19_8 = 0.0f;
     precise float s1_1 = 0.0f;
     precise float s1_2 = 0.0f;
-    precise float s1_25 = 0.0f;
-    precise float s1_27 = 0.0f;
     precise float s1_4 = 0.0f;
     precise float s1_5 = 0.0f;
     precise float s1_6 = 0.0f;
@@ -342,15 +248,7 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float s20_1 = 0.0f;
     uint s20_11 = 0u;
     precise float s20_12 = 0.0f;
-    uint s20_13 = 0u;
-    precise float s20_14 = 0.0f;
-    uint s20_15 = 0u;
-    precise float s20_16 = 0.0f;
-    precise float s20_17 = 0.0f;
-    precise float s20_18 = 0.0f;
     uint s20_2 = 0u;
-    uint s20_22 = 0u;
-    precise float s20_23 = 0.0f;
     precise float s20_3 = 0.0f;
     uint s20_4 = 0u;
     precise float s20_5 = 0.0f;
@@ -358,12 +256,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float s20_7 = 0.0f;
     precise float s21_1 = 0.0f;
     precise float s21_10 = 0.0f;
-    precise float s21_11 = 0.0f;
-    uint s21_12 = 0u;
-    precise float s21_13 = 0.0f;
-    precise float s21_14 = 0.0f;
-    uint s21_15 = 0u;
-    precise float s21_19 = 0.0f;
     precise float s21_2 = 0.0f;
     uint s21_3 = 0u;
     precise float s21_4 = 0.0f;
@@ -371,12 +263,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint s21_6 = 0u;
     precise float s22_1 = 0.0f;
     precise float s22_10 = 0.0f;
-    precise float s22_11 = 0.0f;
-    uint s22_12 = 0u;
-    precise float s22_13 = 0.0f;
-    precise float s22_14 = 0.0f;
-    uint s22_15 = 0u;
-    precise float s22_19 = 0.0f;
     precise float s22_2 = 0.0f;
     uint s22_3 = 0u;
     precise float s22_4 = 0.0f;
@@ -384,12 +270,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint s22_6 = 0u;
     precise float s23_1 = 0.0f;
     precise float s23_10 = 0.0f;
-    precise float s23_11 = 0.0f;
-    uint s23_12 = 0u;
-    precise float s23_13 = 0.0f;
-    precise float s23_14 = 0.0f;
-    uint s23_15 = 0u;
-    precise float s23_19 = 0.0f;
     precise float s23_2 = 0.0f;
     uint s23_3 = 0u;
     precise float s23_4 = 0.0f;
@@ -398,54 +278,28 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float s24_1 = 0.0f;
     uint s24_2 = 0u;
     uint s24_3 = 0u;
-    precise float s24_4 = 0.0f;
-    uint s24_5 = 0u;
-    uint s24_6 = 0u;
     precise float s25_1 = 0.0f;
     uint s25_2 = 0u;
     uint s25_3 = 0u;
-    precise float s25_4 = 0.0f;
-    uint s25_5 = 0u;
-    uint s25_6 = 0u;
     precise float s26_1 = 0.0f;
     uint s26_2 = 0u;
     uint s26_3 = 0u;
-    precise float s26_4 = 0.0f;
-    uint s26_5 = 0u;
-    uint s26_6 = 0u;
     precise float s27_1 = 0.0f;
     uint s27_2 = 0u;
     uint s27_3 = 0u;
-    precise float s27_4 = 0.0f;
-    uint s27_5 = 0u;
-    uint s27_6 = 0u;
     precise float s28_1 = 0.0f;
     uint s28_2 = 0u;
     uint s28_3 = 0u;
     precise float s28_4 = 0.0f;
-    precise float s28_5 = 0.0f;
-    uint s28_6 = 0u;
-    uint s28_7 = 0u;
-    precise float s28_8 = 0.0f;
     precise float s29_1 = 0.0f;
     uint s29_2 = 0u;
     uint s29_3 = 0u;
     precise float s29_4 = 0.0f;
-    precise float s29_5 = 0.0f;
-    uint s29_6 = 0u;
-    uint s29_7 = 0u;
-    precise float s29_8 = 0.0f;
     precise float s2_1 = 0.0f;
     uint s2_10 = 0u;
     uint s2_11 = 0u;
     uint s2_12 = 0u;
     precise float s2_2 = 0.0f;
-    uint s2_29 = 0u;
-    uint s2_30 = 0u;
-    precise float s2_31 = 0.0f;
-    uint s2_33 = 0u;
-    uint s2_34 = 0u;
-    uint s2_35 = 0u;
     precise float s2_4 = 0.0f;
     precise float s2_5 = 0.0f;
     uint s2_6 = 0u;
@@ -455,99 +309,52 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint s30_2 = 0u;
     uint s30_3 = 0u;
     precise float s30_4 = 0.0f;
-    precise float s30_5 = 0.0f;
-    uint s30_6 = 0u;
-    uint s30_7 = 0u;
-    precise float s30_8 = 0.0f;
     precise float s31_1 = 0.0f;
     uint s31_2 = 0u;
     precise float s31_3 = 0.0f;
     precise float s31_4 = 0.0f;
-    precise float s31_5 = 0.0f;
-    uint s31_6 = 0u;
-    precise float s31_7 = 0.0f;
-    precise float s31_8 = 0.0f;
     precise float s32_1 = 0.0f;
     precise float s32_2 = 0.0f;
     precise float s32_3 = 0.0f;
     uint s32_4 = 0u;
-    precise float s32_5 = 0.0f;
-    precise float s32_6 = 0.0f;
-    uint s32_7 = 0u;
     precise float s33_1 = 0.0f;
     precise float s33_2 = 0.0f;
     precise float s33_3 = 0.0f;
     uint s33_4 = 0u;
-    precise float s33_5 = 0.0f;
-    precise float s33_6 = 0.0f;
-    uint s33_7 = 0u;
     precise float s34_1 = 0.0f;
     precise float s34_2 = 0.0f;
     uint s34_3 = 0u;
-    precise float s34_4 = 0.0f;
-    precise float s34_5 = 0.0f;
-    uint s34_6 = 0u;
     precise float s35_1 = 0.0f;
     precise float s35_2 = 0.0f;
     uint s35_3 = 0u;
     precise float s35_4 = 0.0f;
-    precise float s35_5 = 0.0f;
-    precise float s35_6 = 0.0f;
-    uint s35_7 = 0u;
-    precise float s35_8 = 0.0f;
     precise float s36_1 = 0.0f;
-    precise float s36_2 = 0.0f;
     precise float s37_1 = 0.0f;
-    precise float s37_2 = 0.0f;
     precise float s38_1 = 0.0f;
-    precise float s38_2 = 0.0f;
     precise float s39_1 = 0.0f;
-    precise float s39_2 = 0.0f;
     precise float s3_1 = 0.0f;
     uint s3_2 = 0u;
-    precise float s3_26 = 0.0f;
-    uint s3_28 = 0u;
     precise float s3_3 = 0.0f;
     precise float s3_5 = 0.0f;
     precise float s3_6 = 0.0f;
     precise float s3_7 = 0.0f;
     uint s3_9 = 0u;
     precise float s40_1 = 0.0f;
-    precise float s40_3 = 0.0f;
     precise float s41_1 = 0.0f;
-    precise float s41_3 = 0.0f;
     precise float s42_1 = 0.0f;
     uint s42_2 = 0u;
-    precise float s42_4 = 0.0f;
-    uint s42_5 = 0u;
     precise float s43_1 = 0.0f;
-    precise float s43_3 = 0.0f;
     precise float s44_1 = 0.0f;
-    precise float s44_3 = 0.0f;
     precise float s45_1 = 0.0f;
-    precise float s45_3 = 0.0f;
     uint s46_1 = 0u;
-    uint s46_3 = 0u;
     precise float s47_1 = 0.0f;
-    precise float s47_3 = 0.0f;
-    precise float s48_1 = 0.0f;
-    uint s48_2 = 0u;
-    precise float s49_1 = 0.0f;
-    precise float s49_2 = 0.0f;
-    precise float s50_1 = 0.0f;
-    uint s50_2 = 0u;
-    precise float s51_1 = 0.0f;
     precise float s52_1 = 0.0f;
     uint s52_2 = 0u;
-    precise float s52_3 = 0.0f;
     precise float s53_1 = 0.0f;
     precise float s53_2 = 0.0f;
-    precise float s53_3 = 0.0f;
     precise float s54_1 = 0.0f;
     uint s54_2 = 0u;
-    precise float s54_3 = 0.0f;
     precise float s55_1 = 0.0f;
-    precise float s55_2 = 0.0f;
     precise float s56_1 = 0.0f;
     precise float s57_1 = 0.0f;
     precise float s58_1 = 0.0f;
@@ -560,7 +367,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float s69_1 = 0.0f;
     precise float s70_1 = 0.0f;
     precise float s71_1 = 0.0f;
-    uint s74_1 = 0u;
     precise float s82_1 = 0.0f;
     precise float s83_1 = 0.0f;
     uint s85_1 = 0u;
@@ -574,17 +380,7 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint s8_13 = 0u;
     precise float s8_14 = 0.0f;
     precise float s8_15 = 0.0f;
-    precise float s8_16 = 0.0f;
-    precise float s8_17 = 0.0f;
-    uint s8_18 = 0u;
-    uint s8_19 = 0u;
     precise float s8_2 = 0.0f;
-    precise float s8_21 = 0.0f;
-    precise float s8_22 = 0.0f;
-    uint s8_23 = 0u;
-    uint s8_26 = 0u;
-    precise float s8_27 = 0.0f;
-    precise float s8_28 = 0.0f;
     precise float s8_3 = 0.0f;
     precise float s8_4 = 0.0f;
     uint s8_5 = 0u;
@@ -592,17 +388,12 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float s8_8 = 0.0f;
     precise float s8_9 = 0.0f;
     precise float s9_1 = 0.0f;
-    precise float s9_10 = 0.0f;
     precise float s9_2 = 0.0f;
     precise float s9_3 = 0.0f;
     precise float s9_4 = 0.0f;
     precise float s9_5 = 0.0f;
     precise float s9_6 = 0.0f;
-    precise float s9_7 = 0.0f;
-    precise float s9_8 = 0.0f;
-    precise float s9_9 = 0.0f;
     uint v0_2 = 0u;
-    precise float v10_10 = 0.0f;
     precise float v10_3 = 0.0f;
     uint v10_5 = 0u;
     precise float v10_6 = 0.0f;
@@ -612,13 +403,11 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v11_12 = 0.0f;
     precise float v11_13 = 0.0f;
     uint v11_15 = 0u;
-    uint v11_17 = 0u;
     uint v11_3 = 0u;
     precise float v11_6 = 0.0f;
     precise float v12_10 = 0.0f;
     precise float v12_11 = 0.0f;
     uint v12_13 = 0u;
-    uint v12_19 = 0u;
     precise float v12_6 = 0.0f;
     uint v12_9 = 0u;
     uint v13_1 = 0u;
@@ -629,16 +418,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint v13_20 = 0u;
     uint v13_21 = 0u;
     uint v13_22 = 0u;
-    precise float v13_28 = 0.0f;
-    precise float v13_29 = 0.0f;
-    precise float v13_31 = 0.0f;
-    precise float v13_33 = 0.0f;
-    precise float v13_35 = 0.0f;
-    precise float v13_36 = 0.0f;
-    precise float v13_38 = 0.0f;
-    uint v13_42 = 0u;
-    uint v13_43 = 0u;
-    uint v13_44 = 0u;
     precise float v13_6 = 0.0f;
     precise float v13_7 = 0.0f;
     precise float v13_9 = 0.0f;
@@ -648,24 +427,15 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v14_16 = 0.0f;
     precise float v14_17 = 0.0f;
     precise float v14_18 = 0.0f;
-    precise float v14_21 = 0.0f;
-    precise float v14_23 = 0.0f;
-    precise float v14_26 = 0.0f;
-    precise float v14_27 = 0.0f;
-    precise float v14_28 = 0.0f;
     precise float v14_4 = 0.0f;
     precise float v14_8 = 0.0f;
     precise float v14_9 = 0.0f;
     precise float v15_10 = 0.0f;
     uint v15_12 = 0u;
-    precise float v15_16 = 0.0f;
-    uint v15_18 = 0u;
     uint v15_5 = 0u;
     precise float v15_8 = 0.0f;
     precise float v15_9 = 0.0f;
     uint v16_12 = 0u;
-    precise float v16_15 = 0.0f;
-    uint v16_19 = 0u;
     precise float v16_6 = 0.0f;
     precise float v16_7 = 0.0f;
     precise float v16_8 = 0.0f;
@@ -675,11 +445,7 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v17_17 = 0.0f;
     uint v17_21 = 0u;
     uint v17_23 = 0u;
-    precise float v17_26 = 0.0f;
-    precise float v17_28 = 0.0f;
     uint v17_3 = 0u;
-    uint v17_32 = 0u;
-    uint v17_34 = 0u;
     precise float v17_5 = 0.0f;
     precise float v17_6 = 0.0f;
     precise float v17_7 = 0.0f;
@@ -707,28 +473,7 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v18_42 = 0.0f;
     precise float v18_43 = 0.0f;
     precise float v18_47 = 0.0f;
-    uint v18_50 = 0u;
-    precise float v18_53 = 0.0f;
-    precise float v18_54 = 0.0f;
-    precise float v18_55 = 0.0f;
-    precise float v18_56 = 0.0f;
-    precise float v18_57 = 0.0f;
-    uint v18_58 = 0u;
-    precise float v18_61 = 0.0f;
-    uint v18_63 = 0u;
-    uint v18_64 = 0u;
-    precise float v18_65 = 0.0f;
-    uint v18_66 = 0u;
-    uint v18_69 = 0u;
-    precise float v18_71 = 0.0f;
-    precise float v18_74 = 0.0f;
-    precise float v18_78 = 0.0f;
-    precise float v18_79 = 0.0f;
     precise float v18_8 = 0.0f;
-    precise float v18_80 = 0.0f;
-    precise float v18_81 = 0.0f;
-    precise float v18_82 = 0.0f;
-    precise float v18_86 = 0.0f;
     precise float v18_9 = 0.0f;
     precise float v19_1 = 0.0f;
     precise float v19_12 = 0.0f;
@@ -753,32 +498,9 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v19_48 = 0.0f;
     precise float v19_49 = 0.0f;
     precise float v19_53 = 0.0f;
-    precise float v19_55 = 0.0f;
-    precise float v19_58 = 0.0f;
-    precise float v19_59 = 0.0f;
     precise float v19_6 = 0.0f;
-    precise float v19_61 = 0.0f;
-    uint v19_62 = 0u;
-    precise float v19_65 = 0.0f;
-    precise float v19_69 = 0.0f;
-    precise float v19_70 = 0.0f;
-    precise float v19_71 = 0.0f;
-    precise float v19_72 = 0.0f;
-    precise float v19_73 = 0.0f;
-    precise float v19_74 = 0.0f;
-    precise float v19_75 = 0.0f;
-    precise float v19_77 = 0.0f;
     precise float v19_8 = 0.0f;
-    uint v19_85 = 0u;
-    uint v19_86 = 0u;
-    precise float v19_88 = 0.0f;
-    precise float v19_89 = 0.0f;
     precise float v19_9 = 0.0f;
-    precise float v19_90 = 0.0f;
-    precise float v19_91 = 0.0f;
-    precise float v19_92 = 0.0f;
-    precise float v19_93 = 0.0f;
-    precise float v19_97 = 0.0f;
     uint v1_2 = 0u;
     precise float v20_1 = 0.0f;
     precise float v20_16 = 0.0f;
@@ -800,39 +522,13 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v20_40 = 0.0f;
     precise float v20_41 = 0.0f;
     precise float v20_42 = 0.0f;
-    precise float v20_52 = 0.0f;
-    precise float v20_53 = 0.0f;
-    precise float v20_58 = 0.0f;
-    precise float v20_61 = 0.0f;
-    uint v20_62 = 0u;
-    precise float v20_64 = 0.0f;
-    precise float v20_65 = 0.0f;
-    precise float v20_66 = 0.0f;
-    precise float v20_67 = 0.0f;
-    precise float v20_68 = 0.0f;
-    precise float v20_69 = 0.0f;
     precise float v20_7 = 0.0f;
-    precise float v20_72 = 0.0f;
-    precise float v20_73 = 0.0f;
-    precise float v20_74 = 0.0f;
-    precise float v20_75 = 0.0f;
-    precise float v20_76 = 0.0f;
-    precise float v20_77 = 0.0f;
-    precise float v20_78 = 0.0f;
     uint v21_1 = 0u;
     uint v21_10 = 0u;
     precise float v21_12 = 0.0f;
     uint v21_16 = 0u;
     precise float v21_17 = 0.0f;
-    uint v21_19 = 0u;
-    precise float v21_21 = 0.0f;
-    uint v21_24 = 0u;
-    uint v21_25 = 0u;
-    uint v21_26 = 0u;
-    precise float v21_28 = 0.0f;
     uint v21_3 = 0u;
-    uint v21_32 = 0u;
-    precise float v21_33 = 0.0f;
     precise float v21_5 = 0.0f;
     uint v21_8 = 0u;
     uint v21_9 = 0u;
@@ -859,33 +555,8 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v22_42 = 0.0f;
     precise float v22_43 = 0.0f;
     precise float v22_44 = 0.0f;
-    precise float v22_50 = 0.0f;
-    precise float v22_52 = 0.0f;
-    uint v22_54 = 0u;
-    uint v22_57 = 0u;
-    precise float v22_59 = 0.0f;
     precise float v22_6 = 0.0f;
-    uint v22_60 = 0u;
-    precise float v22_63 = 0.0f;
-    uint v22_64 = 0u;
-    uint v22_65 = 0u;
-    precise float v22_67 = 0.0f;
-    precise float v22_68 = 0.0f;
-    precise float v22_69 = 0.0f;
-    precise float v22_70 = 0.0f;
-    precise float v22_71 = 0.0f;
-    precise float v22_72 = 0.0f;
-    precise float v22_77 = 0.0f;
     precise float v22_8 = 0.0f;
-    precise float v22_81 = 0.0f;
-    precise float v22_83 = 0.0f;
-    precise float v22_84 = 0.0f;
-    precise float v22_85 = 0.0f;
-    precise float v22_86 = 0.0f;
-    precise float v22_87 = 0.0f;
-    precise float v22_88 = 0.0f;
-    precise float v22_89 = 0.0f;
-    precise float v22_90 = 0.0f;
     uint v23_1 = 0u;
     precise float v23_10 = 0.0f;
     uint v23_15 = 0u;
@@ -914,34 +585,10 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v23_47 = 0.0f;
     uint v23_49 = 0u;
     precise float v23_5 = 0.0f;
-    precise float v23_52 = 0.0f;
-    precise float v23_53 = 0.0f;
-    precise float v23_56 = 0.0f;
-    precise float v23_57 = 0.0f;
     precise float v23_6 = 0.0f;
-    precise float v23_61 = 0.0f;
-    precise float v23_62 = 0.0f;
-    precise float v23_63 = 0.0f;
-    precise float v23_64 = 0.0f;
-    precise float v23_65 = 0.0f;
-    precise float v23_67 = 0.0f;
-    precise float v23_68 = 0.0f;
-    uint v23_69 = 0u;
-    precise float v23_71 = 0.0f;
-    precise float v23_72 = 0.0f;
-    uint v23_73 = 0u;
-    precise float v23_74 = 0.0f;
-    precise float v23_75 = 0.0f;
-    precise float v23_76 = 0.0f;
-    precise float v23_77 = 0.0f;
-    precise float v23_78 = 0.0f;
-    precise float v23_79 = 0.0f;
-    uint v23_81 = 0u;
     precise float v24_1 = 0.0f;
     uint v24_2 = 0u;
     precise float v24_3 = 0.0f;
-    uint v24_4 = 0u;
-    precise float v24_5 = 0.0f;
     precise float v25_1 = 0.0f;
     precise float v25_10 = 0.0f;
     precise float v25_12 = 0.0f;
@@ -966,72 +613,13 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v25_37 = 0.0f;
     precise float v25_38 = 0.0f;
     precise float v25_39 = 0.0f;
-    uint v25_42 = 0u;
-    uint v25_46 = 0u;
-    uint v25_47 = 0u;
-    uint v25_48 = 0u;
-    precise float v25_49 = 0.0f;
-    precise float v25_50 = 0.0f;
-    precise float v25_52 = 0.0f;
-    precise float v25_53 = 0.0f;
-    precise float v25_56 = 0.0f;
-    precise float v25_57 = 0.0f;
-    precise float v25_58 = 0.0f;
-    precise float v25_59 = 0.0f;
     uint v25_6 = 0u;
-    precise float v25_60 = 0.0f;
-    precise float v25_61 = 0.0f;
-    precise float v25_62 = 0.0f;
-    precise float v25_63 = 0.0f;
-    precise float v25_65 = 0.0f;
-    precise float v25_67 = 0.0f;
-    precise float v25_69 = 0.0f;
     uint v25_7 = 0u;
-    precise float v25_70 = 0.0f;
-    precise float v25_73 = 0.0f;
-    precise float v25_74 = 0.0f;
-    precise float v25_75 = 0.0f;
-    precise float v25_76 = 0.0f;
-    precise float v25_77 = 0.0f;
-    precise float v25_78 = 0.0f;
     uint v25_8 = 0u;
     precise float v25_9 = 0.0f;
     precise float v26_1 = 0.0f;
-    precise float v26_100 = 0.0f;
-    uint v26_101 = 0u;
-    precise float v26_103 = 0.0f;
-    precise float v26_106 = 0.0f;
-    precise float v26_107 = 0.0f;
-    precise float v26_108 = 0.0f;
-    precise float v26_109 = 0.0f;
-    uint v26_111 = 0u;
-    precise float v26_112 = 0.0f;
-    uint v26_113 = 0u;
-    precise float v26_116 = 0.0f;
-    uint v26_117 = 0u;
     uint v26_12 = 0u;
-    precise float v26_120 = 0.0f;
-    uint v26_121 = 0u;
-    uint v26_124 = 0u;
-    precise float v26_126 = 0.0f;
-    precise float v26_127 = 0.0f;
     uint v26_13 = 0u;
-    precise float v26_133 = 0.0f;
-    precise float v26_134 = 0.0f;
-    uint v26_136 = 0u;
-    uint v26_137 = 0u;
-    precise float v26_139 = 0.0f;
-    uint v26_141 = 0u;
-    precise float v26_142 = 0.0f;
-    uint v26_143 = 0u;
-    precise float v26_146 = 0.0f;
-    uint v26_147 = 0u;
-    precise float v26_150 = 0.0f;
-    uint v26_151 = 0u;
-    precise float v26_154 = 0.0f;
-    uint v26_155 = 0u;
-    uint v26_158 = 0u;
-    precise float v26_160 = 0.0f;
     precise float v26_18 = 0.0f;
     precise float v26_20 = 0.0f;
     uint v26_21 = 0u;
@@ -1067,60 +655,13 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint v26_74 = 0u;
     uint v26_77 = 0u;
     precise float v26_79 = 0.0f;
-    uint v26_84 = 0u;
-    precise float v26_85 = 0.0f;
-    precise float v26_89 = 0.0f;
     precise float v26_9 = 0.0f;
-    uint v26_92 = 0u;
-    uint v26_93 = 0u;
-    precise float v26_98 = 0.0f;
     uint v27_1 = 0u;
     precise float v27_102 = 0.0f;
-    uint v27_105 = 0u;
-    uint v27_111 = 0u;
-    precise float v27_116 = 0.0f;
-    uint v27_121 = 0u;
-    precise float v27_122 = 0.0f;
-    precise float v27_127 = 0.0f;
-    precise float v27_128 = 0.0f;
     precise float v27_13 = 0.0f;
-    uint v27_130 = 0u;
-    uint v27_131 = 0u;
-    precise float v27_133 = 0.0f;
-    uint v27_137 = 0u;
-    precise float v27_142 = 0.0f;
-    precise float v27_143 = 0.0f;
-    precise float v27_144 = 0.0f;
-    precise float v27_145 = 0.0f;
-    uint v27_146 = 0u;
-    precise float v27_148 = 0.0f;
-    uint v27_149 = 0u;
-    precise float v27_152 = 0.0f;
-    uint v27_156 = 0u;
-    uint v27_157 = 0u;
-    uint v27_160 = 0u;
-    uint v27_161 = 0u;
-    precise float v27_165 = 0.0f;
-    precise float v27_170 = 0.0f;
-    uint v27_172 = 0u;
-    precise float v27_174 = 0.0f;
-    uint v27_176 = 0u;
-    uint v27_177 = 0u;
-    precise float v27_178 = 0.0f;
-    precise float v27_179 = 0.0f;
     uint v27_18 = 0u;
-    uint v27_183 = 0u;
-    uint v27_186 = 0u;
-    uint v27_187 = 0u;
     precise float v27_19 = 0.0f;
-    precise float v27_191 = 0.0f;
-    uint v27_195 = 0u;
-    uint v27_196 = 0u;
-    uint v27_199 = 0u;
     uint v27_2 = 0u;
-    precise float v27_200 = 0.0f;
-    uint v27_201 = 0u;
-    uint v27_204 = 0u;
     precise float v27_24 = 0.0f;
     precise float v27_25 = 0.0f;
     uint v27_27 = 0u;
@@ -1157,48 +698,9 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint v27_99 = 0u;
     precise float v28_1 = 0.0f;
     precise float v28_10 = 0.0f;
-    uint v28_101 = 0u;
-    precise float v28_105 = 0.0f;
-    precise float v28_107 = 0.0f;
-    precise float v28_109 = 0.0f;
-    uint v28_112 = 0u;
-    precise float v28_113 = 0.0f;
-    precise float v28_116 = 0.0f;
-    uint v28_119 = 0u;
-    uint v28_121 = 0u;
-    uint v28_124 = 0u;
-    uint v28_127 = 0u;
     uint v28_13 = 0u;
-    precise float v28_130 = 0.0f;
-    uint v28_136 = 0u;
-    precise float v28_138 = 0.0f;
-    precise float v28_139 = 0.0f;
     precise float v28_14 = 0.0f;
-    precise float v28_140 = 0.0f;
-    precise float v28_141 = 0.0f;
-    uint v28_142 = 0u;
-    uint v28_144 = 0u;
-    uint v28_145 = 0u;
-    uint v28_150 = 0u;
-    precise float v28_154 = 0.0f;
-    uint v28_159 = 0u;
-    uint v28_162 = 0u;
-    precise float v28_163 = 0.0f;
-    uint v28_164 = 0u;
-    precise float v28_166 = 0.0f;
-    uint v28_167 = 0u;
-    precise float v28_168 = 0.0f;
     precise float v28_17 = 0.0f;
-    precise float v28_171 = 0.0f;
-    precise float v28_173 = 0.0f;
-    uint v28_174 = 0u;
-    precise float v28_178 = 0.0f;
-    uint v28_182 = 0u;
-    uint v28_183 = 0u;
-    precise float v28_187 = 0.0f;
-    uint v28_192 = 0u;
-    uint v28_195 = 0u;
-    uint v28_196 = 0u;
     uint v28_2 = 0u;
     uint v28_20 = 0u;
     uint v28_22 = 0u;
@@ -1236,32 +738,7 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint v28_99 = 0u;
     precise float v29_1 = 0.0f;
     precise float v29_10 = 0.0f;
-    precise float v29_100 = 0.0f;
-    uint v29_101 = 0u;
-    uint v29_102 = 0u;
-    precise float v29_103 = 0.0f;
-    precise float v29_106 = 0.0f;
-    uint v29_108 = 0u;
-    uint v29_109 = 0u;
-    precise float v29_110 = 0.0f;
-    uint v29_112 = 0u;
-    uint v29_113 = 0u;
-    precise float v29_114 = 0.0f;
-    uint v29_115 = 0u;
-    precise float v29_117 = 0.0f;
-    uint v29_118 = 0u;
-    precise float v29_121 = 0.0f;
-    precise float v29_122 = 0.0f;
-    precise float v29_123 = 0.0f;
-    uint v29_124 = 0u;
-    precise float v29_127 = 0.0f;
-    precise float v29_128 = 0.0f;
     uint v29_13 = 0u;
-    uint v29_130 = 0u;
-    uint v29_131 = 0u;
-    uint v29_132 = 0u;
-    precise float v29_133 = 0.0f;
-    precise float v29_135 = 0.0f;
     precise float v29_14 = 0.0f;
     precise float v29_15 = 0.0f;
     uint v29_16 = 0u;
@@ -1301,36 +778,11 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint v29_64 = 0u;
     precise float v29_65 = 0.0f;
     uint v29_67 = 0u;
-    precise float v29_68 = 0.0f;
-    precise float v29_69 = 0.0f;
     precise float v29_7 = 0.0f;
-    precise float v29_70 = 0.0f;
-    precise float v29_72 = 0.0f;
-    precise float v29_73 = 0.0f;
-    precise float v29_76 = 0.0f;
-    uint v29_79 = 0u;
-    precise float v29_80 = 0.0f;
-    precise float v29_81 = 0.0f;
-    uint v29_82 = 0u;
-    uint v29_85 = 0u;
-    uint v29_86 = 0u;
-    precise float v29_88 = 0.0f;
-    precise float v29_96 = 0.0f;
-    uint v29_98 = 0u;
-    uint v29_99 = 0u;
     precise float v2_2 = 0.0f;
     uint v2_7 = 0u;
     uint v30_1 = 0u;
     uint v30_10 = 0u;
-    uint v30_100 = 0u;
-    precise float v30_101 = 0.0f;
-    precise float v30_102 = 0.0f;
-    precise float v30_105 = 0.0f;
-    uint v30_123 = 0u;
-    precise float v30_126 = 0.0f;
-    precise float v30_127 = 0.0f;
-    precise float v30_128 = 0.0f;
-    uint v30_133 = 0u;
     uint v30_15 = 0u;
     precise float v30_16 = 0.0f;
     uint v30_18 = 0u;
@@ -1347,23 +799,7 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v30_52 = 0.0f;
     uint v30_53 = 0u;
     uint v30_57 = 0u;
-    uint v30_75 = 0u;
-    uint v30_83 = 0u;
-    uint v30_88 = 0u;
-    precise float v30_89 = 0.0f;
-    uint v30_91 = 0u;
-    uint v30_92 = 0u;
-    precise float v30_95 = 0.0f;
-    precise float v30_96 = 0.0f;
-    precise float v30_97 = 0.0f;
-    precise float v31_104 = 0.0f;
-    uint v31_110 = 0u;
-    uint v31_112 = 0u;
     precise float v31_12 = 0.0f;
-    precise float v31_124 = 0.0f;
-    precise float v31_125 = 0.0f;
-    uint v31_126 = 0u;
-    uint v31_128 = 0u;
     precise float v31_17 = 0.0f;
     uint v31_22 = 0u;
     uint v31_23 = 0u;
@@ -1382,16 +818,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v31_60 = 0.0f;
     uint v31_61 = 0u;
     precise float v31_63 = 0.0f;
-    precise float v31_73 = 0.0f;
-    precise float v31_74 = 0.0f;
-    precise float v31_75 = 0.0f;
-    precise float v31_81 = 0.0f;
-    precise float v31_86 = 0.0f;
-    uint v31_91 = 0u;
-    uint v31_92 = 0u;
-    uint v31_93 = 0u;
-    uint v31_97 = 0u;
-    uint v31_98 = 0u;
     uint v32_13 = 0u;
     precise float v32_14 = 0.0f;
     uint v32_20 = 0u;
@@ -1402,15 +828,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v32_3 = 0.0f;
     precise float v32_4 = 0.0f;
     uint v32_40 = 0u;
-    precise float v32_51 = 0.0f;
-    uint v32_56 = 0u;
-    uint v32_60 = 0u;
-    precise float v32_61 = 0.0f;
-    uint v32_67 = 0u;
-    precise float v32_69 = 0.0f;
-    precise float v32_71 = 0.0f;
-    precise float v32_72 = 0.0f;
-    uint v32_88 = 0u;
     uint v32_9 = 0u;
     precise float v33_11 = 0.0f;
     uint v33_13 = 0u;
@@ -1418,19 +835,11 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v33_24 = 0.0f;
     precise float v33_3 = 0.0f;
     uint v33_31 = 0u;
-    precise float v33_37 = 0.0f;
-    precise float v33_41 = 0.0f;
-    uint v33_43 = 0u;
-    precise float v33_46 = 0.0f;
-    precise float v33_54 = 0.0f;
     precise float v33_7 = 0.0f;
     precise float v34_1 = 0.0f;
     uint v34_2 = 0u;
     precise float v34_3 = 0.0f;
     precise float v34_4 = 0.0f;
-    uint v34_7 = 0u;
-    precise float v34_8 = 0.0f;
-    precise float v34_9 = 0.0f;
     precise float v35_1 = 0.0f;
     uint v35_15 = 0u;
     uint v35_16 = 0u;
@@ -1438,14 +847,7 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v35_28 = 0.0f;
     precise float v35_44 = 0.0f;
     precise float v35_46 = 0.0f;
-    uint v35_56 = 0u;
-    uint v35_57 = 0u;
     uint v35_6 = 0u;
-    precise float v35_61 = 0.0f;
-    precise float v35_69 = 0.0f;
-    precise float v35_85 = 0.0f;
-    precise float v35_87 = 0.0f;
-    precise float v36_102 = 0.0f;
     precise float v36_11 = 0.0f;
     precise float v36_12 = 0.0f;
     uint v36_13 = 0u;
@@ -1456,24 +858,11 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v36_3 = 0.0f;
     uint v36_4 = 0u;
     precise float v36_55 = 0.0f;
-    precise float v36_59 = 0.0f;
-    uint v36_60 = 0u;
-    uint v36_61 = 0u;
-    precise float v36_62 = 0.0f;
-    precise float v36_67 = 0.0f;
-    precise float v36_68 = 0.0f;
     precise float v37_1 = 0.0f;
     precise float v37_12 = 0.0f;
     uint v37_13 = 0u;
     precise float v37_16 = 0.0f;
     precise float v37_19 = 0.0f;
-    precise float v37_22 = 0.0f;
-    uint v37_23 = 0u;
-    precise float v37_24 = 0.0f;
-    precise float v37_27 = 0.0f;
-    uint v37_28 = 0u;
-    precise float v37_31 = 0.0f;
-    precise float v37_34 = 0.0f;
     uint v37_4 = 0u;
     uint v37_5 = 0u;
     precise float v37_7 = 0.0f;
@@ -1487,13 +876,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint v38_19 = 0u;
     uint v38_2 = 0u;
     precise float v38_20 = 0.0f;
-    precise float v38_24 = 0.0f;
-    uint v38_27 = 0u;
-    uint v38_28 = 0u;
-    precise float v38_30 = 0.0f;
-    precise float v38_31 = 0.0f;
-    uint v38_35 = 0u;
-    precise float v38_36 = 0.0f;
     precise float v38_5 = 0.0f;
     precise float v38_6 = 0.0f;
     precise float v38_8 = 0.0f;
@@ -1505,13 +887,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint v39_19 = 0u;
     uint v39_20 = 0u;
     precise float v39_22 = 0.0f;
-    precise float v39_23 = 0.0f;
-    precise float v39_25 = 0.0f;
-    precise float v39_26 = 0.0f;
-    precise float v39_28 = 0.0f;
-    uint v39_32 = 0u;
-    uint v39_33 = 0u;
-    precise float v39_35 = 0.0f;
     precise float v39_4 = 0.0f;
     uint v39_8 = 0u;
     uint v3_10 = 0u;
@@ -1536,18 +911,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v3_58 = 0.0f;
     uint v3_60 = 0u;
     uint v3_61 = 0u;
-    precise float v3_62 = 0.0f;
-    uint v3_66 = 0u;
-    precise float v3_75 = 0.0f;
-    precise float v3_78 = 0.0f;
-    uint v3_79 = 0u;
-    uint v3_80 = 0u;
-    uint v3_82 = 0u;
-    uint v3_83 = 0u;
-    precise float v3_86 = 0.0f;
-    precise float v3_87 = 0.0f;
-    uint v3_89 = 0u;
-    uint v3_90 = 0u;
     precise float v40_1 = 0.0f;
     precise float v40_11 = 0.0f;
     precise float v40_16 = 0.0f;
@@ -1557,11 +920,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v40_27 = 0.0f;
     uint v40_3 = 0u;
     uint v40_4 = 0u;
-    precise float v40_40 = 0.0f;
-    precise float v40_45 = 0.0f;
-    precise float v40_46 = 0.0f;
-    precise float v40_48 = 0.0f;
-    precise float v40_56 = 0.0f;
     precise float v40_7 = 0.0f;
     precise float v40_8 = 0.0f;
     precise float v41_1 = 0.0f;
@@ -1572,28 +930,12 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v41_18 = 0.0f;
     precise float v41_19 = 0.0f;
     precise float v41_26 = 0.0f;
-    precise float v41_37 = 0.0f;
-    uint v41_38 = 0u;
-    precise float v41_43 = 0.0f;
-    precise float v41_44 = 0.0f;
-    precise float v41_45 = 0.0f;
     precise float v41_5 = 0.0f;
-    precise float v41_52 = 0.0f;
     precise float v41_6 = 0.0f;
     uint v41_7 = 0u;
     precise float v41_8 = 0.0f;
     precise float v42_1 = 0.0f;
     uint v42_10 = 0u;
-    precise float v42_103 = 0.0f;
-    precise float v42_108 = 0.0f;
-    precise float v42_113 = 0.0f;
-    precise float v42_118 = 0.0f;
-    precise float v42_123 = 0.0f;
-    precise float v42_128 = 0.0f;
-    precise float v42_133 = 0.0f;
-    precise float v42_138 = 0.0f;
-    precise float v42_143 = 0.0f;
-    precise float v42_148 = 0.0f;
     uint v42_16 = 0u;
     uint v42_17 = 0u;
     precise float v42_18 = 0.0f;
@@ -1613,21 +955,9 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v42_73 = 0.0f;
     precise float v42_78 = 0.0f;
     precise float v42_8 = 0.0f;
-    uint v42_80 = 0u;
-    uint v42_86 = 0u;
-    uint v42_87 = 0u;
-    precise float v42_88 = 0.0f;
-    precise float v42_90 = 0.0f;
-    precise float v42_92 = 0.0f;
     precise float v43_1 = 0.0f;
-    precise float v43_103 = 0.0f;
-    precise float v43_108 = 0.0f;
     uint v43_11 = 0u;
-    precise float v43_113 = 0.0f;
-    precise float v43_118 = 0.0f;
     precise float v43_12 = 0.0f;
-    precise float v43_123 = 0.0f;
-    precise float v43_128 = 0.0f;
     precise float v43_14 = 0.0f;
     precise float v43_16 = 0.0f;
     uint v43_2 = 0u;
@@ -1643,16 +973,7 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v43_6 = 0.0f;
     precise float v43_62 = 0.0f;
     precise float v43_67 = 0.0f;
-    uint v43_69 = 0u;
-    uint v43_72 = 0u;
-    precise float v43_73 = 0.0f;
-    precise float v43_75 = 0.0f;
-    precise float v43_77 = 0.0f;
     uint v43_8 = 0u;
-    precise float v43_83 = 0.0f;
-    precise float v43_88 = 0.0f;
-    precise float v43_93 = 0.0f;
-    precise float v43_98 = 0.0f;
     precise float v44_1 = 0.0f;
     uint v44_11 = 0u;
     uint v44_16 = 0u;
@@ -1661,21 +982,13 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v44_22 = 0.0f;
     uint v44_3 = 0u;
     uint v44_4 = 0u;
-    uint v44_48 = 0u;
-    uint v44_53 = 0u;
-    precise float v44_57 = 0.0f;
-    precise float v44_59 = 0.0f;
     precise float v44_6 = 0.0f;
     precise float v45_1 = 0.0f;
     uint v45_11 = 0u;
     precise float v45_15 = 0.0f;
     precise float v45_17 = 0.0f;
-    uint v45_19 = 0u;
     precise float v45_2 = 0.0f;
-    uint v45_24 = 0u;
-    precise float v45_28 = 0.0f;
     uint v45_3 = 0u;
-    precise float v45_30 = 0.0f;
     precise float v45_5 = 0.0f;
     uint v45_6 = 0u;
     precise float v46_1 = 0.0f;
@@ -1683,38 +996,24 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v46_14 = 0.0f;
     precise float v46_16 = 0.0f;
     precise float v46_17 = 0.0f;
-    uint v46_18 = 0u;
-    uint v46_19 = 0u;
     uint v46_2 = 0u;
-    precise float v46_23 = 0.0f;
-    precise float v46_25 = 0.0f;
-    precise float v46_26 = 0.0f;
     uint v46_9 = 0u;
     precise float v47_1 = 0.0f;
     uint v47_12 = 0u;
     precise float v47_14 = 0.0f;
     precise float v47_16 = 0.0f;
     uint v47_2 = 0u;
-    uint v47_23 = 0u;
-    precise float v47_25 = 0.0f;
-    precise float v47_27 = 0.0f;
     precise float v47_3 = 0.0f;
     precise float v47_5 = 0.0f;
     uint v48_1 = 0u;
-    precise float v48_10 = 0.0f;
-    precise float v48_11 = 0.0f;
     precise float v48_2 = 0.0f;
     uint v48_6 = 0u;
     precise float v48_7 = 0.0f;
     precise float v48_8 = 0.0f;
-    uint v48_9 = 0u;
     uint v49_1 = 0u;
     uint v49_2 = 0u;
     precise float v49_3 = 0.0f;
     precise float v49_4 = 0.0f;
-    uint v49_5 = 0u;
-    precise float v49_6 = 0.0f;
-    precise float v49_7 = 0.0f;
     precise float v4_10 = 0.0f;
     precise float v4_11 = 0.0f;
     precise float v4_2 = 0.0f;
@@ -1730,21 +1029,9 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v4_46 = 0.0f;
     uint v4_47 = 0u;
     uint v4_5 = 0u;
-    uint v4_53 = 0u;
-    uint v4_54 = 0u;
-    uint v4_55 = 0u;
-    precise float v4_57 = 0.0f;
-    uint v4_60 = 0u;
-    uint v4_63 = 0u;
-    precise float v4_66 = 0.0f;
-    precise float v4_69 = 0.0f;
     uint v4_7 = 0u;
-    uint v4_70 = 0u;
     uint v50_1 = 0u;
     precise float v50_10 = 0.0f;
-    uint v50_11 = 0u;
-    precise float v50_12 = 0.0f;
-    precise float v50_13 = 0.0f;
     precise float v50_3 = 0.0f;
     precise float v50_5 = 0.0f;
     precise float v50_6 = 0.0f;
@@ -1764,10 +1051,8 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v54_3 = 0.0f;
     precise float v54_4 = 0.0f;
     precise float v54_5 = 0.0f;
-    precise float v54_6 = 0.0f;
     precise float v55_1 = 0.0f;
     precise float v55_2 = 0.0f;
-    precise float v55_3 = 0.0f;
     precise float v5_11 = 0.0f;
     uint v5_12 = 0u;
     uint v5_16 = 0u;
@@ -1775,11 +1060,7 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint v5_2 = 0u;
     precise float v5_25 = 0.0f;
     uint v5_26 = 0u;
-    uint v5_30 = 0u;
-    uint v5_31 = 0u;
-    precise float v5_39 = 0.0f;
     uint v5_4 = 0u;
-    uint v5_40 = 0u;
     uint v5_6 = 0u;
     uint v6_1 = 0u;
     precise float v6_11 = 0.0f;
@@ -1794,8 +1075,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint v6_31 = 0u;
     precise float v6_37 = 0.0f;
     precise float v6_38 = 0.0f;
-    precise float v6_44 = 0.0f;
-    precise float v6_45 = 0.0f;
     precise float v6_5 = 0.0f;
     precise float v6_8 = 0.0f;
     precise float v6_9 = 0.0f;
@@ -1814,23 +1093,8 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v7_35 = 0.0f;
     uint v7_36 = 0u;
     precise float v7_4 = 0.0f;
-    precise float v7_40 = 0.0f;
-    precise float v7_42 = 0.0f;
-    uint v7_43 = 0u;
     precise float v7_5 = 0.0f;
-    precise float v7_53 = 0.0f;
-    precise float v7_54 = 0.0f;
-    uint v7_55 = 0u;
-    precise float v7_57 = 0.0f;
-    precise float v7_59 = 0.0f;
     uint v7_6 = 0u;
-    precise float v7_61 = 0.0f;
-    precise float v7_62 = 0.0f;
-    precise float v7_66 = 0.0f;
-    precise float v7_68 = 0.0f;
-    precise float v7_69 = 0.0f;
-    precise float v7_74 = 0.0f;
-    uint v7_75 = 0u;
     uint v7_79 = 0u;
     precise float v8_12 = 0.0f;
     precise float v8_13 = 0.0f;
@@ -1845,10 +1109,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise float v8_32 = 0.0f;
     precise float v8_35 = 0.0f;
     uint v8_37 = 0u;
-    precise float v8_38 = 0.0f;
-    precise float v8_39 = 0.0f;
-    precise float v8_42 = 0.0f;
-    uint v8_44 = 0u;
     precise float v8_6 = 0.0f;
     precise float v8_7 = 0.0f;
     precise float v8_9 = 0.0f;
@@ -1876,33 +1136,7 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint v9_35 = 0u;
     precise float v9_4 = 0.0f;
     precise float v9_40 = 0.0f;
-    precise float v9_43 = 0.0f;
-    uint v9_45 = 0u;
-    uint v9_46 = 0u;
-    precise float v9_48 = 0.0f;
-    precise float v9_50 = 0.0f;
-    precise float v9_51 = 0.0f;
-    precise float v9_52 = 0.0f;
-    precise float v9_53 = 0.0f;
-    precise float v9_54 = 0.0f;
-    precise float v9_55 = 0.0f;
-    uint v9_57 = 0u;
-    precise float v9_59 = 0.0f;
-    precise float v9_60 = 0.0f;
-    uint v9_64 = 0u;
-    uint v9_65 = 0u;
-    precise float v9_67 = 0.0f;
-    precise float v9_68 = 0.0f;
-    precise float v9_69 = 0.0f;
     precise float v9_7 = 0.0f;
-    precise float v9_70 = 0.0f;
-    precise float v9_71 = 0.0f;
-    precise float v9_72 = 0.0f;
-    precise float v9_73 = 0.0f;
-    precise float v9_74 = 0.0f;
-    precise float v9_75 = 0.0f;
-    uint v9_76 = 0u;
-    precise float v9_81 = 0.0f;
     precise float v9_9 = 0.0f;
     precise bool c0 = false;
     precise bool c1 = false;
@@ -2193,220 +1427,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     precise bool c286 = false;
     precise bool c287 = false;
     precise bool c288 = false;
-    precise bool c289 = false;
-    precise bool c290 = false;
-    precise bool c291 = false;
-    precise bool c292 = false;
-    precise bool c293 = false;
-    precise bool c294 = false;
-    precise bool c295 = false;
-    precise bool c296 = false;
-    precise bool c297 = false;
-    precise bool c298 = false;
-    precise bool c299 = false;
-    precise bool c300 = false;
-    precise bool c301 = false;
-    precise bool c302 = false;
-    precise bool c303 = false;
-    precise bool c304 = false;
-    precise bool c305 = false;
-    precise bool c306 = false;
-    precise bool c307 = false;
-    precise bool c308 = false;
-    precise bool c309 = false;
-    precise bool c310 = false;
-    precise bool c311 = false;
-    precise bool c312 = false;
-    precise bool c313 = false;
-    precise bool c314 = false;
-    precise bool c315 = false;
-    precise bool c316 = false;
-    precise bool c317 = false;
-    precise bool c318 = false;
-    precise bool c319 = false;
-    precise bool c320 = false;
-    precise bool c321 = false;
-    precise bool c322 = false;
-    precise bool c323 = false;
-    precise bool c324 = false;
-    precise bool c325 = false;
-    precise bool c326 = false;
-    precise bool c327 = false;
-    precise bool c328 = false;
-    precise bool c329 = false;
-    precise bool c330 = false;
-    precise bool c331 = false;
-    precise bool c332 = false;
-    precise bool c333 = false;
-    precise bool c334 = false;
-    precise bool c335 = false;
-    precise bool c336 = false;
-    precise bool c337 = false;
-    precise bool c338 = false;
-    precise bool c339 = false;
-    precise bool c340 = false;
-    precise bool c341 = false;
-    precise bool c342 = false;
-    precise bool c343 = false;
-    precise bool c344 = false;
-    precise bool c345 = false;
-    precise bool c346 = false;
-    precise bool c347 = false;
-    precise bool c348 = false;
-    precise bool c349 = false;
-    precise bool c350 = false;
-    precise bool c351 = false;
-    precise bool c352 = false;
-    precise bool c353 = false;
-    precise bool c354 = false;
-    precise bool c355 = false;
-    precise bool c356 = false;
-    precise bool c357 = false;
-    precise bool c358 = false;
-    precise bool c359 = false;
-    precise bool c360 = false;
-    precise bool c361 = false;
-    precise bool c362 = false;
-    precise bool c363 = false;
-    precise bool c364 = false;
-    precise bool c365 = false;
-    precise bool c366 = false;
-    precise bool c367 = false;
-    precise bool c368 = false;
-    precise bool c369 = false;
-    precise bool c370 = false;
-    precise bool c371 = false;
-    precise bool c372 = false;
-    precise bool c373 = false;
-    precise bool c374 = false;
-    precise bool c375 = false;
-    precise bool c376 = false;
-    precise bool c377 = false;
-    precise bool c378 = false;
-    precise bool c379 = false;
-    precise bool c380 = false;
-    precise bool c381 = false;
-    precise bool c382 = false;
-    precise bool c383 = false;
-    precise bool c384 = false;
-    precise bool c385 = false;
-    precise bool c386 = false;
-    precise bool c387 = false;
-    precise bool c388 = false;
-    precise bool c389 = false;
-    precise bool c390 = false;
-    precise bool c391 = false;
-    precise bool c392 = false;
-    precise bool c393 = false;
-    precise bool c394 = false;
-    precise bool c395 = false;
-    precise bool c396 = false;
-    precise bool c397 = false;
-    precise bool c398 = false;
-    precise bool c399 = false;
-    precise bool c400 = false;
-    precise bool c401 = false;
-    precise bool c402 = false;
-    precise bool c403 = false;
-    precise bool c404 = false;
-    precise bool c405 = false;
-    precise bool c406 = false;
-    precise bool c407 = false;
-    precise bool c408 = false;
-    precise bool c409 = false;
-    precise bool c410 = false;
-    precise bool c411 = false;
-    precise bool c412 = false;
-    precise bool c413 = false;
-    precise bool c414 = false;
-    precise bool c415 = false;
-    precise bool c416 = false;
-    precise bool c417 = false;
-    precise bool c418 = false;
-    precise bool c419 = false;
-    precise bool c420 = false;
-    precise bool c421 = false;
-    precise bool c422 = false;
-    precise bool c423 = false;
-    precise bool c424 = false;
-    precise bool c425 = false;
-    precise bool c426 = false;
-    precise bool c427 = false;
-    precise bool c428 = false;
-    precise bool c429 = false;
-    precise bool c430 = false;
-    precise bool c431 = false;
-    precise bool c432 = false;
-    precise bool c433 = false;
-    precise bool c434 = false;
-    precise bool c435 = false;
-    precise bool c436 = false;
-    precise bool c437 = false;
-    precise bool c438 = false;
-    precise bool c439 = false;
-    precise bool c440 = false;
-    precise bool c441 = false;
-    precise bool c442 = false;
-    precise bool c443 = false;
-    precise bool c444 = false;
-    precise bool c445 = false;
-    precise bool c446 = false;
-    precise bool c447 = false;
-    precise bool c448 = false;
-    precise bool c449 = false;
-    precise bool c450 = false;
-    precise bool c451 = false;
-    precise bool c452 = false;
-    precise bool c453 = false;
-    precise bool c454 = false;
-    precise bool c455 = false;
-    precise bool c456 = false;
-    precise bool c457 = false;
-    precise bool c458 = false;
-    precise bool c459 = false;
-    precise bool c460 = false;
-    precise bool c461 = false;
-    precise bool c462 = false;
-    precise bool c463 = false;
-    precise bool c464 = false;
-    precise bool c465 = false;
-    precise bool c466 = false;
-    precise bool c467 = false;
-    precise bool c468 = false;
-    precise bool c469 = false;
-    precise bool c470 = false;
-    precise bool c471 = false;
-    precise bool c472 = false;
-    precise bool c473 = false;
-    precise bool c474 = false;
-    precise bool c475 = false;
-    precise bool c476 = false;
-    precise bool c477 = false;
-    precise bool c478 = false;
-    precise bool c479 = false;
-    precise bool c480 = false;
-    precise bool c481 = false;
-    precise bool c482 = false;
-    precise bool c483 = false;
-    precise bool c484 = false;
-    precise bool c485 = false;
-    precise bool c486 = false;
-    precise bool c487 = false;
-    precise bool c488 = false;
-    precise bool c489 = false;
-    precise bool c490 = false;
-    precise bool c491 = false;
-    precise bool c492 = false;
-    precise bool c493 = false;
-    precise bool c494 = false;
-    precise bool c495 = false;
-    precise bool c496 = false;
-    precise bool c497 = false;
-    precise bool c498 = false;
-    precise bool c499 = false;
-    precise bool c500 = false;
-    precise bool c501 = false;
-    precise bool c502 = false;
     precise bool c503 = false;
     uint e_0_60 = list_word(0u, 0x60u);
     uint e_0_a0 = list_word(0u, 0xa0u);
@@ -2459,7 +1479,6 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
     uint sh_0_220 = view_shift(e_0_220);
     uint sh_0_260 = view_shift(e_0_260);
     uint sh_1_0 = view_shift(e_1_0);
-    uint sh_1_20 = view_shift(e_1_20);
     uint sh_1_80 = view_shift(e_1_80);
     uint2 w_c_1_0_272 = raw_const(e_1_0, sh_1_0, 272u);
     uint c_1_0_272_0 = view_dword(w_c_1_0_272, 0u);
@@ -2950,7 +1969,8 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
                 v5_12 = v3_29;
                 v8_30 = v3_29;
                 c74 = 0.0f <= (0.01f + fused((-asfloat(v10_5)), s2_5, fused(asfloat(v11_11), (-s0_5), (-legacy(s1_5, asfloat(v12_9))))));
-                if (c74) {
+            }
+            if (!c73 || c74) {
                     { float4 t = tex(e_0_4a0).Load(int3(uint2(v22_1, v21_1), 0)); v3_33 = t.x; }
                     { uint2 w = raw_const(e_1_80, sh_1_80, 8u); s8_3 = asfloat(view_dword(w, 0u)); }
                     c75 = 0.0f == asfloat(v36_4);
@@ -3946,13 +2966,12 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
                         }
                     }
                 }
-            }
         }
     }
-    if (c0 && (c1 && (c72 && (c73 && (c74 && (c139 && ((c151 ? (!c168 && c248) : (c152 && (!c168 && c248)))))))))) wave_flags[0u * 4u + (gi >> 6u)] = 1u;
+    if (c0 && (c1 && (c72 && ((!c73 || c74) && ((c139 && ((c151 ? (!c168 && c248) : (c152 && (!c168 && c248)))))))))) wave_flags[(c73 ? 0u : 1u) * 4u + (gi >> 6u)] = 1u;
     GroupMemoryBarrierWithGroupSync();
-    bool wave_any0 = wave_flags[0u * 4u + (gi >> 6u)] != 0u;
-    if (c0 && (c1 && (c72 && (c73 && (c74 && (c139 && ((c151 ? !c168 : (c152 && !c168))))))))) {
+    bool wave_any0 = wave_flags[(c73 ? 0u : 1u) * 4u + (gi >> 6u)] != 0u;
+    if (c0 && (c1 && (c72 && ((!c73 || c74) && ((c139 && ((c151 ? !c168 : (c152 && !c168))))))))) {
         if (wave_any0) {
             v29_58 = (asfloat(v12_13) * v9_27);
             v28_76 = (asfloat(v12_13) * v18_34);
@@ -4158,1232 +3177,16 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID, uint gi 
             v7_22 = legacy(asfloat(v7_36), legacy(asfloat(v9_35), legacy(asfloat(v27_99), legacy(asfloat(v26_74), legacy(asfloat(v26_70), legacy(asfloat(v26_66), legacy(asfloat(v26_62), v7_30)))))));
         }
     }
-    if (c0 && (c1 && (c72 && (c73 && (c74 && (c139 && (c151 || c152))))))) {
+    if (c0 && (c1 && (c72 && ((!c73 || c74) && ((c139 && (c151 || c152))))))) {
         v9_40 = fused((-1.0f + v7_22), v10_8, 1.0f);
         v8_37 = asuint(legacy(saturate(fused((v7_22 - v9_40), saturate(legacy(asfloat(v11_15), asfloat(v2_7))), v9_40)), asfloat(v8_37)));
     }
-    if (c0 && (c1 && (c72 && (c73 && c74)))) {
+    if (c0 && (c1 && (c72 && (!c73 || c74)))) {
         { uint2 w = cbv_at(e_1_120, 88u); s0_29 = asfloat(cb_dword(w, 0u)); }
         v8_30 = asuint(fused(s0_29, (1.0f - asfloat(v8_37)), asfloat(v8_37)));
         v3_29 = asuint(fused(s0_29, (1.0f - asfloat(v3_54)), asfloat(v3_54)));
         v4_24 = asuint(fused(s0_29, (1.0f - asfloat(v4_47)), asfloat(v4_47)));
         v5_12 = asuint(fused(s0_29, (1.0f - asfloat(v5_26)), asfloat(v5_26)));
-    }
-    if (c0 && (c1 && (c72 && !c73))) {
-        c289 = 0.0f == asfloat(v36_4);
-        v8_38 = 1.0f;
-        { float4 t = tex(e_0_4a0).Load(int3(uint2(v22_1, v21_1), 0)); v3_62 = t.x; }
-        { uint2 w = raw_const(e_1_80, sh_1_80, 8u); s8_16 = asfloat(view_dword(w, 0u)); }
-        { uint2 w = cbv_at(e_1_120, 280u); s20_13 = cb_dword(w, 0u); }
-        { uint2 w = cbv_at(e_1_120, 48u); s48_1 = asfloat(cb_dword(w, 0u)); s49_1 = asfloat(cb_dword(w, 1u)); s50_1 = asfloat(cb_dword(w, 2u)); s51_1 = asfloat(cb_dword(w, 3u)); }
-        c290 = 0x1u == (0x1u & (v17_3 >> (0x6u & 31u)));
-        s2_29 = s20_13 >> (0x1u & 31u);
-        c291 = s2_29 != 0u;
-        s2_30 = 0x1u & s2_29;
-        c292 = s2_30 != 0u;
-        c293 = s2_30 == 0x1u;
-        v34_7 = (c289 && c290) ? asuint(legacy(s8_16, (1.0f / (v34_1 - v3_62)))) : v2_7;
-        v39_23 = fused(asfloat(v34_7), v28_1, s48_1);
-        v40_40 = fused(asfloat(v34_7), v25_1, s49_1);
-        v41_37 = fused(asfloat(v34_7), v26_1, s50_1);
-        if (!c5) {
-            v3_66 = 0x0u;
-            v37_22 = 1.0f;
-            { uint2 w = raw_const(e_0_120, sh_0_120, 580u); s16_26 = asfloat(view_dword(w, 0u)); s17_22 = asfloat(view_dword(w, 1u)); }
-            { uint2 w = cbv_at(e_1_e0, 528u); s8_17 = asfloat(cb_dword(w, 0u)); s9_7 = asfloat(cb_dword(w, 1u)); s10_7 = asfloat(cb_dword(w, 2u)); s11_6 = asfloat(cb_dword(w, 3u)); s12_8 = asfloat(cb_dword(w, 4u)); s13_8 = asfloat(cb_dword(w, 5u)); s14_8 = asfloat(cb_dword(w, 6u)); s15_15 = asfloat(cb_dword(w, 7u)); }
-            { uint2 w = cbv_at(e_1_e0, 560u); s0_30 = asfloat(cb_dword(w, 0u)); s1_25 = asfloat(cb_dword(w, 1u)); s2_31 = asfloat(cb_dword(w, 2u)); s3_26 = asfloat(cb_dword(w, 3u)); }
-            v8_39 = (s11_6 + fused(s10_7, v41_37, fused(s9_7, v40_40, legacy(s8_17, v39_23))));
-            v36_59 = (s15_15 + fused(s14_8, v41_37, fused(s13_8, v40_40, legacy(s12_8, v39_23))));
-            v4_53 = asuint(fused(v8_39, 2.0f, -1.0f));
-            v5_30 = asuint(fused(v36_59, 2.0f, -1.0f));
-            c294 = abs(asfloat(v4_53)) <= 1.0f;
-            c295 = abs(asfloat(v5_30)) <= 1.0f;
-            v4_54 = v3_66;
-            v5_31 = v3_66;
-            if (c294 && c295) {
-                { float4 t = tex(e_0_4e0).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(v8_39, v36_59), 1.0f); v3_66 = asuint(t.x); v4_54 = asuint(t.y); v5_31 = asuint(t.z); }
-                v37_22 = saturate(legacy(10.0f, (-0.9f + vmax(asfloat((0x7fffffffu & v4_53)), asfloat((0x7fffffffu & v5_30))))));
-            }
-            v8_42 = saturate((exp2(legacy(-1.442695f, vmin(asfloat(v5_31), max_zero(fused(asfloat(v4_54), (s3_26 + fused(s2_31, v41_37, fused(s1_25, v40_40, legacy(s0_30, v39_23)))), (-asfloat(v3_66))))))) + s17_22));
-            v8_38 = fused((s16_26 - v8_42), v37_22, v8_42);
-        }
-        s74_1 = s20_13 & 0x2u;
-        c296 = s74_1 != 0u;
-        v36_60 = uint(int(v24_1));
-        v37_23 = uint(int(v29_1));
-        v4_55 = 0x0u;
-        v6_44 = legacy(asfloat(v34_7), v31_3);
-        c297 = 0.0f < asfloat(v38_2);
-        c298 = 0x0u == v23_18;
-        v38_24 = legacy(asfloat(v34_7), v32_3);
-        v32_51 = legacy(asfloat(v34_7), v33_3);
-        { uint2 w = raw_const(e_0_140, sh_0_140, 1520u); s50_2 = view_dword(w, 0u); }
-        { float4 t = tex_array(e_0_5e0).Load(int4(uint3((0x3fu & v36_60), (0x3fu & v37_23), v4_55), 0)); v3_75 = t.x; }
-        s2_33 = s50_2 & 0x3fu;
-        c299 = s2_33 != 0u;
-        { uint2 w = cbv_at(e_1_e0, 136u); s48_2 = cb_dword(w, 0u); s49_2 = asfloat(cb_dword(w, 1u)); }
-        { uint2 w = cbv_at(e_1_e0, 452u); s2_34 = cb_dword(w, 0u); }
-        c300 = s2_34 != 0x0u;
-        c301 = s48_2 != 0x0u;
-        v24_4 = asuint(fract_(fused(0.618034f, float(s2_33 & 0xffu), v3_75)));
-        v3_78 = (asfloat(v24_4) - trunc(asfloat(v24_4)));
-        v29_68 = sin_turns(v3_78);
-        v31_73 = cos_turns(v3_78);
-        v3_79 = v4_55;
-        if (c297 && c298) {
-            { uint2 w = raw_at(e_0_260, sh_0_260, v30_1 * STRIDE_0_260 + 12u); v3_80 = view_dword(w, 0u); }
-            { uint2 w = raw_at(e_0_60, sh_0_60, (v3_80 >> (0x10u & 31u)) * STRIDE_0_60 + 24u); v3_82 = view_dword(w, 0u); }
-            v3_79 = bfe_u32(v3_82, 0x14u, 0x1u);
-            c302 = 0x200000u == (0x300000u & v3_82);
-            v4_55 = (c302) ? 0x1u : 0x0u;
-        }
-        c303 = 0x0u != v3_79;
-        v30_75 = 0x0u;
-        v3_83 = 0x3f800000u;
-        { uint2 w = cbv_at(e_1_e0, 60u); s8_18 = cb_dword(w, 0u); }
-        c304 = s8_18 != 0x0u;
-        if (c304) {
-            c305 = 0x6u != v27_1;
-            { s12_9 = asfloat(c_1_e0_80_0); s13_9 = asfloat(c_1_e0_80_1); s14_9 = asfloat(c_1_e0_80_2); s15_16 = asfloat(c_1_e0_80_3); s16_27 = c_1_e0_80_4; s17_23 = asfloat(c_1_e0_80_5); s18_23 = asfloat(c_1_e0_80_6); s19_21 = asfloat(c_1_e0_80_7); }
-            { uint2 w = cbv_at(e_1_e0, 336u); s52_3 = asfloat(cb_dword(w, 0u)); s53_3 = asfloat(cb_dword(w, 1u)); s54_3 = asfloat(cb_dword(w, 2u)); s55_2 = asfloat(cb_dword(w, 3u)); }
-            c306 = 0x0u != v4_55;
-            v4_57 = legacy(s88_2, 0.5f);
-            v3_86 = fused((-s71_1), asfloat(v24_4), 0.5f);
-            v55_3 = legacy(0.25f, s55_2);
-            { uint2 w = cbv_at(e_1_e0, 144u); s16_28 = asfloat(cb_dword(w, 0u)); s17_24 = asfloat(cb_dword(w, 1u)); s18_24 = asfloat(cb_dword(w, 2u)); s19_22 = asfloat(cb_dword(w, 3u)); s20_14 = asfloat(cb_dword(w, 4u)); s21_11 = asfloat(cb_dword(w, 5u)); s22_11 = asfloat(cb_dword(w, 6u)); s23_11 = asfloat(cb_dword(w, 7u)); s24_4 = asfloat(cb_dword(w, 8u)); s25_4 = asfloat(cb_dword(w, 9u)); s26_4 = asfloat(cb_dword(w, 10u)); s27_4 = asfloat(cb_dword(w, 11u)); s28_5 = asfloat(cb_dword(w, 12u)); s29_5 = asfloat(cb_dword(w, 13u)); s30_5 = asfloat(cb_dword(w, 14u)); s31_5 = asfloat(cb_dword(w, 15u)); }
-            { uint2 w = cbv_at(e_1_e0, 208u); s32_5 = asfloat(cb_dword(w, 0u)); s33_5 = asfloat(cb_dword(w, 1u)); s34_4 = asfloat(cb_dword(w, 2u)); s35_5 = asfloat(cb_dword(w, 3u)); s36_2 = asfloat(cb_dword(w, 4u)); s37_2 = asfloat(cb_dword(w, 5u)); s38_2 = asfloat(cb_dword(w, 6u)); s39_2 = asfloat(cb_dword(w, 7u)); s40_3 = asfloat(cb_dword(w, 8u)); s41_3 = asfloat(cb_dword(w, 9u)); s42_4 = asfloat(cb_dword(w, 10u)); s43_3 = asfloat(cb_dword(w, 11u)); s44_3 = asfloat(cb_dword(w, 12u)); s45_3 = asfloat(cb_dword(w, 13u)); s46_3 = cb_dword(w, 14u); s47_3 = asfloat(cb_dword(w, 15u)); }
-            v25_42 = asuint(fused(s16_28, v6_44, s32_5));
-            v27_105 = asuint(fused(s17_24, v38_24, s33_5));
-            v28_101 = asuint(fused(s18_24, v32_51, s34_4));
-            v3_87 = max(abs(asfloat(v25_42)), abs(asfloat(v27_105)));
-            if (c300) {
-                v3_87 = vmax(legacy(5.00000048f, max_zero((-0.4f + abs((-0.5f + asfloat(v28_101)))))), v3_87);
-            }
-            v46_18 = 0x8u;
-            c307 = v3_87 < fused(asfloat(s16_27), (-s54_3), v3_86);
-            if (c307) {
-                v4_60 = 0xffffffffu;
-                { uint2 w = raw_const(e_0_140, sh_0_140, 1324u); s8_19 = view_dword(w, 0u); }
-                c308 = s8_19 != 0x3f800000u;
-                if (c308) {
-                    v4_63 = (uint(s64_1) * v37_23) + v36_60;
-                    { uint2 w = raw_at(e_0_220, sh_0_220, (v4_63 >> (0x5u & 31u)) * STRIDE_0_220 + 0u); v35_56 = view_dword(w, 0u); }
-                    c309 = 0x0u != ((0x1u << (v4_63 & 31u)) & v35_56);
-                    v4_60 = (c309) ? 0xffffffffu : 0x0u;
-                }
-                c310 = 0xffffffffu == v4_60;
-                v46_18 = (c310) ? 0x9u : 0x8u;
-            }
-            v35_57 = asuint(fused(s20_14, v6_44, s36_2));
-            v42_80 = asuint(fused(s21_11, v38_24, s37_2));
-            v43_69 = asuint(fused(s22_11, v32_51, s38_2));
-            v4_66 = max(abs(asfloat(v35_57)), abs(asfloat(v42_80)));
-            if (c300) {
-                v4_66 = vmax(legacy(5.00000048f, max_zero((-0.4f + abs((-0.5f + asfloat(v43_69)))))), v4_66);
-            }
-            v44_48 = asuint(fused(s25_4, v38_24, s41_3));
-            v45_19 = asuint(fused(s24_4, v6_44, s40_3));
-            c311 = v4_66 < fused(s17_23, (-s54_3), v3_86);
-            v5_39 = max(abs(asfloat(v45_19)), abs(asfloat(v44_48)));
-            v50_11 = (c311) ? (0x2u | v46_18) : v46_18;
-            v46_19 = asuint(fused(s26_4, v32_51, s42_4));
-            if (c300) {
-                v5_39 = vmax(legacy(5.00000048f, max_zero((-0.4f + abs((-0.5f + asfloat(v46_19)))))), v5_39);
-            }
-            v48_9 = asuint(fused(s29_5, v38_24, s45_3));
-            v49_5 = asuint(fused(s28_5, v6_44, s44_3));
-            c312 = v5_39 < fused(s18_23, (-s54_3), v3_86);
-            v47_23 = asuint(fused(s30_5, v32_51, asfloat(s46_3)));
-            v6_45 = max(abs(asfloat(v49_5)), abs(asfloat(v48_9)));
-            if (c300) {
-                v6_45 = vmax(legacy(5.00000048f, max_zero((-0.4f + abs((-0.5f + asfloat(v47_23)))))), v6_45);
-            }
-            v32_56 = firstbitlow(((c312) ? (0x4u | v50_11) : v50_11));
-            c313 = 0x1u == v32_56;
-            c314 = 0x2u == v32_56;
-            v50_12 = float(int(v32_56));
-            c315 = 0x3u == v32_56;
-            { s32_6 = asfloat(c_1_0_272_0); s33_6 = asfloat(c_1_0_272_1); s34_5 = asfloat(c_1_0_272_2); s35_6 = asfloat(c_1_0_272_3); }
-            { uint2 w = cbv_at_index(e_1_e0, (0x9u + v32_56) * STRIDE_1_e0 + 8u); v33_37 = asfloat(cb_dword(w, 0u)); }
-            { uint2 w = cbv_at(e_1_e0, 272u); s20_15 = cb_dword(w, 0u); s21_12 = cb_dword(w, 1u); s22_12 = cb_dword(w, 2u); s23_12 = cb_dword(w, 3u); s24_5 = cb_dword(w, 4u); s25_5 = cb_dword(w, 5u); s26_5 = cb_dword(w, 6u); s27_5 = cb_dword(w, 7u); }
-            { uint2 w = cbv_at(e_1_120, 292u); s35_7 = cb_dword(w, 0u); }
-            { uint2 w = cbv_at(e_1_e0, 304u); s28_6 = cb_dword(w, 0u); s29_6 = cb_dword(w, 1u); s30_6 = cb_dword(w, 2u); s31_6 = cb_dword(w, 3u); }
-            c316 = 0x0u == v32_56;
-            v38_27 = v24_4;
-            v25_46 = asuint((0.5f + asfloat(((c315) ? v49_5 : ((c314) ? v45_19 : ((c313) ? v35_57 : v25_42))))));
-            c317 = s35_7 != 0x0u;
-            v28_105 = fused(s34_5, asfloat(v10_5), fused(s32_6, asfloat(v11_11), legacy(s33_6, asfloat(v12_9))));
-            v26_84 = asuint(legacy(0.25f, ((0.5f + v50_12) + asfloat(((c315) ? v48_9 : ((c314) ? v44_48 : ((c313) ? v42_80 : v27_105)))))));
-            v32_60 = (c315) ? s23_12 : ((c314) ? s22_12 : ((c313) ? s21_12 : s20_15));
-            c318 = 0.0f < v28_105;
-            v42_86 = v32_60;
-            if (c306 && (c316 && c318)) {
-                v28_107 = fused(7.0f, (1.0f - abs(v28_105)), 2.0f);
-                v38_27 = asuint((v28_107 + asfloat(v24_4)));
-                v42_86 = asuint(legacy(v28_107, asfloat(v32_60)));
-            }
-            v27_111 = asuint(fused((-vmin(fused(legacy(saturate((v28_105 + 1.0f)), (1.0f / s52_3)), asfloat(((c315) ? s27_5 : ((c314) ? s26_5 : ((c313) ? s25_5 : s24_5)))), asfloat(v32_60)), asfloat(((c315) ? s31_6 : ((c314) ? s30_6 : ((c313) ? s29_6 : s28_6)))))), asfloat(v38_27), (fused((-legacy((1.0f / fused((v50_12 + v50_12), saturate(legacy(-0.05f, (-35.0f + asfloat(v34_7)))), 1.0f)), fused(1.5f, abs(med3_f32(legacy(fused((-asfloat(v10_5)), v26_1, fused(asfloat(v11_11), (-v28_1), (-legacy(asfloat(v12_9), v25_1)))), v35_1), legacy(s88_2, -0.5f), v4_57)), asfloat(((c305) ? asuint((vmin(abs(v35_1), v4_57) * 0.5f)) : 0x0u))))), v33_37, asfloat(((c315) ? v47_23 : ((c314) ? v46_19 : ((c313) ? v43_69 : v28_101))))) - asfloat(v42_86))));
-            v28_109 = saturate(legacy(1.33333337f, (1.0f - v8_38)));
-            { uint2 w = cbv_at(e_1_100, 192u); s16_29 = asfloat(cb_dword(w, 0u)); s17_25 = asfloat(cb_dword(w, 1u)); s18_25 = asfloat(cb_dword(w, 2u)); s19_23 = asfloat(cb_dword(w, 3u)); }
-            { uint2 w = cbv_at(e_0_860, 1852u); s42_5 = cb_dword(w, 0u); }
-            { uint2 w = cbv_at(e_0_860, 1856u); s28_7 = cb_dword(w, 0u); s29_7 = cb_dword(w, 1u); s30_7 = cb_dword(w, 2u); s31_7 = asfloat(cb_dword(w, 3u)); }
-            v35_61 = (v41_37 - s18_25);
-            s18_26 = s42_5 & 0x3u;
-            c319 = s18_26 != 0u;
-            c320 = s18_26 != 0x0u;
-            c321 = s31_7 > v35_61;
-            if (c320 && c321) {
-                v41_38 = s30_7;
-                v43_72 = s29_7;
-                v45_24 = s28_7;
-                s18_27 = s42_5 & 0x8u;
-                c322 = s18_27 != 0u;
-                c323 = s18_27 != 0x0u;
-                { uint2 w = cbv_at(e_0_860, 1840u); s32_7 = cb_dword(w, 0u); s33_7 = cb_dword(w, 1u); s34_6 = cb_dword(w, 2u); s35_8 = asfloat(cb_dword(w, 3u)); }
-                v38_28 = s34_6;
-                v42_87 = s33_7;
-                v44_53 = s32_7;
-                if (c323) {
-                    v42_88 = (v39_23 - s16_29);
-                    v43_73 = (v40_40 - s17_25);
-                    { uint2 w = cbv_at(e_0_8a0, 0u); s16_30 = asfloat(cb_dword(w, 0u)); s17_26 = asfloat(cb_dword(w, 1u)); s18_28 = asfloat(cb_dword(w, 2u)); s19_24 = asfloat(cb_dword(w, 3u)); s20_16 = asfloat(cb_dword(w, 4u)); s21_13 = asfloat(cb_dword(w, 5u)); s22_13 = asfloat(cb_dword(w, 6u)); s23_13 = asfloat(cb_dword(w, 7u)); }
-                    v47_25 = legacy((v42_88 - s20_16), (1.0f / s22_13));
-                    v48_10 = fused((-(v43_73 - s21_13)), (1.0f / s23_13), 1.0f);
-                    v49_6 = legacy((v42_88 - s16_30), (1.0f / s18_28));
-                    v50_13 = fused((-(v43_73 - s17_26)), (1.0f / s19_24), 1.0f);
-                    v46_23 = saturate(legacy(5.00000048f, (-0.8f + vmax(saturate(legacy(abs((fused(-0.5f, s22_13, v42_88) - s20_16)), (1.0f / legacy(s22_13, 0.5f)))), saturate(legacy(abs((fused(-0.5f, s23_13, v43_73) - s21_13)), (1.0f / legacy(s23_13, 0.5f))))))));
-                    { float4 t = tex(e_0_4c0).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(v47_25, v48_10), 0.0f); v38_30 = t.x; v39_25 = t.y; v40_45 = t.z; v41_43 = t.w; }
-                    v46_25 = legacy(legacy(v46_23, v46_23), ((-2.0f * v46_23) + 3.0f));
-                    { float4 t = tex(e_0_380).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(v49_6, v50_13), 0.0f); v42_90 = t.x; v43_75 = t.y; v44_57 = t.z; v45_28 = t.w; }
-                    v54_6 = fused(v46_25, (v45_28 - v41_43), v41_43);
-                    { float4 t = tex(e_0_720).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(v47_25, v48_10), 0.0f); v38_31 = t.x; v39_26 = t.y; v40_46 = t.z; v41_44 = t.w; }
-                    { float4 t = tex(e_0_340).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(v49_6, v50_13), 0.0f); v42_92 = t.x; v43_77 = t.y; v44_59 = t.z; v45_30 = t.w; }
-                    v41_45 = fused(v46_25, (v45_30 - v41_44), v41_44);
-                    v44_53 = asuint(legacy(fused(v46_25, (v42_90 - v38_30), v38_30), v54_6));
-                    v42_87 = asuint(legacy(fused(v46_25, (v43_75 - v39_25), v39_25), v54_6));
-                    v38_28 = asuint(legacy(fused(v46_25, (v44_57 - v40_45), v40_45), v54_6));
-                    v43_72 = asuint(legacy(fused(v46_25, (v43_77 - v39_26), v39_26), v41_45));
-                    v45_24 = asuint(legacy(fused(v46_25, (v42_92 - v38_31), v38_31), v41_45));
-                    v41_38 = asuint(legacy(fused(v46_25, (v44_59 - v40_46), v40_46), v41_45));
-                }
-                s16_31 = s42_5 & 0x28u;
-                c324 = s16_31 != 0u;
-                c325 = s16_31 == 0x28u;
-                if (c325) {
-                    v44_53 = asuint(legacy(asfloat(s32_7), asfloat(v44_53)));
-                    v42_87 = asuint(legacy(asfloat(s33_7), asfloat(v42_87)));
-                    v38_28 = asuint(legacy(asfloat(s34_6), asfloat(v38_28)));
-                    v45_24 = asuint(legacy(asfloat(s28_7), asfloat(v45_24)));
-                    v43_72 = asuint(legacy(asfloat(s29_7), asfloat(v43_72)));
-                    v41_38 = asuint(legacy(asfloat(s30_7), asfloat(v41_38)));
-                }
-                s16_32 = s42_5 & 0x10u;
-                c326 = s16_32 != 0u;
-                c327 = s16_32 != 0x0u;
-                if (c327) {
-                    { uint2 w = cbv_at(e_0_860, 1792u); s16_33 = asfloat(cb_dword(w, 0u)); s17_27 = asfloat(cb_dword(w, 1u)); s18_29 = asfloat(cb_dword(w, 2u)); s19_25 = asfloat(cb_dword(w, 3u)); s20_17 = asfloat(cb_dword(w, 4u)); s21_14 = asfloat(cb_dword(w, 5u)); s22_14 = asfloat(cb_dword(w, 6u)); s23_14 = asfloat(cb_dword(w, 7u)); }
-                    v39_28 = (s16_33 - asfloat(v44_53));
-                    v40_48 = (s17_27 - asfloat(v42_87));
-                    v46_26 = (s18_29 - asfloat(v38_28));
-                    v47_27 = (s20_17 - asfloat(v45_24));
-                    v48_11 = (s21_14 - asfloat(v43_72));
-                    v49_7 = (s22_14 - asfloat(v41_38));
-                    v44_53 = asuint(fused(s19_25, v39_28, asfloat(v44_53)));
-                    v42_87 = asuint(fused(s19_25, v40_48, asfloat(v42_87)));
-                    v38_28 = asuint(fused(s19_25, v46_26, asfloat(v38_28)));
-                    v45_24 = asuint(fused(s19_25, v47_27, asfloat(v45_24)));
-                    v43_72 = asuint(fused(s19_25, v48_11, asfloat(v43_72)));
-                    v41_38 = asuint(fused(s19_25, v49_7, asfloat(v41_38)));
-                }
-                { uint2 w = cbv_at(e_1_e0, 76u); s16_34 = asfloat(cb_dword(w, 0u)); }
-                v28_109 = vmax(v28_109, (1.0f - exp2(legacy(s16_34, legacy(legacy(-1.442695f, ((vmax(asfloat(v43_72), asfloat(v42_87)) + vmax(asfloat(v45_24), asfloat(v44_53))) + vmax(asfloat(v41_38), asfloat(v38_28)))), max_zero(legacy((s31_7 - v35_61), (1.0f / max(0.0001f, (-s70_1))))))))));
-            }
-            { s16_35 = asfloat(c_1_e0_80_0); s17_28 = asfloat(c_1_e0_80_1); s18_30 = asfloat(c_1_e0_80_2); s19_26 = asfloat(c_1_e0_80_3); s20_18 = asfloat(c_1_e0_80_4); s21_15 = c_1_e0_80_5; s22_15 = c_1_e0_80_6; s23_15 = c_1_e0_80_7; }
-            { uint2 w = cbv_at(e_1_e0, 112u); s24_6 = cb_dword(w, 0u); s25_6 = cb_dword(w, 1u); s26_6 = cb_dword(w, 2u); s27_6 = cb_dword(w, 3u); }
-            v38_35 = (c315) ? s23_15 : ((c314) ? s22_15 : ((c313) ? s21_15 : s16_27));
-            v35_69 = legacy(fused(s17_28, saturate(max(v28_109, v28_109)), s16_35), asfloat(((c315) ? s27_6 : ((c314) ? s26_6 : ((c313) ? s25_6 : s24_6)))));
-            v28_112 = 0x3f800000u;
-            c328 = 0x0u == (0x8u & v13_1);
-            if (c328) {
-                { float4 t = tex(e_0_760).Load(int3(uint2(v36_60, v37_23), 0)); v28_112 = asuint(t.x); }
-            }
-            v30_83 = 0x0u;
-            c329 = 0.0f < asfloat(v28_112);
-            if (c329) {
-                { s12_10 = asfloat(c_1_e0_80_0); s13_10 = asfloat(c_1_e0_80_1); s14_10 = asfloat(c_1_e0_80_2); s15_17 = asfloat(c_1_e0_80_3); s16_36 = asfloat(c_1_e0_80_4); s17_29 = asfloat(c_1_e0_80_5); s18_31 = asfloat(c_1_e0_80_6); s19_27 = asfloat(c_1_e0_80_7); }
-                v38_35 = asuint(legacy(fused((s14_10 + -1.0f), asfloat(v28_112), 1.0f), asfloat(v38_35)));
-                v30_83 = v28_112;
-            }
-            c330 = 2.0f > asfloat(v38_35);
-            v39_32 = (c315 || c330) ? 0x1u : 0x0u;
-            { float4 t = tex(e_0_420).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_420), float2(asfloat(v25_46), asfloat(v26_84))), 0.0f); v28_113 = t.x; }
-            if (c317) {
-                v36_61 = 0xffffffffu;
-                if (!c315 && !c330) {
-                    { float4 t = tex(e_0_520).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_520), float2(asfloat(v25_46), asfloat(v26_84))), 0.0f); v36_62 = t.x; v37_24 = t.y; }
-                    c331 = asfloat(v27_111) > fused(0.5f, v33_37, v37_24);
-                    c332 = !(2.0f < legacy((asfloat(v27_111) - v36_62), v35_69));
-                    v36_61 = (c331 || c332) ? 0xffffffffu : 0x0u;
-                }
-                c333 = 0xffffffffu == v36_61;
-                v39_32 = (c333) ? 0x1u : 0x0u;
-            }
-            { float4 t = float4(tex(e_0_360).SampleCmpLevelZero(SAMPLER_00003092_00c00000_18500000_00000000, float2(fused(s54_3, (v29_68 + v29_68), asfloat(v25_46)), fused(s55_2, legacy(0.5f, v31_73), asfloat(v26_84))), asfloat(v27_111)), 0.0f, 0.0f, 0.0f); v33_41 = t.x; }
-            { float4 t = float4(tex(e_0_360).SampleCmpLevelZero(SAMPLER_00003092_00c00000_18500000_00000000, float2(fused(s54_3, (-v31_73), asfloat(v25_46)), fused(s55_2, legacy(0.25f, v29_68), asfloat(v26_84))), asfloat(v27_111)), 0.0f, 0.0f, 0.0f); v36_67 = t.x; }
-            { float4 t = float4(tex(e_0_360).SampleCmpLevelZero(SAMPLER_00003092_00c00000_18500000_00000000, float2(fused(s54_3, legacy(0.5f, v29_68), asfloat(v25_46)), fused(s55_2, legacy(-0.125f, v31_73), asfloat(v26_84))), asfloat(v27_111)), 0.0f, 0.0f, 0.0f); v37_27 = t.x; }
-            v36_68 = ((v33_41 + v36_67) + v37_27);
-            v37_28 = 0x0u;
-            v33_43 = asuint(legacy(0.333333343f, v36_68));
-            c334 = 0x0u == v39_32;
-            if (c334) {
-                c335 = 0.0001f <= asfloat(v33_43);
-                v39_33 = 0x0u;
-                if (!c318 || c335) {
-                    v29_69 = legacy(asfloat(v38_35), v29_68);
-                    v31_74 = legacy(asfloat(v38_35), v31_73);
-                    v38_36 = legacy(s54_3, v29_69);
-                    v29_70 = legacy(v29_69, v55_3);
-                    v32_61 = legacy(legacy(asfloat(v38_35), (fused(asfloat(v30_83), 0.5f, 0.5f) * 2.0f)), asfloat(v32_60));
-                    v37_31 = legacy(s54_3, v31_74);
-                    v31_75 = legacy(v31_74, v55_3);
-                    { float4 t = tex(e_0_360).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_360), float2(fused(0.0441941731f, fused(0.258819073f, v37_31, (-legacy(0.965925813f, v38_36))), asfloat(v25_46)), fused(0.0441941731f, fused(0.258819073f, v29_70, legacy(0.965925813f, v31_75)), asfloat(v26_84)))), 0.0f); v40_56 = t.x; }
-                    { float4 t = tex(e_0_360).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_360), float2(fused(0.0950907245f, fused(0.707106888f, v38_36, (-legacy(0.70710665f, v37_31))), asfloat(v25_46)), fused(0.0950907245f, fused(-0.707106888f, v31_75, (-legacy(0.70710665f, v29_70))), asfloat(v26_84)))), 0.0f); v42_103 = t.x; }
-                    c336 = fused(-0.0441941731f, v32_61, asfloat(v27_111)) > v40_56;
-                    v41_52 = (c336) ? 0.95580584f : 0.0f;
-                    c337 = fused(-0.0950907245f, v32_61, asfloat(v27_111)) > v42_103;
-                    v43_83 = (c337) ? 0.90490925f : 0.0f;
-                    { float4 t = tex(e_0_360).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_360), float2(fused(0.157518f, fused(0.965925813f, v37_31, (-legacy(0.258819163f, v38_36))), asfloat(v25_46)), fused(0.157518f, fused(0.965925813f, v29_70, legacy(0.258819163f, v31_75)), asfloat(v26_84)))), 0.0f); v42_108 = t.x; }
-                    c338 = fused(-0.157518f, v32_61, asfloat(v27_111)) > v42_108;
-                    v43_88 = (c338) ? 0.842482f : 0.0f;
-                    { float4 t = tex(e_0_360).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_360), float2(fused(0.229639664f, fused(-0.258819431f, v38_36, (-legacy(0.965925694f, v37_31))), asfloat(v25_46)), fused(0.229639664f, fused(0.258819431f, v31_75, (-legacy(0.965925694f, v29_70))), asfloat(v26_84)))), 0.0f); v42_113 = t.x; }
-                    c339 = fused(-0.229639664f, v32_61, asfloat(v27_111)) > v42_113;
-                    v43_93 = (c339) ? 0.77036035f : 0.0f;
-                    { float4 t = tex(e_0_360).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_360), float2(fused(0.310293138f, fused(0.707106829f, v37_31, legacy(0.707106769f, v38_36)), asfloat(v25_46)), fused(0.310293138f, fused(0.707106829f, v29_70, (-legacy(0.707106769f, v31_75))), asfloat(v26_84)))), 0.0f); v42_118 = t.x; }
-                    c340 = fused(-0.310293138f, v32_61, asfloat(v27_111)) > v42_118;
-                    v43_98 = (c340) ? 0.68970686f : 0.0f;
-                    { float4 t = tex(e_0_360).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_360), float2(fused(0.398655891f, fused(-0.965925694f, v38_36, (-legacy(0.258819491f, v37_31))), asfloat(v25_46)), fused(0.398655891f, fused(0.965925694f, v31_75, (-legacy(0.258819491f, v29_70))), asfloat(v26_84)))), 0.0f); v42_123 = t.x; }
-                    c341 = fused(-0.398655891f, v32_61, asfloat(v27_111)) > v42_123;
-                    v43_103 = (c341) ? 0.6013441f : 0.0f;
-                    { float4 t = tex(e_0_360).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_360), float2(fused(0.494105875f, fused(0.96592629f, v38_36, (-legacy(0.258817255f, v37_31))), asfloat(v25_46)), fused(0.494105875f, fused(-0.96592629f, v31_75, (-legacy(0.258817255f, v29_70))), asfloat(v26_84)))), 0.0f); v42_128 = t.x; }
-                    c342 = fused(-0.494105875f, v32_61, asfloat(v27_111)) > v42_128;
-                    v43_108 = (c342) ? 0.5058941f : 0.0f;
-                    { float4 t = tex(e_0_360).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_360), float2(fused(0.596151292f, fused(0.707106531f, v37_31, (-legacy(0.707107067f, v38_36))), asfloat(v25_46)), fused(0.596151292f, fused(0.707106531f, v29_70, legacy(0.707107067f, v31_75)), asfloat(v26_84)))), 0.0f); v42_133 = t.x; }
-                    c343 = fused(-0.596151292f, v32_61, asfloat(v27_111)) > v42_133;
-                    v43_113 = (c343) ? 0.4038487f : 0.0f;
-                    { float4 t = tex(e_0_360).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_360), float2(fused(0.704390585f, fused(0.258819818f, v38_36, (-legacy(0.965925634f, v37_31))), asfloat(v25_46)), fused(0.704390585f, fused(-0.258819818f, v31_75, (-legacy(0.965925634f, v29_70))), asfloat(v26_84)))), 0.0f); v42_138 = t.x; }
-                    c344 = fused(-0.704390585f, v32_61, asfloat(v27_111)) > v42_138;
-                    v43_118 = (c344) ? 0.2956094f : 0.0f;
-                    { float4 t = tex(e_0_360).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_360), float2(fused(0.818487585f, fused(0.965926647f, v37_31, legacy(0.258816f, v38_36)), asfloat(v25_46)), fused(0.818487585f, fused(0.965926647f, v29_70, (-legacy(0.258816f, v31_75))), asfloat(v26_84)))), 0.0f); v42_143 = t.x; }
-                    c345 = fused(-0.818487585f, v32_61, asfloat(v27_111)) > v42_143;
-                    v43_123 = (c345) ? 0.18151242f : 0.0f;
-                    { float4 t = tex(e_0_360).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_360), float2(fused(0.938155591f, fused(-0.707105637f, v38_36, (-legacy(0.707107961f, v37_31))), asfloat(v25_46)), fused(0.938155591f, fused(0.707105637f, v31_75, (-legacy(0.707107961f, v29_70))), asfloat(v26_84)))), 0.0f); v42_148 = t.x; }
-                    { float4 t = tex(e_0_360).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, nudged(tex(e_0_360), float2(fused(1.06314647f, fused(0.258819222f, v37_31, legacy(0.965925753f, v38_36)), asfloat(v25_46)), fused(1.06314647f, fused(0.258819222f, v29_70, (-legacy(0.965925753f, v31_75))), asfloat(v26_84)))), 0.0f); v29_72 = t.x; }
-                    c346 = fused(-0.938155591f, v32_61, asfloat(v27_111)) > v42_148;
-                    c347 = fused(-1.06314647f, v32_61, asfloat(v27_111)) > v29_72;
-                    v43_128 = (c346) ? 0.06184441f : 0.0f;
-                    v31_81 = (c347) ? -0.06314647f : 0.0f;
-                    v29_73 = (((((((((((v43_83 + v41_52) + v43_88) + v43_93) + v43_98) + v43_103) + v43_108) + v43_113) + v43_118) + v43_123) + v43_128) + v31_81);
-                    c348 = (0.0f < v29_73) || (0.0f > v29_73);
-                    v29_76 = max(0.031250f, saturate(legacy(asfloat(((c348) ? asuint(legacy(fused((1.0f / max(0.000010f, v29_73)), (-fused(v31_81, v29_72, fused(v43_128, v42_148, fused(v43_123, v42_143, fused(v43_118, v42_138, fused(v43_113, v42_133, fused(v43_108, v42_128, fused(v43_103, v42_123, fused(v43_98, v42_118, fused(v43_93, v42_113, fused(v43_88, v42_108, fused(v43_83, v42_103, legacy(v41_52, v40_56))))))))))))), asfloat(v27_111)), v35_69)) : 0x0u)), (1.0f / asfloat(v38_35)))));
-                    v31_86 = legacy(v29_76, v29_76);
-                    v31_91 = asuint(legacy(((((((((((((asfloat(((c336) ? 0x0u : asuint(saturate((-0.0009765625f + min(0.00195312488f, v31_86)))))) + asfloat(((c318) ? 0x3a800000u : asuint(legacy(0.000325520843f, v36_68))))) + asfloat(((c337) ? 0x0u : asuint(saturate((-0.00195312488f + min(0.00904224627f, v31_86))))))) + asfloat(((c338) ? 0x0u : asuint(saturate((-0.00904224627f + min(0.0248119198f, v31_86))))))) + asfloat(((c339) ? 0x0u : asuint(saturate((-0.0248119198f + min(0.052734375f, v31_86))))))) + asfloat(((c340) ? 0x0u : asuint(saturate((-0.052734375f + min(0.0962818339f, v31_86))))))) + asfloat(((c341) ? 0x0u : asuint(saturate((-0.0962818339f + min(0.158926517f, v31_86))))))) + asfloat(((c342) ? 0x0u : asuint(saturate((-0.158926517f + min(0.24414061f, v31_86))))))) + asfloat(((c343) ? 0x0u : asuint(saturate((-0.24414061f + min(0.35539636f, v31_86))))))) + asfloat(((c344) ? 0x0u : asuint(saturate((-0.35539636f + min(0.49616611f, v31_86))))))) + asfloat(((c345) ? 0x0u : asuint(saturate((-0.49616611f + min(0.669921935f, v31_86))))))) + asfloat(((c346) ? 0x0u : asuint(saturate((-0.669921935f + min(0.880135894f, v31_86))))))) + asfloat(((c347) ? 0x0u : asuint(saturate((-0.880135894f + min(1.13028038f, v31_86))))))), (1.0f / v31_86)));
-                    v31_92 = (c318) ? asuint(legacy(asfloat(v31_91), asfloat(v33_43))) : v31_91;
-                    v39_35 = legacy(asfloat(v31_92), asfloat(v31_92));
-                    v39_33 = asuint(fused(legacy(saturate(legacy(3.0f, v29_76)), asfloat(v30_83)), fused(v39_35, fused(asfloat(v31_92), -2.0f, 3.0f), (-v39_35)), v39_35));
-                }
-                v37_28 = 0x1u;
-                v33_43 = v39_33;
-            }
-            v29_79 = 0x3f800000u;
-            v30_88 = v29_79;
-            v31_93 = v29_79;
-            c349 = v28_113 < asfloat(v27_111);
-            if (c349) {
-                { float4 t = tex(e_0_3e0).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v25_46), asfloat(v26_84)), 0.0f); v29_79 = asuint(t.x); v30_88 = asuint(t.y); v31_93 = asuint(t.z); }
-            }
-            v25_47 = 0x3f800000u;
-            v26_85 = 0.0f;
-            if (c301) {
-                v3_89 = asuint(min(1.0f, vmin(vmin(v3_87, v4_66), v5_39)));
-                c350 = uint(int(s49_2)) == 0x3u;
-                v3_90 = (c350) ? v3_89 : asuint(vmin(asfloat(v3_89), v6_45));
-                s8_21 = 16.666668f;
-                v4_69 = saturate(fused(asfloat(v3_90), s8_21, -7.0f));
-                v25_47 = asuint(saturate(fused(asfloat(v3_90), s8_21, -6.0f)));
-                v26_85 = legacy(v4_69, v4_69);
-            }
-            v4_70 = asuint(saturate((v26_85 + asfloat(v30_88))));
-            v3_83 = asuint(saturate((v26_85 + asfloat(v29_79))));
-            v5_40 = asuint(saturate((v26_85 + asfloat(v31_93))));
-            v30_75 = asuint(legacy(saturate((v26_85 + 1.0f)), saturate((v26_85 + asfloat(v33_43)))));
-        }
-        if (!c304) {
-            v25_47 = v30_75;
-            v5_40 = v3_83;
-            v4_70 = v3_83;
-            v37_28 = 0x0u;
-        }
-        c351 = 0x0u != v37_28;
-        v6_31 = (c351) ? 0xffffffffu : 0x0u;
-        if (c303) {
-            { s8_22 = asfloat(c_1_0_272_0); s9_8 = asfloat(c_1_0_272_1); s10_8 = asfloat(c_1_0_272_2); s11_7 = asfloat(c_1_0_272_3); }
-            v26_89 = saturate(legacy(5.0f, fused(s10_8, asfloat(v10_5), fused(s8_22, asfloat(v11_11), legacy(s9_8, asfloat(v12_9))))));
-            v30_75 = asuint(legacy(saturate(fused((-legacy(v26_89, v26_89)), ((-2.0f * v26_89) + 3.0f), 1.0f)), asfloat(v30_75)));
-        }
-        c352 = 0.0001f < asfloat(v30_75);
-        v8_44 = (c352) ? asuint(legacy(asfloat(v30_75), v8_38)) : v30_75;
-        c353 = 0.0001f < asfloat(v8_44);
-        if (c353) {
-            v25_48 = asuint((1.0f - asfloat(v25_47)));
-            if (!c3) {
-                v26_92 = (c293) ? 0x0u : v25_48;
-                c354 = s74_1 == 0x0u;
-                if (c354) {
-                    { uint2 w = raw_const(e_0_140, sh_0_140, 1532u); s2_35 = view_dword(w, 0u); s3_28 = view_dword(w, 1u); }
-                    v27_116 = legacy(0.333333343f, float((s2_35 + v22_1)));
-                    v28_116 = legacy(0.333333343f, float((s3_28 + v21_1)));
-                    v29_80 = fract_(v27_116);
-                    c355 = v27_116 >= (-v27_116);
-                    v29_81 = fract_(v28_116);
-                    c356 = v28_116 >= (-v28_116);
-                    v27_121 = s50_2 + uint(int(fused(9.0f, ((c356) ? v29_81 : (-v29_81)), legacy(3.0f, ((c355) ? v29_80 : (-v29_80))))));
-                    v28_119 = mul_hi_u32(0x38e38e39u, v27_121) >> (0x1u & 31u);
-                    v28_121 = v27_121 - ((v28_119 << (0x3u & 31u)) + v28_119);
-                    v27_122 = 0.9f;
-                    c357 = 0x0u != v28_121;
-                    if (c357) {
-                        v27_122 = legacy(0.1f, float(bfe_u32(0x18476352u, (0x1cu & ((v28_121 << (0x2u & 31u)) + 0x1cu)), 0x4u) & 0xffu));
-                    }
-                    v29_82 = asuint(float(v22_1));
-                    v27_127 = fused(v27_122, 0.5f, (-trunc(legacy(0.5f, v27_122))));
-                    v28_124 = asuint(float(v21_1));
-                    v30_89 = sin_turns(v27_127);
-                    v27_128 = cos_turns(v27_127);
-                    v30_91 = uint(fused(1.05f, v30_89, asfloat(v28_124))) >> (0x1u & 31u);
-                    v32_67 = uint(fused(1.05f, v27_128, asfloat(v28_124))) >> (0x1u & 31u);
-                    v27_130 = uint(fused(-1.05f, v27_128, asfloat(v29_82))) >> (0x1u & 31u);
-                    v31_97 = uint(fused(1.05f, v30_89, asfloat(v29_82))) >> (0x1u & 31u);
-                    v28_127 = uint(fused(-1.05f, v30_89, asfloat(v28_124))) >> (0x1u & 31u);
-                    v29_85 = uint(fused(1.05f, v27_128, asfloat(v29_82))) >> (0x1u & 31u);
-                    { float4 t = tex(e_0_6a0).Load(int3(uint2(v27_130, v30_91), 0)); v33_46 = t.x; }
-                    { float4 t = tex(e_0_6a0).Load(int3(uint2(v31_97, v32_67), 0)); v35_85 = t.x; }
-                    { float4 t = tex(e_0_6a0).Load(int3(uint2(v29_85, v28_127), 0)); v36_102 = t.x; }
-                    { float4 t = tex(e_0_6a0).Load(int3(uint2(v27_130, v28_127), 0)); v37_34 = t.x; }
-                    { float4 t = tex(e_0_6e0).Load(int3(uint2(v31_97, v32_67), 0)); v31_98 = asuint(t.x); }
-                    { float4 t = tex(e_0_6e0).Load(int3(uint2(v27_130, v30_91), 0)); v30_92 = asuint(t.x); }
-                    { float4 t = tex(e_0_6e0).Load(int3(uint2(v29_85, v28_127), 0)); v29_86 = asuint(t.x); }
-                    { float4 t = tex(e_0_6e0).Load(int3(uint2(v27_130, v28_127), 0)); v27_131 = asuint(t.x); }
-                    { float4 t = tex(e_0_6e0).Load(int3(uint2((v22_1 >> (0x1u & 31u)), (v21_1 >> (0x1u & 31u))), 0)); v21_19 = asuint(t.x); }
-                    v27_133 = legacy(0.00392156886f, float(v27_131 & 0xffu));
-                    c358 = 0.075f > abs(fused((-abs(asfloat(v34_7))), (1.0f / abs(v33_46)), 1.0f));
-                    v28_130 = legacy(0.00392156886f, float(v31_98 & 0xffu));
-                    c359 = 0.075f > abs(fused((-abs(asfloat(v34_7))), (1.0f / abs(v35_85)), 1.0f));
-                    v32_69 = (c358) ? 1.0f : 0.0f;
-                    v35_87 = (c359) ? 1.0f : 0.0f;
-                    v22_50 = legacy(0.00392156886f, float(v30_92 & 0xffu));
-                    c360 = 0.075f > abs(fused((-abs(asfloat(v34_7))), (1.0f / abs(v36_102)), 1.0f));
-                    v34_8 = (c360) ? 1.0f : 0.0f;
-                    c361 = 0.075f > abs(fused((-abs(asfloat(v34_7))), (1.0f / abs(v37_34)), 1.0f));
-                    v29_88 = legacy(0.00392156886f, float(v29_86 & 0xffu));
-                    v30_95 = (c361) ? 1.0f : 0.0f;
-                    v22_52 = (((v32_69 + v35_87) + v34_8) + v30_95);
-                    v21_21 = legacy(0.00392156886f, float(v21_19 & 0xffu));
-                    c362 = 0x1u == (0x1u & (v21_19 >> (0xdu & 31u)));
-                    c363 = 0.0f < (((float(bfe_u32(v30_92, 0xdu, 0x1u) & 0xffu) + float(bfe_u32(v31_98, 0xdu, 0x1u) & 0xffu)) + float(bfe_u32(v29_86, 0xdu, 0x1u) & 0xffu)) + float(bfe_u32(v27_131, 0xdu, 0x1u) & 0xffu));
-                    c364 = 0.0f == v22_52;
-                    v21_24 = (c364) ? ((c362 || c363) ? 0x0u : asuint(legacy(v21_21, v21_21))) : asuint(legacy(fused(legacy(v27_133, v27_133), v30_95, fused(legacy(v29_88, v29_88), v34_8, fused(legacy(v22_50, v22_50), v32_69, legacy(legacy(v28_130, v28_130), v35_87)))), (1.0f / v22_52)));
-                    v26_93 = (c362 || c363) ? v21_24 : asuint(saturate((asfloat(v21_24) + asfloat(v26_92))));
-                }
-            }
-            if (c3) {
-                v21_25 = v8_44;
-            }
-            if (!c3 && !c354) {
-                { float4 t = tex(e_0_6e0).Load(int3(uint2(v22_1, v21_1), 0)); v21_26 = asuint(t.x); }
-                v21_28 = legacy(0.00392156886f, float(v21_26 & 0xffu));
-                v26_93 = asuint(saturate(fused(v21_28, v21_28, asfloat(v26_92))));
-            }
-            if (!c3) {
-                v22_54 = asuint(legacy(asfloat(v26_93), asfloat(v8_44)));
-                v21_25 = asuint(legacy(asfloat(v26_93), asfloat(v8_44)));
-                v8_44 = v22_54;
-            }
-            c365 = 0.0001f < asfloat(v8_44);
-            c366 = 0.0001f < asfloat(v21_25);
-            if (c365 || c366) {
-                v25_49 = saturate(((asfloat(v25_48) * -2.0f) + 1.0f));
-                c367 = 0x1u == (0x3u & v13_1);
-                c368 = 0.0f == v25_49;
-                { uint2 w = cbv_at(e_1_120, 96u); s16_38 = cb_dword(w, 0u); s17_31 = asfloat(cb_dword(w, 1u)); s18_33 = cb_dword(w, 2u); s19_29 = asfloat(cb_dword(w, 3u)); }
-                { uint2 w = cbv_at(e_1_120, 296u); s20_22 = cb_dword(w, 0u); }
-                { s12_11 = asfloat(c_1_0_272_0); s13_11 = asfloat(c_1_0_272_1); s14_11 = asfloat(c_1_0_272_2); s15_18 = asfloat(c_1_0_272_3); }
-                c369 = 0x1u == (0x1u & (v13_1 >> (0x3u & 31u)));
-                v16_15 = fused(s19_29, legacy(asfloat(v11_11), asfloat(v2_7)), v16_7);
-                v14_21 = fused(s19_29, legacy(asfloat(v12_9), asfloat(v2_7)), v14_10);
-                v15_16 = fused(s19_29, legacy(asfloat(v10_5), asfloat(v2_7)), v15_9);
-                c370 = s20_22 != 0x0u;
-                if ((c367 ? c368 : (c368 && c369))) {
-                    { uint2 w = cbv_at(e_1_120, 184u); s15_19 = cb_dword(w, 0u); }
-                    v21_32 = s15_19;
-                }
-                if ((c367 ? !c368 : (!c368 || !c369))) {
-                    { uint2 w = cbv_at(e_1_120, 116u); s15_20 = asfloat(cb_dword(w, 0u)); }
-                    v21_32 = asuint(fused(s15_20, v25_49, s17_31));
-                }
-                if ((c367 ? c368 : (c368 && c369))) {
-                    { uint2 w = cbv_at(e_1_120, 152u); s15_21 = cb_dword(w, 0u); }
-                    v27_137 = s15_21;
-                }
-                if ((c367 ? !c368 : (!c368 || !c369))) {
-                    { uint2 w = cbv_at(e_1_120, 120u); s15_22 = asfloat(cb_dword(w, 0u)); }
-                    v27_137 = asuint(fused(s15_22, v25_49, asfloat(s18_33)));
-                }
-                { uint2 w = cbv_at(e_1_120, 240u); s16_39 = asfloat(cb_dword(w, 0u)); s17_32 = asfloat(cb_dword(w, 1u)); s18_34 = cb_dword(w, 2u); s19_30 = asfloat(cb_dword(w, 3u)); }
-                if ((c367 ? c368 : (c368 && c369))) {
-                    v22_57 = s18_34;
-                }
-                if ((c367 ? !c368 : (!c368 || !c369))) {
-                    v22_57 = asuint(fused(s17_32, v25_49, s16_39));
-                }
-                if ((c367 ? c368 : (c368 && c369))) {
-                    { uint2 w = cbv_at(e_1_120, 180u); s15_23 = cb_dword(w, 0u); }
-                    v28_136 = s15_23;
-                }
-                if ((c367 ? !c368 : (!c368 || !c369))) {
-                    { uint2 w = cbv_at(e_1_120, 112u); s15_24 = asfloat(cb_dword(w, 0u)); }
-                    v28_136 = asuint(fused(s15_24, v25_49, asfloat(s16_38)));
-                    if (!c368) {
-                        { uint2 w = cbv_at(e_1_120, 256u); s16_40 = asfloat(cb_dword(w, 0u)); s17_33 = asfloat(cb_dword(w, 1u)); s18_35 = asfloat(cb_dword(w, 2u)); s19_31 = asfloat(cb_dword(w, 3u)); }
-                        { uint2 w = cbv_at(e_1_120, 272u); s15_25 = asfloat(cb_dword(w, 0u)); }
-                        v30_96 = (s18_35 - asfloat(v22_57));
-                        v31_104 = (s19_31 - asfloat(v28_136));
-                        v32_71 = (s15_25 - asfloat(v27_137));
-                        v26_98 = saturate(legacy((asfloat(v2_7) - s16_40), (1.0f / (s17_33 - s16_40))));
-                        v26_100 = legacy(legacy(v26_98, v26_98), ((-2.0f * v26_98) + 3.0f));
-                        v27_137 = asuint(fused(v32_71, v26_100, asfloat(v27_137)));
-                        v28_136 = asuint(fused(v31_104, v26_100, asfloat(v28_136)));
-                        v22_57 = asuint(fused(v26_100, v30_96, asfloat(v22_57)));
-                    }
-                }
-                v26_101 = 0x3f666666u;
-                if (!c369) {
-                    { uint2 w = cbv_at(e_1_120, 276u); s8_23 = cb_dword(w, 0u); }
-                    v26_101 = s8_23;
-                }
-                c371 = 0x1u == (0x1u & (v13_1 >> (0x6u & 31u)));
-                if ((c367 ? (c368 || c371) : ((c368 ? (c369 || c371) : c371)))) {
-                    v13_28 = fused(v19_8, asfloat(v10_5), fused(v20_7, asfloat(v11_11), legacy(v18_9, asfloat(v12_9))));
-                    v13_29 = legacy(v13_28, v13_28);
-                    v13_31 = legacy(saturate(fused((-v13_29), v13_29, 1.0f)), fused(0.005f, asfloat(v24_4), 0.005f));
-                    v16_15 = fused(v13_31, v20_7, v16_15);
-                    v14_21 = fused(v13_31, v18_9, v14_21);
-                    v15_16 = fused(v13_31, v19_8, v15_16);
-                }
-                if ((c367 ? (!c368 && !c371) : ((c368 ? (!c369 && !c371) : !c371)))) {
-                    c372 = 0x5u != v23_18;
-                    c373 = 0x0u == (0xc20u & v17_3);
-                    if (c297 && (c372 && c373)) {
-                        v13_33 = legacy(v18_9, asfloat(v12_9));
-                    }
-                    if (c297 && (c372 && c373)) {
-                        v13_35 = fused(v19_8, asfloat(v10_5), fused(v20_7, asfloat(v11_11), v13_33));
-                        v13_36 = legacy(v13_35, v13_35);
-                        v13_38 = legacy(saturate(fused((-v13_36), v13_36, 1.0f)), fused(0.005f, asfloat(v24_4), 0.005f));
-                        v16_15 = fused(v13_38, v20_7, v16_15);
-                        v14_21 = fused(v13_38, v18_9, v14_21);
-                        v15_16 = fused(v13_38, v19_8, v15_16);
-                    }
-                }
-                v17_26 = legacy(vmax(asfloat(v2_7), asfloat((((c367 ? c368 : (c368 && c369))) ? (0x3ecccccdu) : 0x40200000u))), asfloat(v28_136));
-                v13_42 = asuint(sqrt(asfloat(v27_137)));
-                { uint2 w = cbv_at(e_1_120, 252u); s8_26 = cb_dword(w, 0u); }
-                if (c368) {
-                    v19_55 = vmin(asfloat(((c367 || c369) ? (0x3e4ccccdu) : 0x41000000u)), v17_26);
-                    v18_50 = s8_26;
-                }
-                if (!c368) {
-                    s0_32 = s8_26 & 0xffffffefu;
-                    c374 = s0_32 != 0u;
-                    c375 = v25_49 > asfloat(v24_4);
-                    v18_50 = (c375) ? s0_32 : s8_26;
-                    v19_55 = fused(fused(v17_26, fused(0.65f, v25_49, 1.0f), -8.0f), v25_49, 8.0f);
-                }
-                c376 = 0x1u < (0xfffffffdu + v23_18);
-                v11_17 = 0x3c4ccccdu;
-                c377 = -0.0f > fused(s14_11, asfloat(v10_5), fused(s12_11, asfloat(v11_11), legacy(s13_11, asfloat(v12_9))));
-                v10_10 = (c377) ? 1.0f : 0.0f;
-                if ((c367 ? (!c368 && c376) : ((c368 ? (!c369 && c376) : c376)))) {
-                    { uint2 w = cbv_at(e_1_120, 156u); s0_33 = cb_dword(w, 0u); }
-                    v11_17 = s0_33;
-                }
-                v25_50 = (v16_15 - legacy(s12_11, v19_55));
-                v17_28 = (v14_21 - legacy(s13_11, v19_55));
-                v30_97 = (c370) ? 2.0f : 1.0f;
-                v19_58 = (v15_16 - legacy(s14_11, v19_55));
-                v12_19 = ((c367 ? c368 : (c368 && c369))) ? (0x3f933333u) : 0x3fa00000u;
-                v23_52 = (1.0f / asfloat((((c367 ? c368 : (c368 && c369))) ? (0x40c00000u) : 0x42000000u)));
-                { uint2 w = cbv_at(e_1_100, 360u); s30_8 = asfloat(cb_dword(w, 0u)); s31_8 = asfloat(cb_dword(w, 1u)); }
-                { uint2 w = cbv_at(e_1_120, 496u); s8_27 = asfloat(cb_dword(w, 0u)); s9_9 = asfloat(cb_dword(w, 1u)); s10_9 = asfloat(cb_dword(w, 2u)); s11_8 = asfloat(cb_dword(w, 3u)); s12_12 = asfloat(cb_dword(w, 4u)); s13_12 = asfloat(cb_dword(w, 5u)); s14_12 = asfloat(cb_dword(w, 6u)); s15_26 = asfloat(cb_dword(w, 7u)); s16_41 = asfloat(cb_dword(w, 8u)); s17_34 = asfloat(cb_dword(w, 9u)); s18_36 = asfloat(cb_dword(w, 10u)); s19_32 = asfloat(cb_dword(w, 11u)); s20_23 = asfloat(cb_dword(w, 12u)); s21_19 = asfloat(cb_dword(w, 13u)); s22_19 = asfloat(cb_dword(w, 14u)); s23_19 = asfloat(cb_dword(w, 15u)); }
-                { uint2 w = cbv_at(e_1_100, 376u); s28_8 = asfloat(cb_dword(w, 0u)); s29_8 = asfloat(cb_dword(w, 1u)); }
-                { uint2 w = cbv_at(e_1_100, 392u); s8_28 = asfloat(cb_dword(w, 0u)); s9_10 = asfloat(cb_dword(w, 1u)); }
-                { uint2 w = cbv_at(e_1_100, 408u); s0_34 = asfloat(cb_dword(w, 0u)); s1_27 = asfloat(cb_dword(w, 1u)); }
-                v20_52 = (s23_19 + fused(s19_32, v19_58, fused(s15_26, v17_28, legacy(s11_8, v25_50))));
-                v32_72 = (1.0f / v20_52);
-                v34_9 = ((((-s21_19) - fused(s17_34, v19_58, fused(s13_12, v17_28, legacy(s9_9, v25_50)))) + v20_52) * 0.5f);
-                v20_53 = (((s20_23 + fused(s16_41, v19_58, fused(s12_12, v17_28, legacy(s8_27, v25_50)))) + v20_52) * 0.5f);
-                v33_54 = (s0_34 + fused(s8_28, v15_16, fused(s28_8, v14_21, legacy(s30_8, v16_15))));
-                v29_96 = legacy((s22_19 + fused(s18_36, v19_58, fused(s14_12, v17_28, legacy(s10_9, v25_50)))), v32_72);
-                v19_59 = (1.0f / (s1_27 + fused(s9_10, v15_16, fused(s29_8, v14_21, legacy(s31_8, v16_15)))));
-                v25_52 = legacy(fused(v34_9, v32_72, (-v9_1)), v23_52);
-                v27_142 = legacy(fused(v20_53, v32_72, (-v7_1)), v23_52);
-                v16_19 = 0xffffffffu;
-                c378 = 0x1u == (0x1u & (v18_50 >> (0x2u & 31u)));
-                v14_23 = legacy(s65_1, v25_52);
-                v28_138 = legacy(s64_1, v27_142);
-                v15_18 = (c378) ? v22_57 : v21_32;
-                v28_139 = legacy(fused(v19_59, (-v33_54), v29_96), v23_52);
-                v17_32 = (c378) ? v26_101 : v13_42;
-                v14_26 = rsqrt(fused(v28_138, v28_138, legacy(v14_23, v14_23)));
-                v7_40 = fused(legacy(v27_142, v30_97), v14_26, v7_1);
-                v9_43 = fused(legacy(v25_52, v30_97), v14_26, v9_1);
-                v22_59 = fused(legacy(v28_139, v30_97), v14_26, legacy(v33_54, v19_59));
-                v14_27 = 1.0f;
-                c379 = 0x1u == (0x1u & (v18_50 >> (0x9u & 31u)));
-                if (c379) {
-                    v14_28 = (v29_96 - v22_59);
-                    v14_27 = vmax(abs(v14_28), (v22_59 - v14_28));
-                    v16_19 = 0x0u;
-                }
-                v26_103 = fused(v28_139, asfloat(v24_4), v22_59);
-                { uint2 w = cbv_at(e_0_880, 536u); s0_35 = cb_dword(w, 0u); }
-                s0_36 = s0_35 << (0x5u & 31u);
-                c380 = s0_36 != 0u;
-                heap1_1 = s0_36;
-                { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v27_142, asfloat(v24_4), v7_40), fused(v25_52, asfloat(v24_4), v9_43))), 0.0f); v29_98 = asuint(t.x); }
-                c381 = 0.0f > asfloat(v29_98);
-                v30_100 = 0x7fffffffu & v29_98;
-                v29_99 = (c381) ? v13_42 : v17_32;
-                c382 = 0x0u == (0x20u & v18_50);
-                if (c382) {
-                    c383 = 0xffffffffu == v16_19;
-                    if (c383) {
-                        v19_61 = (s51_1 + 1.0f);
-                        v19_62 = 0x3f800000u;
-                        c384 = (v19_61 - v26_103) < legacy(asfloat(((c381) ? v15_18 : v21_32)), (v19_61 - asfloat(v30_100)));
-                        if (c384) {
-                            c385 = asfloat(v30_100) < v26_103;
-                            v19_62 = asuint(fused(((c385) ? 0.0f : -1.0f), asfloat(v29_99), 1.0f));
-                        }
-                    }
-                    if (!c383) {
-                        c386 = abs((fused(v14_27, v23_52, v26_103) - asfloat(v30_100))) < legacy(v14_27, v23_52);
-                        v19_62 = (c386) ? asuint((1.0f - asfloat(v29_99))) : 0x3f800000u;
-                    }
-                    v20_58 = (v7_40 + v27_142);
-                    v29_100 = legacy(v27_142, asfloat(v12_19));
-                    v26_106 = (v9_43 + v25_52);
-                    v30_101 = legacy(v25_52, asfloat(v12_19));
-                    v27_143 = (v22_59 + v28_139);
-                    v28_140 = legacy(v28_139, asfloat(v12_19));
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v29_100, asfloat(v24_4), v20_58), fused(v30_101, asfloat(v24_4), v26_106))), 0.0f); v9_45 = asuint(t.x); }
-                    v7_42 = legacy(v23_52, asfloat(v12_19));
-                    v23_53 = fused(v28_140, asfloat(v24_4), v27_143);
-                    c387 = 0.0f > asfloat(v9_45);
-                    v22_60 = 0x7fffffffu & v9_45;
-                    v9_46 = (c387) ? v13_42 : v17_32;
-                    c388 = 0xffffffffu == v16_19;
-                    if (c388) {
-                        v25_53 = (s51_1 + 1.0f);
-                        v31_110 = 0x3f800000u;
-                        c389 = (v25_53 - v23_53) < legacy(asfloat(((c387) ? v15_18 : v21_32)), (v25_53 - asfloat(v22_60)));
-                        if (c389) {
-                            c390 = asfloat(v22_60) < v23_53;
-                            v31_110 = asuint(fused(((c390) ? 0.0f : -1.0f), asfloat(v9_46), 1.0f));
-                        }
-                    }
-                    if (!c388) {
-                        c391 = abs((fused(v14_27, v7_42, v23_53) - asfloat(v22_60))) < legacy(v14_27, v7_42);
-                        v31_110 = (c391) ? asuint((1.0f - asfloat(v9_46))) : 0x3f800000u;
-                    }
-                    v22_63 = (v26_106 + v30_101);
-                    v26_107 = legacy(v30_101, asfloat(v12_19));
-                    v9_48 = (v20_58 + v29_100);
-                    v25_56 = legacy(v29_100, asfloat(v12_19));
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v25_56, asfloat(v24_4), v9_48), fused(v26_107, asfloat(v24_4), v22_63))), 0.0f); v29_101 = asuint(t.x); }
-                    v23_56 = (v27_143 + v28_140);
-                    v27_144 = legacy(v28_140, asfloat(v12_19));
-                    v28_141 = legacy(v7_42, asfloat(v12_19));
-                    v19_65 = fused(v27_144, asfloat(v24_4), v23_56);
-                    c392 = 0.0f > asfloat(v29_101);
-                    v29_102 = 0x7fffffffu & v29_101;
-                    v7_43 = (c392) ? v13_42 : v17_32;
-                    c393 = 0xffffffffu == v16_19;
-                    if (c393) {
-                        v30_102 = (s51_1 + 1.0f);
-                        v31_112 = 0x3f800000u;
-                        c394 = (v30_102 - v19_65) < legacy(asfloat(((c392) ? v15_18 : v21_32)), (v30_102 - asfloat(v29_102)));
-                        if (c394) {
-                            c395 = asfloat(v29_102) < v19_65;
-                            v31_112 = asuint(fused(((c395) ? 0.0f : -1.0f), asfloat(v7_43), 1.0f));
-                        }
-                    }
-                    if (!c393) {
-                        c396 = abs((fused(v14_27, v28_141, v19_65) - asfloat(v29_102))) < legacy(v14_27, v28_141);
-                        v31_112 = (c396) ? asuint((1.0f - asfloat(v7_43))) : 0x3f800000u;
-                    }
-                    v29_103 = (v9_48 + v25_56);
-                    v30_105 = (v22_63 + v26_107);
-                    v25_57 = legacy(v25_56, asfloat(v12_19));
-                    v26_108 = legacy(v26_107, asfloat(v12_19));
-                    v19_69 = legacy(v27_144, asfloat(v12_19));
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v25_57, asfloat(v24_4), v29_103), fused(v26_108, asfloat(v24_4), v30_105))), 0.0f); v22_64 = asuint(t.x); }
-                    v9_50 = (v23_56 + v27_144);
-                    v20_61 = legacy(v28_141, asfloat(v12_19));
-                    v23_57 = fused(v19_69, asfloat(v24_4), v9_50);
-                    c397 = 0.0f > asfloat(v22_64);
-                    v28_142 = 0x7fffffffu & v22_64;
-                    v22_65 = (c397) ? v13_42 : v17_32;
-                    c398 = 0xffffffffu == v16_19;
-                    if (c398) {
-                        v27_145 = (s51_1 + 1.0f);
-                        v27_146 = 0x3f800000u;
-                        c399 = (v27_145 - v23_57) < legacy(asfloat(((c397) ? v15_18 : v21_32)), (v27_145 - asfloat(v28_142)));
-                        if (c399) {
-                            c400 = asfloat(v28_142) < v23_57;
-                            v27_146 = asuint(fused(((c400) ? 0.0f : -1.0f), asfloat(v22_65), 1.0f));
-                        }
-                    }
-                    if (!c398) {
-                        c401 = abs((fused(v14_27, v20_61, v23_57) - asfloat(v28_142))) < legacy(v14_27, v20_61);
-                        v27_146 = (c401) ? asuint((1.0f - asfloat(v22_65))) : 0x3f800000u;
-                    }
-                    v22_67 = (v29_103 + v25_57);
-                    v23_61 = (v30_105 + v26_108);
-                    v25_58 = legacy(v25_57, asfloat(v12_19));
-                    v26_109 = legacy(v26_108, asfloat(v12_19));
-                    v9_51 = (v9_50 + v19_69);
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v25_58, asfloat(v24_4), v22_67), fused(v26_109, asfloat(v24_4), v23_61))), 0.0f); v28_144 = asuint(t.x); }
-                    c402 = 0x0u == (0x10u & v18_50);
-                    v18_53 = legacy(v19_69, asfloat(v12_19));
-                    v19_70 = legacy(v20_61, asfloat(v12_19));
-                    c403 = 0.0f > asfloat(v28_144);
-                    v28_145 = 0x7fffffffu & v28_144;
-                    v29_106 = fused(v18_53, asfloat(v24_4), v9_51);
-                    v20_62 = (c403) ? v13_42 : asuint(legacy(((c402 || c403) ? 1.0f : 0.0f), asfloat(v17_32)));
-                    c404 = 0xffffffffu == v16_19;
-                    if (c404) {
-                        v27_148 = (s51_1 + 1.0f);
-                        v27_149 = 0x3f800000u;
-                        c405 = (v27_148 - v29_106) < legacy(asfloat(((c403) ? v15_18 : v21_32)), (v27_148 - asfloat(v28_145)));
-                        if (c405) {
-                            c406 = asfloat(v28_145) < v29_106;
-                            v27_149 = asuint(fused(asfloat(v20_62), ((c406) ? 0.0f : -1.0f), 1.0f));
-                        }
-                    }
-                    if (!c404) {
-                        c407 = abs((fused(v14_27, v19_70, v29_106) - asfloat(v28_145))) < legacy(v14_27, v19_70);
-                        v27_149 = (c407) ? asuint((1.0f - asfloat(v20_62))) : 0x3f800000u;
-                    }
-                    v20_64 = (v22_67 + v25_58);
-                    v22_68 = (v23_61 + v26_109);
-                    v23_62 = legacy(v25_58, asfloat(v12_19));
-                    v25_59 = legacy(v26_109, asfloat(v12_19));
-                    v9_52 = (v9_51 + v18_53);
-                    v18_54 = legacy(v18_53, asfloat(v12_19));
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v23_62, asfloat(v24_4), v20_64), fused(v25_59, asfloat(v24_4), v22_68))), 0.0f); v26_111 = asuint(t.x); }
-                    v19_71 = legacy(v19_70, asfloat(v12_19));
-                    v27_152 = fused(v18_54, asfloat(v24_4), v9_52);
-                    c408 = 0.0f > asfloat(v26_111);
-                    v29_108 = 0x7fffffffu & v26_111;
-                    v28_150 = (c408) ? v13_42 : asuint(legacy(((c402 || c408) ? 1.0f : 0.0f), asfloat(v17_32)));
-                    c409 = 0xffffffffu == v16_19;
-                    if (c409) {
-                        v26_112 = (s51_1 + 1.0f);
-                        v26_113 = 0x3f800000u;
-                        c410 = (v26_112 - v27_152) < legacy(asfloat(((c408) ? v15_18 : v21_32)), (v26_112 - asfloat(v29_108)));
-                        if (c410) {
-                            c411 = asfloat(v29_108) < v27_152;
-                            v26_113 = asuint(fused(asfloat(v28_150), ((c411) ? 0.0f : -1.0f), 1.0f));
-                        }
-                    }
-                    if (!c409) {
-                        c412 = abs((fused(v14_27, v19_71, v27_152) - asfloat(v29_108))) < legacy(v14_27, v19_71);
-                        v26_113 = (c412) ? asuint((1.0f - asfloat(v28_150))) : 0x3f800000u;
-                    }
-                    v20_65 = (v20_64 + v23_62);
-                    v22_69 = (v22_68 + v25_59);
-                    v23_63 = legacy(v23_62, asfloat(v12_19));
-                    v25_60 = legacy(v25_59, asfloat(v12_19));
-                    v9_53 = (v9_52 + v18_54);
-                    v18_55 = legacy(v18_54, asfloat(v12_19));
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v23_63, asfloat(v24_4), v20_65), fused(v25_60, asfloat(v24_4), v22_69))), 0.0f); v27_156 = asuint(t.x); }
-                    v19_72 = legacy(v19_71, asfloat(v12_19));
-                    c413 = 0.0f > asfloat(v27_156);
-                    v29_109 = 0x7fffffffu & v27_156;
-                    v28_154 = fused(v18_55, asfloat(v24_4), v9_53);
-                    v27_157 = (c413) ? v13_42 : asuint(legacy(((c402 || c413) ? 1.0f : 0.0f), asfloat(v17_32)));
-                    c414 = 0xffffffffu == v16_19;
-                    if (c414) {
-                        v26_116 = (s51_1 + 1.0f);
-                        v26_117 = 0x3f800000u;
-                        c415 = (v26_116 - v28_154) < legacy(asfloat(((c413) ? v15_18 : v21_32)), (v26_116 - asfloat(v29_109)));
-                        if (c415) {
-                            c416 = asfloat(v29_109) < v28_154;
-                            v26_117 = asuint(fused(asfloat(v27_157), ((c416) ? 0.0f : -1.0f), 1.0f));
-                        }
-                    }
-                    if (!c414) {
-                        c417 = abs((fused(v14_27, v19_72, v28_154) - asfloat(v29_109))) < legacy(v14_27, v19_72);
-                        v26_117 = (c417) ? asuint((1.0f - asfloat(v27_157))) : 0x3f800000u;
-                    }
-                    v20_66 = (v20_65 + v23_63);
-                    v22_70 = (v22_69 + v25_60);
-                    v23_64 = legacy(v23_63, asfloat(v12_19));
-                    v25_61 = legacy(v25_60, asfloat(v12_19));
-                    v9_54 = (v9_53 + v18_55);
-                    v18_56 = legacy(v18_55, asfloat(v12_19));
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v23_64, asfloat(v24_4), v20_66), fused(v25_61, asfloat(v24_4), v22_70))), 0.0f); v27_160 = asuint(t.x); }
-                    v19_73 = legacy(v19_72, asfloat(v12_19));
-                    v29_110 = fused(v18_56, asfloat(v24_4), v9_54);
-                    c418 = 0.0f > asfloat(v27_160);
-                    v28_159 = 0x7fffffffu & v27_160;
-                    v27_161 = (c418) ? v13_42 : asuint(legacy(((c402 || c418) ? 1.0f : 0.0f), asfloat(v17_32)));
-                    c419 = 0xffffffffu == v16_19;
-                    if (c419) {
-                        v26_120 = (s51_1 + 1.0f);
-                        v26_121 = 0x3f800000u;
-                        c420 = (v26_120 - v29_110) < legacy(asfloat(((c418) ? v15_18 : v21_32)), (v26_120 - asfloat(v28_159)));
-                        if (c420) {
-                            c421 = asfloat(v28_159) < v29_110;
-                            v26_121 = asuint(fused(asfloat(v27_161), ((c421) ? 0.0f : -1.0f), 1.0f));
-                        }
-                    }
-                    if (!c419) {
-                        c422 = abs((fused(v14_27, v19_73, v29_110) - asfloat(v28_159))) < legacy(v14_27, v19_73);
-                        v26_121 = (c422) ? asuint((1.0f - asfloat(v27_161))) : 0x3f800000u;
-                    }
-                    v20_67 = (v20_66 + v23_64);
-                    v22_71 = (v22_70 + v25_61);
-                    v23_65 = legacy(v23_64, asfloat(v12_19));
-                    v25_62 = legacy(v25_61, asfloat(v12_19));
-                    v9_55 = (v9_54 + v18_56);
-                    v18_57 = legacy(v18_56, asfloat(v12_19));
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v23_65, asfloat(v24_4), v20_67), fused(v25_62, asfloat(v24_4), v22_71))), 0.0f); v28_162 = asuint(t.x); }
-                    v19_74 = legacy(v19_73, asfloat(v12_19));
-                    c423 = 0.0f > asfloat(v28_162);
-                    v29_112 = 0x7fffffffu & v28_162;
-                    v27_165 = fused(v18_57, asfloat(v24_4), v9_55);
-                    v26_124 = (c423) ? v13_42 : asuint(legacy(((c402 || c423) ? 1.0f : 0.0f), asfloat(v17_32)));
-                    c424 = 0xffffffffu == v16_19;
-                    if (c424) {
-                        v28_163 = (s51_1 + 1.0f);
-                        v28_164 = 0x3f800000u;
-                        c425 = (v28_163 - v27_165) < legacy(asfloat(((c423) ? v15_18 : v21_32)), (v28_163 - asfloat(v29_112)));
-                        if (c425) {
-                            c426 = asfloat(v29_112) < v27_165;
-                            v28_164 = asuint(fused(asfloat(v26_124), ((c426) ? 0.0f : -1.0f), 1.0f));
-                        }
-                    }
-                    if (!c424) {
-                        c427 = abs((fused(v14_27, v19_74, v27_165) - asfloat(v29_112))) < legacy(v14_27, v19_74);
-                        v28_164 = (c427) ? asuint((1.0f - asfloat(v26_124))) : 0x3f800000u;
-                    }
-                    v22_72 = (v22_71 + v25_62);
-                    v25_63 = legacy(v25_62, asfloat(v12_19));
-                    v20_68 = (v20_67 + v23_65);
-                    v26_126 = legacy(v23_65, asfloat(v12_19));
-                    v28_166 = legacy(v19_74, asfloat(v12_19));
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v26_126, asfloat(v24_4), v20_68), fused(v25_63, asfloat(v24_4), v22_72))), 0.0f); v29_113 = asuint(t.x); }
-                    v23_67 = (v9_55 + v18_57);
-                    v27_170 = legacy(v18_57, asfloat(v12_19));
-                    v19_75 = fused(v27_170, asfloat(v24_4), v23_67);
-                    c428 = 0.0f > asfloat(v29_113);
-                    v18_58 = 0x7fffffffu & v29_113;
-                    v9_57 = (c428) ? v13_42 : asuint(legacy(((c402 || c428) ? 1.0f : 0.0f), asfloat(v17_32)));
-                    c429 = 0xffffffffu == v16_19;
-                    if (c429) {
-                        v29_114 = (s51_1 + 1.0f);
-                        v29_115 = 0x3f800000u;
-                        c430 = (v29_114 - v19_75) < legacy(asfloat(((c428) ? v15_18 : v21_32)), (v29_114 - asfloat(v18_58)));
-                        if (c430) {
-                            c431 = asfloat(v18_58) < v19_75;
-                            v29_115 = asuint(fused(asfloat(v9_57), ((c431) ? 0.0f : -1.0f), 1.0f));
-                        }
-                    }
-                    if (!c429) {
-                        c432 = abs((fused(v14_27, v28_166, v19_75) - asfloat(v18_58))) < legacy(v14_27, v28_166);
-                        v29_115 = (c432) ? asuint((1.0f - asfloat(v9_57))) : 0x3f800000u;
-                    }
-                    v18_61 = (v20_68 + v26_126);
-                    v9_59 = (v22_72 + v25_63);
-                    v19_77 = legacy(v25_63, asfloat(v12_19));
-                    v20_69 = legacy(v26_126, asfloat(v12_19));
-                    v23_68 = (v23_67 + v27_170);
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v20_69, asfloat(v24_4), v18_61), fused(v19_77, asfloat(v24_4), v9_59))), 0.0f); v30_123 = asuint(t.x); }
-                    v25_65 = legacy(v27_170, asfloat(v12_19));
-                    v26_127 = fused(v25_65, asfloat(v24_4), v23_68);
-                    c433 = 0.0f > asfloat(v30_123);
-                    v7_53 = legacy(v28_166, asfloat(v12_19));
-                    v28_167 = 0x7fffffffu & v30_123;
-                    v27_172 = (c433) ? v13_42 : asuint(legacy(((c402 || c433) ? 1.0f : 0.0f), asfloat(v17_32)));
-                    c434 = 0xffffffffu == v16_19;
-                    if (c434) {
-                        v29_117 = (s51_1 + 1.0f);
-                        v29_118 = 0x3f800000u;
-                        c435 = (v29_117 - v26_127) < legacy(asfloat(((c433) ? v15_18 : v21_32)), (v29_117 - asfloat(v28_167)));
-                        if (c435) {
-                            c436 = asfloat(v28_167) < v26_127;
-                            v29_118 = asuint(fused(asfloat(v27_172), ((c436) ? 0.0f : -1.0f), 1.0f));
-                        }
-                    }
-                    if (!c434) {
-                        c437 = abs((fused(v14_27, v7_53, v26_127) - asfloat(v28_167))) < legacy(v14_27, v7_53);
-                        v29_118 = (c437) ? asuint((1.0f - asfloat(v27_172))) : 0x3f800000u;
-                    }
-                    v24_5 = legacy(asfloat(v12_19), asfloat(v24_4));
-                    v9_60 = (fused(v24_5, v25_65, v25_65) + v23_68);
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2((fused(v24_5, v20_69, v20_69) + v18_61), (fused(v24_5, v19_77, v19_77) + v9_59))), 0.0f); v18_63 = asuint(t.x); }
-                    c438 = 0.0f > asfloat(v18_63);
-                    v18_64 = 0x7fffffffu & v18_63;
-                    v13_43 = (c438) ? v13_42 : asuint(legacy(((c402 || c438) ? 1.0f : 0.0f), asfloat(v17_32)));
-                    c439 = 0xffffffffu == v16_19;
-                    if (c439) {
-                        v7_54 = (s51_1 + 1.0f);
-                        v7_55 = 0x3f800000u;
-                        c440 = (v7_54 - v9_60) < legacy(asfloat(((c438) ? v15_18 : v21_32)), (v7_54 - asfloat(v18_64)));
-                        if (c440) {
-                            c441 = asfloat(v18_64) < v9_60;
-                            v7_55 = asuint(fused(asfloat(v13_43), ((c441) ? 0.0f : -1.0f), 1.0f));
-                        }
-                    }
-                    if (!c439) {
-                        v7_57 = legacy(v7_53, asfloat(v12_19));
-                        c442 = abs((fused(v14_27, v7_57, v9_60) - asfloat(v18_64))) < legacy(v14_27, v7_57);
-                        v7_55 = (c442) ? asuint((1.0f - asfloat(v13_43))) : 0x3f800000u;
-                    }
-                    v7_59 = legacy(legacy(legacy(legacy(legacy(legacy(legacy(legacy(legacy(legacy(legacy(asfloat(v31_110), asfloat(v19_62)), asfloat(v31_112)), asfloat(v27_146)), asfloat(v27_149)), asfloat(v26_113)), asfloat(v26_117)), asfloat(v26_121)), asfloat(v28_164)), asfloat(v29_115)), asfloat(v29_118)), asfloat(v7_55));
-                }
-                if (!c382) {
-                    c443 = 0xffffffffu == v16_19;
-                    if (c443) {
-                        v18_65 = (s51_1 + 1.0f);
-                        v18_66 = 0x3f800000u;
-                        c444 = (v18_65 - v26_103) < legacy(asfloat(((c381) ? v15_18 : v21_32)), (v18_65 - asfloat(v30_100)));
-                        if (c444) {
-                            c445 = asfloat(v30_100) < v26_103;
-                            v18_66 = asuint(fused(((c445) ? 0.0f : -1.0f), asfloat(v29_99), 1.0f));
-                        }
-                    }
-                    if (!c443) {
-                        c446 = abs((fused(v14_27, v23_52, v26_103) - asfloat(v30_100))) < legacy(v14_27, v23_52);
-                        v18_66 = (c446) ? asuint((1.0f - asfloat(v29_99))) : 0x3f800000u;
-                    }
-                    v26_133 = (v7_40 + v27_142);
-                    v27_174 = legacy(v27_142, asfloat(v12_19));
-                    v29_121 = (v9_43 + v25_52);
-                    v30_126 = legacy(v25_52, asfloat(v12_19));
-                    v25_67 = (v22_59 + v28_139);
-                    v31_124 = legacy(v28_139, asfloat(v12_19));
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v27_174, asfloat(v24_4), v26_133), fused(v30_126, asfloat(v24_4), v29_121))), 0.0f); v9_64 = asuint(t.x); }
-                    v7_61 = legacy(v23_52, asfloat(v12_19));
-                    v22_77 = fused(v31_124, asfloat(v24_4), v25_67);
-                    c447 = 0.0f > asfloat(v9_64);
-                    v23_69 = 0x7fffffffu & v9_64;
-                    v9_65 = (c447) ? v13_42 : v17_32;
-                    c448 = 0xffffffffu == v16_19;
-                    if (c448) {
-                        v28_168 = (s51_1 + 1.0f);
-                        v32_88 = 0x3f800000u;
-                        c449 = (v28_168 - v22_77) < legacy(asfloat(((c447) ? v15_18 : v21_32)), (v28_168 - asfloat(v23_69)));
-                        if (c449) {
-                            c450 = asfloat(v23_69) < v22_77;
-                            v32_88 = asuint(fused(((c450) ? 0.0f : -1.0f), asfloat(v9_65), 1.0f));
-                        }
-                    }
-                    if (!c448) {
-                        c451 = abs((fused(v14_27, v7_61, v22_77) - asfloat(v23_69))) < legacy(v14_27, v7_61);
-                        v32_88 = (c451) ? asuint((1.0f - asfloat(v9_65))) : 0x3f800000u;
-                    }
-                    v9_67 = (v26_133 + v27_174);
-                    v22_81 = (v29_121 + v30_126);
-                    v26_134 = legacy(v27_174, asfloat(v12_19));
-                    v28_171 = legacy(v30_126, asfloat(v12_19));
-                    v29_122 = legacy(v31_124, asfloat(v12_19));
-                    v30_127 = legacy(v7_61, asfloat(v12_19));
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v26_134, asfloat(v24_4), v9_67), fused(v28_171, asfloat(v24_4), v22_81))), 0.0f); v27_176 = asuint(t.x); }
-                    v23_71 = (v25_67 + v31_124);
-                    v7_62 = fused(v29_122, asfloat(v24_4), v23_71);
-                    c452 = 0.0f > asfloat(v27_176);
-                    v27_177 = 0x7fffffffu & v27_176;
-                    v18_69 = (c452) ? v13_42 : v17_32;
-                    c453 = 0xffffffffu == v16_19;
-                    if (c453) {
-                        v31_125 = (s51_1 + 1.0f);
-                        v31_126 = 0x3f800000u;
-                        c454 = (v31_125 - v7_62) < legacy(asfloat(((c452) ? v15_18 : v21_32)), (v31_125 - asfloat(v27_177)));
-                        if (c454) {
-                            c455 = asfloat(v27_177) < v7_62;
-                            v31_126 = asuint(fused(((c455) ? 0.0f : -1.0f), asfloat(v18_69), 1.0f));
-                        }
-                    }
-                    if (!c453) {
-                        c456 = abs((fused(v14_27, v30_127, v7_62) - asfloat(v27_177))) < legacy(v14_27, v30_127);
-                        v31_126 = (c456) ? asuint((1.0f - asfloat(v18_69))) : 0x3f800000u;
-                    }
-                    v7_66 = (v9_67 + v26_134);
-                    v27_178 = (v22_81 + v28_171);
-                    v9_68 = legacy(v26_134, asfloat(v12_19));
-                    v18_71 = legacy(v28_171, asfloat(v12_19));
-                    v25_69 = legacy(v30_127, asfloat(v12_19));
-                    { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v9_68, asfloat(v24_4), v7_66), fused(v18_71, asfloat(v24_4), v27_178))), 0.0f); v26_136 = asuint(t.x); }
-                    v22_83 = (v23_71 + v29_122);
-                    v23_72 = legacy(v29_122, asfloat(v12_19));
-                    v30_128 = fused(v23_72, asfloat(v24_4), v22_83);
-                    c457 = 0.0f > asfloat(v26_136);
-                    v31_128 = 0x7fffffffu & v26_136;
-                    v26_137 = (c457) ? v13_42 : v17_32;
-                    c458 = 0xffffffffu == v16_19;
-                    if (c458) {
-                        v29_123 = (s51_1 + 1.0f);
-                        v29_124 = 0x3f800000u;
-                        c459 = (v29_123 - v30_128) < legacy(asfloat(((c457) ? v15_18 : v21_32)), (v29_123 - asfloat(v31_128)));
-                        if (c459) {
-                            c460 = asfloat(v31_128) < v30_128;
-                            v29_124 = asuint(fused(((c460) ? 0.0f : -1.0f), asfloat(v26_137), 1.0f));
-                        }
-                    }
-                    if (!c458) {
-                        c461 = abs((fused(v14_27, v25_69, v30_128) - asfloat(v31_128))) < legacy(v14_27, v25_69);
-                        v29_124 = (c461) ? asuint((1.0f - asfloat(v26_137))) : 0x3f800000u;
-                    }
-                    v26_139 = (v7_66 + v9_68);
-                    v27_179 = (v27_178 + v18_71);
-                    { float4 t = tex(e_0_540).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(tex(e_0_540), float2(fused((legacy(v20_53, v32_72) - v26_139), asfloat(v24_4), v26_139), fused((legacy(v34_9, v32_72) - v27_179), asfloat(v24_4), v27_179))), 0.0f); v7_68 = t.x; }
-                    c462 = 0.0f > v7_68;
-                    v7_59 = legacy(legacy(legacy(asfloat(v32_88), asfloat(v18_66)), asfloat(v31_126)), asfloat(v29_124));
-                }
-            }
-        }
-    }
-    if (c0 && (c1 && (c72 && (!c73 && (c353 && ((c365 ? (!c382 && c462) : (c366 && (!c382 && c462))))))))) wave_flags[1u * 4u + (gi >> 6u)] = 1u;
-    GroupMemoryBarrierWithGroupSync();
-    bool wave_any1 = wave_flags[1u * 4u + (gi >> 6u)] != 0u;
-    if (c0 && (c1 && (c72 && (!c73 && (c353 && ((c365 ? !c382 : (c366 && !c382)))))))) {
-        if (wave_any1) {
-            v29_127 = (asfloat(v12_19) * v9_68);
-            v28_173 = (asfloat(v12_19) * v18_71);
-            v20_72 = (v22_83 + v23_72);
-            v22_84 = (asfloat(v12_19) * v23_72);
-            v9_69 = (asfloat(v12_19) * v25_69);
-            { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v29_127, asfloat(v24_4), v26_139), fused(v28_173, asfloat(v24_4), v27_179))), 0.0f); v19_85 = asuint(t.x); }
-            c463 = 0.0f > asfloat(v19_85);
-            v23_73 = 0x7fffffffu & v19_85;
-            v18_74 = fused(v22_84, asfloat(v24_4), v20_72);
-            v19_86 = (c463) ? v13_42 : asuint(legacy(((c463) ? 1.0f : 0.0f), asfloat(v17_32)));
-            c464 = 0xffffffffu == v16_19;
-            if (c464) {
-                v25_70 = (s51_1 + 1.0f);
-                v30_133 = 0x3f800000u;
-                c465 = (v25_70 - v18_74) < legacy(asfloat(((c463) ? v15_18 : v21_32)), (v25_70 - asfloat(v23_73)));
-                if (c465) {
-                    c466 = asfloat(v23_73) < v18_74;
-                    v30_133 = asuint(fused(asfloat(v19_86), ((c466) ? 0.0f : -1.0f), 1.0f));
-                }
-            }
-            if (!c464) {
-                c467 = abs((fused(v9_69, v14_27, v18_74) - asfloat(v23_73))) < legacy(v9_69, v14_27);
-                v30_133 = (c467) ? asuint((1.0f - asfloat(v19_86))) : 0x3f800000u;
-            }
-            v18_78 = (v26_139 + v29_127);
-            v25_73 = (asfloat(v12_19) * v29_127);
-            v19_88 = (v27_179 + v28_173);
-            v23_74 = (asfloat(v12_19) * v28_173);
-            v20_73 = (v20_72 + v22_84);
-            v22_85 = (asfloat(v12_19) * v22_84);
-            v7_69 = legacy(asfloat(v30_133), v7_59);
-            { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v25_73, asfloat(v24_4), v18_78), fused(v23_74, asfloat(v24_4), v19_88))), 0.0f); v26_141 = asuint(t.x); }
-            v9_70 = (asfloat(v12_19) * v9_69);
-            v29_128 = fused(v22_85, asfloat(v24_4), v20_73);
-            c468 = 0.0f > asfloat(v26_141);
-            v28_174 = 0x7fffffffu & v26_141;
-            v27_183 = (c468) ? v13_42 : asuint(legacy(((c468) ? 1.0f : 0.0f), asfloat(v17_32)));
-            c469 = 0xffffffffu == v16_19;
-            if (c469) {
-                v26_142 = (s51_1 + 1.0f);
-                v26_143 = 0x3f800000u;
-                c470 = (v26_142 - v29_128) < legacy(asfloat(((c468) ? v15_18 : v21_32)), (v26_142 - asfloat(v28_174)));
-                if (c470) {
-                    c471 = asfloat(v28_174) < v29_128;
-                    v26_143 = asuint(fused(asfloat(v27_183), ((c471) ? 0.0f : -1.0f), 1.0f));
-                }
-            }
-            if (!c469) {
-                c472 = abs((fused(v9_70, v14_27, v29_128) - asfloat(v28_174))) < legacy(v9_70, v14_27);
-                v26_143 = (c472) ? asuint((1.0f - asfloat(v27_183))) : 0x3f800000u;
-            }
-            v18_79 = (v18_78 + v25_73);
-            v19_89 = (v19_88 + v23_74);
-            v25_74 = (asfloat(v12_19) * v25_73);
-            v23_75 = (asfloat(v12_19) * v23_74);
-            v20_74 = (v20_73 + v22_85);
-            v22_86 = (asfloat(v12_19) * v22_85);
-            { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v25_74, asfloat(v24_4), v18_79), fused(v23_75, asfloat(v24_4), v19_89))), 0.0f); v27_186 = asuint(t.x); }
-            v9_71 = (asfloat(v12_19) * v9_70);
-            c473 = 0.0f > asfloat(v27_186);
-            v29_130 = 0x7fffffffu & v27_186;
-            v28_178 = fused(v22_86, asfloat(v24_4), v20_74);
-            v27_187 = (c473) ? v13_42 : asuint(legacy(((c473) ? 1.0f : 0.0f), asfloat(v17_32)));
-            c474 = 0xffffffffu == v16_19;
-            if (c474) {
-                v26_146 = (s51_1 + 1.0f);
-                v26_147 = 0x3f800000u;
-                c475 = (v26_146 - v28_178) < legacy(asfloat(((c473) ? v15_18 : v21_32)), (v26_146 - asfloat(v29_130)));
-                if (c475) {
-                    c476 = asfloat(v29_130) < v28_178;
-                    v26_147 = asuint(fused(asfloat(v27_187), ((c476) ? 0.0f : -1.0f), 1.0f));
-                }
-            }
-            if (!c474) {
-                c477 = abs((fused(v9_71, v14_27, v28_178) - asfloat(v29_130))) < legacy(v9_71, v14_27);
-                v26_147 = (c477) ? asuint((1.0f - asfloat(v27_187))) : 0x3f800000u;
-            }
-            v18_80 = (v18_79 + v25_74);
-            v19_90 = (v19_89 + v23_75);
-            v25_75 = (asfloat(v12_19) * v25_74);
-            v23_76 = (asfloat(v12_19) * v23_75);
-            v20_75 = (v20_74 + v22_86);
-            v22_87 = (asfloat(v12_19) * v22_86);
-            { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v25_75, asfloat(v24_4), v18_80), fused(v23_76, asfloat(v24_4), v19_90))), 0.0f); v28_182 = asuint(t.x); }
-            v9_72 = (asfloat(v12_19) * v9_71);
-            c478 = 0.0f > asfloat(v28_182);
-            v29_131 = 0x7fffffffu & v28_182;
-            v27_191 = fused(v22_87, asfloat(v24_4), v20_75);
-            v28_183 = (c478) ? v13_42 : asuint(legacy(((c478) ? 1.0f : 0.0f), asfloat(v17_32)));
-            c479 = 0xffffffffu == v16_19;
-            if (c479) {
-                v26_150 = (s51_1 + 1.0f);
-                v26_151 = 0x3f800000u;
-                c480 = (v26_150 - v27_191) < legacy(asfloat(((c478) ? v15_18 : v21_32)), (v26_150 - asfloat(v29_131)));
-                if (c480) {
-                    c481 = asfloat(v29_131) < v27_191;
-                    v26_151 = asuint(fused(asfloat(v28_183), ((c481) ? 0.0f : -1.0f), 1.0f));
-                }
-            }
-            if (!c479) {
-                c482 = abs((fused(v9_72, v14_27, v27_191) - asfloat(v29_131))) < legacy(v9_72, v14_27);
-                v26_151 = (c482) ? asuint((1.0f - asfloat(v28_183))) : 0x3f800000u;
-            }
-            v18_81 = (v18_80 + v25_75);
-            v19_91 = (v19_90 + v23_76);
-            v25_76 = (asfloat(v12_19) * v25_75);
-            v23_77 = (asfloat(v12_19) * v23_76);
-            v20_76 = (v20_75 + v22_87);
-            v22_88 = (asfloat(v12_19) * v22_87);
-            { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v25_76, asfloat(v24_4), v18_81), fused(v23_77, asfloat(v24_4), v19_91))), 0.0f); v27_195 = asuint(t.x); }
-            v9_73 = (asfloat(v12_19) * v9_72);
-            c483 = 0.0f > asfloat(v27_195);
-            v29_132 = 0x7fffffffu & v27_195;
-            v28_187 = fused(v22_88, asfloat(v24_4), v20_76);
-            v27_196 = (c483) ? v13_42 : asuint(legacy(((c483) ? 1.0f : 0.0f), asfloat(v17_32)));
-            c484 = 0xffffffffu == v16_19;
-            if (c484) {
-                v26_154 = (s51_1 + 1.0f);
-                v26_155 = 0x3f800000u;
-                c485 = (v26_154 - v28_187) < legacy(asfloat(((c483) ? v15_18 : v21_32)), (v26_154 - asfloat(v29_132)));
-                if (c485) {
-                    c486 = asfloat(v29_132) < v28_187;
-                    v26_155 = asuint(fused(asfloat(v27_196), ((c486) ? 0.0f : -1.0f), 1.0f));
-                }
-            }
-            if (!c484) {
-                c487 = abs((fused(v9_73, v14_27, v28_187) - asfloat(v29_132))) < legacy(v9_73, v14_27);
-                v26_155 = (c487) ? asuint((1.0f - asfloat(v27_196))) : 0x3f800000u;
-            }
-            v18_82 = (v18_81 + v25_76);
-            v19_92 = (v19_91 + v23_77);
-            v25_77 = (asfloat(v12_19) * v25_76);
-            v23_78 = (asfloat(v12_19) * v23_77);
-            v20_77 = (v20_76 + v22_88);
-            v22_89 = (asfloat(v12_19) * v22_88);
-            { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v25_77, asfloat(v24_4), v18_82), fused(v23_78, asfloat(v24_4), v19_92))), 0.0f); v27_199 = asuint(t.x); }
-            v9_74 = (asfloat(v12_19) * v9_73);
-            v29_133 = fused(v22_89, asfloat(v24_4), v20_77);
-            c488 = 0.0f > asfloat(v27_199);
-            v28_192 = 0x7fffffffu & v27_199;
-            v26_158 = (c488) ? v13_42 : asuint(legacy(((c488) ? 1.0f : 0.0f), asfloat(v17_32)));
-            c489 = 0xffffffffu == v16_19;
-            if (c489) {
-                v27_200 = (s51_1 + 1.0f);
-                v27_201 = 0x3f800000u;
-                c490 = (v27_200 - v29_133) < legacy(asfloat(((c488) ? v15_18 : v21_32)), (v27_200 - asfloat(v28_192)));
-                if (c490) {
-                    c491 = asfloat(v28_192) < v29_133;
-                    v27_201 = asuint(fused(asfloat(v26_158), ((c491) ? 0.0f : -1.0f), 1.0f));
-                }
-            }
-            if (!c489) {
-                c492 = abs((fused(v9_74, v14_27, v29_133) - asfloat(v28_192))) < legacy(v9_74, v14_27);
-                v27_201 = (c492) ? asuint((1.0f - asfloat(v26_158))) : 0x3f800000u;
-            }
-            v26_160 = (v18_82 + v25_77);
-            v19_93 = (v19_92 + v23_78);
-            v25_78 = (asfloat(v12_19) * v25_77);
-            v23_79 = (asfloat(v12_19) * v23_78);
-            v20_78 = (v20_77 + v22_89);
-            v22_90 = (asfloat(v12_19) * v22_89);
-            { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused(v25_78, asfloat(v24_4), v26_160), fused(v23_79, asfloat(v24_4), v19_93))), 0.0f); v28_195 = asuint(t.x); }
-            v29_135 = fused(v22_90, asfloat(v24_4), v20_78);
-            c493 = 0.0f > asfloat(v28_195);
-            v28_196 = 0x7fffffffu & v28_195;
-            v7_74 = (asfloat(v12_19) * v9_74);
-            v27_204 = (c493) ? v13_42 : asuint(legacy(((c493) ? 1.0f : 0.0f), asfloat(v17_32)));
-            c494 = 0xffffffffu == v16_19;
-            if (c494) {
-                v9_75 = (s51_1 + 1.0f);
-                v9_76 = 0x3f800000u;
-                c495 = (v9_75 - v29_135) < legacy(asfloat(((c493) ? v15_18 : v21_32)), (v9_75 - asfloat(v28_196)));
-                if (c495) {
-                    c496 = asfloat(v28_196) < v29_135;
-                    v9_76 = asuint(fused(asfloat(v27_204), ((c496) ? 0.0f : -1.0f), 1.0f));
-                }
-            }
-            if (!c494) {
-                c497 = abs((fused(v7_74, v14_27, v29_135) - asfloat(v28_196))) < legacy(v7_74, v14_27);
-                v9_76 = (c497) ? asuint((1.0f - asfloat(v27_204))) : 0x3f800000u;
-            }
-            { float4 t = heap_tex(heap1_1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, nudged(heap_tex(heap1_1), float2(fused((asfloat(v12_19) * v25_78), asfloat(v24_4), (v26_160 + v25_78)), fused((asfloat(v12_19) * v23_79), asfloat(v24_4), (v19_93 + v23_79)))), 0.0f); v23_81 = asuint(t.x); }
-            v19_97 = fused((asfloat(v12_19) * v22_90), asfloat(v24_4), (v20_78 + v22_90));
-            c498 = 0.0f > asfloat(v23_81);
-            v17_34 = 0x7fffffffu & v23_81;
-            v13_44 = (c498) ? v13_42 : asuint(legacy(((c498) ? 1.0f : 0.0f), asfloat(v17_32)));
-            c499 = 0xffffffffu == v16_19;
-            if (c499) {
-                v18_86 = (s51_1 + 1.0f);
-                v7_75 = 0x3f800000u;
-                c500 = (v18_86 - v19_97) < legacy(asfloat(((c498) ? v15_18 : v21_32)), (v18_86 - asfloat(v17_34)));
-                if (c500) {
-                    c501 = asfloat(v17_34) < v19_97;
-                    v7_75 = asuint(fused(asfloat(v13_44), ((c501) ? 0.0f : -1.0f), 1.0f));
-                }
-            }
-            if (!c499) {
-                v21_33 = (asfloat(v12_19) * v7_74);
-                c502 = abs((fused(v21_33, v14_27, v19_97) - asfloat(v17_34))) < legacy(v21_33, v14_27);
-                v7_75 = (c502) ? asuint((1.0f - asfloat(v13_44))) : 0x3f800000u;
-            }
-            v7_59 = legacy(asfloat(v7_75), legacy(asfloat(v9_76), legacy(asfloat(v27_201), legacy(asfloat(v26_155), legacy(asfloat(v26_151), legacy(asfloat(v26_147), legacy(asfloat(v26_143), v7_69)))))));
-        }
-    }
-    if (c0 && (c1 && (c72 && (!c73 && (c353 && (c365 || c366)))))) {
-        v9_81 = fused((-1.0f + v7_59), v10_10, 1.0f);
-        v8_44 = asuint(legacy(saturate(fused((v7_59 - v9_81), saturate(legacy(asfloat(v11_17), asfloat(v2_7))), v9_81)), asfloat(v8_44)));
-    }
-    if (c0 && (c1 && (c72 && !c73))) {
-        { uint2 w = cbv_at(e_1_120, 88u); s0_53 = asfloat(cb_dword(w, 0u)); }
-        v8_30 = asuint(fused(s0_53, (1.0f - asfloat(v8_44)), asfloat(v8_44)));
-        v3_29 = asuint(fused(s0_53, (1.0f - asfloat(v3_83)), asfloat(v3_83)));
-        v4_24 = asuint(fused(s0_53, (1.0f - asfloat(v4_70)), asfloat(v4_70)));
-        v5_12 = asuint(fused(s0_53, (1.0f - asfloat(v5_40)), asfloat(v5_40)));
     }
     if (c0 && c1) {
         v7_79 = asuint(sqrt(asfloat(v8_30)));
