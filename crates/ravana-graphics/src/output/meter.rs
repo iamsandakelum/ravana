@@ -1,8 +1,8 @@
 //! The frame meter (spec 03 3.16, spec 04 3.11.7). Each present is counted
 //! with the milliseconds since the one before. Once a second has passed
 //! the meter speaks: the frames presented with their rate and times and
-//! the card's clocks, heat, power and performance state as its driver last
-//! told them ([`super::card_state`]), what a frame cost, its preparing in
+//! the card's clocks, heat, power, performance state and how busy it was
+//! as its driver last told them ([`super::card_state`]), what a frame cost, its preparing in
 //! parts, then the line each other part of the runtime gives for the
 //! second, with its longer line every five seconds; and the window's caption
 //! follows the frame rate. Each line is a message and named figures.
@@ -624,6 +624,7 @@ fn frames_line(second: &Second, fps: f64) {
         gpu_mhz = %card.clock,
         gpu_memory_mhz = %card.memory_clock,
         gpu_pstate = %card.performance_state,
+        gpu_busy_pct = %card.busy,
         gpu_c = %card.celsius,
         gpu_w = %card.watts,
         gpu_limit_w = %card.limit,

@@ -115,6 +115,8 @@ pub(crate) struct Told {
     pub held: String,
     /// The performance state, `P0` the fastest.
     pub performance_state: String,
+    /// The percent of the driver's last sample period the card ran work.
+    pub busy: String,
 }
 
 /// The frame line's figures of `reading`.
@@ -144,6 +146,7 @@ pub(crate) fn told(reading: Option<Reading>) -> Told {
         performance_state: reading
             .performance_state
             .map_or_else(|| String::from("-"), |state| format!("P{state}")),
+        busy: shown(reading.busy),
     }
 }
 
@@ -166,6 +169,7 @@ mod tests {
             limit_milliwatts: Some(115_000),
             reasons: Some(Reasons(reasons)),
             performance_state: Some(0),
+            busy: Some(97),
         }
     }
 
@@ -199,9 +203,9 @@ mod tests {
     }
 
     /// The frame line tells each figure, the watts to a tenth, what holds
-    /// the clocks down joined and the performance state by its name; none
-    /// told where nothing holds them, and a dash for each figure of a card
-    /// not read.
+    /// the clocks down joined, the performance state by its name and the
+    /// percent busy; none told where nothing holds them, and a dash for
+    /// each figure of a card not read.
     #[test]
     fn tells_the_frame_line() {
         let held = told(Some(reading(0x4 | 0x40)));
@@ -214,8 +218,18 @@ mod tests {
                 held.limit.as_str(),
                 held.held.as_str(),
                 held.performance_state.as_str(),
+                held.busy.as_str(),
             ],
-            ["2130", "12001", "71", "84.6", "115.0", "power+heat", "P0"]
+            [
+                "2130",
+                "12001",
+                "71",
+                "84.6",
+                "115.0",
+                "power+heat",
+                "P0",
+                "97"
+            ]
         );
         let slower = Reading {
             performance_state: Some(8),
@@ -233,8 +247,9 @@ mod tests {
                 blank.limit.as_str(),
                 blank.held.as_str(),
                 blank.performance_state.as_str(),
+                blank.busy.as_str(),
             ],
-            ["-"; 7]
+            ["-"; 8]
         );
     }
 }

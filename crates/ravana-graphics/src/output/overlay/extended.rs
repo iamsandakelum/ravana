@@ -355,7 +355,9 @@ fn whole_watts(milliwatts: u32) -> String {
 /// `reading`: the graphics clock with the memory clock and the performance
 /// state after it, what NVIDIA Reflex comes to, `reflex`, with its mean
 /// sleep dim after it while the sleep runs, the temperature, the power
-/// drawn against the limit the driver holds it to, and what holds the
+/// drawn against the limit the driver holds it to with the share of the
+/// driver's last sample period the card ran work after it, near 100 where
+/// the card limits the frame rate, and what holds the
 /// clocks down, ember while anything does; a dash for each figure not
 /// told, every one on cards not NVIDIA's, which have no Reflex row.
 fn card(panel: &mut Panel, reading: Option<Reading>, reflex: Option<crate::reflex::Shown>) {
@@ -389,7 +391,10 @@ fn card(panel: &mut Panel, reading: Option<Reading>, reflex: Option<crate::refle
         let limit = reading
             .limit_milliwatts
             .map_or_else(String::new, |limit| format!(" OF {} W", whole_watts(limit)));
-        value(&whole_watts(drawn), VALUE, &format!(" W{limit}"))
+        let busy = reading
+            .busy
+            .map_or_else(String::new, |percent| format!(" · {percent}% BUSY"));
+        value(&whole_watts(drawn), VALUE, &format!(" W{limit}{busy}"))
     });
     panel.row("POWER", power);
     let held = reading.reasons.map_or_else(dash, |reasons| {
@@ -1804,7 +1809,8 @@ mod tests {
     /// graphics clock with the memory clock and the performance state dim
     /// after it, the state left out where the driver gives none, NVIDIA
     /// Reflex's mode with its mean sleep dim after it, the mode alone with
-    /// no sleep, the degrees, the watts drawn of the limit, and what holds
+    /// no sleep, the degrees, the watts drawn of the limit with the percent
+    /// busy, the power alone where neither is told, and what holds
     /// the clocks down named in ember, NONE where nothing does; each row a
     /// dash where the driver told nothing, as on cards not NVIDIA's, which
     /// have no Reflex row.
@@ -1833,7 +1839,10 @@ mod tests {
         );
         assert_eq!(right_of(&shown, "REFLEX")[1].colour, DIM);
         assert_eq!(read("TEMP"), (String::from("87 C"), VALUE));
-        assert_eq!(read("POWER"), (String::from("115 W OF 115 W"), VALUE));
+        assert_eq!(
+            read("POWER"),
+            (String::from("115 W OF 115 W · 97% BUSY"), VALUE)
+        );
         assert_eq!(
             read("THROTTLED BY"),
             (String::from("POWER, HEAT, SLOWDOWN"), EMBER)
@@ -1842,6 +1851,7 @@ mod tests {
         cool.reasons = Some(ravana_sys::nvml::Reasons(0x1));
         cool.limit_milliwatts = None;
         cool.performance_state = None;
+        cool.busy = None;
         let cool = panel(
             &Figures {
                 card_state: Some(cool),

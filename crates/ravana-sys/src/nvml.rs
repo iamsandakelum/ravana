@@ -75,6 +75,20 @@ type ReasonsOf = unsafe extern "C" fn(Device, *mut u64) -> u32;
 /// fastest.
 type StateOf = unsafe extern "C" fn(Device, *mut u32) -> u32;
 
+/// `nvmlDeviceGetUtilizationRates`: the shares of the last sample period
+/// the card ran work and read or wrote its memory, out.
+type BusyOf = unsafe extern "C" fn(Device, *mut Utilization) -> u32;
+
+/// `nvmlUtilization_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct Utilization {
+    /// The percent of the period one or more kernels ran on the card.
+    gpu: u32,
+    /// The percent of the period its memory was read or written.
+    memory: u32,
+}
+
 /// `nvmlPciInfo_t`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -116,6 +130,8 @@ struct Api {
     reasons: Option<ReasonsOf>,
     /// The performance state a card runs in.
     state: Option<StateOf>,
+    /// How busy a card was of late.
+    busy: Option<BusyOf>,
 }
 
 /// What the driver says holds a card's clocks down: its mask of reasons.
@@ -158,6 +174,10 @@ pub struct Reading {
     /// The performance state the driver runs it in, 0 the fastest up to
     /// 15 the slowest; none where the driver does not know it.
     pub performance_state: Option<u32>,
+    /// The percent of the driver's last sample period, a sixth of a second
+    /// to a second, in which the card ran any work: near 100 where the
+    /// card is what limits the frame rate, lower where it waits for work.
+    pub busy: Option<u32>,
 }
 
 /// The library's functions, found and started once; none where the
@@ -192,6 +212,8 @@ fn api() -> Option<Api> {
                 .map(|function| unsafe { std::mem::transmute::<usize, ReasonsOf>(function) }),
             state: found("nvmlDeviceGetPerformanceState")
                 .map(|function| unsafe { std::mem::transmute::<usize, StateOf>(function) }),
+            busy: found("nvmlDeviceGetUtilizationRates")
+                .map(|function| unsafe { std::mem::transmute::<usize, BusyOf>(function) }),
         })
     })
 }
@@ -239,6 +261,16 @@ fn performance_state(call: Option<StateOf>, device: Device) -> Option<u32> {
         .filter(|&state| state <= SLOWEST_STATE)
 }
 
+/// The percent of the last sample period `device` ran work, by `call`;
+/// none where it gives none or more than a whole period.
+fn busy(call: Option<BusyOf>, device: Device) -> Option<u32> {
+    let call = call?;
+    let mut value = Utilization::default();
+    (unsafe { call(device, &raw mut value) } == OK)
+        .then_some(value.gpu)
+        .filter(|&percent| percent <= 100)
+}
+
 /// What the driver says now of the card of PCI ids `ids`, the device id
 /// over the vendor id as DXGI gives them, and `subsystem`; none where the
 /// library is missing or does not start, or knows no such card.
@@ -257,6 +289,7 @@ pub fn read(ids: u32, subsystem: u32) -> Option<Reading> {
         limit_milliwatts: milliwatts(api.limit, device),
         reasons,
         performance_state: performance_state(api.state, device),
+        busy: busy(api.busy, device),
     })
 }
 

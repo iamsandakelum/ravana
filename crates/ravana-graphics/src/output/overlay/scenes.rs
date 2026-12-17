@@ -355,6 +355,7 @@ pub(super) const fn card_state() -> Reading {
         limit_milliwatts: Some(115_000),
         reasons: Some(Reasons(0x4 | 0x8 | 0x20)),
         performance_state: Some(0),
+        busy: Some(97),
     }
 }
 
