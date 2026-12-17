@@ -12,8 +12,18 @@
 //! are checked before anything is written. The line on the process's
 //! memory tells the joins, those that found tasks stranded and the workers
 //! woken.
+//!
+//! The game's join waits on its graph's event without end, so tasks left
+//! ready after that first look, with every worker asleep, would hold the
+//! frame for good. With `RAVANA_JOIN_WATCH` (on unless 0) a thread of
+//! Ravana's looks at the pools again every millisecond while the frame's
+//! thread waits in the join and asks for workers as the first look does;
+//! a join waiting past two seconds is told once, with its tasks unfinished
+//! and each pool's workers and tasks ready.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
 use ravana_sys::patch;
@@ -119,6 +129,41 @@ static STRANDED: AtomicU64 = AtomicU64::new(0);
 /// The workers woken beyond those busy.
 static WOKEN: AtomicU64 = AtomicU64::new(0);
 
+/// `0` leaves a join to the one look at its start.
+static JOIN_WATCH: Flag = Flag::new("RAVANA_JOIN_WATCH", Rule::OnUnlessZero);
+
+/// The mark the game's join sets on its graph's count of tasks unfinished
+/// while it waits.
+const WAITER: u32 = 0x8000_0000;
+
+/// How long the watcher sleeps between its looks at a join.
+const WATCH_EVERY: Duration = Duration::from_millis(1);
+
+/// How long a join waits before the watcher tells it, once.
+const OVERDUE: Duration = Duration::from_secs(2);
+
+/// The number of the join the frame's thread waits in, 0 while it waits in
+/// none.
+static JOINING: AtomicU64 = AtomicU64::new(0);
+
+/// The joins watched so far.
+static WATCHED: AtomicU64 = AtomicU64::new(0);
+
+/// The graph of the join watched.
+static GRAPH: AtomicUsize = AtomicUsize::new(0);
+
+/// The joins in which the watcher found tasks stranded.
+static REWOKEN: AtomicU64 = AtomicU64::new(0);
+
+/// The workers the watcher asked for beyond those busy.
+static REWOKEN_WORKERS: AtomicU64 = AtomicU64::new(0);
+
+/// The joins that waited past [`OVERDUE`].
+static OVERDUE_JOINS: AtomicU64 = AtomicU64::new(0);
+
+/// The watcher's thread, once started.
+static WATCHER: OnceLock<std::thread::Thread> = OnceLock::new();
+
 /// The game's wake, as [`WAKE`] in the image.
 type Wake = unsafe extern "system" fn(usize, u32);
 
@@ -187,6 +232,144 @@ fn review(
         }
     }
     found
+}
+
+/// The tasks unfinished a graph's count `word` holds, the join's mark
+/// while it waits left out.
+const fn unfinished_of(word: u32) -> u32 {
+    word & !WAITER
+}
+
+/// What the watcher knows of the join it watches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Watch {
+    /// The join's number, 0 before the first.
+    join: u64,
+    /// When the watcher first saw it.
+    since: Instant,
+    /// Whether it was counted as found with tasks stranded.
+    counted: bool,
+    /// Whether it was told as waiting past [`OVERDUE`].
+    told: bool,
+}
+
+impl Watch {
+    /// A watch of no join yet, at `now`.
+    const fn new(now: Instant) -> Self {
+        Self {
+            join: 0,
+            since: now,
+            counted: false,
+            told: false,
+        }
+    }
+
+    /// The watch of join `join` seen at `now`: this one where it watches
+    /// that join, else one begun anew.
+    fn of(self, join: u64, now: Instant) -> Self {
+        if join == self.join {
+            self
+        } else {
+            Self {
+                join,
+                ..Self::new(now)
+            }
+        }
+    }
+
+    /// Whether the join, seen at `now`, has waited past [`OVERDUE`] and
+    /// was not told yet.
+    fn overdue(&self, now: Instant) -> bool {
+        !self.told && now.saturating_duration_since(self.since) >= OVERDUE
+    }
+}
+
+/// Reviews the pools at `pools` while the graph at `graph` has tasks
+/// unfinished, the join's mark left out, asking through the game's wake at
+/// `wake`.
+fn review_waiting(graph: usize, pools: usize, wake: usize) -> Review {
+    review(
+        || unfinished_of(unsafe { word(graph + UNFINISHED_AT) }) > 0,
+        |number| unsafe { pool_at(pools + number * POOL_BYTES, number) },
+        |number, wanted| {
+            let wake = unsafe { std::mem::transmute::<usize, Wake>(wake) };
+            unsafe { wake(pools + number * POOL_BYTES, wanted) };
+        },
+    )
+}
+
+/// Tells, once for a join waiting `waited` past [`OVERDUE`], its graph's
+/// tasks unfinished and each pool's workers busy, all and tasks ready.
+fn tell_overdue(graph: usize, pools: usize, waited: Duration) {
+    let unfinished = unfinished_of(unsafe { word(graph + UNFINISHED_AT) });
+    let read: Vec<String> = (0..POOL_COUNT)
+        .map(
+            |number| match unsafe { pool_at(pools + number * POOL_BYTES, number) } {
+                Some(pool) => format!(
+                    "{} busy of {}, {} ready",
+                    pool.busy, pool.workers, pool.ready
+                ),
+                None => "unread".to_owned(),
+            },
+        )
+        .collect();
+    tracing::warn!(
+        target: "host",
+        waited_ms = waited.as_millis(),
+        unfinished,
+        pools = %read.join("; "),
+        "the frame has waited in its join past two seconds: its graph's tasks unfinished, and each pool's workers busy, all and tasks ready (RAVANA_JOIN_WATCH)"
+    );
+}
+
+/// The watcher's life: asleep while no join is watched; else every
+/// [`WATCH_EVERY`] a look at the pools of the join watched, at `pools`,
+/// asking through the game's wake at `wake`, and one tell of a join
+/// waiting past [`OVERDUE`].
+fn watch(pools: usize, wake: usize) {
+    let mut watch = Watch::new(Instant::now());
+    loop {
+        let join = JOINING.load(Ordering::Acquire);
+        if join == 0 {
+            std::thread::park();
+            continue;
+        }
+        watch = watch.of(join, Instant::now());
+        std::thread::sleep(WATCH_EVERY);
+        if JOINING.load(Ordering::Acquire) != join {
+            continue;
+        }
+        let graph = GRAPH.load(Ordering::Acquire);
+        let found = review_waiting(graph, pools, wake);
+        if found.stranded && !watch.counted {
+            watch.counted = true;
+            REWOKEN.fetch_add(1, Ordering::Relaxed);
+        }
+        REWOKEN_WORKERS.fetch_add(u64::from(found.woken), Ordering::Relaxed);
+        let now = Instant::now();
+        if watch.overdue(now) {
+            watch.told = true;
+            OVERDUE_JOINS.fetch_add(1, Ordering::Relaxed);
+            tell_overdue(graph, pools, now.saturating_duration_since(watch.since));
+        }
+    }
+}
+
+/// Starts the watcher over the pools at `pools` with the game's wake at
+/// `wake`, said once; a watcher that cannot start is said and left out.
+fn start_watcher(pools: usize, wake: usize) {
+    let started = std::thread::Builder::new()
+        .name("ravana-join-watch".to_owned())
+        .spawn(move || watch(pools, wake));
+    match started {
+        Ok(handle) => {
+            let _ = WATCHER.set(handle.thread().clone());
+            tracing::info!(target: "host", "a watcher looks at the game's worker pools every millisecond while the frame waits in its join, and wakes workers for tasks left stranded (RAVANA_JOIN_WATCH=0 leaves the join to the look at its start)");
+        }
+        Err(error) => {
+            tracing::warn!(target: "host", %error, "the watcher of the frame's join could not start; the join keeps the look at its start (RAVANA_JOIN_WATCH)");
+        }
+    }
 }
 
 /// The `u32` at `address`, read as the game's threads write it.
@@ -286,8 +469,21 @@ extern "system" fn joined(graph: usize) -> usize {
         STRANDED.fetch_add(u64::from(found.stranded), Ordering::Relaxed);
         WOKEN.fetch_add(u64::from(found.woken), Ordering::Relaxed);
     }
+    let watcher = WATCHER.get().filter(|_| found.unfinished);
+    if let Some(watcher) = watcher {
+        GRAPH.store(graph, Ordering::Release);
+        JOINING.store(
+            WATCHED.fetch_add(1, Ordering::Relaxed) + 1,
+            Ordering::Release,
+        );
+        watcher.unpark();
+    }
     unsafe { SetLastError(error) };
-    unsafe { join(graph) }
+    let answer = unsafe { join(graph) };
+    if watcher.is_some() {
+        JOINING.store(0, Ordering::Release);
+    }
+    answer
 }
 
 /// Tells, with the line on the process's memory, the joins made with tasks
@@ -302,7 +498,11 @@ pub(crate) fn tell() {
         joins = JOINS.load(Ordering::Relaxed),
         stranded = STRANDED.load(Ordering::Relaxed),
         woken = WOKEN.load(Ordering::Relaxed),
-        "the frame's joins of its task graph with tasks unfinished since the start, those finding tasks ready with workers asleep, and the workers woken for them (RAVANA_JOIN_WAKE)"
+        watched = WATCHED.load(Ordering::Relaxed),
+        rewoken = REWOKEN.load(Ordering::Relaxed),
+        rewoken_workers = REWOKEN_WORKERS.load(Ordering::Relaxed),
+        overdue = OVERDUE_JOINS.load(Ordering::Relaxed),
+        "the frame's joins of its task graph with tasks unfinished since the start, those finding tasks ready with workers asleep, and the workers woken for them (RAVANA_JOIN_WAKE); of those the watcher watched waiting, the joins it found tasks stranded in, the workers it woke and the joins past two seconds (RAVANA_JOIN_WATCH)"
     );
 }
 
@@ -330,17 +530,56 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     {
         JOIN_AT.store(0, Ordering::Release);
         tracing::warn!(target: "host", %error, "the frame's call to its join could not be taken; its joins are left to the game (RAVANA_JOIN_WAKE)");
+        return;
+    }
+    if JOIN_WATCH.on() {
+        start_watcher(base + POOLS, base + WAKE);
+    } else {
+        tracing::info!(target: "host", "the frame's join keeps the look at its start alone (RAVANA_JOIN_WATCH=0)");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::time::{Duration, Instant};
 
     use super::{
-        BUSY_AT, COUNT_AT, LAST_LEVEL_AT, MADE_AT, NUMBER_AT, POOL_BYTES, Pool, QUEUE_BYTES,
-        QUEUES_AT, Review, SLOTS_AT, TAIL_AT, WORKER_BYTES, WORKERS_AT, pool_at, review,
+        BUSY_AT, COUNT_AT, LAST_LEVEL_AT, MADE_AT, NUMBER_AT, OVERDUE, POOL_BYTES, Pool,
+        QUEUE_BYTES, QUEUES_AT, Review, SLOTS_AT, TAIL_AT, WAITER, WORKER_BYTES, WORKERS_AT, Watch,
+        pool_at, review, unfinished_of,
     };
+
+    /// A graph's count read while its join waits leaves the join's mark
+    /// out: the tasks unfinished stay, and the mark alone is none.
+    #[test]
+    fn a_waiting_join_counts_its_tasks_without_its_mark() {
+        assert_eq!(unfinished_of(WAITER | 3), 3);
+        assert_eq!(unfinished_of(WAITER), 0);
+        assert_eq!(unfinished_of(5), 5);
+        assert_eq!(unfinished_of(0), 0);
+    }
+
+    /// A join is told once when it waits past the overdue time, and a new
+    /// join begins its watch anew.
+    #[test]
+    fn a_join_waiting_long_is_told_once() {
+        let start = Instant::now();
+        let watch = Watch::new(start).of(1, start);
+        assert!(!watch.overdue(start + Duration::from_millis(1_999)));
+        assert!(watch.overdue(start + OVERDUE));
+        let told = Watch {
+            told: true,
+            ..watch
+        };
+        assert!(!told.overdue(start + OVERDUE * 3));
+        assert_eq!(told.of(1, start + OVERDUE), told);
+        let next = told.of(2, start + OVERDUE);
+        assert_eq!(next.join, 2);
+        assert!(!next.told);
+        assert!(!next.counted);
+        assert!(!next.overdue(start + OVERDUE + Duration::from_millis(5)));
+    }
 
     /// A pool's words as the game makes them, its workers' records and
     /// one level's queue, in memory the test holds and writes only through
