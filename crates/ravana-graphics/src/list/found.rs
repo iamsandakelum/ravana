@@ -238,7 +238,7 @@ impl Found {
 
     /// As [`Found::find`], the copy the list keeps borrowed rather than
     /// counted again; with `RAVANA_FED_FIRST` the fed graphics heap's one
-    /// copy, borrowed, where the table gives it ([`fed_answer`]).
+    /// copy, borrowed, where the table gives it (`fed_answer`).
     pub fn answer(&mut self, host: &Host, address: u64, length: u64) -> Option<Answer<'_>> {
         if fed_first()
             && let Some(fed) = fed_answer(address, length)

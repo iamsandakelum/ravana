@@ -19,7 +19,7 @@ pub(crate) static GAME_BATCHES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// The counts a thread holds before adding them to the totals: [`BATCH`];
-/// in tests one, unless a bench asked for the game's ([`GAME_BATCHES`]).
+/// in tests one, unless a bench asked for the game's (`GAME_BATCHES`).
 pub fn batch() -> u32 {
     #[cfg(test)]
     if !GAME_BATCHES.load(Ordering::Relaxed) {
