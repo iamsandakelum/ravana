@@ -9,7 +9,9 @@
 //! one-channel store between atomics must count on from what was stored.
 //! A NaN or an infinity a float operation works out lands as 0 where the
 //! switches scrub them, and a word of packed light whose bits read as a NaN
-//! lands as it is. What is refused gives its reason.
+//! lands as it is. A store of floats to a texture of 16-bit floats rounds
+//! them toward zero and holds those past the largest half at it, as the
+//! console's halves do. What is refused gives its reason.
 
 use ravana_d3d::{TexelFormat, TextureView};
 
@@ -1401,4 +1403,66 @@ fn typed_stores_narrow_as_d3d_converts() {
         true,
     ));
     assert!(departures.is_empty(), "{}", departures.join("\n"));
+}
+
+/// Floats past the largest half and between two halves, as their bits:
+/// 70000 and -70000; 1 and three quarters of a half's step, which rounding
+/// toward zero takes to 1 and rounding to nearest to the next half; and
+/// 65520, which rounding to nearest takes to infinity.
+const PAST_HALVES: [u32; 4] = [0x4788_B800, 0xC788_B800, 0x3F80_1800, 0x477F_F000];
+
+/// What a texture of 16-bit floats holds of [`PAST_HALVES`], read back as
+/// floats: 65504, -65504, 1 and 65504.
+const HELD_HALVES: [u32; 4] = [0x477F_E000, 0xC77F_E000, 0x3F80_0000, 0x477F_E000];
+
+/// Stores of four 32-bit floats at a lane's texel of a texture of 16-bit
+/// floats, read back, on WARP and the card: the store's own conversion
+/// rounds toward zero, as the console's halves do, and holds a value past
+/// the largest half at it, never making it infinite, so 70000 and -70000
+/// land as 65504 and -65504, 65520 as 65504, and 1 and three quarters of a
+/// half's step as 1.
+#[test]
+fn half_image_stores_hold_values_past_the_largest() {
+    let blank = vec![0; 8 * 64];
+    let views = [HeapView {
+        slot: TABLE,
+        writable: true,
+        held: Held::Texture(
+            TexelFormat::Rgba16Float,
+            [SIDE, SIDE, 1],
+            TextureView::Single,
+            &blank,
+        ),
+    }];
+    let entries = [(ResourceKind::Uav, 0, 0)];
+    let moved = (THIRD..)
+        .zip(PAST_HALVES)
+        .flat_map(|(register, value)| [vop1("v_mov_b32", register, LITERAL), value]);
+    let body = [
+        loaded(1),
+        coordinates(),
+        moved.collect(),
+        image("image_store", [THIRD, AT, 0], [FLAT, 0xF], (false, false)).to_vec(),
+        image(
+            "image_load",
+            [STORED + 4, AT, 0],
+            [FLAT, 0xF],
+            (false, false),
+        )
+        .to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED + 4], None);
+    let native = table_program(&words, &entries, false);
+    let switches = LowerSwitches {
+        nan_scrub: false,
+        ..LowerSwitches::default()
+    };
+    let output = validated_with(&native, HostFacts::default(), switches);
+    for mut gpu in gpus() {
+        let ran = lanes_ran_in_heap(&mut gpu, &output, &USER_DATA, (&lanes(), 1), &views);
+        for (got, lane) in ran.iter().zip(0..) {
+            assert_eq!(got.as_slice(), HELD_HALVES.as_slice(), "lane {lane}");
+        }
+    }
 }
