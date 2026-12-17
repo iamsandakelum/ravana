@@ -202,6 +202,30 @@ static THREAD_DIMENSIONS: Flag = Flag::new("RAVANA_THREAD_DIMENSIONS", Rule::OnU
 /// refreshes: `RAVANA_ROOT_UAV_WRITES`, on unless 0.
 static ROOT_UAV_WRITES: Flag = Flag::new("RAVANA_ROOT_UAV_WRITES", Rule::OnUnlessZero);
 
+/// Whether an indirect execution reads its record from the copy its list
+/// found the record in and a root unordered view's writes are declared over
+/// the copy its bind found, neither asked of the memory table again:
+/// `RAVANA_FINDS_ONCE`, on unless 0.
+static FINDS_ONCE: Flag = Flag::new("RAVANA_FINDS_ONCE", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`finds_once`] says on this test thread; as the switch says
+    /// where none.
+    pub(crate) static FINDS_ONCE_TESTED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether finds are asked once, `RAVANA_FINDS_ONCE`; in tests the test
+/// thread's word first.
+fn finds_once() -> bool {
+    #[cfg(test)]
+    if let Some(tested) = FINDS_ONCE_TESTED.get() {
+        return tested;
+    }
+    FINDS_ONCE.on()
+}
+
 /// Calls recorded on the card, then indirect executions among them, by
 /// [`RAN`] and [`INDIRECT`].
 static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -215,7 +239,7 @@ const INDIRECT: usize = 1;
 thread_local! {
     /// This thread's counts not yet added to [`CALLS`].
     static HELD_CALLS: crate::output::tally::Held<2> =
-        const { std::cell::Cell::new(([0; 2], 0)) };
+        const { crate::output::tally::Held::new() };
 }
 
 /// Counts a call recorded on the card, an indirect execution when
@@ -260,9 +284,17 @@ const MOST_CONSTANT: u32 = 65_536;
 /// shaders of `list` from `address` to its end, spec 01 3.7, as a root
 /// unordered view of a program that stores reaches all of it; nothing
 /// where no copy holds it. The range is declared after the view's own
-/// refresh, as `HostList::find` asked it when the view was bound.
+/// refresh, as `HostList::find` asked it when the view was bound. With
+/// `RAVANA_FINDS_ONCE` the copy is the one the bind found, through the
+/// list's kept answers, else it is asked of the memory table again: both
+/// answer the address from it to its copy's end alike.
 pub(crate) fn declare_root(host: &Host, list: &mut HostList, address: u64) {
-    let Some(copy) = table::find(host, address, 1) else {
+    let found = if finds_once() {
+        list.copy_at(host, address, 0)
+    } else {
+        table::find(host, address, 1)
+    };
+    let Some(copy) = found else {
         return;
     };
     let (start, bytes) = copy.range();
@@ -2101,7 +2133,7 @@ static LIST_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 thread_local! {
     /// This thread's counts of the tables read through lists not yet in
     /// [`LIST_COUNTS`].
-    static LIST_HELD: crate::output::tally::Held<6> = const { std::cell::Cell::new(([0; 6], 0)) };
+    static LIST_HELD: crate::output::tally::Held<6> = const { crate::output::tally::Held::new() };
 }
 
 /// Counts a table read through a list: made or held already, made where
@@ -2203,7 +2235,7 @@ thread_local! {
 /// A call's parts timed as it runs, with `RAVANA_THIN_COSTS=1`: its kind,
 /// when the part being timed began, its laps and whether it was run;
 /// handed to the thread's held laps when it goes, which reach the totals
-/// every [`crate::output::tally::BATCH`]th call of the thread's; nothing
+/// every [`crate::output::tally::batch`]th call of the thread's; nothing
 /// timed without the switch.
 struct Timed {
     /// Its place among the kinds.
@@ -2255,7 +2287,7 @@ impl Timed {
 impl Drop for Timed {
     /// Hands the call's laps, and the call when it was run, to the
     /// thread's held ones, adding those to the totals at every
-    /// [`crate::output::tally::BATCH`]th call.
+    /// [`crate::output::tally::batch`]th call.
     fn drop(&mut self) {
         if self.at.is_none() {
             return;
@@ -2270,7 +2302,7 @@ impl Drop for Timed {
                 }
             }
             calls += 1;
-            if calls >= crate::output::tally::BATCH {
+            if calls >= crate::output::tally::batch() {
                 for (totals, kept) in PART_SPENT.iter().zip(&mut held) {
                     for (total, value) in totals.iter().zip(kept.iter_mut()) {
                         if *value != 0 {
@@ -2750,14 +2782,14 @@ fn clamped_reading(
         && counted.is_none()
         && place.is_none()
         && runs_as_made(kind, arguments)
-        && let Some(reading) = as_made(host, pc, recording, (arguments, source, kind))
+        && let Some(reading) = as_made(host, pc, recording, (arguments, source, kind, stride))
     {
         return Some(reading);
     }
     let job = if place.is_some() { fold::FOLDED } else { kind };
     pc.touch();
     let batched = (most == 1 && counted.is_none() && super::batch::TOGETHER.on())
-        .then(|| batched(host, pc, recording, (arguments, source, job)))
+        .then(|| batched(host, pc, recording, (arguments, source, job, stride)))
         .flatten();
     let records = Records {
         kind,
@@ -2779,9 +2811,30 @@ fn clamped_reading(
     clamped(host, pc, recording, &records)
 }
 
-/// Where the execution of the one record of `kind` at title `arguments`,
-/// at card address `source` in its copy, reads it as the title made it,
-/// as `RAVANA_CLAMP_MADE` lets it: in the copy itself, the list ordered after
+/// What `read` reads of the buffer shaders bind of the copy holding the
+/// record of an indirect execution at title `arguments`, `stride` bytes
+/// long: with `RAVANA_FINDS_ONCE` the copy [`found`] found the record in,
+/// asked the same way of the list's kept answers, so the record is read
+/// from the copy its card address was taken in; else the copy the memory
+/// table gives for its first byte, asked again.
+fn record_buffer<T>(
+    host: &Host,
+    pc: &mut HostList,
+    (arguments, stride): (u64, u32),
+    read: impl FnOnce(&crate::memory::factory::Buffer) -> T,
+) -> Option<T> {
+    if finds_once() {
+        return pc.with_copy(host, (arguments, u64::from(stride)), |copy| {
+            read(copy.shader_buffer())
+        });
+    }
+    table::find(host, arguments, 1).map(|copy| read(copy.shader_buffer()))
+}
+
+/// Where the execution of the one record of `kind`, `stride` bytes, at
+/// title `arguments`, at card address `source` in its copy, reads it as the
+/// title made it, as `RAVANA_CLAMP_MADE` lets it: in the copy itself
+/// ([`record_buffer`]), the list ordered after
 /// what may have written the record (`ListIndirect::made`), a barrier
 /// recorded for it counted as right behind one of the title's or alone
 /// among work; none, the record then clamped as before, where the copy's
@@ -2791,9 +2844,9 @@ fn as_made(
     host: &Host,
     pc: &mut HostList,
     recording: &ID3D12GraphicsCommandList,
-    (arguments, source, kind): (u64, u64, u32),
+    (arguments, source, kind, stride): (u64, u64, u32, u32),
 ) -> Option<Reading> {
-    let buffer = table::find(host, arguments, 1)?.shader_buffer().clone();
+    let buffer = record_buffer(host, pc, (arguments, stride), Clone::clone)?;
     let offset = source
         .checked_sub(buffer.gpu)
         .filter(|offset| offset.is_multiple_of(4))?
@@ -2859,18 +2912,19 @@ fn execute(pc: &HostList, signature: &ID3D12CommandSignature, reading: &Reading,
     pc.recorded_work();
 }
 
-/// Where the execution of the one record of `kind` at title `arguments`,
-/// at card address `source` in its copy, reads it clamped by the list's
-/// pass of many executions, recorded on `recording` when one opens, with
+/// Where the execution of the one record of `kind`, `stride` bytes, at
+/// title `arguments`, at card address `source` in its copy
+/// ([`record_buffer`]), reads it clamped by the list's pass of many
+/// executions, recorded on `recording` when one opens, with
 /// the count the pass writes in its place where `RAVANA_CLAMP_EMPTY` reads
 /// it; none when the copy's buffer cannot be had or no pass takes it.
 fn batched(
     host: &Host,
     pc: &mut HostList,
     recording: &ID3D12GraphicsCommandList,
-    (arguments, source, kind): (u64, u64, u32),
+    (arguments, source, kind, stride): (u64, u64, u32, u32),
 ) -> Option<Reading> {
-    let base = table::find(host, arguments, 1)?.shader_buffer().gpu;
+    let base = record_buffer(host, pc, (arguments, stride), |buffer| buffer.gpu)?;
     let offset = source.checked_sub(base)?;
     let writes = super::clamp::epoch(pc);
     let (indirect, scratch, mut stamp) = pc.clamp_parts(host);
@@ -3442,7 +3496,7 @@ fn run_together(
     if kind != DISPATCH {
         pc.targets.waited();
     }
-    let base = table::find(host, arguments, 1).map(|copy| copy.shader_buffer().gpu);
+    let base = record_buffer(host, pc, (arguments, stride), |buffer| buffer.gpu);
     let Some((base, offset)) = base.and_then(|base| Some((base, source.checked_sub(base)?))) else {
         dropped(Why::Unclamped);
         return;
@@ -3564,7 +3618,7 @@ fn run_first(
         Some((run, reading)) => (Some(run), Some(reading)),
         None => (
             None,
-            batched(host, pc, &recording, (arguments, source, kind)),
+            batched(host, pc, &recording, (arguments, source, kind, stride)),
         ),
     };
     let Some(reading) = reading else {
@@ -3778,8 +3832,8 @@ mod tests {
     use windows::core::Interface;
 
     use super::{
-        DISPATCH, HostList, Reading, execute, made_ordered, mesh_as_made, recording_list,
-        signature, skewed,
+        DISPATCH, FINDS_ONCE_TESTED, HostList, Reading, execute, made_ordered, mesh_as_made,
+        record_buffer, recording_list, signature, skewed,
     };
     use crate::host::Host;
     use crate::list::barrier::barrier_groups;
@@ -4059,5 +4113,49 @@ void main() { uint before; counted.InterlockedAdd(0, 1, before); }
         assert_eq!(skewed(0x44, 0x100, true), Some((0x40, 0x104)));
         assert_eq!(skewed(0x4F, 8, true), Some((0x40, 0x17)));
         assert_eq!(skewed(0x44, 0x100, false), None);
+    }
+
+    /// An indirect execution's record, found by the list as its records'
+    /// place is found, is read from that copy's buffer through the list's
+    /// kept answers with no find asked of the memory table again
+    /// (`RAVANA_FINDS_ONCE`); without it the table is asked again, giving
+    /// the same buffer.
+    #[test]
+    fn records_are_read_from_the_copy_they_were_found_in() {
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let length = 64_usize << 10;
+        let title = vec![0_u8; length];
+        let start = title.as_ptr().expose_provenance() as u64;
+        let object = 0x5150_00A1_usize;
+        crate::memory::table::register(start, length as u64, object);
+        let record = start + 0x200;
+        let mut asked = Vec::new();
+        let mut bases = Vec::new();
+        for once in [true, false] {
+            crate::list::found::TESTED.set(true);
+            FINDS_ONCE_TESTED.set(Some(once));
+            let mut list = HostList::fresh(host).unwrap();
+            let found = list.find(host, record, 20).map(|(gpu, _)| gpu);
+            let before = crate::memory::table::finds_tested();
+            let base = record_buffer(host, &mut list, (record, 20), |buffer| buffer.gpu);
+            asked.push(crate::memory::table::finds_tested() - before);
+            bases.push((found, base));
+            list.recycle();
+        }
+        FINDS_ONCE_TESTED.set(None);
+        crate::list::found::TESTED.set(false);
+        crate::memory::table::unregister(start, object);
+        drop(title);
+        assert_eq!(asked, [0, 1]);
+        assert_eq!(bases[0], bases[1]);
+        let (Some(found), Some(base)) = bases[0] else {
+            panic!("no copy held the record: {bases:?}");
+        };
+        assert_eq!(found - base, 0x200);
     }
 }

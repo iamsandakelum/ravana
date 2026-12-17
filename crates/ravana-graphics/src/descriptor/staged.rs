@@ -746,7 +746,7 @@ static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
 thread_local! {
     /// This thread's counts not yet added to [`COUNTS`].
-    static HELD: crate::output::tally::Held<KINDS> = const { std::cell::Cell::new(([0; KINDS], 0)) };
+    static HELD: crate::output::tally::Held<KINDS> = const { crate::output::tally::Held::new() };
 }
 
 /// What the staged views did since the last ask, for benches: views made,

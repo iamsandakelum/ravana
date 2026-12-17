@@ -216,7 +216,7 @@ pub fn table(
             *count += added;
         }
         held.since += 1;
-        if held.since >= crate::output::tally::BATCH {
+        if held.since >= crate::output::tally::batch() {
             for (total, count) in COUNTS.iter().zip(&mut held.counts) {
                 if *count != 0 {
                     total.fetch_add(*count, Ordering::Relaxed);

@@ -133,7 +133,7 @@ fn add(which: usize, amount: u64) {
             *count += amount;
         }
         since += 1;
-        if since >= crate::output::tally::BATCH {
+        if since >= crate::output::tally::batch() {
             for (total, count) in COUNTS.iter().zip(&mut counts) {
                 if *count != 0 {
                     total.fetch_add(*count, Ordering::Relaxed);

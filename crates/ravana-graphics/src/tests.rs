@@ -2,6 +2,7 @@
 //! DXGI cases, each with values of its own.
 
 mod address;
+mod allocator;
 mod aside;
 mod bake;
 mod beside;
@@ -44,6 +45,7 @@ mod resource;
 mod ring;
 mod root_views;
 mod rounds;
+mod sampler;
 mod samplers;
 mod scratch;
 mod seen;

@@ -1,22 +1,62 @@
 //! Counts kept on each thread and added to shared totals in batches, so
 //! the list threads counting at once do not meet on one count's line of
 //! memory at every call: a thread adds what it holds to the totals at
-//! every [`BATCH`]th count of its own, so a total read meanwhile lacks at
+//! every [`batch`]th count of its own, so a total read meanwhile lacks at
 //! most that many of each thread's, which shows up at a later reading.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::LocalKey;
 
-/// The counts a thread holds before adding them to the totals; one in
-/// tests, whose figures are read at once.
-pub const BATCH: u32 = if cfg!(test) { 1 } else { 64 };
+/// The counts a thread holds before adding them to the totals.
+pub const BATCH: u32 = 64;
 
-/// A thread's held counts of `N` kinds, and how many it holds.
-pub type Held<const N: usize> = Cell<([u64; N], u32)>;
+/// Whether tests hold counts as the game does, [`BATCH`] at a time, for
+/// benches that time the threads counting: else one at a time, so a test
+/// reads its figures at once.
+#[cfg(test)]
+pub(crate) static GAME_BATCHES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The counts a thread holds before adding them to the totals: [`BATCH`];
+/// in tests one, unless a bench asked for the game's ([`GAME_BATCHES`]).
+pub fn batch() -> u32 {
+    #[cfg(test)]
+    if !GAME_BATCHES.load(Ordering::Relaxed) {
+        return 1;
+    }
+    BATCH
+}
+
+/// A thread's held counts of `N` kinds, and how many it holds, each in a
+/// cell of its own, so a count adds to its kind where it lies.
+#[derive(Debug)]
+pub struct Held<const N: usize> {
+    /// The counts of each kind held.
+    counts: [Cell<u64>; N],
+    /// How many counts it holds.
+    since: Cell<u32>,
+}
+
+impl<const N: usize> Held<N> {
+    /// None held.
+    pub const fn new() -> Self {
+        Self {
+            counts: [const { Cell::new(0) }; N],
+            since: Cell::new(0),
+        }
+    }
+}
+
+impl<const N: usize> Default for Held<N> {
+    /// None held.
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Counts one of kind `which` in this thread's `held`, adding everything
-/// held to `totals` at every [`BATCH`]th.
+/// held to `totals` at every [`batch`]th.
 pub fn add<const N: usize>(
     held: &'static LocalKey<Held<N>>,
     totals: &[AtomicU64; N],
@@ -27,29 +67,29 @@ pub fn add<const N: usize>(
 
 /// Counts `amount` of kind `which` in this thread's `held`, as one count
 /// toward the batch, adding everything held to `totals` at every
-/// [`BATCH`]th.
+/// [`batch`]th.
 pub fn add_many<const N: usize>(
     held: &'static LocalKey<Held<N>>,
     totals: &[AtomicU64; N],
     which: usize,
     amount: u64,
 ) {
-    held.with(|cell| {
-        let (mut counts, mut since) = cell.get();
-        if let Some(count) = counts.get_mut(which) {
-            *count += amount;
+    held.with(|held| {
+        if let Some(count) = held.counts.get(which) {
+            count.set(count.get() + amount);
         }
-        since += 1;
-        if since >= BATCH {
-            for (total, count) in totals.iter().zip(&mut counts) {
-                if *count != 0 {
-                    total.fetch_add(*count, Ordering::Relaxed);
-                    *count = 0;
-                }
+        let since = held.since.get() + 1;
+        if since < batch() {
+            held.since.set(since);
+            return;
+        }
+        for (total, count) in totals.iter().zip(&held.counts) {
+            let value = count.replace(0);
+            if value != 0 {
+                total.fetch_add(value, Ordering::Relaxed);
             }
-            since = 0;
         }
-        cell.set((counts, since));
+        held.since.set(0);
     });
 }
 
@@ -61,7 +101,7 @@ mod tests {
 
     thread_local! {
         /// The test's held counts.
-        static HELD: Held<3> = const { std::cell::Cell::new(([0; 3], 0)) };
+        static HELD: Held<3> = const { Held::new() };
     }
 
     /// Counts reach the totals by kind, a kind past the counts adding to

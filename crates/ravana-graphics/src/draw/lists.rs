@@ -22,7 +22,6 @@
 //! kept apart from those of programs reading the same tables through
 //! views.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
@@ -85,10 +84,12 @@ pub fn tile_views() -> bool {
 #[cfg(test)]
 thread_local! {
     /// What [`by_records`] and [`check_on`] return on this test thread.
-    pub(crate) static TESTED: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+    pub(crate) static TESTED: std::cell::Cell<(bool, bool)> =
+        const { std::cell::Cell::new((false, false)) };
     /// The tables read through lists on this test thread by how they were
     /// had, by [`Had`].
-    pub(crate) static COUNTED_TESTED: Cell<[u64; HADS]> = const { Cell::new([0; HADS]) };
+    pub(crate) static COUNTED_TESTED: std::cell::Cell<[u64; HADS]> =
+        const { std::cell::Cell::new([0; HADS]) };
 }
 
 /// Whether a table's list stands on the moves read before it was made and
@@ -495,7 +496,7 @@ static HAD: [AtomicU64; HADS] = [const { AtomicU64::new(0) }; HADS];
 
 thread_local! {
     /// This thread's counts not yet in [`HAD`].
-    static HELD: crate::output::tally::Held<HADS> = const { Cell::new(([0; HADS], 0)) };
+    static HELD: crate::output::tally::Held<HADS> = const { crate::output::tally::Held::new() };
 }
 
 /// Whether the line was given to the meter.

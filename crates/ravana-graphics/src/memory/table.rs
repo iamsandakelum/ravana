@@ -258,6 +258,18 @@ static ANSWERS_BY_REGION_CHECK: Flag = Flag::new("RAVANA_ANSWERS_BY_REGION_CHECK
 
 #[cfg(test)]
 thread_local! {
+    /// The finds asked of the table on this thread, for the tests.
+    static FINDS_TESTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The finds asked of the table on this thread so far, for the tests.
+#[cfg(test)]
+pub(crate) fn finds_tested() -> u64 {
+    FINDS_TESTED.get()
+}
+
+#[cfg(test)]
+thread_local! {
     /// What the tests take [`by_region`] and [`checks_by_region`] to say on
     /// their thread.
     pub(crate) static BY_REGION_TESTED: std::cell::Cell<(bool, bool)> =
@@ -341,7 +353,7 @@ const DIFFERED: usize = 2;
 
 thread_local! {
     /// This thread's counts not yet added to [`REGION_COUNTS`].
-    static REGION_HELD: crate::output::tally::Held<3> = const { std::cell::Cell::new(([0; 3], 0)) };
+    static REGION_HELD: crate::output::tally::Held<3> = const { crate::output::tally::Held::new() };
 }
 
 #[cfg(test)]
@@ -596,6 +608,8 @@ pub const fn window_of(address: u64, end: u64) -> (u64, u64) {
 /// there is none.
 /// `None` when the range overflows or no buffer can be made.
 pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
+    #[cfg(test)]
+    FINDS_TESTED.set(FINDS_TESTED.get() + 1);
     if let Some(allotted) = super::allotted::answer(address, length.max(1)) {
         return Some(allotted);
     }

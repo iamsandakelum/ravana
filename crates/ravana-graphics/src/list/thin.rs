@@ -193,7 +193,7 @@ pub type HeldLaps<const N: usize> = Cell<([u64; N], u32)>;
 /// A call's parts timed as it runs, with `RAVANA_THIN_COSTS=1`: each lap
 /// counts the nanoseconds since the last, or the beginning, as its part,
 /// and when the call is done they go to the thread's held laps, `held`,
-/// added to the totals `spent` every [`crate::output::tally::BATCH`]th
+/// added to the totals `spent` every [`crate::output::tally::batch`]th
 /// call of the thread's, so the list threads timing at once do not meet
 /// on the totals' lines of memory at every lap; nothing timed without the
 /// switch.
@@ -241,7 +241,7 @@ impl<'a, const N: usize> Laps<'a, N> {
 
 impl<const N: usize> Drop for Laps<'_, N> {
     /// Hands the call's laps to the thread's held ones, adding those to
-    /// the totals at every [`crate::output::tally::BATCH`]th call.
+    /// the totals at every [`crate::output::tally::batch`]th call.
     fn drop(&mut self) {
         if self.at.is_none() {
             return;
@@ -253,7 +253,7 @@ impl<const N: usize> Drop for Laps<'_, N> {
                 *kept += lap;
             }
             calls += 1;
-            if calls >= crate::output::tally::BATCH {
+            if calls >= crate::output::tally::batch() {
                 for (total, kept) in spent.iter().zip(&mut held) {
                     if *kept != 0 {
                         total.fetch_add(*kept, Ordering::Relaxed);

@@ -454,7 +454,7 @@ const DIFFERED: usize = 2;
 
 thread_local! {
     /// This thread's counts of quiet makings not yet added to [`COUNTS`].
-    static HELD: crate::output::tally::Held<3> = const { std::cell::Cell::new(([0; 3], 0)) };
+    static HELD: crate::output::tally::Held<3> = const { crate::output::tally::Held::new() };
 }
 
 #[cfg(test)]

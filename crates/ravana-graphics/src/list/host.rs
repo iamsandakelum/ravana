@@ -2367,6 +2367,21 @@ impl HostList {
         self.found.find(host, address, length)
     }
 
+    /// What `read` reads of the copy of title memory holding `length` bytes
+    /// from `address` on `host`, the copy found as [`HostList::copy_at`]
+    /// finds it, borrowed where the list keeps it; nothing asked to be
+    /// brought up to date. None when no copy holds them.
+    pub fn with_copy<T>(
+        &mut self,
+        host: &Host,
+        (address, length): (u64, u64),
+        read: impl FnOnce(&memory::copy::Copy) -> T,
+    ) -> Option<T> {
+        self.found
+            .answer(host, address, length)
+            .map(|answer| read(&answer))
+    }
+
     /// The batch of changes this list's binds make to the pick backlog of
     /// the title view heap `heap`, applying the held ones of another heap
     /// first; none for a heap of another kind.

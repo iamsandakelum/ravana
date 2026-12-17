@@ -1560,6 +1560,51 @@ fn root_unordered_views_declare_the_rest_of_their_copy() {
     }
 }
 
+/// A root unordered view's writes are declared over the copy its bind
+/// found, through the list's kept answers, with no find asked of the memory
+/// table again (`RAVANA_FINDS_ONCE`); without it the table is asked again,
+/// and the same range is declared either way.
+#[test]
+fn root_unordered_views_declare_over_the_copy_their_bind_found() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 256_usize << 10;
+    let title = vec![0_u8; length];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_00A0_usize;
+    register(start, length as u64, object);
+    let address = start + 0x1000;
+    let mut asked = Vec::new();
+    let mut declared = Vec::new();
+    for once in [true, false] {
+        crate::list::found::TESTED.set(true);
+        crate::draw::run::FINDS_ONCE_TESTED.set(Some(once));
+        let mut list = crate::list::host::HostList::fresh(host).unwrap();
+        assert!(list.find(host, address, 0).is_some());
+        let before = crate::memory::table::finds_tested();
+        crate::draw::run::declare_root(host, &mut list, address);
+        asked.push(crate::memory::table::finds_tested() - before);
+        let ranges: Vec<(u64, u64)> = list
+            .declared()
+            .iter()
+            .map(|(_, from, to)| (*from, *to))
+            .collect();
+        declared.push(ranges);
+        list.recycle();
+    }
+    crate::draw::run::FINDS_ONCE_TESTED.set(None);
+    crate::list::found::TESTED.set(false);
+    unregister(start, object);
+    drop(title);
+    assert_eq!(asked, [0, 1]);
+    assert_eq!(declared[0], [(0x1000, length as u64)]);
+    assert_eq!(declared[0], declared[1]);
+}
+
 /// On the card, spec 01 3.13 with values of our own: a landing in flight
 /// takes a byte the card changed for a shader write, but not where the PC
 /// side holds game bytes that have not gone up yet, nor those of a send
