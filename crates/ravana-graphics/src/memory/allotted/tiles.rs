@@ -16,7 +16,11 @@
 //! reads zeros and a write there is dropped, as the second tier has it;
 //! below that tier, or where the device refuses a reserved buffer, a large
 //! buffer is made whole as before. A heap whose tiles are all free goes,
-//! but one.
+//! but one. On an AMD card large buffers are made whole too, unless
+//! `RAVANA_AMD_WHOLE_ALLOTMENTS=0`: the copy queue maps a reserved
+//! buffer's tiles while the host's queue may still read other tiles of it,
+//! which Direct3D 12 leaves to a queue no other uses the buffer on, and
+//! AMD's driver lost the card with a page fault in a tile heap let go.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -52,6 +56,10 @@ use crate::memory::factory::Buffer;
     )
 )]
 static ALLOTTED_TILES: Flag = Flag::new("RAVANA_ALLOTTED_TILES", Rule::OnUnlessZero);
+
+/// Whether an AMD card's large buffers of allotments are made whole, never
+/// reserved: `RAVANA_AMD_WHOLE_ALLOTMENTS`, on unless 0.
+static AMD_WHOLE: Flag = Flag::new("RAVANA_AMD_WHOLE_ALLOTMENTS", Rule::OnUnlessZero);
 
 /// Whether the tests reserve large buffers whatever the switch says.
 #[cfg(test)]
@@ -91,13 +99,32 @@ static TIER: AtomicI32 = AtomicI32::new(-1);
 /// Whether large buffers of allotments are reserved on `host`:
 /// `RAVANA_ALLOTTED_TILES`, on unless 0, in tests only where a test turned
 /// it on, on a device of tiled resources tier 2 or above, but where it
-/// makes no tiled resource ([`crate::layer::no_tiles`]).
+/// makes no tiled resource ([`crate::layer::no_tiles`]) and on an AMD card
+/// that makes them whole ([`made_whole`]), said once.
 pub(super) fn on(host: &Host) -> bool {
     #[cfg(test)]
     let wanted = TESTED.load(Ordering::Relaxed);
     #[cfg(not(test))]
     let wanted = ALLOTTED_TILES.on();
+    if wanted && made_whole(host.amd(), AMD_WHOLE.on()) {
+        static SAID: Once = Once::new();
+        SAID.call_once(|| {
+            tracing::info!(target: "d3d12", "on an AMD card the large buffers of streamed buffers' allotments are made whole, so the copy queue maps no tile of a buffer the card reads (RAVANA_AMD_WHOLE_ALLOTMENTS)");
+        });
+        return false;
+    }
     wanted && tier(host) >= LEAST_TIER && !crate::layer::no_tiles(host)
+}
+
+/// Whether a card's large buffers of allotments are made whole whatever
+/// `RAVANA_ALLOTTED_TILES` says: on an AMD card, as `amd` says, with
+/// `RAVANA_AMD_WHOLE_ALLOTMENTS` on, as `switch` says. The copy queue maps
+/// a reserved buffer's tiles while the host's queue may run lists reading
+/// other tiles of it; Direct3D 12 leaves a reserved resource's mappings to
+/// a queue no other queue is using it on, and AMD's driver lost the card
+/// with a page fault in a heap of such tiles just let go.
+pub(super) const fn made_whole(amd: bool, switch: bool) -> bool {
+    amd && switch
 }
 
 /// The tiled resources tier of `host`'s device, asked once and said; 0
