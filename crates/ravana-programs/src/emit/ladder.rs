@@ -20,10 +20,10 @@
 //! waves first takes them before its first emission, where the
 //! allocation idiom holds. Unless lane pairs first are switched off,
 //! every other stuck compute program runs two console lanes a host thread
-//! where that lowers exact before it is widened: one widened first before
-//! its widening, any other once its exact forms are refused, before the
-//! approximate local forms, and one refused for a lane mask read as data
-//! before it is widened for it.
+//! where that lowers exact once its exact forms are refused, before it is
+//! widened and before the approximate local forms, and one refused for a
+//! lane mask read as data before it is widened for it; a program widened
+//! first is still widened before any other form.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -812,11 +812,10 @@ impl Ladder<'_> {
 
     /// The rungs of the wave64 part of the ladder over `prepared`, its
     /// first emission `first` stuck: with lane pairs, a program ruled to
-    /// run two console lanes a host thread so first, and with lane pairs
-    /// first one widened first so, where that lowers exact; then the first
-    /// usable emission and its rung, in the order the switch names, any
-    /// other program lane pairs first take running two console lanes a host
-    /// thread once its exact forms are refused.
+    /// run two console lanes a host thread so first; then the first usable
+    /// emission and its rung, in the order the switch names, a program lane
+    /// pairs first take running two console lanes a host thread once its
+    /// exact forms are refused.
     fn climb(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
         if self.options.ladder.lane_pairs && lane_paired(self.key) {
             let paired = self.paired(prepared);
@@ -825,18 +824,10 @@ impl Ladder<'_> {
             }
         }
         let pairs = self.pairs_first();
-        let widened_first = self.whole_wave();
-        if pairs
-            && widened_first
-            && let Some(found) = self.exact_pairs(prepared)
-        {
-            return Some(found);
-        }
-        let later = pairs && !widened_first;
         if matches!(self.options.ladder.wide, WaveWide::Ruled | WaveWide::Whole) {
-            self.climb_ruled(prepared, first, later)
+            self.climb_ruled(prepared, first, pairs)
         } else {
-            self.climb_earlier(prepared, first, later)
+            self.climb_earlier(prepared, first, pairs)
         }
     }
 

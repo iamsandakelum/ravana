@@ -603,8 +603,9 @@ pub struct LadderSwitches {
     /// Whether every other compute program in console waves of 64 on a
     /// host of 32 that its first emission leaves stuck, or refuses for a
     /// lane mask read as data, runs two console lanes a host thread where
-    /// that lowers exact, before it is widened and before any form that
-    /// may give a lane otherwise than the console.
+    /// that lowers exact once its exact forms are refused, before it is
+    /// widened and before any form that may give a lane otherwise than the
+    /// console; a program widened first is widened before them still.
     pub pairs_first: bool,
     /// Whether the water's transmission volumetrics are widened as built
     /// before any other form, their skips taken by the whole console wave.

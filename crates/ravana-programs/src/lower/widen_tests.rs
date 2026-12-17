@@ -14,9 +14,10 @@
 //! whose only way out lies in a block some lanes pass by each round,
 //! widened as built, its head's branch taken with the wave, so the lanes
 //! that leave early store what the console gives. With lane pairs first, a
-//! program widened first, a stuck one no rule names and one refused for a
-//! scalar set in a branch and read after it run two console lanes a host
-//! thread, and a program a built-in replacement stands in for does not.
+//! stuck program no rule names and one refused for a scalar set in a
+//! branch and read after it run two console lanes a host thread, and a
+//! program widened first or one a built-in replacement stands in for does
+//! not.
 
 use std::collections::BTreeSet;
 
@@ -1261,23 +1262,26 @@ fn ors_below_in(made: &HostProgram, threads: u32) {
     }
 }
 
-/// Unless lane pairs first are switched off, a program the default order
-/// widens first, a wave OR inside a branch the lanes below `s0` take, runs
-/// two console lanes a host thread instead, exact and needing waves of 32,
+/// Under lane pairs first as without them, a program the default order
+/// widens first, a wave OR inside a branch the lanes below `s0` take, is
+/// widened as built before any other form, exact and needing waves of 32,
 /// in a group of one console wave and of two, and stores what the console
-/// does; with them off it is widened first, as before.
+/// does, where the same program no rule names runs two console lanes a
+/// host thread.
 #[test]
-fn runs_programs_widened_first_two_console_lanes_a_host_thread() {
+fn keeps_programs_widened_first_widened() {
     for threads in [WAVE, THREADS] {
         let native = program(&words(&ored_below(true)), threads, 0);
-        let (made, rung) = laddered_keyed(&native, LadderSwitches::default(), SKY_PROBE);
-        assert_eq!(rung, Rung::LanePairs, "{threads} threads");
-        let made = made.unwrap();
-        assert_eq!(made.finished.wave_size, Some(32));
-        assert_eq!(made.finished.inexact, [] as [&str; 0]);
-        ors_below_in(&made, threads);
-        let (_, rung) = laddered_keyed(&native, without_pairs_first(), SKY_PROBE);
-        assert_eq!(rung, Rung::Widened, "{threads} threads");
+        for ladder in [LadderSwitches::default(), without_pairs_first()] {
+            let (made, rung) = laddered_keyed(&native, ladder, SKY_PROBE);
+            assert_eq!(rung, Rung::Widened, "{threads} threads");
+            let made = made.unwrap();
+            assert_eq!(made.finished.wave_size, Some(32));
+            assert_eq!(made.finished.inexact, [] as [&str; 0]);
+            ors_below_in(&made, threads);
+        }
+        let (_, unruled) = laddered_keyed(&native, LadderSwitches::default(), 0);
+        assert_eq!(unruled, Rung::LanePairs, "{threads} threads");
     }
 }
 
