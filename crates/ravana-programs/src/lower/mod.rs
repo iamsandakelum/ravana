@@ -109,6 +109,8 @@ mod lds_tests;
 mod lds_zero;
 #[cfg(test)]
 mod lds_zero_tests;
+#[cfg(test)]
+mod left_out_tests;
 pub(crate) mod local;
 #[cfg(test)]
 mod loop_exit_tests;

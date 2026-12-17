@@ -35,16 +35,16 @@ use crate::native::{self, Mesh, Output, PixelInput, ResourceKind, Stage, StageIo
 use crate::prepare::prepare;
 
 /// The export target of the first position.
-const POSITION: u32 = 12;
+pub(super) const POSITION: u32 = 12;
 
 /// The export target of the first parameter.
-const PARAMETER: u32 = 32;
+pub(super) const PARAMETER: u32 = 32;
 
 /// The export target of the second position.
 const SECOND_POSITION: u32 = 13;
 
 /// An element of one row at `row`, of `columns` floats.
-fn element(name: &str, semantic: Semantic, row: u32, columns: u8) -> ConsoleElement {
+pub(super) fn element(name: &str, semantic: Semantic, row: u32, columns: u8) -> ConsoleElement {
     ConsoleElement {
         element: Element {
             name: name.to_owned(),
@@ -140,7 +140,7 @@ fn lowered(
 
 /// The words exporting the vertex id as a float, then 0, 0 and 1, to
 /// `target`, all four channels.
-fn exported(target: u32) -> Vec<u32> {
+pub(super) fn exported(target: u32) -> Vec<u32> {
     [
         vec![
             vop1("v_cvt_f32_u32", 1, vgpr(0)),
@@ -230,7 +230,7 @@ fn refuses_vertex_exports_it_cannot_take() {
 /// An element of one row at `row`, from column `column`, of `columns`
 /// floats the console holds in 16 bits, its index four a row and one a
 /// column.
-fn half_element(row: u32, column: u8, columns: u8) -> ConsoleElement {
+pub(super) fn half_element(row: u32, column: u8, columns: u8) -> ConsoleElement {
     let mut element = element("TEXCOORD", Semantic::Arbitrary, row, columns);
     element.element.index = 4 * row + u32::from(column);
     element.element.start = Some((row, column));
@@ -271,11 +271,11 @@ fn vertex_exports_halves() {
 }
 
 /// The export target of render target 0.
-const TARGET: u32 = 0;
+pub(super) const TARGET: u32 = 0;
 
 /// A pixel program's input of attribute `attribute` at row `row`, in 16
 /// bits and packing two rows where the flags say.
-const fn pixel_input(attribute: u8, row: u8, half: bool, packed: bool) -> PixelInput {
+pub(super) const fn pixel_input(attribute: u8, row: u8, half: bool, packed: bool) -> PixelInput {
     PixelInput {
         usage: Usage::Generic,
         row,
@@ -302,7 +302,7 @@ fn pixel_program(words: &[u32]) -> native::Program {
 
 /// A pixel program running `words`, its barycentrics at the pixel's
 /// centre in v0 and v1, reading `inputs`.
-fn pixel_reading(words: &[u32], inputs: Vec<PixelInput>) -> native::Program {
+pub(super) fn pixel_reading(words: &[u32], inputs: Vec<PixelInput>) -> native::Program {
     native::Program {
         stage: Stage::Ps,
         wave64: true,
@@ -323,7 +323,7 @@ fn pixel_reading(words: &[u32], inputs: Vec<PixelInput>) -> native::Program {
 
 /// The signatures of a pixel program reading `inputs` and writing render
 /// target 0.
-fn pixel_signatures(inputs: Vec<ConsoleElement>) -> ConsoleSignatures {
+pub(super) fn pixel_signatures(inputs: Vec<ConsoleElement>) -> ConsoleSignatures {
     ConsoleSignatures {
         inputs,
         outputs: vec![element("SV_Target", Semantic::Target, 0, 4)],
@@ -883,11 +883,11 @@ fn pixel_front_face_and_compacted_targets() {
 }
 
 /// The export target of a mesh program's primitive.
-const PRIMITIVE_TARGET: u32 = 20;
+pub(super) const PRIMITIVE_TARGET: u32 = 20;
 
 /// A mesh program of `threads` threads running `words`, writing at most
 /// three vertices and one primitive, its parameter row 1.
-fn mesh_program(words: &[u32], threads: u32) -> native::Program {
+pub(super) fn mesh_program(words: &[u32], threads: u32) -> native::Program {
     native::Program {
         stage: Stage::Ms,
         wave64: false,
@@ -1179,7 +1179,7 @@ fn mesh_reads_its_quads() {
 /// A mesh program of 128 threads exporting its position and `rows`
 /// parameter rows, its console maxima `most` vertices and primitives,
 /// with its signatures.
-fn mesh_of_rows(rows: u32, most: u32) -> (native::Program, ConsoleSignatures) {
+pub(super) fn mesh_of_rows(rows: u32, most: u32) -> (native::Program, ConsoleSignatures) {
     let mut outputs = vec![element("SV_Position", Semantic::Position, 0, 4)];
     for row in 1..=rows {
         let mut parameter = element("TEXCOORD", Semantic::Arbitrary, row, 4);

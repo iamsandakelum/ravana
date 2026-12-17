@@ -8,7 +8,10 @@
 //! channel or fewer take them, and that form validated and counted apart.
 //! The programs reading their user data at rows the driver cannot know are
 //! counted by stage, and the translations of the vertex, mesh and pixel
-//! programs kept, without their bytes, for their pipelines to be laid out.
+//! programs kept, without their bytes, for their pipelines to be laid out;
+//! a mesh program the validator finds past the output cap is kept whole,
+//! with its container, for its pairs to be translated as the runtime takes
+//! them.
 //! Every lowered program's bytes are folded into one digest, so two runs
 //! show whether a change moved any program's bytes, and the first programs
 //! refused are named by their short hashes. Where `RAVANA_BENCH_DIGESTS`
@@ -22,6 +25,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::exact::{Found, Wanted};
+use crate::unread::Capped;
 use ravana_d3d::sign_dxil;
 use ravana_graphics::pipeline::root::{Visibility, layout};
 use ravana_programs::container::Container as ProgramContainer;
@@ -183,6 +187,11 @@ pub(crate) struct Lowered {
     /// digests their containers' `HASH` parts hold, without their programs'
     /// bytes, for the pipelines they make to be laid out.
     pub(crate) kept: HashMap<[u8; 16], HostProgram>,
+    /// The mesh programs the validator found past the output cap, by the
+    /// digests their containers' `HASH` parts hold, with their containers
+    /// and translations, for their pairs to be translated without what
+    /// their pixel programs never read.
+    pub(crate) meshes: BTreeMap<[u8; 16], Capped>,
 }
 
 impl Lowered {
@@ -235,6 +244,7 @@ impl Lowered {
         self.exact.merge(other.exact);
         self.digests.extend(other.digests);
         self.kept.extend(other.kept);
+        self.meshes.extend(other.meshes);
     }
 
     /// Translates the container `data` named `name`, whose program is
@@ -301,6 +311,15 @@ impl Lowered {
             {
                 self.capped += 1;
                 capped = true;
+                self.meshes.insert(
+                    crate::exact::digest(data),
+                    Capped {
+                        short: blake3::hash(data).to_hex()[..16].to_string(),
+                        name: name.to_owned(),
+                        data: data.to_vec(),
+                        program: container.clone(),
+                    },
+                );
             }
             Some(Err(messages)) => {
                 self.invalid += 1;

@@ -44,6 +44,7 @@ pub mod shipped;
 pub mod state;
 mod struck;
 pub mod translation;
+pub mod unread;
 pub mod warm;
 
 use record::Record;
@@ -125,7 +126,9 @@ pub struct Shader {
     held: Mutex<Option<Arc<[u8]>>>,
     /// Its translation, once made.
     pub translation: translation::Slot,
-    /// A pixel shader's forms for its pipelines, once made.
+    /// Its forms for its pipelines, once made: a pixel shader's for their
+    /// targets and quad masks, and a mesh or pixel shader's without what a
+    /// pipeline's pixel shader never reads.
     pub forms: translation::Forms,
     /// The title program it is, for a compute container the fill light
     /// follows.

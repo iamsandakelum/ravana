@@ -360,6 +360,52 @@ impl Programs {
     }
 }
 
+/// The elements of a program's signatures its pipeline leaves out, a bit
+/// each by the element's place in the console signature it is read from:
+/// of a mesh program the per-vertex and per-primitive outputs the
+/// pipeline's pixel program never reads, of that pixel program its inputs
+/// of the same names, which it never reads either. An element past the
+/// 64th has no bit and stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LeftOut {
+    /// The elements that link the two programs left out: a mesh program's
+    /// per-vertex outputs, a pixel program's inputs.
+    pub elements: u64,
+    /// A mesh program's per-primitive outputs left out.
+    pub primitives: u64,
+}
+
+impl LeftOut {
+    /// Nothing left out.
+    pub const NONE: Self = Self {
+        elements: 0,
+        primitives: 0,
+    };
+
+    /// The places a mask holds.
+    pub const PLACES: usize = 64;
+
+    /// Whether it leaves nothing out.
+    pub const fn is_none(self) -> bool {
+        self.elements == 0 && self.primitives == 0
+    }
+
+    /// Whether `mask` leaves out the element at `place`.
+    pub const fn leaves(mask: u64, place: usize) -> bool {
+        place < Self::PLACES && mask >> place & 1 != 0
+    }
+
+    /// The 16 hex digits the translations it is made with are kept under:
+    /// a two-lane hash of the two masks.
+    pub fn key(self) -> String {
+        let mut hash = crate::fingerprint::Hash128::new();
+        for mask in [self.elements, self.primitives] {
+            hash.bytes(&mask.to_le_bytes());
+        }
+        hash.hex()[..16].to_owned()
+    }
+}
+
 /// The switches a lowering reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[expect(
@@ -552,6 +598,11 @@ pub struct LowerSwitches {
     /// target's format: four 32-bit values each unless the host sets it
     /// for a pipeline; no switch reads it.
     pub colour_exports: ColourExports,
+    /// The outputs a mesh program, and the inputs a pixel program, are
+    /// translated without for a pipeline whose pixel program never reads
+    /// them: none unless the host sets it for such a pipeline; no switch
+    /// reads it. An export to a row of outputs left out stores nothing.
+    pub left_out: LeftOut,
     /// Whether every walk with a body, and every walk without one that
     /// splits its candidates by facing, takes the candidates the card shows
     /// it with its walk's own flags, its body or its facing deciding each
@@ -691,6 +742,7 @@ impl Default for LowerSwitches {
             lds_wave_fence: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
+            left_out: LeftOut::NONE,
             candidates: true,
             opaque_rays: true,
             lift_traces: true,

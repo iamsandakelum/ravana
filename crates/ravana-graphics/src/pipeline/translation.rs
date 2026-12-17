@@ -16,6 +16,9 @@
 //! (`exports`), and its quad-mask form, for the draws the console limits
 //! to some pixels of each quad, discards the others besides; a pipeline
 //! without a pixel stage takes a stage of Ravana's own for such draws. A
+//! mesh program whose outputs pass the PC's 32 KiB, and the pixel program
+//! a pipeline pairs it with, have forms without the signature elements
+//! that pixel program never reads, made and kept the same way (`unread`). A
 //! pixel program whose form for its targets is refused hands them four
 //! 32-bit values, as its plain translation does. Unless
 //! `RAVANA_TRANSLATIONS_ON_DISK=0`, a translation's PC program bytes leave
@@ -40,9 +43,10 @@ use ravana_programs::emit::quad_mask;
 use ravana_programs::emit::screen_effects::LeftOut;
 use ravana_programs::emit::switches::{ladder_switches, lower_switches};
 use ravana_programs::emit::translate::{HostProgram, Options, translate_lifted};
+use ravana_programs::emit::unread::output_bytes;
 use ravana_programs::fingerprint::fingerprint;
 use ravana_programs::lift::{Lift, Lifted};
-use ravana_programs::lower::options::HostFacts;
+use ravana_programs::lower::options::{HostFacts, LeftOut};
 use ravana_programs::native::{self, Binding, ColourExports, Stage, StageIo};
 use ravana_programs::picked::{Stores, container_stores};
 
@@ -77,6 +81,10 @@ const NOT_READ_BACK: &str = "its container left memory and could not be read bac
 /// Why a pixel program whose code a replacement takes has no quad-mask
 /// form.
 const REPLACED_UNMASKED: &str = "a replaced program has no quad-mask form";
+
+/// Why a program whose code a replacement takes has no form leaving out
+/// signature elements.
+const REPLACED_LEFT_OUT: &str = "a replaced program has no form leaving out signature elements";
 
 /// The bytes the pixel stage of pipelines without one is known by, before
 /// the row of its position: no container.
@@ -225,7 +233,9 @@ pub type Translated = Result<Arc<Translation>, Arc<str>>;
 #[derive(Debug, Default)]
 pub struct Slot(OnceLock<Translated>);
 
-/// What a pixel shader's form is made for.
+/// What a shader's form is made for: a pixel shader's for its pipeline's
+/// targets and quad masks, and a mesh or pixel shader's for a pipeline
+/// leaving out signature elements its pixel shader never reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Form {
     /// The row the stage before writes its position in, where it is the
@@ -233,10 +243,12 @@ pub struct Form {
     pub quad: Option<u32>,
     /// The colour exports its pipeline's render targets take.
     pub exports: ColourExports,
+    /// The signature elements its pipeline leaves out.
+    pub left_out: LeftOut,
 }
 
-/// A pixel shader's forms for its pipelines, made the first time a thread
-/// needs one.
+/// A shader's forms for its pipelines, made the first time a thread needs
+/// one.
 #[derive(Debug, Default)]
 pub struct Forms(Mutex<Vec<(Form, Arc<Slot>)>>);
 
@@ -316,6 +328,31 @@ pub fn masked_of(shader: &Shader, row: u32, exports: ColourExports) -> Translate
     let form = Form {
         quad: Some(row),
         exports: written_in(shader.facts.target_rows.as_deref(), exports),
+        left_out: LeftOut::NONE,
+    };
+    form_of(shader, form)
+}
+
+/// The form of `shader` without the signature elements `left_out` names,
+/// as a pipeline whose pixel shader never reads them takes it: a mesh
+/// shader's, or a pixel shader's in its quad-mask form for the position
+/// row `quad` gives, where it gives one, its render targets taking
+/// `exports`; made the first time on this thread, or waited for while
+/// another thread makes it.
+///
+/// # Errors
+///
+/// Returns why the form is refused, or that there is no host device.
+pub fn form_without(
+    shader: &Shader,
+    quad: Option<u32>,
+    exports: ColourExports,
+    left_out: LeftOut,
+) -> Translated {
+    let form = Form {
+        quad,
+        exports: written_in(shader.facts.target_rows.as_deref(), exports),
+        left_out,
     };
     form_of(shader, form)
 }
@@ -344,6 +381,7 @@ pub fn exported_of(shader: &Shader, exports: ColourExports) -> Translated {
         Form {
             quad: None,
             exports,
+            left_out: LeftOut::NONE,
         },
     )
     .or_else(|_| of(shader).clone())
@@ -563,28 +601,39 @@ impl Translator {
         }
     }
 
-    /// The form `form` of the pixel program in the container `data` of a
-    /// shader of `stage` whose short hash is `short`: its quad-mask form,
-    /// its position in the row the form gives where its signature has none,
-    /// or its form drawing every pixel, its render targets taking the
-    /// form's colour exports; the kept one or one made now, with what draws
-    /// ask of it. A program whose code a replacement takes has no
-    /// quad-mask form, as the replacement would not discard.
+    /// The form `form` of the program in the container `data` of a shader
+    /// of `stage` whose short hash is `short`: a pixel program's quad-mask
+    /// form, its position in the row the form gives where its signature has
+    /// none, or its form drawing every pixel, its render targets taking the
+    /// form's colour exports; a mesh or pixel program's without the
+    /// signature elements the form leaves out; the kept one or one made
+    /// now, with what draws ask of it. A program whose code a replacement
+    /// takes has neither a quad-mask form, as the replacement would not
+    /// discard, nor one leaving elements out, as the replacement declares
+    /// its own.
     ///
     /// # Errors
     ///
     /// Returns why the form is refused, kept or found now, or that the
     /// program's code is replaced.
     pub fn translate_form(&self, stage: &str, short: &str, data: &[u8], form: Form) -> Translated {
-        if form.quad.is_some() && super::replace::replaced(stage, short, &self.options.host) {
-            return Err(Arc::from(REPLACED_UNMASKED));
+        let left_out = !form.left_out.is_none();
+        if (form.quad.is_some() || left_out)
+            && super::replace::replaced(stage, short, &self.options.host)
+        {
+            return Err(Arc::from(if form.quad.is_some() {
+                REPLACED_UNMASKED
+            } else {
+                REPLACED_LEFT_OUT
+            }));
         }
-        let mut options = self.options_of(short);
-        options.switches.quad_mask = form.quad;
-        options.switches.colour_exports = form.exports;
+        let options = self.form_options(short, form);
         let (made, kept) = self.made_with(data, &options, lift_mode());
-        let exports = format!("{:08x}", form.exports.word());
         let again = self.cache.as_ref().map(|_| Asked::Form(form));
+        if left_out {
+            return left_out_made((stage, short, data), (made, kept), form, again);
+        }
+        let exports = format!("{:08x}", form.exports.word());
         match (made, form.quad) {
             (Ok(program), Some(row)) => {
                 tracing::info!(target: "pipelines", stage, hash = short, kept, row, exports, user = program.finished.user_dwords, "a shader's quad-mask form is translated");
@@ -605,11 +654,23 @@ impl Translator {
         }
     }
 
+    /// What the translation of the program whose short hash is `short` in
+    /// the form `form` is told: what [`Translator::options_of`] gives, with
+    /// the form's quad-mask row, colour exports and signature elements left
+    /// out.
+    fn form_options(&self, short: &str, form: Form) -> Options {
+        let mut options = self.options_of(short);
+        options.switches.quad_mask = form.quad;
+        options.switches.colour_exports = form.exports;
+        options.switches.left_out = form.left_out;
+        options
+    }
+
     /// The PC program of the container `data` of a shader of `stage` whose
     /// short hash is `short`, asked for as `asked`, made again as it was
     /// first made, from the translations on disk where they hold it: the
     /// plain one with its replacement where one takes its code, or a
-    /// pixel form.
+    /// form.
     ///
     /// # Errors
     ///
@@ -621,11 +682,10 @@ impl Translator {
         data: &[u8],
         asked: Asked,
     ) -> Result<HostProgram, String> {
-        let mut options = self.options_of(short);
-        if let Asked::Form(form) = asked {
-            options.switches.quad_mask = form.quad;
-            options.switches.colour_exports = form.exports;
-        }
+        let options = match asked {
+            Asked::Plain => self.options_of(short),
+            Asked::Form(form) => self.form_options(short, form),
+        };
         let (made, _) = self.made_with(data, &options, lift_mode());
         made.map(|program| match asked {
             Asked::Plain => super::replace::apply(stage, short, program, &self.options.host),
@@ -650,6 +710,35 @@ impl Translator {
                     .map_err(|error| error.to_string()),
                 false,
             ),
+        }
+    }
+}
+
+/// The translation of the container `data` of a shader of `stage` whose
+/// short hash is `short` in the form `form`, without the signature
+/// elements it leaves out, as `made` gives it, `kept` whether the
+/// translations on disk held it, made again as `again` says where its
+/// bytes leave memory; said, with a mesh program's output bytes.
+///
+/// # Errors
+///
+/// Returns why the form is refused.
+fn left_out_made(
+    (stage, short, data): (&str, &str, &[u8]),
+    (made, kept): (Result<HostProgram, String>, bool),
+    form: Form,
+    again: Option<Asked>,
+) -> Translated {
+    let left = form.left_out.key();
+    match made {
+        Ok(program) => {
+            let bytes = output_bytes(&program.finished.container).unwrap_or(0);
+            tracing::info!(target: "pipelines", stage, hash = short, kept, left, bytes, user = program.finished.user_dwords, "a shader is translated without the signature elements its pipeline's pixel shader never reads");
+            Ok(translation_of(data, program, again))
+        }
+        Err(reason) => {
+            tracing::warn!(target: "pipelines", stage, hash = short, kept, left, %reason, "a shader does not translate without the signature elements its pipeline's pixel shader never reads: the pipeline keeps them");
+            Err(Arc::from(reason))
         }
     }
 }
@@ -820,10 +909,11 @@ mod tests {
     use std::sync::Arc;
 
     use ravana_programs::emit::quad_mask;
-    use ravana_programs::lower::options::HostFacts;
+    use ravana_programs::lower::options::{HostFacts, LeftOut};
+    use ravana_programs::native::ColourExports;
     use ravana_programs::picked::Stores;
 
-    use super::{Asked, Translation, Translator, cache_root};
+    use super::{Asked, Form, Translation, Translator, cache_root};
 
     /// A translation of the mask stage's program, made again as `again`
     /// says.
@@ -908,5 +998,69 @@ mod tests {
         assert!(!save.join("0011223344556677.pixel.txt").exists());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&save);
+    }
+
+    /// Every file under `folder`, its subfolders' included.
+    fn files(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    files(&path)
+                } else {
+                    vec![path]
+                }
+            })
+            .collect()
+    }
+
+    /// A form leaving out signature elements is kept under its own file,
+    /// named by what it leaves out, beside the whole translation's, and
+    /// the bytes made again for it are asked for that form.
+    #[test]
+    fn forms_leaving_elements_out_are_kept_apart() {
+        let root = folder("left");
+        let translator = Translator::new(HostFacts::default(), Some(&root), None);
+        let junk = [0x24_u8; 64];
+        let left_out = LeftOut {
+            elements: 0b110,
+            primitives: 1,
+        };
+        let form = Form {
+            quad: None,
+            exports: ColourExports::default(),
+            left_out,
+        };
+        assert!(
+            translator
+                .translate("mesh", "7766554433221100", &junk)
+                .is_err()
+        );
+        assert!(
+            translator
+                .translate_form("mesh", "7766554433221100", &junk, form)
+                .is_err()
+        );
+        let kept: Vec<String> = files(&root)
+            .iter()
+            .filter(|path| path.extension().is_some_and(|extension| extension == "bin"))
+            .filter_map(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        let suffix = format!(".left{}.bin", left_out.key());
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(
+            kept.iter().filter(|name| name.ends_with(&suffix)).count(),
+            1
+        );
+        assert!(
+            translator
+                .program_again("mesh", "7766554433221100", &junk, Asked::Form(form))
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

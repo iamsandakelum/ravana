@@ -421,6 +421,45 @@ impl GraphicsProgram {
         bound: (&[RootParameter], &[StaticSampler]),
         heap_indexed: bool,
     ) -> D3dResult<Self> {
+        Self::mesh_stream(gpu, [mesh, pixel], bound, (heap_indexed, TARGET))
+    }
+
+    /// As [`GraphicsProgram::mesh`], its programs taking nothing from the
+    /// heap and its pixel program drawing into a render target of
+    /// `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime or driver refuses the pipeline.
+    pub fn mesh_into(
+        gpu: &Gpu,
+        [mesh, pixel]: [&[u8]; 2],
+        parameters: &[RootParameter],
+        target: TexelFormat,
+    ) -> D3dResult<Self> {
+        Self::mesh_stream(
+            gpu,
+            [mesh, pixel],
+            (parameters, &[]),
+            (false, target.dxgi()),
+        )
+    }
+
+    /// The pipeline of mesh program `mesh` and pixel program `pixel`, DXIL
+    /// containers, under a root signature of `bound`'s parameters and
+    /// static samplers, the programs taking resources from the descriptor
+    /// heap by index where `heap_indexed`, drawing into a render target of
+    /// `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime or driver refuses the pipeline.
+    fn mesh_stream(
+        gpu: &Gpu,
+        [mesh, pixel]: [&[u8]; 2],
+        bound: (&[RootParameter], &[StaticSampler]),
+        (heap_indexed, target): (bool, DXGI_FORMAT),
+    ) -> D3dResult<Self> {
         let root_signature =
             root_signature(gpu, bound, heap_indexed, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
         let device: ID3D12Device2 = check("ID3D12Device2", gpu.device().cast())?;
@@ -456,7 +495,7 @@ impl GraphicsProgram {
             targets: Subobject {
                 kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
                 value: D3D12_RT_FORMAT_ARRAY {
-                    RTFormats: targets(TARGET),
+                    RTFormats: targets(target),
                     NumRenderTargets: 1,
                 },
             },

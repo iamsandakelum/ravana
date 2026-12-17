@@ -8,8 +8,9 @@
 //! named programs, the screen effects a player may leave out, the programs
 //! that complete a pipeline of one translated program, the console's quad
 //! sample mask as the host draws it, the translation of a whole console
-//! container, and the ladder of the forms a program stuck for want of
-//! every lane is emitted in again.
+//! container, the ladder of the forms a program stuck for want of every
+//! lane is emitted in again, and the mesh outputs past the host's 32 KiB a
+//! pipeline's pixel program never reads.
 
 use crate::ShaderError;
 
@@ -27,6 +28,7 @@ pub mod samplers;
 pub mod screen_effects;
 pub mod switches;
 pub mod translate;
+pub mod unread;
 
 #[cfg(test)]
 mod differential_tests;

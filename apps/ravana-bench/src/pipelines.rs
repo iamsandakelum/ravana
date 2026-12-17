@@ -64,6 +64,14 @@ impl Pipelines {
         pipelines
     }
 
+    /// The digests of the pixel stages of the pipelines whose first stage
+    /// has the digest `first`, each once.
+    pub(crate) fn pixels_of(&self, first: [u8; 16]) -> impl Iterator<Item = [u8; 16]> + '_ {
+        self.stages
+            .range((first, None)..=(first, Some([0xFF; 16])))
+            .filter_map(|&(_, pixel)| pixel)
+    }
+
     /// Writes to `out` the row of the pipelines laid out from `kept`, the
     /// translations of the corpus's vertex, mesh and pixel programs by
     /// their digests; nothing where the archive held no pack.
