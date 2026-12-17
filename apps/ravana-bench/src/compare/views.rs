@@ -497,9 +497,10 @@ fn table_places(
 /// The runs of slots the views `picked` are picked from, each table's
 /// first slot by `firsts`, with the view or sampler each run's slots show:
 /// the whole heap's where only one kind of view is picked; each table's
-/// run where it picks one kind; else, the inputs zeros, each picked view's
-/// kind from the slot its constant byte names up to the next such slot.
-/// Samplers picked from a table compare where every one picked there does.
+/// run where it picks one kind, or with `--one-kind` the first of the kinds
+/// it picks; else, the inputs zeros, each picked view's kind from the slot
+/// its constant byte names up to the next such slot. Samplers picked from a
+/// table compare where every one picked there does.
 ///
 /// # Errors
 ///
@@ -534,7 +535,7 @@ fn filled(
         for (table, reads) in &views {
             let first = table.and_then(|table| firsts.get(&table)).copied();
             let needs: BTreeSet<ViewNeed> = reads.iter().map(|&(_, need)| need).collect();
-            if needs.len() == 1
+            if (needs.len() == 1 || one_kind())
                 && let Some(&need) = needs.first()
             {
                 let run = first.map_or(0..FIRST_TABLE, |first| first..first + TABLE_SLOTS);
@@ -589,10 +590,17 @@ fn filled(
 /// The one view the check makes for a slot read as `was` and as `now`:
 /// either where they are one, and of a texture read both ways with elements
 /// of two types, the one whose elements are 64 bits, which atomics of 64
-/// bits need; none for two others.
+/// bits need; with `--one-kind`, of a buffer read raw and typed, the typed
+/// view; none for two others.
 fn joined(was: ViewNeed, now: ViewNeed) -> Option<ViewNeed> {
     match (was, now) {
         _ if was == now => Some(was),
+        (ViewNeed::Raw { writable }, ViewNeed::Typed { writable: other })
+        | (ViewNeed::Typed { writable }, ViewNeed::Raw { writable: other })
+            if writable == other && one_kind() =>
+        {
+            Some(ViewNeed::Typed { writable })
+        }
         (
             ViewNeed::Texture {
                 kind,
@@ -621,6 +629,12 @@ const WIDE_SIGNED: u32 = 6;
 
 /// The component type of elements of an unsigned 64-bit integer.
 const WIDE_UNSIGNED: u32 = 7;
+
+/// Whether a slot picked or read as views of several kinds shows one of
+/// them, as `--one-kind` asks.
+fn one_kind() -> bool {
+    super::ONE_KIND.load(Ordering::Relaxed)
+}
 
 /// The view the check makes for `need`: a texture's by its kind and the
 /// type of its elements' components, however many of them a program reads.
