@@ -1489,6 +1489,8 @@ fn bench_frames(calls: Calls<'_>) {
     };
     let ways = Ways::GAME;
     crate::output::tally::GAME_BATCHES.store(true, Ordering::Relaxed);
+    crate::descriptor::staged::AHEAD_IDLE_TESTED
+        .set(crate::descriptor::staged::ahead_idle_switched());
     crate::list::thin::on_every_thread(move || ways.take());
     let writers: Vec<Writer> = (0..FRAME_WRITERS)
         .map(|part| Writer {
@@ -1560,6 +1562,7 @@ fn bench_frames(calls: Calls<'_>) {
     }
     crate::list::thin::on_every_thread(|| Ways::NONE.take());
     crate::output::tally::GAME_BATCHES.store(false, Ordering::Relaxed);
+    crate::descriptor::staged::AHEAD_IDLE_TESTED.set(false);
     let place = std::ptr::with_exposed_provenance_mut::<c_void>;
     for &(allocator, list) in writers.iter().flat_map(|writer| &writer.lists) {
         let (allocator, list) = (place(allocator), place(list));
