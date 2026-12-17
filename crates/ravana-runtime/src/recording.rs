@@ -1,7 +1,8 @@
 //! A run recording the book, `RAVANA_RECORD_BOOK=1`, drives the game itself
-//! until it makes its render phases. Its window is brought to the front
-//! before each press, as the game takes no press while another window,
-//! such as the console that started it, is in front. Counted from the
+//! until it makes its render phases. Its window never takes the front from
+//! the player's: the game is told it is in front and never that it went
+//! to the back (`ravana-platform`'s window), so it takes the presses while
+//! the player works in another window. Counted from the
 //! first screen of the game's menus the logo's look finds, or 14 s after
 //! the game opened its input: Down, then A 7 s later, which on a new
 //! profile's legal notices reaches the second notice and goes on once the
@@ -131,11 +132,8 @@ fn unmute_left() {
     }
 }
 
-/// Brings the game's window to the front and presses `control`.
+/// Presses `control`, whatever window is in front.
 fn press(control: Control) {
-    if !ravana_input::bring_to_front() {
-        tracing::debug!(target: "input", "the recording's game window is not in front");
-    }
     press_now(control);
 }
 
@@ -166,7 +164,6 @@ fn drive() {
         tracing::warn!(target: "input", "the recording's game never opened its input; nothing is pressed");
         return;
     }
-    let _ = ravana_input::bring_to_front();
     let seen = wait_for(
         || start_screen_seen() || opened_for() >= FIRST_SCREEN_LATEST,
         LAST_PRESS,

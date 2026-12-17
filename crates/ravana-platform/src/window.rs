@@ -12,7 +12,8 @@
 //! never opens the window menu (whose modal loop would freeze the title),
 //! and the system and display stay awake while the title runs. Whoever
 //! presents frames is told of the window, and whoever reads input sees its
-//! messages first.
+//! messages first. A run recording the book of pipelines shows its window
+//! without ever taking the front (`recording`).
 
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -43,6 +44,7 @@ use windows::core::{PCSTR, PCWSTR, w};
 
 mod mode;
 mod monitor;
+mod recording;
 
 /// The caption Ravana last asked for, set by the window's own thread when
 /// the message asking it to arrives.
@@ -147,6 +149,7 @@ pub(crate) fn exports() -> Vec<(&'static str, usize)> {
             create_window_narrow as *const () as usize,
         ),
         ("CreateWindowExW", create_window_wide as *const () as usize),
+        ("ShowWindow", recording::show_window as *const () as usize),
     ]
 }
 
@@ -570,7 +573,8 @@ fn is_main(parent: *mut c_void) -> bool {
 }
 
 /// Finishes the title's main window once Windows made it: taken over and,
-/// unless it starts on the desktop, made to fill its display.
+/// unless it starts on the desktop, made to fill its display; in a run
+/// recording the book, the title told it is in front.
 ///
 /// # Safety
 ///
@@ -579,6 +583,9 @@ unsafe fn made_main(window: HWND) {
     unsafe { adopt(window) };
     if !starts_windowed() {
         enter_full_screen(window);
+    }
+    if recording::on() {
+        recording::tell_in_front(window);
     }
 }
 
@@ -735,6 +742,12 @@ unsafe fn ravana_first(
             tracing::info!(target: "window", "the title's own window titles are kept out: Ravana's caption stays");
         }
         return Some(1);
+    }
+    if title && recording::on() && recording::tells_away(message, wparam.0) {
+        if message == WM_ACTIVATEAPP {
+            activated(window, false);
+        }
+        return Some(0);
     }
     if title {
         match unsafe { displays_changed(window, message, wparam) } {

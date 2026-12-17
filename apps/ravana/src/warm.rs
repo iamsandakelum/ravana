@@ -2316,9 +2316,16 @@ fn scope(
     before + asked as u64
 }
 
+/// The size of the recording's window: small enough to leave the player
+/// the desktop, the game's picture made at the size a start makes it.
+const RECORDING_WINDOW: &str = "1280x720";
+
 /// Records the book in `folder` by starting the game once, as `ravana
 /// warm` does when it is empty: the prepared image starts as a start from
-/// Ravana does, its saves in a temporary folder of their own, and ends
+/// Ravana does, in a window of [`RECORDING_WINDOW`] that never takes the
+/// front, with no frame generation, which makes frames only in front, its
+/// picture at the size a start makes it, its saves in a temporary folder
+/// of their own, and ends
 /// itself once the game has made its render phases and the book has then
 /// taken nothing new for 30 s, or after 5 minutes. Meanwhile `stage` shows
 /// the most pipelines counted so far, in the game's book as it tells it
@@ -2350,11 +2357,14 @@ fn record_book(
             .map_or(0, |since| since.as_secs())
     ));
     config.create_dir(&config.logs_dir())?;
-    let (output, _, _) = crate::run::output(config, game.known);
-    let mut command = crate::run::game_command(config, game, output, &log, false);
+    let (handed, made, _) = crate::run::output(config, game.known);
+    let mut command = crate::run::game_command(config, game, handed.map(|_| made), &log, false);
     note_try(folder);
     command
         .env("RAVANA_RECORD_BOOK", "1")
+        .env("RAVANA_WINDOWED", "1")
+        .env("RAVANA_RESOLUTION", RECORDING_WINDOW)
+        .env("RAVANA_FRAME_GENERATION", "off")
         .env("RAVANA_PIPELINE_BOOK", "1")
         .env("RAVANA_PHASES_HOLD", "0")
         .env("RAVANA_FIRST_EARLY", "0")
