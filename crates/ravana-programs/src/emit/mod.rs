@@ -5,10 +5,11 @@
 //! program's exports take for its pipeline's targets, the static samplers of
 //! the samplers a program writes into its code, the geometry stage that
 //! draws rectangle lists, the switches the emitter reads, the patches of
-//! named programs, the programs that complete a pipeline of one
-//! translated program, the console's quad sample mask as the host draws
-//! it, the translation of a whole console container, and the ladder of the
-//! forms a program stuck for want of every lane is emitted in again.
+//! named programs, the screen effects a player may leave out, the programs
+//! that complete a pipeline of one translated program, the console's quad
+//! sample mask as the host draws it, the translation of a whole console
+//! container, and the ladder of the forms a program stuck for want of
+//! every lane is emitted in again.
 
 use crate::ShaderError;
 
@@ -23,6 +24,7 @@ pub mod program;
 pub mod quad_mask;
 pub mod rectangles;
 pub mod samplers;
+pub mod screen_effects;
 pub mod switches;
 pub mod translate;
 

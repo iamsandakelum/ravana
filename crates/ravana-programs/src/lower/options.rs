@@ -3,6 +3,7 @@
 //! the driver lowers a console wave of 64 lanes in.
 
 use crate::dxil::container::Kind;
+use crate::emit::screen_effects::ScreenEffects;
 use crate::emit::switches::{GroupSync, LoopLimit, Optimisation};
 use crate::lift::{SeeThrough, Steps};
 use crate::native::ColourExports;
@@ -629,6 +630,11 @@ pub struct LowerSwitches {
     /// AMD card without it they take the value read, and the program asks
     /// nothing of which lanes are helpers.
     pub helper_lanes: bool,
+    /// The screen effects left out: a program the table lists as drawing
+    /// one of them draws none of those, where its code holds the words the
+    /// table gives. The cache keeps such a translation apart from the
+    /// plain one, so the fingerprint leaves this out.
+    pub effects_out: ScreenEffects,
 }
 
 impl LowerSwitches {
@@ -700,6 +706,7 @@ impl Default for LowerSwitches {
             kills_leave: Programs::NONE,
             per_lane_heaps: Programs::PER_LANE_HEAPS,
             helper_lanes: true,
+            effects_out: ScreenEffects::NONE,
         }
     }
 }

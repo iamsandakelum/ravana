@@ -369,6 +369,7 @@ fn stage_storing(
         structures: Vec::new(),
         lift: None,
         listed: Vec::new(),
+        effects: None,
     };
     StageBinding {
         shader: intern("pixel", &[0xB1; 32]),

@@ -27,13 +27,13 @@ const UNEXPECTED_TILE_LIST: &str = "the water's tile list is not the expected pr
 /// A word of code a patch changes: its byte, the word expected there, and
 /// the word put there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Word {
+pub(crate) struct Word {
     /// Its byte in the code.
-    at: usize,
+    pub(crate) at: usize,
     /// The word expected there.
-    expected: u32,
+    pub(crate) expected: u32,
     /// The word put there.
-    put: u32,
+    pub(crate) put: u32,
 }
 
 /// A tiled light program the light-writer patch changes: its container's
@@ -459,20 +459,20 @@ pub fn whole_mesh_records(key: u64, program: &mut native::Program) -> bool {
 }
 
 /// The little-endian word of `code` at byte `at`; none past its end.
-fn word_at(code: &[u8], at: usize) -> Option<u32> {
+pub(crate) fn word_at(code: &[u8], at: usize) -> Option<u32> {
     let bytes = code.get(at..at.checked_add(4)?)?;
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
 /// Puts `word` at byte `at` of `code`, where it fits.
-fn put_word(code: &mut [u8], at: usize, word: u32) {
+pub(crate) fn put_word(code: &mut [u8], at: usize, word: u32) {
     if let Some(place) = at.checked_add(4).and_then(|end| code.get_mut(at..end)) {
         place.copy_from_slice(&word.to_le_bytes());
     }
 }
 
 /// The FNV-1a 64 hash of `bytes`.
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(FNV_BASIS, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
     })

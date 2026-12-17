@@ -894,6 +894,7 @@ mod tests {
             structures: Vec::new(),
             lift: None,
             listed: Vec::new(),
+            effects: None,
         }
     }
 

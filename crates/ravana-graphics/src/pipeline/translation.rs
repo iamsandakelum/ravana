@@ -22,7 +22,9 @@
 //! memory once the build queue drains, at most every ten seconds, where
 //! the translations on disk hold them; what draws ask of it stays, and the
 //! next build that needs the bytes makes them again from the disk, on its
-//! own thread.
+//! own thread. A program drawing a screen effect the player leaves out is
+//! translated with its code changed to draw none of it, said in a line
+//! of its own, its translation kept apart from the plain one.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +37,7 @@ use ravana_programs::cache::Cache;
 use ravana_programs::container::{Container, Tag};
 use ravana_programs::emit::exports::written_in;
 use ravana_programs::emit::quad_mask;
+use ravana_programs::emit::screen_effects::LeftOut;
 use ravana_programs::emit::switches::{ladder_switches, lower_switches};
 use ravana_programs::emit::translate::{HostProgram, Options, translate_lifted};
 use ravana_programs::fingerprint::fingerprint;
@@ -474,6 +477,10 @@ impl Translator {
         let options = options_for(facts);
         let fingerprint = fingerprint(&options);
         tracing::info!(target: "pipelines", %fingerprint, null_slot = facts.null_slot, float_forms = facts.float_forms, raw_twins = facts.raw_twins, widest_wave = facts.widest_wave, table_lists = facts.table_lists, amd = facts.amd, rdna = facts.rdna, amd_forms = ?options.switches.amd, layered = facts.layered, nvidia = facts.nvidia, user_zero = facts.nvidia && options.switches.user_zero, early_depth = options.switches.early_depth, "translations are kept under the fingerprint of this build, card and switches");
+        let effects = options.switches.effects_out;
+        if !effects.is_empty() {
+            tracing::info!(target: "pipelines", %effects, "screen effects are left out: the shaders that draw them are translated with their code changed, kept apart from their plain translations");
+        }
         let cache = cache_root.and_then(|root| {
             Cache::open(root, &fingerprint)
                 .inspect_err(|error| {
@@ -532,6 +539,7 @@ impl Translator {
         let (made, kept) = self.made_with(data, &options, lift);
         if let Ok(program) = &made {
             tell_lift(short, program.lift.as_ref());
+            tell_effects(short, program.effects);
         }
         if let Some(folder) = &self.save {
             save(folder, stage, short, data, made.as_ref().ok());
@@ -730,6 +738,20 @@ fn tell_lift(short: &str, lift: Option<&Lifted>) {
         }
         Some(Lifted::Kept(reason)) => {
             tracing::warn!(target: "pipelines", hash = short, %reason, "a shader listed for the lift keeps its walks of the game's structures");
+        }
+        None => {}
+    }
+}
+
+/// Says what leaving screen effects out did to the program whose short
+/// hash is `short`.
+fn tell_effects(short: &str, effects: Option<LeftOut>) {
+    match effects {
+        Some(LeftOut::Changed(effects)) => {
+            tracing::info!(target: "pipelines", hash = short, %effects, "a shader draws screen effects left out: its code is changed to draw none of them");
+        }
+        Some(LeftOut::Kept(effects)) => {
+            tracing::warn!(target: "pipelines", hash = short, %effects, "a shader listed as drawing screen effects left out holds other words than listed: it is translated as it is and draws them still");
         }
         None => {}
     }

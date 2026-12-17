@@ -91,6 +91,7 @@ fn translation() -> HostProgram {
         structures: Vec::new(),
         lift: None,
         listed: Vec::new(),
+        effects: None,
     }
 }
 

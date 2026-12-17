@@ -1,12 +1,13 @@
 //! The `[graphics]` settings of `ravana.toml`: how much of the card's
 //! memory Ravana plans for, how much texture detail lives on the card, how
 //! much of the estimate of indirect light dark areas get while ray tracing
-//! is off, and spec 15's three: how the game's ray tracing is made, how the
+//! is off, spec 15's three: how the game's ray tracing is made, how the
 //! picture is brought to the output's size, with the model DLSS rebuilds it
 //! with and how much NVIDIA's NIS sharpens the picture DLSS makes, and the
-//! frames made between the game's own, held to what the card makes. The
-//! game's process takes them as environment variables, which a variable
-//! already set in Ravana's own environment overrides.
+//! frames made between the game's own, held to what the card makes; and
+//! which of the game's screen effects are drawn. The game's process takes
+//! them as environment variables, which a variable already set in Ravana's
+//! own environment overrides.
 
 use std::fmt;
 use std::str::FromStr;
@@ -1243,6 +1244,19 @@ pub struct Graphics {
     /// The frames made between the game's own.
     #[serde(default)]
     pub frame_generation: FrameGeneration,
+    /// Whether the game draws its vignette: `false` leaves it out; none,
+    /// as by default, keeps it, as `true` does.
+    #[serde(default)]
+    pub vignette: Option<bool>,
+    /// Whether the game draws its depth of field, as for the vignette.
+    #[serde(default)]
+    pub depth_of_field: Option<bool>,
+    /// Whether the game draws its heat haze, as for the vignette.
+    #[serde(default)]
+    pub heat_haze: Option<bool>,
+    /// Whether the game darkens the picture's edges, as for the vignette.
+    #[serde(default)]
+    pub dark_edges: Option<bool>,
 }
 
 /// The upscaling Ravana chooses on `card` where none is set: DLSS on an
@@ -1372,7 +1386,7 @@ impl Graphics {
     /// and spec 15's three, the sharpening and the dark areas' share always,
     /// so the game never falls back on a default of its own, the upscaling,
     /// DLSS's model, the sharpening and frame generation as `card` runs
-    /// them.
+    /// them; and `0` for each screen effect left out.
     pub fn environment(&self, card: CardFacts) -> Vec<(&'static str, String)> {
         let mut variables: Vec<(&'static str, String)> = self
             .vram_limit
@@ -1401,6 +1415,17 @@ impl Graphics {
             ),
             ("RAVANA_AMBIENT", self.dark_areas_value()),
         ]);
+        variables.extend(
+            [
+                ("RAVANA_VIGNETTE", self.vignette),
+                ("RAVANA_DEPTH_OF_FIELD", self.depth_of_field),
+                ("RAVANA_HEAT_HAZE", self.heat_haze),
+                ("RAVANA_DARK_EDGES", self.dark_edges),
+            ]
+            .into_iter()
+            .filter(|&(_, drawn)| drawn == Some(false))
+            .map(|(variable, _)| (variable, String::from("0"))),
+        );
         variables
     }
 
@@ -1541,6 +1566,17 @@ mod tests {
         assert!(read("vram_limit = 64").is_err());
         assert!(read("dark_areas = 9.0").is_err());
         assert!(read("sharpness = 1").is_err());
+        let effects = read("vignette = false\ndepth_of_field = true\nheat_haze = false\n").unwrap();
+        assert_eq!(
+            (
+                effects.vignette,
+                effects.depth_of_field,
+                effects.heat_haze,
+                effects.dark_edges
+            ),
+            (Some(false), Some(true), Some(false), None)
+        );
+        assert!(read("dark_edges = \"off\"").is_err());
     }
 
     /// The sharpening reads `auto`, `off` and strengths from 0 to 1,
@@ -2309,7 +2345,8 @@ mod tests {
     /// The game's process is told the card's memory when it is limited, and
     /// the ray tracing, upscaling, sharpening, frame generation and dark
     /// areas' share asked, their defaults too: a share of 0 turns the light
-    /// estimate off, and none set gives 0.8.
+    /// estimate off, and none set gives 0.8. A screen effect is told only
+    /// where `false` leaves it out.
     #[test]
     fn tells_the_game() {
         let graphics = Graphics {
@@ -2321,6 +2358,10 @@ mod tests {
             dlss_preset: None,
             sharpening: Sharpening::Strength(0.25),
             frame_generation: FrameGeneration::Dlss2x,
+            vignette: Some(false),
+            depth_of_field: Some(true),
+            heat_haze: None,
+            dark_edges: Some(false),
         };
         assert_eq!(
             graphics.environment(CardFacts {
@@ -2337,6 +2378,8 @@ mod tests {
                 ("RAVANA_DLSS_PRESET", String::from("m")),
                 ("RAVANA_TEXTURE_DETAIL", String::from("larp mode")),
                 ("RAVANA_AMBIENT", String::from("off")),
+                ("RAVANA_VIGNETTE", String::from("0")),
+                ("RAVANA_DARK_EDGES", String::from("0")),
             ]
         );
         assert_eq!(

@@ -1,9 +1,10 @@
 //! Translating a console container: the native program its `DXIL` part
 //! holds, else its `ACCC` part, the first of a stage the translation
-//! takes, readied by the front end and emitted with the container's
-//! signatures, on the ladder's other forms where the first emission is
-//! stuck. A program that comes out needing waves of 64 lanes on a host
-//! whose waves have 32 is refused.
+//! takes, the screen effects left out that it draws taken out of its code,
+//! readied by the front end and emitted with the container's signatures,
+//! on the ladder's other forms where the first emission is stuck. A
+//! program that comes out needing waves of 64 lanes on a host whose waves
+//! have 32 is refused.
 
 use std::collections::BTreeSet;
 
@@ -20,6 +21,7 @@ use crate::emit::named::{bounded_fog_tiles, whole_mesh_records};
 use crate::emit::program::Finished;
 use crate::emit::quad_mask::give_position;
 use crate::emit::samplers::StaticSampler;
+use crate::emit::screen_effects::{self, LeftOut};
 use crate::emit::switches::LadderSwitches;
 use crate::front::FrontError;
 use crate::lift::{self, Lift, Lifted, Outcome};
@@ -80,6 +82,9 @@ pub struct HostProgram {
     /// [`crate::emit::binding::TABLE_CBVS`] plus `k`, which the host binds
     /// at the constants' address.
     pub listed: Vec<(u8, u32)>,
+    /// What leaving screen effects out did to it, where it draws one of
+    /// those left out.
+    pub effects: Option<LeftOut>,
 }
 
 impl HostProgram {
@@ -192,7 +197,13 @@ pub fn translate_lifted(
     lift: Lift,
 ) -> (Result<HostProgram, TranslateError>, Option<Rung>) {
     match readied(data, options) {
-        Ok((container, program, prepared, signatures)) => {
+        Ok(Readied {
+            container,
+            program,
+            prepared,
+            signatures,
+            effects,
+        }) => {
             let options = &for_program(options, lift::key(data));
             let ladder = Ladder {
                 native: &program,
@@ -218,6 +229,7 @@ pub fn translate_lifted(
                             Ok((mut made, rung)) => {
                                 made.lift =
                                     Some(Lifted::Walks(u32::try_from(walks).unwrap_or(u32::MAX)));
+                                made.effects = effects;
                                 return (Ok(made), Some(rung));
                             }
                             Err(why) => kept = Some(why),
@@ -230,11 +242,13 @@ pub fn translate_lifted(
                 && let Ok((mut made, rung)) = form_run(&ladder, &program, &prepared, form)
             {
                 made.lift = kept.map(Lifted::Kept);
+                made.effects = effects;
                 return (Ok(made), Some(rung));
             }
             let (result, rung) = ladder.run(&prepared);
             let result = result.map(|mut made| {
                 made.lift = kept.map(Lifted::Kept);
+                made.effects = effects;
                 made
             });
             (result.map_err(Into::into), Some(rung))
@@ -278,36 +292,70 @@ fn form_run(
         .map_err(|refusal| format!("the lowering: {refusal}"))
 }
 
+/// A container readied for its translation.
+#[derive(Debug)]
+struct Readied<'a> {
+    /// The container.
+    container: Container<'a>,
+    /// Its program, as changed for the translation.
+    program: native::Program,
+    /// The program readied by the front end.
+    prepared: Prepared,
+    /// Its signatures.
+    signatures: ConsoleSignatures,
+    /// What leaving screen effects out did to the program, where it draws
+    /// one of those left out.
+    effects: Option<LeftOut>,
+}
+
+/// The program a translation of `container` takes: the first of a stage
+/// the translation takes in its `DXIL` part, else in its `ACCC` part.
+///
+/// # Errors
+///
+/// Returns why the part cannot be read, or that it holds no such program.
+fn program_of(container: &Container<'_>) -> Result<native::Program, TranslateError> {
+    let part = container
+        .part(Tag::DXIL)
+        .or_else(|| container.part(Tag::ACCC))
+        .ok_or(ShaderError::Malformed(NO_PART))?;
+    native::programs(part)?
+        .into_iter()
+        .find(|program| kind_of(program.stage).is_some())
+        .ok_or_else(|| {
+            Refusal {
+                offset: 0,
+                reason: NO_STAGE,
+            }
+            .into()
+        })
+}
+
+/// The program a translation of the container `data` takes, as its console
+/// code has it; none where the container does not read or holds none.
+pub(crate) fn translated_program(data: &[u8]) -> Option<native::Program> {
+    program_of(&Container::parse(data).ok()?).ok()
+}
+
 /// The container `data` holds, its program, the program readied by the
-/// front end and its signatures; where `options` take mesh records whole,
-/// the tessellation pass stores them so, where they bound the fog's tiles,
-/// its tile classifier appends none past its grid, a pixel program's exports take
-/// the forms `options` give the render targets they write, and where they
-/// ask for a pixel program's quad-mask form, its signature reads the
-/// position in the row they give where it reads none.
+/// front end and its signatures; where `options` leave out screen effects
+/// the program draws, its code draws none of them where it holds the words
+/// the table gives, what was done noted; where they take mesh records
+/// whole, the tessellation pass stores them so, where they bound the fog's
+/// tiles, its tile classifier appends none past its grid, a pixel
+/// program's exports take the forms `options` give the render targets they
+/// write, and where they ask for a pixel program's quad-mask form, its
+/// signature reads the position in the row they give where it reads none.
 ///
 /// # Errors
 ///
 /// Returns why the container cannot be read, the front end's error, a
 /// signature the translation does not take, or a quad-mask form whose
 /// position row holds another input.
-fn readied<'a>(
-    data: &'a [u8],
-    options: &Options,
-) -> Result<(Container<'a>, native::Program, Prepared, ConsoleSignatures), TranslateError> {
+fn readied<'a>(data: &'a [u8], options: &Options) -> Result<Readied<'a>, TranslateError> {
     let container = Container::parse(data)?;
-    let part = container
-        .part(Tag::DXIL)
-        .or_else(|| container.part(Tag::ACCC))
-        .ok_or(ShaderError::Malformed(NO_PART))?;
-    let programs = native::programs(part)?;
-    let mut program = programs
-        .into_iter()
-        .find(|program| kind_of(program.stage).is_some())
-        .ok_or(Refusal {
-            offset: 0,
-            reason: NO_STAGE,
-        })?;
+    let mut program = program_of(&container)?;
+    let effects = screen_effects::leave_out(&mut program, options.switches.effects_out);
     if options.switches.mesh_records {
         whole_mesh_records(lift::key(data), &mut program);
     }
@@ -328,7 +376,13 @@ fn readied<'a>(
     {
         give_position(&mut signatures, row).map_err(|reason| Refusal { offset: 0, reason })?;
     }
-    Ok((container, program, prepared, signatures))
+    Ok(Readied {
+        container,
+        program,
+        prepared,
+        signatures,
+        effects,
+    })
 }
 
 /// The kind of program a native program of `stage` translates to; none
@@ -421,6 +475,7 @@ fn host_program(
         structures: lowered.structures,
         lift: None,
         listed: lowered.listed,
+        effects: None,
     }
 }
 

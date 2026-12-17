@@ -24,7 +24,10 @@
 //!             each); structure registers (u32 count, then each); traced
 //!             structure views (u32 count, register, slot and dword each);
 //!             the lift (u8 0 none, 1 walks lifted then u32 count, 2 kept
-//!             then u32 length and the reason)
+//!             then u32 length and the reason); copy registers (u32 count,
+//!             then each); listed table entries (u32 count, slot and
+//!             number each); the screen effects (u8 0 none, 1 left out, 2
+//!             kept, then u8 the effects' bits)
 //! ```
 //!
 //! A listed program translated with the lift on is kept in a file of its
@@ -32,7 +35,10 @@
 //! quad-mask form for a position in row `r` likewise, `<digest>.quad<r>.bin`,
 //! after `.lift` where both hold, and its translation with colour exports
 //! other than four 32-bit values for every target, `<digest>.exports<w>.bin`
-//! after both, `w` their word in eight hex digits.
+//! after both, `w` their word in eight hex digits. A program drawing screen
+//! effects left out is kept by those it draws, `<digest>.effects<e>.bin`
+//! after the rest, `e` their bits in hex, so leaving an effect out or in
+//! translates again only the programs that draw it.
 //!
 //! The static samplers are made again from the sampler words and the
 //! comparing slots, as the translation makes them.
@@ -45,6 +51,7 @@ use crate::dxil::container::Kind;
 use crate::emit::binding::{HostWord, OrderedTable, StructureView, UserWord, WordKind};
 use crate::emit::program::Finished;
 use crate::emit::samplers::StaticSampler;
+use crate::emit::screen_effects::{self, LeftOut, ScreenEffects};
 use crate::emit::translate::{HostProgram, Options, translate_lifted};
 use crate::fingerprint::Hash128;
 use crate::lift::{self, Lift, Lifted};
@@ -56,7 +63,7 @@ use crate::trace::View;
 const MAGIC: [u8; 4] = *b"RVPG";
 
 /// The layout version of the files.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 /// The folder of the kept translations, under the cache.
 pub const FOLDER: &str = "shaders";
@@ -148,11 +155,27 @@ impl Cache {
 
     /// The file the translation of the container `data` with `lift` is
     /// kept in, as the quad-mask form for a position in the row `switches`
-    /// give and with the colour exports they give the pipeline's targets:
-    /// a listed program's lifted translation in one of its own, and each
-    /// quad-mask form and each set of colour exports but four 32-bit
-    /// values for every target in one of its own beside it.
+    /// give, with the colour exports they give the pipeline's targets and
+    /// the screen effects they leave out: a listed program's lifted
+    /// translation in one of its own, and each quad-mask form, each set of
+    /// colour exports but four 32-bit values for every target and each set
+    /// of the effects left out its program draws in one of its own beside
+    /// it.
     pub fn file_of(&self, data: &[u8], lift: Lift, switches: &LowerSwitches) -> PathBuf {
+        let drawn = screen_effects::left_out_by(data, switches.effects_out);
+        self.file_drawing(data, lift, switches, drawn)
+    }
+
+    /// The file [`Cache::file_of`] names for the translation of the
+    /// container `data` with `lift` and `switches`, its program drawing the
+    /// screen effects `drawn` of those left out.
+    fn file_drawing(
+        &self,
+        data: &[u8],
+        lift: Lift,
+        switches: &LowerSwitches,
+        drawn: ScreenEffects,
+    ) -> PathBuf {
         let digest = digest_of(data);
         let lifted = if lift == Lift::On && lift::listed(lift::key(data)) {
             ".lift"
@@ -168,9 +191,15 @@ impl Cache {
         } else {
             format!(".exports{:08x}", exports.word())
         };
-        self.root
-            .join(format!("{:02x}", digest[0]))
-            .join(format!("{}{lifted}{quad}{exported}.bin", hex(&digest)))
+        let effects = if drawn.is_empty() {
+            String::new()
+        } else {
+            format!(".effects{:x}", drawn.bits())
+        };
+        self.root.join(format!("{:02x}", digest[0])).join(format!(
+            "{}{lifted}{quad}{exported}{effects}.bin",
+            hex(&digest)
+        ))
     }
 
     /// The file [`Cache::file_of`] gives the translation of the container
@@ -587,9 +616,25 @@ pub fn encode(result: &Result<HostProgram, String>) -> Vec<u8> {
                 out.word(u32::from(slot));
                 out.word(number);
             }
+            match program.effects {
+                None => out.0.push(0),
+                Some(LeftOut::Changed(effects)) => out.0.extend([1, effects.bits()]),
+                Some(LeftOut::Kept(effects)) => out.0.extend([2, effects.bits()]),
+            }
         }
     }
     out.0
+}
+
+/// The screen effects' note of kind `kind`, 1 left out or 2 kept, of the
+/// effects of `bits`; none for another kind or a bit naming no effect.
+fn effects_note(kind: u8, bits: u8) -> Option<LeftOut> {
+    let effects = ScreenEffects::of_bits(bits)?;
+    match kind {
+        1 => Some(LeftOut::Changed(effects)),
+        2 => Some(LeftOut::Kept(effects)),
+        _ => None,
+    }
 }
 
 /// A cursor over a kept file's bytes.
@@ -749,6 +794,10 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
     let listed = (0..reader.count(8)?)
         .map(|_| Some((u8::try_from(reader.word()?).ok()?, reader.word()?)))
         .collect::<Option<Vec<_>>>()?;
+    let effects = match reader.byte()? {
+        0 => None,
+        kind => Some(effects_note(kind, reader.byte()?)?),
+    };
     let static_samplers = (0_u32..)
         .zip(&sampler_words)
         .map(|(slot, &words)| {
@@ -781,21 +830,27 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
         structures: traced,
         lift,
         listed,
+        effects,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Cache, FOLDER, MARK, decode, encode};
+    use crate::container::Tag;
+    use crate::container::tests::build;
     use crate::dxil::container::Kind;
     use crate::emit::binding::{HostWord, OrderedTable, StructureView, UserWord, WordKind};
+    use crate::emit::named::{Word, fnv1a64};
     use crate::emit::program::Finished;
     use crate::emit::samplers::StaticSampler;
+    use crate::emit::screen_effects::{LeftOut, Listed, ScreenEffects, left_out_of};
     use crate::emit::translate::{HostProgram, Options};
     use crate::lift::{Lift, Lifted};
     use crate::lower::INEXACT;
     use crate::lower::options::LowerSwitches;
-    use crate::native::{ColourExport, ColourExports};
+    use crate::native::tests::{fssm, part};
+    use crate::native::{ColourExport, ColourExports, Stage};
     use crate::trace::View;
 
     /// A host program with every field holding something.
@@ -869,6 +924,9 @@ mod tests {
             ],
             lift: Some(Lifted::Kept(String::from("a reason"))),
             listed: Vec::new(),
+            effects: Some(LeftOut::Changed(
+                ScreenEffects::DEPTH_OF_FIELD.union(ScreenEffects::HEAT_HAZE),
+            )),
         }
     }
 
@@ -888,6 +946,32 @@ mod tests {
         assert_eq!(decode(&longer), None);
         let mut other = bytes;
         other[0] ^= 1;
+        assert_eq!(decode(&other), None);
+    }
+
+    /// What leaving screen effects out did to a program reads back as it
+    /// was kept, none, its code changed or kept; a note of an effect not
+    /// known or of another kind does not read.
+    #[test]
+    fn keeps_the_screen_effects_note() {
+        for effects in [
+            None,
+            Some(LeftOut::Changed(ScreenEffects::ALL)),
+            Some(LeftOut::Kept(ScreenEffects::VIGNETTE)),
+        ] {
+            let made = Ok(HostProgram {
+                effects,
+                ..program()
+            });
+            assert_eq!(decode(&encode(&made)), Some(made));
+        }
+        let bytes = encode(&Ok(program()));
+        let last = bytes.len() - 1;
+        let mut unknown = bytes.clone();
+        unknown[last] = 0x10;
+        assert_eq!(decode(&unknown), None);
+        let mut other = bytes;
+        other[last - 1] = 3;
         assert_eq!(decode(&other), None);
     }
 
@@ -1049,6 +1133,81 @@ mod tests {
         assert_eq!(again, made);
         assert!(first.is_file() && !both.exists());
         assert_eq!(cache.load(&data), Some(Ok(program())));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The compare a test program draws the vignette behind, and the
+    /// compare of 0 with 0 leaving it out puts there.
+    const COMPARE: Word = Word {
+        at: 8,
+        expected: 0xBF06_800B,
+        put: 0xBF06_8080,
+    };
+
+    /// A container whose pixel program's code is `code`.
+    fn pixel(code: &[u8]) -> Vec<u8> {
+        build(&[(Tag::DXIL, &part(&[(0x0c, &fssm(&[(Stage::Ps, code)]))]))])
+    }
+
+    /// A program the table lists as drawing the vignette is kept in a file
+    /// of its own while the vignette is left out, whatever else is, and in
+    /// its plain file while it is kept, whatever else is left out; a
+    /// program drawing no effect left out keeps its plain file, and the
+    /// quad-mask forms take the effects after their row. Neither the
+    /// fingerprint nor another program's file changes with the effects.
+    #[test]
+    fn keeps_programs_by_the_effects_left_out_they_draw() {
+        let folder =
+            std::env::temp_dir().join(format!("ravana-programs-effects-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let cache = Cache::open(&folder, "first").unwrap();
+        let code: Vec<u8> = [0_u32, 1, COMPARE.expected, 3]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let listed = [Listed {
+            effect: ScreenEffects::VIGNETTE,
+            length: code.len(),
+            hash: fnv1a64(&code),
+            words: &[COMPARE],
+        }];
+        let drawing = pixel(&code);
+        let other = pixel(&[0; 16]);
+        let file = |data: &[u8], out: ScreenEffects, quad: Option<u32>| {
+            let switches = LowerSwitches {
+                quad_mask: quad,
+                effects_out: out,
+                ..LowerSwitches::default()
+            };
+            cache.file_drawing(data, Lift::Off, &switches, left_out_of(data, out, &listed))
+        };
+        let plain = cache.file(&drawing);
+        let haze = ScreenEffects::HEAT_HAZE.union(ScreenEffects::DARK_EDGES);
+        assert_eq!(file(&drawing, ScreenEffects::NONE, None), plain);
+        assert_eq!(file(&drawing, haze, None), plain);
+        let apart = file(&drawing, ScreenEffects::VIGNETTE, None);
+        assert_ne!(apart, plain);
+        assert!(apart.to_string_lossy().ends_with(".effects1.bin"));
+        assert_eq!(file(&drawing, ScreenEffects::ALL, None), apart);
+        assert!(
+            file(&drawing, ScreenEffects::ALL, Some(2))
+                .to_string_lossy()
+                .ends_with(".quad2.effects1.bin")
+        );
+        for out in [ScreenEffects::NONE, ScreenEffects::ALL] {
+            assert_eq!(file(&other, out, None), cache.file(&other));
+        }
+        let everything = LowerSwitches {
+            effects_out: ScreenEffects::ALL,
+            ..LowerSwitches::default()
+        };
+        assert_eq!(cache.file_of(&drawing, Lift::Off, &everything), plain);
+        let mut options = Options::default();
+        options.switches.effects_out = ScreenEffects::ALL;
+        assert_eq!(
+            crate::fingerprint::fingerprint_with(&options, |_| None),
+            crate::fingerprint::fingerprint_with(&Options::default(), |_| None)
+        );
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

@@ -4,7 +4,11 @@
 //! values, then everything the translation is told: the host's facts and
 //! the switches it is given. A kept translation is taken only under the
 //! same fingerprint, so a changed source, switch or host translates again.
+//! The screen effects left out are the one choice it leaves out: the cache
+//! keeps a program's translation by the effects left out it draws, so a
+//! change of them translates again only the programs that draw them.
 
+use crate::emit::screen_effects::ScreenEffects;
 use crate::emit::translate::Options;
 
 #[cfg(test)]
@@ -70,7 +74,9 @@ pub fn switch_names() -> impl Iterator<Item = &'static str> {
 /// The fingerprint of translations made with `options`, `value` giving
 /// each switch's value where it is set: the sources' hash, whether debug
 /// assertions are on, each switch's name and value, and every field of
-/// `options`, as 32 hex digits.
+/// `options`, as 32 hex digits; the screen effects' switches and the
+/// effects left out are left out, as the cache keeps each program's
+/// translation by those it draws.
 pub fn fingerprint_with(options: &Options, value: impl Fn(&str) -> Option<String>) -> String {
     let mut hash = Hash128::new();
     hash.bytes(SOURCE.as_bytes());
@@ -78,12 +84,14 @@ pub fn fingerprint_with(options: &Options, value: impl Fn(&str) -> Option<String
     for name in switch_names() {
         hash.bytes(name.as_bytes());
         hash.bytes(b"=");
-        if let Some(value) = value(name) {
+        if let Some(value) = value(name).filter(|_| !ScreenEffects::switch(name)) {
             hash.bytes(value.as_bytes());
         }
         hash.bytes(&[0]);
     }
-    hash.bytes(format!("{options:?}").as_bytes());
+    let mut shared = *options;
+    shared.switches.effects_out = ScreenEffects::NONE;
+    hash.bytes(format!("{shared:?}").as_bytes());
     hash.hex()
 }
 
@@ -100,6 +108,7 @@ mod tests {
 
     use super::source::{TestModules, outside_tests};
     use super::{Hash128, fingerprint_with, switch_names};
+    use crate::emit::screen_effects::ScreenEffects;
     use crate::emit::translate::Options;
     use crate::lift::{SeeThrough, Steps};
     use crate::lower::options::NodeTests;
@@ -180,7 +189,10 @@ mod tests {
 
     /// Spec 12 3.29 and B9: setting any switch the sources quote, or
     /// changing a host fact or a switch the translation is given, changes the
-    /// fingerprint; the same settings give the same one.
+    /// fingerprint; the same settings give the same one. The screen
+    /// effects' switches, and the effects left out, are the ones that leave
+    /// it, as the cache keys the translations of the programs that draw them
+    /// by them instead.
     #[test]
     fn every_setting_changes_the_fingerprint() {
         let options = Options::default();
@@ -188,11 +200,25 @@ mod tests {
         let plain = fingerprint_with(&options, unset);
         assert_eq!(plain, fingerprint_with(&options, unset));
         assert_eq!(plain.len(), 32);
+        let mut effects = 0;
         for name in switch_names() {
-            let set =
-                fingerprint_with(&options, |asked| (asked == name).then(|| String::from("1")));
-            assert_ne!(set, plain, "{name}");
+            let set = |value: &str| {
+                fingerprint_with(&options, |asked| {
+                    (asked == name).then(|| String::from(value))
+                })
+            };
+            if ScreenEffects::switch(name) {
+                assert_eq!(set("0"), plain, "{name}");
+                assert_eq!(set("1"), plain, "{name}");
+                effects += 1;
+            } else {
+                assert_ne!(set("1"), plain, "{name}");
+            }
         }
+        assert_eq!(effects, ScreenEffects::EACH.len());
+        let mut left_out = options;
+        left_out.switches.effects_out = ScreenEffects::ALL;
+        assert_eq!(fingerprint_with(&left_out, unset), plain);
         let mut host = options;
         host.host.widest_wave = 32;
         let mut floats = options;

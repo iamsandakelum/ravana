@@ -8,6 +8,7 @@
 use crate::dxil::Passes;
 use crate::dxil::container::Kind;
 use crate::emit::early_depth::early_depth_switch;
+use crate::emit::screen_effects::ScreenEffects;
 use crate::lift::{SeeThrough, Steps};
 use crate::lower::options::{AmdForms, LayerForms, LowerSwitches, NodeTests, Programs};
 
@@ -230,8 +231,8 @@ impl LoopLimit {
 /// first-lane read unless `RAVANA_AMD_HELPER_LANES` is `0`, and on one of
 /// RDNA 2 the programs `RAVANA_AMD_PER_LANE_HEAPS` names, by default the
 /// one its driver needs it in, marking every heap index as differing
-/// between lanes. The loop limit keeps its default, as only a
-/// diagnostics build reads it.
+/// between lanes; and the screen effects whose switches are `0` left out.
+/// The loop limit keeps its default, as only a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
@@ -327,6 +328,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
                 Programs::parse(Some(&text))
             }),
         helper_lanes: read("RAVANA_AMD_HELPER_LANES").as_deref() != Some("0"),
+        effects_out: ScreenEffects::left_out(&read),
         ..LowerSwitches::default()
     }
 }
