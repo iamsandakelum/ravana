@@ -24,11 +24,10 @@
 //! the sizing in every mode, and a scene with a side past the 4096 pixels
 //! the game's tiled lighting lists, DLAA's at 5120x1440, is drawn at the
 //! largest size of its shape within them, 4096x1152, where the lighting
-//! left all past x = 4096 dark. With DLSS, on either console, the level-of-detail
-//! bias the FidelityFX path gives the game's samplers becomes the one DLSS
-//! asks for, the log2 of the scene's width over the output's, where the
-//! game takes one more off it, as FSR asks: -0.8 in place of -1.8 for DLSS
-//! Balanced, 0 in place of -1 for DLAA.
+//! left all past x = 4096 dark. The game's samplers keep the
+//! level-of-detail bias its FidelityFX path works out, with DLSS too: the
+//! log2 of the scene's width over the output's, less one, -2 at DLSS
+//! Performance, as NVIDIA's guide asks.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
