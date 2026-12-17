@@ -958,6 +958,7 @@ impl CardHeaps<'_> {
     ) -> Option<MadeList> {
         let mirrored = pc.sizing().mirrored;
         let region = pc.staged();
+        let moves = super::lists::record_slots().then(Moves::now);
         let answers = table::answers();
         let frame = crate::queue::presents();
         let mut words = LIST_WORDS.take();
@@ -1000,11 +1001,11 @@ impl CardHeaps<'_> {
                 words.push(null);
                 continue;
             }
-            let found = self.staged_found(
+            let found = self.staged_or_named(
                 (pc, heap, region),
                 (title_slot, handle, key),
                 (read, constant),
-                (frame, answers),
+                (frame, answers, moves),
             );
             let slot = match found {
                 Some((slot, texture)) => {
@@ -1038,6 +1039,38 @@ impl CardHeaps<'_> {
         LIST_WORDS.set(words);
         LIST_KEYS.set(keys);
         Some(made)
+    }
+
+    /// [`CardHeaps::staged_found`], with `RAVANA_RECORD_SLOTS`, the moves
+    /// read before the list's words were taken being `moves`: for a record
+    /// of no constant view, the staged slot the list found for it while the
+    /// moves stood there, named again with no look at the region and
+    /// counted, as no move came since; else the one found, noted for the
+    /// record where its view shows no texture.
+    fn staged_or_named(
+        &mut self,
+        (pc, heap, region): (&PcHeap, &DescriptorHeap, Option<&staged::Region>),
+        (title_slot, handle, key): (u32, usize, u64),
+        (read, constant): Record,
+        (frame, answers, moves): (u64, u64, Option<Moves>),
+    ) -> Option<(u32, bool)> {
+        let moves = moves.filter(|_| constant.is_none());
+        if let Some(moves) = moves
+            && let Some(slot) = self.list.listed.record_slot(key, moves)
+        {
+            staged::named_again();
+            return Some((slot, false));
+        }
+        let found = self.staged_found(
+            (pc, heap, region),
+            (title_slot, handle, key),
+            (read, constant),
+            (frame, answers),
+        );
+        if let (Some(moves), Some((slot, false))) = (moves, found) {
+            self.list.listed.found_slot(key, slot, moves);
+        }
+        found
     }
 
     /// The staged slot showing the view of the record `read` of key `key`
@@ -2387,6 +2420,7 @@ fn speak_parts(frames: u64, _long: bool) {
 /// The parts of running calls since the last ask, with
 /// `RAVANA_THIN_COSTS=1`, each kind's calls and the microseconds of each
 /// part a call, then binding's parts and the binder's a call of all kinds,
+/// and the tables read through lists a call by how their lists were had,
 /// each counted from zero again: for the benches.
 #[cfg(test)]
 #[expect(
@@ -2428,8 +2462,14 @@ pub(crate) fn told_run_parts() -> String {
     let binding = per(&BIND_PART_NAMES, &take_laps(&BIND_SPENT));
     let binder = per(&binder::PART_NAMES, &binder::take_parts());
     let fresh = per(&FRESH_PART_NAMES, &take_fresh_parts());
+    let tables = LIST_COUNT_NAMES
+        .iter()
+        .zip(take_laps(&LIST_COUNTS))
+        .map(|(name, count)| format!("{name} {:.2}", count as f64 / all.max(1) as f64))
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
-        "{}; binding {binding}; binder {binder}; lists {fresh}",
+        "{}; binding {binding}; binder {binder}; lists {fresh}; tables a call {tables}",
         kinds.join("; ")
     )
 }

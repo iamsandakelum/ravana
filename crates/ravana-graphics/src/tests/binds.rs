@@ -763,6 +763,8 @@ impl Ways {
         crate::draw::tables::STANDS_TESTED.set(self.lists && self.stands);
         crate::draw::seen::TESTED.set((self.lists && self.seen, false));
         crate::draw::lists::TESTED.set((self.lists && self.lists_by_records, false));
+        crate::draw::lists::SLOTS_TESTED
+            .set(self.lists && crate::draw::lists::record_slots_switched());
     }
 
     /// What the ways are called on the bench's lines.

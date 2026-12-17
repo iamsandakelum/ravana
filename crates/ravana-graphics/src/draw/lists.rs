@@ -20,7 +20,10 @@
 //! constant buffer a program's translation reads as a root constant view
 //! gets the null slot in the list, no view made for it, and such lists are
 //! kept apart from those of programs reading the same tables through
-//! views.
+//! views. With `RAVANA_RECORD_SLOTS`, on unless 0, the staged slot a list
+//! made found for a record whose view shows no texture is named again for
+//! that record by the lists it makes after, with no look at the staged
+//! region, while the moves read before it was found stand.
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -119,6 +122,40 @@ pub fn check_on() -> bool {
     {
         BY_RECORDS_CHECK.on()
     }
+}
+
+/// Whether a list names the staged slot it found for a record again for
+/// that record while the moves stand: `RAVANA_RECORD_SLOTS`, on unless 0.
+static RECORD_SLOTS: Flag = Flag::new("RAVANA_RECORD_SLOTS", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`record_slots`] returns on this test thread.
+    pub(crate) static SLOTS_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The staged slots named again for records on this test thread
+    /// ([`Listed::record_slot`]).
+    pub(crate) static NAMED_AGAIN_TESTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a list names the staged slot it found for a record again for
+/// that record while the moves stand: `RAVANA_RECORD_SLOTS`, on unless 0.
+/// In tests, the test thread decides.
+pub fn record_slots() -> bool {
+    #[cfg(test)]
+    {
+        SLOTS_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        RECORD_SLOTS.on()
+    }
+}
+
+/// The switch as set, whatever a test thread says, for benches that bind
+/// as the game does.
+#[cfg(test)]
+pub(crate) fn record_slots_switched() -> bool {
+    RECORD_SLOTS.on()
 }
 
 /// The bytes of upload memory a list takes at a time for its calls' lists.
@@ -270,6 +307,12 @@ pub struct Listed {
     /// and bytes, each slot of the list's own a table's list names was made
     /// for, by slot, for the check to tell two such slots apart by.
     constants: HashMap<u32, (u64, u32), BuildHasherDefault<Spread>>,
+    /// With `RAVANA_RECORD_SLOTS`, the staged slot found for each record
+    /// whose view shows no texture, by record, while the moves stood at
+    /// `slots_at`.
+    slots: HashMap<u64, u32, BuildHasherDefault<Spread>>,
+    /// The moves read before the slots `slots` holds were found.
+    slots_at: Option<Moves>,
 }
 
 impl Listed {
@@ -429,6 +472,35 @@ impl Listed {
         self.constants.get(&slot).copied()
     }
 
+    /// The staged slot found for record `key` with `RAVANA_RECORD_SLOTS`,
+    /// as it stands at `moves`, read now: one found while the moves stood
+    /// there, which still shows the record's view as no move came since,
+    /// the list, live since it found the slot, keeping it from going back.
+    /// Every slot found before the moves moved is forgotten, those found
+    /// from now on standing on `moves`.
+    pub fn record_slot(&mut self, key: u64, moves: Moves) -> Option<u32> {
+        if self.slots_at != Some(moves) {
+            self.slots.clear();
+            self.slots_at = Some(moves);
+            return None;
+        }
+        let slot = self.slots.get(&key).copied();
+        #[cfg(test)]
+        if slot.is_some() {
+            NAMED_AGAIN_TESTED.set(NAMED_AGAIN_TESTED.get() + 1);
+        }
+        slot
+    }
+
+    /// Notes `slot`, the staged slot just found for record `key`, whose
+    /// view shows no texture, with the moves read before it was found at
+    /// `moves`: kept where those are the moves the slots held stand on.
+    pub fn found_slot(&mut self, key: u64, slot: u32, moves: Moves) {
+        if self.slots_at == Some(moves) {
+            self.slots.insert(key, slot);
+        }
+    }
+
     /// Begins a bind: no list taken yet.
     pub fn begin_bind(&mut self) {
         self.latest.clear();
@@ -459,6 +531,8 @@ impl Listed {
         self.latest.clear();
         self.places.clear();
         self.constants.clear();
+        self.slots.clear();
+        self.slots_at = None;
     }
 }
 

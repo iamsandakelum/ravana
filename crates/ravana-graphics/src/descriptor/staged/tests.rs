@@ -6,8 +6,9 @@
 //! of a heap's scratch slots; constant views found at their address alone;
 //! views of title memory standing through moves of the memory table's
 //! answers over other memory, by region, and keeping the answers they
-//! stood at; records readied from the views staged for them; and the idle
-//! sweep a share of the index at a time, as the sweeping thread runs it.
+//! stood at; records readied from the views staged for them; the idle
+//! sweep a share of the index at a time, as the sweeping thread runs it;
+//! and views made at the game's write ending after two idle frames.
 
 use std::sync::Arc;
 
@@ -100,6 +101,43 @@ fn views_end_by_event_idleness_and_standing() {
     assert_eq!((evented, held_nothing), (Some(1), Some(1)));
     assert!(idled.is_some() && moved.is_some() && idled != moved);
     assert_eq!(makings, 4);
+}
+
+/// With `RAVANA_STAGED_AHEAD_IDLE`, a view made at the game's write of its
+/// record ends once no list asked for it in two frames, and one a list made
+/// stands the eight frames as before: three frames after both were last
+/// asked for, the first's record is made again and the second's found; a
+/// view made at the write and asked for since keeps the two frames from
+/// its last ask. Without the switch both stand the eight frames.
+#[test]
+fn views_made_at_the_write_end_after_two_idle_frames() {
+    for short in [true, false] {
+        super::AHEAD_IDLE_TESTED.set(short);
+        let region = Region::new(0, 16);
+        let mut live = Live::default();
+        assert_eq!(region.make_ahead(1, (10, 0), made), super::Ahead::Made);
+        assert_eq!(region.make_ahead(2, (10, 0), made), super::Ahead::Made);
+        assert_eq!(region.take(3, (&mut live, 10, 0, 0), stands, made), Some(2));
+        let asked = region.take(2, (&mut live, 12, 0, 0), stands, made);
+        region.sweep_idle(13);
+        let mut makings = 0;
+        let mut again = |key: u64| {
+            region.take(key, (&mut live, 13, 0, 0), stands, |slot| {
+                makings += 1;
+                made(slot)
+            })
+        };
+        let after = [again(1), again(2), again(3)];
+        assert_eq!(asked, Some(1));
+        if short {
+            assert_eq!(after, [Some(3), Some(1), Some(2)]);
+            assert_eq!(makings, 1);
+        } else {
+            assert_eq!(after, [Some(0), Some(1), Some(2)]);
+            assert_eq!(makings, 0);
+        }
+    }
+    super::AHEAD_IDLE_TESTED.set(false);
 }
 
 /// A full region refuses, and a view that may not be kept gives its slot

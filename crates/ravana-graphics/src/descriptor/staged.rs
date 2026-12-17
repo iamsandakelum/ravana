@@ -8,7 +8,10 @@
 //! stand: until its copy of title memory answers no more for its memory,
 //! its texture's copy is taken out of its slot or its registry texture
 //! leaves, an event makes its record's slot again or null, or no list asked
-//! for it for eight frames: with `RAVANA_STAGED_SWEEPS`, on unless 0, a
+//! for it for eight frames, two for a view made at the game's write of its
+//! record with `RAVANA_STAGED_AHEAD_IDLE`, on unless 0, as such a view
+//! shows a draw's own memory and its draw asks for it once: with
+//! `RAVANA_STAGED_SWEEPS`, on unless 0, a
 //! thread of its own ends such views within four frames more, looking at a
 //! share of each region's index every frame, where the meter ended them once
 //! a second, so a busy frame's views no longer fill the region for a second
@@ -361,6 +364,53 @@ fn touch(used: &AtomicU64, frame: u64) {
 /// The frames a staged view no list asked for stands before it ends.
 const IDLE_FRAMES: u64 = 8;
 
+/// The frames a staged view made at the game's write of its record stands
+/// once no list asked for it, with `RAVANA_STAGED_AHEAD_IDLE`.
+const AHEAD_IDLE_FRAMES: u64 = 2;
+
+/// Whether a staged view made at the game's write of its record ends once
+/// no list asked for it in two frames: `RAVANA_STAGED_AHEAD_IDLE`, on unless
+/// 0.
+static AHEAD_IDLE: Flag = Flag::new("RAVANA_STAGED_AHEAD_IDLE", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`ahead_idle`] returns on this test thread.
+    pub(crate) static AHEAD_IDLE_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a staged view made at the game's write of its record ends once
+/// no list asked for it in two frames, `RAVANA_STAGED_AHEAD_IDLE`, on unless
+/// 0; in tests as the test thread says.
+fn ahead_idle() -> bool {
+    #[cfg(test)]
+    {
+        AHEAD_IDLE_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        AHEAD_IDLE.on()
+    }
+}
+
+/// The switch as set, whatever a test thread says, for benches that sweep
+/// as the game does.
+#[cfg(test)]
+pub(crate) fn ahead_idle_switched() -> bool {
+    AHEAD_IDLE.on()
+}
+
+/// The frames a staged view no list asked for stands before it ends: two
+/// for one made at the game's write with `RAVANA_STAGED_AHEAD_IDLE` (the
+/// switch's value `short`), eight for any other.
+const fn idle_frames(made_ahead: bool, short: bool) -> u64 {
+    if made_ahead && short {
+        AHEAD_IDLE_FRAMES
+    } else {
+        IDLE_FRAMES
+    }
+}
+
 /// Whether a thread of its own ends the idle staged views every frame, a
 /// share of each region's index at a time: `RAVANA_STAGED_SWEEPS`, on unless
 /// 0; else the meter ends them once a second.
@@ -453,6 +503,8 @@ struct Entry {
     /// Whether it was made at the game's write of its record and no list
     /// found it yet.
     ahead: AtomicBool,
+    /// Whether it was made at the game's write of its record.
+    made_ahead: bool,
 }
 
 impl Entry {
@@ -592,6 +644,9 @@ enum End {
     Holding,
     /// No list asked for it for eight frames.
     Idle,
+    /// Made at the game's write of its record, no list asked for it for two
+    /// frames, `RAVANA_STAGED_AHEAD_IDLE`.
+    AheadIdle,
 }
 
 impl End {
@@ -620,6 +675,7 @@ impl End {
             Self::Event => ENDED_EVENT,
             Self::Holding => ENDED_HOLDING,
             Self::Idle => ENDED_IDLE,
+            Self::AheadIdle => ENDED_AHEAD_IDLE,
         }
     }
 }
@@ -735,7 +791,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// How many kinds of count the line takes.
-const KINDS: usize = 28;
+const KINDS: usize = 30;
 
 /// Views made, found, ended, found standing no more, checked and found by a
 /// check to differ, since the line, by [`MADE`], [`FOUND`], [`ENDED`],
@@ -753,8 +809,10 @@ thread_local! {
 /// found, made at the game's calls, found by a list for the first time
 /// after being made so, the game's calls whose view stood already, its
 /// writes into no heap with a staged region, its binds and writes handed
-/// to the views' own thread, and the views asked for that found no free
-/// slot.
+/// to the views' own thread, the views asked for that found no free slot,
+/// the views named for mirrored slots whose card views showed other
+/// records, and the slots lists named again for records they had found the
+/// slots of.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Told {
@@ -774,6 +832,12 @@ pub(crate) struct Told {
     pub(crate) handed: u64,
     /// Views asked for that found no free slot.
     pub(crate) refused: u64,
+    /// Staged views lists named for mirrored slots whose card views were
+    /// made from other records.
+    pub(crate) for_mirrored: u64,
+    /// Staged slots lists named again for records they had found the slots
+    /// of.
+    pub(crate) named_again: u64,
 }
 
 /// What the staged views did since the last ask, counted from zero again,
@@ -792,6 +856,8 @@ pub(crate) fn take_told() -> Told {
         ahead_elsewhere: counts[AHEAD_ELSEWHERE],
         handed: counts[APART_HANDED],
         refused: counts[REFUSED],
+        for_mirrored: counts[FOR_MIRRORED],
+        named_again: counts[NAMED_AGAIN],
     }
 }
 
@@ -818,6 +884,21 @@ const APART_HANDED: usize = 26;
 /// Where [`COUNTS`] counts the game's binds and writes its queue for the
 /// views' own thread was too full to take, left to the lists.
 const APART_DROPPED: usize = 27;
+
+/// Where [`COUNTS`] counts the staged slots a list named again for a record
+/// it had found the slot of, with no look at its region,
+/// `RAVANA_RECORD_SLOTS`.
+const NAMED_AGAIN: usize = 28;
+
+/// Where [`COUNTS`] counts views made at the game's write ended after two
+/// frames no list asked for them, `RAVANA_STAGED_AHEAD_IDLE`.
+const ENDED_AHEAD_IDLE: usize = 29;
+
+/// Counts a staged slot a list named again for a record it had found the
+/// slot of, `RAVANA_RECORD_SLOTS`.
+pub fn named_again() {
+    count(NAMED_AGAIN);
+}
 
 /// Where [`COUNTS`] counts views made.
 const MADE: usize = 0;
@@ -1276,6 +1357,7 @@ impl Region {
             view,
             used: AtomicU64::new(frame),
             ahead: AtomicBool::new(false),
+            made_ahead: false,
         });
         self.slots.name(&entry);
         let raced = match locked(self.shard(key)).entry(key) {
@@ -1333,6 +1415,7 @@ impl Region {
             view,
             used: AtomicU64::new(frame),
             ahead: AtomicBool::new(true),
+            made_ahead: true,
         });
         self.slots.name(&entry);
         let raced = match locked(self.shard(key)).entry(key) {
@@ -1494,14 +1577,18 @@ impl Region {
     }
 
     /// Ends the views no list asked for in the eight frames before `frame`
-    /// in `shard` of its index.
+    /// in `shard` of its index, and with `RAVANA_STAGED_AHEAD_IDLE` those
+    /// made at the game's write no list asked for in the two before it,
+    /// counted apart.
     fn sweep_shard(&self, shard: &Shard, frame: u64) {
-        let gone: Vec<Arc<Entry>> = {
+        let short = ahead_idle();
+        let (ahead, idle): (Vec<Arc<Entry>>, Vec<Arc<Entry>>) = {
             let mut shard = locked(shard);
             let keys: Vec<u64> = shard
                 .iter()
                 .filter(|(_, entry)| {
-                    frame.saturating_sub(entry.used.load(Ordering::Relaxed)) > IDLE_FRAMES
+                    frame.saturating_sub(entry.used.load(Ordering::Relaxed))
+                        > idle_frames(entry.made_ahead, short)
                 })
                 .map(|(&key, _)| key)
                 .collect();
@@ -1509,9 +1596,12 @@ impl Region {
             for entry in &gone {
                 self.unplace(entry);
             }
-            gone
+            gone.into_iter().partition(|entry| {
+                frame.saturating_sub(entry.used.load(Ordering::Relaxed)) <= IDLE_FRAMES
+            })
         };
-        self.end(gone, End::Idle);
+        self.end(idle, End::Idle);
+        self.end(ahead, End::AheadIdle);
     }
 
     /// Its views standing now.
@@ -1670,6 +1760,7 @@ fn speak(frames: u64, _long: bool) {
     let ended_by = told(&[
         ("stale", STALE),
         ("idle", ENDED_IDLE),
+        ("ahead_idle", ENDED_AHEAD_IDLE),
         ("event", ENDED_EVENT),
         ("holding", ENDED_HOLDING),
         ("raced", ENDED_RACED),
@@ -1682,7 +1773,7 @@ fn speak(frames: u64, _long: bool) {
         ("handed", APART_HANDED),
         ("dropped", APART_DROPPED),
     ]);
-    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), from_slots = per(counts[FROM_SLOTS]), slots_differed = counts[SLOTS_DIFFERED], refused = per(counts[REFUSED]), ahead = %ahead, ahead_ms = format_args!("{ahead_ms:.2}"), apart_ms = format_args!("{apart_ms:.2}"), views_ahead = ahead::on(), views_apart = ahead::apart::on(), by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), seen = crate::draw::seen::on(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, the records readied from their staged views, the staged slots lists readied from the views made into them, those a check found readied with work left in the second, and the views asked for that found no free slot, every slot of their region standing or waiting; and the views of placed buffers made at the game's write, those a list found, the writes whose view stood already, those into no heap with a staged region, and the binds and writes handed to the views' own thread and those its queues were too full to take, with the milliseconds the game's threads spent making them at their binds and writes, one in 16 timed, and the views' own thread spent making them (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY, RAVANA_STAGED_SEEN, RAVANA_STAGED_SEEN_CHECK, RAVANA_VIEWS_AHEAD, RAVANA_VIEWS_APART)");
+    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), from_slots = per(counts[FROM_SLOTS]), slots_differed = counts[SLOTS_DIFFERED], refused = per(counts[REFUSED]), named_again = per(counts[NAMED_AGAIN]), ahead = %ahead, ahead_ms = format_args!("{ahead_ms:.2}"), apart_ms = format_args!("{apart_ms:.2}"), views_ahead = ahead::on(), views_apart = ahead::apart::on(), by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), seen = crate::draw::seen::on(), record_slots = crate::draw::lists::record_slots(), ahead_idle = ahead_idle(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, the records readied from their staged views, the staged slots lists readied from the views made into them, those a check found readied with work left in the second, the views asked for that found no free slot, every slot of their region standing or waiting, and the slots lists named again for records they had found the slots of; and the views of placed buffers made at the game's write, those a list found, the writes whose view stood already, those into no heap with a staged region, and the binds and writes handed to the views' own thread and those its queues were too full to take, with the milliseconds the game's threads spent making them at their binds and writes, one in 16 timed, and the views' own thread spent making them (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY, RAVANA_STAGED_SEEN, RAVANA_STAGED_SEEN_CHECK, RAVANA_VIEWS_AHEAD, RAVANA_VIEWS_APART, RAVANA_RECORD_SLOTS, RAVANA_STAGED_AHEAD_IDLE)");
 }
 
 pub mod ahead;
