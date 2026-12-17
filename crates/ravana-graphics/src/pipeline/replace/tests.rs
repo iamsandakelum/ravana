@@ -7,9 +7,9 @@ use ravana_programs::container::Tag;
 use ravana_programs::dxil::container::{Kind, Validation, build, program, validation};
 use ravana_programs::emit::binding::{UserWord, WordKind};
 use ravana_programs::emit::program::Finished;
-use ravana_programs::emit::switches::{LadderSwitches, LowerSwitches};
+use ravana_programs::emit::switches::LadderSwitches;
 use ravana_programs::emit::translate::{HostProgram, Options};
-use ravana_programs::lower::options::HostFacts;
+use ravana_programs::lower::options::{HostFacts, LowerSwitches};
 use ravana_programs::replace::{NULL_SLOT, Replacement, TITLE_SLOTS, read};
 
 use super::{Found, chosen, fitted};

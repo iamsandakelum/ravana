@@ -696,8 +696,7 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
             saved(folder, &pair)?;
         }
         let began = Instant::now();
-        let sets = (asked.seed_from, asked.seeds);
-        let (made_again, ran) = seeded(gpu, vendor, (&pair, &views), sets)?;
+        let (made_again, ran) = seeded(gpu, vendor, (&pair, &views), asked)?;
         gpu = made_again;
         let Seeded {
             outcome,
@@ -776,10 +775,10 @@ struct Seeded {
 }
 
 /// Runs `pair` on `views` on `gpu` as [`compared`] does, on the made-up
-/// inputs where `seeds` is 0, else on that many sets of random inputs one
-/// after another from set `first`, a lost card made again on an adapter of
-/// `vendor` and the set run once more, each set until one is not equal;
-/// with the card.
+/// inputs where `asked` names no sets, else on as many sets of random
+/// inputs as it names one after another from the first it names, a lost
+/// card made again on an adapter of `vendor` and the set run once more,
+/// each set until one is not equal; with the card.
 ///
 /// # Errors
 ///
@@ -788,8 +787,9 @@ fn seeded(
     mut gpu: Gpu,
     vendor: Vendor,
     (pair, views): (&Pair, &Views),
-    (first, seeds): (u32, u32),
+    asked: &Asked,
 ) -> Result<(Gpu, Seeded)> {
+    let (first, seeds) = (asked.seed_from, asked.seeds);
     let mut ran = Seeded {
         outcome: Ok(Outcome::Untouched),
         cut: [0; 2],

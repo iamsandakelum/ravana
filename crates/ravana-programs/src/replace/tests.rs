@@ -9,9 +9,9 @@ use crate::container::Tag;
 use crate::dxil::container::{BoundResource, Kind, Validation, build, program, validation};
 use crate::emit::binding::{OrderedTable, UserWord, WordKind};
 use crate::emit::program::Finished;
-use crate::emit::switches::{LadderSwitches, LowerSwitches};
+use crate::emit::switches::LadderSwitches;
 use crate::emit::translate::{HostProgram, Options};
-use crate::lower::options::HostFacts;
+use crate::lower::options::{HostFacts, LowerSwitches};
 
 use super::card::compiled;
 use super::{
