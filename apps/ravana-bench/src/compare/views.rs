@@ -6,8 +6,10 @@
 //! that sends it to a slot of its own holding a view of that kind, each
 //! table's start in its user data, its root
 //! views and constant buffers as tables of one view, Ravana's strides table,
-//! and what a run leaves in the views it writes. Every resource lives until
-//! the run that shows it has ended.
+//! the tables' lists, each word the slot it lies at, so that a table's list
+//! starting at the table's start names the slots of its views, and what a
+//! run leaves in the views it writes. Every resource lives until the run
+//! that shows it has ended.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -19,7 +21,8 @@ use ravana_d3d::{
     TextureView, sign_dxil,
 };
 use ravana_programs::emit::binding::{
-    EVENT_BYTES, EVENTS, ROOT_SPACE, STRIDES_SLOT, TABLE_STRIDES_SLOT, WordKind, events_slot,
+    EVENT_BYTES, EVENTS, HostWord, LISTS_SLOT, ROOT_SPACE, STRIDES_SLOT, TABLE_STRIDES_SLOT,
+    WordKind, events_slot,
 };
 use ravana_programs::emit::translate::HostProgram;
 use ravana_programs::lower::reads::{IndexSource, PickedRead, Reads, TableRead, ViewNeed};
@@ -36,6 +39,10 @@ pub(super) const NULL_SLOT: u32 = HEAP_SLOTS - 1;
 
 /// The slot of the view of the strides table, before the view of nothing.
 const STRIDES_VIEW: u32 = NULL_SLOT - 1;
+
+/// The slot of the view of the tables' lists, below the strides table's
+/// and the events' view two below the view of nothing.
+const LISTS_VIEW: u32 = NULL_SLOT - 3;
 
 /// The name of the written view the programs' events land in, where they
 /// report them.
@@ -673,6 +680,8 @@ enum Root {
     Title(RootView, u32),
     /// One of Ravana's strides tables, a table of one view.
     Strides,
+    /// The tables' lists, a table of one view.
+    Lists,
 }
 
 /// `program` made on `gpu` under the root signature the host gives it,
@@ -710,8 +719,11 @@ pub(super) fn made<'a>(gpu: &Gpu, program: &'a HostProgram) -> D3dResult<Option<
             });
             let strides =
                 matches!(kind, RootView::Srv) && matches!(slot, STRIDES_SLOT | TABLE_STRIDES_SLOT);
+            let lists = matches!(kind, RootView::Srv) && slot == LISTS_SLOT;
             roots.push(if strides {
                 Root::Strides
+            } else if lists {
+                Root::Lists
             } else {
                 Root::Title(kind, slot)
             });
@@ -936,7 +948,9 @@ fn run_on(
                 finished
                     .root_srvs
                     .iter()
-                    .filter(|&&slot| !matches!(slot, STRIDES_SLOT | TABLE_STRIDES_SLOT))
+                    .filter(|&&slot| {
+                        !matches!(slot, STRIDES_SLOT | TABLE_STRIDES_SLOT | LISTS_SLOT)
+                    })
                     .map(|&slot| (RootView::Srv, slot)),
             )
             .chain(finished.root_uavs.iter().map(|&slot| (RootView::Uav, slot))),
@@ -955,8 +969,11 @@ fn run_on(
             kept.push(Held::Buffer(buffer));
         }
     }
-    let table = strides_table(gpu, &strides)?;
+    let table = slot_words(gpu, &strides)?;
     heap.buffer_view(gpu, STRIDES_VIEW, &table, BufferView::Raw, false)?;
+    let slots: Vec<u32> = (0..HEAP_SLOTS).collect();
+    let lists = slot_words(gpu, &slots)?;
+    heap.buffer_view(gpu, LISTS_VIEW, &lists, BufferView::Raw, false)?;
     if super::CUT_OFFS.load(Ordering::Relaxed) {
         let bytes = u64::from(EVENTS * EVENT_BYTES);
         let events = Buffer::committed(gpu, MemoryKind::System, bytes, true)?;
@@ -978,12 +995,14 @@ fn run_on(
                         }
                     }
                     Root::Strides => commands.root_table(index, &heap, STRIDES_VIEW),
+                    Root::Lists => commands.root_table(index, &heap, LISTS_VIEW),
                 }
             }
             commands.dispatch(GROUPS[0], GROUPS[1], 1);
         })?;
     }
     drop(kept);
+    drop(lists);
     let mut left = Vec::new();
     for (label, made_view) in held {
         let bytes = match made_view {
@@ -1121,12 +1140,13 @@ fn buffer(gpu: &Gpu, seed: u32, writable: bool) -> D3dResult<Buffer> {
     Ok(buffer)
 }
 
-/// The strides table of `words`, one a heap slot, on `gpu`.
+/// A buffer of `words`, one a heap slot, on `gpu`: the strides table, or
+/// the tables' lists.
 ///
 /// # Errors
 ///
 /// Returns the card's error.
-fn strides_table(gpu: &Gpu, words: &[u32]) -> D3dResult<Buffer> {
+fn slot_words(gpu: &Gpu, words: &[u32]) -> D3dResult<Buffer> {
     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let size = u64::try_from(bytes.len()).unwrap_or(0);
     let buffer = Buffer::committed(gpu, MemoryKind::System, size, false)?;
@@ -1181,8 +1201,9 @@ fn random_word(mixed: u64) -> u32 {
 }
 
 /// The user data of `program` for a run on `views`: each table's place,
-/// each root constant a small whole number by its index, random below 17
-/// with a salt, or 0 where the inputs are zeros, and the host words 0.
+/// and its list's place among the tables' lists, which is the same; each
+/// root constant a small whole number by its index, random below 17 with a
+/// salt, or 0 where the inputs are zeros; and the other host words 0.
 fn user_data(program: &HostProgram, views: &Views) -> Vec<u32> {
     let salt = SALT.load(Ordering::Relaxed);
     let constant = |index: u32| {
@@ -1202,7 +1223,9 @@ fn user_data(program: &HostProgram, views: &Views) -> Vec<u32> {
             continue;
         };
         *place = match word.kind {
-            WordKind::Table => views.tables.get(&word.slot).copied().unwrap_or(0),
+            WordKind::Table | WordKind::Host(HostWord::TableList) => {
+                views.tables.get(&word.slot).copied().unwrap_or(0)
+            }
             WordKind::Host(_) => 0,
             WordKind::Constants => views
                 .plants

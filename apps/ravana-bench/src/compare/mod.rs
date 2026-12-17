@@ -1,6 +1,7 @@
 //! `ravana-bench compare <game folder> [--first <n>] [--only <hashes>]
 //! [--named <words>] [--save <folder>] [--cut-offs] [--base <settings>]
-//! [--seeds <n>] [--one-kind] [<switch>=<value>...]`: the corpus
+//! [--seeds <n>] [--seed-from <n>] [--one-kind] [--replaced]
+//! [--replace-from <folder>] [<switch>=<value>...]`: the corpus
 //! compared on the card. Every compute program of the game's shader archive
 //! is translated two ways, as today and with the named switches, and run on
 //! the card on the same made-up inputs: a view heap of buffers and textures
@@ -42,16 +43,28 @@
 //! places and kinds of views holding 0, 1.0, floats from -8 to 8, whole
 //! numbers below 64, bytes, every bit set or any bits, and its root
 //! constants whole numbers from 1 to 16: it is equal only where it is on
-//! every set, and the sets whose runs wrote anything are told. With
+//! every set, and the sets whose runs wrote anything are told; with
+//! `--seed-from`, the sets start at the one it names rather than the
+//! first, so a set some program differs on can be run alone. With
 //! `--one-kind`, a program that picks views of more than one kind from the
 //! heap or a table at places it computes runs on its inputs as any other,
 //! every slot it picks from showing the first of those kinds, which a pick
 //! of another kind reads as the card reads a view of another kind there,
 //! as a program does where its random places land on a view made for a
 //! table; and a slot read both raw and typed shows the typed view, which
-//! the raw reads read as a game run does on NVIDIA's cards. Each program's
-//! outcome is told on the error stream as it comes. A container the
-//! archive holds more than once is run once.
+//! the raw reads read as a game run does on NVIDIA's cards. With
+//! `--replaced`, a form whose settings make the runtime take the built-in
+//! replacement written for its program runs that replacement, under the
+//! root signature of the translation the runtime makes for it then, where
+//! the replacement binds only what that translation declares, runs its
+//! group and was written against its interface, as the runtime checks; and
+//! with `--replace-from`, the compiled `<short>.compute.dxil` in the folder
+//! it names stands in for that built-in replacement where one is there, to
+//! try a program without building Ravana again. Tables are read through
+//! lists of the heap slots each table's views take, and their constant
+//! buffers through views, as the check makes no title memory to read them
+//! at. Each program's outcome is told on the error stream as it comes. A
+//! container the archive holds more than once is run once.
 
 mod views;
 
@@ -77,6 +90,7 @@ use ravana_programs::emit::translate::{HostProgram, Options, translate};
 use ravana_programs::lower::options::HostFacts;
 use ravana_programs::lower::reads::{Reads, collected};
 use ravana_programs::native::{self, Stage};
+use ravana_programs::replace::{self, Replacement};
 
 use crate::lowering::card_options;
 use views::{
@@ -139,8 +153,16 @@ struct Asked {
     /// The sets of random inputs each program runs on; 0 for the made-up
     /// inputs.
     seeds: u32,
+    /// The first set of random inputs each program runs on.
+    seed_from: u32,
     /// Whether a slot picked or read as views of several kinds shows one.
     one_kind: bool,
+    /// Whether a form runs the built-in replacement its settings make the
+    /// runtime take.
+    replaced: bool,
+    /// The folder whose compiled replacements stand in for the built-in
+    /// ones, where given.
+    replace_from: Option<PathBuf>,
 }
 
 impl Asked {
@@ -278,7 +300,7 @@ pub(crate) fn run(game_dir: &Path, args: &[String]) -> Result<()> {
                         continue;
                     }
                     let found = if compute(&container) {
-                        found(&container, (short, name), (&today, &switched))
+                        found(&container, (short, name), (&today, &switched), asked)
                     } else {
                         Found::Left(NOT_COMPUTE)
                     };
@@ -305,7 +327,8 @@ pub(crate) fn run(game_dir: &Path, args: &[String]) -> Result<()> {
 
 /// What the arguments `args` ask: `--first <n>`, `--only <hashes>`,
 /// `--named <words>`, `--save <folder>`, `--base <settings>`, `--seeds
-/// <n>`, `--one-kind` and switch settings, `name=value` each.
+/// <n>`, `--seed-from <n>`, `--one-kind`, `--replaced`, `--replace-from
+/// <folder>` and switch settings, `name=value` each.
 ///
 /// # Errors
 ///
@@ -322,7 +345,10 @@ fn asked(args: &[String]) -> Result<Asked> {
         cut_offs: false,
         base: BTreeMap::new(),
         seeds: 0,
+        seed_from: 1,
         one_kind: false,
+        replaced: false,
+        replace_from: None,
     };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -358,9 +384,18 @@ fn asked(args: &[String]) -> Result<Asked> {
             }
             "--cut-offs" => asked.cut_offs = true,
             "--one-kind" => asked.one_kind = true,
+            "--replaced" => asked.replaced = true,
+            "--replace-from" => {
+                let folder = args.next().context("--replace-from takes a folder")?;
+                asked.replace_from = Some(PathBuf::from(folder));
+            }
             "--seeds" => {
                 let count = args.next().context("--seeds takes a count")?;
                 asked.seeds = count.parse().context("--seeds takes a count")?;
+            }
+            "--seed-from" => {
+                let first = args.next().context("--seed-from takes a set")?;
+                asked.seed_from = first.parse().context("--seed-from takes a set")?;
             }
             "--base" => {
                 let settings = args.next().context("--base takes settings")?;
@@ -455,9 +490,10 @@ fn number(text: &str) -> Result<u32> {
 
 /// What the translation is told for the check: this machine's card, its
 /// view indices past the made-up heap sent to its view of nothing, its
-/// events reported where `cut_offs`, and the switches `read` gives by
-/// name, `RAVANA_HOST_FLOAT` among them setting an NVIDIA card's float
-/// forms as a game run's switch does.
+/// tables' constant buffers read through views, its events reported where
+/// `cut_offs`, and the switches `read` gives by name, `RAVANA_HOST_FLOAT`
+/// among them setting an NVIDIA card's float forms as a game run's switch
+/// does.
 fn options(read: impl Fn(&str) -> Option<String> + Copy, cut_offs: bool) -> Options {
     let card = card_options();
     let float_forms = match read("RAVANA_HOST_FLOAT") {
@@ -468,6 +504,7 @@ fn options(read: impl Fn(&str) -> Option<String> + Copy, cut_offs: bool) -> Opti
         host: HostFacts {
             null_slot: NULL_SLOT,
             raw_twins: 0,
+            lists_by_address: false,
             events: cut_offs,
             float_forms,
             ..card.host
@@ -509,25 +546,108 @@ fn compute(container: &[u8]) -> bool {
 }
 
 /// `container`, of the short hash and name `named`, translated the two ways
-/// `forms` give, with what each reads; or why it is left out.
-fn found(container: &[u8], (short, name): (String, String), forms: (&Options, &Options)) -> Found {
-    let (today, today_reads) = collected(|| translate(container, forms.0));
-    let Ok(today) = today else {
-        return Found::Left("today's form does not translate");
+/// `forms` give, with what each reads, each the built-in replacement its
+/// settings make the runtime take where `asked` says so; or why it is left
+/// out.
+fn found(
+    container: &[u8],
+    (short, name): (String, String),
+    forms: (&Options, &Options),
+    asked: &Asked,
+) -> Found {
+    let made =
+        |options: &Options, why: &'static str| -> Result<(HostProgram, Reads), &'static str> {
+            let runtime = asked
+                .replaced
+                .then(|| replaced_options(options))
+                .filter(|runtime| replace::built_in_for(runtime, &short));
+            let Some(runtime) = runtime else {
+                let (program, reads) = collected(|| translate(container, options));
+                return program.map(|program| (program, reads)).map_err(|_| why);
+            };
+            let (program, reads) = collected(|| translate(container, &runtime));
+            let program = program.map_err(|_| why)?;
+            let replacement = replacement_of(&short, asked.replace_from.as_deref())?;
+            fits(&program, &replacement)?;
+            Ok((replace::swapped(program, &replacement), reads))
+        };
+    let today = match made(forms.0, "today's form does not translate") {
+        Ok(today) => today,
+        Err(why) => return Found::Left(why),
     };
-    if today.kind != Kind::Compute {
+    if today.0.kind != Kind::Compute {
         return Found::Left(NOT_COMPUTE);
     }
-    let (switched, switched_reads) = collected(|| translate(container, forms.1));
-    let Ok(switched) = switched else {
-        return Found::Left("the switched form does not translate");
+    let switched = match made(forms.1, "the switched form does not translate") {
+        Ok(switched) => switched,
+        Err(why) => return Found::Left(why),
     };
     Found::Pair(Box::new(Pair {
         short,
         name,
-        today: (today, today_reads),
-        switched: (switched, switched_reads),
+        today,
+        switched,
     }))
+}
+
+/// `options` as the runtime's are on a card whose view heap the built-in
+/// replacements were written for: its null slot and the title slots it
+/// keeps, no raw twins, the switches as they are.
+fn replaced_options(options: &Options) -> Options {
+    Options {
+        host: HostFacts {
+            null_slot: replace::NULL_SLOT,
+            title_slots: replace::TITLE_SLOTS,
+            raw_twins: 0,
+            ..options.host
+        },
+        ..*options
+    }
+}
+
+/// The replacement of the compute program of short hash `short`: the
+/// compiled one of the folder `from` names, where one is there, else the
+/// built-in one.
+///
+/// # Errors
+///
+/// Returns why neither can be had.
+fn replacement_of(short: &str, from: Option<&Path>) -> Result<Replacement, &'static str> {
+    let name = format!("{short}.compute.dxil");
+    if let Some(bytes) = from.and_then(|folder| std::fs::read(folder.join(&name)).ok()) {
+        return replace::read(&name, bytes, String::from("a folder"))
+            .map(|(_, replacement)| replacement)
+            .map_err(|_| "the folder's replacement is refused");
+    }
+    replace::BUILT_IN
+        .iter()
+        .find(|&&(named, stage, ..)| named == short && stage == "compute")
+        .ok_or("no built-in replacement")
+        .and_then(|entry| {
+            replace::read_built_in(entry)
+                .map(|(_, replacement)| replacement)
+                .map_err(|_| "the built-in replacement is refused")
+        })
+}
+
+/// Whether `replacement` takes the place of the translation `program` as
+/// the runtime lets it: binding only what the translation declares,
+/// running its group and written against its interface.
+///
+/// # Errors
+///
+/// Returns which of them it fails.
+fn fits(program: &HostProgram, replacement: &Replacement) -> Result<(), &'static str> {
+    if replace::undeclared(program, replacement).is_some() {
+        return Err("the replacement binds what its translation does not declare");
+    }
+    if replace::other_group(program, replacement).is_some() {
+        return Err("the replacement runs another group than its translation");
+    }
+    if replace::other_interface(program, replacement).is_some() {
+        return Err("the replacement was written against another translation");
+    }
+    Ok(())
 }
 
 /// Runs the pairs `receive` brings on the card as `asked` says, the
@@ -576,7 +696,8 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
             saved(folder, &pair)?;
         }
         let began = Instant::now();
-        let (made_again, ran) = seeded(gpu, vendor, (&pair, &views), asked.seeds)?;
+        let sets = (asked.seed_from, asked.seeds);
+        let (made_again, ran) = seeded(gpu, vendor, (&pair, &views), sets)?;
         gpu = made_again;
         let Seeded {
             outcome,
@@ -656,8 +777,9 @@ struct Seeded {
 
 /// Runs `pair` on `views` on `gpu` as [`compared`] does, on the made-up
 /// inputs where `seeds` is 0, else on that many sets of random inputs one
-/// after another, a lost card made again on an adapter of `vendor` and the
-/// set run once more, each set until one is not equal; with the card.
+/// after another from set `first`, a lost card made again on an adapter of
+/// `vendor` and the set run once more, each set until one is not equal;
+/// with the card.
 ///
 /// # Errors
 ///
@@ -666,7 +788,7 @@ fn seeded(
     mut gpu: Gpu,
     vendor: Vendor,
     (pair, views): (&Pair, &Views),
-    seeds: u32,
+    (first, seeds): (u32, u32),
 ) -> Result<(Gpu, Seeded)> {
     let mut ran = Seeded {
         outcome: Ok(Outcome::Untouched),
@@ -674,7 +796,11 @@ fn seeded(
         wrote: 0,
         stopped: None,
     };
-    let salts = if seeds == 0 { 0..=0 } else { 1..=seeds };
+    let salts = if seeds == 0 {
+        0..=0
+    } else {
+        first..=first.saturating_add(seeds - 1)
+    };
     for salt in salts {
         salted(salt);
         let mut ran_both = compared(&mut gpu, pair, views);
@@ -838,11 +964,16 @@ fn bindable(pair: &Pair) -> Result<(), &'static str> {
 const UNMADE: &str = "a kind of view the check does not make";
 
 /// Whether the check gives the host word `host` a value that means what
-/// it does in a run: the skews, dispatch counts and folds, all 0 here.
+/// it does in a run: the skews, dispatch counts and folds, all 0 here, and
+/// a table's place among the tables' lists, its start, as the check's lists
+/// name each slot by itself.
 const fn plain_host(host: HostWord) -> bool {
     matches!(
         host,
-        HostWord::RootViewSkew | HostWord::DispatchThreads | HostWord::DispatchFold
+        HostWord::RootViewSkew
+            | HostWord::DispatchThreads
+            | HostWord::DispatchFold
+            | HostWord::TableList
     )
 }
 

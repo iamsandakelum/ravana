@@ -102,7 +102,7 @@ impl Translator {
         let mut options = self.options;
         let short = blake3::hash(data).to_hex()[..16].to_string();
         let tiles = TILE_VIEWS.on();
-        if options.host.lists_by_address && replace::through_views(&options.host, &short, tiles) {
+        if options.host.lists_by_address && replace::through_views(&options, &short, tiles) {
             options.host.lists_by_address = false;
         }
         match &self.cache {
@@ -133,11 +133,7 @@ pub(crate) fn options(gpu: Option<&Gpu>) -> Options {
 pub(crate) fn fingerprint_on(gpu: Option<&Gpu>) -> String {
     let options = options(gpu);
     let translations = fingerprint(&options);
-    match REPLACE
-        .on()
-        .then(|| replace::digest(&options.host))
-        .flatten()
-    {
+    match REPLACE.on().then(|| replace::digest(&options)).flatten() {
         Some(digest) => format!("{translations}\nreplacements {digest}"),
         None => translations,
     }

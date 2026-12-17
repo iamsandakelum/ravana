@@ -18,8 +18,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use ravana_core::switches::{Flag, Rule, Text};
-use ravana_programs::emit::translate::HostProgram;
-use ravana_programs::lower::options::HostFacts;
+use ravana_programs::emit::translate::{HostProgram, Options};
 use ravana_programs::replace::{self, Key, Replacement};
 
 #[cfg(test)]
@@ -35,11 +34,11 @@ static BUILT_INS: Flag = Flag::new("RAVANA_REPLACE", Rule::OnUnlessZero);
 /// Replacements by short hash and stage.
 type Found = HashMap<Key, Replacement>;
 
-/// `program`, the translation for a host of `host` of the program of
+/// `program`, the translation for a host told `options` of the program of
 /// `stage` whose short hash is `short`, with its code replaced where a
 /// replacement is found that fits it; said either way.
-pub fn apply(stage: &str, short: &str, program: HostProgram, host: &HostFacts) -> HostProgram {
-    match find(stage, short, host) {
+pub fn apply(stage: &str, short: &str, program: HostProgram, options: &Options) -> HostProgram {
+    match find(stage, short, options) {
         Some(replacement) => fitted(stage, short, program, replacement),
         None => program,
     }
@@ -71,31 +70,39 @@ fn fitted(
 }
 
 /// Whether a replacement is found for the program of `stage` whose short
-/// hash is `short` on a host of `host`, whether or not it fits the
+/// hash is `short` on a host told `options`, whether or not it fits the
 /// translation.
-pub fn replaced(stage: &str, short: &str, host: &HostFacts) -> bool {
-    find(stage, short, host).is_some()
+pub fn replaced(stage: &str, short: &str, options: &Options) -> bool {
+    find(stage, short, options).is_some()
 }
 
 /// The replacement for the program of `stage` whose short hash is
-/// `short` on a host of `host`: the folder's, else the built-in one.
-fn find(stage: &str, short: &str, host: &HostFacts) -> Option<&'static Replacement> {
-    chosen((stage, short), host, BUILT_INS.on(), folder(), built_in())
+/// `short` on a host told `options`: the folder's, else the built-in one.
+fn find(stage: &str, short: &str, options: &Options) -> Option<&'static Replacement> {
+    chosen(
+        (stage, short),
+        options,
+        BUILT_INS.on(),
+        folder(),
+        built_in(),
+    )
 }
 
 /// The replacement for the program of stage and short hash `named` on a
-/// host of `host`, from `folder` first, else from `built_in` when
-/// `built_ins` and the host's view heap is the one they were written for.
+/// host told `options`, from `folder` first, else from `built_in` when
+/// `built_ins` and the host takes the built-in one: its view heap the one
+/// they were written for and the replacement's own switch, where it has
+/// one, on.
 fn chosen<'a>(
     (stage, short): (&str, &str),
-    host: &HostFacts,
+    options: &Options,
     built_ins: bool,
     folder: &'a Found,
     built_in: &'a Found,
 ) -> Option<&'a Replacement> {
     let key = (short.to_owned(), replace::stage_name(stage)?);
     folder.get(&key).or_else(|| {
-        (built_ins && replace::takes(host, short))
+        (built_ins && replace::takes(options, short))
             .then(|| built_in.get(&key))
             .flatten()
     })

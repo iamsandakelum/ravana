@@ -331,7 +331,7 @@ pub fn masked_of(shader: &Shader, row: u32, exports: ColourExports) -> Translate
 pub fn exported_of(shader: &Shader, exports: ColourExports) -> Translated {
     let exports = written_in(shader.facts.target_rows.as_deref(), exports);
     let replaced = translator().is_some_and(|translator| {
-        super::replace::replaced(shader.stage, &shader.short, &translator.options().host)
+        super::replace::replaced(shader.stage, &shader.short, translator.options())
     });
     if exports.full() || replaced {
         return of(shader).clone();
@@ -504,7 +504,7 @@ impl Translator {
         let mut options = self.options;
         if options.host.lists_by_address
             && ravana_programs::replace::through_views(
-                &self.options.host,
+                &self.options,
                 short,
                 crate::draw::lists::tile_views(),
             )
@@ -536,8 +536,7 @@ impl Translator {
         if let Some(folder) = &self.save {
             save(folder, stage, short, data, made.as_ref().ok());
         }
-        let made =
-            made.map(|program| super::replace::apply(stage, short, program, &self.options.host));
+        let made = made.map(|program| super::replace::apply(stage, short, program, &self.options));
         match made {
             Ok(program) => {
                 TRANSLATED.fetch_add(1, Ordering::Relaxed);
@@ -568,7 +567,7 @@ impl Translator {
     /// Returns why the form is refused, kept or found now, or that the
     /// program's code is replaced.
     pub fn translate_form(&self, stage: &str, short: &str, data: &[u8], form: Form) -> Translated {
-        if form.quad.is_some() && super::replace::replaced(stage, short, &self.options.host) {
+        if form.quad.is_some() && super::replace::replaced(stage, short, &self.options) {
             return Err(Arc::from(REPLACED_UNMASKED));
         }
         let mut options = self.options_of(short);
@@ -620,7 +619,7 @@ impl Translator {
         }
         let (made, _) = self.made_with(data, &options, lift_mode());
         made.map(|program| match asked {
-            Asked::Plain => super::replace::apply(stage, short, program, &self.options.host),
+            Asked::Plain => super::replace::apply(stage, short, program, &self.options),
             Asked::Form(_) => program,
         })
     }
