@@ -728,6 +728,43 @@ static BLOCKS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 /// Structures not built since the start, in [`REFUSALS`]' order.
 static REFUSED: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
+/// Unreadable inputs since the start by where they were met: a top
+/// level's instances, a packed index buffer's head and records, the head
+/// before quantised positions, in the order of [`UNREADABLE_TOPS`],
+/// [`UNREADABLE_PACKED`] and [`UNREADABLE_QUANTISED`].
+static UNREADABLE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A top level's instances that title memory did not give.
+const UNREADABLE_TOPS: usize = 0;
+
+/// A packed index buffer whose head or block records title memory did not
+/// give, so its length was not known.
+const UNREADABLE_PACKED: usize = 1;
+
+/// Quantised positions whose head lay before the start of memory.
+const UNREADABLE_QUANTISED: usize = 2;
+
+/// Tells, once any input was unreadable, where the unreadable inputs since
+/// the start were met: a top level's instances, a packed index buffer's
+/// head, or the head before quantised positions.
+fn speak_unreadable() {
+    let [tops, packed, quantised] = UNREADABLE_BY
+        .each_ref()
+        .map(|count| count.load(Ordering::Relaxed));
+    if tops + packed + quantised == 0 {
+        return;
+    }
+    tracing::info!(target: "d3d12", tops, packed, quantised, "structure builds refused since the start as title memory did not give their inputs, by where: a top level's instances, a packed index buffer's head and block records, the head before quantised positions");
+}
+
+/// [`Refusal::Unreadable`], counted as met at `place` of [`UNREADABLE_BY`].
+fn unreadable(place: usize) -> Refusal {
+    if let Some(count) = UNREADABLE_BY.get(place) {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+    Refusal::Unreadable
+}
+
 /// Whether the structures' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
 
@@ -2876,7 +2913,7 @@ fn prepared(
                 read_instances(instances.at, instances.count)?
             };
             if made.read.len() != usize::try_from(instances.count).unwrap_or(usize::MAX) {
-                return Err(Refusal::Unreadable);
+                return Err(unreadable(UNREADABLE_TOPS));
             }
             COUNTS[READ_HERE].fetch_add(1, Ordering::Relaxed);
         }
@@ -2902,12 +2939,13 @@ fn bounded_transform(bytes: [u8; 48]) -> [u8; 48] {
 ///
 /// [`Refusal::Unreadable`] where the title's memory does not give them.
 fn read_instances(at: u64, count: u32) -> Result<Vec<[u8; 64]>, Refusal> {
-    let mut read = vec![[0_u8; 64]; usize::try_from(count).map_err(|_| Refusal::Unreadable)?];
-    let at = usize::try_from(at).map_err(|_| Refusal::Unreadable)?;
+    let mut read =
+        vec![[0_u8; 64]; usize::try_from(count).map_err(|_| unreadable(UNREADABLE_TOPS))?];
+    let at = usize::try_from(at).map_err(|_| unreadable(UNREADABLE_TOPS))?;
     if ravana_sys::safe::read(at, read.as_flattened_mut()) {
         Ok(read)
     } else {
-        Err(Refusal::Unreadable)
+        Err(unreadable(UNREADABLE_TOPS))
     }
 }
 
@@ -2975,7 +3013,8 @@ fn geometry(
     let (index_gpu, packed) = if indices == 0 {
         (0, None)
     } else if shape.packed {
-        let len = decode::packed_len(triangles.index_buffer).ok_or(Refusal::Unreadable)?;
+        let len = decode::packed_len(triangles.index_buffer)
+            .ok_or_else(|| unreadable(UNREADABLE_PACKED))?;
         let at = found(host, list, triangles.index_buffer, len, 4)?;
         let read = decode::Read { at, len };
         let unpack = decode::Unpack::indices(read, indices / 3, triangles.swap, vertices);
@@ -3043,7 +3082,7 @@ fn positions_read(
         let head = triangles
             .vertex_buffer
             .checked_sub(decode::HEAD)
-            .ok_or(Refusal::Unreadable)?;
+            .ok_or_else(|| unreadable(UNREADABLE_QUANTISED))?;
         let len = decode::HEAD + u64::from(vertices - 1) * triangles.stride + shape.vertex_bytes;
         let at = found(host, list, head, len, 4)?;
         let stride = u32::try_from(triangles.stride).map_err(|_| Refusal::Alignment)?;
@@ -3811,10 +3850,12 @@ fn speak_ends_and_spans(counts: &[u64; 26]) {
     );
 }
 
-/// Tells, where host structures took card memory since the last line, the
-/// most they took, with the bottom levels held as their memory would pass
-/// its bound and those that went past it since the start (`budget`).
+/// Tells the unreadable inputs by where they were met, then, where host
+/// structures took card memory since the last line, the most they took,
+/// with the bottom levels held as their memory would pass its bound and
+/// those that went past it since the start (`budget`).
 fn speak_peak() {
+    speak_unreadable();
     let peak = PEAK.swap(0, Ordering::Relaxed);
     if peak == 0 {
         return;
