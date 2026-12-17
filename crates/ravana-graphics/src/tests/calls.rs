@@ -1426,8 +1426,9 @@ fn blocks_taken() -> u64 {
 /// just run with `load`: made, of them at the game's calls, found, of them
 /// made at its calls, the game's calls whose view stood already, its
 /// writes into no heap with a staged region, its calls handed to the views'
-/// own thread, those that found no slot and those named for mirrored slots;
-/// and the tables read through lists by how their lists were had.
+/// own thread, those that found no slot, those named for mirrored slots and
+/// those named again by lists that had found them; and the tables read
+/// through lists by how their lists were had.
 #[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
 #[expect(
     clippy::cast_precision_loss,
@@ -1438,7 +1439,7 @@ fn tell_staged(load: Load) {
     let [at_place, by_records, made, moved, _, _] = crate::draw::lists::take_had();
     let per = |count: u64| count as f64 / FRAMES_EACH as f64;
     println!(
-        "staged views, whole frames, {}: {:.0} made a frame, {:.0} of them at the game's calls, {:.0} found, {:.0} of them made at its calls; {:.0} calls found theirs standing, {:.0} writes went into no staged region, {:.0} calls went to the views' own thread, {:.0} found no free slot, {:.0} named for mirrored slots; tables read through lists a frame: {:.0} found at their place, {:.0} by their records, {:.0} made, {:.0} of them made again",
+        "staged views, whole frames, {}: {:.0} made a frame, {:.0} of them at the game's calls, {:.0} found, {:.0} of them made at its calls; {:.0} calls found theirs standing, {:.0} writes went into no staged region, {:.0} calls went to the views' own thread, {:.0} found no free slot, {:.0} named for mirrored slots, {:.0} named again by lists that had found them; tables read through lists a frame: {:.0} found at their place, {:.0} by their records, {:.0} made, {:.0} of them made again",
         load.told(),
         per(told.made),
         per(told.made_ahead),
@@ -1449,6 +1450,7 @@ fn tell_staged(load: Load) {
         per(told.handed),
         per(told.refused),
         per(told.for_mirrored),
+        per(told.named_again),
         per(at_place),
         per(by_records),
         per(made),

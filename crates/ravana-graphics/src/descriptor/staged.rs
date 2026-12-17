@@ -735,7 +735,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// How many kinds of count the line takes.
-const KINDS: usize = 28;
+const KINDS: usize = 29;
 
 /// Views made, found, ended, found standing no more, checked and found by a
 /// check to differ, since the line, by [`MADE`], [`FOUND`], [`ENDED`],
@@ -754,8 +754,9 @@ thread_local! {
 /// after being made so, the game's calls whose view stood already, its
 /// writes into no heap with a staged region, its binds and writes handed
 /// to the views' own thread, the views asked for that found no free slot,
-/// and the views named for mirrored slots whose card views showed other
-/// records.
+/// the views named for mirrored slots whose card views showed other
+/// records, and the slots lists named again for records they had found the
+/// slots of.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Told {
@@ -778,6 +779,9 @@ pub(crate) struct Told {
     /// Staged views lists named for mirrored slots whose card views were
     /// made from other records.
     pub(crate) for_mirrored: u64,
+    /// Staged slots lists named again for records they had found the slots
+    /// of.
+    pub(crate) named_again: u64,
 }
 
 /// What the staged views did since the last ask, counted from zero again,
@@ -797,6 +801,7 @@ pub(crate) fn take_told() -> Told {
         handed: counts[APART_HANDED],
         refused: counts[REFUSED],
         for_mirrored: counts[FOR_MIRRORED],
+        named_again: counts[NAMED_AGAIN],
     }
 }
 
@@ -823,6 +828,17 @@ const APART_HANDED: usize = 26;
 /// Where [`COUNTS`] counts the game's binds and writes its queue for the
 /// views' own thread was too full to take, left to the lists.
 const APART_DROPPED: usize = 27;
+
+/// Where [`COUNTS`] counts the staged slots a list named again for a record
+/// it had found the slot of, with no look at its region,
+/// `RAVANA_RECORD_SLOTS`.
+const NAMED_AGAIN: usize = 28;
+
+/// Counts a staged slot a list named again for a record it had found the
+/// slot of, `RAVANA_RECORD_SLOTS`.
+pub fn named_again() {
+    count(NAMED_AGAIN);
+}
 
 /// Where [`COUNTS`] counts views made.
 const MADE: usize = 0;
@@ -1687,7 +1703,7 @@ fn speak(frames: u64, _long: bool) {
         ("handed", APART_HANDED),
         ("dropped", APART_DROPPED),
     ]);
-    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), from_slots = per(counts[FROM_SLOTS]), slots_differed = counts[SLOTS_DIFFERED], refused = per(counts[REFUSED]), ahead = %ahead, ahead_ms = format_args!("{ahead_ms:.2}"), apart_ms = format_args!("{apart_ms:.2}"), views_ahead = ahead::on(), views_apart = ahead::apart::on(), by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), seen = crate::draw::seen::on(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, the records readied from their staged views, the staged slots lists readied from the views made into them, those a check found readied with work left in the second, and the views asked for that found no free slot, every slot of their region standing or waiting; and the views of placed buffers made at the game's write, those a list found, the writes whose view stood already, those into no heap with a staged region, and the binds and writes handed to the views' own thread and those its queues were too full to take, with the milliseconds the game's threads spent making them at their binds and writes, one in 16 timed, and the views' own thread spent making them (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY, RAVANA_STAGED_SEEN, RAVANA_STAGED_SEEN_CHECK, RAVANA_VIEWS_AHEAD, RAVANA_VIEWS_APART)");
+    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), readied = per(counts[READIED]), from_slots = per(counts[FROM_SLOTS]), slots_differed = counts[SLOTS_DIFFERED], refused = per(counts[REFUSED]), named_again = per(counts[NAMED_AGAIN]), ahead = %ahead, ahead_ms = format_args!("{ahead_ms:.2}"), apart_ms = format_args!("{apart_ms:.2}"), views_ahead = ahead::on(), views_apart = ahead::apart::on(), by_region = by_region(), stood = stood_kept(), mirrored = mirrored(), ready = ready_kept(), seen = crate::draw::seen::on(), record_slots = crate::draw::lists::record_slots(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, those named for mirrored slots whose card views showed other records, the records readied from their staged views, the staged slots lists readied from the views made into them, those a check found readied with work left in the second, the views asked for that found no free slot, every slot of their region standing or waiting, and the slots lists named again for records they had found the slots of; and the views of placed buffers made at the game's write, those a list found, the writes whose view stood already, those into no heap with a staged region, and the binds and writes handed to the views' own thread and those its queues were too full to take, with the milliseconds the game's threads spent making them at their binds and writes, one in 16 timed, and the views' own thread spent making them (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_STOOD, RAVANA_STAGED_MIRRORED, RAVANA_STAGED_READY, RAVANA_STAGED_SEEN, RAVANA_STAGED_SEEN_CHECK, RAVANA_VIEWS_AHEAD, RAVANA_VIEWS_APART, RAVANA_RECORD_SLOTS)");
 }
 
 pub mod ahead;

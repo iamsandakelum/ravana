@@ -958,6 +958,7 @@ impl CardHeaps<'_> {
     ) -> Option<MadeList> {
         let mirrored = pc.sizing().mirrored;
         let region = pc.staged();
+        let moves = super::lists::record_slots().then(Moves::now);
         let answers = table::answers();
         let frame = crate::queue::presents();
         let mut words = LIST_WORDS.take();
@@ -1000,11 +1001,11 @@ impl CardHeaps<'_> {
                 words.push(null);
                 continue;
             }
-            let found = self.staged_found(
+            let found = self.staged_or_named(
                 (pc, heap, region),
                 (title_slot, handle, key),
                 (read, constant),
-                (frame, answers),
+                (frame, answers, moves),
             );
             let slot = match found {
                 Some((slot, texture)) => {
@@ -1038,6 +1039,38 @@ impl CardHeaps<'_> {
         LIST_WORDS.set(words);
         LIST_KEYS.set(keys);
         Some(made)
+    }
+
+    /// [`CardHeaps::staged_found`], with `RAVANA_RECORD_SLOTS`, the moves
+    /// read before the list's words were taken being `moves`: for a record
+    /// of no constant view, the staged slot the list found for it while the
+    /// moves stood there, named again with no look at the region and
+    /// counted, as no move came since; else the one found, noted for the
+    /// record where its view shows no texture.
+    fn staged_or_named(
+        &mut self,
+        (pc, heap, region): (&PcHeap, &DescriptorHeap, Option<&staged::Region>),
+        (title_slot, handle, key): (u32, usize, u64),
+        (read, constant): Record,
+        (frame, answers, moves): (u64, u64, Option<Moves>),
+    ) -> Option<(u32, bool)> {
+        let moves = moves.filter(|_| constant.is_none());
+        if let Some(moves) = moves
+            && let Some(slot) = self.list.listed.record_slot(key, moves)
+        {
+            staged::named_again();
+            return Some((slot, false));
+        }
+        let found = self.staged_found(
+            (pc, heap, region),
+            (title_slot, handle, key),
+            (read, constant),
+            (frame, answers),
+        );
+        if let (Some(moves), Some((slot, false))) = (moves, found) {
+            self.list.listed.found_slot(key, slot, moves);
+        }
+        found
     }
 
     /// The staged slot showing the view of the record `read` of key `key`

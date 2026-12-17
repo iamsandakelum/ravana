@@ -29,7 +29,8 @@
 //! `RAVANA_VIEWS_AHEAD`, a placed view of a buffer has its staged view made
 //! at the write past the mirrored slots, or at the bind of a table its fill
 //! was copied into, which the list then names, as the view it would have
-//! made.
+//! made. With `RAVANA_RECORD_SLOTS`, a list names the staged slot it found
+//! for a record again while the moves stand, the words the same as without.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -845,6 +846,104 @@ fn lists_are_found_by_their_records_while_their_moves_stand() {
     assert_eq!(**at_place, **made);
     assert_ne!(after_end[0], made[0]);
     assert_eq!(*counted, [0; HADS]);
+}
+
+/// The words of the lists one list makes of a table of a buffer view, a
+/// constant view on 256 bytes and one off them, past the mirrored slots and
+/// filled anew at four more places, each list made as it is not found by
+/// its records, `RAVANA_RECORD_SLOTS` as `slots` says: at the first place,
+/// the second, the third once the memory table's answers moved over other
+/// memory, the fourth, and the fifth once the buffer view's staged view
+/// ended by an event; with the staged slots this thread named again for
+/// records. The staged views stand by region.
+fn words_of_five_places(
+    (host, views, state): (&'static Host, *mut c_void, &DescriptorHeap),
+    past: u32,
+    slots: bool,
+) -> (Vec<Arc<[u32]>>, u64) {
+    let plan = plan_of(&[ResourceKind::Srv, ResourceKind::Cbv, ResourceKind::Cbv]);
+    let title_heaps = [views.expose_provenance(), 0];
+    crate::descriptor::staged::BY_REGION_TESTED.set(true);
+    crate::draw::lists::TESTED.set((false, false));
+    crate::draw::lists::SLOTS_TESTED.set(slots);
+    crate::draw::lists::NAMED_AGAIN_TESTED.set(0);
+    let mut list = HostList::fresh(host).unwrap();
+    let mut card = CardHeaps {
+        host,
+        list: &mut list,
+        title: title_heaps,
+    };
+    let mut words = Vec::new();
+    for (place, step) in [0, 8, 16, 24, 32].into_iter().enumerate() {
+        match place {
+            2 => crate::memory::table::answers_moved_over(0x7E5D_0000_0000, 0x40),
+            4 => crate::descriptor::staged::end_key_everywhere(key_at(state, past)),
+            _ => {}
+        }
+        words.push(card.list(&table_in(state, past + step, &plan)).unwrap());
+    }
+    let named = crate::draw::lists::NAMED_AGAIN_TESTED.get();
+    assert!(list.reset().is_ok());
+    crate::draw::lists::SLOTS_TESTED.set(false);
+    crate::descriptor::staged::BY_REGION_TESTED.set(false);
+    (words, named)
+}
+
+/// With `RAVANA_RECORD_SLOTS`, a list names the staged slot it found for a
+/// buffer view's record again for that record in the tables it makes
+/// after, with no look at the staged region, while the moves stand: at the
+/// second place; the region asked again once the memory table's answers
+/// moved, the view standing by region in the same slot, then named again at
+/// the fourth; and the region asked once the view ended, a new slot named.
+/// A constant view is asked of the region at each place. Without the switch
+/// the region is asked every time, and the lists' words are the same as
+/// with it: the same staged slot at the first four places and another at
+/// the fifth, the constants on 256 bytes in one staged slot and those off
+/// them in a scratch slot of each list's own.
+#[test]
+fn lists_name_the_slot_found_for_a_record_again_while_the_moves_stand() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let past = pc.sizing().mirrored + 300;
+    let title = vec![0_u8; 8192 + 256];
+    let start = on_256(&title);
+    let object = buffer(start);
+    write_views(state, (object, start), [5, 6, past], [past + 1, past + 2]);
+    fill_again(
+        state,
+        (past, 3),
+        &[past + 8, past + 16, past + 24, past + 32],
+    );
+    let (named_words, named) = words_of_five_places((host, views, state), past, true);
+    let (asked_words, asked) = words_of_five_places((host, views, state), past, false);
+    let region = pc.staged().unwrap();
+    let staged = [&named_words, &asked_words].iter().all(|words| {
+        words
+            .iter()
+            .all(|list| region.holds(list[0]) && region.holds(list[1]) && pc.is_scratch(list[2]))
+    });
+    drop(pc);
+    let let_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    assert!(staged);
+    assert_eq!((named, asked), (2, 0));
+    for words in [&named_words, &asked_words] {
+        assert!(words[..4].iter().all(|list| list[0] == words[0][0]));
+        assert_ne!(words[4][0], words[0][0]);
+        assert!(words.iter().all(|list| list[1] == words[0][1]));
+        assert!(words[1..].iter().all(|list| list[2] != words[0][2]));
+    }
 }
 
 /// A list naming the mirrored slots where they lie, their card views made
