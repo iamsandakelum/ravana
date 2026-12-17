@@ -242,6 +242,29 @@ fn stores_keep_what_their_roots_reach() {
     }
 }
 
+/// A store set to hold a number of nodes makes no more: the parity of 16
+/// atoms, which needs more, makes the store full and overflowed, while a
+/// function made before keeps its node and its function, and one the store
+/// holds is still found.
+#[test]
+fn stores_hold_the_nodes_set() {
+    let mut store = Store::new();
+    store.set_limit(48);
+    let atoms: Vec<Node> = (0..16)
+        .map(|index| store.atom(Atom::Constant(index), 0))
+        .collect();
+    let both = store.and(atoms[0], atoms[1]);
+    assert!(!store.overflowed());
+    let mut parity = Node::FALSE;
+    for &atom in &atoms {
+        parity = store.xor(parity, atom);
+    }
+    assert!(store.overflowed());
+    assert_eq!(store.nodes(), 48);
+    assert_eq!(store.and(atoms[0], atoms[1]), both);
+    assert_eq!(store.cofactors(both, 0), (Node::FALSE, atoms[1]));
+}
+
 /// Scalar register `code`.
 const fn s(code: u16) -> Register {
     Register::scalar(code)

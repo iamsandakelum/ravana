@@ -187,8 +187,9 @@ pub(crate) enum Meaning {
     Instance,
     /// The walk's round count, a candidate's instance winding bit (in the
     /// 32-bit form, the scalar register a body reads it from), or a
-    /// register the walk keeps a stack in that the code after X writes
-    /// before its own lanes read it, read by other lanes only: 0.
+    /// register the walk keeps a stack or a scratch value in that the code
+    /// after X writes before its own lanes read it, read by other lanes
+    /// only: 0.
     Zero,
     /// The walk's extent, which each commit shortens to the committed
     /// distance: that distance on a hit, else the register's value at E.

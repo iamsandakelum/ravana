@@ -381,7 +381,9 @@ fn loop_registers(
 /// What a walk may give: a walk without a body what its committed hit
 /// holds and a front distance, no candidate's; a body's candidate registers
 /// no committed distance and exactly one candidate triangle pointer. Each
-/// register has one meaning, and the decision register is no output.
+/// register has one meaning, but for a candidate register the code after X
+/// writes before its own lanes read it, a zero output too, and the decision
+/// register is no output.
 pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
     let bad = match &walk.body {
         None => walk
@@ -447,11 +449,10 @@ pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
         if twice(body.candidates) {
             return Err(String::from("meanings: a candidate register listed twice"));
         }
-        if let Some(&(held, _)) = body
-            .candidates
-            .iter()
-            .find(|&&(held, _)| walk.output(vector(held)))
-        {
+        if let Some(&(held, _)) = body.candidates.iter().find(|&&(held, _)| {
+            walk.meaning(vector(held))
+                .is_some_and(|meaning| meaning != Meaning::Zero)
+        }) {
             return Err(format!(
                 "meanings: v{held} is both an output and a candidate register"
             ));

@@ -1,9 +1,10 @@
 //! `ravana-bench lift <game folder>`: the programs the lift lists, found in
 //! the shader archive by key, each translated for this machine's card with
 //! the lift on and with it off: what the lift did, the structure views its
-//! queries trace, whether the validator takes the program, its size, and
-//! each form's digest as the corpus folds it into its lowered bytes digest,
-//! so two runs name the programs whose bytes moved.
+//! queries trace, whether the validator takes the program, its size, each
+//! form's digest as the corpus folds it into its lowered bytes digest, so
+//! two runs name the programs whose bytes moved, and the seconds each
+//! translation took.
 //! With `RAVANA_BENCH_LIST` naming a folder, each listed program's machine
 //! code is written there as a listing, `<key>.txt`, and so is that of each
 //! program whose key `RAVANA_BENCH_KEYS` names, a comma list of 16 hex
@@ -15,6 +16,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 
@@ -22,7 +24,7 @@ use crate::lowering::card_options;
 use ravana_d3d::sign_dxil;
 use ravana_programs::archive::{self, Record};
 use ravana_programs::container::{Container, Tag};
-use ravana_programs::emit::translate::{HostProgram, translate_lifted};
+use ravana_programs::emit::translate::{HostProgram, Options, TranslateError, translate_lifted};
 use ravana_programs::lift::{self, Lift, Lifted};
 use ravana_programs::{isa, native};
 
@@ -81,8 +83,8 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
             let _ = writeln!(out, "{key:016x}: not in the archive");
             continue;
         };
-        let plain = translate_lifted(container, &options, Lift::Off).0;
-        let made = translate_lifted(container, &options, Lift::On).0;
+        let (plain, plain_time) = timed(container, &options, Lift::Off);
+        let (made, made_time) = timed(container, &options, Lift::On);
         let size = |program: &HostProgram| {
             f64::from(u32::try_from(program.finished.container.len()).unwrap_or(u32::MAX)) / 1024.0
         };
@@ -120,7 +122,8 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
             }
             Err(error) => format!("does not translate: {error}"),
         };
-        let _ = writeln!(out, "{key:016x}: {line}; {digested}");
+        let taken = format!("{made_time:.1} s lifted, {plain_time:.1} s with walks kept");
+        let _ = writeln!(out, "{key:016x}: {line}; {digested}; {taken}");
         if let Some(folder) = std::env::var_os("RAVANA_BENCH_LIST") {
             write_listing(Path::new(&folder), *key, container);
         }
@@ -132,6 +135,14 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
     );
     print!("{out}");
     Ok(())
+}
+
+/// The translation of the container `data` under `options` with the lift
+/// `lift`, as [`translate_lifted`] makes it, and the seconds it took.
+fn timed(data: &[u8], options: &Options, lift: Lift) -> (Result<HostProgram, TranslateError>, f64) {
+    let started = Instant::now();
+    let made = translate_lifted(data, options, lift).0;
+    (made, started.elapsed().as_secs_f64())
 }
 
 /// The program keys the environment variable `name` lists, 16 hex digits
