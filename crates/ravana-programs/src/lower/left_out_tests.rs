@@ -26,7 +26,9 @@ use crate::dxil::signature::Semantic;
 use crate::dxil::tests::signed;
 use crate::emit::console_signature::{ConsoleElement, ConsoleSignatures};
 use crate::emit::unread::{OUTPUT_BYTES, output_bytes};
-use crate::encode::{LITERAL, code, exp, int, sopp, vintrp, vop1, vop2, vopc};
+use crate::encode::{
+    LITERAL, code, exp, int, sop2, sopp, vgpr, vintrp, vop1, vop2, vop3, vop3_three, vopc,
+};
 use crate::native::{self, Output, StageIo, Usage};
 use crate::prepare::prepare;
 use crate::signature::{Signature, SignatureElement};
@@ -297,20 +299,39 @@ fn carried(row: u32, channel: u32) -> f32 {
     f32::from(u16::try_from(4 * row + channel).unwrap())
 }
 
-/// The words of a mesh program of 128 threads, the first three writing a
-/// triangle over the whole target, -1 to 4 on each axis, every one writing
-/// [`carried`] values to parameter rows 1 to 20 and the triangle of its
-/// first three vertices.
+/// The SGPR a mesh program finds its wave's index in, in bits 24 to 27.
+const WAVE_INFO: u32 = 3;
+
+/// The SGPR the wave's index is made in.
+const WAVE: u32 = 6;
+
+/// The VGPR the thread's lane in its wave is made in.
+const LANE: u32 = 12;
+
+/// The VGPR the thread's flat id in its group is made in.
+const FLAT: u32 = 13;
+
+/// The inline constant -1.
+const MINUS_ONE: u32 = 193;
+
+/// The words of a mesh program of 128 threads in waves of 64 lanes, the
+/// first three by flat id writing a triangle over the whole target, -1 to
+/// 4 on each axis, every one writing [`carried`] values to parameter rows
+/// 1 to 20 and the triangle of its first three vertices.
 fn drawing_mesh_words() -> Vec<u32> {
-    let mut words = vec![
+    let mut words = vec![sop2("s_bfe_u32", WAVE, WAVE_INFO, LITERAL), 0x0004_0018];
+    words.extend(vop3("v_mbcnt_lo_u32_b32", LANE, MINUS_ONE, int(0)));
+    words.extend(vop3("v_mbcnt_hi_u32_b32", LANE, MINUS_ONE, vgpr(LANE)));
+    words.extend(vop3_three("v_lshl_add_u32", FLAT, WAVE, int(6), vgpr(LANE)));
+    words.extend([
         vop1("v_mov_b32", 5, 0xF6),
-        vopc("v_cmp_eq_u32", int(1), 0),
+        vopc("v_cmp_eq_u32", int(1), FLAT),
         vop2("v_cndmask_b32", 1, 0xF3, 5),
-        vopc("v_cmp_eq_u32", int(2), 0),
+        vopc("v_cmp_eq_u32", int(2), FLAT),
         vop2("v_cndmask_b32", 2, 0xF3, 5),
         vop1("v_mov_b32", 3, int(0)),
         vop1("v_mov_b32", 4, 0xF2),
-    ];
+    ]);
     for row in 1..=20 {
         for channel in 0..4 {
             words.extend([
