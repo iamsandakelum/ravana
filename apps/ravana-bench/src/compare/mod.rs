@@ -1,6 +1,6 @@
 //! `ravana-bench compare <game folder> [--first <n>] [--only <hashes>]
 //! [--named <words>] [--save <folder>] [--cut-offs] [--base <settings>]
-//! [--seeds <n>] [<switch>=<value>...]`: the corpus
+//! [--seeds <n>] [--one-kind] [<switch>=<value>...]`: the corpus
 //! compared on the card. Every compute program of the game's shader archive
 //! is translated two ways, as today and with the named switches, and run on
 //! the card on the same made-up inputs: a view heap of buffers and textures
@@ -42,9 +42,16 @@
 //! places and kinds of views holding 0, 1.0, floats from -8 to 8, whole
 //! numbers below 64, bytes, every bit set or any bits, and its root
 //! constants whole numbers from 1 to 16: it is equal only where it is on
-//! every set, and the sets whose runs wrote anything are told. Each
-//! program's outcome is told on the error stream as it comes. A container
-//! the archive holds more than once is run once.
+//! every set, and the sets whose runs wrote anything are told. With
+//! `--one-kind`, a program that picks views of more than one kind from the
+//! heap or a table at places it computes runs on its inputs as any other,
+//! every slot it picks from showing the first of those kinds, which a pick
+//! of another kind reads as the card reads a view of another kind there,
+//! as a program does where its random places land on a view made for a
+//! table; and a slot read both raw and typed shows the typed view, which
+//! the raw reads read as a game run does on NVIDIA's cards. Each program's
+//! outcome is told on the error stream as it comes. A container the
+//! archive holds more than once is run once.
 
 mod views;
 
@@ -82,6 +89,11 @@ const ARCHIVE: &str = "shaders.rpf";
 /// Whether the forms report their events and runs bind the view they land
 /// in, as `--cut-offs` asks.
 static CUT_OFFS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a program picking views of several kinds at one slot, or reading
+/// a slot both raw and typed, runs with one view there, as `--one-kind`
+/// asks.
+static ONE_KIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The translations held ahead of the card's runs.
 const AHEAD: usize = 64;
@@ -127,6 +139,8 @@ struct Asked {
     /// The sets of random inputs each program runs on; 0 for the made-up
     /// inputs.
     seeds: u32,
+    /// Whether a slot picked or read as views of several kinds shows one.
+    one_kind: bool,
 }
 
 impl Asked {
@@ -222,6 +236,7 @@ impl Tally {
 pub(crate) fn run(game_dir: &Path, args: &[String]) -> Result<()> {
     let asked = asked(args)?;
     CUT_OFFS.store(asked.cut_offs, Ordering::Relaxed);
+    ONE_KIND.store(asked.one_kind, Ordering::Relaxed);
     let path = game_dir.join(ARCHIVE);
     let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let records: Vec<Record<'_>> = archive::records(&data).collect();
@@ -290,7 +305,7 @@ pub(crate) fn run(game_dir: &Path, args: &[String]) -> Result<()> {
 
 /// What the arguments `args` ask: `--first <n>`, `--only <hashes>`,
 /// `--named <words>`, `--save <folder>`, `--base <settings>`, `--seeds
-/// <n>` and switch settings, `name=value` each.
+/// <n>`, `--one-kind` and switch settings, `name=value` each.
 ///
 /// # Errors
 ///
@@ -307,6 +322,7 @@ fn asked(args: &[String]) -> Result<Asked> {
         cut_offs: false,
         base: BTreeMap::new(),
         seeds: 0,
+        one_kind: false,
     };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -341,6 +357,7 @@ fn asked(args: &[String]) -> Result<Asked> {
                 }
             }
             "--cut-offs" => asked.cut_offs = true,
+            "--one-kind" => asked.one_kind = true,
             "--seeds" => {
                 let count = args.next().context("--seeds takes a count")?;
                 asked.seeds = count.parse().context("--seeds takes a count")?;

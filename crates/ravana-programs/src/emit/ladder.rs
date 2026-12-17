@@ -18,7 +18,12 @@
 //! off, a program ruled to run two console lanes a host thread does so
 //! before any other form of a climb, and a program ruled to take local
 //! waves first takes them before its first emission, where the
-//! allocation idiom holds.
+//! allocation idiom holds. Unless lane pairs first are switched off,
+//! every other stuck compute program runs two console lanes a host thread
+//! where that lowers exact once its exact forms are refused, before it is
+//! widened and before the approximate local forms, and one refused for a
+//! lane mask read as data before it is widened for it; a program widened
+//! first is still widened before any other form.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -38,6 +43,7 @@ use crate::lower::local::{Rules, check_local_idiom};
 use crate::lower::options::{HostFacts, LowerModes};
 use crate::native::{self, Stage, StageIo};
 use crate::prepare::{Prepared, prepare_form};
+use crate::replace::built_in_for;
 use ruled::{
     Ruled, fetch_widened, lane_paired, lds_counter, marked, more_paired, own_barriers, ruled,
     water_first,
@@ -806,9 +812,10 @@ impl Ladder<'_> {
 
     /// The rungs of the wave64 part of the ladder over `prepared`, its
     /// first emission `first` stuck: with lane pairs, a program ruled to
-    /// run two console lanes a host thread so first; then
-    /// the first usable emission and its rung, in the order the switch
-    /// names.
+    /// run two console lanes a host thread so first; then the first usable
+    /// emission and its rung, in the order the switch names, a program lane
+    /// pairs first take running two console lanes a host thread once its
+    /// exact forms are refused.
     fn climb(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
         if self.options.ladder.lane_pairs && lane_paired(self.key) {
             let paired = self.paired(prepared);
@@ -816,11 +823,36 @@ impl Ladder<'_> {
                 return Some((paired, Rung::LanePairs));
             }
         }
+        let pairs = self.pairs_first();
         if matches!(self.options.ladder.wide, WaveWide::Ruled | WaveWide::Whole) {
-            self.climb_ruled(prepared, first)
+            self.climb_ruled(prepared, first, pairs)
         } else {
-            self.climb_earlier(prepared, first)
+            self.climb_earlier(prepared, first, pairs)
         }
+    }
+
+    /// Whether lane pairs first take the program: with their switch on, a
+    /// compute program in console waves of 64 on a host of 32 that neither
+    /// list of lane pairs names, as those keep their own switches, not
+    /// taken out of widening, and none a built-in replacement the host
+    /// takes is written for, as a replacement runs only in the group of
+    /// threads of the translation it stands in for.
+    fn pairs_first(&self) -> bool {
+        self.options.ladder.pairs_first
+            && self.native.stage == Stage::Cs
+            && self.halves()
+            && !lane_paired(self.key)
+            && !more_paired(self.key)
+            && !self.taken_out()
+            && !built_in_for(&self.options.host, &format!("{:016x}", self.key))
+    }
+
+    /// The program `prepared` readies two console lanes a host thread, with
+    /// its rung, where that lowers usable and exact; none otherwise.
+    fn exact_pairs(&self, prepared: &Prepared) -> Option<(Emitted, Rung)> {
+        let paired = self.paired(prepared);
+        (paired.usable(self.options.host.widest_wave) && paired.exact())
+            .then_some((paired, Rung::LanePairs))
     }
 
     /// The program `prepared` readies as the console runs it, two console
@@ -880,13 +912,20 @@ impl Ladder<'_> {
     }
 
     /// The default order: a program ruled to be widened first is widened as
-    /// built; then the exact forms; a program ruled to be widened after
-    /// them is widened as built; then the approximate local forms; and
-    /// every program left stuck is widened last of all, as widening puts
-    /// group barriers inside branches and loops; a program ruled to take
-    /// local waves first took them before its first emission where it
-    /// could. A program taken out of widening is never widened here.
-    fn climb_ruled(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
+    /// built; then the exact forms; with `pairs`, the program two console
+    /// lanes a host thread where that lowers exact; a program ruled to be
+    /// widened after them is widened as built; then the approximate local
+    /// forms; and every program left stuck is widened last of all, as
+    /// widening puts group barriers inside branches and loops; a program
+    /// ruled to take local waves first took them before its first emission
+    /// where it could. A program taken out of widening is never widened
+    /// here.
+    fn climb_ruled(
+        &self,
+        prepared: &Prepared,
+        first: &Emitted,
+        pairs: bool,
+    ) -> Option<(Emitted, Rung)> {
         let widest = self.options.host.widest_wave;
         let usable =
             |emitted: Emitted, rung: Rung| emitted.usable(widest).then_some((emitted, rung));
@@ -900,6 +939,9 @@ impl Ladder<'_> {
         let (found, forms) = self.exact_forms(prepared, first);
         if found.is_some() {
             return found;
+        }
+        if pairs && let Some(found) = self.exact_pairs(prepared) {
+            return Some(found);
         }
         if (rule == Some(Ruled::AfterExact) || self.stripped_was_exact(prepared, false))
             && let Some(found) = usable(self.widen(&prepared.program, false, true), Rung::Widened)
@@ -927,10 +969,16 @@ impl Ladder<'_> {
 
     /// The earlier order, `RAVANA_WAVE_WIDE` other than unset or `ruled`: a
     /// program whose console wave is its unit of work is widened as built
-    /// first, unless the switch says `never`; then the exact forms; then
-    /// the scene kernels and, with `scenes`, every program whose widening
-    /// is exact; then the approximate local forms.
-    fn climb_earlier(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
+    /// first, unless the switch says `never`; then the exact forms; with
+    /// `pairs`, the program two console lanes a host thread where that
+    /// lowers exact; then the scene kernels and, with `scenes`, every
+    /// program whose widening is exact; then the approximate local forms.
+    fn climb_earlier(
+        &self,
+        prepared: &Prepared,
+        first: &Emitted,
+        pairs: bool,
+    ) -> Option<(Emitted, Rung)> {
         let widest = self.options.host.widest_wave;
         let usable =
             |emitted: Emitted, rung: Rung| emitted.usable(widest).then_some((emitted, rung));
@@ -942,6 +990,9 @@ impl Ladder<'_> {
         let (found, forms) = self.exact_forms(prepared, first);
         if found.is_some() {
             return found;
+        }
+        if pairs && let Some(found) = self.exact_pairs(prepared) {
+            return Some(found);
         }
         let ladder = self.options.ladder;
         let taken_out = self.taken_out();
@@ -1070,8 +1121,10 @@ impl Ladder<'_> {
     /// refusal of a lane mask read as data, or of a fetch of inactive lanes
     /// where not every lane runs while every stuck program is widened or
     /// the program is ruled to be widened for it, the program widened
-    /// around the blocks that needed every lane where that lowers; else
-    /// `result`.
+    /// around the blocks that needed every lane where that lowers, a
+    /// program lane pairs first take refused for a lane mask read as data
+    /// running two console lanes a host thread instead where that lowers
+    /// exact; else `result`.
     fn mask_widened(
         &self,
         prepared: &Prepared,
@@ -1090,6 +1143,12 @@ impl Ladder<'_> {
         };
         if self.native.stage != Stage::Cs {
             return (result, rung);
+        }
+        if widened_rung == Rung::MaskWidened
+            && self.pairs_first()
+            && let Some((paired, paired_rung)) = self.exact_pairs(prepared)
+        {
+            return (paired.outcome, paired_rung);
         }
         let widened = self.widen(&prepared.program, false, false);
         if widened.outcome.is_ok() {
