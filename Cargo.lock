@@ -417,7 +417,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "ravana"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-audio"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "opus-pure",
  "ravana-core",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-bench"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-core"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "serde",
  "tempfile",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-d3d"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "ravana-core",
  "ravana-sys",
@@ -487,14 +487,14 @@ dependencies = [
 
 [[package]]
 name = "ravana-formats"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "ravana-graphics"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "blake3",
  "memchr",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-input"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "ravana-sys",
  "ravana-title",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-loader"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "blake3",
  "ravana-pe",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-pe"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "object",
  "thiserror",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-platform"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "ravana-audio",
  "ravana-core",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-programs"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "blake3",
  "memchr",
@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-prompts"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "ravana-formats",
  "ravana-input",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-runtime"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "blake3",
  "iced-x86",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-sys"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "tempfile",
  "thiserror",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-title"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "blake3",
  "tempfile",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "ravana-watch"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 dependencies = [
  "ravana-core",
  "ravana-sys",
@@ -1062,7 +1062,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.8.0-beta4"
+version = "0.9.0-beta1"
 
 [[package]]
 name = "zlib-rs"
