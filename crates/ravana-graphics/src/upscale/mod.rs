@@ -11,7 +11,9 @@
 //! from the inputs of those upscalings, [`generation`]; with `sharpening`
 //! above 0, NVIDIA's NIS sharpens the picture each one makes, [`sharpen`].
 //! DLSS is given only finite values: its jitter, motion scale and exposure,
-//! and copies of its colour, depth and motion vectors, [`finite`].
+//! and copies of its colour, depth and motion vectors, [`finite`]. It keeps
+//! its history through a run of the game's resets while each upscaling
+//! follows the one before, [`history`].
 //! With an AMD FSR mode, AMD's FidelityFX libraries `ravana get fsr`
 //! fetched are loaded instead and the same upscale dispatches are recorded
 //! by AMD's FSR upscaler, [`fsr`]. With `frame_generation` set to FSR's,
@@ -35,6 +37,7 @@ pub mod fidelityfx;
 pub mod finite;
 pub mod fsr;
 pub mod fsr_frames;
+pub mod history;
 pub mod hudless;
 pub(crate) mod kept;
 pub mod library;
@@ -348,13 +351,15 @@ pub fn shut_down() {
 /// Tells, over `frames` frames, the upscalings DLSS recorded, those of them
 /// with the scene jittered, with the card over its budget and sharpened by
 /// NIS, those it failed to record and scaled plainly, and those left to the
-/// game's own, with the second's resets, the jitter's least and most, the
-/// dispatches' frame times' least and most and the exposures the game drew
-/// the colour at, least and most; with FSR, the upscalings AMD's recorded, failed, scaled
-/// plainly and left, and the errors AMD's runtime said; with either, the
-/// upscalings whose history the Series X console's field-of-view rule
-/// started again; then the presents of the frame generation that runs;
-/// nothing while neither runs and none were left.
+/// game's own, with the second's resets DLSS took, those its history kept
+/// from it and those it could not tell ([`history`]), the jitter's least
+/// and most, the dispatches' frame times' least and most and the exposures
+/// the game drew the colour at, least and most; with FSR, the upscalings
+/// AMD's recorded, failed, scaled plainly and left, and the errors AMD's
+/// runtime said; with either, the upscalings whose history the Series X
+/// console's field-of-view rule started again; then the presents of the
+/// frame generation that runs; nothing while neither runs and none were
+/// left.
 #[expect(
     clippy::cast_precision_loss,
     reason = "counts of upscalings a few seconds long are exact in a float"
@@ -395,6 +400,8 @@ pub fn line(frames: u64) {
             scaled = format_args!("{:.2}", per(scaled)),
             left_to_the_game = format_args!("{:.2}", per(left)),
             resets = spread.resets,
+            resets_kept = spread.kept,
+            resets_unseen = history::unseen_since(),
             fov_resets,
             jitter = %spread.jitter_words(),
             frame_ms = %spread.frame_ms_words(),

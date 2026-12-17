@@ -8,9 +8,13 @@
 //! zero and those past the largest half held at it, in a target of one
 //! 32-bit float as they are, and in a target of four 8-bit normalized
 //! channels at the step the console's half rounds to, one below the PC's
-//! own rounding of the 32-bit value; and a NaN or an infinity a program
-//! works out lands as 0 in either form where the switches scrub them, as
-//! worked out where they do not.
+//! own rounding of the 32-bit value; a NaN or an infinity a program works
+//! out lands as 0 in either form where the switches scrub them, as worked
+//! out where they do not; and a target of small floats drawn with four
+//! 32-bit values holds them as the console's 16-bit float form leaves
+//! them, the PC's own conversion rounding toward zero and holding a value
+//! past the largest its format holds at that largest, never making it
+//! infinite.
 
 use ravana_d3d::{Gpu, GraphicsProgram, RenderTarget, TexelFormat};
 
@@ -57,6 +61,24 @@ const WORKED: [u32; 3] = [0x7F80_0000, 0xFF80_0000, 0x4000_0000];
 /// 2.0 as a half's bits.
 const TWO_HALF: u16 = 0x4000;
 
+/// Values past what a small float holds, as floats' bits: 70000 and
+/// -70000, past the largest half; 1 and three quarters of a half's step,
+/// which rounding toward zero takes to 1 and rounding to nearest to the
+/// next half; and infinity.
+const PAST: [u32; 4] = [0x4788_B800, 0xC788_B800, 0x3F80_1800, 0x7F80_0000];
+
+/// What a target of four 16-bit floats holds of [`PAST`], as halves' bits:
+/// 65504, -65504, 1 and infinity.
+const HELD_HALVES: [u16; 4] = [LARGEST_HALF, 0xFBFF, 0x3C00, 0x7C00];
+
+/// 70000 in red, green and blue and 1.5 in alpha, as floats' bits.
+const BRIGHT: [u32; 4] = [0x4788_B800, 0x4788_B800, 0x4788_B800, 0x3FC0_0000];
+
+/// What a target of R11G11B10 floats holds of [`BRIGHT`]: 65024, the
+/// largest 11-bit float, in red and green, and 64512, the largest 10-bit
+/// one, in blue.
+const HELD_PACKED: u32 = 0x7BF | (0x7BF << 11) | (0x3DF << 22);
+
 /// The export code of `form`, four dwords: the console's two conversions
 /// toward zero and an export of the halves they pack for 16-bit floats;
 /// for halves of another form, the same export with the conversions left
@@ -84,8 +106,13 @@ fn form_code(form: ColourExport) -> Vec<u32> {
 
 /// The words moving [`VALUES`] into v1 to v4.
 fn moved() -> Vec<u32> {
+    moved_of(VALUES)
+}
+
+/// The words moving `values`, floats' bits, into v1 to v4.
+fn moved_of(values: [u32; 4]) -> Vec<u32> {
     (1..)
-        .zip(VALUES)
+        .zip(values)
         .flat_map(|(register, value)| [vop1("v_mov_b32", register, LITERAL), value])
         .collect()
 }
@@ -347,6 +374,48 @@ fn colours_scrub_worked_out_floats() {
         );
         for texel in halves(&halved) {
             assert_eq!(texel, [0, 0, 0, TWO_HALF]);
+        }
+        ran = true;
+    }
+    assert!(ran);
+}
+
+/// On WARP and the card, in every pixel, a target's own conversion holds a
+/// value past the largest its small float format holds at that largest and
+/// rounds toward zero, as the console's 16-bit float form does, so a
+/// target of small floats needs no form of its own for them: a target of
+/// four 16-bit floats drawn with four 32-bit values holds 70000 and -70000
+/// at 65504 and -65504, 1 and three quarters of a half's step at 1, and an
+/// infinity as it is; a target of R11G11B10 floats drawn with 70000 in red,
+/// green and blue holds 65024 in red and green and 64512 in blue, from four
+/// 32-bit values and from the 16-bit float form's 65504 alike.
+#[test]
+fn small_float_targets_hold_values_past_their_largest() {
+    let mut ran = false;
+    let switches = LowerSwitches {
+        nan_scrub: false,
+        ..LowerSwitches::default()
+    };
+    for mut gpu in [Gpu::warp(), Gpu::new()].into_iter().flatten() {
+        let wide = drawn(
+            &mut gpu,
+            (&moved_of(PAST), ColourExport::Full32, switches),
+            TexelFormat::Rgba16Float,
+        );
+        let texels = halves(&wide);
+        assert_eq!(texels.len(), (WIDTH * HEIGHT) as usize);
+        for texel in texels {
+            assert_eq!(texel, HELD_HALVES);
+        }
+        for form in [ColourExport::Full32, ColourExport::Float16] {
+            let packed = drawn(
+                &mut gpu,
+                (&moved_of(BRIGHT), form, switches),
+                TexelFormat::R11g11b10Float,
+            );
+            for texel in packed.as_chunks::<4>().0 {
+                assert_eq!(u32::from_le_bytes(*texel), HELD_PACKED, "{form:?}");
+            }
         }
         ran = true;
     }
