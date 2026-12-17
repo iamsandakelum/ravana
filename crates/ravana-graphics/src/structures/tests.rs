@@ -3813,18 +3813,31 @@ fn updates_at_their_call_are_cut_apart_by_their_destination() {
 }
 
 /// A bottom level takes the least memory only where bottom levels do, and
-/// a top level never: the host's flags otherwise.
+/// a top level never; a top level is built for the fastest traces, its
+/// fast build left out, where top levels are, and a bottom level never:
+/// the host's flags otherwise.
 #[test]
 fn only_bottom_levels_take_the_least_memory() {
     use crate::rays::{built_flags_for, host_flags};
-    for flags in [0, ALLOW_UPDATE, ALLOW_COMPACTION, 0x4, 0x0C, 0x7F] {
+    for flags in [0, ALLOW_UPDATE, ALLOW_COMPACTION, 0x4, 0x8, 0x0C, 0x7F] {
         assert_eq!(
-            built_flags_for(flags, false, true),
+            built_flags_for(flags, false, true, true),
             host_flags(flags) | 0x10
         );
-        assert_eq!(built_flags_for(flags, true, true), host_flags(flags));
-        assert_eq!(built_flags_for(flags, false, false), host_flags(flags));
+        assert_eq!(built_flags_for(flags, true, true, false), host_flags(flags));
+        assert_eq!(
+            built_flags_for(flags, false, false, true),
+            host_flags(flags)
+        );
+        assert_eq!(
+            built_flags_for(flags, true, false, true),
+            (host_flags(flags) & !0x8) | 0x4
+        );
     }
+    assert_eq!(
+        built_flags_for(ALLOW_UPDATE | 0x8, true, true, true),
+        ALLOW_UPDATE | 0x4
+    );
     assert!(!super::minimized());
 }
 

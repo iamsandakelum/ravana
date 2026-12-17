@@ -25,6 +25,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::Interface;
 
 use crate::host;
+use ravana_core::switches::{Flag, Rule};
 
 /// What a structure's size and place are multiples of, in bytes.
 pub const ALIGNMENT: u64 = 256;
@@ -38,6 +39,13 @@ const FAST_TRACE_AND_BUILD: u32 = 0x0C;
 
 /// The fast build flag.
 const FAST_BUILD: u32 = 0x08;
+
+/// The fast trace flag.
+const FAST_TRACE: u32 = 0x04;
+
+/// `RAVANA_RT_FAST_TRACE`, on unless 0: top levels are built for the
+/// fastest traces.
+static FAST_TRACE_TOPS: Flag = Flag::new("RAVANA_RT_FAST_TRACE", Rule::OnUnlessZero);
 
 /// The least memory flag, which builds a structure smaller at some cost to
 /// its build and its traces.
@@ -110,18 +118,34 @@ pub const fn host_flags(flags: u32) -> u32 {
 
 /// The host's build flags for the console's `flags` of a top level when
 /// `top`, else of a bottom level, as the host builds it: [`host_flags`],
-/// with the least memory for a bottom level where structures take it
-/// (`structures::minimized`). A structure's size told the title is asked
-/// with these, so the title's own memory for structures holds it as built.
+/// a top level built for the fastest traces in place of a fast build
+/// (`RAVANA_RT_FAST_TRACE`), as every ray of every traced pass walks it
+/// and its build is a small part of the frame, and a bottom level with
+/// the least memory where structures take it (`structures::minimized`). A
+/// structure's size told the title is asked with these, so the title's own
+/// memory for structures holds it as built.
 pub(crate) fn built_flags(flags: u32, top: bool) -> u32 {
-    built_flags_for(flags, top, crate::structures::minimized())
+    built_flags_for(
+        flags,
+        top,
+        crate::structures::minimized(),
+        FAST_TRACE_TOPS.on(),
+    )
 }
 
 /// [`built_flags`] with `minimized` saying whether bottom levels take the
-/// least memory.
-pub(crate) const fn built_flags_for(flags: u32, top: bool, minimized: bool) -> u32 {
+/// least memory and `fast_tops` whether top levels are built for the
+/// fastest traces.
+pub(crate) const fn built_flags_for(
+    flags: u32,
+    top: bool,
+    minimized: bool,
+    fast_tops: bool,
+) -> u32 {
     let flags = host_flags(flags);
-    if minimized && !top {
+    if top && fast_tops {
+        (flags & !FAST_BUILD) | FAST_TRACE
+    } else if minimized && !top {
         flags | MINIMIZE_MEMORY
     } else {
         flags
