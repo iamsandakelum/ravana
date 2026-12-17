@@ -2599,6 +2599,7 @@ unsafe fn run(
     let fitted = super::canvas::fit_stage(pc, recorded, made.composite)
         || super::canvas::fit_movie(pc, recorded, made.movie);
     let recorded_call = record(pc, state, recorded.topology, &made);
+    super::gathers::at(host, pc, call, &made);
     super::canvas::after(pc, recorded, fitted);
     timed.part(Part::Recorded);
     snap(host, pc, &watched, "after");
@@ -2628,9 +2629,10 @@ type Watched = (Option<Watch>, Vec<Arc<PcTexture>>);
 /// Binds `made` for `call` on `pc` as [`bind_call`] does, noting the
 /// copies it names when the call of the title's `pipeline` is watched:
 /// the watch with them; none when the call cannot be bound. A bound call
-/// gets the full barrier `RAVANA_BARRIER_EVERY` puts before it, if any,
-/// and a dispatch of the exposure histogram's sums the barrier the title
-/// leaves out before it, [`super::exposure`].
+/// gets the full barrier `RAVANA_BARRIER_EVERY` puts before it, if any, a
+/// light gather's on an AMD card the full barrier [`super::gathers`] puts
+/// before it, and a dispatch of the exposure histogram's sums the barrier
+/// the title leaves out before it, [`super::exposure`].
 fn bind_watched(
     host: &Host,
     pc: &mut HostList,
@@ -2644,6 +2646,7 @@ fn bind_watched(
     let named = watched_copies(pc, watch.as_ref(), call == Call::Dispatch);
     if bound {
         super::barrier_every::before(host, pc, call, made);
+        super::gathers::at(host, pc, call, made);
         super::exposure::before(host, pc, call, made);
     }
     bound.then_some((watch, named))
@@ -3447,8 +3450,9 @@ unsafe fn run_indirect(
 /// `arguments`, with no count and not folded, by the title's `pipeline`,
 /// may run together with others, `RAVANA_CLAMP_RUNS`: its record is
 /// clamped by the list's pass of many, not run as made, no capture
-/// watches its pipeline, and `RAVANA_BARRIER_EVERY` puts no barrier before
-/// it.
+/// watches its pipeline, `RAVANA_BARRIER_EVERY` puts no barrier before it,
+/// and it is no light gather an AMD card may put barriers around
+/// ([`super::gathers::may_stand`]).
 fn runs_take(pipeline: &Pipeline, kind: u32, arguments: u64) -> bool {
     super::runs::on()
         && super::batch::TOGETHER.on()
@@ -3456,6 +3460,13 @@ fn runs_take(pipeline: &Pipeline, kind: u32, arguments: u64) -> bool {
         && crate::output::capture::at::watched(pipeline).is_none()
         && !super::barrier_every::stands_before(
             call_of(kind),
+            pipeline
+                .record()
+                .stages()
+                .iter()
+                .map(|shader| shader.short.as_str()),
+        )
+        && !super::gathers::may_stand(
             pipeline
                 .record()
                 .stages()
@@ -3765,11 +3776,12 @@ fn execution_signature<'a>(
     (made, place)
 }
 
-/// After an indirect execution of records of `kind` by `made` on `pc`:
-/// the open pass of clamps closed as what ran may write what later
-/// executions read, the pipeline kept until the list has run, the
-/// execution counted, and after a dispatch the fill light's pass, from the
-/// list's draw `state` and title `heaps`.
+/// After an indirect execution of records of `kind` by `made` on `pc`: a
+/// light gather's full barrier on an AMD card ([`super::gathers`]), the
+/// open pass of clamps closed as what ran may write what later executions
+/// read, the pipeline kept until the list has run, the execution counted,
+/// and after a dispatch the fill light's pass, from the list's draw
+/// `state` and title `heaps`.
 fn after_indirect(
     host: &Host,
     pc: &mut HostList,
@@ -3777,6 +3789,7 @@ fn after_indirect(
     made: &Arc<HostPipeline>,
     kind: u32,
 ) {
+    super::gathers::at(host, pc, call_of(kind), made);
     if kind == DISPATCH {
         pc.indirect.dispatched();
     } else if stores(made) {
