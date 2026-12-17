@@ -43,9 +43,10 @@ const FAST_BUILD: u32 = 0x08;
 /// The fast trace flag.
 const FAST_TRACE: u32 = 0x04;
 
-/// `RAVANA_RT_FAST_TRACE`, on unless 0: top levels are built for the
-/// fastest traces.
-static FAST_TRACE_TOPS: Flag = Flag::new("RAVANA_RT_FAST_TRACE", Rule::OnUnlessZero);
+/// `RAVANA_RT_FAST_TRACE`, off unless 1: top levels are built for the
+/// fastest traces. The game builds its top levels every frame, and on an
+/// RTX 5070 Laptop the slower build cost more than the traces saved.
+static FAST_TRACE_TOPS: Flag = Flag::new("RAVANA_RT_FAST_TRACE", Rule::OnlyIfOne);
 
 /// The least memory flag, which builds a structure smaller at some cost to
 /// its build and its traces.
