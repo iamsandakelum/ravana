@@ -14,8 +14,9 @@
 //! by the next dispatch on its list, an update in place at its
 //! destination, runs cut by an update's destination, the least memory for
 //! bottom levels on a small card, and the bottom levels put on lists not
-//! sent counted; each card test ends with the debug layer, when it is on,
-//! having said nothing.
+//! sent counted; an AMD card's dispatches over top levels not built yet
+//! in the title's structure memory dropped; each card test ends with the
+//! debug layer, when it is on, having said nothing.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -2046,6 +2047,94 @@ fn top_levels_bind_on_the_card() {
         [why(super::top::UNNAMED), why(bottom_why)],
         [whys_before[0] + 1, whys_before[1] + 1]
     );
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// A dispatch over a place where no top level is built is dropped only
+/// with an AMD card's rule, and only where the place, not 0, lies in the
+/// title's structure memory; a view naming no address, address 0 or a
+/// place outside that memory binds the empty top level.
+#[test]
+fn only_an_amd_card_drops_dispatches_over_tops_not_built() {
+    let inside = |at: u64| (0x1000..0x2000).contains(&at);
+    assert!(super::top::drops_unbuilt(true, Some(0x1800), inside));
+    assert!(!super::top::drops_unbuilt(false, Some(0x1800), inside));
+    assert!(!super::top::drops_unbuilt(true, Some(0x2800), inside));
+    assert!(!super::top::drops_unbuilt(true, Some(0), |_| true));
+    assert!(!super::top::drops_unbuilt(true, None, |_| true));
+}
+
+/// On the card, with an AMD card's rule, a structure view naming a place
+/// in a block of the title's structure memory where no top level is built
+/// drops its dispatch, counted, while one naming a top level built binds
+/// it and one naming no address or a place outside every block binds the
+/// empty top level; without the rule the place not built binds the empty
+/// top level too.
+#[test]
+fn tops_not_built_drop_with_an_amd_cards_rule_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, top) = (0x7E00_0140_0000_u64, 0x7E00_0150_0000);
+    let mut list = HostList::fresh(host).unwrap();
+    let jobs = [
+        job(
+            top,
+            0,
+            0,
+            Inputs::Top(Instances {
+                at: 0,
+                count: 1,
+                read: vec![instance(bottom)],
+            }),
+        ),
+        job(
+            bottom,
+            0,
+            0,
+            Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+        ),
+    ];
+    recorded(host, &mut list, &jobs, false);
+    let (top_gpu, is_top) = at(top).unwrap();
+    assert!(is_top);
+    let block = 0x7E00_0160_0000_u64;
+    let unbuilt = block + 0x4000;
+    block_made(block, 0x8000);
+    let mut binding = HostList::fresh(host).unwrap();
+    let dropped = super::top::unbuilt_drops();
+    assert_eq!(
+        super::top::bound_as(host, &mut binding, Some(unbuilt), true),
+        None
+    );
+    assert_eq!(super::top::unbuilt_drops(), dropped + 1);
+    assert_eq!(
+        super::top::bound_as(host, &mut binding, Some(top), true),
+        Some(top_gpu)
+    );
+    let empty = super::top::bound_as(host, &mut binding, Some(0x7D00_0000), true).unwrap();
+    assert!(empty != 0 && empty != top_gpu);
+    assert_eq!(
+        super::top::bound_as(host, &mut binding, None, true),
+        Some(empty)
+    );
+    assert_eq!(
+        super::top::bound_as(host, &mut binding, Some(unbuilt), false),
+        Some(empty)
+    );
+    assert_eq!(super::top::unbuilt_drops(), dropped + 1);
+    BLOCKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&block);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 

@@ -648,7 +648,9 @@ fn bind_own(
 /// translation names, the descriptor at its dword of the table its root
 /// parameter holds, read through `host`, or the empty one where none was.
 /// False, said once, where host structures are not on, as the program's
-/// queries would trace whatever the parameter held.
+/// queries would trace whatever the parameter held, and on an AMD card
+/// where the top level it names is not built yet
+/// (`crate::structures::bound`).
 fn bind_structure(
     stage: &StageBinding,
     view: &RootView,
@@ -657,7 +659,7 @@ fn bind_structure(
 ) -> bool {
     let Some(gpu) = heaps.structure(structure_address(stage, view.slot, inputs, host)) else {
         if !UNSTRUCTURED_SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(target: "d3d12", "a call of a program whose ray queries trace host structures, with none on, is dropped");
+            tracing::warn!(target: "d3d12", "a call of a program whose ray queries trace host structures is dropped: none are on, or on an AMD card the top level it names is not built yet");
         }
         return false;
     };
