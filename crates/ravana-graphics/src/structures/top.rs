@@ -14,11 +14,17 @@
 //! address waits on a list not sent yet are counted, and of those the
 //! binds of another range than that one lies in. Binds of the empty top
 //! level are counted by why the view's address held no top level, the
-//! first of each why said with its address.
+//! first of each why said with its address. On an AMD card, unless
+//! `RAVANA_AMD_UNBUILT_TOPS=0`, a view naming a place in the title's
+//! structure memory where no top level is built yet drops its dispatch
+//! instead, until one is: AMD's driver can hang tracing the empty top level
+//! in its place, which loses the card.
 
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
+
+use ravana_core::switches::{Flag, Rule};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
@@ -37,6 +43,14 @@ use crate::list::host::HostList;
 
 /// The empty top level, once built: its range; none where it could not be.
 static EMPTY: OnceLock<Option<Arc<Range>>> = OnceLock::new();
+
+/// Whether an AMD card drops a lifted program's dispatch over a top level
+/// not built yet in the title's structure memory, rather than binding the
+/// empty top level: `RAVANA_AMD_UNBUILT_TOPS`, on unless 0.
+static AMD_UNBUILT: Flag = Flag::new("RAVANA_AMD_UNBUILT_TOPS", Rule::OnUnlessZero);
+
+/// Dispatches dropped since the start over a top level not built yet.
+static UNBUILT_DROPS: AtomicU64 = AtomicU64::new(0);
 
 /// Binds of a host top level, of the empty one, of either made from the
 /// book while a top level put at their address waits on a list not sent
@@ -81,7 +95,8 @@ pub(super) const NAMELESS: usize = 3;
 /// names, for a dispatch recorded on `list` of `host`: the host top level
 /// `list` finds built at title address `address`, which it keeps alive
 /// with what it names, else the empty top level; none where host
-/// structures are not on or the empty top level cannot be had.
+/// structures are not on or the empty top level cannot be had, and on an
+/// AMD card where the top level is not built yet ([`drops_unbuilt`]).
 pub fn bound(host: &Host, list: &mut HostList, address: Option<u64>) -> Option<u64> {
     if !on() {
         return None;
@@ -89,10 +104,24 @@ pub fn bound(host: &Host, list: &mut HostList, address: Option<u64>) -> Option<u
     bound_on(host, list, address)
 }
 
-/// [`bound`] once host structures are known to be on: the range `list`
-/// keeps, which holds the bottom levels the top level the card finds built
-/// there last names, the bind counted as [`behind`] says.
+/// [`bound`] once host structures are known to be on, a dispatch over a
+/// top level not built yet dropped on an AMD card unless
+/// `RAVANA_AMD_UNBUILT_TOPS=0`.
 pub(super) fn bound_on(host: &Host, list: &mut HostList, address: Option<u64>) -> Option<u64> {
+    bound_as(host, list, address, host.amd() && AMD_UNBUILT.on())
+}
+
+/// [`bound_on`] where `drops` says whether a dispatch over a top level not
+/// built yet in the title's structure memory is dropped: the range `list`
+/// keeps, which holds the bottom levels the top level the card finds built
+/// there last names, the bind counted as [`behind`] says; none for such a
+/// dispatch, counted, the first said.
+pub(super) fn bound_as(
+    host: &Host,
+    list: &mut HostList,
+    address: Option<u64>,
+    drops: bool,
+) -> Option<u64> {
     let built = address
         .and_then(|address| book::get(list, address))
         .filter(|structure| structure.top);
@@ -102,6 +131,10 @@ pub(super) fn bound_on(host: &Host, list: &mut HostList, address: Option<u64>) -
         BINDS[BUILT].fetch_add(1, Ordering::Relaxed);
         gpu
     } else {
+        if drops_unbuilt(drops, address, in_blocks) {
+            unbuilt_dropped(address);
+            return None;
+        }
         let empty = EMPTY.get_or_init(|| made_empty(host)).as_ref()?;
         BINDS[EMPTY_BINDS].fetch_add(1, Ordering::Relaxed);
         empty_bind(list, address);
@@ -111,6 +144,44 @@ pub(super) fn bound_on(host: &Host, list: &mut HostList, address: Option<u64>) -
         behind(list, address, gpu);
     }
     Some(gpu)
+}
+
+/// Whether a dispatch whose structure view names `address`, where no top
+/// level is built, is dropped rather than bound to the empty top level:
+/// where `drops`, an AMD card's rule, holds and `address`, not 0, lies in
+/// the title's structure memory as `inside` says, a place the title made
+/// room for and has not built a top level in yet. A view naming no address
+/// or one outside that memory binds the empty top level.
+pub(super) fn drops_unbuilt(
+    drops: bool,
+    address: Option<u64>,
+    inside: impl FnOnce(u64) -> bool,
+) -> bool {
+    drops && address.is_some_and(|at| at != 0 && inside(at))
+}
+
+/// Whether `at` lies in a block of structure memory the title was given.
+fn in_blocks(at: u64) -> bool {
+    super::BLOCKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(&start, &size)| at < start.saturating_add(size))
+}
+
+/// Counts a dispatch dropped over the top level not built yet at
+/// `address`, the first said with its address.
+fn unbuilt_dropped(address: Option<u64>) {
+    if UNBUILT_DROPS.fetch_add(1, Ordering::Relaxed) == 0 {
+        let at = address.unwrap_or(0);
+        tracing::info!(target: "d3d12", address = format_args!("{at:#x}"), "on an AMD card a lifted program's dispatch over a top level the title has not built yet is dropped until it is built, not traced against the empty top level (RAVANA_AMD_UNBUILT_TOPS)");
+    }
+}
+
+/// Dispatches dropped since the start over a top level not built yet.
+pub(super) fn unbuilt_drops() -> u64 {
+    UNBUILT_DROPS.load(Ordering::Relaxed)
 }
 
 /// Counts a bind of the empty top level for the view's title address
@@ -152,12 +223,14 @@ const EMPTY_NAMES: [&str; 13] = [
 ];
 
 /// Tells, once any bind found no top level, the binds of the empty top
-/// level since the start by why, with the last address of each.
+/// level since the start by why, with the last address of each, and the
+/// dispatches an AMD card dropped over a top level not built yet.
 pub(super) fn speak_empty() {
     let counts = EMPTY_WHYS
         .each_ref()
         .map(|count| count.load(Ordering::Relaxed));
-    if counts.iter().all(|&count| count == 0) {
+    let dropped = unbuilt_drops();
+    if counts.iter().all(|&count| count == 0) && dropped == 0 {
         return;
     }
     let last = EMPTY_LAST
@@ -169,7 +242,7 @@ pub(super) fn speak_empty() {
             let _ = write!(told, " {name}={count} last_{name}={at:#x}");
         }
     }
-    tracing::info!(target: "d3d12", whys = format_args!("{}", told.trim_start()), "binds of the empty top level since the start by why: no address, taken out by the list's own work, a top level there waiting on a list not sent, else as instances naming none are sorted");
+    tracing::info!(target: "d3d12", whys = format_args!("{}", told.trim_start()), dropped_unbuilt = dropped, "binds of the empty top level since the start by why: no address, taken out by the list's own work, a top level there waiting on a list not sent, else as instances naming none are sorted; and the dispatches an AMD card dropped over a top level not built yet (RAVANA_AMD_UNBUILT_TOPS)");
 }
 
 /// Counts a bind of the top level at card address `gpu` for title address

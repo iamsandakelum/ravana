@@ -21,8 +21,10 @@
 //! PC list was given last of the bind state, so a bind sends only what
 //! changed, the staged slots a list readied, so it readies each once, the
 //! barrier the title leaves out before its exposure
-//! histogram's sums, and, for diagnosis, a full barrier before the title's
-//! calls and a count of the null views programs read.
+//! histogram's sums, the full barriers an AMD card puts around the light
+//! gathers that trace the host's structures, and, for diagnosis, a full
+//! barrier before the title's calls and a count of the null views programs
+//! read.
 
 pub mod away;
 pub mod backlog;
@@ -42,6 +44,7 @@ pub mod exposure;
 pub mod fill_light;
 pub mod fold;
 pub mod footprints;
+pub mod gathers;
 pub mod heap_pass;
 pub mod indirect;
 pub mod kept_tables;

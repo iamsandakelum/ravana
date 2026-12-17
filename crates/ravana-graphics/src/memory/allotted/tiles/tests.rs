@@ -5,9 +5,10 @@
 //! memory once no allotment has reached them for the idle time, or given
 //! back at once when never mapped; and the heaps made for an allotment
 //! wider than a heap kept for it until, with the pool's free tiles, they
-//! hold every tile it wants, so the rounds of its making end.
+//! hold every tile it wants, so the rounds of its making end; and an AMD
+//! card's large buffers made whole while its switch is on.
 
-use super::{HEAP_BYTES, HEAP_TILES, Pool, TILE, Tiles, reach};
+use super::{HEAP_BYTES, HEAP_TILES, Pool, TILE, Tiles, made_whole, reach};
 
 /// A range reaches the tiles of its first and its last byte, one byte at
 /// least.
@@ -165,4 +166,15 @@ fn heaps_made_for_a_wide_allotment_stay_until_it_holds() {
         Ok(())
     );
     assert_eq!((made.len(), pool.free()), (0, HEAP_TILES - 6));
+}
+
+/// An AMD card makes its large buffers of allotments whole while
+/// `RAVANA_AMD_WHOLE_ALLOTMENTS` is on, and reserves them with it at 0, as
+/// every other card does whatever it says.
+#[test]
+fn an_amd_card_makes_its_large_buffers_whole() {
+    assert!(made_whole(true, true));
+    assert!(!made_whole(true, false));
+    assert!(!made_whole(false, true));
+    assert!(!made_whole(false, false));
 }

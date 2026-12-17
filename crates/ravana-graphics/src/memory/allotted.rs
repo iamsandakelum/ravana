@@ -41,7 +41,8 @@
 //! pass never waits for those bytes nor for the allotments' lock, holding
 //! the lock through its send as a submission's does, so what either sends
 //! later goes behind it (`RAVANA_ALLOTMENTS_EARLY`, on unless 0). With
-//! `RAVANA_ALLOTTED_TILES` (on unless 0, from tiled resources tier 2) a
+//! `RAVANA_ALLOTTED_TILES` (on unless 0, from tiled resources tier 2, and
+//! on an AMD card only with `RAVANA_AMD_WHOLE_ALLOTMENTS=0`) a
 //! large buffer on the card is reserved, its tiles given memory only where
 //! allotments lie: the tiles an allotment reaches take memory as it is
 //! made, mapped on the copy queue ahead of its bytes, and a tile
