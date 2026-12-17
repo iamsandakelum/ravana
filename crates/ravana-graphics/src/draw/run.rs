@@ -2387,6 +2387,7 @@ fn speak_parts(frames: u64, _long: bool) {
 /// The parts of running calls since the last ask, with
 /// `RAVANA_THIN_COSTS=1`, each kind's calls and the microseconds of each
 /// part a call, then binding's parts and the binder's a call of all kinds,
+/// and the tables read through lists a call by how their lists were had,
 /// each counted from zero again: for the benches.
 #[cfg(test)]
 #[expect(
@@ -2428,8 +2429,14 @@ pub(crate) fn told_run_parts() -> String {
     let binding = per(&BIND_PART_NAMES, &take_laps(&BIND_SPENT));
     let binder = per(&binder::PART_NAMES, &binder::take_parts());
     let fresh = per(&FRESH_PART_NAMES, &take_fresh_parts());
+    let tables = LIST_COUNT_NAMES
+        .iter()
+        .zip(take_laps(&LIST_COUNTS))
+        .map(|(name, count)| format!("{name} {:.2}", count as f64 / all.max(1) as f64))
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
-        "{}; binding {binding}; binder {binder}; lists {fresh}",
+        "{}; binding {binding}; binder {binder}; lists {fresh}; tables a call {tables}",
         kinds.join("; ")
     )
 }

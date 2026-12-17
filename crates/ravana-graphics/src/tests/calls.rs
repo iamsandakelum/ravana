@@ -44,7 +44,14 @@
 //! view of the next 256 bytes of a 64 MiB ring, which comes round after 32
 //! frames, and each frame ends as a present ends one, the views no list
 //! asked for in eight frames then ended: about 70,000 stand, as in the busy
-//! streets. With `RAVANA_BENCH_FED=1` the game-shaped scene's buffers lie
+//! streets. Unless `RAVANA_BENCH_STREETS` is 0, the whole frames' tables
+//! are shaped as the busy streets' are: the game's heap of 1,245,184 slots,
+//! of which the card mirrors 737,855; each draw fills its first and third
+//! tables anew in a ring over most of the mirrored slots, each with a view
+//! of the draw's own memory, 16,000 tables and views a frame, so the staged
+//! region runs full and refuses views as in play; and the materials' second
+//! tables lie for good spread over the heap past the ring, most past the
+//! mirrored slots. With `RAVANA_BENCH_FED=1` the game-shaped scene's buffers lie
 //! in the title's graphics heap fed on the card, as most of the game's
 //! buffers do, so the copy every find of them gives is the heap's one; with
 //! `RAVANA_BENCH_SAMPLES=1` the whole-frames bench samples the list
@@ -112,6 +119,36 @@ const GAME_MATERIALS: u32 = 2_048;
 /// fed on the card: `RAVANA_BENCH_FED=1`.
 static BENCH_FED: ravana_core::switches::Flag =
     ravana_core::switches::Flag::new("RAVANA_BENCH_FED", ravana_core::switches::Rule::OnlyIfOne);
+
+/// Whether the whole frames' tables are shaped as the busy streets' are:
+/// `RAVANA_BENCH_STREETS`, on unless 0 ([`Shape::Streets`]).
+static BENCH_STREETS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_BENCH_STREETS",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// The slots of the title's view heap in the busy streets: the game's, of
+/// which a card capped at a million views mirrors 737,855.
+const STREETS_SLOTS: u32 = 1_245_184;
+
+/// The slots of the ring the busy streets' draws fill two tables each into,
+/// from the heap's first: most of the slots the card mirrors, coming round
+/// after about seven frames, as the game writes some 185,000 records a
+/// frame into its heap.
+const STREETS_RING: u32 = 655_360;
+
+/// The slots between two materials' records laid for good in the busy
+/// streets, which spreads them over the heap past the ring, most past the
+/// mirrored slots.
+const STREETS_APART: u32 = 288;
+
+/// The records of a draw's first table in the busy streets, filled anew
+/// from its material's first eight.
+const STREETS_FIRST: u32 = 8;
+
+/// The entry of a draw's first table in the busy streets that views the
+/// draw's own memory: the first of its two buffers.
+const STREETS_ENTRY: u32 = 4;
 
 /// The buffers they read.
 const GAME_BUFFERS: u32 = 1_024;
@@ -312,6 +349,12 @@ enum Shape {
     /// [`GAME_MATERIALS`] materials picked evenly, [`GAME_FRAMES`] frames,
     /// the entry [`FRESH_ENTRY`] of each call made anew.
     Game,
+    /// The game's shape, its whole frames' tables as the busy streets'
+    /// are: the game's heap of [`STREETS_SLOTS`], two tables of each draw
+    /// filled anew in a ring over most of the mirrored slots, each with a
+    /// view of the draw's own memory, and the materials' records laid for
+    /// good [`STREETS_APART`] slots apart past it.
+    Streets,
 }
 
 /// What each thread's dispatches run with: the title pipeline, the
@@ -368,6 +411,17 @@ fn game_materials(part: usize) -> Vec<u32> {
 /// tables are filled into.
 const PERSISTENT: u32 = RING;
 
+/// The first title slot of the records of `material`'s first two tables
+/// laid for good: one material's after another past the ring in the game's
+/// shape, [`STREETS_APART`] slots apart past the busy streets' ring.
+const fn persistent_slot(material: u32, streets: bool) -> u32 {
+    if streets {
+        STREETS_RING + material * STREETS_APART
+    } else {
+        PERSISTENT + material * 16
+    }
+}
+
 /// The handles of the three tables call `numbered` of `material` reads, of
 /// part `part` of `parts` of the ring's slots `span`: in the binds bench's
 /// shape all three filled anew in the ring; in the game's, the first two
@@ -381,25 +435,25 @@ fn game_tables(
     material: u32,
 ) -> [u64; 3] {
     let mut tables = fill(calls.scene, (part, parts, span), numbered, material);
-    if calls.shape == Shape::Game {
+    if calls.shape != Shape::Bench {
         made_anew(calls.scene, tables, numbered * 7 + part * 131);
         let ring = heap_at(calls.scene.ring);
+        let laid = persistent_slot(material, calls.shape == Shape::Streets);
         for (table, offset) in [(0, 0), (1, 8)] {
-            let slot = PERSISTENT + material * 16 + offset;
-            tables[table] = ring.handle(slot).map_or(0, |handle| handle as u64);
+            tables[table] = ring.handle(laid + offset).map_or(0, |handle| handle as u64);
         }
     }
     tables
 }
 
 /// Copies every material's first two tables, sixteen records, from the
-/// records of `scene` into the ring from [`PERSISTENT`] on, where the
-/// game-shaped calls read them for good.
-fn lay_persistent(scene: &Scene) {
+/// records of `scene` into its ring where [`persistent_slot`] lays them,
+/// as `streets` says, where the game-shaped calls read them for good.
+fn lay_persistent(scene: &Scene, streets: bool) {
     let records = heap_at(scene.records);
     let ring = heap_at(scene.ring);
     for material in 0..GAME_MATERIALS {
-        let destination = ring.handle(PERSISTENT + material * 16).unwrap_or(0);
+        let destination = ring.handle(persistent_slot(material, streets)).unwrap_or(0);
         let source = records.handle(material * RECORDS).unwrap_or(0);
         unsafe { simple(std::ptr::null_mut(), 16, destination, source, 0) };
     }
@@ -486,27 +540,45 @@ fn bind_calls(
     way: Way,
     (index, material, tables): (u32, u32, [u64; 3]),
 ) {
+    bind_constants(list, way, (index, material));
+    for (slot, handle) in (2..).zip(tables) {
+        bind_table(list, way, (slot, handle));
+    }
+    bind_views(list, calls, way, material);
+}
+
+/// The call binding the constants of a call of `material` on `list`,
+/// holding `index`: the graphics form for a draw, else the compute form.
+fn bind_constants(list: *mut c_void, way: Way, (index, material): (u32, u32)) {
     let constants = [index, index ^ 0x55, material, 0];
+    if way.draws() {
+        unsafe { crate::list::state::set_graphics_constants(list, 0, 4, constants.as_ptr(), 0) };
+    } else {
+        unsafe { crate::list::state::set_compute_constants(list, 0, 4, constants.as_ptr(), 0) };
+    }
+}
+
+/// The call binding the table at `handle` to root slot `slot` on `list`:
+/// the graphics form for a draw, else the compute form.
+fn bind_table(list: *mut c_void, way: Way, (slot, handle): (u32, u64)) {
+    if way.draws() {
+        unsafe { crate::list::state::set_graphics_table(list, slot, handle) };
+    } else {
+        unsafe { crate::list::state::set_compute_table(list, slot, handle) };
+    }
+}
+
+/// The calls binding the root views of a call of `material` on `list`: two
+/// of its buffers and the buffer it writes, the graphics forms for a draw,
+/// else the compute forms.
+fn bind_views(list: *mut c_void, calls: Calls<'_>, way: Way, material: u32) {
     let buffers = &calls.scene.buffers;
     let buffer = |index: u32| buffers[usize::try_from(index).unwrap_or(0) % buffers.len()];
     let written =
         calls.scene.written[usize::try_from(material).unwrap_or(0) % calls.scene.written.len()];
     let views = [buffer(material) + 512, buffer(material + 1), written];
-    let draws = way.draws();
-    if draws {
-        unsafe { crate::list::state::set_graphics_constants(list, 0, 4, constants.as_ptr(), 0) };
-    } else {
-        unsafe { crate::list::state::set_compute_constants(list, 0, 4, constants.as_ptr(), 0) };
-    }
-    for (slot, handle) in (2..).zip(tables) {
-        if draws {
-            unsafe { crate::list::state::set_graphics_table(list, slot, handle) };
-        } else {
-            unsafe { crate::list::state::set_compute_table(list, slot, handle) };
-        }
-    }
     for (slot, address) in (5..).zip(views) {
-        if draws {
+        if way.draws() {
             unsafe { crate::list::state::set_graphics_view(list, slot, address) };
         } else {
             unsafe { crate::list::state::set_compute_view(list, slot, address) };
@@ -550,7 +622,7 @@ fn run_part(
     let whole = Instant::now();
     let (mut picked, count) = match calls.shape {
         Shape::Bench => (materials(), FRAMES),
-        Shape::Game => (game_materials(part), GAME_FRAMES),
+        Shape::Game | Shape::Streets => (game_materials(part), GAME_FRAMES),
     };
     let turn = part * 97 % picked.len();
     picked.rotate_left(turn);
@@ -600,7 +672,7 @@ fn run_part(
 fn write_part(calls: Calls<'_>, way: Way, (part, parts, span): (usize, usize, Span)) {
     let (mut picked, count) = match calls.shape {
         Shape::Bench => (materials(), FRAMES),
-        Shape::Game => (game_materials(part), GAME_FRAMES),
+        Shape::Game | Shape::Streets => (game_materials(part), GAME_FRAMES),
     };
     let turn = part * 97 % picked.len();
     picked.rotate_left(turn);
@@ -673,7 +745,7 @@ fn bench_written(calls: Calls<'_>, (way, ways): (Way, Ways)) {
     crate::list::thin::on_every_thread(|| Ways::NONE.take());
     let count = match calls.shape {
         Shape::Bench => FRAMES,
-        Shape::Game => GAME_FRAMES,
+        Shape::Game | Shape::Streets => GAME_FRAMES,
     };
     let dispatches = u32::try_from(DISPATCHES * THREADS * count).unwrap_or(u32::MAX);
     #[expect(
@@ -792,29 +864,18 @@ fn press(stop: &AtomicBool) {
 /// runtime gives a fill's layout: their slot count at byte 8.
 static FRESH_LAYOUT: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
 
-/// Views per-draw memory for draw `drawn` of the run as the game views a
+/// The layout of the first table each draw fills anew in the busy streets,
+/// [`STREETS_FIRST`] slots.
+static FIRST_LAYOUT: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0];
+
+/// Views per-draw memory for view `drawn` of the run as the game views a
 /// draw's own memory, the next [`PER_DRAW_BYTES`] of the ring of per-draw
-/// memory from `ring`: a placed raw view of 16 words written into slot
-/// `slot` of the writer's heap `staging`, which no list reads, then copied
-/// into entry [`FRESH_ENTRY`] of the tables `tables` filled in `scene`'s
-/// ring, as the game's runtime fills a table with the views made for it.
-fn placed_anew(
-    (scene, ring_start): (&Scene, u64),
-    (staging, slot): (usize, u32),
-    tables: [u64; 3],
-    drawn: usize,
-) {
-    let ring = heap_at(scene.ring);
-    let Some(first) = usize::try_from(tables[2])
-        .ok()
-        .and_then(|handle| ring.slot(handle))
-    else {
-        return;
-    };
-    let (Some(destination), Some(handle)) = (
-        ring.handle(first + FRESH_ENTRY - FRESH_FROM),
-        heap_at(staging).handle(slot),
-    ) else {
+/// memory from `ring_start`: a placed raw view of 16 words written into
+/// slot `slot` of the writer's heap `staging`, which no list reads, then
+/// copied to `destination`, an entry of a table filled in the ring, as the
+/// game's runtime fills a table with the views made for it.
+fn placed_anew(ring_start: u64, (staging, slot): (usize, u32), destination: usize, drawn: usize) {
+    let Some(handle) = heap_at(staging).handle(slot) else {
         return;
     };
     let offset = u64::try_from(drawn).unwrap_or(0) * PER_DRAW_BYTES % PER_DRAW_RING;
@@ -834,42 +895,117 @@ fn placed_anew(
             handle,
         );
     }
-    unsafe { simple(std::ptr::null_mut(), 1, destination, handle, 0) };
+    if destination != 0 {
+        unsafe { simple(std::ptr::null_mut(), 1, destination, handle, 0) };
+    }
+}
+
+/// The number among the whole frames' draws of draw `numbered` of writer
+/// `part` of `parts`, counted over every writer's.
+const fn drawn_of(numbered: usize, (part, parts): (usize, usize)) -> usize {
+    (numbered / FRAME_DRAWS * parts + part) * FRAME_DRAWS + numbered % FRAME_DRAWS
+}
+
+/// Fills a table anew for a draw as the game's runtime does: `count`
+/// records of material `material` from its record `from` copied into the
+/// ring's slot `slot`, its entry `entry` then a view of the draw's own
+/// memory made in slot `staged` of the writer's heap ([`placed_anew`]),
+/// view `drawn` of the run, and the fill noted with `layout` before the
+/// bind takes it: the table's handle.
+fn fill_anew(
+    (calls, writer): (Calls<'_>, &Writer),
+    (slot, material): (u32, u32),
+    (from, count, entry): (u32, u32, u32),
+    (staged, drawn, layout): (u32, usize, &'static [u8; 16]),
+) -> u64 {
+    let records = heap_at(calls.scene.records);
+    let ring = heap_at(calls.scene.ring);
+    let destination = ring.handle(slot).unwrap_or(0);
+    let source = records.handle(material * RECORDS + from).unwrap_or(0);
+    unsafe { simple(std::ptr::null_mut(), count, destination, source, 0) };
+    let viewed = ring.handle(slot + entry).unwrap_or(0);
+    placed_anew(writer.per_draw, (writer.staging, staged), viewed, drawn);
+    crate::descriptor::fills::filled(
+        destination as u64,
+        layout.as_ptr().expose_provenance() as u64,
+    );
+    destination as u64
 }
 
 /// The handles of the three tables call `numbered` of `material` reads in
 /// a whole frame, written down by writer `part` of `parts` over the ring's
 /// slots `span`: the first two where the material's lie for good, the
 /// third filled anew with its entry [`FRESH_ENTRY`] a view of per-draw
-/// memory made anew in the writer's heap `staging` ([`placed_anew`]), the
-/// fill noted as the game's runtime notes it before the bind. Only the
-/// third is filled, so a whole frame's fills fit the writer's part of the
-/// ring before it wraps.
+/// memory made anew in the writer's heap ([`fill_anew`]), the fill noted
+/// as the game's runtime notes it before the bind. Only the third is
+/// filled, so a whole frame's fills fit the writer's part of the ring
+/// before it wraps.
 fn frame_tables(
-    calls: Calls<'_>,
+    (calls, writer): (Calls<'_>, &Writer),
     (part, parts, span): (usize, usize, Span),
-    (numbered, staging, per_draw): (usize, usize, u64),
+    numbered: usize,
     material: u32,
 ) -> [u64; 3] {
-    let records = heap_at(calls.scene.records);
     let ring = heap_at(calls.scene.ring);
     let room = usize::try_from(span.1).unwrap_or(0) / parts;
     let each = usize::try_from(FRESH_RECORDS).unwrap_or(1);
     let from = usize::try_from(span.0).unwrap_or(0);
     let place = from + part * room + numbered % (room / each) * each;
-    let destination = ring.handle(u32::try_from(place).unwrap_or(0)).unwrap_or(0);
-    let source = records.handle(material * RECORDS + FRESH_FROM).unwrap_or(0);
-    unsafe { simple(std::ptr::null_mut(), FRESH_RECORDS, destination, source, 0) };
-    let mut tables = [0, 0, destination as u64];
-    let drawn = (numbered / FRAME_DRAWS * parts + part) * FRAME_DRAWS + numbered % FRAME_DRAWS;
-    let slot = u32::try_from(numbered % FRAME_DRAWS).unwrap_or(0);
-    placed_anew((calls.scene, per_draw), (staging, slot), tables, drawn);
-    crate::descriptor::fills::filled(tables[2], FRESH_LAYOUT.as_ptr().expose_provenance() as u64);
-    for (table, offset) in [(0, 0), (1, 8)] {
-        let slot = PERSISTENT + material * 16 + offset;
-        tables[table] = ring.handle(slot).map_or(0, |handle| handle as u64);
-    }
-    tables
+    let staged = u32::try_from(numbered % FRAME_DRAWS).unwrap_or(0);
+    let third = fill_anew(
+        (calls, writer),
+        (u32::try_from(place).unwrap_or(0), material),
+        (FRESH_FROM, FRESH_RECORDS, FRESH_ENTRY - FRESH_FROM),
+        (staged, drawn_of(numbered, (part, parts)), &FRESH_LAYOUT),
+    );
+    let laid = persistent_slot(material, false);
+    let at = |offset: u32| ring.handle(laid + offset).map_or(0, |handle| handle as u64);
+    [at(0), at(8), third]
+}
+
+/// Writes down the binds of call `numbered` of `material` in the busy
+/// streets on `list`, writer `part` of `parts` over the ring's slots
+/// `span`, its constants holding `index`, as the game binds a draw's
+/// tables, each filled just before its bind: the first filled anew from
+/// the material's first [`STREETS_FIRST`] records with its entry
+/// [`STREETS_ENTRY`] a view of the draw's own memory; the second where the
+/// material's lie for good; the third filled anew as [`frame_tables`]
+/// fills it; then its root views.
+fn street_binds(
+    list: *mut c_void,
+    (calls, writer): (Calls<'_>, &Writer),
+    (part, parts, span): (usize, usize, Span),
+    (numbered, index, material): (usize, u32, u32),
+) {
+    let ring = heap_at(calls.scene.ring);
+    let room = usize::try_from(span.1).unwrap_or(0) / parts;
+    let each = usize::try_from(STREETS_FIRST + FRESH_RECORDS).unwrap_or(1);
+    let from = usize::try_from(span.0).unwrap_or(0);
+    let place = from + part * room + numbered % (room / each) * each;
+    let first = u32::try_from(place).unwrap_or(0);
+    let drawn = 2 * drawn_of(numbered, (part, parts));
+    let staged = 2 * u32::try_from(numbered % FRAME_DRAWS).unwrap_or(0);
+    let way = Way::DrawIndirect;
+    bind_constants(list, way, (index, material));
+    let filled = fill_anew(
+        (calls, writer),
+        (first, material),
+        (0, STREETS_FIRST, STREETS_ENTRY),
+        (staged, drawn, &FIRST_LAYOUT),
+    );
+    bind_table(list, way, (2, filled));
+    let laid = ring
+        .handle(persistent_slot(material, true) + 8)
+        .map_or(0, |handle| handle as u64);
+    bind_table(list, way, (3, laid));
+    let filled = fill_anew(
+        (calls, writer),
+        (first + STREETS_FIRST, material),
+        (FRESH_FROM, FRESH_RECORDS, FRESH_ENTRY - FRESH_FROM),
+        (staged + 1, drawn + 1, &FRESH_LAYOUT),
+    );
+    bind_table(list, way, (4, filled));
+    bind_views(list, calls, way, material);
 }
 
 /// A thread writing whole frames down: its lists, each its allocator and
@@ -881,7 +1017,7 @@ struct Writer {
     lists: Vec<(usize, usize)>,
     /// The materials its draws take in turn.
     picked: Vec<u32>,
-    /// The heap it views each draw's memory in, a slot a draw.
+    /// The heap it views each draw's memory in, two slots a draw.
     staging: usize,
     /// The start of the ring of per-draw memory its draws view.
     per_draw: u64,
@@ -890,10 +1026,11 @@ struct Writer {
 /// Writes down `writer`'s share of whole frame `frame`, writer `part` of
 /// `parts` over the ring's slots `span`: [`FRAME_DRAWS`] indirect draws of
 /// its materials in turn over its lists, each list started again, given
-/// [`LIST_DRAWS`] draws and closed, so its calls go to the threads; the
-/// writer's thread takes the ways the game binds with as the threads
-/// applying its calls do, and views of placed buffers are made at its calls
-/// as `RAVANA_VIEWS_AHEAD` says, on the views' own thread as
+/// [`LIST_DRAWS`] draws and closed, so its calls go to the threads, each
+/// draw's tables filled and bound as the frames' shape says; the writer's
+/// thread takes the ways the game binds with as the threads applying its
+/// calls do, and views of placed buffers are made at its calls as
+/// `RAVANA_VIEWS_AHEAD` says, on the views' own thread as
 /// `RAVANA_VIEWS_APART` says.
 fn write_frame_part(
     calls: Calls<'_>,
@@ -914,14 +1051,18 @@ fn write_frame_part(
             let call = number * LIST_DRAWS + draw;
             let numbered = frame * FRAME_DRAWS + call;
             let material = picked[numbered % picked.len()];
-            let tables = frame_tables(
-                calls,
-                (part, parts, span),
-                (numbered, writer.staging, writer.per_draw),
-                material,
-            );
             let index = u32::try_from(call).unwrap_or(0);
-            bind_calls(list, calls, Way::DrawIndirect, (index, material, tables));
+            if calls.shape == Shape::Streets {
+                street_binds(
+                    list,
+                    (calls, writer),
+                    (part, parts, span),
+                    (numbered, index, material),
+                );
+            } else {
+                let tables = frame_tables((calls, writer), (part, parts, span), numbered, material);
+                bind_calls(list, calls, Way::DrawIndirect, (index, material, tables));
+            }
             run_call(list, calls, Way::DrawIndirect);
         }
         assert_eq!(unsafe { close(list) }, S_OK);
@@ -1094,7 +1235,12 @@ fn whole_frame(
 ) -> FrameSpent {
     let _ = crate::list::thin::take_processor_ms();
     let hold = crate::list::thin::hold_every_thread();
-    let (parts, span) = (writers.len(), (0, RING));
+    let ring = if calls.shape == Shape::Streets {
+        STREETS_RING
+    } else {
+        RING
+    };
+    let (parts, span) = (writers.len(), (0, ring));
     let before = ravana_core::held::read();
     let writing = Instant::now();
     std::thread::scope(|scope| {
@@ -1280,7 +1426,8 @@ fn blocks_taken() -> u64 {
 /// just run with `load`: made, of them at the game's calls, found, of them
 /// made at its calls, the game's calls whose view stood already, its
 /// writes into no heap with a staged region, its calls handed to the views'
-/// own thread, and those that found no slot.
+/// own thread, those that found no slot and those named for mirrored slots;
+/// and the tables read through lists by how their lists were had.
 #[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
 #[expect(
     clippy::cast_precision_loss,
@@ -1288,9 +1435,10 @@ fn blocks_taken() -> u64 {
 )]
 fn tell_staged(load: Load) {
     let told = crate::descriptor::staged::take_told();
+    let [at_place, by_records, made, moved, _, _] = crate::draw::lists::take_had();
     let per = |count: u64| count as f64 / FRAMES_EACH as f64;
     println!(
-        "staged views, whole frames, {}: {:.0} made a frame, {:.0} of them at the game's calls, {:.0} found, {:.0} of them made at its calls; {:.0} calls found theirs standing, {:.0} writes went into no staged region, {:.0} calls went to the views' own thread, {:.0} found no free slot",
+        "staged views, whole frames, {}: {:.0} made a frame, {:.0} of them at the game's calls, {:.0} found, {:.0} of them made at its calls; {:.0} calls found theirs standing, {:.0} writes went into no staged region, {:.0} calls went to the views' own thread, {:.0} found no free slot, {:.0} named for mirrored slots; tables read through lists a frame: {:.0} found at their place, {:.0} by their records, {:.0} made, {:.0} of them made again",
         load.told(),
         per(told.made),
         per(told.made_ahead),
@@ -1300,6 +1448,11 @@ fn tell_staged(load: Load) {
         per(told.ahead_elsewhere),
         per(told.handed),
         per(told.refused),
+        per(told.for_mirrored),
+        per(at_place),
+        per(by_records),
+        per(made),
+        per(moved),
     );
 }
 
@@ -1344,7 +1497,8 @@ fn bench_frames(calls: Calls<'_>) {
                 })
                 .collect(),
             picked: game_materials(part),
-            staging: view_heap(u32::try_from(FRAME_DRAWS).unwrap_or(0), false).expose_provenance(),
+            staging: view_heap(u32::try_from(2 * FRAME_DRAWS).unwrap_or(0), false)
+                .expose_provenance(),
             per_draw: per_draw.start,
         })
         .collect();
@@ -1370,6 +1524,7 @@ fn bench_frames(calls: Calls<'_>) {
         }
         let _ = crate::draw::run::told_run_parts();
         let _ = crate::descriptor::staged::take_told();
+        let _ = crate::draw::lists::take_had();
         let sampler = super::sampler::Sampler::started();
         let mut first = FRAMES_WARMING;
         for _ in 0..FRAME_BLOCKS {
@@ -1453,8 +1608,10 @@ fn one_signature(kind: u32, stride: u32) -> *mut c_void {
 /// [`GAME_WRITTEN`] to write in fresh title memory, which with
 /// `RAVANA_BENCH_FED=1` is a reservation of the title's graphics heap, fed
 /// on the card, [`GAME_MATERIALS`] materials' records over them, and a ring
-/// of `slots` slots with a staged region.
-fn game_scene(slots: u32) -> Scene {
+/// of `slots` slots with a staged region, the materials' first two tables
+/// laid in it for good as [`persistent_slot`] says for the busy streets or
+/// not, `streets`.
+fn game_scene(slots: u32, streets: bool) -> Scene {
     let pieces = u64::from(GAME_BUFFERS + GAME_WRITTEN) + 1;
     let memory = vec![0_u8; usize::try_from(pieces * PIECE).unwrap_or(0)];
     let first = (memory.as_ptr().expose_provenance() as u64).next_multiple_of(PIECE);
@@ -1506,7 +1663,7 @@ fn game_scene(slots: u32) -> Scene {
         records: records.expose_provenance(),
         ring: ring_heap(slots, true).expose_provenance(),
     };
-    lay_persistent(&scene);
+    lay_persistent(&scene, streets);
     scene
 }
 
@@ -1740,7 +1897,7 @@ fn calls_through_title_lists_game_shaped() {
         return;
     };
     ravana_watch::place_helper();
-    let scene = game_scene(host.views().views);
+    let scene = game_scene(host.views().views, false);
     bench_scene(host, &scene, (Shape::Game, Run::Each));
 }
 
@@ -1762,7 +1919,7 @@ fn calls_written_down_game_shaped() {
         return;
     };
     ravana_watch::place_helper();
-    let scene = game_scene(host.views().views);
+    let scene = game_scene(host.views().views, false);
     bench_scene(host, &scene, (Shape::Game, Run::Written));
 }
 
@@ -1788,9 +1945,15 @@ fn game_frames_through_the_list_threads() {
         return;
     };
     ravana_watch::place_helper();
-    let scene = game_scene(host.views().views);
+    let streets = BENCH_STREETS.on();
+    let (slots, shape) = if streets {
+        (STREETS_SLOTS, Shape::Streets)
+    } else {
+        (host.views().views, Shape::Game)
+    };
+    let scene = game_scene(slots, streets);
     let ways = &crate::descriptor::staged::ahead::apart::WAYS;
     *ways.lock().unwrap_or_else(PoisonError::into_inner) = Some(|| Ways::GAME.take());
-    bench_scene(host, &scene, (Shape::Game, Run::Frames));
+    bench_scene(host, &scene, (shape, Run::Frames));
     *ways.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }

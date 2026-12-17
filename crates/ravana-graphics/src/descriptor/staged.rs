@@ -753,8 +753,9 @@ thread_local! {
 /// found, made at the game's calls, found by a list for the first time
 /// after being made so, the game's calls whose view stood already, its
 /// writes into no heap with a staged region, its binds and writes handed
-/// to the views' own thread, and the views asked for that found no free
-/// slot.
+/// to the views' own thread, the views asked for that found no free slot,
+/// and the views named for mirrored slots whose card views showed other
+/// records.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Told {
@@ -774,6 +775,9 @@ pub(crate) struct Told {
     pub(crate) handed: u64,
     /// Views asked for that found no free slot.
     pub(crate) refused: u64,
+    /// Staged views lists named for mirrored slots whose card views were
+    /// made from other records.
+    pub(crate) for_mirrored: u64,
 }
 
 /// What the staged views did since the last ask, counted from zero again,
@@ -792,6 +796,7 @@ pub(crate) fn take_told() -> Told {
         ahead_elsewhere: counts[AHEAD_ELSEWHERE],
         handed: counts[APART_HANDED],
         refused: counts[REFUSED],
+        for_mirrored: counts[FOR_MIRRORED],
     }
 }
 

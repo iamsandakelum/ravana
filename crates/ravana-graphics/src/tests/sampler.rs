@@ -352,9 +352,11 @@ fn sample(
 
 /// Walks the stack of the stopped thread whose registers are `context`
 /// into `stack`, innermost first, by the unwind tables of the modules its
-/// frames lie in, a frame of none taken as a leaf's.
+/// frames lie in, the innermost frame of none taken as a leaf's; the walk
+/// ends at a deeper frame of none, whose return address no table gives, so
+/// no word past the thread's stack is read.
 fn walk(context: &mut Context, stack: &mut [u64; DEPTH]) {
-    for slot in stack.iter_mut() {
+    for (depth, slot) in stack.iter_mut().enumerate() {
         let pc = context.word(RIP_AT);
         if pc == 0 {
             break;
@@ -364,7 +366,7 @@ fn walk(context: &mut Context, stack: &mut [u64; DEPTH]) {
         let entry = unsafe { RtlLookupFunctionEntry(pc, &raw mut base, std::ptr::null_mut()) };
         if entry.is_null() {
             let sp = context.word(RSP_AT);
-            if sp == 0 {
+            if sp == 0 || depth > 0 {
                 break;
             }
             let back = unsafe {
