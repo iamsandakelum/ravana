@@ -65,40 +65,6 @@ static BY_RECORDS_CHECK: Flag = Flag::new("RAVANA_LISTS_BY_RECORDS_CHECK", Rule:
 /// `RAVANA_LISTS_BY_ADDRESS`, on unless 0.
 static BY_ADDRESS: Flag = Flag::new("RAVANA_LISTS_BY_ADDRESS", Rule::OnUnlessZero);
 
-/// Whether a list names the staged slot it found for a record again for
-/// that record while the moves stand: `RAVANA_RECORD_SLOTS`, on unless 0.
-static RECORD_SLOTS: Flag = Flag::new("RAVANA_RECORD_SLOTS", Rule::OnUnlessZero);
-
-#[cfg(test)]
-thread_local! {
-    /// What [`record_slots`] returns on this test thread.
-    pub(crate) static SLOTS_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The staged slots named again for records on this test thread
-    /// ([`Listed::record_slot`]).
-    pub(crate) static NAMED_AGAIN_TESTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Whether a list names the staged slot it found for a record again for
-/// that record while the moves stand: `RAVANA_RECORD_SLOTS`, on unless 0.
-/// In tests, the test thread decides.
-pub fn record_slots() -> bool {
-    #[cfg(test)]
-    {
-        SLOTS_TESTED.get()
-    }
-    #[cfg(not(test))]
-    {
-        RECORD_SLOTS.on()
-    }
-}
-
-/// The switch as set, whatever a test thread says, for benches that bind
-/// as the game does.
-#[cfg(test)]
-pub(crate) fn record_slots_switched() -> bool {
-    RECORD_SLOTS.on()
-}
-
 /// Whether programs are translated to read the constant buffers their
 /// tables hold as root constant views, as `RAVANA_LISTS_BY_ADDRESS` says,
 /// on unless 0.
@@ -144,6 +110,40 @@ pub fn check_on() -> bool {
     {
         BY_RECORDS_CHECK.on()
     }
+}
+
+/// Whether a list names the staged slot it found for a record again for
+/// that record while the moves stand: `RAVANA_RECORD_SLOTS`, on unless 0.
+static RECORD_SLOTS: Flag = Flag::new("RAVANA_RECORD_SLOTS", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`record_slots`] returns on this test thread.
+    pub(crate) static SLOTS_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The staged slots named again for records on this test thread
+    /// ([`Listed::record_slot`]).
+    pub(crate) static NAMED_AGAIN_TESTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a list names the staged slot it found for a record again for
+/// that record while the moves stand: `RAVANA_RECORD_SLOTS`, on unless 0.
+/// In tests, the test thread decides.
+pub fn record_slots() -> bool {
+    #[cfg(test)]
+    {
+        SLOTS_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        RECORD_SLOTS.on()
+    }
+}
+
+/// The switch as set, whatever a test thread says, for benches that bind
+/// as the game does.
+#[cfg(test)]
+pub(crate) fn record_slots_switched() -> bool {
+    RECORD_SLOTS.on()
 }
 
 /// The bytes of upload memory a list takes at a time for its calls' lists.
