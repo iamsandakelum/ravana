@@ -9,12 +9,13 @@ use crate::container::Tag;
 use crate::dxil::container::{BoundResource, Kind, Validation, build, program, validation};
 use crate::emit::binding::{OrderedTable, UserWord, WordKind};
 use crate::emit::program::Finished;
-use crate::emit::translate::HostProgram;
-use crate::lower::options::HostFacts;
+use crate::emit::switches::LadderSwitches;
+use crate::emit::translate::{HostProgram, Options};
+use crate::lower::options::{HostFacts, LowerSwitches};
 
 use super::card::compiled;
 use super::{
-    BUILT_IN, Bound, NULL_SLOT, TITLE_SLOTS, declared, digest, fits, key, other_group,
+    BUILT_IN, Bound, CASCADES, NULL_SLOT, TITLE_SLOTS, declared, digest, fits, key, other_group,
     other_interface, read, read_built_in, swapped, undeclared,
 };
 
@@ -421,6 +422,15 @@ fn built_in_replacements_fit_their_interfaces() {
     assert_eq!(read_back.finished.root_uavs, [5, 253]);
 }
 
+/// The options a host of `host` is told, the switches at their defaults.
+fn told(host: HostFacts) -> Options {
+    Options {
+        host,
+        switches: LowerSwitches::default(),
+        ladder: LadderSwitches::default(),
+    }
+}
+
 /// The built-in replacements are taken by a host of a million views
 /// keeping its default title slots without raw twins alone, and their
 /// digest is that host's alone: 32 hex digits there, none for a host of a
@@ -447,15 +457,15 @@ fn built_in_replacements_fit_their_heap() {
         ..capped
     };
     assert!(!fits(&whole) && !fits(&twinned) && !fits(&cut));
-    assert_eq!(digest(&whole), None);
-    assert_eq!(digest(&twinned), None);
-    assert_eq!(digest(&cut), None);
-    let made = digest(&capped);
+    assert_eq!(digest(&told(whole)), None);
+    assert_eq!(digest(&told(twinned)), None);
+    assert_eq!(digest(&told(cut)), None);
+    let made = digest(&told(capped));
     assert_eq!(made.is_some(), !BUILT_IN.is_empty());
     if let Some(made) = made {
         assert_eq!(made.len(), 32);
         assert!(made.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        assert_eq!(digest(&capped), Some(made));
+        assert_eq!(digest(&told(capped)), Some(made));
     }
 }
 
@@ -476,15 +486,47 @@ fn an_amd_card_leaves_reads_across_barriers_to_translations() {
     };
     for &(short, _, _, _) in BUILT_IN {
         let across = super::READ_ACROSS_BARRIERS.contains(&short);
-        assert!(super::takes(&capped, short), "{short}");
-        assert_eq!(super::takes(&amd, short), !across, "{short}");
+        assert!(super::takes(&told(capped), short), "{short}");
+        assert_eq!(super::takes(&told(amd), short), !across, "{short}");
     }
     let shared = BUILT_IN
         .iter()
         .any(|&(short, _, _, _)| super::READ_ACROSS_BARRIERS.contains(&short));
     if shared {
-        assert_ne!(digest(&amd), digest(&capped));
+        assert_ne!(digest(&told(amd)), digest(&told(capped)));
     }
+}
+
+/// The sun's tiled cascade shadow renderer takes its built-in replacement
+/// only while its switch is on, and is then translated through views as
+/// the replacement reads; with the switch off it is translated as every
+/// program no replacement is written for, every other built-in
+/// replacement is taken as before and the digest is another.
+#[test]
+fn the_cascade_renderer_is_replaced_while_its_switch_is_on() {
+    let capped = told(HostFacts {
+        null_slot: NULL_SLOT,
+        title_slots: TITLE_SLOTS,
+        ..HostFacts::default()
+    });
+    let off = Options {
+        ladder: LadderSwitches {
+            cascade_lanes: false,
+            ..capped.ladder
+        },
+        ..capped
+    };
+    assert!(BUILT_IN.iter().any(|&(short, ..)| short == CASCADES));
+    assert!(super::takes(&capped, CASCADES));
+    assert!(super::built_in_for(&capped, CASCADES));
+    assert!(super::through_views(&capped, CASCADES, false));
+    assert!(!super::takes(&off, CASCADES));
+    assert!(!super::built_in_for(&off, CASCADES));
+    assert!(!super::through_views(&off, CASCADES, true));
+    for &(short, _, _, _) in BUILT_IN.iter().filter(|&&(short, ..)| short != CASCADES) {
+        assert!(super::takes(&off, short), "{short}");
+    }
+    assert_ne!(digest(&off), digest(&capped));
 }
 
 /// On an NVIDIA GPU the deferred lighting's tile depth program and the sun
@@ -493,11 +535,11 @@ fn an_amd_card_leaves_reads_across_barriers_to_translations() {
 /// where a built-in replacement it takes is written for it.
 #[test]
 fn tile_programs_read_through_views_on_nvidia() {
-    let nvidia = HostFacts {
+    let nvidia = told(HostFacts {
         nvidia: true,
         ..HostFacts::default()
-    };
-    let other = HostFacts::default();
+    });
+    let other = told(HostFacts::default());
     for short in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
         assert!(super::through_views(&nvidia, short, true), "{short}");
         assert!(!super::through_views(&nvidia, short, false), "{short}");

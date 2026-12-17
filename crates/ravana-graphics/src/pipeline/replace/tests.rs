@@ -7,8 +7,9 @@ use ravana_programs::container::Tag;
 use ravana_programs::dxil::container::{Kind, Validation, build, program, validation};
 use ravana_programs::emit::binding::{UserWord, WordKind};
 use ravana_programs::emit::program::Finished;
-use ravana_programs::emit::translate::HostProgram;
-use ravana_programs::lower::options::HostFacts;
+use ravana_programs::emit::switches::LadderSwitches;
+use ravana_programs::emit::translate::{HostProgram, Options};
+use ravana_programs::lower::options::{HostFacts, LowerSwitches};
 use ravana_programs::replace::{NULL_SLOT, Replacement, TITLE_SLOTS, read};
 
 use super::{Found, chosen, fitted};
@@ -101,20 +102,25 @@ fn translation() -> HostProgram {
 /// gets none.
 #[test]
 fn replacements_are_chosen_by_switch_and_heap() {
-    let capped = HostFacts {
+    let told = |host| Options {
+        host,
+        switches: LowerSwitches::default(),
+        ladder: LadderSwitches::default(),
+    };
+    let capped = told(HostFacts {
         null_slot: NULL_SLOT,
         title_slots: TITLE_SLOTS,
         ..HostFacts::default()
-    };
-    let larger = HostFacts {
+    });
+    let larger = told(HostFacts {
         null_slot: (1 << 21) - 1,
         ..HostFacts::default()
-    };
+    });
     let none = Found::new();
     let folder = found(Some(replacement("a folder", None)));
     let built_in = found(Some(replacement("built in", None)));
-    let from = |host: &HostFacts, on: bool, folder: &Found| {
-        chosen(("compute", SHORT), host, on, folder, &built_in)
+    let from = |options: &Options, on: bool, folder: &Found| {
+        chosen(("compute", SHORT), options, on, folder, &built_in)
             .map(|replacement| replacement.from.clone())
     };
     assert_eq!(from(&capped, true, &folder).as_deref(), Some("a folder"));

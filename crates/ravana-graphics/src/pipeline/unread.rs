@@ -55,9 +55,9 @@ pub(super) fn paired(
     if output_bytes(&mesh_code)? <= OUTPUT_BYTES {
         return None;
     }
-    let host = translation::translator()?.options().host;
-    if super::replace::replaced(mesh.stage, &mesh.short, &host)
-        || super::replace::replaced(pixel.stage, &pixel.short, &host)
+    let options = translation::translator()?.options();
+    if super::replace::replaced(mesh.stage, &mesh.short, options)
+        || super::replace::replaced(pixel.stage, &pixel.short, options)
     {
         return None;
     }

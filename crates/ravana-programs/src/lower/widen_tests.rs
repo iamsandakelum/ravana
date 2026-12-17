@@ -1388,13 +1388,50 @@ fn keeps_programs_built_in_replacements_stand_in_for_in_their_forms() {
         title_slots: TITLE_SLOTS,
         ..host()
     };
-    assert!(built_in_for(&taking, &format!("{RESOLVE:016x}")));
+    let options = Options {
+        host: taking,
+        switches: LowerSwitches::default(),
+        ladder: LadderSwitches::default(),
+    };
+    assert!(built_in_for(&options, &format!("{RESOLVE:016x}")));
     let (_, kept) = laddered_for(&native, RESOLVE, taking);
     assert_eq!(kept, Rung::Widened);
     let (_, elsewhere) = laddered_for(&native, RESOLVE, host());
     assert_eq!(elsewhere, Rung::LanePairs);
     let (_, other) = laddered_for(&native, 0, taking);
     assert_eq!(other, Rung::LanePairs);
+}
+
+/// The short key of the sun's tiled cascade shadow renderer, ruled to run
+/// two console lanes a host thread and widened first, which a built-in
+/// replacement is written for under a switch of its own.
+const CASCADES: u64 = 0x191E_CAED_66EE_A3B1;
+
+/// A program ruled to run two console lanes a host thread keeps the form
+/// of a host thread a console lane on a host that takes the built-in
+/// replacement written for it, as the replacement runs only in its
+/// translation's group of threads: the wave OR keyed as the sun's cascade
+/// renderer is widened there while its switch is on, and runs two console
+/// lanes a host thread with the switch off and on a host of another view
+/// heap, which takes none.
+#[test]
+fn a_replaced_program_ruled_to_lane_pairs_keeps_a_thread_a_lane() {
+    let native = program(&words(&ored_below(true)), WAVE, 0);
+    let taking = HostFacts {
+        null_slot: NULL_SLOT,
+        title_slots: TITLE_SLOTS,
+        ..host()
+    };
+    let switched = |on: bool| LadderSwitches {
+        cascade_lanes: on,
+        ..LadderSwitches::default()
+    };
+    let (_, kept) = laddered_with(&native, CASCADES, taking, switched(true));
+    assert_eq!(kept, Rung::Widened);
+    let (_, off) = laddered_with(&native, CASCADES, taking, switched(false));
+    assert_eq!(off, Rung::LanePairs);
+    let (_, elsewhere) = laddered_with(&native, CASCADES, host(), switched(true));
+    assert_eq!(elsewhere, Rung::LanePairs);
 }
 
 /// The ladder's result for `native`, whose container's short key is `key`,
@@ -1404,10 +1441,21 @@ fn laddered_for(
     key: u64,
     host: HostFacts,
 ) -> (Result<HostProgram, Refusal>, Rung) {
+    laddered_with(native, key, host, LadderSwitches::default())
+}
+
+/// The ladder's result for `native`, whose container's short key is `key`,
+/// with the ladder's switches `ladder`, on the host `host`.
+fn laddered_with(
+    native: &native::Program,
+    key: u64,
+    host: HostFacts,
+    ladder: LadderSwitches,
+) -> (Result<HostProgram, Refusal>, Rung) {
     let options = Options {
         host,
         switches: LowerSwitches::default(),
-        ladder: LadderSwitches::default(),
+        ladder,
     };
     let prepared = prepare(native).unwrap();
     Ladder {

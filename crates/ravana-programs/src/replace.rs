@@ -41,7 +41,7 @@
 
 use crate::container::{Container, Tag};
 use crate::emit::binding::{FIRST_STRUCTURE, ROOT_SPACE, STRUCTURE_VIEWS, USER_SPACE};
-use crate::emit::translate::HostProgram;
+use crate::emit::translate::{HostProgram, Options};
 use crate::lower::options::HostFacts;
 
 #[cfg(test)]
@@ -148,20 +148,29 @@ pub const fn fits(host: &HostFacts) -> bool {
 /// so each is left to its translation, whose views are made coherent there.
 pub const READ_ACROSS_BARRIERS: [&str; 1] = ["a1bf269d5b19f025"];
 
-/// Whether a host of `host` takes the built-in replacement of `short`: on
-/// a host of their heap, one of [`READ_ACROSS_BARRIERS`] not on an AMD
-/// card.
-pub fn takes(host: &HostFacts, short: &str) -> bool {
-    fits(host) && !(host.amd && READ_ACROSS_BARRIERS.contains(&short))
+/// The sun's tiled cascade shadow renderer, whose built-in replacement,
+/// a host thread a console lane, is taken only while its switch is on
+/// (`LadderSwitches::cascade_lanes`).
+pub const CASCADES: &str = "191ecaed66eea3b1";
+
+/// Whether a host told `options` takes the built-in replacement of
+/// `short`: on a host of their heap, one of [`READ_ACROSS_BARRIERS`] not
+/// on an AMD card, and [`CASCADES`] only while its switch is on.
+pub fn takes(options: &Options, short: &str) -> bool {
+    let host = &options.host;
+    fits(host)
+        && !(host.amd && READ_ACROSS_BARRIERS.contains(&short))
+        && (options.ladder.cascade_lanes || short != CASCADES)
 }
 
-/// Whether a built-in replacement a host of `host` takes is written for
-/// the program of short hash `short`, at any stage: such a program is
+/// Whether a built-in replacement a host told `options` takes is written
+/// for the program of short hash `short`, at any stage: such a program is
 /// translated to read its tables' constant buffers through views, as the
 /// replacements were written against, where the rest read them as root
-/// constant views (`HostFacts::lists_by_address`).
-pub fn built_in_for(host: &HostFacts, short: &str) -> bool {
-    takes(host, short) && BUILT_IN.iter().any(|&(named, ..)| named == short)
+/// constant views (`HostFacts::lists_by_address`), and in the group of
+/// threads the replacement runs.
+pub fn built_in_for(options: &Options, short: &str) -> bool {
+    takes(options, short) && BUILT_IN.iter().any(|&(named, ..)| named == short)
 }
 
 /// The deferred lighting's tile depth program and the sun shadow's tile
@@ -169,28 +178,29 @@ pub fn built_in_for(host: &HostFacts, short: &str) -> bool {
 /// offsets they work out.
 const TILE_PROGRAMS: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
 
-/// Whether the program of short hash `short` is translated, for a host of
-/// `host`, to read its tables' constant buffers through views, where the
-/// rest read them as root constant views (`HostFacts::lists_by_address`):
-/// one a built-in replacement the host takes is written for, as the
-/// replacements were written against, and on an NVIDIA GPU, with `tiles`,
-/// each of [`TILE_PROGRAMS`], its constants then read through views of the
-/// size the game's descriptors give them rather than root views that read
-/// on past them.
-pub fn through_views(host: &HostFacts, short: &str, tiles: bool) -> bool {
-    built_in_for(host, short) || (tiles && host.nvidia && TILE_PROGRAMS.contains(&short))
+/// Whether the program of short hash `short` is translated, for a host
+/// told `options`, to read its tables' constant buffers through views,
+/// where the rest read them as root constant views
+/// (`HostFacts::lists_by_address`): one a built-in replacement the host
+/// takes is written for, as the replacements were written against, and on
+/// an NVIDIA GPU, with `tiles`, each of [`TILE_PROGRAMS`], its constants
+/// then read through views of the size the game's descriptors give them
+/// rather than root views that read on past them.
+pub fn through_views(options: &Options, short: &str, tiles: bool) -> bool {
+    built_in_for(options, short) || (tiles && options.host.nvidia && TILE_PROGRAMS.contains(&short))
 }
 
-/// The digest of the built-in replacements a host of `host` takes, 32 hex
-/// digits of the BLAKE3 hash of each one's short hash, stage, interface
-/// and container, each framed by its length; none when it takes none.
-pub fn digest(host: &HostFacts) -> Option<String> {
-    if !fits(host) || BUILT_IN.is_empty() {
+/// The digest of the built-in replacements a host told `options` takes,
+/// 32 hex digits of the BLAKE3 hash of each one's short hash, stage,
+/// interface and container, each framed by its length; none when it takes
+/// none.
+pub fn digest(options: &Options) -> Option<String> {
+    if !fits(&options.host) || BUILT_IN.is_empty() {
         return None;
     }
     let mut hasher = blake3::Hasher::new();
     for &(short, stage, interface, container) in BUILT_IN {
-        if !takes(host, short) {
+        if !takes(options, short) {
             continue;
         }
         for part in [

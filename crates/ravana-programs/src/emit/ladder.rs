@@ -812,12 +812,13 @@ impl Ladder<'_> {
 
     /// The rungs of the wave64 part of the ladder over `prepared`, its
     /// first emission `first` stuck: with lane pairs, a program ruled to
-    /// run two console lanes a host thread so first; then the first usable
+    /// run two console lanes a host thread so first, but one a built-in
+    /// replacement the host takes is written for; then the first usable
     /// emission and its rung, in the order the switch names, a program lane
     /// pairs first take running two console lanes a host thread once its
     /// exact forms are refused.
     fn climb(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
-        if self.options.ladder.lane_pairs && lane_paired(self.key) {
+        if self.options.ladder.lane_pairs && lane_paired(self.key) && !self.replaced() {
             let paired = self.paired(prepared);
             if paired.usable(self.options.host.widest_wave) {
                 return Some((paired, Rung::LanePairs));
@@ -844,7 +845,15 @@ impl Ladder<'_> {
             && !lane_paired(self.key)
             && !more_paired(self.key)
             && !self.taken_out()
-            && !built_in_for(&self.options.host, &format!("{:016x}", self.key))
+            && !self.replaced()
+    }
+
+    /// Whether a built-in replacement the host takes is written for the
+    /// program: it runs only in the group of threads of the translation it
+    /// stands in for, which no form of two console lanes a host thread
+    /// gives it.
+    fn replaced(&self) -> bool {
+        built_in_for(self.options, &format!("{:016x}", self.key))
     }
 
     /// The program `prepared` readies two console lanes a host thread, with
