@@ -40,7 +40,7 @@ use ravana_programs::cache::Cache;
 use ravana_programs::container::{Container, Tag};
 use ravana_programs::emit::exports::written_in;
 use ravana_programs::emit::quad_mask;
-use ravana_programs::emit::screen_effects::LeftOut;
+use ravana_programs::emit::screen_effects::EffectsLeftOut;
 use ravana_programs::emit::switches::{ladder_switches, lower_switches};
 use ravana_programs::emit::translate::{HostProgram, Options, translate_lifted};
 use ravana_programs::emit::unread::output_bytes;
@@ -834,12 +834,12 @@ fn tell_lift(short: &str, lift: Option<&Lifted>) {
 
 /// Says what leaving screen effects out did to the program whose short
 /// hash is `short`.
-fn tell_effects(short: &str, effects: Option<LeftOut>) {
+fn tell_effects(short: &str, effects: Option<EffectsLeftOut>) {
     match effects {
-        Some(LeftOut::Changed(effects)) => {
+        Some(EffectsLeftOut::Changed(effects)) => {
             tracing::info!(target: "pipelines", hash = short, %effects, "a shader draws screen effects left out: its code is changed to draw none of them");
         }
-        Some(LeftOut::Kept(effects)) => {
+        Some(EffectsLeftOut::Kept(effects)) => {
             tracing::warn!(target: "pipelines", hash = short, %effects, "a shader listed as drawing screen effects left out holds other words than listed: it is translated as it is and draws them still");
         }
         None => {}

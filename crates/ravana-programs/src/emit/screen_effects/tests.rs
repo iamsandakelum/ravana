@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use super::table::LISTED;
 use super::{
-    LeftOut, Listed, ScreenEffects, drawn, drawn_in, leave_out, leave_out_in, left_out_by,
+    EffectsLeftOut, Listed, ScreenEffects, drawn, drawn_in, leave_out, leave_out_in, left_out_by,
     left_out_of,
 };
 use crate::archive;
@@ -189,7 +189,7 @@ fn a_listed_program_is_changed_only_with_its_switch_at_0() {
         left(read(&[("RAVANA_VIGNETTE", "0")])),
         (
             with(&code, COMPARE),
-            Some(LeftOut::Changed(ScreenEffects::VIGNETTE))
+            Some(EffectsLeftOut::Changed(ScreenEffects::VIGNETTE))
         )
     );
     assert_eq!(
@@ -199,7 +199,7 @@ fn a_listed_program_is_changed_only_with_its_switch_at_0() {
         ])),
         (
             with(&with(&code, COMPARE), OPERANDS),
-            Some(LeftOut::Changed(
+            Some(EffectsLeftOut::Changed(
                 ScreenEffects::VIGNETTE.union(ScreenEffects::DEPTH_OF_FIELD)
             ))
         )
@@ -218,14 +218,14 @@ fn a_program_whose_words_differ_is_left_alone() {
     let mut made = program(&other);
     assert_eq!(
         leave_out_in(&listed, &mut made, ScreenEffects::ALL),
-        Some(LeftOut::Kept(
+        Some(EffectsLeftOut::Kept(
             ScreenEffects::VIGNETTE.union(ScreenEffects::DEPTH_OF_FIELD)
         ))
     );
     assert_eq!(made.code, other);
     assert_eq!(
         leave_out_in(&listed, &mut made, ScreenEffects::VIGNETTE),
-        Some(LeftOut::Changed(ScreenEffects::VIGNETTE))
+        Some(EffectsLeftOut::Changed(ScreenEffects::VIGNETTE))
     );
     assert_eq!(made.code, with(&other, COMPARE));
     let console = code();
@@ -491,7 +491,7 @@ fn every_listed_program_is_in_the_game() {
             let plain = program.code.clone();
             assert_eq!(
                 leave_out(&mut program, ScreenEffects::ALL),
-                Some(LeftOut::Changed(effects)),
+                Some(EffectsLeftOut::Changed(effects)),
                 "{short}"
             );
             assert_ne!(program.code, plain);
@@ -500,7 +500,11 @@ fn every_listed_program_is_in_the_game() {
             options.switches.effects_out = ScreenEffects::ALL;
             let left = translate(container, &options).unwrap();
             assert_eq!(kept.effects, None, "{short}");
-            assert_eq!(left.effects, Some(LeftOut::Changed(effects)), "{short}");
+            assert_eq!(
+                left.effects,
+                Some(EffectsLeftOut::Changed(effects)),
+                "{short}"
+            );
             assert_ne!(left.finished.container, kept.finished.container, "{short}");
             for made in [&kept, &left] {
                 assert_eq!(

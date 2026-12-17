@@ -55,7 +55,7 @@ use crate::dxil::container::Kind;
 use crate::emit::binding::{HostWord, OrderedTable, StructureView, UserWord, WordKind};
 use crate::emit::program::Finished;
 use crate::emit::samplers::StaticSampler;
-use crate::emit::screen_effects::{self, LeftOut, ScreenEffects};
+use crate::emit::screen_effects::{self, EffectsLeftOut, ScreenEffects};
 use crate::emit::translate::{HostProgram, Options, translate_lifted};
 use crate::fingerprint::Hash128;
 use crate::lift::{self, Lift, Lifted};
@@ -627,8 +627,8 @@ pub fn encode(result: &Result<HostProgram, String>) -> Vec<u8> {
             }
             match program.effects {
                 None => out.0.push(0),
-                Some(LeftOut::Changed(effects)) => out.0.extend([1, effects.bits()]),
-                Some(LeftOut::Kept(effects)) => out.0.extend([2, effects.bits()]),
+                Some(EffectsLeftOut::Changed(effects)) => out.0.extend([1, effects.bits()]),
+                Some(EffectsLeftOut::Kept(effects)) => out.0.extend([2, effects.bits()]),
             }
         }
     }
@@ -637,11 +637,11 @@ pub fn encode(result: &Result<HostProgram, String>) -> Vec<u8> {
 
 /// The screen effects' note of kind `kind`, 1 left out or 2 kept, of the
 /// effects of `bits`; none for another kind or a bit naming no effect.
-fn effects_note(kind: u8, bits: u8) -> Option<LeftOut> {
+fn effects_note(kind: u8, bits: u8) -> Option<EffectsLeftOut> {
     let effects = ScreenEffects::of_bits(bits)?;
     match kind {
-        1 => Some(LeftOut::Changed(effects)),
-        2 => Some(LeftOut::Kept(effects)),
+        1 => Some(EffectsLeftOut::Changed(effects)),
+        2 => Some(EffectsLeftOut::Kept(effects)),
         _ => None,
     }
 }
@@ -853,7 +853,7 @@ mod tests {
     use crate::emit::named::{Word, fnv1a64};
     use crate::emit::program::Finished;
     use crate::emit::samplers::StaticSampler;
-    use crate::emit::screen_effects::{LeftOut, Listed, ScreenEffects, left_out_of};
+    use crate::emit::screen_effects::{EffectsLeftOut, Listed, ScreenEffects, left_out_of};
     use crate::emit::translate::{HostProgram, Options};
     use crate::lift::{Lift, Lifted};
     use crate::lower::INEXACT;
@@ -933,7 +933,7 @@ mod tests {
             ],
             lift: Some(Lifted::Kept(String::from("a reason"))),
             listed: Vec::new(),
-            effects: Some(LeftOut::Changed(
+            effects: Some(EffectsLeftOut::Changed(
                 ScreenEffects::DEPTH_OF_FIELD.union(ScreenEffects::HEAT_HAZE),
             )),
         }
@@ -965,8 +965,8 @@ mod tests {
     fn keeps_the_screen_effects_note() {
         for effects in [
             None,
-            Some(LeftOut::Changed(ScreenEffects::ALL)),
-            Some(LeftOut::Kept(ScreenEffects::VIGNETTE)),
+            Some(EffectsLeftOut::Changed(ScreenEffects::ALL)),
+            Some(EffectsLeftOut::Kept(ScreenEffects::VIGNETTE)),
         ] {
             let made = Ok(HostProgram {
                 effects,

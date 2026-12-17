@@ -21,7 +21,7 @@ use crate::emit::named::{bounded_fog_tiles, whole_mesh_records};
 use crate::emit::program::Finished;
 use crate::emit::quad_mask::give_position;
 use crate::emit::samplers::StaticSampler;
-use crate::emit::screen_effects::{self, LeftOut};
+use crate::emit::screen_effects::{self, EffectsLeftOut};
 use crate::emit::switches::LadderSwitches;
 use crate::front::FrontError;
 use crate::lift::{self, Lift, Lifted, Outcome};
@@ -84,7 +84,7 @@ pub struct HostProgram {
     pub listed: Vec<(u8, u32)>,
     /// What leaving screen effects out did to it, where it draws one of
     /// those left out.
-    pub effects: Option<LeftOut>,
+    pub effects: Option<EffectsLeftOut>,
 }
 
 impl HostProgram {
@@ -305,7 +305,7 @@ struct Readied<'a> {
     signatures: ConsoleSignatures,
     /// What leaving screen effects out did to the program, where it draws
     /// one of those left out.
-    effects: Option<LeftOut>,
+    effects: Option<EffectsLeftOut>,
 }
 
 /// The program a translation of `container` takes: the first of a stage

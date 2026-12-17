@@ -119,7 +119,7 @@ impl fmt::Display for ScreenEffects {
 /// What leaving screen effects out did to a program the table lists as
 /// drawing one of those left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeftOut {
+pub enum EffectsLeftOut {
     /// Its code was changed: it draws none of these.
     Changed(ScreenEffects),
     /// A word to change was not the word the table gives: its code is the
@@ -195,7 +195,7 @@ pub(crate) fn leave_out_in(
     listed: &[Listed],
     program: &mut native::Program,
     out: ScreenEffects,
-) -> Option<LeftOut> {
+) -> Option<EffectsLeftOut> {
     if out.is_empty() {
         return None;
     }
@@ -210,17 +210,17 @@ pub(crate) fn leave_out_in(
     }
     let words = || chosen.iter().flat_map(|entry| entry.words);
     if !words().all(|word| word_at(&program.code, word.at) == Some(word.expected)) {
-        return Some(LeftOut::Kept(asked));
+        return Some(EffectsLeftOut::Kept(asked));
     }
     for word in words() {
         put_word(&mut program.code, word.at, word.put);
     }
-    Some(LeftOut::Changed(asked))
+    Some(EffectsLeftOut::Changed(asked))
 }
 
 /// Leaves the effects of `out` the table lists `program` as drawing out of
 /// its code, as [`leave_out_in`] does; what was done, none where it draws
 /// none of them.
-pub fn leave_out(program: &mut native::Program, out: ScreenEffects) -> Option<LeftOut> {
+pub fn leave_out(program: &mut native::Program, out: ScreenEffects) -> Option<EffectsLeftOut> {
     leave_out_in(&table::LISTED, program, out)
 }
