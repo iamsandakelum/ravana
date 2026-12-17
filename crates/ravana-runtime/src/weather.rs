@@ -48,6 +48,30 @@ const MOST_TYPES: u32 = 256;
 /// The most aliases read.
 const MOST_ALIASES: u32 = 1024;
 
+/// The names the game's base weather types answer to, in the order of its
+/// list, its first fifteen but the three no plain name was found for: the
+/// names `RAVANA_WEATHER` offers and the types' line tells.
+const NAMES: [&str; 13] = [
+    "sunny",
+    "misty",
+    "fog",
+    "clouds",
+    "overcast",
+    "drizzle",
+    "rain",
+    "thunder",
+    "thunderstorm",
+    "hurricane",
+    "shower",
+    "hail",
+    "sandstorm",
+];
+
+/// The name among [`NAMES`] whose hash is `hash`; none for any other.
+fn name_of(hash: u32) -> Option<&'static str> {
+    NAMES.into_iter().find(|name| name_hash(name) == hash)
+}
+
 /// A weather type asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Asked {
@@ -216,8 +240,11 @@ fn speak(_frames: u64, _long: bool) {
             .enumerate()
             .map(|(index, kind)| {
                 format!(
-                    "{index} {:#010x} rain {:.2} second {:.2}",
-                    kind.hash, kind.rain, kind.second
+                    "{index} {:#010x}{} rain {:.2} second {:.2}",
+                    kind.hash,
+                    name_of(kind.hash).map_or_else(String::new, |name| format!(" {name}")),
+                    kind.rain,
+                    kind.second
                 )
             })
             .collect();
@@ -232,7 +259,7 @@ fn speak(_frames: u64, _long: bool) {
             }
             None => {
                 if !MISSING_SAID.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(target: "host", asked = WEATHER.get().unwrap_or(""), "the game has no such weather type; its weather is its own (RAVANA_WEATHER)");
+                    tracing::warn!(target: "host", asked = WEATHER.get().unwrap_or(""), names = %NAMES.join(", "), "the game has no such weather type; its weather is its own (RAVANA_WEATHER)");
                 }
             }
         }
@@ -301,7 +328,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Asked, Kind, asked_of, index_of, level_of, name_hash};
+    use super::{Asked, Kind, NAMES, asked_of, index_of, level_of, name_hash, name_of};
 
     /// A type of hash `hash` and rain `rain`.
     const fn kind(hash: u32, rain: f32) -> Kind {
@@ -319,6 +346,22 @@ mod tests {
         assert_eq!(name_hash("thunder"), 0xB677_829F);
         assert_eq!(name_hash("THUNDER"), 0xB677_829F);
         assert_ne!(name_hash("rain"), name_hash("clear"));
+    }
+
+    /// The names offered hash to the game's types of those names, as its
+    /// list in build 1.0.2.1 shows them, each to a type of its own, and
+    /// a type is told by its name.
+    #[test]
+    fn the_names_offered_are_the_games() {
+        assert_eq!(name_hash("sunny"), 0x614A_1F91);
+        assert_eq!(name_hash("hail"), 0x75A9_E268);
+        assert_eq!(name_hash("sandstorm"), 0xB17F_6111);
+        let mut hashes: Vec<u32> = NAMES.iter().map(|name| name_hash(name)).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), NAMES.len());
+        assert_eq!(name_of(0x614A_1F91), Some("sunny"));
+        assert_eq!(name_of(0x1234_5678), None);
     }
 
     /// The switches read as a name, a hash or the wettest, and as levels
