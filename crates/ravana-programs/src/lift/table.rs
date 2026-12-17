@@ -13,9 +13,10 @@ mod shadows;
 use shadows::{
     TEMPORAL_SHADOWS, TEMPORAL_SHADOWS_EIGHTH, TEMPORAL_SHADOWS_EIGHTH_FAR,
     TEMPORAL_SHADOWS_EIGHTH_TILED, TEMPORAL_SHADOWS_EIGHTH_TILED_FAR, TEMPORAL_SHADOWS_FAR,
-    TEMPORAL_SHADOWS_HALF, TEMPORAL_SHADOWS_HALF_FAR, TEMPORAL_SHADOWS_HALF_TILED_FAR,
-    TEMPORAL_SHADOWS_QUARTER, TEMPORAL_SHADOWS_QUARTER_FAR, TEMPORAL_SHADOWS_QUARTER_TILED,
-    TEMPORAL_SHADOWS_QUARTER_TILED_FAR, TEMPORAL_SHADOWS_TILED_FAR, TRACED_SHADOWS_FAR,
+    TEMPORAL_SHADOWS_HALF, TEMPORAL_SHADOWS_HALF_FAR, TEMPORAL_SHADOWS_HALF_TILED,
+    TEMPORAL_SHADOWS_HALF_TILED_FAR, TEMPORAL_SHADOWS_QUARTER, TEMPORAL_SHADOWS_QUARTER_FAR,
+    TEMPORAL_SHADOWS_QUARTER_TILED, TEMPORAL_SHADOWS_QUARTER_TILED_FAR, TEMPORAL_SHADOWS_TILED,
+    TEMPORAL_SHADOWS_TILED_FAR, TRACED_SHADOWS, TRACED_SHADOWS_FAR, TRACED_SHADOWS_TILED,
     TRACED_SHADOWS_TILED_FAR,
 };
 
@@ -5885,13 +5886,9 @@ pub(super) const ROOTED: &[u64] = &[
 ];
 
 /// The programs the lift lifts only while `RAVANA_RT_LIFT_TRACES` and
-/// `RAVANA_RT_CANDIDATES` are on: sixteen of the traced shadows' twenty
-/// builds and the traced V-buffer's four 32-bit builds, whose walks run the
-/// game's own test on each candidate not opaque with no opaque or stepped
-/// way. The other four builds of the traced shadows, the two tiled builds
-/// of a ray for each pixel, that of a ray for every two pixels tiled and
-/// the plain build untiled, are not listed: the checks of their walks
-/// outgrow the lane conditions' store.
+/// `RAVANA_RT_CANDIDATES` are on: the traced shadows' twenty builds and the
+/// traced V-buffer's four 32-bit builds, whose walks run the game's own test
+/// on each candidate not opaque with no opaque or stepped way.
 pub(super) const SWITCHED: &[u64] = &[
     0x43ce_3255_529b_200a,
     0xc2d3_fdef_fa83_9418,
@@ -5913,6 +5910,10 @@ pub(super) const SWITCHED: &[u64] = &[
     0x08e5_0a38_1bf0_a55d,
     0x381e_f164_94cc_782d,
     0x8e5d_070d_8d47_93ea,
+    0x1250_dc06_56b3_c091,
+    0xffd9_788b_a9fe_c033,
+    0xe9c3_9e7e_fe3c_508d,
+    0xfb51_5ca9_5d69_4c18,
 ];
 
 /// The view loads, by program, that load again the view an earlier load
@@ -5992,6 +5993,34 @@ pub(super) const RELOADS: &[(u64, &[(u32, u32)])] = &[
         0x534b_3645_dd34_4ab2,
         &[(0xbd7c, 0x1a50), (0x1600c, 0x1a50)],
     ),
+    (
+        0x1250_dc06_56b3_c091,
+        &[
+            (0x146b0, 0x1a60),
+            (0x146a8, 0x1a58),
+            (0x271fc, 0x1a60),
+            (0x271f4, 0x1a58),
+        ],
+    ),
+    (
+        0xffd9_788b_a9fe_c033,
+        &[
+            (0x151f0, 0x1b6c),
+            (0x151e8, 0x1b64),
+            (0x28780, 0x1b6c),
+            (0x28778, 0x1b64),
+        ],
+    ),
+    (0xe9c3_9e7e_fe3c_508d, &[(0xc008, 0x1880), (0xc000, 0x1878)]),
+    (
+        0xfb51_5ca9_5d69_4c18,
+        &[
+            (0x13fa0, 0x1a70),
+            (0x13f98, 0x1a68),
+            (0x26408, 0x1a70),
+            (0x26400, 0x1a68),
+        ],
+    ),
 ];
 
 /// Every listed program.
@@ -6051,4 +6080,8 @@ pub(super) const TABLE: &[Listed] = &[
     BINNED_VBUFFER_NARROW_NEAR,
     TRACED_VBUFFER_NARROW,
     BINNED_VBUFFER_NARROW,
+    TEMPORAL_SHADOWS_TILED,
+    TEMPORAL_SHADOWS_HALF_TILED,
+    TRACED_SHADOWS,
+    TRACED_SHADOWS_TILED,
 ];

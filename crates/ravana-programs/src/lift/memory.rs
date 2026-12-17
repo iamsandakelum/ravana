@@ -148,23 +148,57 @@ struct Kept<'a> {
     ranges: &'a [Option<Range>],
     /// The blocks in reverse postorder.
     order: Vec<usize>,
+    /// Per block, per instruction: whether it is kept.
+    instructions: Vec<Vec<bool>>,
+    /// Per block: whether its joins are kept.
+    joined: Vec<bool>,
 }
 
-impl Kept<'_> {
+impl<'a> Kept<'a> {
+    /// The code `program` keeps around its walks `walks`, each walk's
+    /// blocks in `sets` and body in `ranges`.
+    fn new(
+        program: &'a Program,
+        walks: &'a [Walk],
+        sets: &'a [Vec<bool>],
+        ranges: &'a [Option<Range>],
+    ) -> Self {
+        let (order, _) = reverse_postorder(program);
+        let inside = |block: usize| sets.iter().any(|set| set[block]);
+        let bodies = || ranges.iter().flatten();
+        let instructions = program
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(block, held)| {
+                let walked = inside(block);
+                (0..held.ops.len())
+                    .map(|op| !walked || bodies().any(|range| range.contains(block, op)))
+                    .collect()
+            })
+            .collect();
+        let joined = (0..program.blocks.len())
+            .map(|block| !inside(block) || bodies().any(|range| range.joins(block)))
+            .collect();
+        Self {
+            program,
+            walks,
+            sets,
+            ranges,
+            order,
+            instructions,
+            joined,
+        }
+    }
+
     /// Whether the instruction at place `op` of block `block` is kept.
     fn op(&self, block: usize, op: usize) -> bool {
-        !self.sets.iter().any(|set| set[block])
-            || self
-                .ranges
-                .iter()
-                .flatten()
-                .any(|range| range.contains(block, op))
+        self.instructions[block][op]
     }
 
     /// Whether block `block`'s joins are kept.
     fn joins(&self, block: usize) -> bool {
-        !self.sets.iter().any(|set| set[block])
-            || self.ranges.iter().flatten().any(|range| range.joins(block))
+        self.joined[block]
     }
 
     /// The kept instructions, by block and place.
@@ -269,6 +303,9 @@ impl Kept<'_> {
                     .enumerate()
                     .filter(|(place, _)| self.op(block, *place))
                 {
+                    if !reads_followed(op, &of) {
+                        continue;
+                    }
                     let new = match data_sources(op) {
                         Some(data) => lanes.sources(&of, op, block, &data),
                         None => Node::FALSE,
@@ -296,6 +333,9 @@ impl Kept<'_> {
         op: usize,
     ) -> bool {
         let held = &self.program.blocks[block].ops[op];
+        if !reads_followed(held, of) {
+            return false;
+        }
         let operands = operand_reads(self.program, held);
         let used = lanes.used(of, held, block, &operands);
         let node = used
@@ -303,6 +343,13 @@ impl Kept<'_> {
             .fold(Node::FALSE, |all, &(_, node)| lanes.or(all, node));
         lanes.runs(block, op, node)
     }
+}
+
+/// Whether `op` reads a value `of` follows, which holds only values some
+/// lane carries what it follows in: an instruction reading none passes
+/// nothing on.
+fn reads_followed(op: &Op, of: &FastMap<Value, Node>) -> bool {
+    op.reads.iter().any(|(_, value)| of.contains_key(value))
 }
 
 /// `of` with the lanes `node` added to `value`'s; whether that changed it.
@@ -421,14 +468,7 @@ pub(super) fn check(
     ranges: &[Option<Range>],
 ) -> Result<(), String> {
     let walks = listed.walks;
-    let (order, _) = reverse_postorder(program);
-    let kept = Kept {
-        program,
-        walks,
-        sets,
-        ranges,
-        order,
-    };
+    let kept = Kept::new(program, walks, sets, ranges);
     let views = walk_views(program, walks, &kept.order)?;
     let at = found_loads(program, walks, sets, ranges)?;
     let pointers = Pointers {
@@ -471,19 +511,24 @@ pub(super) fn check(
 }
 
 /// Each walk's view words, checked to feed its node test: in the 64-bit
-/// form its node address, in the 32-bit form its descriptor's base.
+/// form its node address, in the 32-bit form its descriptor's base. What
+/// a view load's words reach is followed once, for every walk tracing it.
 fn walk_views(
     program: &Program,
     walks: &[Walk],
     order: &[usize],
 ) -> Result<Vec<FastSet<Value>>, String> {
     let mut views = Vec::new();
+    let mut reached: FastMap<u32, FastSet<Value>> = FastMap::default();
     for walk in walks {
         let words = view_words(program, walk.view)?;
-        let mut from = words.clone();
-        while order.iter().fold(false, |changed, &block| {
-            follow(&program.blocks[block], &mut from) | changed
-        }) {}
+        let from = reached.entry(walk.view).or_insert_with(|| {
+            let mut from = words.clone();
+            while order.iter().fold(false, |changed, &block| {
+                follow(&program.blocks[block], &mut from) | changed
+            }) {}
+            from
+        });
         let (_, test) = op_at(program, walk.test).ok_or("the node test is gone")?;
         let memory = test.fields.memory.unwrap_or_default();
         let fed = |register: Register| {
@@ -730,11 +775,12 @@ fn group_pointers(
 }
 
 /// Each listed load takes its address from its own walk: a root from its
-/// view, followed outside the walks; a field from the pointers of its
-/// walk's group and the bases loaded through them, and in no lane from
-/// another walk's, whose committed fields its group's registers do not
-/// hold; a candidate's field from its walk's candidate pointers. The
-/// conditions each group's or walk's loads take are given back after them.
+/// view, followed outside the walks once for each view load; a field from
+/// the pointers of its walk's group and the bases loaded through them, and
+/// in no lane from another walk's, whose committed fields its group's
+/// registers do not hold; a candidate's field from its walk's candidate
+/// pointers. The conditions each group's or walk's loads take are given
+/// back after them.
 fn load_sources(
     program: &Program,
     kept: &Kept<'_>,
@@ -744,20 +790,24 @@ fn load_sources(
 ) -> Result<(), String> {
     let walks = kept.walks;
     let inside = |block: usize| kept.sets.iter().any(|set| set[block]);
+    let mut reached: FastMap<u32, FastSet<Value>> = FastMap::default();
     for (&offset, &(walk, what, block, place)) in at {
         if what != Loaded::Root {
             continue;
         }
-        let mut from = views[walk].clone();
-        while kept
-            .order
-            .iter()
-            .filter(|&&block| !inside(block))
-            .fold(false, |changed, &block| {
-                follow(&program.blocks[block], &mut from) | changed
-            })
-        {}
-        if !reads_any(program, &program.blocks[block].ops[place], &from) {
+        let from = reached.entry(walks[walk].view).or_insert_with(|| {
+            let mut from = views[walk].clone();
+            while kept
+                .order
+                .iter()
+                .filter(|&&block| !inside(block))
+                .fold(false, |changed, &block| {
+                    follow(&program.blocks[block], &mut from) | changed
+                })
+            {}
+            from
+        });
+        if !reads_any(program, &program.blocks[block].ops[place], from) {
             return Err(format!(
                 "the root load at {offset:#x} does not take its address from its walk's view"
             ));
@@ -862,6 +912,15 @@ struct Derived {
     kinds: FastMap<Value, Node>,
 }
 
+impl Derived {
+    /// Whether `op` reads a value any of the maps follows.
+    fn follows(&self, op: &Op) -> bool {
+        [&self.made, &self.inexact, &self.chooser, &self.kinds]
+            .into_iter()
+            .any(|map| reads_followed(op, map))
+    }
+}
+
 /// Whether `op` takes the three low bits of `register` alone.
 fn kind_bits(op: &Op, register: Register) -> bool {
     let Some(vgpr) = super::vgpr_of(register) else {
@@ -947,7 +1006,9 @@ fn follow_pointers(
                 .enumerate()
                 .filter(|(place, _)| kept.op(block, *place))
             {
-                changed |= follow_op(program, lanes, &mut found, op, (block, place));
+                if found.follows(op) {
+                    changed |= follow_op(program, lanes, &mut found, op, (block, place));
+                }
             }
         }
         for map in [
@@ -1060,6 +1121,9 @@ fn pointer_uses(
     }
     for (block, place) in kept.ops() {
         let op = &program.blocks[block].ops[place];
+        if !reads_followed(op, &found.chooser) && !reads_followed(op, &found.made) {
+            continue;
+        }
         let operands = reads_of(program, op);
         let offset = op.machine.offset;
         for (register, node) in lanes.used(&found.chooser, op, block, &operands) {
@@ -1164,6 +1228,9 @@ fn derived_uses(
     let holds = held_from(program, kept, lanes, seed).ok_or(Refused::TooLarge)?;
     for (block, place) in kept.ops() {
         let op = &program.blocks[block].ops[place];
+        if !reads_followed(op, &holds) {
+            continue;
+        }
         let operands = reads_of(program, op);
         let mut read: BTreeSet<Register> = BTreeSet::new();
         for (register, node) in lanes.used(&holds, op, block, &operands) {
@@ -1212,6 +1279,9 @@ fn held_from(
                 .enumerate()
                 .filter(|(place, _)| kept.op(block, *place))
             {
+                if (block, place) != seed && !reads_followed(op, &holds) {
+                    continue;
+                }
                 let new = if (block, place) == seed {
                     Node::TRUE
                 } else {

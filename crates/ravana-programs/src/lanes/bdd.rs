@@ -113,6 +113,8 @@ pub struct Store {
     variables: FastMap<Atom, u32>,
     /// Whether a node was refused for want of room.
     overflow: bool,
+    /// The most nodes it holds: [`NODE_LIMIT`] unless set otherwise.
+    limit: usize,
 }
 
 impl Default for Store {
@@ -131,7 +133,13 @@ impl Store {
             atoms: Vec::new(),
             variables: FastMap::default(),
             overflow: false,
+            limit: NODE_LIMIT,
         }
+    }
+
+    /// Sets the most nodes it holds to `limit`.
+    pub(crate) const fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
     }
 
     /// The store's place now, to come back to with [`Self::rollback`]: how
@@ -263,7 +271,7 @@ impl Store {
         if let Some(&node) = self.unique.get(&(variable, low, high)) {
             return node;
         }
-        if self.nodes.len() >= NODE_LIMIT {
+        if self.nodes.len() >= self.limit {
             self.overflow = true;
             return Node::FALSE;
         }

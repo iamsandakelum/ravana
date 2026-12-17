@@ -946,7 +946,7 @@ fn stepped_programs_lift_and_validate() {
 
 /// With the switch of candidate walks, the walks capped are those whose
 /// queries decide candidates: every walk with a body and every walk without
-/// one that splits its candidates by facing, 242 through the table; none
+/// one that splits its candidates by facing, 362 through the table; none
 /// without the switch. Under the default switches no query is made opaque
 /// and no walk steps, whatever the opaque, see-through and steps switches
 /// say: each traces with its walk's own flags, which D3D12 takes.
@@ -981,7 +981,7 @@ fn capped_walks_trace_with_their_own_flags() {
             ordinal += 1;
         }
     }
-    assert_eq!(capping, 242);
+    assert_eq!(capping, 362);
 }
 
 /// A capped walk's steps read back with their mark, apart from a stepped
@@ -1061,11 +1061,12 @@ fn capped_steps_keep_a_count() {
 
 /// Every listed program found in the game's archive, translated for a card
 /// of 32-lane waves with the switch of candidate walks, lifts as it does
+/// without it, but for those [`SWITCHED`] lists, which keep their walks
 /// without it, and every program lifted lowers to one the validator takes;
-/// a lifted program holding a walk the switch caps lowers otherwise than
-/// with the switch at `0`, every other the same. The eleven programs whose
-/// queries were made opaque are among those lifted. Skipped without
-/// `RAVANA_GAME_DIR`.
+/// a lifted program holding a walk the switch caps, or one of those, lowers
+/// otherwise than with the switch at `0`, every other the same. The eleven
+/// programs whose queries were made opaque are among those lifted. Skipped
+/// without `RAVANA_GAME_DIR`.
 #[test]
 fn capped_programs_lift_and_validate() {
     let Some(archive) = crate::pack::tests::game_archive() else {
@@ -1102,14 +1103,19 @@ fn capped_programs_lift_and_validate() {
             .take(walks)
             .any(|ordinal| capped(ordinal, true));
         let (on, off) = (made(data, true), made(data, false));
-        assert_eq!(on.lift, off.lift, "{short:016x}");
+        let switched = SWITCHED.contains(&short);
+        if switched {
+            assert_eq!(off.lift, None, "{short:016x}");
+        } else {
+            assert_eq!(on.lift, off.lift, "{short:016x}");
+        }
         let whole = matches!(on.lift, Some(Lifted::Walks(_)));
         if whole {
             lifted.push(short);
         }
         let [on, off] =
             [on, off].map(|program| crate::dxil::tests::signed(&program.finished.container));
-        assert_eq!(on != off, whole && holds, "{short:016x}");
+        assert_eq!(on != off, whole && (holds || switched), "{short:016x}");
     }
     for key in OPAQUE {
         assert!(lifted.contains(key), "{key:016x}");
@@ -1141,7 +1147,7 @@ fn switched_programs_need_their_switches() {
     for short in keys().filter(|short| !SWITCHED.contains(short)) {
         assert!(taken(short, &on) && taken(short, &off) && taken(short, &uncapped));
     }
-    assert_eq!(SWITCHED.len(), 20);
+    assert_eq!(SWITCHED.len(), 24);
 }
 
 /// Each listed walk's spares and committed fields: below 256 for every
@@ -1188,7 +1194,7 @@ fn walks_share_spares_where_their_own_run_out() {
             }
         }
     }
-    assert!(shared >= 7, "{shared}");
+    assert!(shared >= 11, "{shared}");
 }
 
 /// The programs the switch of the traced shadows and V-buffers covers, read

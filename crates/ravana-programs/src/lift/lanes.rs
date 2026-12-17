@@ -8,8 +8,10 @@
 //! value of them and takes in every lane it took in before: that errs
 //! toward "live" and "derived", never away from them. The lane form's
 //! conditions are taken with the decided atoms set at once, and the store
-//! then keeps only what they reach; each check gives back the conditions it
-//! made, so a program of many walks needs room for one check at a time.
+//! then keeps only what they reach, as it does again once the walks' atoms
+//! are forgotten and after each flag decided; each check gives back the
+//! conditions it made, so a program of many walks needs room for one check
+//! at a time.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,13 +23,21 @@ use crate::isa::Encoding;
 use crate::isa::Operand;
 use crate::isa::effects::Register;
 use crate::isa::fields::{EXEC, Field};
-use crate::lanes::bdd::{Atom, Mark, MeetCache, Node, Store};
+use crate::lanes::bdd::{Atom, Mark, MeetCache, Node, Renamed, Store};
 use crate::lanes::form::LaneExit;
 use crate::prepare::Prepared;
 
 /// Why a check gave up: a condition outgrew the store, after which every
 /// condition made is wrong.
 pub(super) const TOO_LARGE: &str = "lane conditions too large";
+
+/// The most nodes the store of the checks holds: four times a lane form's,
+/// about 300 MiB at its fullest. The largest trace programs, of 36 walks,
+/// keep up to 1.5 million nodes of conditions while the constants their
+/// VGPRs hold are followed, and the store grows to twice what it keeps
+/// before it is compacted ([`CROWDED`]); a program that outgrows even this
+/// keeps its walks.
+const NODE_ROOM: usize = 1 << 23;
 
 /// The block of a read by an instruction that reads other lanes'
 /// registers: no write on the reading lane's way ends it, and it always
@@ -40,6 +50,9 @@ pub(super) type Reads = BTreeMap<usize, Node>;
 
 /// Live registers with the reads that may see them.
 pub(super) type Live = BTreeMap<Register, Reads>;
+
+/// A mask joined at a block: its atom and what each predecessor brings.
+type Join = (Node, Vec<Node>);
 
 /// The lane conditions of a program form.
 #[derive(Debug)]
@@ -62,7 +75,7 @@ pub(super) struct Lanes<'a> {
     pub(super) within: Vec<Vec<usize>>,
     /// Per block: its mask joins, each its atom and what each predecessor
     /// brings.
-    joins: Vec<Vec<(Node, Vec<Node>)>>,
+    joins: Vec<Vec<Join>>,
     /// Each instruction's guard, by block and place.
     pub(super) guards: Vec<Vec<Option<Node>>>,
     /// What holds in every lane entering each block.
@@ -97,6 +110,7 @@ impl<'a> Lanes<'a> {
         let program = &prepared.program;
         let form = &prepared.lanes;
         let mut store = form.store.clone();
+        store.set_limit(NODE_ROOM);
         let (order, index) = reverse_postorder(program);
         let served = served(program, &order);
         let decided = decided(prepared, &served, &mut store);
@@ -126,18 +140,9 @@ impl<'a> Lanes<'a> {
             })
             .collect();
         let count = program.blocks.len();
-        let mut defs = FastMap::default();
-        for (block, held) in program.blocks.iter().enumerate() {
-            defs.extend(held.phis.iter().map(|phi| (phi.value, block)));
-            defs.extend(
-                held.ops
-                    .iter()
-                    .flat_map(|op| op.writes.iter())
-                    .map(|&(_, value)| (value, block)),
-            );
-        }
+        let defs = definitions(program);
         let gone: FastSet<Value> = served.iter().flat_map(|served| served.joins).collect();
-        let mut joins: Vec<Vec<(Node, Vec<Node>)>> = vec![Vec::new(); count];
+        let mut joins: Vec<Vec<Join>> = vec![Vec::new(); count];
         for (id, brought) in form.joins.iter().filter(|(id, _)| !gone.contains(id)) {
             if let (Some(&block), Some(atom)) = (defs.get(id), store.existing(Atom::Join(*id))) {
                 let brought = brought
@@ -158,7 +163,13 @@ impl<'a> Lanes<'a> {
         let loops = natural_loops(program, &order, &index);
         let within = loops_within(&loops, &index);
         if !store.overflowed() {
-            compacted(&mut store, &mut guards, &mut reach, &mut when, &mut joins);
+            compacted(
+                &mut store,
+                &mut guards,
+                &mut reach,
+                &mut when,
+                (&mut joins, &[]),
+            );
         }
         if store.overflowed() {
             return Err(String::from(TOO_LARGE));
@@ -193,6 +204,36 @@ impl<'a> Lanes<'a> {
     /// Whether the store overflowed.
     pub(super) const fn overflowed(&self) -> bool {
         self.store.overflowed()
+    }
+
+    /// The store kept to what the lanes' conditions, the pairs `pairs` and
+    /// the nodes `nodes` reach, each renamed, and the remembered searches
+    /// forgotten, as the nodes they name take other places; nothing once
+    /// the store has overflowed.
+    fn compact(&mut self, pairs: &mut [(Node, Node)], nodes: &mut [Node]) {
+        if self.store.overflowed() {
+            return;
+        }
+        let kept: Vec<Node> = pairs
+            .iter()
+            .flat_map(|&(atom, by)| [atom, by])
+            .chain(nodes.iter().copied())
+            .collect();
+        let renamed = compacted(
+            &mut self.store,
+            &mut self.guards,
+            &mut self.reach,
+            &mut self.when,
+            (&mut self.joins, &kept),
+        );
+        for (atom, by) in pairs.iter_mut() {
+            *atom = renamed.of(*atom);
+            *by = renamed.of(*by);
+        }
+        for node in nodes.iter_mut() {
+            *node = renamed.of(*node);
+        }
+        self.meets = MeetCache::default();
     }
 
     /// The store's place now, for [`Self::rollback`].
@@ -241,6 +282,7 @@ impl<'a> Lanes<'a> {
                 self.reach[block] = self.forget_walks(self.reach[block]);
             }
         }
+        self.compact(&mut [], &mut []);
         let (order, _) = reverse_postorder(self.program);
         self.decide_flags(&order);
     }
@@ -562,39 +604,53 @@ impl<'a> Lanes<'a> {
         }
     }
 
-    /// The lanes in which each VGPR value of the program holds `constant`,
-    /// or, when not `equal`, a constant other than it, as the moves of
-    /// constants into VGPRs give them under their guards and the joins
-    /// carry them, the blocks taken in reverse postorder `order`; none
-    /// where they did not settle within [`PASSES`] passes or the store
-    /// overflowed.
+    /// The lanes in which each VGPR value of `feeding` holds a constant
+    /// `from` takes, as the moves of constants into VGPRs give them under
+    /// their guards and the joins carry them, the blocks taken in reverse
+    /// postorder `order`; none where they did not settle within [`PASSES`]
+    /// passes or the store overflowed. A value of `feeding` takes in only
+    /// values of it, so each comes out as it would with every VGPR value
+    /// followed. Each step takes in what the moves give in a union of lanes,
+    /// so the lanes of constants taken apart, once each settled, are those
+    /// of them taken together. Where the store grows past [`CROWDED`] it is
+    /// kept to what the lanes' conditions, the values so far, the pairs
+    /// `pairs` and the nodes `nodes` reach, each renamed.
     fn constant_lanes(
         &mut self,
         order: &[usize],
-        constant: u32,
-        equal: bool,
+        (from, feeding): (&dyn Fn(u32) -> bool, &FastSet<Value>),
+        (pairs, nodes): (&mut [(Node, Node)], &mut [Node]),
     ) -> Option<FastMap<Value, Node>> {
         let program = self.program;
         let mut of: FastMap<Value, Node> = FastMap::default();
+        let mut room = CROWDED.max(2 * self.store.nodes());
         for _ in 0..PASSES {
             let mut changed = false;
             for &block in order {
                 let held = &program.blocks[block];
-                for phi in held.phis.iter().filter(|phi| phi.register.is_vector()) {
+                for phi in held
+                    .phis
+                    .iter()
+                    .filter(|phi| phi.register.is_vector() && feeding.contains(&phi.value))
+                {
                     let node = self.phi(&of, block, phi);
                     changed |= of.insert(phi.value, node) != Some(node);
                 }
                 for (place, op) in held.ops.iter().enumerate() {
                     let new = match moved_constant(op) {
-                        Some(held) if (held == constant) == equal => Node::TRUE,
+                        Some(held) if from(held) => Node::TRUE,
                         _ => Node::FALSE,
                     };
                     for &(register, value) in &op.writes {
-                        if register.is_vector() {
+                        if register.is_vector() && feeding.contains(&value) {
                             let node = self.written(&of, op, (block, place), register, new);
                             changed |= of.insert(value, node) != Some(node);
                         }
                     }
+                }
+                if self.store.nodes() > room {
+                    self.compact_values(&mut of, (pairs, nodes));
+                    room = CROWDED.max(2 * self.store.nodes());
                 }
             }
             if self.store.overflowed() {
@@ -607,6 +663,55 @@ impl<'a> Lanes<'a> {
         None
     }
 
+    /// [`Self::compact`] keeping the pairs `pairs`, the nodes `nodes` and
+    /// the values of `of`, each renamed.
+    fn compact_values(
+        &mut self,
+        of: &mut FastMap<Value, Node>,
+        (pairs, nodes): (&mut [(Node, Node)], &mut [Node]),
+    ) {
+        let mut all: Vec<Node> = nodes.to_vec();
+        all.extend(of.values().copied());
+        self.compact(pairs, &mut all);
+        nodes.copy_from_slice(&all[..nodes.len()]);
+        for (node, &renamed) in of.values_mut().zip(&all[nodes.len()..]) {
+            *node = renamed;
+        }
+    }
+
+    /// Per group of the constants moved into VGPRs, each of `constants`
+    /// alone and then every other one, the lanes in which the VGPR value of
+    /// each flag of `found` holds one of the group's, as
+    /// [`Self::constant_lanes`] finds them over `feeding`, the blocks taken
+    /// in reverse postorder `order`: group after group, each flag's in the
+    /// order of `found`; with whether each group's settled. Between groups
+    /// the store keeps only these lanes.
+    fn held_at_flags(
+        &mut self,
+        order: &[usize],
+        (constants, found): (&[u32], &[Flag]),
+        feeding: &FastSet<Value>,
+    ) -> (Vec<Node>, Vec<bool>) {
+        let mut held = Vec::with_capacity((constants.len() + 1) * found.len());
+        let mut settled = Vec::with_capacity(constants.len() + 1);
+        for group in 0..=constants.len() {
+            let from = |moved: u32| match constants.get(group) {
+                Some(&constant) => moved == constant,
+                None => constants.binary_search(&moved).is_err(),
+            };
+            let of = self.constant_lanes(order, (&from, feeding), (&mut [], &mut held));
+            settled.push(of.is_some());
+            held.extend(found.iter().map(|flag| {
+                of.as_ref()
+                    .and_then(|of| of.get(&flag.value))
+                    .copied()
+                    .unwrap_or(Node::FALSE)
+            }));
+            self.compact(&mut [], &mut held);
+        }
+        (held, settled)
+    }
+
     /// Decides the compares of a VGPR with a constant in which every lane
     /// running one holds there a constant the moves into the VGPR and the
     /// joins it passes give, as a flag kept in a VGPR is: each lane bit of
@@ -614,7 +719,11 @@ impl<'a> Lanes<'a> {
     /// constant it is compared with, or another, as the compare asks, the
     /// blocks taken in reverse postorder `order`. A compare where a lane
     /// running it may hold a value no move gave, or two, or whose lanes
-    /// name an atom born in a walk, stays a lane condition of its own.
+    /// name an atom born in a walk, stays a lane condition of its own. The
+    /// lanes holding each constant compared, and any other constant moved,
+    /// are found once each; those holding a constant other than one
+    /// compared are the union of the other groups' lanes, or, where one of
+    /// those did not settle, found with all of them as one group.
     fn decide_flags(&mut self, order: &[usize]) {
         let found = flags(self.program);
         let moved: BTreeSet<u32> = self
@@ -624,27 +733,64 @@ impl<'a> Lanes<'a> {
             .flat_map(|block| block.ops.iter())
             .filter_map(moved_constant)
             .collect();
-        let constants: BTreeSet<u32> = found
+        let constants: Vec<u32> = found
             .iter()
             .map(|flag| flag.constant)
             .filter(|constant| moved.contains(constant))
+            .collect::<BTreeSet<u32>>()
+            .into_iter()
             .collect();
+        let found: Vec<Flag> = found
+            .into_iter()
+            .filter(|flag| constants.binary_search(&flag.constant).is_ok())
+            .collect();
+        let feeding = feeding(self.program, &found);
+        let (mut held, settled) = self.held_at_flags(order, (&constants, &found), &feeding);
+        if self.store.overflowed() {
+            return;
+        }
+        let count = found.len();
         let mut decided: Vec<(Node, Node)> = Vec::new();
-        for constant in constants {
-            let (Some(equal), Some(other)) = (
-                self.constant_lanes(order, constant, true),
-                self.constant_lanes(order, constant, false),
-            ) else {
+        for (group, &constant) in constants.iter().enumerate() {
+            if !settled[group] {
                 continue;
-            };
-            for flag in found.iter().filter(|flag| flag.constant == constant) {
+            }
+            let apart = settled
+                .iter()
+                .enumerate()
+                .all(|(other, &done)| done || other == group);
+            let mut other = vec![Node::FALSE; count];
+            if apart {
+                for (index, flag) in found.iter().enumerate() {
+                    if flag.constant != constant {
+                        continue;
+                    }
+                    for rest in (0..settled.len()).filter(|&rest| rest != group) {
+                        other[index] = self.store.or(other[index], held[rest * count + index]);
+                    }
+                }
+            } else {
+                let Some(of) = self.constant_lanes(
+                    order,
+                    (&|moved| moved != constant, &feeding),
+                    (&mut decided, &mut held),
+                ) else {
+                    continue;
+                };
+                for (index, flag) in found.iter().enumerate() {
+                    other[index] = of.get(&flag.value).copied().unwrap_or(Node::FALSE);
+                }
+            }
+            for (index, flag) in found
+                .iter()
+                .enumerate()
+                .filter(|(_, flag)| flag.constant == constant)
+            {
                 let Some(atom) = self.store.existing(Atom::Lane(flag.mask)) else {
                     continue;
                 };
-                let held =
-                    |of: &FastMap<Value, Node>| of.get(&flag.value).copied().unwrap_or(Node::FALSE);
-                let is = self.at_use(held(&equal), flag.value, flag.block);
-                let not = self.at_use(held(&other), flag.value, flag.block);
+                let is = self.at_use(held[group * count + index], flag.value, flag.block);
+                let not = self.at_use(other[index], flag.value, flag.block);
                 let run = match self.guards[flag.block][flag.place] {
                     Some(guard) => self.store.and(self.reach[flag.block], guard),
                     None => self.reach[flag.block],
@@ -666,15 +812,38 @@ impl<'a> Lanes<'a> {
                 });
                 decided.push((atom, lanes));
             }
+            self.compact(&mut decided, &mut held);
         }
-        for (atom, by) in decided {
+        while !decided.is_empty() {
+            let (atom, by) = decided.remove(0);
             self.decide(atom, by);
+            self.compact(&mut decided, &mut []);
         }
     }
 }
 
+/// The block defining each value of `program`.
+fn definitions(program: &Program) -> FastMap<Value, usize> {
+    let mut defs = FastMap::default();
+    for (block, held) in program.blocks.iter().enumerate() {
+        defs.extend(held.phis.iter().map(|phi| (phi.value, block)));
+        defs.extend(
+            held.ops
+                .iter()
+                .flat_map(|op| op.writes.iter())
+                .map(|&(_, value)| (value, block)),
+        );
+    }
+    defs
+}
+
 /// The passes [`Lanes::constant_lanes`] takes at most to settle.
 const PASSES: usize = 8;
+
+/// The nodes past which [`Lanes::constant_lanes`] keeps the store to what
+/// it still needs, and then again past twice what that left: a pass over a
+/// large program makes many conditions on the way to the few it keeps.
+const CROWDED: usize = 1 << 20;
 
 /// A compare of a VGPR with a constant, as a flag kept in a VGPR is
 /// tested.
@@ -777,6 +946,36 @@ fn flags(program: &Program) -> Vec<Flag> {
     found
 }
 
+/// The VGPR values whose lanes holding a constant decide those of the
+/// values `flags` compare: those values, and over and over the arguments of
+/// a join making one and the value of its register a write making one
+/// reads, the only values [`Lanes::constant_lanes`] takes in.
+fn feeding(program: &Program, flags: &[Flag]) -> FastSet<Value> {
+    let mut from: FastMap<Value, Vec<Value>> = FastMap::default();
+    for held in &program.blocks {
+        for phi in held.phis.iter().filter(|phi| phi.register.is_vector()) {
+            from.insert(phi.value, phi.arguments.clone());
+        }
+        for op in &held.ops {
+            for &(register, value) in op
+                .writes
+                .iter()
+                .filter(|(register, _)| register.is_vector())
+            {
+                from.insert(value, op.read(register).into_iter().collect());
+            }
+        }
+    }
+    let mut feeding = FastSet::default();
+    let mut waiting: Vec<Value> = flags.iter().map(|flag| flag.value).collect();
+    while let Some(value) = waiting.pop() {
+        if feeding.insert(value) {
+            waiting.extend(from.get(&value).into_iter().flatten().copied());
+        }
+    }
+    feeding
+}
+
 /// The atoms, in `store`, of the lane bits of the compares of the per-lane
 /// resource loops `prepared`'s trace proved.
 fn proven_atoms(prepared: &Prepared, store: &mut Store) -> Vec<Node> {
@@ -844,15 +1043,16 @@ impl Lowering {
     }
 }
 
-/// `store` kept to what the conditions `guards`, `reach`, `when` and the
-/// joins' atoms and conditions reach, each renamed as its node was.
+/// `store` kept to what the conditions `guards`, `reach`, `when`, the
+/// joins' atoms and conditions and the nodes `kept` reach, each condition
+/// renamed as its node was; what became of each node.
 fn compacted(
     store: &mut Store,
     guards: &mut [Vec<Option<Node>>],
     reach: &mut [Node],
     when: &mut [Option<Node>],
-    joins: &mut [Vec<(Node, Vec<Node>)>],
-) {
+    (joins, kept): (&mut [Vec<Join>], &[Node]),
+) -> Renamed {
     let roots: Vec<Node> = guards
         .iter()
         .flatten()
@@ -866,6 +1066,7 @@ fn compacted(
                 .flatten()
                 .flat_map(|(atom, brought)| std::iter::once(*atom).chain(brought.iter().copied())),
         )
+        .chain(kept.iter().copied())
         .collect();
     let renamed = store.compact(roots);
     for node in guards
@@ -883,6 +1084,7 @@ fn compacted(
             *node = renamed.of(*node);
         }
     }
+    renamed
 }
 
 /// The atoms of `store` whose value the checks know, each with what it is:
