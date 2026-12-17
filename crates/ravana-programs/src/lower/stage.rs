@@ -388,15 +388,16 @@ impl Attempt<'_> {
 
     /// The stores of a mesh program's export to `target` of `channels`, to
     /// the per-primitive outputs where `primitive`, else the per-vertex
-    /// ones: the position's channels, the distances, or a parameter row's;
-    /// none for a target with no output.
+    /// ones: the position's channels, the distances, or a parameter row's,
+    /// none of the elements the pipeline leaves out; none for a target with
+    /// no output.
     ///
     /// # Errors
     ///
-    /// Refuses positions past the first, an output no element holds, a
-    /// primitive's indices, a 16-bit per-primitive output and a dword
-    /// stored to an output the console holds in 16 bits; returns why a
-    /// value is missing.
+    /// Refuses positions past the first, an output no element holds that
+    /// the pipeline does not leave out, a primitive's indices, a 16-bit
+    /// per-primitive output and a dword stored to an output the console
+    /// holds in 16 bits; returns why a value is missing.
     pub(super) fn mesh_stores(
         &mut self,
         target: Target,
@@ -430,7 +431,9 @@ impl Attempt<'_> {
                 } else {
                     &self.out.outputs
                 };
-                if !(0..4).any(|channel| covering(list, output.row, channel).is_some()) {
+                if !(0..4).any(|channel| covering(list, output.row, channel).is_some())
+                    && !self.left_row(primitive, output.row)
+                {
                     return Err(NO_OUTPUT);
                 }
                 if primitive && output.half {
@@ -441,6 +444,15 @@ impl Attempt<'_> {
             Target::Color(_) | Target::Depth => return Err(NO_OUTPUT),
         }
         Ok(stores)
+    }
+
+    /// Whether the pipeline leaves out an element of row `row` of a mesh
+    /// program's per-primitive outputs where `primitive`, else of its
+    /// per-vertex ones.
+    fn left_row(&self, primitive: bool, row: u8) -> bool {
+        self.left_rows[usize::from(primitive)]
+            .checked_shr(u32::from(row))
+            .is_some_and(|rows| rows & 1 != 0)
     }
 
     /// The stores of a parameter export of `channels` to row `row` of the

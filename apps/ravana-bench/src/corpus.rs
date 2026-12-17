@@ -15,11 +15,13 @@
 //! counted; the pipeline pack's graphics pipelines are then laid out from
 //! their stages' translations, as the host lays out their root signatures,
 //! and the mesh emissions counted by how each set its counts and how many
-//! of their outputs they stored where made. With `--exact <folder>` the
-//! programs the exact forms work follows are listed there too, the pipeline
-//! pack's mesh and pixel pairs read first.
+//! of their outputs they stored where made; the mesh programs past the
+//! PC's 32 KiB are listed with the pixel programs the pack pairs them with,
+//! each pair translated as the runtime takes it (`unread`). With `--exact
+//! <folder>` the programs the exact forms work follows are listed there
+//! too, the pipeline pack's mesh and pixel pairs read first.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,6 +33,7 @@ use anyhow::{Context, Result};
 use crate::exact::{self, Wanted};
 use crate::lowering::{self, Lowered};
 use crate::pipelines::Pipelines;
+use crate::unread;
 use ravana_programs::archive::{self, Record};
 use ravana_programs::container::{Container, Tag};
 use ravana_programs::dxil::container::Kind;
@@ -177,6 +180,9 @@ struct Tally {
     failed: u64,
     /// The first of them, and why.
     failures: Vec<String>,
+    /// The place among the records of each container read, by the digest
+    /// its `HASH` part holds.
+    places: HashMap<[u8; 16], usize>,
 }
 
 impl Tally {
@@ -254,6 +260,7 @@ impl Tally {
         }
         self.taken += other.taken;
         self.lowered.merge(other.lowered);
+        self.places.extend(other.places);
         for (reason, count) in other.turned {
             *self.turned.entry(reason).or_default() += count;
         }
@@ -459,6 +466,12 @@ pub(crate) fn run(game_dir: &Path, reference: Option<&Path>, exact: Option<&Path
     );
     pipelines.report(&mut out, &tally.lowered.kept);
     mesh_report(&mut out);
+    unread::report(
+        &mut out,
+        (&records, &tally.places),
+        &tally.lowered.meshes,
+        &pipelines,
+    );
     if let (Some(folder), Some(wanted)) = (exact, &wanted) {
         exact::report(&mut out, folder, &tally.lowered.exact, wanted)?;
     }
@@ -542,7 +555,11 @@ fn work(
     wanted: Option<&Wanted>,
 ) -> Tally {
     let mut tally = Tally::default();
-    while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
+    loop {
+        let at = next.fetch_add(1, Ordering::Relaxed);
+        let Some(record) = records.get(at) else {
+            break;
+        };
         let name = record.name.map_or_else(
             || format!("record at {:#x}", record.offset),
             ToOwned::to_owned,
@@ -564,6 +581,7 @@ fn work(
             continue;
         }
         tally.containers += 1;
+        tally.places.insert(exact::digest(&container), at);
         examine(&container, &name, &mut tally, wanted);
     }
     tally

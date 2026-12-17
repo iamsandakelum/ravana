@@ -8,11 +8,13 @@
 //! under its edge flag, and bit 31 culls it.
 
 use super::attempt::Attempt;
+use super::options::LeftOut;
 use super::request::Count;
 use crate::dxil::MeshOutputs;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
-use crate::emit::console_signature::ConsoleSignatures;
+use crate::emit::console_signature::{ConsoleElement, ConsoleSignatures};
+use crate::emit::unread::{OUTPUT_BYTES, output_size};
 use crate::native::Mesh;
 
 /// Why a mesh program drawing anything but triangles is refused.
@@ -33,23 +35,14 @@ const MOST_THREADS: u32 = 128;
 /// The most vertices or primitives a host's mesh group writes.
 const MOST_OUTPUTS: u32 = 256;
 
-/// The bytes of outputs a host's mesh group holds.
-const OUTPUT_BYTES: u32 = 32 * 1024;
-
-/// The bytes of an output component.
-const COMPONENT_BYTES: u32 = 4;
-
-/// The multiple the validator rounds the maxima up to.
-const COUNT_STEP: u32 = 32;
-
 /// The bits of a vertex index in a primitive export's field.
 const INDEX_BITS: u32 = 0x1FF;
 
-/// The maxima mesh program `mesh` writes with `signatures`: its own where
-/// its outputs fit the host's 32 KiB, else both at most its thread count,
-/// as each lane writes only its own vertex and primitive. Outputs past the
-/// 32 KiB even then keep the lower maxima, which the drivers take, unless
-/// `strict`.
+/// The maxima mesh program `mesh` writes with `signatures`, the outputs
+/// `left_out` names left out: its own where its outputs fit the host's
+/// 32 KiB, else both at most its thread count, as each lane writes only its
+/// own vertex and primitive. Outputs past the 32 KiB even then keep the
+/// lower maxima, which the drivers take, unless `strict`.
 ///
 /// # Errors
 ///
@@ -58,6 +51,7 @@ const INDEX_BITS: u32 = 0x1FF;
 pub(super) fn mesh_outputs(
     mesh: &Mesh,
     signatures: &ConsoleSignatures,
+    left_out: LeftOut,
     strict: bool,
 ) -> Result<MeshOutputs, &'static str> {
     if mesh.topology != TRIANGLES {
@@ -69,18 +63,17 @@ pub(super) fn mesh_outputs(
     {
         return Err(PAST_LIMITS);
     }
-    let components = |list: &[crate::emit::console_signature::ConsoleElement]| {
-        list.iter()
-            .map(|console| console.element.rows * u32::from(console.element.columns))
+    let components = |list: &[ConsoleElement], mask: u64| {
+        (0..)
+            .zip(list)
+            .filter(|&(place, _)| !LeftOut::leaves(mask, place))
+            .map(|(_, console)| console.element.rows * u32::from(console.element.columns))
             .sum::<u32>()
     };
-    let vertex = components(&signatures.outputs);
-    let primitive = components(&signatures.primitives);
-    let size = |vertices: u32, primitives: u32| {
-        COMPONENT_BYTES
-            * (vertex * vertices.next_multiple_of(COUNT_STEP)
-                + primitive * primitives.next_multiple_of(COUNT_STEP))
-    };
+    let vertex = components(&signatures.outputs, left_out.elements);
+    let primitive = components(&signatures.primitives, left_out.primitives);
+    let size =
+        |vertices: u32, primitives: u32| output_size([vertex, primitive], [vertices, primitives]);
     let (mut vertices, mut primitives) = (mesh.most_vertices, mesh.most_primitives);
     if size(vertices, primitives) > OUTPUT_BYTES {
         vertices = vertices.min(mesh.threads);

@@ -32,7 +32,11 @@
 //! quad-mask form for a position in row `r` likewise, `<digest>.quad<r>.bin`,
 //! after `.lift` where both hold, and its translation with colour exports
 //! other than four 32-bit values for every target, `<digest>.exports<w>.bin`
-//! after both, `w` their word in eight hex digits.
+//! after both, `w` their word in eight hex digits. A translation without
+//! the signature elements a pipeline leaves out, a mesh program's outputs
+//! its pixel program never reads or that pixel program's inputs of their
+//! names, is kept as `<digest>.left<k>.bin` after all three, `k` the 16 hex
+//! digits of the hash of what it leaves out.
 //!
 //! The static samplers are made again from the sampler words and the
 //! comparing slots, as the translation makes them.
@@ -148,10 +152,11 @@ impl Cache {
 
     /// The file the translation of the container `data` with `lift` is
     /// kept in, as the quad-mask form for a position in the row `switches`
-    /// give and with the colour exports they give the pipeline's targets:
-    /// a listed program's lifted translation in one of its own, and each
-    /// quad-mask form and each set of colour exports but four 32-bit
-    /// values for every target in one of its own beside it.
+    /// give, with the colour exports they give the pipeline's targets and
+    /// without the signature elements they leave out: a listed program's
+    /// lifted translation in one of its own, and each quad-mask form, each
+    /// set of colour exports but four 32-bit values for every target and
+    /// each set of elements left out in one of its own beside it.
     pub fn file_of(&self, data: &[u8], lift: Lift, switches: &LowerSwitches) -> PathBuf {
         let digest = digest_of(data);
         let lifted = if lift == Lift::On && lift::listed(lift::key(data)) {
@@ -168,9 +173,15 @@ impl Cache {
         } else {
             format!(".exports{:08x}", exports.word())
         };
-        self.root
-            .join(format!("{:02x}", digest[0]))
-            .join(format!("{}{lifted}{quad}{exported}.bin", hex(&digest)))
+        let left_out = if switches.left_out.is_none() {
+            String::new()
+        } else {
+            format!(".left{}", switches.left_out.key())
+        };
+        self.root.join(format!("{:02x}", digest[0])).join(format!(
+            "{}{lifted}{quad}{exported}{left_out}.bin",
+            hex(&digest)
+        ))
     }
 
     /// The file [`Cache::file_of`] gives the translation of the container
@@ -794,7 +805,7 @@ mod tests {
     use crate::emit::translate::{HostProgram, Options};
     use crate::lift::{Lift, Lifted};
     use crate::lower::INEXACT;
-    use crate::lower::options::LowerSwitches;
+    use crate::lower::options::{LeftOut, LowerSwitches};
     use crate::native::{ColourExport, ColourExports};
     use crate::trace::View;
 
@@ -1048,6 +1059,65 @@ mod tests {
         assert!(kept);
         assert_eq!(again, made);
         assert!(first.is_file() && !both.exists());
+        assert_eq!(cache.load(&data), Some(Ok(program())));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A translation without signature elements its pipeline leaves out is
+    /// kept in a file of its own for each set of them, after the quad-mask
+    /// row and the colour exports, so neither the whole translation nor one
+    /// leaving out other elements, or the same places of another list,
+    /// stands for it; leaving nothing out is the plain translation's file.
+    #[test]
+    fn keeps_left_out_forms_apart() {
+        let folder =
+            std::env::temp_dir().join(format!("ravana-programs-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let data = b"bytes standing for a mesh program's container".to_vec();
+        let cache = Cache::open(&folder, "first").unwrap();
+        let switches = |left_out: LeftOut, quad: Option<u32>| LowerSwitches {
+            quad_mask: quad,
+            left_out,
+            ..LowerSwitches::default()
+        };
+        let outputs = LeftOut {
+            elements: 0b110,
+            primitives: 0,
+        };
+        let more = LeftOut {
+            elements: 0b111,
+            primitives: 0,
+        };
+        let primitives = LeftOut {
+            elements: 0,
+            primitives: 0b110,
+        };
+        let plain = cache.file_of(&data, Lift::Off, &LowerSwitches::default());
+        let none = cache.file_of(&data, Lift::Off, &switches(LeftOut::NONE, None));
+        let left = cache.file_of(&data, Lift::Off, &switches(outputs, None));
+        let wider = cache.file_of(&data, Lift::Off, &switches(more, None));
+        let other = cache.file_of(&data, Lift::Off, &switches(primitives, None));
+        let masked = cache.file_of(&data, Lift::Off, &switches(primitives, Some(3)));
+        assert_eq!(none, plain);
+        assert_ne!(left, plain);
+        assert_ne!(wider, left);
+        assert_ne!(other, left);
+        let named = format!(".left{}.bin", outputs.key());
+        assert!(left.to_string_lossy().ends_with(&named));
+        assert_eq!(outputs.key().len(), 16);
+        let after = format!(".quad3.left{}.bin", primitives.key());
+        assert!(masked.to_string_lossy().ends_with(&after));
+        cache.store(&data, &Ok(program())).unwrap();
+        let options = Options {
+            switches: switches(outputs, None),
+            ..Options::default()
+        };
+        let (made, kept) = cache.translate_with(&data, &options, Lift::Off);
+        assert!(!kept && made.is_err());
+        let (again, kept) = cache.translate_with(&data, &options, Lift::Off);
+        assert!(kept);
+        assert_eq!(again, made);
+        assert!(left.is_file() && !wider.exists() && !other.exists());
         assert_eq!(cache.load(&data), Some(Ok(program())));
         let _ = std::fs::remove_dir_all(&folder);
     }

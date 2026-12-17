@@ -19,7 +19,7 @@ use super::kills::kills_of;
 use super::lds::lds_reach;
 use super::meshes::{CountsSet, MeshMade, SWITCHED_OFF};
 use super::operand::Unchosen;
-use super::options::{AmdForms, HostFacts, LayerForms, LowerModes, LowerSwitches};
+use super::options::{AmdForms, HostFacts, LayerForms, LeftOut, LowerModes, LowerSwitches};
 use super::order::{LdsOrder, lds_order, orders, wave_ordered};
 use super::packed::{HalfRows, half_rows};
 use super::request::Request;
@@ -306,6 +306,10 @@ pub(super) struct Attempt<'a> {
     /// Whether the console holds each per-primitive output element in 16
     /// bits.
     pub(super) primitive_halves: Vec<bool>,
+    /// The rows of a mesh program's per-vertex and per-primitive outputs
+    /// an element of which its pipeline leaves out, a bit each, whose
+    /// exports store only what the elements kept cover.
+    pub(super) left_rows: [u64; 2],
     /// The stage's 16-bit rows: a pixel program's inputs, or the others'
     /// per-vertex outputs.
     pub(super) half_rows: HalfRows,
@@ -461,10 +465,16 @@ impl<'a> Attempt<'a> {
             _ => mesh.map(|outputs| outputs.threads),
         };
         let laid = Laid::out(&mut out, input, (held, group), &defs)?;
-        let (inputs, input_halves) = declared(&input.signatures.inputs);
-        let (outputs, output_halves) = declared(&input.signatures.outputs);
-        let (primitives, primitive_halves) = declared(&input.signatures.primitives);
+        let signatures = input.signatures;
+        let [left_inputs, left_outputs, left_primitives] = left_masks(native.stage, input);
+        let (inputs, input_halves) = declared(&signatures.inputs, left_inputs);
+        let (outputs, output_halves) = declared(&signatures.outputs, left_outputs);
+        let (primitives, primitive_halves) = declared(&signatures.primitives, left_primitives);
         (out.inputs, out.outputs, out.primitives) = (inputs, outputs, primitives);
+        let left_rows = [
+            rows_left(&signatures.outputs, left_outputs),
+            rows_left(&signatures.primitives, left_primitives),
+        ];
         Ok(Self {
             native,
             ir,
@@ -499,6 +509,7 @@ impl<'a> Attempt<'a> {
             input_halves,
             output_halves,
             primitive_halves,
+            left_rows,
             half_rows: half_rows(&native.io, input.signatures),
             per_vertex: per_vertex_rows(&input.prepared.io),
             coherent: Vec::new(),
@@ -1459,12 +1470,41 @@ fn lds_order_kept(
     order
 }
 
-/// The PC elements of the console signature `list`, with whether the
-/// console holds each in 16 bits.
-fn declared(list: &[ConsoleElement]) -> (Vec<Element>, Vec<bool>) {
-    list.iter()
-        .map(|console| (console.element.clone(), console.half))
+/// The places of the inputs, the per-vertex outputs and the per-primitive
+/// outputs of the program of `stage` that the pipeline `input` lowers it
+/// for leaves out: a pixel program's inputs, a mesh program's outputs of
+/// both kinds, nothing of any other.
+fn left_masks(stage: Stage, input: &LowerInput<'_>) -> [u64; 3] {
+    let left = input.switches.left_out;
+    match stage {
+        Stage::Ps => [left.elements, 0, 0],
+        Stage::Ms => [0, left.elements, left.primitives],
+        _ => [0; 3],
+    }
+}
+
+/// The PC elements of the console signature `list` but those `left_out`
+/// names by place, with whether the console holds each in 16 bits.
+fn declared(list: &[ConsoleElement], left_out: u64) -> (Vec<Element>, Vec<bool>) {
+    (0..)
+        .zip(list)
+        .filter(|&(place, _)| !LeftOut::leaves(left_out, place))
+        .map(|(_, console)| (console.element.clone(), console.half))
         .unzip()
+}
+
+/// The rows of the elements of the console signature `list` that
+/// `left_out` names by place, a bit each; rows past the 64th have none.
+fn rows_left(list: &[ConsoleElement], left_out: u64) -> u64 {
+    (0..)
+        .zip(list)
+        .filter(|&(place, _)| LeftOut::leaves(left_out, place))
+        .filter_map(|(_, console)| {
+            let (first, _) = console.element.start?;
+            Some(first..first.saturating_add(console.element.rows))
+        })
+        .flatten()
+        .fold(0, |rows, row| rows | 1_u64.checked_shl(row).unwrap_or(0))
 }
 
 /// The shape of the program `native` is: its kind and what that kind
@@ -1488,10 +1528,13 @@ fn shape(native: &native::Program, input: &LowerInput<'_>) -> Result<Shape, &'st
             )
             .given(),
         }),
-        (Stage::Ms, StageIo::Mesh(mesh)) => {
-            super::mesh::mesh_outputs(mesh, input.signatures, input.switches.mesh_output_strict)
-                .map(Shape::Mesh)
-        }
+        (Stage::Ms, StageIo::Mesh(mesh)) => super::mesh::mesh_outputs(
+            mesh,
+            input.signatures,
+            input.switches.left_out,
+            input.switches.mesh_output_strict,
+        )
+        .map(Shape::Mesh),
         _ => Err(STAGE),
     }
 }

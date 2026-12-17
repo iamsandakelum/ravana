@@ -130,6 +130,22 @@ impl<'list> Commands<'list> {
         }
     }
 
+    /// Dispatches `groups` thread groups of the bound mesh program over
+    /// `area`, a width and height in pixels, into `target`; nothing where
+    /// the list cannot dispatch mesh programs.
+    pub fn dispatch_mesh_into(&mut self, target: &RenderTarget, groups: [u32; 3], area: [u32; 2]) {
+        self.set_area(area);
+        let view = target.view();
+        unsafe {
+            self.list
+                .OMSetRenderTargets(1, Some(&raw const view), false, None);
+        }
+        if let Ok(list) = self.list.cast::<ID3D12GraphicsCommandList6>() {
+            let [x, y, z] = groups;
+            unsafe { list.DispatchMesh(x, y, z) };
+        }
+    }
+
     /// Sets the viewport and scissor to `width` by `height` pixels and
     /// binds no render target.
     fn set_area(&mut self, [width, height]: [u32; 2]) {

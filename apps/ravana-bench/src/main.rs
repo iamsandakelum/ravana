@@ -75,6 +75,7 @@ mod probe;
 mod rate;
 mod shots;
 mod tracking;
+mod unread;
 
 use std::process::ExitCode;
 

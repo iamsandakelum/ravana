@@ -27,6 +27,7 @@ use ravana_core::switches::Text;
 use ravana_programs::emit::quad_mask;
 use ravana_programs::emit::rectangles::rectangle_stage;
 use ravana_programs::emit::translate::HostProgram;
+use ravana_programs::native::ColourExports;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BLEND_DESC, D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_D3D12_OPTIONS19,
     D3D12_FEATURE_DATA_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS19,
@@ -430,7 +431,9 @@ pub fn make(record: &Record) -> Made {
 /// stage's for the colour exports of the record's targets: a quad-mask
 /// variant's pixel stage in its quad-mask form for the row its first stage
 /// writes its position in, or Ravana's mask stage for that row where it
-/// has none.
+/// has none. A mesh shader whose outputs pass the PC's 32 KiB and its
+/// pixel stage take their forms without what the pixel stage never reads
+/// (`unread`).
 ///
 /// # Errors
 ///
@@ -448,7 +451,7 @@ fn stages_of(
         if let Some(pixel) = pixel {
             stages.push((Arc::clone(pixel), translation::exported_of(pixel, exports)?));
         }
-        return Ok(stages);
+        return Ok(without_unread(stages, (None, exports)));
     }
     let row = quad_mask::position_row(&first_made.code(first)?)
         .ok_or_else(|| Arc::from(NO_POSITION_ROW))?;
@@ -457,12 +460,28 @@ fn stages_of(
             Arc::clone(pixel),
             translation::masked_of(pixel, row, exports)?,
         ));
-    } else {
-        let stage = translation::mask_stage(row);
-        let made = translation::of(&stage).clone()?;
-        stages.push((stage, made));
+        return Ok(without_unread(stages, (Some(row), exports)));
     }
+    let stage = translation::mask_stage(row);
+    let made = translation::of(&stage).clone()?;
+    stages.push((stage, made));
     Ok(stages)
+}
+
+/// `stages`, a mesh shader's and a pixel shader's taking their forms
+/// without what the pixel shader never reads where `unread` pairs them, the
+/// pixel shader's in the quad-mask form and with the exports `form` gives;
+/// as they are otherwise.
+fn without_unread(mut stages: Stages, form: (Option<u32>, ColourExports)) -> Stages {
+    if let [(mesh, mesh_made), (pixel, pixel_made)] = stages.as_mut_slice()
+        && mesh.stage == "mesh"
+        && let Some([mesh_left, pixel_left]) =
+            super::unread::paired([mesh, pixel], [mesh_made, pixel_made], form)
+    {
+        *mesh_made = mesh_left;
+        *pixel_made = pixel_left;
+    }
+    stages
 }
 
 /// The graphics state `record`'s pipeline is made with: a quad-mask

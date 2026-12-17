@@ -215,6 +215,8 @@ mod tests {
         quad.switches.quad_mask = Some(0);
         let mut exports = options;
         exports.switches.colour_exports.0[0] = ColourExport::Float16;
+        let mut left_out = options;
+        left_out.switches.left_out.elements = 1 << 5;
         let mut nodes = options;
         nodes.switches.node_tests = NodeTests::Read;
         let mut see_through = options;
@@ -252,6 +254,7 @@ mod tests {
             ("f16 nearest", nearest),
             ("quad mask", quad),
             ("colour exports", exports),
+            ("elements left out", left_out),
             ("node tests", nodes),
             ("see-through walks", see_through),
             ("stepped walks", steps),

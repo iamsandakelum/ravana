@@ -7,8 +7,10 @@
 //! draws rectangle lists, the switches the emitter reads, the patches of
 //! named programs, the programs that complete a pipeline of one
 //! translated program, the console's quad sample mask as the host draws
-//! it, the translation of a whole console container, and the ladder of the
-//! forms a program stuck for want of every lane is emitted in again.
+//! it, the translation of a whole console container, the ladder of the
+//! forms a program stuck for want of every lane is emitted in again, and
+//! the mesh outputs past the host's 32 KiB a pipeline's pixel program
+//! never reads.
 
 use crate::ShaderError;
 
@@ -25,6 +27,7 @@ pub mod rectangles;
 pub mod samplers;
 pub mod switches;
 pub mod translate;
+pub mod unread;
 
 #[cfg(test)]
 mod differential_tests;
