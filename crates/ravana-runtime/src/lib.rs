@@ -32,6 +32,7 @@ mod exit;
 mod first_person;
 mod frame_loop;
 mod frame_watch;
+mod game_clock;
 mod graph;
 mod heap;
 mod image;
@@ -521,6 +522,7 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     join_wake::install(base, BUILD.get());
     frame_watch::install(base, BUILD.get());
     turn_limit::install(base, BUILD.get());
+    game_clock::install(base, BUILD.get());
     views::install(base, BUILD.get());
     graph::install(base, BUILD.get());
     shape::install(base, BUILD.get());
