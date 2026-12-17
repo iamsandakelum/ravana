@@ -125,43 +125,46 @@ fn set_each(clock: usize, settings: &[Setting]) {
         {
             std::thread::sleep(LOOK_EVERY);
         }
-        let held = unsafe { time_at(clock) };
-        unsafe { set_time(clock, [setting.hour, setting.minute, 0]) };
-        let now = unsafe { time_at(clock) };
-        tracing::info!(target: "host", held = %shown(held), set = %shown(now), at_s = setting.at, "the game's clock set (RAVANA_CLOCK)");
+        let held = time_at(clock);
+        let written = set_time(clock, [setting.hour, setting.minute, 0]);
+        let now = time_at(clock);
+        tracing::info!(target: "host", held = %shown(held), set = %shown(now), written, at_s = setting.at, "the game's clock set (RAVANA_CLOCK)");
         std::thread::sleep(CHECKED_AFTER);
-        let later = unsafe { time_at(clock) };
-        tracing::info!(target: "host", clock = %shown(later), after_s = CHECKED_AFTER.as_secs(), "the game's clock after it was set (RAVANA_CLOCK)");
+        tracing::info!(target: "host", clock = %shown(time_at(clock)), after_s = CHECKED_AFTER.as_secs(), "the game's clock after it was set (RAVANA_CLOCK)");
     }
 }
 
-/// `time`, an hour, minute and second, as `HH:MM:SS`.
-fn shown(time: [i32; 3]) -> String {
-    format!("{:02}:{:02}:{:02}", time[0], time[1], time[2])
+/// `time`, an hour, minute and second, as `HH:MM:SS`; `?` where the clock
+/// could not be read.
+fn shown(time: Option<[i32; 3]>) -> String {
+    time.map_or_else(
+        || "?".to_owned(),
+        |[hour, minute, second]| format!("{hour:02}:{minute:02}:{second:02}"),
+    )
 }
 
-/// The hour, minute and second of the clock at `clock`.
-///
-/// # Safety
-///
-/// `clock` is the game's clock, in its image's data, which lives while the
-/// game runs.
-unsafe fn time_at(clock: usize) -> [i32; 3] {
-    let at = std::ptr::with_exposed_provenance::<[i32; 3]>(clock + HOUR_AT);
-    unsafe { at.read_volatile() }
-}
-
-/// Puts `time`, the hour, minute and second, into the clock at `clock`.
-///
-/// # Safety
-///
-/// As [`time_at`]; the clock's words are the game's to change too, and a
-/// word written whole is read whole.
-unsafe fn set_time(clock: usize, time: [i32; 3]) {
-    for (offset, value) in time.into_iter().enumerate() {
-        let at = std::ptr::with_exposed_provenance_mut::<i32>(clock + HOUR_AT + 4 * offset);
-        unsafe { at.write_volatile(value) };
+/// The hour, minute and second of the clock at `clock`; none where it
+/// cannot be read.
+fn time_at(clock: usize) -> Option<[i32; 3]> {
+    let mut bytes = [0_u8; 12];
+    if !ravana_sys::safe::read(clock + HOUR_AT, &mut bytes) {
+        return None;
     }
+    let mut time = [0_i32; 3];
+    for (value, word) in time.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *value = i32::from_le_bytes(*word);
+    }
+    Some(time)
+}
+
+/// Puts `time`, the hour, minute and second, into the clock at `clock`;
+/// whether it was written.
+fn set_time(clock: usize, time: [i32; 3]) -> bool {
+    let mut bytes = [0_u8; 12];
+    for (word, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(time) {
+        *word = value.to_le_bytes();
+    }
+    ravana_sys::safe::write(clock + HOUR_AT, &bytes)
 }
 
 #[cfg(test)]
