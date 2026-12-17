@@ -86,6 +86,9 @@ pub struct Request {
     /// The game's camera, read as the dispatch was recorded, for frame
     /// generation.
     pub camera: Option<super::camera::Camera>,
+    /// The game's camera, read as the dispatch was recorded, for DLSS's
+    /// history through repeated resets ([`super::history`]).
+    pub seen: Option<super::camera::Camera>,
 }
 
 /// What became of a request.
@@ -135,13 +138,19 @@ static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 static JITTERED: AtomicU64 = AtomicU64::new(0);
 
 /// What the upscalings DLSS recorded since the last line were given beyond
-/// their count: those that started their history again, the jitter's
-/// least and most and the frame times' least and most.
+/// their count: those that started their history again and those whose
+/// reset it kept its history through, the jitter's least and most and the
+/// frame times' least and most.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Spread {
     /// Upscalings that started their history again, as the game asked or
-    /// as the console's field-of-view rule did.
+    /// as the console's field-of-view rule did, and DLSS's history passed
+    /// on ([`super::history`]).
     pub resets: u64,
+    /// Upscalings asked to start their history again whose reset DLSS's
+    /// history kept from DLSS, a run of resets that follow each other past
+    /// its warm-up.
+    pub kept: u64,
     /// The jitter's least, x and y, then its most; none before the first.
     pub jitter: Option<[[f32; 2]; 2]>,
     /// The dispatches' frame times' least and most, in milliseconds; none
@@ -153,12 +162,18 @@ pub struct Spread {
 }
 
 impl Spread {
-    /// `self` with one upscaling more, which started its history again when
-    /// `reset`, was jittered by `jitter`, told a frame of `frame_ms` and a
-    /// colour drawn at the exposure `pre_exposure`; a NaN leaves the least
-    /// and most as they were.
+    /// `self` with one upscaling more, which was asked to start its history
+    /// again when `asked` and started it again when `started`, was
+    /// jittered by `jitter`, told a frame of `frame_ms` and a colour drawn
+    /// at the exposure `pre_exposure`; a NaN leaves the least and most as
+    /// they were.
     #[must_use]
-    pub fn with(self, reset: bool, jitter: [f32; 2], (frame_ms, pre_exposure): (f32, f32)) -> Self {
+    pub fn with(
+        self,
+        (asked, started): (bool, bool),
+        jitter: [f32; 2],
+        (frame_ms, pre_exposure): (f32, f32),
+    ) -> Self {
         let jitter = Some(self.jitter.map_or([jitter, jitter], |[least, most]| {
             [
                 [least[0].min(jitter[0]), least[1].min(jitter[1])],
@@ -175,7 +190,8 @@ impl Spread {
                 }),
         );
         Self {
-            resets: self.resets + u64::from(reset),
+            resets: self.resets + u64::from(started),
+            kept: self.kept + u64::from(asked && !started),
             jitter,
             frame_ms,
             pre_exposure,
@@ -218,6 +234,7 @@ impl Spread {
 /// The spread of the upscalings DLSS recorded since the last line.
 static SPREAD: Mutex<Spread> = Mutex::new(Spread {
     resets: 0,
+    kept: 0,
     jitter: None,
     frame_ms: None,
     pre_exposure: None,
@@ -583,10 +600,12 @@ fn made_finite(host: &Host, list: &mut HostList, textures: &Readied, view: &View
 /// Records DLSS for `request` into `list` on `host`, spec 09 3.24: its
 /// jitter, motion scale and exposure made finite, [`super::finite`], the
 /// textures readied in the order colour, depth, motion vectors, exposure,
-/// reactive mask, output, then the mode, options and constants, the
-/// colour, depth and motion vectors copied finite, the tags, and the
-/// evaluation, which NIS's sharpening follows when it is asked,
-/// [`super::sharpen`].
+/// reactive mask, output, then the mode, options and constants, their
+/// reset as DLSS's history tells it, [`super::history`], the colour,
+/// depth and motion vectors copied finite, the tags, and the evaluation,
+/// which NIS's sharpening follows when it is asked, [`super::sharpen`];
+/// frame generation is given the game's own reset. The history forgets
+/// its run where the evaluation is not recorded.
 fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), Failure> {
     let (Some(library), Some(dlss)) = (library::library(), library::dlss()) else {
         return Err("Streamline is not ready".into());
@@ -621,24 +640,15 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
     if changed {
         SIZES.store(packed(view.render, view.output), Ordering::Relaxed);
     }
-    let frame = u32::try_from(asked.count & u64::from(u32::MAX)).unwrap_or(0);
-    let mut token: *mut abi::Token = std::ptr::null_mut();
-    let code = unsafe { (library.new_token)(&raw mut token, &raw const frame) };
-    if code != 0 || token.is_null() {
-        return Err("Streamline gave no frame token".into());
-    }
-    let (jitter_by, motion_by) = multipliers();
-    let constants = view.constants(jitter_by, motion_by);
-    let code = unsafe { (library.set_constants)(&raw const constants, token, &raw const viewport) };
-    if code != 0 {
-        tracing::warn!(target: "d3d12", result = abi::result(code), "Streamline refused the frame's constants");
-        return Err("Streamline refused the frame's constants".into());
-    }
+    let (token, constants, started) = constants_for(library, &viewport, request, asked.count)?;
     if crate::output::card_times::on() {
         list.time_work(host, crate::output::card_times::Program::Own("dlss"));
     }
     let own = made_finite(host, list, &textures, &view);
-    run_tagged(library, list, token, &viewport, (&textures, &own), &view)?;
+    if let Err(failure) = run_tagged(library, list, token, &viewport, (&textures, &own), &view) {
+        super::history::forget();
+        return Err(failure);
+    }
     if let Some((output, state)) = &textures[OUTPUT] {
         super::sharpen::after_dlss(host, list, output, *state, view.flags & plan::HDR != 0);
     }
@@ -648,7 +658,7 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
     {
         let mut spread = SPREAD.lock().unwrap_or_else(PoisonError::into_inner);
         *spread = spread.with(
-            view.reset,
+            (view.reset, started),
             constants.offsets[0],
             (request.frame_ms, request.pre_exposure),
         );
@@ -681,6 +691,43 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
         );
     }
     Ok(())
+}
+
+/// Asks Streamline for the token of DLSS's upscaling `number` and gives that
+/// frame on `viewport` the constants of `request`'s view, their reset as
+/// DLSS's history tells it, [`super::history`]: the token, the constants
+/// and whether DLSS starts its history again.
+///
+/// # Errors
+///
+/// Returns why Streamline gave no token or refused the constants, the
+/// history then forgetting its run.
+fn constants_for(
+    library: &library::Library,
+    viewport: &abi::Viewport,
+    request: &Request,
+    number: u64,
+) -> Result<(*mut abi::Token, abi::Constants, bool), Failure> {
+    let frame = u32::try_from(number & u64::from(u32::MAX)).unwrap_or(0);
+    let mut token: *mut abi::Token = std::ptr::null_mut();
+    let code = unsafe { (library.new_token)(&raw mut token, &raw const frame) };
+    if code != 0 || token.is_null() {
+        return Err("Streamline gave no frame token".into());
+    }
+    let (jitter_by, motion_by) = multipliers();
+    let started = super::history::started(request.view.reset, number, request);
+    let told = View {
+        reset: started,
+        ..request.view
+    };
+    let constants = told.constants(jitter_by, motion_by);
+    let code = unsafe { (library.set_constants)(&raw const constants, token, viewport) };
+    if code != 0 {
+        super::history::forget();
+        tracing::warn!(target: "d3d12", result = abi::result(code), "Streamline refused the frame's constants");
+        return Err("Streamline refused the frame's constants".into());
+    }
+    Ok((token, constants, started))
 }
 
 /// Frame generation's depth and motion vectors after an upscaling read
@@ -826,7 +873,8 @@ pub fn scale_instead(request: &Request, why: &'static str) {
 }
 
 /// The game let go of its upscaler: what was submitted is run to its end,
-/// then DLSS lets go of what it made for it, spec 09 3.24's last step.
+/// then DLSS lets go of what it made for it, spec 09 3.24's last step, and
+/// its history forgets any run of resets.
 pub fn upscaler_gone() {
     let Some(library) = library::library() else {
         return;
@@ -841,6 +889,7 @@ pub fn upscaler_gone() {
     if let Some(asked) = asked.as_mut() {
         asked.last = None;
     }
+    super::history::forget();
     SIZES.store(0, Ordering::Relaxed);
     tracing::info!(target: "d3d12", result = abi::result(code), "the game let go of its upscaler; DLSS let go of what it made");
 }

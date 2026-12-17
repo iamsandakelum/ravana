@@ -329,10 +329,10 @@ fn the_console_s_field_of_view_rule() {
     assert!(!fov_jumped(f32::NAN, 0.87));
 }
 
-/// The DLSS line's spread over a second's upscalings: the resets counted,
-/// the jitter's least and most on each axis and the frame times' and the
-/// exposures' least and most kept, a NaN leaving them as they were;
-/// nothing before the first.
+/// The DLSS line's spread over a second's upscalings: the resets DLSS
+/// took and those its history kept from it counted, the jitter's least and
+/// most on each axis and the frame times' and the exposures' least and
+/// most kept, a NaN leaving them as they were; nothing before the first.
 #[test]
 fn the_dlss_line_spreads_resets_jitter_and_frame_times() {
     use super::record::Spread;
@@ -341,10 +341,12 @@ fn the_dlss_line_spreads_resets_jitter_and_frame_times() {
     assert_eq!(none.frame_ms_words(), "-");
     assert_eq!(none.pre_exposure_words(), "-");
     let spread = none
-        .with(true, [0.25, -0.5], (33.5, 0.5))
-        .with(false, [-0.375, 0.125], (98.5, 2.25))
-        .with(true, [0.0, 0.0], (f32::NAN, f32::NAN));
+        .with((true, true), [0.25, -0.5], (33.5, 0.5))
+        .with((false, false), [-0.375, 0.125], (98.5, 2.25))
+        .with((true, true), [0.0, 0.0], (f32::NAN, f32::NAN))
+        .with((true, false), [0.125, 0.0], (40.0, 1.0));
     assert_eq!(spread.resets, 2);
+    assert_eq!(spread.kept, 1);
     let bits = |pair: [f32; 2]| pair.map(f32::to_bits);
     let [least, most] = spread.jitter.unwrap();
     assert_eq!(bits(least), bits([-0.375, -0.5]));

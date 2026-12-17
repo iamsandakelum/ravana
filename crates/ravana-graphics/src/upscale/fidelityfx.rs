@@ -444,7 +444,8 @@ unsafe extern "C" fn dispatch(context: *mut *mut c_void, description: *mut u64) 
 }
 
 /// The upscaling the dispatch at `call` asks of `upscaler`: the output is
-/// the upscaler's largest when the dispatch names none.
+/// the upscaler's largest when the dispatch names none; the game's camera
+/// is read on this thread, for frame generation and for DLSS's history.
 ///
 /// # Safety
 ///
@@ -481,5 +482,6 @@ unsafe fn request_at(call: *const u64, upscaler: Made) -> Request {
         pre_exposure: unsafe { real(call, CALL_EXPOSURE) },
         frame_ms: unsafe { real(call, CALL_FRAME_MS) },
         camera: super::camera::read(),
+        seen: super::history::camera(),
     }
 }

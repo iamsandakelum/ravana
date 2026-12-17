@@ -1,36 +1,41 @@
-//! The game's camera for DLSS Frame Generation, read from the game's own
-//! view record (`ravana_title::hooks::ViewRecords`) on the thread that
-//! records its upscale dispatch, on the build Ravana knows: the record the
-//! game's post-processing takes its upscaler's planes and field of view
-//! from, picked as it picks it, by the calling thread's flags. Every read
-//! is guarded, so memory the game has not set up reads as no camera.
+//! The game's camera for DLSS Frame Generation and for DLSS's history
+//! through the game's repeated resets, read from the game's own view
+//! record (`ravana_title::hooks::ViewRecords`) on the thread that records
+//! its upscale dispatch, on the build Ravana knows: the record the game's
+//! post-processing takes its upscaler's planes and field of view from,
+//! picked as it picks it, by the calling thread's flags. Every read is
+//! guarded, so memory the game has not set up reads as no camera.
 
 use std::sync::OnceLock;
 
 use ravana_core::graphics::FrameKind;
 use ravana_graphics::upscale::camera::{self, Camera};
+use ravana_graphics::upscale::history;
 use ravana_title::hooks::{VIEW_MATRIX as MATRIX, VIEW_PLANES as PLANES, ViewRecords};
 
 /// The view records and the image's base, once placed.
 static AT: OnceLock<(ViewRecords, usize)> = OnceLock::new();
 
-/// Gives frame generation the game's camera from the view records of the
-/// build hashing to `build`, its image at `base`, when DLSS's frame
-/// generation is asked for and the build is known.
+/// Gives DLSS the game's camera from the view records of the build hashing
+/// to `build`, its image at `base`, when the build is known and DLSS's
+/// frame generation is asked for, or an upscaling DLSS's history reads it
+/// for.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    let (_, _, frames) = ravana_graphics::effective::asked();
-    if frames.kind() != Some(FrameKind::Dlss) {
+    let (_, upscaling, frames) = ravana_graphics::effective::asked();
+    let generating = frames.kind() == Some(FrameKind::Dlss);
+    let keeping = history::reads_camera(upscaling);
+    if !generating && !keeping {
         return;
     }
     let Some(records) = build
         .and_then(ravana_title::hooks::hooks)
         .map(|hooks| hooks.view_records)
     else {
-        tracing::info!(target: "d3d12", "this build is unknown to Ravana; DLSS Frame Generation keeps its stand-in camera");
+        tracing::info!(target: "d3d12", generating, keeping, "this build is unknown to Ravana; DLSS reads no camera of the game's: frame generation keeps its stand-in camera, and DLSS's history passes every reset on");
         return;
     };
     if AT.set((records, base)).is_ok() && camera::set_source(read) {
-        tracing::info!(target: "d3d12", "DLSS Frame Generation reads the game's camera from its view records");
+        tracing::info!(target: "d3d12", generating, keeping, "DLSS reads the game's camera from its view records");
     }
 }
 

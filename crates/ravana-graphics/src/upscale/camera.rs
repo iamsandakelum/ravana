@@ -2,7 +2,8 @@
 //! motion between the frames it goes between, while the game's upscale
 //! dispatch names no camera: on a build Ravana knows, its reader of the
 //! game's own view record ([`set_source`]) is asked on the thread that
-//! records the dispatch, while frame generation runs. A camera is taken
+//! records the dispatch, while frame generation runs, and for DLSS's
+//! history whatever runs ([`super::history`]). A camera is taken
 //! when its numbers are finite, its axes of length one and at right
 //! angles, its planes, field of view and shape a projection, and its planes
 //! and field of view the dispatch's own. A frame's constants then carry its
@@ -59,6 +60,21 @@ pub(crate) fn read() -> Option<Camera> {
     (super::generation::running() && GAME_CAMERA.on())
         .then(reader)
         .flatten()
+}
+
+/// The game's camera on the calling thread whatever runs, for DLSS's
+/// history ([`super::history`]); none without a reader.
+pub(crate) fn now() -> Option<Camera> {
+    let reader = *SOURCE.get()?;
+    reader()
+}
+
+/// Whether `camera` is taken against the dispatch's `view`: its numbers
+/// finite, its axes of length one and at right angles, its planes, field
+/// of view and shape a projection, and its planes and field of view the
+/// dispatch's own.
+pub(crate) fn taken(camera: &Camera, view: &View) -> bool {
+    Seen::of(camera, view).is_ok()
 }
 
 /// A matrix of f64s, rows as stored.
