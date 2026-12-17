@@ -15,9 +15,11 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
+use super::keepers::{self, Rules};
 use super::{
-    APART_TESTED, Apart, Bound, One, PAGE, Refusal, Shares, Water, allowed, apart_where_room,
-    buffer_shape, offset_of, pack, packed, packed_float, refuses, same, scaled, shares_of,
+    APART_TESTED, Apart, Bound, One, Out, PAGE, Refusal, Shares, Sized, Water, allowed,
+    apart_where_room, buffer_shape, histories_out, offset_of, pack, packed, packed_float, refuses,
+    same, scaled, shares_of,
 };
 use crate::list::barrier::laid::record;
 use crate::list::barrier::layouts::{
@@ -883,6 +885,14 @@ const PITCH: u32 = 4 * SIDE;
 /// [`SIDE`] by [`SIDE`] texels of R8G8B8A8 made through the device, as the
 /// title makes its own.
 fn pool_square(address: u64) -> *mut c_void {
+    pool_square_of(address, (0x1, RENDER_TARGET))
+}
+
+/// The title's object at `address` of the alias pool: a texture of
+/// [`SIDE`] by [`SIDE`] texels of R8G8B8A8 with the title's resource
+/// `flags`, made in `layout` through the device, as the title makes its
+/// own.
+fn pool_square_of(address: u64, (flags, layout): (u32, u32)) -> *mut c_void {
     let description = ResourceDescription {
         dimension: 3,
         width: u64::from(SIDE),
@@ -891,7 +901,7 @@ fn pool_square(address: u64) -> *mut c_void {
         mips: 1,
         format: 28,
         samples: 1,
-        flags: 0x1,
+        flags,
         ..ResourceDescription::default()
     };
     let mut out = std::ptr::null_mut();
@@ -900,7 +910,7 @@ fn pool_square(address: u64) -> *mut c_void {
             std::ptr::without_provenance_mut(8),
             address,
             &raw const description,
-            RENDER_TARGET,
+            layout,
             std::ptr::null(),
             &ID3D12Resource::IID,
             &raw mut out,
@@ -1157,7 +1167,8 @@ fn drawn_after_a_discard(
 /// the first target is written again and the second taken into use into
 /// the render-target layout with a discard, which draws write: it is given
 /// nothing and still shows the first's texels. The debug layer, when it is
-/// on, says nothing.
+/// on, says nothing. The keeper rules are off, as the unordered textures,
+/// each the other's partner, would otherwise have memory of their own.
 #[test]
 fn members_taken_into_use_for_shaders_read_zeros() {
     let _turn = crate::tests::host::CARD
@@ -1170,6 +1181,7 @@ fn members_taken_into_use_for_shaders_read_zeros() {
     if !crate::list::barrier::takes_enhanced(host.device()) {
         return;
     }
+    keepers::TESTED.set(Some(Rules::NONE));
     for (round, zeros) in [(0_usize, true), (1, false)] {
         scopes::TESTED.store(LAYOUTS, Ordering::Relaxed);
         super::TESTED.set(true);
@@ -1237,6 +1249,362 @@ fn members_taken_into_use_for_shaders_read_zeros() {
         ravana_watch::notices::freed(base, 16 << 20);
     }
     crate::list::barrier::laid::zeros::TESTED.set(None);
+    keepers::TESTED.set(None);
+    scopes::TESTED.store(0, Ordering::Relaxed);
+    super::TESTED.set(false);
+}
+
+/// A member at `address` over `pages` whole pages of `section` from page
+/// `first`, as many bytes of the title's as on the host, a texture of the
+/// title's resource `flags` or, with none, a buffer.
+fn member_of(address: u64, (section, first, pages): (u64, u64, u64), flags: Option<u32>) -> Sized {
+    let size = pages * PAGE;
+    Sized {
+        address,
+        end: address + size,
+        shape: buffer_shape(size),
+        one: one(size, PAGE, 0),
+        runs: (first..first + pages)
+            .map(|page| run(section, page, 0, PAGE))
+            .collect(),
+        digest: 0,
+        texture: flags.map(|flags| texture_of(28, flags)),
+    }
+}
+
+/// The history rule keeps out of the heaps a texture written through
+/// unordered views that shares the title's memory, where the card's room
+/// holds its copy: the first member, over the pages a target and a buffer
+/// share with it, is kept out and the rest packed without it, the buffer
+/// over the target and the third, written through unordered views over
+/// pages of its own, past them; the heaps are as large as with it, so
+/// keeping it out cost its four mebibytes, and the members laid out count
+/// their partners among themselves. With too little room or no figures,
+/// told as refused, or the rule off, every member is packed as before.
+#[test]
+fn histories_are_kept_out_of_the_heaps_where_the_card_has_room() {
+    let members = || {
+        vec![
+            member_of(0x10_0000, (1, 0, 64), Some(0x4)),
+            member_of(0x50_0000, (1, 0, 64), Some(0x1)),
+            member_of(0x90_0000, (2, 0, 32), Some(0x4)),
+            member_of(0xB0_0000, (1, 0, 16), None),
+        ]
+    };
+    let split = histories_out(Rules::ALL, Some(64 * MIB), members(), 1);
+    let addresses = |members: &[Sized]| members.iter().map(|one| one.address).collect::<Vec<_>>();
+    assert_eq!(addresses(&split.out), [0x10_0000]);
+    assert_eq!(addresses(&split.laid), [0x50_0000, 0x90_0000, 0xB0_0000]);
+    assert_eq!(split.arranged.packed.offsets, [0, 4 * MIB, 0]);
+    assert_eq!(
+        split.histories,
+        Out {
+            members: 1,
+            bytes: 4 * MIB,
+            cost: 4 * MIB,
+            refused: false
+        }
+    );
+    let partners: Vec<u32> = split
+        .arranged
+        .facts
+        .iter()
+        .map(|facts| facts.partners)
+        .collect();
+    assert_eq!(partners, [1, 0, 1]);
+    for (rules, room, refused) in [
+        (Rules::ALL, Some(4 * MIB), true),
+        (Rules::ALL, None, true),
+        (Rules::NONE, Some(64 * MIB), false),
+    ] {
+        let split = histories_out(rules, room, members(), 1);
+        assert!(split.out.is_empty());
+        assert_eq!(split.laid.len(), 4);
+        assert_eq!(split.arranged.packed.offsets, [0, 0, 4 * MIB, 0]);
+        assert_eq!(split.histories.refused, refused);
+        assert_eq!(split.histories.cost, 0);
+    }
+}
+
+/// Records on `list` the title taking the square texture `object`, whose
+/// copy is `copy`, into use from no layout to copy-dest, its texels copied
+/// from `upload`, and its barrier on to shader resource, as
+/// [`write_square`] does; a copy the title's barriers do not lay out is
+/// moved by the list for the copy, as Ravana's own uses move it.
+fn write_moved(list: &mut HostList, object: *mut c_void, copy: &Arc<PcTexture>, upload: &Buffer) {
+    let resource = object.expose_provenance();
+    let copies = Scope {
+        sync: [0x200, 0x200],
+        access: [0x800, 0x400],
+    };
+    let into = entry(
+        resource,
+        [0, 0x200],
+        [0x8000_0000, 0x400],
+        [UNDEFINED, COPY_DEST],
+    );
+    unsafe { record(list, &[copies], &[into]) };
+    if copy.laid().is_none() {
+        list.want(copy, 0x400);
+    }
+    copy_between(
+        list,
+        first_of(copy.texture()),
+        square_rows(&upload.resource),
+    );
+    let read = entry(
+        resource,
+        [0x200, 0x1],
+        [0x400, 0x80],
+        [COPY_DEST, SHADER_RESOURCE],
+    );
+    unsafe { record(list, &[], &[read]) };
+}
+
+/// Records on `list` the title taking the square texture `object`, whose
+/// copy is `copy`, into use again from no layout to shader resource with no
+/// discard of its own, as a history is in the frame after it was written,
+/// and the copy's texels copied into `back`; a copy the title's barriers do
+/// not lay out is moved by the list for the copy.
+fn read_again(list: &mut HostList, object: *mut c_void, copy: &Arc<PcTexture>, back: &Buffer) {
+    let again = entry(
+        object.expose_provenance(),
+        [0, 0x1],
+        [0x8000_0000, 0x80],
+        [UNDEFINED, SHADER_RESOURCE],
+    );
+    unsafe { record(list, &[], &[again]) };
+    if copy.laid().is_none() {
+        list.want(copy, 0x800);
+    }
+    copy_between(list, square_rows(&back.resource), first_of(copy.texture()));
+}
+
+/// On the card with the pool shared, at either barrier level: a square
+/// texture written only through unordered views and a square render target
+/// over the same section pages, each all of the other's bytes. With
+/// `RAVANA_POOL_HISTORIES` the texture, a history, has memory of its own
+/// outside the pool's heaps and the target a place in them; the texture is
+/// written, the target taken into use and written, which gives nothing up,
+/// and the texture taken into use again from no layout with no discard, as
+/// a history is in the next frame, and read: it reads exactly the texels it
+/// was given. With the switch at 0 the two lie at one offset, the target's
+/// taking gives the texture up, and the texture reads other bytes. The
+/// debug layer, when it is on, says nothing.
+#[test]
+fn histories_keep_their_texels_beside_members_sharing_their_memory() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    let bytes = usize::try_from(PITCH * SIDE).unwrap();
+    let rounds = [
+        (SCOPES, true),
+        (SCOPES, false),
+        (LAYOUTS, true),
+        (LAYOUTS, false),
+    ];
+    for (round, (level, kept)) in rounds.into_iter().enumerate() {
+        scopes::TESTED.store(level, Ordering::Relaxed);
+        super::TESTED.set(true);
+        keepers::TESTED.set(Some(Rules {
+            histories: kept,
+            ..Rules::NONE
+        }));
+        let base = 0x7771_0000_0000_usize + round * (64 << 20);
+        let section = 0x00D1_0000 + u64::try_from(round).unwrap();
+        ravana_watch::notices::reserved(base, 16 << 20, (0x23, 0x2404));
+        for at in [0, 4 << 20] {
+            ravana_watch::notices::view_mapped(base + at, 1 << 20, section, 0);
+        }
+        let addresses = [0, 4 << 20].map(|at| u64::try_from(base + at).unwrap());
+        let objects = [
+            pool_square_of(addresses[0], (0x4, UNORDERED_ACCESS)),
+            pool_square(addresses[1]),
+        ];
+        let copies = objects.map(|object| {
+            unsafe { copy_of(object.expose_provenance(), Ask::Make) }
+                .unwrap()
+                .0
+        });
+        assert_eq!(copies[0].shared(), !kept, "round {round}");
+        assert!(copies[1].shared(), "round {round}");
+        let offsets = addresses.map(offset_of);
+        if kept {
+            assert_eq!(offsets[0], None, "round {round}");
+        } else {
+            assert_eq!(offsets[0], offsets[1], "round {round}");
+        }
+        let patterns = [0x3C_u8, 0xA7].map(|fill| {
+            (0..u32::try_from(bytes).unwrap())
+                .map(|at| u8::try_from(at % 233).unwrap() ^ fill)
+                .collect::<Vec<u8>>()
+        });
+        let uploads = patterns.each_ref().map(|written| {
+            let upload = make(host, Kind::Upload, u64::try_from(bytes).unwrap()).unwrap();
+            assert!(ravana_sys::safe::write(upload.cpu, written));
+            upload
+        });
+        let back = make(host, Kind::ReadBack, u64::try_from(bytes).unwrap()).unwrap();
+        let [history, other] = &copies;
+        let mut list = HostList::fresh(host).unwrap();
+        write_moved(&mut list, objects[0], history, &uploads[0]);
+        run_alone(host, list);
+        let mut list = HostList::fresh(host).unwrap();
+        write_square(&mut list, objects[1], other, &uploads[1]);
+        assert_eq!(list.given_up(history), !kept, "round {round}");
+        run_alone(host, list);
+        let mut list = HostList::fresh(host).unwrap();
+        read_again(&mut list, objects[0], history, &back);
+        run_alone(host, list);
+        let kept_texels = square_landed(&back) == patterns[0];
+        assert_eq!(
+            kept_texels, kept,
+            "round {round}: the history kept its texels {kept_texels} with the rule {kept}"
+        );
+        assert_eq!(crate::removal::layer_messages(host.device()), None);
+        drop(copies);
+        for object in objects {
+            release_last(object);
+        }
+        ravana_watch::notices::unmapping(base, 16 << 20);
+        ravana_watch::notices::freed(base, 16 << 20);
+    }
+    keepers::TESTED.set(None);
+    scopes::TESTED.store(0, Ordering::Relaxed);
+    super::TESTED.set(false);
+}
+
+/// On the card with the pool shared, whether the copy of the first of two
+/// textures over `section`, mapped at `base`, is kept out of the pool's
+/// heaps as the title's first barrier naming the texture makes it, with
+/// `rules`: the first a square texture of `first`, its title flags and the
+/// layout it is made in, over the section from its start; the second a
+/// render target over it from `from` bytes in, square or, `small`, of 64
+/// by 32 texels, whose copy, made before, lays the pool out and lies in its
+/// heaps; `taken` the title's entry for the first.
+fn kept_at_first_use(
+    host: &crate::host::Host,
+    (base, section): (usize, u64),
+    (first, (from, small)): ((u32, u32), (u64, bool)),
+    taken: impl FnOnce(*mut c_void) -> TitleTexture,
+    rules: Rules,
+) -> bool {
+    keepers::TESTED.set(Some(rules));
+    ravana_watch::notices::reserved(base, 16 << 20, (0x23, 0x2404));
+    ravana_watch::notices::view_mapped(base, 1 << 20, section, 0);
+    ravana_watch::notices::view_mapped(base + (4 << 20), 1 << 20, section, from);
+    let addresses = [0, 4 << 20].map(|at| u64::try_from(base + at).unwrap());
+    let partner_object = if small {
+        pool_target(addresses[1])
+    } else {
+        pool_square(addresses[1])
+    };
+    let objects = [pool_square_of(addresses[0], first), partner_object];
+    let (partner, _) = unsafe { copy_of(objects[1].expose_provenance(), Ask::Make) }.unwrap();
+    assert!(partner.shared());
+    let mut list = HostList::fresh(host).unwrap();
+    unsafe { record(&mut list, &[], &[taken(objects[0])]) };
+    run_alone(host, list);
+    let (copy, _) = unsafe { copy_of(objects[0].expose_provenance(), Ask::Peek) }.unwrap();
+    let kept = !copy.shared();
+    drop((copy, partner));
+    for object in objects {
+        release_last(object);
+    }
+    ravana_watch::notices::unmapping(base, 16 << 20);
+    ravana_watch::notices::freed(base, 16 << 20);
+    keepers::TESTED.set(None);
+    kept
+}
+
+/// On the card with the pool shared and the title's barriers passed with
+/// their layouts, a copy made by the title's first barrier naming its
+/// texture: a render target over the same pages as another, taken from no
+/// layout into the shader-resource layout with no discard, has memory of
+/// its own with `RAVANA_POOL_READ_FIRST` and a place in the heaps with the
+/// switch at 0 or with the title's discard on the barrier; a texture
+/// written only through unordered views, taken from no layout into
+/// unordered access, whose last quarter another target shares, holding
+/// more besides, has memory of its own with `RAVANA_POOL_UNORDERED_FIRST`
+/// and a place in the heaps with the switch at 0 or where the other target
+/// lies wholly in it.
+#[test]
+fn members_first_read_or_written_unordered_have_memory_of_their_own() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    scopes::TESTED.store(LAYOUTS, Ordering::Relaxed);
+    super::TESTED.set(true);
+    let read = |discard: bool| {
+        move |object: *mut c_void| TitleTexture {
+            flags: u32::from(discard),
+            ..entry(
+                object.expose_provenance(),
+                [0, 0x1],
+                [0x8000_0000, 0x80],
+                [UNDEFINED, SHADER_RESOURCE],
+            )
+        }
+    };
+    let unordered = |object: *mut c_void| {
+        entry(
+            object.expose_provenance(),
+            [0, 0x1],
+            [0x8000_0000, 0x10],
+            [UNDEFINED, UNORDERED_ACCESS],
+        )
+    };
+    let read_first = Rules {
+        read_first: true,
+        ..Rules::NONE
+    };
+    let unordered_first = Rules {
+        unordered_first: true,
+        ..Rules::NONE
+    };
+    let target = (0x1, RENDER_TARGET);
+    let written = (0x4, UNORDERED_ACCESS);
+    let quarter = u64::from(PITCH * SIDE) * 3 / 4;
+    let place = |round: usize| {
+        (
+            0x7781_0000_0000_usize + round * (64 << 20),
+            0x00E1_0000 + u64::try_from(round).unwrap(),
+        )
+    };
+    let read_rounds = [
+        (false, read_first, true),
+        (false, Rules::NONE, false),
+        (true, read_first, false),
+    ];
+    for (round, (discard, rules, kept)) in read_rounds.into_iter().enumerate() {
+        let taken = read(discard);
+        let found = kept_at_first_use(host, place(round), (target, (0, false)), taken, rules);
+        assert_eq!(found, kept, "round {round}");
+    }
+    let unordered_rounds = [
+        ((quarter, false), unordered_first, true),
+        ((0, true), unordered_first, false),
+        ((quarter, false), Rules::NONE, false),
+    ];
+    for (round, (partner, rules, kept)) in unordered_rounds.into_iter().enumerate() {
+        let at = place(read_rounds.len() + round);
+        let found = kept_at_first_use(host, at, (written, partner), unordered, rules);
+        assert_eq!(found, kept, "round {}", read_rounds.len() + round);
+    }
     scopes::TESTED.store(0, Ordering::Relaxed);
     super::TESTED.set(false);
 }

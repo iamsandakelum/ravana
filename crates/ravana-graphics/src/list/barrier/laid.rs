@@ -36,6 +36,7 @@ use super::scopes::{self, Read, Scope, TitleTexture};
 use super::{BEGIN_ONLY, TRANSITION, TitleBarrier};
 use crate::list::host::HostList;
 use crate::resource::copies::{self, Ask, PcTexture};
+use crate::resource::shared::keepers::{Touch, touching};
 
 pub(crate) mod zeros;
 
@@ -160,7 +161,11 @@ pub fn known_or_any(entry: &TitleTexture) -> TitleTexture {
 /// layouts the texture barriers leave kept by the list for its submission.
 /// A copy in the alias pool's heaps taken into use leaves every copy whose
 /// place overlaps its own, and that the call does not name, in no layout
-/// from there in the list, as the title gave them up.
+/// from there in the list, as the title gave them up; one taken from no
+/// layout, with no discard of the title's, into a layout only reads use is
+/// counted. A copy an entry makes is made with the entry's use as the
+/// title's first use of its texture, as the pool's keeper rules ask
+/// (`crate::resource::shared::keepers`).
 /// The title barrier counts get the call recorded, and the texture entries
 /// given as global barriers that were dropped or made full; the list is
 /// told a barrier of the title's was recorded.
@@ -186,7 +191,8 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
         } else {
             Ask::Peek
         };
-        let found = unsafe { copies::copy_of(entry.resource, ask) };
+        let touch = Touch::of_entry(entry.layout, entry.flags);
+        let found = touching(touch, || unsafe { copies::copy_of(entry.resource, ask) });
         let Some((copy, _)) = found.filter(|(copy, _)| copy.laid().is_some()) else {
             tally(Counted::Globals, 1);
             let (were_dropped, were_full) = (read.dropped, read.full);
@@ -213,6 +219,9 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
         let mut written = layouts::written(entry.layout[1]);
         if taken_into_use(entry, &copy) {
             crate::resource::shared::taken_into_use(entry.flags & DISCARD != 0);
+            if touch == Touch::Read {
+                crate::resource::shared::taken_to_read();
+            }
             if let Some(zeroing) = zeros::plan(entry, entries, &copy, &barrier) {
                 recorded = zeroing.entry(&barrier);
                 written = true;

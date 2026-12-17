@@ -49,6 +49,14 @@
 //! hold padding on the console as often as texels, and the card's copy,
 //! laid out otherwise, holds texels there.
 //!
+//! **Kept out** (`keepers`) are the members three rules give memory of
+//! their own outside the heaps, so no other copy lies over them and their
+//! copies are kept as any other texture's are: textures the title writes
+//! through unordered views with partners, as the pool is laid out, which
+//! the layout then packs without; and, as its copy is made, a member the
+//! title first reads, or first writes through unordered views beside a
+//! member sharing only part of its memory, its place left unused.
+//!
 //! A copy placed here holds its heap as private data ([`hold`]), so a
 //! layout whose reservation the title gave up is dropped, its heaps going
 //! with the last copy in them.
@@ -61,6 +69,8 @@
 //! anything and the pairs that would then overlap past their common bytes,
 //! and, each second a count moved, the places given since the start and
 //! those refused by why.
+
+pub(crate) mod keepers;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -82,6 +92,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, Interface};
 
+use self::keepers::{Facts, Keeper, Rules, Touch};
 use super::copies::{self, DEPTH_STENCIL, PcTexture, RENDER_TARGET, UNORDERED};
 use super::formats::{BUFFER, ResourceDescription, TEXTURE_2D, footprint};
 use crate::host::Host;
@@ -224,9 +235,15 @@ struct Place {
     digest: u64,
     /// The members whose places overlap it, by address.
     over: Vec<u64>,
+    /// Its bytes on the host.
+    size: u64,
+    /// What the layout knows of its member's partners among the members
+    /// laid out.
+    facts: Facts,
 }
 
-/// A reservation's layout: its heaps and its members' places by address.
+/// A reservation's layout: its heaps, its members' places by address and
+/// the members kept out of the heaps.
 #[derive(Debug)]
 struct Layout {
     /// The reservation.
@@ -237,6 +254,9 @@ struct Layout {
     places: HashMap<u64, Place>,
     /// The copies placed, by their members' addresses.
     copies: HashMap<u64, Weak<PcTexture>>,
+    /// The members kept out of the heaps, by address: the rule keeping each
+    /// and its bytes on the host.
+    kept: HashMap<u64, (Keeper, u64)>,
 }
 
 /// The members, the layouts and the reservations no heap was made for.
@@ -310,10 +330,21 @@ enum Counted {
     /// Calls of the title's with a legacy aliasing barrier naming a member
     /// texture, which Ravana passes no part of.
     Aliasing = 16,
+    /// Textures' copies made with memory of their own as histories, kept
+    /// out as the pool was laid out.
+    KeptHistories = 17,
+    /// Those of members kept out as the title first read them.
+    KeptReadFirst = 18,
+    /// Those of members kept out as the title first wrote them through
+    /// unordered views beside a partial partner.
+    KeptUnorderedFirst = 19,
+    /// Barriers of the title's taking a copy in the heaps into use from no
+    /// layout, with no discard of its own, into a layout only reads use.
+    TakenToRead = 20,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 17;
+const COUNTED: usize = 21;
 
 /// Where Ravana's own work, outside a call of the title's that uses the
 /// copy, may find a copy given up, and leaves it alone.
@@ -340,6 +371,10 @@ impl Refusal {
 
 /// What was counted since the start.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
+
+/// The bytes on the host of the copies made with memory of their own as
+/// the keeper rules keep their members out, since the start.
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// [`COUNTS`] when the line last spoke.
 static SPOKEN: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -492,14 +527,16 @@ pub fn gone(object: usize, address: u64) {
 /// its reservation's layout, the layout made now at the first place asked
 /// there. None for an address outside the pool or a layout the host
 /// refused a heap for, and, counted, for one with no place laid out, of
-/// another shape than laid out or whose memory moved since; the copy is
-/// then made with memory of its own.
+/// another shape than laid out, whose memory moved since, or that a keeper
+/// rule keeps out, as the pool was laid out or as the title first uses it
+/// now (`keepers::touching`); the copy is then made with memory of its
+/// own.
 pub fn texture(
     host: &Host,
     address: u64,
     shape: &D3D12_RESOURCE_DESC,
 ) -> Option<(ID3D12Heap, u64)> {
-    let found = place(host, address, shape);
+    let found = place(host, address, shape, Some(keepers::touch_now()));
     if found.is_some() {
         count(Counted::Textures);
     }
@@ -513,7 +550,7 @@ pub fn texture(
 /// before.
 pub fn placed_buffer(host: &Host, start: u64, length: u64) -> Option<Buffer> {
     let size = length.max(1).next_multiple_of(PAGE);
-    let (heap, offset) = place(host, start, &buffer_shape(size))?;
+    let (heap, offset) = place(host, start, &buffer_shape(size), None)?;
     let Some(buffer) = factory::placed_in(host, &heap, offset, size)
         .filter(|buffer| hold(&buffer.resource, &heap))
     else {
@@ -623,6 +660,24 @@ pub fn title_discard() {
     count(Counted::TitleDiscards);
 }
 
+/// A barrier of the title's took a copy in the pool's heaps into use from
+/// no layout, with no discard of its own, into a layout only reads use: the
+/// title reading what it held before, as a member the keeper rules missed.
+pub fn taken_to_read() {
+    count(Counted::TakenToRead);
+}
+
+/// A copy made with memory of its own, of `bytes` on the host, as `keeper`
+/// keeps its member out of the heaps.
+fn kept_out(keeper: Keeper, bytes: u64) {
+    KEPT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    count(match keeper {
+        Keeper::History => Counted::KeptHistories,
+        Keeper::ReadFirst => Counted::KeptReadFirst,
+        Keeper::UnorderedFirst => Counted::KeptUnorderedFirst,
+    });
+}
+
 /// Work of Ravana's at a call of the title's that uses a copy in the
 /// pool's heaps found it given up: the title using memory it gave away, or
 /// a layout guessed wrong.
@@ -644,8 +699,18 @@ pub fn aliased() {
 }
 
 /// The heap and offset of the place of the member at `address`, of host
-/// `shape`, as [`texture`] says.
-fn place(host: &Host, address: u64, shape: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+/// `shape`, as [`texture`] says, a texture's first use by the title
+/// `touch`, none for a buffer: none, counted, for a member kept out as the
+/// pool was laid out or at an earlier making, and for one a keeper rule
+/// keeps out at this first use where the card has room under its budget
+/// for its copy, its place then left unused and the member kept out from
+/// here on.
+fn place(
+    host: &Host,
+    address: u64,
+    shape: &D3D12_RESOURCE_DESC,
+    touch: Option<Touch>,
+) -> Option<(ID3D12Heap, u64)> {
     if !ANY.load(Ordering::Acquire) || !on() {
         return None;
     }
@@ -667,7 +732,11 @@ fn place(host: &Host, address: u64, shape: &D3D12_RESOURCE_DESC) -> Option<(ID3D
         Some(index) => index,
         None => state.lay_out(host, reservation)?,
     };
-    let layout = state.layouts.get(index)?;
+    let layout = state.layouts.get_mut(index)?;
+    if let Some(&(keeper, bytes)) = layout.kept.get(&address) {
+        kept_out(keeper, bytes);
+        return None;
+    }
     let Some(place) = layout.places.get(&address) else {
         count(Counted::Late);
         return None;
@@ -680,10 +749,20 @@ fn place(host: &Host, address: u64, shape: &D3D12_RESOURCE_DESC) -> Option<(ID3D
         count(Counted::Moved);
         return None;
     }
-    layout
+    let (facts, size) = (place.facts, place.size);
+    let found = layout
         .heaps
         .get(place.heap)
-        .map(|heap| (heap.clone(), place.offset))
+        .map(|heap| (heap.clone(), place.offset));
+    let keeper = touch
+        .and_then(|touch| keepers::at_making(Rules::now(), touch, facts))
+        .filter(|_| keepers::holds(card_room(host), size));
+    if let Some(keeper) = keeper {
+        layout.kept.insert(address, (keeper, size));
+        kept_out(keeper, size);
+        return None;
+    }
+    found
 }
 
 impl State {
@@ -738,6 +817,16 @@ struct Sized {
     digest: u64,
     /// A texture's title description; none for a buffer.
     texture: Option<ResourceDescription>,
+}
+
+impl Sized {
+    /// The bytes of the title's memory the view book shows under it.
+    fn shown_bytes(&self) -> u64 {
+        self.runs
+            .iter()
+            .map(|&(_, first, past)| past.saturating_sub(first))
+            .sum()
+    }
 }
 
 /// What a member is to the rule keeping the water's two textures apart.
@@ -844,25 +933,23 @@ fn laid_out(
     let in_it = members
         .range(start..end)
         .filter(|(_, member)| member.end <= end);
-    let laid: Vec<Sized> = in_it
+    let every: Vec<Sized> = in_it
         .clone()
         .filter_map(|(&address, member)| sized(host, address, member, one_heap))
         .collect();
-    let runs: Vec<&[Run]> = laid.iter().map(|one| one.runs.as_slice()).collect();
-    let ones: Vec<One> = laid.iter().map(|one| one.one).collect();
-    let apart = packed_apart();
-    let bounds: Vec<Bound> = laid
-        .iter()
-        .map(|one| Bound {
-            bytes: one.end.saturating_sub(one.address),
-            size: one.one.size,
-            water: Water::of(one.texture.as_ref()),
-            apart: apart && packed_float(one.texture.as_ref()),
-        })
-        .collect();
     let kinds = if one_heap { 1 } else { KINDS };
-    let shares = shares_of(&runs);
-    let (report, kept_apart) = apart_where_room(card_room(host), &ones, (&shares, bounds), kinds);
+    let Split {
+        laid,
+        out,
+        arranged,
+        histories,
+    } = histories_out(Rules::now(), card_room(host), every, kinds);
+    let Arranged {
+        ones,
+        facts,
+        packed,
+        apart: kept_apart,
+    } = arranged;
     let Packed {
         offsets,
         tops,
@@ -870,7 +957,7 @@ fn laid_out(
         past,
         pairs_past,
         water_apart,
-    } = report;
+    } = packed;
     let (heaps, of_kind) = heaps_for(
         host,
         reservation,
@@ -879,7 +966,7 @@ fn laid_out(
     )?;
     let mut places = HashMap::with_capacity(laid.len());
     let over = overlaps(&ones, &offsets);
-    for ((one, &offset), over) in laid.iter().zip(&offsets).zip(over) {
+    for (((one, &offset), over), &facts) in laid.iter().zip(&offsets).zip(over).zip(&facts) {
         let Some(heap) = of_kind.get(one.one.heap).copied().flatten() else {
             continue;
         };
@@ -890,10 +977,12 @@ fn laid_out(
             end: one.end,
             digest: one.digest,
             over: over.into_iter().map(|other| laid[other].address).collect(),
+            size: one.one.size,
+            facts,
         };
         places.insert(one.address, place);
     }
-    let own: u64 = ones.iter().map(|one| one.size).sum();
+    let own: u64 = ones.iter().map(|one| one.size).sum::<u64>() + histories.bytes;
     let held: u64 = heaps
         .iter()
         .map(|heap| unsafe { heap.GetDesc() }.SizeInBytes)
@@ -914,13 +1003,147 @@ fn laid_out(
         .filter_map(|&member| laid.get(member))
         .map(told_shape)
         .collect();
-    tracing::info!(target: "d3d12", start = format_args!("{:#x}", reservation.start), mib = (reservation.end - reservation.start) >> 20, members = figures[0], laid = figures[1], own_mib = own >> 20, heaps_mib = held >> 20, heaps = heaps.len(), heaps_unlimited_mib = unlimited >> 20, pairs_past = pairs_past, members_past = past.len(), largest_past = largest.join(", "), water_apart = water_apart, packed_apart = kept_apart.members, packed_apart_mib = kept_apart.bytes >> 20, packed_apart_refused = kept_apart.refused, "the alias pool laid out on the card: its members, those laid out, a copy of memory of its own each against its heaps, members overlapping only where the title shares their memory and no further than it does (RAVANA_SHARED_POOL, RAVANA_POOL_OVERLAP_LIMIT); were members to overlap as far as they share anything: the heaps, the pairs overlapping past their common bytes, the members in them and the largest by shape; the water's pairs kept apart; and the packed float members sharing no memory, the bytes that took and whether the card had no room for them (RAVANA_POOL_PACKED_APART)");
+    tracing::info!(target: "d3d12", start = format_args!("{:#x}", reservation.start), mib = (reservation.end - reservation.start) >> 20, members = figures[0], laid = figures[1], own_mib = own >> 20, heaps_mib = held >> 20, heaps = heaps.len(), heaps_unlimited_mib = unlimited >> 20, pairs_past = pairs_past, members_past = past.len(), largest_past = largest.join(", "), water_apart = water_apart, packed_apart = kept_apart.members, packed_apart_mib = kept_apart.bytes >> 20, packed_apart_refused = kept_apart.refused, histories = histories.members, histories_mib = histories.bytes >> 20, histories_cost_mib = histories.cost >> 20, histories_refused = histories.refused, "the alias pool laid out on the card: its members, those laid out in its heaps, a copy of memory of its own each against its heaps, members overlapping only where the title shares their memory and no further than it does (RAVANA_SHARED_POOL, RAVANA_POOL_OVERLAP_LIMIT); were members to overlap as far as they share anything: the heaps, the pairs overlapping past their common bytes, the members in them and the largest by shape; the water's pairs kept apart; the packed float members sharing no memory, the bytes that took and whether the card had no room for them (RAVANA_POOL_PACKED_APART); and the textures written through unordered views with partners kept out of the heaps, their copies' bytes, what that cost over laying them out with the rest and whether the card had no room for them (RAVANA_POOL_HISTORIES)");
     Some(Layout {
         reservation,
         heaps,
         places,
         copies: HashMap::new(),
+        kept: out
+            .iter()
+            .map(|one| (one.address, (Keeper::History, one.one.size)))
+            .collect(),
     })
+}
+
+/// A layout's members packed in its heaps: how each packs, what each knows
+/// of its partners among them, the packing, and what keeping the packed
+/// float members apart came to.
+#[derive(Debug)]
+struct Arranged {
+    /// How each packs.
+    ones: Vec<One>,
+    /// What each knows of its partners among them.
+    facts: Vec<Facts>,
+    /// The packing.
+    packed: Packed,
+    /// What keeping the packed float members apart came to.
+    apart: Apart,
+}
+
+/// `members` arranged in `kinds` heaps, sharing as the section bytes under
+/// them say, packed float members kept apart where the card's `room` holds
+/// what that takes ([`apart_where_room`]).
+fn arrange(members: &[Sized], room: Option<u64>, kinds: usize) -> Arranged {
+    let runs: Vec<&[Run]> = members.iter().map(|one| one.runs.as_slice()).collect();
+    let ones: Vec<One> = members.iter().map(|one| one.one).collect();
+    let apart = packed_apart();
+    let bounds: Vec<Bound> = members
+        .iter()
+        .map(|one| Bound {
+            bytes: one.end.saturating_sub(one.address),
+            size: one.one.size,
+            water: Water::of(one.texture.as_ref()),
+            apart: apart && packed_float(one.texture.as_ref()),
+        })
+        .collect();
+    let shares = shares_of(&runs);
+    let shown: Vec<u64> = members.iter().map(Sized::shown_bytes).collect();
+    let facts = keepers::facts_of(&shares, &shown);
+    let (packed, apart) = apart_where_room(room, &ones, (&shares, bounds), kinds);
+    Arranged {
+        ones,
+        facts,
+        packed,
+        apart,
+    }
+}
+
+/// What keeping histories out came to for a layout: the members kept out,
+/// their copies' bytes on the host, what that cost over laying them out
+/// with the rest, and whether the card had no room for their copies, the
+/// members then laid out with the rest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Out {
+    /// The members kept out.
+    members: usize,
+    /// Their copies' bytes on the host.
+    bytes: u64,
+    /// Those bytes and the heaps' without them, less the heaps' with them.
+    cost: u64,
+    /// Whether the card had no room for their copies.
+    refused: bool,
+}
+
+/// A layout's members split by the history rule: those laid out in its
+/// heaps and their arrangement, those kept out, and what that came to.
+#[derive(Debug)]
+struct Split {
+    /// The members laid out in the heaps.
+    laid: Vec<Sized>,
+    /// The members kept out.
+    out: Vec<Sized>,
+    /// The members laid out, arranged.
+    arranged: Arranged,
+    /// What keeping the histories out came to.
+    histories: Out,
+}
+
+/// `members` split as `rules` keep histories out ([`keepers::history`]),
+/// each member's partners counted among them all, and those left arranged
+/// in `kinds` heaps: kept out where the card's `room` under its budget
+/// holds their copies, the packed float members of the rest then kept
+/// apart only in the room left; with too little room, no figures or no
+/// history, all arranged together.
+fn histories_out(rules: Rules, room: Option<u64>, members: Vec<Sized>, kinds: usize) -> Split {
+    let runs: Vec<&[Run]> = members.iter().map(|one| one.runs.as_slice()).collect();
+    let shown: Vec<u64> = members.iter().map(Sized::shown_bytes).collect();
+    let facts = keepers::facts_of(&shares_of(&runs), &shown);
+    let kept: Vec<bool> = members
+        .iter()
+        .zip(&facts)
+        .map(|(one, &facts)| keepers::history(rules, one.texture.as_ref(), facts))
+        .collect();
+    let bytes: u64 = members
+        .iter()
+        .zip(&kept)
+        .filter(|&(_, &kept)| kept)
+        .map(|(one, _)| one.one.size)
+        .sum();
+    let count = kept.iter().filter(|&&kept| kept).count();
+    let histories = Out {
+        members: count,
+        bytes,
+        cost: 0,
+        refused: count > 0 && !keepers::holds(room, bytes),
+    };
+    if histories.members == 0 || histories.refused {
+        return Split {
+            arranged: arrange(&members, room, kinds),
+            laid: members,
+            out: Vec::new(),
+            histories,
+        };
+    }
+    let together = arrange(&members, room, kinds);
+    let mut laid = Vec::with_capacity(members.len() - histories.members);
+    let mut out = Vec::with_capacity(histories.members);
+    for (one, kept) in members.into_iter().zip(kept) {
+        if kept {
+            out.push(one);
+        } else {
+            laid.push(one);
+        }
+    }
+    let arranged = arrange(&laid, room.map(|room| room.saturating_sub(bytes)), kinds);
+    let cost = (heap_bytes(&arranged.ones, &arranged.packed.tops) + bytes)
+        .saturating_sub(heap_bytes(&together.ones, &together.packed.tops));
+    Split {
+        laid,
+        out,
+        arranged,
+        histories: Out { cost, ..histories },
+    }
 }
 
 /// The member at `address` as a layout takes it on `host`, its heap one of
@@ -1449,8 +1672,8 @@ fn speak(_frames: u64, _long: bool) {
         return;
     }
     let last: [u64; 5] = std::array::from_fn(|at| LAST[at].load(Ordering::Relaxed));
-    tracing::info!(target: "d3d12", discards_given = now[8], discards_added = now[9], title_discards = now[10], refused_alias_fills = now[11], refused_read_backs = now[12], refused_captures = now[13], used_given_up = now[14], touched_given_up = now[15], aliasing_calls = now[16], "the alias pool's copies taken into use since the start: from no layout with the title's own discard and with one added, the title's discards passed, Ravana's own work refused a copy given up by where, its work at the title's calls finding one given up, the title's barriers from a layout on one, and the title's calls with a legacy aliasing barrier naming a member (RAVANA_SHARED_POOL)");
-    tracing::info!(target: "d3d12", layouts = now[0], textures = now[1], buffers = now[2], late = now[3], unlike = now[4], moved = now[5], refused = now[6], no_heap = now[7], members = last[0], laid = last[1], own_mib = last[2] >> 20, heaps_mib = last[3] >> 20, heaps_unlimited_mib = last[4] >> 20, "the alias pool's copies sharing memory since the start: layouts made, textures and buffers placed, and those given memory of their own as made after their layout or given no place, of another shape, over memory moved since, refused by the card, or with no heap; the last layout's members, those laid out, and a copy of memory of its own each against its heaps and against them were its members to overlap as far as they share anything (RAVANA_SHARED_POOL, RAVANA_POOL_OVERLAP_LIMIT)");
+    tracing::info!(target: "d3d12", discards_given = now[8], discards_added = now[9], title_discards = now[10], refused_alias_fills = now[11], refused_read_backs = now[12], refused_captures = now[13], used_given_up = now[14], touched_given_up = now[15], aliasing_calls = now[16], taken_to_read = now[20], "the alias pool's copies taken into use since the start: from no layout with the title's own discard and with one added, the title's discards passed, Ravana's own work refused a copy given up by where, its work at the title's calls finding one given up, the title's barriers from a layout on one, the title's calls with a legacy aliasing barrier naming a member, and those taking one from no layout with no discard into a layout only reads use (RAVANA_SHARED_POOL)");
+    tracing::info!(target: "d3d12", layouts = now[0], textures = now[1], buffers = now[2], late = now[3], unlike = now[4], moved = now[5], refused = now[6], no_heap = now[7], kept_histories = now[17], kept_read_first = now[18], kept_unordered_first = now[19], kept_mib = KEPT_BYTES.load(Ordering::Relaxed) >> 20, members = last[0], laid = last[1], own_mib = last[2] >> 20, heaps_mib = last[3] >> 20, heaps_unlimited_mib = last[4] >> 20, "the alias pool's copies sharing memory since the start: layouts made, textures and buffers placed, and those given memory of their own as made after their layout or given no place, of another shape, over memory moved since, refused by the card, or with no heap, and as kept out of the heaps by each keeper rule with the bytes they took (RAVANA_POOL_HISTORIES, RAVANA_POOL_READ_FIRST, RAVANA_POOL_UNORDERED_FIRST); the last layout's members, those laid out in its heaps, and a copy of memory of its own each against its heaps and against them were its members to overlap as far as they share anything (RAVANA_SHARED_POOL, RAVANA_POOL_OVERLAP_LIMIT)");
 }
 
 /// The offset of the place laid out last for the member at `address`.
