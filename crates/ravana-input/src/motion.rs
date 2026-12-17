@@ -262,6 +262,82 @@ impl Pointer {
     }
 }
 
+/// The mouse's motion a flick takes, in counts, before it pushes the
+/// stick.
+const FLICK_COUNTS: f32 = 140.0;
+
+/// How long a flick holds the stick out, long enough for the game to read
+/// it at its slowest frames.
+const FLICK_PUSH: Micros = 120_000;
+
+/// How long the stick rests at the centre after a flick, its motion
+/// dropped, so one flick moves one step.
+const FLICK_REST: Micros = 150_000;
+
+/// How long motion short of a flick is kept before it is forgotten, so a
+/// slow drift never adds up to a push.
+const FLICK_FORGET: Micros = 250_000;
+
+/// The mouse on a menu the right stick steps through, the vehicle's radio
+/// and vehicle menu: each flick, a quick move past [`FLICK_COUNTS`], pushes
+/// the stick all the way its larger part points for [`FLICK_PUSH`], then
+/// the stick rests at the centre for [`FLICK_REST`], so one flick moves the
+/// menu one step and a held mouse never keeps it moving.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Flick {
+    /// The motion gathered since the last push or rest, right and up.
+    gathered: (f32, f32),
+    /// When motion was last gathered.
+    gathered_at: Micros,
+    /// The push held now and when it began.
+    pushing: Option<((f32, f32), Micros)>,
+    /// Until when the stick rests at the centre.
+    resting_until: Micros,
+}
+
+impl Flick {
+    /// Takes `(dx, dy)`, right and down, at `now`; the stick.
+    pub fn step(&mut self, (dx, dy): (i32, i32), now: Micros) -> (f32, f32) {
+        if let Some((push, since)) = self.pushing {
+            if now.saturating_sub(since) < FLICK_PUSH {
+                return push;
+            }
+            self.pushing = None;
+            self.resting_until = now + FLICK_REST;
+            self.gathered = (0.0, 0.0);
+        }
+        if now < self.resting_until {
+            return (0.0, 0.0);
+        }
+        if dx == 0 && dy == 0 {
+            if now.saturating_sub(self.gathered_at) >= FLICK_FORGET {
+                self.gathered = (0.0, 0.0);
+            }
+            return (0.0, 0.0);
+        }
+        self.gathered.0 += counts_f32(dx);
+        self.gathered.1 -= counts_f32(dy);
+        self.gathered_at = now;
+        let (x, y) = self.gathered;
+        if x.abs().max(y.abs()) < FLICK_COUNTS {
+            return (0.0, 0.0);
+        }
+        let push = if x.abs() >= y.abs() {
+            (x.signum(), 0.0)
+        } else {
+            (0.0, y.signum())
+        };
+        self.pushing = Some((push, now));
+        self.gathered = (0.0, 0.0);
+        push
+    }
+
+    /// Back to the centre, the motion and any push forgotten.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// `micros` as seconds.
 #[expect(clippy::cast_precision_loss, reason = "a short span of time")]
 fn seconds(micros: Micros) -> f32 {
@@ -287,7 +363,10 @@ pub(crate) const fn punch_held(wanted: bool, held: bool, before: Option<bool>) -
 
 #[cfg(test)]
 mod tests {
-    use super::{Look, Pointer, Speed, Wheel, aims, pull, punch_held, punches, steers};
+    use super::{
+        FLICK_PUSH, FLICK_REST, Flick, Look, Pointer, Speed, Wheel, aims, pull, punch_held,
+        punches, steers,
+    };
     use crate::action::Control;
     use crate::context::Context;
     use crate::context::Micros;
@@ -572,5 +651,31 @@ mod tests {
         assert!(punch_held(false, true, Some(true)));
         assert!(punch_held(true, true, None));
         assert!(!punch_held(false, true, None));
+    }
+
+    /// A flick pushes the stick all the way its larger part points, holds
+    /// it out for the push, then rests at the centre and drops motion
+    /// meanwhile, so one flick is one step; motion short of a flick pushes
+    /// nothing and a slow drift is forgotten.
+    #[test]
+    fn a_flick_pushes_the_stick_once() {
+        let mut flick = Flick::default();
+        assert_eq!(flick.step((10, -60), 1_000), (0.0, 0.0));
+        assert_eq!(flick.step((10, -100), 2_000), (0.0, 1.0));
+        assert_eq!(flick.step((0, 0), 2_000 + FLICK_PUSH - 1), (0.0, 1.0));
+        assert_eq!(flick.step((0, -400), 2_000 + FLICK_PUSH), (0.0, 0.0));
+        assert_eq!(
+            flick.step((0, -400), 2_000 + FLICK_PUSH + FLICK_REST - 1),
+            (0.0, 0.0)
+        );
+        let after = 2_000 + FLICK_PUSH + FLICK_REST;
+        let counts = 141;
+        assert_eq!(flick.step((counts, 5), after), (1.0, 0.0));
+        let mut slow = Flick::default();
+        assert_eq!(slow.step((100, 0), 1_000), (0.0, 0.0));
+        assert_eq!(slow.step((0, 0), 400_000), (0.0, 0.0));
+        assert_eq!(slow.step((100, 0), 400_001), (0.0, 0.0));
+        slow.reset();
+        assert_eq!(slow.step((-counts, 0), 500_000), (-1.0, 0.0));
     }
 }

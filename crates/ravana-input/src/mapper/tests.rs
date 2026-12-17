@@ -595,7 +595,7 @@ fn notches_scroll_menus() {
 /// a new pull.
 #[test]
 fn notches_release_held_triggers() {
-    let mut run = Run::new(Stack::Base(Layer::Driving, Some(Layer::Wheel)));
+    let mut run = Run::new(Stack::Base(Layer::Aircraft, Some(Layer::Wheel)));
     run.step(&[Event::Down(key("W"))]);
     run.wait(200_000);
     assert_eq!(run.last.right_trigger, 1.0);
@@ -607,6 +607,36 @@ fn notches_release_held_triggers() {
         .filter(|pair| is(pair[0].1.right_trigger, 0.0) && is(pair[1].1.right_trigger, 1.0))
         .count();
     assert_eq!(pulls, 2);
+    assert_eq!(run.last.right_trigger, 1.0);
+}
+
+/// On the vehicle's radio and vehicle menu, a wheel over a car's seat, a
+/// notch steps the stations by the shoulder buttons rather than the
+/// triggers, which keep driving: down the right one, up the left one, and
+/// the accelerator the keys hold stays down.
+#[test]
+fn notches_step_the_vehicle_menus_stations() {
+    let mut run = Run::new(Stack::Base(Layer::Driving, Some(Layer::Wheel)));
+    run.step(&[Event::Down(key("W"))]);
+    run.wait(200_000);
+    run.step(&[Event::Notch(Key::WHEEL_DOWN)]);
+    run.wait(400_000);
+    run.step(&[Event::Notch(Key::WHEEL_UP)]);
+    run.wait(400_000);
+    let presses = |button: u32| {
+        run.pads
+            .windows(2)
+            .filter(|pair| pair[0].1.buttons & button == 0 && pair[1].1.buttons & button != 0)
+            .count()
+    };
+    assert_eq!(presses(pad::RIGHT_SHOULDER), 1);
+    assert_eq!(presses(pad::LEFT_SHOULDER), 1);
+    let released = run
+        .pads
+        .windows(2)
+        .filter(|pair| is(pair[0].1.right_trigger, 1.0) && is(pair[1].1.right_trigger, 0.0))
+        .count();
+    assert_eq!(released, 0);
     assert_eq!(run.last.right_trigger, 1.0);
 }
 

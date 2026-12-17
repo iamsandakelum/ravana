@@ -415,6 +415,8 @@ fn own_actions(layer: Layer) -> Vec<Action> {
             press("previous_item", Control::LeftTrigger),
             press("next_panel", Control::RightShoulder),
             press("previous_panel", Control::LeftShoulder),
+            axis("list_up", Control::RightStickUp),
+            axis("list_down", Control::RightStickDown),
             action("ignore", Target::Nothing),
         ],
         Layer::Phone => vec![

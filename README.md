@@ -532,6 +532,7 @@ DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Blu
 - Swimming and parachuting reuse these keys. <kbd>Shift</kbd> swims fast and, with <kbd>Space</kbd>, opens the parachute, and in the water <kbd>Ctrl</kbd> dives, as <kbd>Q</kbd> does.
 - <kbd>Left Alt</kbd> does not open the character wheel during <kbd>Alt</kbd>+<kbd>Tab</kbd> or <kbd>Alt</kbd>+<kbd>Enter</kbd>.
 - On the weapon and radio wheels, the mouse points at a slot and the mouse wheel steps through its items. The middle button, <kbd>E</kbd>, or the mouse wheel tilted right or turned down with <kbd>Shift</kbd> held turns to the next panel; <kbd>Q</kbd>, or the wheel tilted left or turned up with <kbd>Shift</kbd>, to the one before, on foot and in every vehicle.
+- In a car, boat or motorbike, hold <kbd>Q</kbd> for the radio and vehicle menu. Flick the mouse up or down, or press <kbd>↑</kbd> or <kbd>↓</kbd>, to change tab: Vehicle, Radio or On Demand. Each flick moves one tab. The mouse wheel steps through the stations. <kbd>Space</kbd> turns the radio on.
 
 ### Mouse
 

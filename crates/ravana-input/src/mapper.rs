@@ -518,6 +518,19 @@ const fn situation(stack: Stack) -> (Layer, bool) {
     }
 }
 
+/// The control a notch of the mouse wheel presses on the vehicle's radio
+/// and vehicle menu for `control`, what it presses on the other wheels:
+/// the stations step by the shoulder buttons there, so the triggers a
+/// wheel's items step by become the shoulders, and every other control
+/// stays.
+const fn stations(control: Control) -> Control {
+    match control {
+        Control::RightTrigger => Control::RightShoulder,
+        Control::LeftTrigger => Control::LeftShoulder,
+        other => other,
+    }
+}
+
 /// Whether `output` pushes a stick or pulls a trigger, fully or partway,
 /// which keys held into a new situation keep doing.
 const fn analog(output: Output) -> bool {
@@ -792,6 +805,12 @@ impl Mapper {
         if let Output::Native(native) = output {
             self.pulses.notch(native);
         } else if let Some(control) = output.control() {
+            let control = match self.stack {
+                Stack::Base(base, Some(Layer::Wheel)) if crate::defaults::seated_menu(base) => {
+                    stations(control)
+                }
+                _ => control,
+            };
             self.pressers[control.index()].owe(now);
         }
     }

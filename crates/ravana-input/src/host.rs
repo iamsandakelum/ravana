@@ -59,7 +59,7 @@ use crate::lost::{self, Lost};
 use crate::map;
 use crate::mapper::{Event, Mapper, Route};
 use crate::menu::{self, Feed};
-use crate::motion::{self, Look, Pointer, Speed, Wheel};
+use crate::motion::{self, Flick, Look, Pointer, Speed, Wheel};
 use crate::pad::{self, Pad};
 use crate::panels;
 use crate::press::Schedule;
@@ -154,6 +154,8 @@ struct Input {
     speed: Speed,
     /// The wheels' pointer.
     pointer: Pointer,
+    /// The mouse's flicks on the vehicle's radio and vehicle menu.
+    flick: Flick,
     /// The pointer on the world map.
     map: map::Pointer,
     /// The pointer on the game's menus.
@@ -267,6 +269,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         device: None,
         speed: Speed::default(),
         pointer: Pointer::default(),
+        flick: Flick::default(),
         map: map::Pointer::default(),
         hover: hover::Follow::default(),
         trace: Trace::from_environment(),
@@ -1032,9 +1035,14 @@ impl Input {
         };
         if (wheel || given) != self.wheel_up {
             self.pointer.reset();
+            self.flick.reset();
             self.wheel_up = wheel || given;
         }
         let (x, y) = match context.stack {
+            Stack::Base(base, Some(Layer::Wheel)) if crate::defaults::seated_menu(base) => {
+                camera::clear();
+                self.flick.step(motion, now)
+            }
             Stack::Base(_, Some(Layer::Wheel)) => {
                 camera::clear();
                 self.pointer.step(motion, mouse.wheel_cursor)

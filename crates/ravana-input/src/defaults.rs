@@ -198,6 +198,20 @@ const PARACHUTE: &[(&str, &[&str])] = &[("open", &["Space", "LShift"])];
 /// back in menus.
 const UNKNOWN: &[(&str, &[&str])] = &[("back", &["Backspace"])];
 
+/// Whether a wheel over `base` is the vehicle's radio and vehicle menu
+/// read the way its controls ask, `RAVANA_VEHICLE_MENU`, on unless 0: in a
+/// car, boat or motorbike, at the wheel or beside it, the menu's tabs take
+/// the right stick up and down and its stations the shoulder buttons, so
+/// the mouse's flicks push the stick one step each and the mouse wheel
+/// steps through the stations.
+pub(crate) fn seated_menu(base: Layer) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    matches!(base, Layer::Driving | Layer::Passenger)
+        && *ON.get_or_init(|| {
+            std::env::var_os("RAVANA_VEHICLE_MENU").is_none_or(|value| value != "0")
+        })
+}
+
 /// Whether the mouse wheel tilted, or turned with Shift held, turns the
 /// weapon and radio wheels' panels, `RAVANA_WHEEL_PANELS`, on unless 0.
 pub(crate) fn wheel_panels() -> bool {
@@ -208,13 +222,16 @@ pub(crate) fn wheel_panels() -> bool {
 /// The weapon and radio wheels: the mouse wheel steps through items, the
 /// middle button, E or the wheel tilted right turns to the next panel and
 /// Q or the wheel tilted left to the one before, in every seat, the wheel
-/// turned with Shift held counting as tilted, and the other mouse buttons
-/// do nothing.
+/// turned with Shift held counting as tilted, the up and down arrows push
+/// the right stick, as the vehicle menu's tabs take it, and the other
+/// mouse buttons do nothing.
 const WHEEL: &[(&str, &[&str])] = &[
     ("next_item", &["WheelDown"]),
     ("previous_item", &["WheelUp"]),
     ("next_panel", &["Mouse3", "E", "WheelRight"]),
     ("previous_panel", &["Q", "WheelLeft"]),
+    ("list_up", &["Up"]),
+    ("list_down", &["Down"]),
     ("ignore", &["Mouse1", "Mouse2"]),
 ];
 
@@ -225,6 +242,8 @@ const WHEEL_ITEMS: &[(&str, &[&str])] = &[
     ("previous_item", &["WheelUp"]),
     ("next_panel", &["Mouse3", "E"]),
     ("previous_panel", &["Q"]),
+    ("list_up", &["Up"]),
+    ("list_down", &["Down"]),
     ("ignore", &["Mouse1", "Mouse2"]),
 ];
 
