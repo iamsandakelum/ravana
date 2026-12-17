@@ -1,12 +1,14 @@
 //! Mesh programs. The console's counts come from one lane's allocation
-//! request, which DXIL cannot express, so the program sets its maxima
-//! before the body and culls every primitive slot first. A lane writes the
-//! vertex and the primitive its flat thread id names, under the guard and,
-//! where the group has more threads than vertices or primitives, only up
-//! to those. A primitive export holds three 10-bit fields, each a 9-bit
-//! vertex index under its edge flag, and bit 31 culls it.
+//! request; where the request module finds them alike over the group, the
+//! program sets those, else its maxima before the body, and culls every
+//! primitive slot below them first. A lane writes the vertex and the
+//! primitive its flat thread id names, under the guard and, where the group
+//! has more threads than vertices or primitives, only up to those. A
+//! primitive export holds three 10-bit fields, each a 9-bit vertex index
+//! under its edge flag, and bit 31 culls it.
 
 use super::attempt::Attempt;
+use super::request::Count;
 use crate::dxil::MeshOutputs;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
@@ -96,35 +98,79 @@ pub(super) fn mesh_outputs(
 }
 
 impl Attempt<'_> {
-    /// The mesh program's prologue, in the current block on: its maxima
-    /// set, then every primitive slot culled, a group's worth of slots a
-    /// pass, the last pass's past the maximum left alone.
+    /// The mesh program's prologue, in the current block on: its counts
+    /// set, the two constants its request asks for where it asks for such,
+    /// each at most its maximum, else its maxima, then every primitive slot
+    /// below them culled, a group's worth of slots a pass, the last pass's
+    /// past them left alone; nothing where the counts are set where the
+    /// request's are made.
     pub(super) fn mesh_prologue(&mut self, outputs: MeshOutputs) {
+        let fixed = match &self.request {
+            Some(Ok(request)) => match (request.block, request.vertices, request.primitives) {
+                (Some(_), ..) => return,
+                (None, Count::Fixed(vertices), Count::Fixed(primitives)) => Some((
+                    vertices.min(outputs.vertices),
+                    primitives.min(outputs.primitives),
+                )),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (vertices, primitives) = fixed.unwrap_or((outputs.vertices, outputs.primitives));
+        let counts = self.counts_operation();
+        let vertex_count = self.int(vertices);
+        let primitive_count = self.int(primitives);
+        self.call_counts(counts, vertex_count, primitive_count);
+        if fixed.is_some() {
+            self.asked = Some((vertex_count, primitive_count));
+        }
+        self.cull_slots(outputs.threads[0].max(1), primitives, None);
+    }
+
+    /// The operation setting a mesh program's counts.
+    pub(super) fn counts_operation(&mut self) -> dxil::Value {
         let types = self.out.types;
-        let counts = self.out.module.operation(
+        self.out.module.operation(
             Operation::SetMeshOutputCounts,
             types.void,
             types.void,
             &[types.int, types.int],
-        );
-        let vertices = self.int(outputs.vertices);
-        let primitives = self.int(outputs.primitives);
+        )
+    }
+
+    /// Sets the counts `vertices` and `primitives` in the current block by
+    /// the operation `counts`.
+    pub(super) fn call_counts(
+        &mut self,
+        counts: dxil::Value,
+        vertices: dxil::Value,
+        primitives: dxil::Value,
+    ) {
         self.out.module.call_operation(
             self.current,
             counts,
             Operation::SetMeshOutputCounts,
             &[vertices, primitives],
         );
-        let threads = outputs.threads[0].max(1);
+    }
+
+    /// Culls the primitive slots below `most`, in a group of `threads`
+    /// threads, a group's worth of slots a pass: below the primitives
+    /// `limit` gives in every pass where it gives them, else in the last
+    /// pass alone where it runs past `most`.
+    pub(super) fn cull_slots(&mut self, threads: u32, most: u32, limit: Option<dxil::Value>) {
         let flat = self.flat_id();
         let zero = self.int(0);
-        for pass in 0..outputs.primitives.div_ceil(threads) {
+        for pass in 0..most.div_ceil(threads) {
             let step = self.int(pass * threads);
             let slot = self.binary(Binary::Add, flat, step);
-            let held = ((pass + 1) * threads > outputs.primitives).then(|| {
-                let limit = self.int(outputs.primitives);
-                self.compare(Predicate::ULt, slot, limit)
-            });
+            let held = match limit {
+                Some(limit) => Some(self.compare(Predicate::ULt, slot, limit)),
+                None => ((pass + 1) * threads > most).then(|| {
+                    let limit = self.int(most);
+                    self.compare(Predicate::ULt, slot, limit)
+                }),
+            };
             self.guarded(held, |attempt| attempt.emit_indices(slot, [zero; 3]));
         }
     }
@@ -157,8 +203,9 @@ impl Attempt<'_> {
 
     /// Lowers a primitive export of the dword `word`: the primitive at the
     /// thread's flat id, of the three indices its fields hold, or culled
-    /// where bit 31 is set or an index is past the vertices a lane writes;
-    /// made where `held` holds.
+    /// where bit 31 is set or an index is past the vertices a lane writes or
+    /// the vertices the request asks for where they are set so; made where
+    /// `held` holds.
     pub(super) fn primitive_export(&mut self, word: dxil::Value, held: Option<dxil::Value>) {
         let Some(outputs) = self.mesh else {
             return;
@@ -179,6 +226,7 @@ impl Attempt<'_> {
                 let past = attempt.compare(Predicate::UGe, *index, limit);
                 culled = attempt.binary(Binary::Or, culled, past);
             }
+            let culled = attempt.culled_past_asked(culled, indices);
             let indices = indices.map(|index| attempt.select(culled, zero, index));
             attempt.emit_indices(flat, indices);
         });

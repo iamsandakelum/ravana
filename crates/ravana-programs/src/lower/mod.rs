@@ -9,7 +9,9 @@
 //! that a lane leaves it at the stage's limit. A join is
 //! made before the values flowing into it are known; when one of them
 //! turns out to be missing and the join is read, the program is lowered
-//! again with that join missing from the start.
+//! again with that join missing from the start. A mesh program refused
+//! with the counts its request asks for, or with its outputs stored where
+//! their values are made, is lowered again without them.
 
 mod alike;
 mod atomic;
@@ -45,6 +47,9 @@ mod double;
 mod double_tests;
 #[cfg(test)]
 mod early_depth_tests;
+mod early_stores;
+#[cfg(test)]
+mod early_stores_tests;
 mod events;
 #[cfg(test)]
 mod events_tests;
@@ -108,6 +113,7 @@ pub(crate) mod local;
 #[cfg(test)]
 mod loop_exit_tests;
 mod mesh;
+pub mod meshes;
 mod minima;
 #[cfg(test)]
 mod minima_tests;
@@ -144,6 +150,9 @@ pub mod reads;
 mod reciprocal;
 #[cfg(test)]
 mod reciprocal_tests;
+mod request;
+#[cfg(test)]
+mod request_tests;
 pub(crate) mod rounded_points;
 mod rounds;
 #[cfg(test)]
@@ -204,6 +213,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use attempt::{Attempt, Failure};
 use gone::Marked;
+use meshes::{CountsSet, FELL_BACK, MeshMade};
 use options::{HostFacts, LowerModes, LowerSwitches};
 pub(crate) use ray::{shadow_rays, unbuilt_root};
 
@@ -275,6 +285,8 @@ pub struct LowerOutput {
     /// ([`HostFacts::lists_by_address`]), the `k`-th at register
     /// [`crate::emit::binding::TABLE_CBVS`] plus `k`.
     pub listed: Vec<(u8, u32)>,
+    /// What it made of a mesh program's counts and outputs.
+    pub mesh: MeshMade,
 }
 
 /// Why a program cannot be lowered.
@@ -404,7 +416,28 @@ pub fn lower(input: &LowerInput<'_>) -> Lowered {
                     reason: UNSETTLED,
                 })
             }
+            Err(Failure::MeshForms { counts }) => return plainer(input, counts),
         };
         return Lowered { outcome, needs };
     }
+}
+
+/// The mesh program `input` names lowered afresh without the counts its
+/// request asks for where `counts`, else without its outputs stored where
+/// their values are made, as an attempt with them was refused; the counts
+/// it falls back from named so.
+fn plainer(input: &LowerInput<'_>, counts: bool) -> Lowered {
+    let mut switches = input.switches;
+    if counts {
+        switches.mesh_counts = false;
+    } else {
+        switches.early_stores = false;
+    }
+    let mut lowered = lower(&LowerInput { switches, ..*input });
+    if let Ok(output) = &mut lowered.outcome
+        && counts
+    {
+        output.mesh.counts = Some(CountsSet::Maxima(FELL_BACK));
+    }
+    lowered
 }

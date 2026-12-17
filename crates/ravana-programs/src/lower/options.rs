@@ -392,6 +392,14 @@ pub struct LowerSwitches {
     /// Whether a mesh program whose outputs pass the host's 32 KiB even at
     /// its thread count is refused, rather than given those maxima.
     pub mesh_output_strict: bool,
+    /// Whether a mesh program sets the vertices and primitives its
+    /// allocation request asks for, where every thread of its group asks
+    /// alike, rather than its maxima.
+    pub mesh_counts: bool,
+    /// Whether a mesh program's outputs are stored where their values are
+    /// made, rather than at the export, where that keeps what the export
+    /// stores.
+    pub early_stores: bool,
     /// How far barriers wait for the group.
     pub group_sync: GroupSync,
     /// Whether LDS atomics in a loop no plain LDS access leads into or
@@ -643,6 +651,8 @@ impl Default for LowerSwitches {
             filter_3d: false,
             gather_edges: true,
             mesh_output_strict: false,
+            mesh_counts: true,
+            early_stores: true,
             group_sync: GroupSync::DEFAULT,
             loop_atomics: true,
             firstlane_own: false,

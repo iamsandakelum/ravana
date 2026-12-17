@@ -23,6 +23,7 @@ use crate::emit::samplers::StaticSampler;
 use crate::emit::switches::LadderSwitches;
 use crate::front::FrontError;
 use crate::lift::{self, Lift, Lifted, Outcome};
+use crate::lower::meshes::MESH_TALLY;
 use crate::lower::options::{HostFacts, LowerModes, LowerSwitches, NodeTests};
 use crate::lower::word_views::word_view;
 use crate::lower::{LowerInput, LowerOutput, Refusal, lower};
@@ -360,9 +361,9 @@ fn signatures_of(container: &Container<'_>, stage: Stage) -> Result<ConsoleSigna
 /// One emission of `program`, readied as `prepared`, with `signatures`, in
 /// `modes`, its container's key `key`: the early test a pixel program is
 /// given decided, never for a quad-mask form, the lowering and its host
-/// program, the decision counted where the lowering succeeds, with the
-/// blocks where code needed every lane of a console wave and did not have
-/// them.
+/// program, the decision and what a mesh program made of its counts and
+/// outputs counted where the lowering succeeds, with the blocks where code
+/// needed every lane of a console wave and did not have them.
 pub(super) fn emit(
     program: &native::Program,
     prepared: &Prepared,
@@ -384,8 +385,9 @@ pub(super) fn emit(
         switches,
         modes,
     });
-    if lowered.outcome.is_ok() {
+    if let Ok(output) = &lowered.outcome {
         early.count(&EARLY_DEPTH);
+        MESH_TALLY.count(&output.mesh);
     }
     Emitted {
         outcome: lowered

@@ -58,7 +58,7 @@ const UNMARKED_OUTPUT: &str = "a 16-bit output the stage data does not mark";
 
 /// A store to an output: the element, the row within it, the column and
 /// the dword.
-type Store = (usize, u32, u8, dxil::Value);
+pub(super) type Store = (usize, u32, u8, dxil::Value);
 
 /// Why an export no output element holds is refused.
 const NO_OUTPUT: &str = "an output the signature lacks";
@@ -341,14 +341,14 @@ impl Attempt<'_> {
     /// group's maxima `outputs`: the position and parameters to the vertex
     /// the thread's flat id names, per-primitive parameters and the
     /// primitive's indices to that primitive, in a block the lanes the
-    /// guard holds in enter, up to the maxima.
+    /// guard holds in enter, up to the maxima and the counts the request
+    /// asks for where they are set so; a channel stored where its value is
+    /// made is left out.
     ///
     /// # Errors
     ///
-    /// Refuses positions past the first, an output no element holds, a
-    /// 16-bit per-primitive output and a dword stored to an output the
-    /// console holds in 16 bits; returns why a value or the guard is
-    /// missing.
+    /// As [`Attempt::mesh_stores`]; returns why the guard or the primitive's
+    /// indices are missing.
     fn mesh_export(
         &mut self,
         target: Target,
@@ -365,8 +365,9 @@ impl Attempt<'_> {
             (Some(guard), Some(below)) => Some(self.binary(Binary::And, guard, below)),
             (guard, below) => guard.or(below),
         };
-        let mut stores = Vec::new();
-        match target {
+        let held = self.within_asked(held, primitive);
+        let channels = self.left_at_export(channels);
+        let stores = match target {
             Target::Null | Target::Unread => return Ok(()),
             Target::Primitive => {
                 let word = channels[0].ok_or(NO_OUTPUT)?;
@@ -374,6 +375,38 @@ impl Attempt<'_> {
                 self.primitive_export(word, held);
                 return Ok(());
             }
+            _ => self.mesh_stores(target, channels, primitive)?,
+        };
+        let flat = self.flat_id();
+        self.guarded(held, |attempt| {
+            for (id, row, column, bits) in stores {
+                attempt.store_mesh_output(primitive, (id, row, column), bits, flat);
+            }
+        });
+        Ok(())
+    }
+
+    /// The stores of a mesh program's export to `target` of `channels`, to
+    /// the per-primitive outputs where `primitive`, else the per-vertex
+    /// ones: the position's channels, the distances, or a parameter row's;
+    /// none for a target with no output.
+    ///
+    /// # Errors
+    ///
+    /// Refuses positions past the first, an output no element holds, a
+    /// primitive's indices, a 16-bit per-primitive output and a dword
+    /// stored to an output the console holds in 16 bits; returns why a
+    /// value is missing.
+    pub(super) fn mesh_stores(
+        &mut self,
+        target: Target,
+        channels: [Option<Value>; 4],
+        primitive: bool,
+    ) -> Result<Vec<Store>, &'static str> {
+        let mut stores = Vec::new();
+        match target {
+            Target::Null | Target::Unread => {}
+            Target::Primitive => return Err(PRIMITIVE),
             Target::Position(0) => {
                 let id = self
                     .out
@@ -407,13 +440,7 @@ impl Attempt<'_> {
             }
             Target::Color(_) | Target::Depth => return Err(NO_OUTPUT),
         }
-        let flat = self.flat_id();
-        self.guarded(held, |attempt| {
-            for (id, row, column, bits) in stores {
-                attempt.store_mesh_output(primitive, (id, row, column), bits, flat);
-            }
-        });
-        Ok(())
+        Ok(stores)
     }
 
     /// The stores of a parameter export of `channels` to row `row` of the
@@ -500,7 +527,7 @@ impl Attempt<'_> {
     /// per-vertex ones, for the vertex or primitive `index`, a float
     /// element's as a float, in the current block; its column marked as
     /// written.
-    fn store_mesh_output(
+    pub(super) fn store_mesh_output(
         &mut self,
         primitive: bool,
         (id, row, column): (usize, u32, u8),

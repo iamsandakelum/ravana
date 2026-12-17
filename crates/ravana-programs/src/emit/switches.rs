@@ -172,8 +172,9 @@ impl LoopLimit {
 /// is and without gates where `RAVANA_SKIP_GATES` is;
 /// `RAVANA_STRICT_JOINS` and `RAVANA_MESH_OUTPUT_STRICT` on at any
 /// value; `RAVANA_F16_NEAREST`, `RAVANA_FILTER_3D` and `RAVANA_FIRSTLANE_OWN`
-/// on at `1`; `RAVANA_MESH_RECORDS`, `RAVANA_FOG_TILE_BOUNDS` and
-/// `RAVANA_EARLY_DEPTH` on unless `0`;
+/// on at `1`; `RAVANA_MESH_RECORDS`, `RAVANA_FOG_TILE_BOUNDS`,
+/// `RAVANA_EARLY_DEPTH`, `RAVANA_MESH_COUNTS` and `RAVANA_MESH_EARLY_STORES`
+/// on unless `0`;
 /// gathers at a level by hand addressing past the level's edges as their
 /// immediate sampler says unless `RAVANA_GATHER_EDGES` is `0`;
 /// `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops fenced
@@ -254,6 +255,8 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         filter_3d: one("RAVANA_FILTER_3D"),
         gather_edges: read("RAVANA_GATHER_EDGES").as_deref() != Some("0"),
         mesh_output_strict: read("RAVANA_MESH_OUTPUT_STRICT").is_some(),
+        mesh_counts: read("RAVANA_MESH_COUNTS").as_deref() != Some("0"),
+        early_stores: read("RAVANA_MESH_EARLY_STORES").as_deref() != Some("0"),
         group_sync: GroupSync::parse(read("RAVANA_GROUP_SYNC").as_deref()),
         loop_atomics: read("RAVANA_LDS_LOOP_ATOMICS").as_deref() != Some("0"),
         firstlane_own: one("RAVANA_FIRSTLANE_OWN"),
@@ -759,7 +762,8 @@ mod tests {
     /// without wide loads or constant rows where their own switches are 0,
     /// strict joins and strict mesh outputs at any value, the 16-bit
     /// rounding, the hand filter and the host wave's own first lane only
-    /// at 1, the group sync as it reads, the mesh records, early depth, the
+    /// at 1, the group sync as it reads, the mesh records, the mesh counts
+    /// asked for, the mesh outputs stored early, early depth, the
     /// atomics of loops, the first-lane reads of values alike in every
     /// lane, the claimed console thread numbers, folded dispatches, the
     /// first thread's LDS set-up and the gathers' edges on but at 0; node
@@ -792,18 +796,19 @@ mod tests {
         assert!(set.strict_joins && set.mesh_output_strict);
         assert!(set.f16_nearest && set.early_depth && set.filter_3d);
         assert!(set.firstlane_own && set.firstlane_alike && set.loop_atomics);
-        assert!(set.mesh_records);
+        assert!(set.mesh_records && set.mesh_counts && set.early_stores);
         assert_eq!(set.group_sync, GroupSync::Partly);
         let other = lower_switches(|name| (name != "RAVANA_SHADER_OPT").then(|| String::from("2")));
         assert!(!other.f16_nearest && other.early_depth && !other.filter_3d);
         assert!(other.strict_joins && other.loop_atomics && !other.firstlane_own);
         assert!(other.firstlane_alike && other.wave_bases && other.mesh_records);
+        assert!(other.mesh_counts && other.early_stores);
         assert_eq!(other.group_sync, GroupSync::Every);
         assert!(set.fold_groups && set.first_thread_setup);
         let off = lower_switches(|_| Some(String::from("0")));
         assert!(!off.loop_atomics && !off.fold_groups && !off.first_thread_setup);
         assert!(!off.early_depth && !off.firstlane_alike && !off.wave_bases);
-        assert!(!off.mesh_records);
+        assert!(!off.mesh_records && !off.mesh_counts && !off.early_stores);
         assert!(set.gather_edges && other.gather_edges && !off.gather_edges);
         assert_eq!(off.node_tests, super::NodeTests::Read);
         assert_eq!(other.node_tests, super::NodeTests::Missed);

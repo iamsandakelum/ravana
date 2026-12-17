@@ -19,25 +19,25 @@ use crate::lanes::form::LaneForm;
 use crate::stage_io::{Io, Meaning};
 
 /// How many values a test of a value alike in every lane follows.
-const ALIKE_VALUES: usize = 4096;
+pub(super) const ALIKE_VALUES: usize = 4096;
 
 /// How many pairs of a lane boolean and what holds a test of whether the
 /// boolean is alike among those lanes weighs before taking it as not.
-const ALIKE_PAIRS: usize = 1 << 14;
+pub(super) const ALIKE_PAIRS: usize = 1 << 14;
 
 /// The splits a test of whether a guard holds in every lane present may
 /// make.
-const GUARD_SPLITS: u32 = 1 << 12;
+pub(super) const GUARD_SPLITS: u32 = 1 << 12;
 
 /// The registers of `EXEC`, which every vector operation reads.
-const EXEC_DWORDS: [Register; 2] = [Register::scalar(126), Register::scalar(127)];
+pub(super) const EXEC_DWORDS: [Register; 2] = [Register::scalar(126), Register::scalar(127)];
 
 /// The loads whose result is alike in every lane where their address is.
-const ALIKE_LOADS: [&str; 3] = ["buffer_load", "tbuffer_load", "global_load"];
+pub(super) const ALIKE_LOADS: [&str; 3] = ["buffer_load", "tbuffer_load", "global_load"];
 
 /// The image loads whose texel is alike in every lane where their address
 /// is: no sampler, so a texel the same coordinates name.
-const ALIKE_IMAGE_LOADS: [&str; 2] = ["image_load", "image_load_mip"];
+pub(super) const ALIKE_IMAGE_LOADS: [&str; 2] = ["image_load", "image_load_mip"];
 
 /// What the test of values alike in every lane reads of a program.
 pub(super) struct Alike<'a> {

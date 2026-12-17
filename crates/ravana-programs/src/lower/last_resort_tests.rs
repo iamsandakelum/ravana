@@ -146,6 +146,7 @@ fn output_of(made: &HostProgram) -> LowerOutput {
         samplers: made.sampler_words.clone(),
         structures: made.structures.clone(),
         listed: Vec::new(),
+        mesh: crate::lower::meshes::MeshMade::default(),
     }
 }
 
