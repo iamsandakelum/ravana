@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::alike::Alike;
 use super::ballot::{host_wave_read, reads_mask_number, uniform_test};
 use super::cross::{crosses_halves, reads_console_lanes, reads_lanes};
+use super::early_stores::EarlyStores;
 use super::exchange::{reserve_exchanges, reserve_mesh_pairs};
 use super::gone::{Marked, Marks, reserve_answers};
 use super::halves::{
@@ -16,10 +17,12 @@ use super::halves::{
 use super::joined::IndexJoin;
 use super::kills::kills_of;
 use super::lds::lds_reach;
+use super::meshes::{CountsSet, MeshMade, SWITCHED_OFF};
 use super::operand::Unchosen;
 use super::options::{AmdForms, HostFacts, LayerForms, LowerModes, LowerSwitches};
 use super::order::{LdsOrder, lds_order, orders, wave_ordered};
 use super::packed::{HalfRows, half_rows};
+use super::request::Request;
 use super::slots::Early;
 use super::smem::CodeTable;
 use super::split::Booleans;
@@ -98,6 +101,13 @@ pub(super) enum Failure {
     /// by root slot and number, read through views: each was read by
     /// address somewhere and as a view elsewhere.
     Listed(BTreeSet<(u8, u32)>),
+    /// The mesh program must be lowered again without the counts its
+    /// request asks for where `counts`, else without its outputs stored
+    /// where their values are made: an attempt with them was refused.
+    MeshForms {
+        /// Whether the counts are left out, rather than the stores.
+        counts: bool,
+    },
 }
 
 /// The failure that refuses the program at byte `offset` for `reason`.
@@ -266,6 +276,16 @@ pub(super) struct Attempt<'a> {
     pub(super) input_halves: Vec<bool>,
     /// A mesh program's maxima and group.
     pub(super) mesh: Option<MeshOutputs>,
+    /// Where the switch is on, the counts a mesh program's allocation
+    /// request asks for and where they are set, or why it keeps its maxima;
+    /// none before the walk and for any other program.
+    pub(super) request: Option<Result<Request, &'static str>>,
+    /// The vertices and primitives a mesh program sets as its request asks,
+    /// once set.
+    pub(super) asked: Option<(dxil::Value, dxil::Value)>,
+    /// The channels of a mesh program's exports stored where their values
+    /// are made, where the switch is on.
+    pub(super) early_stores: EarlyStores,
     /// The descriptor dwords loaded that the host has no value for, which
     /// no program reads as numbers where they meet numbers at a join.
     pub(super) stale: FastSet<Value>,
@@ -469,6 +489,9 @@ impl<'a> Attempt<'a> {
             enable: None,
             input_modes: vec![None; input_halves.len()],
             mesh,
+            request: None,
+            asked: None,
+            early_stores: EarlyStores::default(),
             stale: FastSet::default(),
             exchanges: laid.exchanges,
             mesh_pairs: laid.mesh_pairs,
@@ -554,10 +577,10 @@ impl<'a> Attempt<'a> {
             } else {
                 failure
             };
-            return (Err(failure), self.needs);
+            return (Err(self.plainer(failure)), self.needs);
         }
         if let Err(failure) = self.settle_marks() {
-            return (Err(failure), self.needs);
+            return (Err(self.plainer(failure)), self.needs);
         }
         if self.native.stage == Stage::Ps
             && let Some(reason) = super::pixel::mixed_rows(&self.out.inputs)
@@ -567,7 +590,7 @@ impl<'a> Attempt<'a> {
         if self.modes.lane_pairs
             && let Err(reason) = self.out.pair_lanes(self.meeting_mode())
         {
-            return (Err(refused(0, reason)), self.needs);
+            return (Err(self.plainer(refused(0, reason))), self.needs);
         }
         let structures = self
             .structures
@@ -593,22 +616,58 @@ impl<'a> Attempt<'a> {
         if !both.is_empty() {
             return (Err(Failure::Listed(both)), self.needs);
         }
+        let mesh = self.mesh_made();
         let output = LowerOutput {
             user_data: self.user_data.into_values().collect(),
             samplers: self.sampler_slots.iter().map(|&(words, _)| words).collect(),
             structures,
             listed: self.listed.given,
             finished: self.out.finish(self.switches.optimisation.passes()),
+            mesh,
         };
         (Ok(output), self.needs)
     }
 
+    /// `failure`, or where it refuses a mesh program lowered with the counts
+    /// its request asks for or with outputs stored where made, the failure
+    /// asking for it to be lowered again without the counts, or where it
+    /// sets none so without the stores.
+    fn plainer(&self, failure: Failure) -> Failure {
+        let counts = matches!(self.request, Some(Ok(_)));
+        if (counts || self.early_stores.any()) && matches!(failure, Failure::Refused(_)) {
+            Failure::MeshForms { counts }
+        } else {
+            failure
+        }
+    }
+
+    /// What the lowering made of a mesh program's counts and outputs: how it
+    /// sets its counts and the channels it stores where made; nothing for a
+    /// program of another stage.
+    fn mesh_made(&self) -> MeshMade {
+        if self.mesh.is_none() {
+            return MeshMade::default();
+        }
+        let counts = match &self.request {
+            None => CountsSet::Maxima(SWITCHED_OFF),
+            Some(Err(why)) => CountsSet::Maxima(why),
+            Some(Ok(request)) if request.block.is_some() => CountsSet::Asked,
+            Some(Ok(_)) => CountsSet::Fixed,
+        };
+        MeshMade {
+            counts: Some(counts),
+            stored_early: self.early_stores.counted,
+        }
+    }
+
     /// Lowers every block: a block for each reachable block, the counters
     /// of the loops, the input registers in the entry block, a quad-mask
-    /// form's discard of the pixels its quad mask leaves out, every block in
-    /// reverse postorder, then the joins; at a dispatch counted in threads
-    /// the entry block leaves the program for a thread past the count, and
-    /// at a folded dispatch for a group past the groups asked for.
+    /// form's discard of the pixels its quad mask leaves out, where their
+    /// switches are on a mesh program's request's counts found and the
+    /// outputs it stores where made, its prologue, every block in reverse
+    /// postorder, then the joins; at a dispatch counted in threads the
+    /// entry block leaves the program for a thread past the count, and at a
+    /// folded dispatch for a group past the groups asked for.
     ///
     /// # Errors
     ///
@@ -625,6 +684,14 @@ impl<'a> Attempt<'a> {
         self.inputs();
         if self.native.stage == Stage::Ps && self.switches.quad_mask.is_some() {
             self.keep_quad_mask().map_err(|reason| refused(0, reason))?;
+        }
+        if self.mesh.is_some() {
+            if self.switches.mesh_counts {
+                self.request = Some(self.request());
+            }
+            if self.switches.early_stores {
+                self.early_stores = self.early_stores();
+            }
         }
         let prologue = self.mesh.map(|outputs| {
             let start = self.out.module.block();
@@ -679,14 +746,21 @@ impl<'a> Attempt<'a> {
             .is_some_and(|&place| place != usize::MAX)
     }
 
-    /// Lowers the reachable `block`: its joins, its instructions, then its
-    /// exit; a whole-wave section's instructions between its start and its
-    /// end by what the values leaving it turned out to be.
+    /// Lowers the reachable `block`: its joins, in the first block the
+    /// stores of the outputs the program enters with, its instructions each
+    /// followed by the stores of the outputs it makes, where they are set
+    /// there the counts the request asks for, then its exit; a whole-wave
+    /// section's instructions between its start and its end by what the
+    /// values leaving it turned out to be.
     fn block(&mut self, block: usize) -> Result<(), Failure> {
         self.current = self.made(block);
         self.phis(block);
         if self.planned_meeting(block, true) {
             self.meet();
+        }
+        if block == 0 {
+            self.stores_on_entry()
+                .map_err(|_| Failure::MeshForms { counts: false })?;
         }
         let ir = self.ir;
         let ops = &ir.blocks[block].ops;
@@ -695,6 +769,8 @@ impl<'a> Attempt<'a> {
             self.site = Site { block, op: place };
             self.instruction(op)?;
             self.leave_at_kills(op);
+            self.stores_after(self.site)
+                .map_err(|_| Failure::MeshForms { counts: false })?;
             match self.section_end(block, place) {
                 Some(end) => {
                     let taken = self
@@ -706,6 +782,8 @@ impl<'a> Attempt<'a> {
             }
         }
         self.close_span();
+        self.counts_at_end(block)
+            .map_err(|_| Failure::MeshForms { counts: true })?;
         self.numbers_at_end(block);
         if self.planned_meeting(block, false) {
             self.meet();

@@ -168,6 +168,7 @@ fn stored(made: &HostProgram, s0: u32) -> Vec<Vec<[u32; 2]>> {
         samplers: made.sampler_words.clone(),
         structures: made.structures.clone(),
         listed: Vec::new(),
+        mesh: crate::lower::meshes::MeshMade::default(),
     };
     let start = vec![0; 4 * THREADS as usize];
     let mut user_data = [0; 8];

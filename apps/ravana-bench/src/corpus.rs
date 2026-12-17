@@ -13,9 +13,11 @@
 //! verdict, its errors in the order the translation reports them; where
 //! the front end takes it, it is lowered and validated, and its size
 //! counted; the pipeline pack's graphics pipelines are then laid out from
-//! their stages' translations, as the host lays out their root signatures.
-//! With `--exact <folder>` the programs the exact forms work follows are
-//! listed there too, the pipeline pack's mesh and pixel pairs read first.
+//! their stages' translations, as the host lays out their root signatures,
+//! and the mesh emissions counted by how each set its counts and how many
+//! of their outputs they stored where made. With `--exact <folder>` the
+//! programs the exact forms work follows are listed there too, the pipeline
+//! pack's mesh and pixel pairs read first.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -38,6 +40,7 @@ use ravana_programs::isa::effects::{Unusable, effects};
 use ravana_programs::isa::fields::fields;
 use ravana_programs::isa::{self, Encoding};
 use ravana_programs::lanes::form::LaneForm;
+use ravana_programs::lower::meshes::MESH_TALLY;
 use ravana_programs::native::{self, Stage};
 use ravana_programs::picked;
 use ravana_programs::stage_io::{self, Interpolation, Io};
@@ -455,6 +458,7 @@ pub(crate) fn run(game_dir: &Path, reference: Option<&Path>, exact: Option<&Path
         reference,
     );
     pipelines.report(&mut out, &tally.lowered.kept);
+    mesh_report(&mut out);
     if let (Some(folder), Some(wanted)) = (exact, &wanted) {
         exact::report(&mut out, folder, &tally.lowered.exact, wanted)?;
     }
@@ -463,6 +467,23 @@ pub(crate) fn run(game_dir: &Path, reference: Option<&Path>, exact: Option<&Path
     }
     print!("{out}");
     Ok(())
+}
+
+/// The mesh emissions' row: how many set their counts each way, and how
+/// many stored outputs where their values are made, with the channels
+/// stored so of those that could be.
+fn mesh_report(out: &mut String) {
+    let (counts, early, [moved, movable]) = MESH_TALLY.read();
+    let emissions: u64 = counts.iter().map(|&(_, count)| count).sum();
+    let ways: Vec<String> = counts
+        .iter()
+        .map(|(name, count)| format!("{name} {count}"))
+        .collect();
+    let _ = writeln!(
+        out,
+        "mesh emissions {emissions}, by their counts: {}; {early} storing outputs where made, {moved} of {movable} channels",
+        ways.join(", ")
+    );
 }
 
 /// Writes to `file` each program's own digest by its short hash, with its

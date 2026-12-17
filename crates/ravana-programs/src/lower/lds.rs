@@ -47,10 +47,10 @@ const UAV_FENCE: u32 = 2;
 pub(super) const SHARED_FENCE: u32 = 8;
 
 /// The message id of a mesh program's allocation request.
-const ALLOCATION: u16 = 9;
+pub(super) const ALLOCATION: u16 = 9;
 
 /// The bits of a message's id in `s_sendmsg`'s immediate.
-const MESSAGE_ID: u16 = 0xF;
+pub(super) const MESSAGE_ID: u16 = 0xF;
 
 /// How many instructions down a place's making is looked into.
 const MAKING: u32 = 16;

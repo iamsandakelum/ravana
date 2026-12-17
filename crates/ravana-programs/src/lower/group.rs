@@ -18,7 +18,7 @@ use crate::stage_io::Meaning;
 
 /// Scalar instructions whose results differ between waves whatever they
 /// read: hardware registers and clocks.
-const PER_WAVE: [&str; 3] = ["s_getreg_b32", "s_memtime", "s_memrealtime"];
+pub(super) const PER_WAVE: [&str; 3] = ["s_getreg_b32", "s_memtime", "s_memrealtime"];
 
 impl Attempt<'_> {
     /// Whether every thread of the group runs `block` alike, as
@@ -26,19 +26,28 @@ impl Attempt<'_> {
     /// the group's id alike on entry; never where a block leaves by an
     /// address in registers.
     pub(super) fn group_runs_alike(&self, block: usize) -> bool {
-        let (ir, lanes, trace, io) = (self.ir, self.lanes, self.trace, self.io);
-        self.group_alike
-            .get_or_init(|| {
-                alike_blocks(ir, lanes, |value| {
-                    trace.params.contains_key(&value)
-                        || matches!(
-                            io.inputs.get(&value),
-                            Some(Meaning::GroupId(_) | Meaning::MeshGroup)
-                        )
-                })
-            })
-            .as_ref()
+        self.group_alike_blocks()
             .is_some_and(|every| every.get(block).copied().unwrap_or(false))
+    }
+
+    /// Whether every thread of the group runs each block alike, as
+    /// [`alike_blocks`] finds once over the program, with user data and the
+    /// group's id alike on entry; none where a block leaves by an address in
+    /// registers.
+    pub(super) fn group_alike_blocks(&self) -> Option<&[bool]> {
+        self.group_alike
+            .get_or_init(|| alike_blocks(self.ir, self.lanes, |value| self.entered_alike(value)))
+            .as_deref()
+    }
+
+    /// Whether every thread of the group enters with `value` alike: user
+    /// data or the group's id.
+    pub(super) fn entered_alike(&self, value: Value) -> bool {
+        self.trace.params.contains_key(&value)
+            || matches!(
+                self.io.inputs.get(&value),
+                Some(Meaning::GroupId(_) | Meaning::MeshGroup)
+            )
     }
 }
 
