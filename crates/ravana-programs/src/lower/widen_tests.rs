@@ -13,11 +13,15 @@
 //! read, translated with its branch taken by each host wave; and a loop
 //! whose only way out lies in a block some lanes pass by each round,
 //! widened as built, its head's branch taken with the wave, so the lanes
-//! that leave early store what the console gives.
+//! that leave early store what the console gives. With lane pairs first, a
+//! program widened first, a stuck one no rule names and one refused for a
+//! scalar set in a branch and read after it run two console lanes a host
+//! thread, and a program a built-in replacement stands in for does not.
 
 use std::collections::BTreeSet;
 
 use super::card::{gpus_of_wave, ran};
+use super::flow::SKIPPED_SCALAR;
 use super::halves_tests::{
     DPP, EXEC_LOW, LANE, MINUS_ONE, RESULTS, THREADS, VALUE, WAVE, first_of, host, program, words,
 };
@@ -26,7 +30,7 @@ use super::sections_tests::{ACROSS, WORK, prefix_sums, reduction};
 use super::{LowerInput, LowerOutput, lower};
 use crate::dxil::tests::signed;
 use crate::emit::console_signature::ConsoleSignatures;
-use crate::emit::ladder::{Ladder, Rung, WHOLE_WAVE, wide_skip_keys};
+use crate::emit::ladder::{LOCAL_APPROXIMATE, Ladder, Rung, WHOLE_WAVE, wide_skip_keys};
 use crate::emit::switches::{LadderSwitches, LoopsWave, WaveForms, WaveLocal, WaveWide};
 use crate::emit::translate::{HostProgram, Options};
 use crate::encode::{
@@ -36,6 +40,7 @@ use crate::lanes::regions::{Regions, Variant};
 use crate::lower::Refusal;
 use crate::native;
 use crate::prepare::{prepare, prepare_form};
+use crate::replace::{NULL_SLOT, TITLE_SLOTS, built_in_for};
 
 /// The SGPR code of VCC's low dword.
 const VCC_LOW: u32 = 106;
@@ -181,9 +186,10 @@ fn exchanged(below: u32) -> Vec<[u32; 2]> {
 /// Spec 12 8.10.10: LDS exchanged between the halves in a loop inside a
 /// branch some lanes skip, then used after it, needs waves of 64 as
 /// lowered, the loop's blocks needed; the one branch around them is the
-/// skip, not the loop's own branch on SCC; widened, the program needs
-/// waves of 32, and each lane stores what the console's lockstep gives,
-/// for 0, 10, 32, 40 and 64 lanes in the branch.
+/// skip, not the loop's own branch on SCC; widened with lane pairs first
+/// off, and run two console lanes a host thread with them on, the program
+/// needs waves of 32, and each lane stores what the console's lockstep
+/// gives, for 0, 10, 32, 40 and 64 lanes in the branch.
 #[test]
 fn widens_lds_exchanged_in_a_branch() {
     let native = program(&words(&exchanging_below(false)), WAVE, 4 * WAVE);
@@ -212,22 +218,29 @@ fn widens_lds_exchanged_in_a_branch() {
         .unwrap();
     let regions = Regions::of(program, &prepared.lanes, Variant::default()).unwrap();
     assert_eq!(regions.around(&lowered.needs, &prepared.lanes), [branching]);
-    let ladder = LadderSwitches {
-        local: WaveLocal::Off,
-        wide: WaveWide::Every,
-        deep_skips: false,
-        ..LadderSwitches::default()
-    };
-    let (made, rung) = laddered(&native, ladder);
-    assert_eq!(rung, Rung::Widened);
-    let made = made.unwrap();
-    assert_eq!(made.finished.wave_size, Some(32));
-    for below in [0, 10, 32, 40, 64] {
-        let expected = exchanged(below);
-        for found in stored_by(&made, WAVE, below) {
-            for (thread, got) in (0..WAVE).zip(found) {
-                let [partner, own] = expected[thread as usize];
-                assert_eq!(got, [partner, own, 0, 0], "thread {thread}, below {below}");
+    for (pairs_first, form) in [(false, Rung::Widened), (true, Rung::LanePairs)] {
+        let ladder = LadderSwitches {
+            local: WaveLocal::Off,
+            wide: WaveWide::Every,
+            deep_skips: false,
+            pairs_first,
+            ..LadderSwitches::default()
+        };
+        let (made, rung) = laddered(&native, ladder);
+        assert_eq!(rung, form);
+        let made = made.unwrap();
+        assert_eq!(made.finished.wave_size, Some(32));
+        for below in [0, 10, 32, 40, 64] {
+            let expected = exchanged(below);
+            for found in stored_by(&made, WAVE, below) {
+                for (thread, got) in (0..WAVE).zip(found) {
+                    let [partner, own] = expected[thread as usize];
+                    assert_eq!(
+                        got,
+                        [partner, own, 0, 0],
+                        "{form:?}, thread {thread}, below {below}"
+                    );
+                }
             }
         }
     }
@@ -398,9 +411,10 @@ fn ors_below(made: &HostProgram) {
 /// "a wave reduction where not every lane runs", its block needed; the
 /// branches around the needs are exactly that branch; the ladder, widening
 /// every program and without local waves, takes it by the whole console
-/// wave, and the program then needs waves of 32 and gives for 64, 40, 33,
-/// 10 and 1 threads in the branch 0xFFFFFFFF, 0x000FFFFF, 0x0001FFFF, 0x1F
-/// and 1, and 0 outside.
+/// wave with lane pairs first off, and runs it two console lanes a host
+/// thread with them on, and the program then needs waves of 32 and gives
+/// for 64, 40, 33, 10 and 1 threads in the branch 0xFFFFFFFF, 0x000FFFFF,
+/// 0x0001FFFF, 0x1F and 1, and 0 outside.
 #[test]
 fn widens_a_wave_or_in_a_branch() {
     let native = program(&words(&ored_below(true)), WAVE, 0);
@@ -440,17 +454,20 @@ fn widens_a_wave_or_in_a_branch() {
         .unwrap();
     let regions = Regions::of(program, &prepared.lanes, Variant::default()).unwrap();
     assert_eq!(regions.around(&lowered.needs, &prepared.lanes), [branching]);
-    let ladder = LadderSwitches {
-        local: WaveLocal::Off,
-        wide: WaveWide::Every,
-        deep_skips: false,
-        ..LadderSwitches::default()
-    };
-    let (made, rung) = laddered(&native, ladder);
-    assert_eq!(rung, Rung::Widened);
-    let made = made.unwrap();
-    assert_eq!(made.finished.wave_size, Some(32));
-    ors_below(&made);
+    for (pairs_first, form) in [(false, Rung::Widened), (true, Rung::LanePairs)] {
+        let ladder = LadderSwitches {
+            local: WaveLocal::Off,
+            wide: WaveWide::Every,
+            deep_skips: false,
+            pairs_first,
+            ..LadderSwitches::default()
+        };
+        let (made, rung) = laddered(&native, ladder);
+        assert_eq!(rung, form);
+        let made = made.unwrap();
+        assert_eq!(made.finished.wave_size, Some(32));
+        ors_below(&made);
+    }
 }
 
 /// Spec 12 8.10.6: the same OR skipped by `s_cbranch_execz` is translated
@@ -535,11 +552,13 @@ fn exchanged_in(threads: u32, below: u32, by_thread: bool) -> Vec<[u32; 2]> {
 /// Spec 11 3.14.5 and spec 12 3.7 step 2: in a group of two console
 /// waves, LDS exchanged between the halves in a loop inside a branch on
 /// the thread's id, which each console wave takes its own way, needs waves
-/// of 64 as lowered; the ladder widens the branch with each console wave's
-/// halves meeting on their own, as a meeting of the whole group inside it
-/// would wait for threads that took the other way; the program then needs
-/// waves of 32, and each thread stores what the console's lockstep gives,
-/// for 0, 40, 64, 100 and 128 threads in the branch.
+/// of 64 as lowered; with lane pairs first off the ladder widens the branch
+/// with each console wave's halves meeting on their own, as a meeting of
+/// the whole group inside it would wait for threads that took the other
+/// way, and with them on it runs two console lanes a host thread; the
+/// program then needs waves of 32, and each thread stores what the
+/// console's lockstep gives, for 0, 40, 64, 100 and 128 threads in the
+/// branch.
 #[test]
 fn widens_branches_each_console_wave_takes_its_own_way() {
     let native = program(&words(&exchanging_below(true)), THREADS, 4 * THREADS);
@@ -554,22 +573,29 @@ fn widens_branches_each_console_wave_takes_its_own_way() {
         modes: LowerModes::default(),
     });
     assert_eq!(lowered.outcome.unwrap().finished.wave_size, Some(64));
-    let ladder = LadderSwitches {
-        local: WaveLocal::Off,
-        wide: WaveWide::Every,
-        deep_skips: false,
-        ..LadderSwitches::default()
-    };
-    let (made, rung) = laddered(&native, ladder);
-    assert_eq!(rung, Rung::Widened);
-    let made = made.unwrap();
-    assert_eq!(made.finished.wave_size, Some(32));
-    for below in [0, 40, 64, 100, 128] {
-        let expected = exchanged_in(THREADS, below, true);
-        for found in stored_by(&made, THREADS, below) {
-            for (thread, got) in (0..THREADS).zip(found) {
-                let [partner, own] = expected[thread as usize];
-                assert_eq!(got, [partner, own, 0, 0], "thread {thread}, below {below}");
+    for (pairs_first, form) in [(false, Rung::Widened), (true, Rung::LanePairs)] {
+        let ladder = LadderSwitches {
+            local: WaveLocal::Off,
+            wide: WaveWide::Every,
+            deep_skips: false,
+            pairs_first,
+            ..LadderSwitches::default()
+        };
+        let (made, rung) = laddered(&native, ladder);
+        assert_eq!(rung, form);
+        let made = made.unwrap();
+        assert_eq!(made.finished.wave_size, Some(32));
+        for below in [0, 40, 64, 100, 128] {
+            let expected = exchanged_in(THREADS, below, true);
+            for found in stored_by(&made, THREADS, below) {
+                for (thread, got) in (0..THREADS).zip(found) {
+                    let [partner, own] = expected[thread as usize];
+                    assert_eq!(
+                        got,
+                        [partner, own, 0, 0],
+                        "{form:?}, thread {thread}, below {below}"
+                    );
+                }
             }
         }
     }
@@ -885,14 +911,16 @@ fn fetched(thread: u32, wave: u32) -> [u32; 4] {
 /// dropping the execz skip or widening the branch skipped on SCC, in
 /// console waves of 32 by widening it for the fetch; every lane below 16
 /// then stores the value of the lane the selectors pick in the other row,
-/// where no lane runs the branch. By default, as none of them is a scene
-/// kernel, only the one in console waves of 64 skipped on SCC is widened,
-/// as built, its other forms all inexact; the others are not.
+/// where no lane runs the branch. By default with lane pairs first off, as
+/// none of them is a scene kernel, only the one in console waves of 64
+/// skipped on SCC is widened, as built, its other forms all inexact; the
+/// others are not. With them on, that one runs two console lanes a host
+/// thread instead, and stores the same.
 #[test]
 fn fetches_inactive_lanes_in_a_branch_taken_whole() {
     let every = LadderSwitches {
         wide: WaveWide::Every,
-        ..LadderSwitches::default()
+        ..without_pairs_first()
     };
     for (wave64, on_scc, rung, widened) in [
         (true, false, Rung::Skips, false),
@@ -917,19 +945,32 @@ fn fetches_inactive_lanes_in_a_branch_taken_whole() {
         let refusal = lowered.outcome.unwrap_err();
         assert!(refusal.outside_branch(), "{case}: {}", refusal.reason);
         assert!(!lowered.needs.is_empty(), "{case}");
-        let (_, by_default) = laddered(&native, LadderSwitches::default());
+        let (_, by_default) = laddered(&native, without_pairs_first());
         assert_eq!(
             matches!(by_default, Rung::Widened | Rung::FetchWidened),
             widened,
             "{case}: {by_default:?}"
         );
+        let (paired, with_pairs) = laddered(&native, LadderSwitches::default());
+        assert_eq!(
+            with_pairs == Rung::LanePairs,
+            widened,
+            "{case}: {with_pairs:?}"
+        );
         let (made, got) = laddered(&native, every);
         assert_eq!(got, rung, "{case}");
         let made = made.unwrap();
-        assert_eq!(made.finished.wave_size, Some(32), "{case}");
-        for found in stored_by(&made, wave, 0) {
-            for (thread, got) in (0..wave).zip(found) {
-                assert_eq!(got, fetched(thread, wave), "thread {thread}, {case}");
+        let forms = if widened {
+            vec![made, paired.unwrap()]
+        } else {
+            vec![made]
+        };
+        for made in forms {
+            assert_eq!(made.finished.wave_size, Some(32), "{case}");
+            for found in stored_by(&made, wave, 0) {
+                for (thread, got) in (0..wave).zip(found) {
+                    assert_eq!(got, fetched(thread, wave), "thread {thread}, {case}");
+                }
             }
         }
     }
@@ -951,10 +992,10 @@ fn widens_fetches_only_where_every_stuck_program_is() {
 }
 
 /// Spec 12 3.7 with pair meetings: the wave OR in a branch the lanes below
-/// `s0` take, skipped on SCC, in a group of two console waves, widened, so
-/// that each console wave's halves meet on their own: every lane below
-/// `s0` of each console wave stores the OR of its console wave's bits
-/// there.
+/// `s0` take, skipped on SCC, in a group of two console waves, widened with
+/// lane pairs first off, so that each console wave's halves meet on their
+/// own: every lane below `s0` of each console wave stores the OR of its
+/// console wave's bits there.
 #[test]
 fn widens_a_wave_or_in_a_branch_of_two_console_waves() {
     let native = program(&words(&ored_below(true)), THREADS, 0);
@@ -962,6 +1003,7 @@ fn widens_a_wave_or_in_a_branch_of_two_console_waves() {
         local: WaveLocal::Off,
         wide: WaveWide::Every,
         deep_skips: false,
+        pairs_first: false,
         ..LadderSwitches::default()
     };
     let (made, rung) = laddered(&native, ladder);
@@ -1051,24 +1093,25 @@ fn widens_an_scc_set_in_a_branch() {
     }
 }
 
-/// A program whose console wave is its unit of work is widened as it was
-/// built before any other rung: in the default order where its short key
-/// is ruled so, and in the earlier order, `scenes`, where its digest is in
-/// the whole-wave table, so the wave OR in a branch of each of a group's
-/// two console waves takes every lane of its console wave, as on the
-/// console. In the earlier order the same program by another digest is
-/// widened as built too, before the forms of local waves that would leave
-/// each half on its own; in the default order, ruled by nothing, it takes
-/// those forms before any widening; and with the switch at `never` it is
-/// not widened either.
+/// With lane pairs first off, a program whose console wave is its unit of
+/// work is widened as it was built before any other rung: in the default
+/// order where its short key is ruled so, and in the earlier order,
+/// `scenes`, where its digest is in the whole-wave table, so the wave OR in
+/// a branch of each of a group's two console waves takes every lane of its
+/// console wave, as on the console. In the earlier order the same program
+/// by another digest is widened as built too, before the forms of local
+/// waves that would leave each half on its own; in the default order,
+/// ruled by nothing, it takes those forms before any widening; and with the
+/// switch at `never` it is not widened either.
 #[test]
 fn widens_programs_whose_console_wave_is_their_unit_of_work_first() {
     let native = program(&words(&ored_below(true)), THREADS, 0);
+    let unpaired = without_pairs_first();
     let scenes = LadderSwitches {
         wide: WaveWide::Scenes,
-        ..LadderSwitches::default()
+        ..unpaired
     };
-    let (ruled, by_key) = laddered_keyed(&native, LadderSwitches::default(), SKY_PROBE);
+    let (ruled, by_key) = laddered_keyed(&native, unpaired, SKY_PROBE);
     assert_eq!(by_key, Rung::Widened);
     let (made, rung) = laddered_as(&native, scenes, WHOLE_WAVE[0]);
     assert_eq!(rung, Rung::Widened);
@@ -1087,11 +1130,11 @@ fn widens_programs_whose_console_wave_is_their_unit_of_work_first() {
     let (elsewhere, other) = laddered(&native, scenes);
     assert_eq!(other, Rung::Widened);
     assert_eq!(elsewhere.unwrap().finished.inexact, [] as [&str; 0]);
-    let (_, unruled) = laddered(&native, LadderSwitches::default());
+    let (_, unruled) = laddered(&native, unpaired);
     assert_ne!(unruled, Rung::Widened);
     let never = LadderSwitches {
         wide: WaveWide::Never,
-        ..LadderSwitches::default()
+        ..unpaired
     };
     let (_, unwidened) = laddered_as(&native, never, WHOLE_WAVE[0]);
     assert_ne!(unwidened, Rung::Widened);
@@ -1190,6 +1233,187 @@ fn runs_ruled_programs_sharing_memory_two_console_lanes_a_host_thread() {
         let (_, rung) = laddered_keyed(&native, unpaired, PAIRED);
         assert_ne!(rung, Rung::LanePairs, "{threads} threads");
     }
+}
+
+/// The ladder's switches with lane pairs first off.
+fn without_pairs_first() -> LadderSwitches {
+    LadderSwitches {
+        pairs_first: false,
+        ..LadderSwitches::default()
+    }
+}
+
+/// Asserts that each thread of a group of `threads` running `made` stores
+/// the OR of its console wave's bits below `s0` where its console lane is
+/// below `s0`, else 0, for `s0` 0, 1, 10, 33, 40 and 64.
+fn ors_below_in(made: &HostProgram, threads: u32) {
+    for below in [0, 1, 10, 33, 40, 64] {
+        for found in stored_by(made, threads, below) {
+            for (thread, got) in (0..threads).zip(found) {
+                let expected = if thread % WAVE < below {
+                    ored(below)
+                } else {
+                    0
+                };
+                assert_eq!(got, [expected, 0, 0, 0], "thread {thread}, below {below}");
+            }
+        }
+    }
+}
+
+/// Unless lane pairs first are switched off, a program the default order
+/// widens first, a wave OR inside a branch the lanes below `s0` take, runs
+/// two console lanes a host thread instead, exact and needing waves of 32,
+/// in a group of one console wave and of two, and stores what the console
+/// does; with them off it is widened first, as before.
+#[test]
+fn runs_programs_widened_first_two_console_lanes_a_host_thread() {
+    for threads in [WAVE, THREADS] {
+        let native = program(&words(&ored_below(true)), threads, 0);
+        let (made, rung) = laddered_keyed(&native, LadderSwitches::default(), SKY_PROBE);
+        assert_eq!(rung, Rung::LanePairs, "{threads} threads");
+        let made = made.unwrap();
+        assert_eq!(made.finished.wave_size, Some(32));
+        assert_eq!(made.finished.inexact, [] as [&str; 0]);
+        ors_below_in(&made, threads);
+        let (_, rung) = laddered_keyed(&native, without_pairs_first(), SKY_PROBE);
+        assert_eq!(rung, Rung::Widened, "{threads} threads");
+    }
+}
+
+/// Unless lane pairs first are switched off, a stuck program no rule or
+/// list names, the same OR, runs two console lanes a host thread once its
+/// exact forms are refused, before the forms that may give a lane
+/// otherwise than the console: exact, in a group of one console wave and
+/// of two, where with them off it takes local waves without the
+/// allocation idiom proven, each half answering for its own lanes.
+#[test]
+fn runs_stuck_programs_two_console_lanes_a_host_thread_before_inexact_forms() {
+    for threads in [WAVE, THREADS] {
+        let native = program(&words(&ored_below(true)), threads, 0);
+        let (made, rung) = laddered_keyed(&native, LadderSwitches::default(), 0);
+        assert_eq!(rung, Rung::LanePairs, "{threads} threads");
+        let made = made.unwrap();
+        assert_eq!(made.finished.wave_size, Some(32));
+        assert_eq!(made.finished.inexact, [] as [&str; 0]);
+        ors_below_in(&made, threads);
+        let (unpaired, rung) = laddered_keyed(&native, without_pairs_first(), 0);
+        assert_eq!(rung, Rung::LocalApproximate, "{threads} threads");
+        assert_eq!(unpaired.unwrap().finished.inexact, [LOCAL_APPROXIMATE]);
+    }
+}
+
+/// The SGPR a branch some lanes take sets, read after it.
+const SET: u32 = 38;
+
+/// The words of a branch the lanes below `s0` take, skipped where none is
+/// left, writing 2 to an SGPR that holds 1 before it, which every lane
+/// stores after the join: the console's wave runs the branch's scalar code
+/// once any of its lanes takes it, so every lane of a console wave with a
+/// lane below `s0` stores 2, and every lane of one without stores 1.
+fn scalar_set_in_a_branch() -> Vec<u32> {
+    vec![
+        sop1("s_mov_b32", SET, int(1)),
+        vopc("v_cmp_gt_u32", 0, LANE),
+        sop1("s_and_saveexec_b64", BRANCH_SAVED, VCC_LOW),
+        sopp("s_cbranch_execz", 1),
+        sop1("s_mov_b32", SET, int(2)),
+        sop2("s_or_b64", EXEC_LOW, EXEC_LOW, BRANCH_SAVED),
+        vop1("v_mov_b32", RESULTS, SET),
+        vop1("v_mov_b32", RESULTS + 1, int(0)),
+        vop1("v_mov_b32", RESULTS + 2, int(0)),
+        vop1("v_mov_b32", RESULTS + 3, int(0)),
+    ]
+}
+
+/// Unless lane pairs first are switched off, a program refused for a
+/// lane mask read as data, an SGPR set in a branch the lanes below `s0`
+/// take and read after it, runs two console lanes a host thread rather
+/// than being widened around the branch: exact, in a group of one console
+/// wave and of two, every lane storing 2 where its console wave has a
+/// lane below `s0`, the lanes of the half with none among them, else 1.
+/// With them off it is widened for the mask in a group of one console
+/// wave, as before, and in a group of two, which that widening refuses,
+/// it takes the last resort's form, each lane joining the SGPR by its own
+/// way, named inexact.
+#[test]
+fn runs_programs_refused_for_a_mask_two_console_lanes_a_host_thread() {
+    for threads in [WAVE, THREADS] {
+        let native = program(&words(&scalar_set_in_a_branch()), threads, 0);
+        let (made, rung) = laddered_keyed(&native, LadderSwitches::default(), 0);
+        assert_eq!(rung, Rung::LanePairs, "{threads} threads");
+        let made = made.unwrap();
+        assert_eq!(made.finished.wave_size, Some(32));
+        assert_eq!(made.finished.inexact, [] as [&str; 0]);
+        for below in [0, 1, 10, 33, 64] {
+            let expected = if below > 0 { 2 } else { 1 };
+            for found in stored_by(&made, threads, below) {
+                for (thread, got) in (0..threads).zip(found) {
+                    assert_eq!(got, [expected, 0, 0, 0], "thread {thread}, below {below}");
+                }
+            }
+        }
+    }
+    let native = program(&words(&scalar_set_in_a_branch()), WAVE, 0);
+    let (_, rung) = laddered_keyed(&native, without_pairs_first(), 0);
+    assert_eq!(rung, Rung::MaskWidened);
+    let group = program(&words(&scalar_set_in_a_branch()), THREADS, 0);
+    let (made, rung) = laddered_keyed(&group, without_pairs_first(), 0);
+    assert_eq!(rung, Rung::Plain);
+    assert_eq!(made.unwrap().finished.inexact, [SKIPPED_SCALAR]);
+}
+
+/// The short key of a decal resolve, a program the default order widens
+/// after its exact forms and a built-in replacement is written for.
+const RESOLVE: u64 = 0xC418_3D3C_BEE2_8E8E;
+
+/// A stuck program a built-in replacement is written for keeps its own
+/// forms under lane pairs first on a host that takes the replacements, as
+/// a replacement runs only in the group of threads of the translation it
+/// stands in for: the wave OR keyed as the decal resolve is widened after
+/// its exact forms there, and runs two console lanes a host thread on a
+/// host of another view heap, which takes none; a program no replacement
+/// is written for runs so on either.
+#[test]
+fn keeps_programs_built_in_replacements_stand_in_for_in_their_forms() {
+    let native = program(&words(&ored_below(true)), WAVE, 0);
+    let taking = HostFacts {
+        null_slot: NULL_SLOT,
+        title_slots: TITLE_SLOTS,
+        ..host()
+    };
+    assert!(built_in_for(&taking, &format!("{RESOLVE:016x}")));
+    let (_, kept) = laddered_for(&native, RESOLVE, taking);
+    assert_eq!(kept, Rung::Widened);
+    let (_, elsewhere) = laddered_for(&native, RESOLVE, host());
+    assert_eq!(elsewhere, Rung::LanePairs);
+    let (_, other) = laddered_for(&native, 0, taking);
+    assert_eq!(other, Rung::LanePairs);
+}
+
+/// The ladder's result for `native`, whose container's short key is `key`,
+/// with the ladder's default switches, on the host `host`.
+fn laddered_for(
+    native: &native::Program,
+    key: u64,
+    host: HostFacts,
+) -> (Result<HostProgram, Refusal>, Rung) {
+    let options = Options {
+        host,
+        switches: LowerSwitches::default(),
+        ladder: LadderSwitches::default(),
+    };
+    let prepared = prepare(native).unwrap();
+    Ladder {
+        native,
+        signatures: &ConsoleSignatures::default(),
+        options: &options,
+        digest: [0; 16],
+        key,
+        accc_only: false,
+        modes: LowerModes::default(),
+    }
+    .run(&prepared)
 }
 
 /// With the switch's marks, a program ruled to keep them, a wave OR inside
@@ -1917,9 +2141,10 @@ fn reads_each_lane(made: &HostProgram, turn: u32, rung: Rung) {
 /// lanes at different rounds, so they cannot meet there, and every exact
 /// form that would is refused, needing every lane. Widened, the loop goes
 /// round with its whole console wave; in lane pairs, with the host wave
-/// that holds it; either way every lane reads the value of the lane it
-/// names, in its own half or the other, with the loops' branches taken by
-/// each host wave tried or not.
+/// that holds it, as the denoise those take or, under lane pairs first,
+/// as a program no list names; either way every lane reads the value of
+/// the lane it names, in its own half or the other, with the loops'
+/// branches taken by each host wave tried or not.
 #[test]
 fn lane_read_waterfalls_give_each_lane_its_lane() {
     for turn in TURNS {
@@ -1929,7 +2154,7 @@ fn lane_read_waterfalls_give_each_lane_its_lane() {
                 loops,
                 local: WaveLocal::Off,
                 wide: WaveWide::Never,
-                ..LadderSwitches::default()
+                ..without_pairs_first()
             };
             let (refused, _) = laddered(&native, exact_only);
             assert!(
@@ -1939,7 +2164,7 @@ fn lane_read_waterfalls_give_each_lane_its_lane() {
             let widening = LadderSwitches {
                 loops,
                 wide: WaveWide::Every,
-                ..LadderSwitches::default()
+                ..without_pairs_first()
             };
             let (made, rung) = laddered(&native, widening);
             assert_eq!(rung, Rung::Widened, "turn {turn}");
@@ -1948,9 +2173,11 @@ fn lane_read_waterfalls_give_each_lane_its_lane() {
                 loops,
                 ..LadderSwitches::default()
             };
-            let (made, rung) = laddered_keyed(&native, paired, DENOISE);
-            assert_eq!(rung, Rung::LanePairs, "turn {turn}");
-            reads_each_lane(&made.unwrap(), turn, rung);
+            for key in [DENOISE, 0] {
+                let (made, rung) = laddered_keyed(&native, paired, key);
+                assert_eq!(rung, Rung::LanePairs, "turn {turn}, key {key:016x}");
+                reads_each_lane(&made.unwrap(), turn, rung);
+            }
         }
     }
 }

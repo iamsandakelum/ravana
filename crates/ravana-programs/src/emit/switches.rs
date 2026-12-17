@@ -335,7 +335,8 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
 /// with scalars followed tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`, the
 /// exact forms in place of an inexact first emission unless
 /// `RAVANA_EXACT_FIRST` is `0`, lane pairs unless `RAVANA_LANE_PAIRS` is
-/// `0`, more lane pairs unless `RAVANA_LANE_PAIRS_MORE` is `0`, the
+/// `0`, more lane pairs unless `RAVANA_LANE_PAIRS_MORE` is `0`, lane
+/// pairs before widening unless `RAVANA_LANE_PAIRS_FIRST` is `0`, the
 /// water's volumetrics widened first unless `RAVANA_WATER_WIDE` is `0`,
 /// and the branches every stripped form leaves out kept only where
 /// `RAVANA_SKIPS_KEPT` is `1`.
@@ -349,6 +350,7 @@ pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches 
         forms: WaveForms::parse(read("RAVANA_WAVE_FORMS").as_deref()),
         lane_pairs: read("RAVANA_LANE_PAIRS").as_deref() != Some("0"),
         more_pairs: read("RAVANA_LANE_PAIRS_MORE").as_deref() != Some("0"),
+        pairs_first: read("RAVANA_LANE_PAIRS_FIRST").as_deref() != Some("0"),
         water_first: read("RAVANA_WATER_WIDE").as_deref() != Some("0"),
         skips_kept: read("RAVANA_SKIPS_KEPT").as_deref() == Some("1"),
     }
@@ -598,6 +600,12 @@ pub struct LadderSwitches {
     /// lane pairs, run two console lanes a host thread before any other
     /// form.
     pub more_pairs: bool,
+    /// Whether every other compute program in console waves of 64 on a
+    /// host of 32 that its first emission leaves stuck, or refuses for a
+    /// lane mask read as data, runs two console lanes a host thread where
+    /// that lowers exact, before it is widened and before any form that
+    /// may give a lane otherwise than the console.
+    pub pairs_first: bool,
     /// Whether the water's transmission volumetrics are widened as built
     /// before any other form, their skips taken by the whole console wave.
     pub water_first: bool,
@@ -620,6 +628,7 @@ impl Default for LadderSwitches {
             forms: WaveForms::DEFAULT,
             lane_pairs: true,
             more_pairs: true,
+            pairs_first: true,
             water_first: true,
             skips_kept: false,
         }
@@ -916,6 +925,7 @@ mod tests {
             forms: WaveForms::NONE,
             lane_pairs: false,
             more_pairs: false,
+            pairs_first: false,
             water_first: false,
             skips_kept: false,
         };
@@ -926,6 +936,7 @@ mod tests {
         assert_eq!(other.forms, WaveForms::ALL);
         assert!(other.lane_pairs);
         assert!(other.more_pairs);
+        assert!(other.pairs_first);
         assert!(other.water_first);
         assert!(other.skips_kept);
     }
@@ -967,6 +978,20 @@ mod tests {
         assert!(ladder_switches(|_| None).lane_pairs);
         let off = ladder_switches(|name| (name == "RAVANA_LANE_PAIRS").then(|| String::from("0")));
         assert!(!off.lane_pairs);
+        assert!(off.more_pairs);
+        assert!(off.pairs_first);
+    }
+
+    /// Lane pairs before widening are on unless `RAVANA_LANE_PAIRS_FIRST`
+    /// is `0`, apart from both lists of lane pairs.
+    #[test]
+    fn lane_pairs_first_are_on_unless_switched_off() {
+        assert!(LadderSwitches::default().pairs_first);
+        assert!(ladder_switches(|_| None).pairs_first);
+        let off =
+            ladder_switches(|name| (name == "RAVANA_LANE_PAIRS_FIRST").then(|| String::from("0")));
+        assert!(!off.pairs_first);
+        assert!(off.lane_pairs);
         assert!(off.more_pairs);
     }
 
