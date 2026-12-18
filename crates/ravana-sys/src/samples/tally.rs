@@ -623,7 +623,7 @@ pub fn percent(part: u64, whole: u64) -> String {
 }
 
 /// `ranked` as a line tells it: `name:share` apart by commas, each name
-/// shortened ([`short`]) and each share of `of` samples in percent.
+/// shortened (`short`) and each share of `of` samples in percent.
 pub fn told(ranked: &[Ranked], of: u64) -> String {
     let told: Vec<String> = ranked
         .iter()
