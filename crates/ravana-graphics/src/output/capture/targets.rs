@@ -33,9 +33,30 @@ use crate::resource::copies::PcTexture;
 /// `RAVANA_CAPTURE_TARGETS`, on when set to anything but 0.
 static TARGETS: Flag = Flag::new("RAVANA_CAPTURE_TARGETS", Rule::SetNotZero);
 
-/// The title addresses of the only textures kept frames keep, hexadecimal
-/// and comma-separated: `RAVANA_CAPTURE_ONLY`.
+/// The only textures kept frames keep, by title address in hexadecimal or
+/// by shape as `f<format>-<width>x<height>`, comma-separated:
+/// `RAVANA_CAPTURE_ONLY`.
 static ONLY: Text = Text::new("RAVANA_CAPTURE_ONLY");
+
+/// A texture `RAVANA_CAPTURE_ONLY` asks kept frames to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// The texture at this title address.
+    At(u64),
+    /// Every texture of this format, width and height.
+    Shaped(u32, u64, u32),
+}
+
+impl Kept {
+    /// Whether a texture at title address `address` of format `format`
+    /// and `width` by `height` texels is the one asked.
+    const fn holds(self, address: u64, (format, width, height): (u32, u64, u32)) -> bool {
+        match self {
+            Self::At(at) => at == address,
+            Self::Shaped(f, w, h) => f == format && w == width && h == height,
+        }
+    }
+}
 
 /// The states that write a texture: render target, unordered access,
 /// depth write, copy destination and resolve destination.
@@ -87,20 +108,39 @@ pub(super) fn switched_on() -> bool {
     TARGETS.on()
 }
 
-/// The title addresses `text` names, hexadecimal with or without `0x`,
-/// comma-separated, the ones that do not read left out.
-pub fn addresses(text: &str) -> Vec<u64> {
+/// The textures `text` names, comma-separated: shapes as
+/// `f<format>-<width>x<height>` and title addresses in hexadecimal with or
+/// without `0x`, the items that read as neither left out.
+pub fn kept_of(text: &str) -> Vec<Kept> {
     text.split(',')
-        .map(|item| item.trim().trim_start_matches("0x"))
-        .filter_map(|item| u64::from_str_radix(item, 16).ok())
+        .map(str::trim)
+        .filter_map(kept_item)
         .collect()
 }
 
-/// The only title addresses whose textures kept frames keep, read once;
-/// empty for every texture.
-fn only() -> &'static [u64] {
-    static ONLY_AT: OnceLock<Vec<u64>> = OnceLock::new();
-    ONLY_AT.get_or_init(|| ONLY.get().map_or_else(Vec::new, addresses))
+/// The texture `item` names: a shape `f<format>-<width>x<height>` or a
+/// title address in hexadecimal; none for anything else.
+fn kept_item(item: &str) -> Option<Kept> {
+    if let Some(shape) = item.strip_prefix('f')
+        && let Some((format, size)) = shape.split_once('-')
+    {
+        let (width, height) = size.split_once('x')?;
+        return Some(Kept::Shaped(
+            format.parse().ok()?,
+            width.parse().ok()?,
+            height.parse().ok()?,
+        ));
+    }
+    u64::from_str_radix(item.trim_start_matches("0x"), 16)
+        .ok()
+        .map(Kept::At)
+}
+
+/// The only textures kept frames keep, read once; empty for every
+/// texture.
+fn only() -> &'static [Kept] {
+    static ONLY_KEPT: OnceLock<Vec<Kept>> = OnceLock::new();
+    ONLY_KEPT.get_or_init(|| ONLY.get().map_or_else(Vec::new, kept_of))
 }
 
 /// Whether `RAVANA_CAPTURE_ONLY` narrows what kept frames keep, so each
@@ -117,9 +157,9 @@ pub(super) fn listing(frame: u64) -> bool {
 }
 
 /// Notes `copy`, which list number `list` wants in `state`, when that
-/// state writes it and the frame being built is one kept, and its title
-/// address is one `RAVANA_CAPTURE_ONLY` names where it names any: once a
-/// frame, in the order first written, at most 512 a frame.
+/// state writes it and the frame being built is one kept, and it is one
+/// `RAVANA_CAPTURE_ONLY` names, by address or shape, where it names any:
+/// once a frame, in the order first written, at most 512 a frame.
 pub fn note(copy: &Arc<PcTexture>, state: u32, list: u64) {
     if state & WRITES == 0 {
         return;
@@ -128,8 +168,14 @@ pub fn note(copy: &Arc<PcTexture>, state: u32, list: u64) {
     if !noting(frame) {
         return;
     }
+    let shape = unsafe { copy.texture().GetDesc() };
     let kept = only();
-    if !kept.is_empty() && !kept.contains(&copy.title_address()) {
+    let own = (copy.format(), shape.Width, shape.Height);
+    if !kept.is_empty()
+        && !kept
+            .iter()
+            .any(|asked| asked.holds(copy.title_address(), own))
+    {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -140,7 +186,6 @@ pub fn note(copy: &Arc<PcTexture>, state: u32, list: u64) {
     if !known && count < MOST {
         noted.push((frame, Arc::clone(copy), state, list));
         drop(noted);
-        let shape = unsafe { copy.texture().GetDesc() };
         let line = format!(
             "list {list} writes t{count:03} f{} {}x{} in state {state:#x} at {:#x}",
             copy.format(),

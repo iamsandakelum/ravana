@@ -228,15 +228,22 @@ fn watched_programs_are_named_by_short_hashes() {
     assert_eq!(super::at::parse(""), Vec::<String>::new());
 }
 
-/// The addresses that narrow what kept frames keep read as hexadecimal,
-/// with or without `0x`, those that do not read left out.
+/// The textures that narrow what kept frames keep read as title addresses
+/// in hexadecimal, with or without `0x`, and as shapes, those that read as
+/// neither left out.
 #[test]
-fn only_reads_title_addresses() {
+fn only_reads_addresses_and_shapes() {
+    use super::targets::Kept;
     assert_eq!(
-        super::targets::addresses(" 0x1687bd00, 1687a200 ,zz,"),
-        vec![0x1687_bd00, 0x1687_a200]
+        super::targets::kept_of(" 0x1687bd00, 1687a200 ,zz,f62-2048x1040, f42-5760x68,f1-2x"),
+        vec![
+            Kept::At(0x1687_bd00),
+            Kept::At(0x1687_a200),
+            Kept::Shaped(62, 2048, 1040),
+            Kept::Shaped(42, 5760, 68)
+        ]
     );
-    assert_eq!(super::targets::addresses(""), Vec::<u64>::new());
+    assert_eq!(super::targets::kept_of(""), Vec::<Kept>::new());
 }
 
 /// A burst reads as seconds and frames, the frames held to the most a
