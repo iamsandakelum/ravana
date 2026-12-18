@@ -219,7 +219,7 @@ pub(crate) fn leave_out_in(
 }
 
 /// Leaves the effects of `out` the table lists `program` as drawing out of
-/// its code, as [`leave_out_in`] does; what was done, none where it draws
+/// its code, as `leave_out_in` does; what was done, none where it draws
 /// none of them.
 pub fn leave_out(program: &mut native::Program, out: ScreenEffects) -> Option<EffectsLeftOut> {
     leave_out_in(&table::LISTED, program, out)

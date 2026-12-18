@@ -279,9 +279,9 @@ const FLICK_REST: Micros = 150_000;
 const FLICK_FORGET: Micros = 250_000;
 
 /// The mouse on a menu the right stick steps through, the vehicle's radio
-/// and vehicle menu: each flick, a quick move past [`FLICK_COUNTS`], pushes
-/// the stick all the way its larger part points for [`FLICK_PUSH`], then
-/// the stick rests at the centre for [`FLICK_REST`], so one flick moves the
+/// and vehicle menu: each flick, a quick move past `FLICK_COUNTS`, pushes
+/// the stick all the way its larger part points for `FLICK_PUSH`, then
+/// the stick rests at the centre for `FLICK_REST`, so one flick moves the
 /// menu one step and a held mouse never keeps it moving.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Flick {

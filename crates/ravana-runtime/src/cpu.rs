@@ -13,7 +13,7 @@
 //! - `RDPRU` reads a processor counter: the time-stamp counter stands in;
 //! - SSE4a's `EXTRQ`, `INSERTQ`, `MOVNTSS` and `MOVNTSD` are done on the
 //!   faulting thread's registers ([`sse4a`]), and the busy ones among them
-//!   are rewritten into jumps to the same work in SSE2 ([`rewrite`]).
+//!   are rewritten into jumps to the same work in SSE2 ([`rewrite`](mod@rewrite)).
 //!
 //! Every handled fault is counted by kind and by site, with the handler's
 //! time ([`tally`]).

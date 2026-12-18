@@ -96,7 +96,7 @@ pub(super) const NAMELESS: usize = 3;
 /// `list` finds built at title address `address`, which it keeps alive
 /// with what it names, else the empty top level; none where host
 /// structures are not on or the empty top level cannot be had, and on an
-/// AMD card where the top level is not built yet ([`drops_unbuilt`]).
+/// AMD card where the top level is not built yet (`drops_unbuilt`).
 pub fn bound(host: &Host, list: &mut HostList, address: Option<u64>) -> Option<u64> {
     if !on() {
         return None;

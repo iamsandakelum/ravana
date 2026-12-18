@@ -183,7 +183,7 @@ const TILE_PROGRAMS: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
 /// where the rest read them as root constant views
 /// (`HostFacts::lists_by_address`): one a built-in replacement the host
 /// takes is written for, as the replacements were written against, and on
-/// an NVIDIA GPU, with `tiles`, each of [`TILE_PROGRAMS`], its constants
+/// an NVIDIA GPU, with `tiles`, each of `TILE_PROGRAMS`, its constants
 /// then read through views of the size the game's descriptors give them
 /// rather than root views that read on past them.
 pub fn through_views(options: &Options, short: &str, tiles: bool) -> bool {
