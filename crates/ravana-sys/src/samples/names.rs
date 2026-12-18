@@ -12,6 +12,11 @@
 //! layer, the base and kernel libraries and the window system by their
 //! exports, where the function starts at one; every other one, and every
 //! one nothing names, by its module and its offset there.
+//!
+//! A session opened for lines, [`Names::open_for_lines`], also tells the
+//! functions inlined at an address and the files and lines of each,
+//! [`Names::frames`]; a PDB loaded alone, as an image, names its module's
+//! offsets with no image at hand.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -22,9 +27,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use windows::Win32::System::Diagnostics::Debug::{
-    IMAGEHLP_MODULEW64, SYMOPT_AUTO_PUBLICS, SYMOPT_DISABLE_SYMSRV_AUTODETECT,
-    SYMOPT_FAIL_CRITICAL_ERRORS, SYMOPT_IGNORE_NT_SYMPATH, SYMOPT_NO_PROMPTS, SYMOPT_UNDNAME,
-    SymExport, SymPdb,
+    IMAGEHLP_LINEW64, IMAGEHLP_MODULEW64, SYMOPT_AUTO_PUBLICS, SYMOPT_DISABLE_SYMSRV_AUTODETECT,
+    SYMOPT_FAIL_CRITICAL_ERRORS, SYMOPT_IGNORE_NT_SYMPATH, SYMOPT_LOAD_LINES, SYMOPT_NO_PROMPTS,
+    SYMOPT_UNDNAME, SymExport, SymPdb,
 };
 
 use crate::{library, process};
@@ -109,6 +114,34 @@ type FromAddress = unsafe extern "system" fn(*mut c_void, u64, *mut u64, *mut Sy
 /// `SymCleanup`.
 type Cleanup = unsafe extern "system" fn(*mut c_void) -> i32;
 
+/// `SymAddrIncludeInlineTrace`.
+type InlineCount = unsafe extern "system" fn(*mut c_void, u64) -> u32;
+
+/// `SymQueryInlineTrace`.
+type InlineQuery =
+    unsafe extern "system" fn(*mut c_void, u64, u32, u64, u64, *mut u32, *mut u32) -> i32;
+
+/// `SymFromInlineContext`.
+type FromInline = unsafe extern "system" fn(*mut c_void, u64, u32, *mut u64, *mut Symbol) -> i32;
+
+/// `SymGetLineFromInlineContextW`.
+type LineFromInline =
+    unsafe extern "system" fn(*mut c_void, u64, u32, u64, *mut u32, *mut IMAGEHLP_LINEW64) -> i32;
+
+/// The library's functions for inlined functions and lines, found
+/// together or not at all.
+#[derive(Debug, Clone, Copy)]
+struct Inline {
+    /// `SymAddrIncludeInlineTrace`.
+    count: InlineCount,
+    /// `SymQueryInlineTrace`.
+    query: InlineQuery,
+    /// `SymFromInlineContext`.
+    from: FromInline,
+    /// `SymGetLineFromInlineContextW`.
+    line: LineFromInline,
+}
+
 /// The library's functions this module calls.
 #[derive(Debug, Clone, Copy)]
 struct Library {
@@ -124,6 +157,8 @@ struct Library {
     from_address: FromAddress,
     /// `SymCleanup`.
     cleanup: Cleanup,
+    /// Those for inlined functions and lines; none where one is missing.
+    inline: Option<Inline>,
 }
 
 /// The library, loaded from System32 the first time it is asked for; none
@@ -150,6 +185,22 @@ fn load() -> Option<Library> {
         module_info: unsafe { std::mem::transmute::<usize, ModuleInfo>(module_info) },
         from_address: unsafe { std::mem::transmute::<usize, FromAddress>(from_address) },
         cleanup: unsafe { std::mem::transmute::<usize, Cleanup>(cleanup) },
+        inline: inline(&find),
+    })
+}
+
+/// The functions for inlined functions and lines, `find` finding each by
+/// name; none where one is missing.
+fn inline(find: &dyn Fn(&str) -> Option<usize>) -> Option<Inline> {
+    let count = find("SymAddrIncludeInlineTrace")?;
+    let query = find("SymQueryInlineTrace")?;
+    let from = find("SymFromInlineContext")?;
+    let line = find("SymGetLineFromInlineContextW")?;
+    Some(Inline {
+        count: unsafe { std::mem::transmute::<usize, InlineCount>(count) },
+        query: unsafe { std::mem::transmute::<usize, InlineQuery>(query) },
+        from: unsafe { std::mem::transmute::<usize, FromInline>(from) },
+        line: unsafe { std::mem::transmute::<usize, LineFromInline>(line) },
     })
 }
 
@@ -194,6 +245,20 @@ pub struct Function {
     pub start: u64,
 }
 
+/// A function at an address, inlined there or holding it, with where in
+/// the source the address lies within it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    /// Its name.
+    pub name: String,
+    /// The source file, where the debug information gives one.
+    pub file: Option<String>,
+    /// The line in it; 0 with no file.
+    pub line: u32,
+    /// Whether it was inlined at the address rather than holding it.
+    pub inlined: bool,
+}
+
 /// A session of the library: the modules loaded into it and where their
 /// PDBs are looked for.
 pub struct Names {
@@ -222,6 +287,17 @@ impl Names {
     /// A session whose modules' PDBs are looked for in `folders`; none
     /// where the library cannot be loaded or refuses.
     pub fn open(folders: &[PathBuf]) -> Option<Self> {
+        Self::open_with(folders, OPTIONS)
+    }
+
+    /// A session as [`Names::open`] makes, whose modules load their lines
+    /// too, for [`Names::frames`].
+    pub fn open_for_lines(folders: &[PathBuf]) -> Option<Self> {
+        Self::open_with(folders, OPTIONS | SYMOPT_LOAD_LINES)
+    }
+
+    /// A session as [`Names::open`] makes, the library given `options`.
+    fn open_with(folders: &[PathBuf], options: u32) -> Option<Self> {
         static SESSIONS: AtomicUsize = AtomicUsize::new(0x5256_0000);
         let library = library()?;
         let session =
@@ -229,7 +305,7 @@ impl Names {
         let joined = std::env::join_paths(folders).unwrap_or_default();
         let search = wide(&joined);
         let _turn = turn();
-        unsafe { (library.set_options)(OPTIONS) };
+        unsafe { (library.set_options)(options) };
         if unsafe { (library.initialize)(session, search.as_ptr(), 0) } == 0 {
             return None;
         }
@@ -309,12 +385,109 @@ impl Names {
         if !found {
             return None;
         }
+        Some(Function {
+            name: self.symbol_name(),
+            start: self.symbol.address,
+        })
+    }
+
+    /// The name of the symbol last read.
+    fn symbol_name(&self) -> String {
         let length = usize::try_from(self.symbol.name_len)
             .unwrap_or(0)
             .min(NAME_ROOM);
-        Some(Function {
-            name: String::from_utf8_lossy(&self.symbol.name[..length]).into_owned(),
-            start: self.symbol.address,
+        String::from_utf8_lossy(&self.symbol.name[..length]).into_owned()
+    }
+
+    /// The functions at `address` in a module loaded, innermost first:
+    /// those inlined there, then the one holding it, each with its file
+    /// and line where the module's lines were loaded,
+    /// [`Names::open_for_lines`]. The holding function alone, with no file,
+    /// where the library cannot tell inlined functions; none where no
+    /// symbol holds the address.
+    pub fn frames(&mut self, address: u64) -> Vec<Frame> {
+        let Some(inline) = self.library.inline else {
+            return self
+                .function(address)
+                .map(|function| Frame {
+                    name: function.name,
+                    file: None,
+                    line: 0,
+                    inlined: false,
+                })
+                .into_iter()
+                .collect();
+        };
+        let _turn = turn();
+        let count = unsafe { (inline.count)(self.session, address) };
+        let mut context = 0_u32;
+        let mut index = 0_u32;
+        let queried = count > 0
+            && unsafe {
+                (inline.query)(
+                    self.session,
+                    address,
+                    0,
+                    address,
+                    address,
+                    &raw mut context,
+                    &raw mut index,
+                )
+            } != 0;
+        let (first, inlined) = if queried { (context, count) } else { (0, 0) };
+        (0..=inlined)
+            .filter_map(|step| {
+                self.frame_in(inline, address, first.saturating_add(step))
+                    .map(|frame| Frame {
+                        inlined: step < inlined,
+                        ..frame
+                    })
+            })
+            .collect()
+    }
+
+    /// The function of inline context `context` at `address`, with its
+    /// file and line where known; none where no symbol is found. Called
+    /// with the library's turn held.
+    fn frame_in(&mut self, inline: Inline, address: u64, context: u32) -> Option<Frame> {
+        self.symbol.size_of_struct = SYMBOL_BYTES;
+        self.symbol.max_name_len = u32::try_from(NAME_ROOM - 1).unwrap_or(0);
+        let mut displacement = 0_u64;
+        let found = unsafe {
+            (inline.from)(
+                self.session,
+                address,
+                context,
+                &raw mut displacement,
+                &raw mut *self.symbol,
+            )
+        } != 0;
+        if !found {
+            return None;
+        }
+        let mut line = IMAGEHLP_LINEW64 {
+            SizeOfStruct: u32::try_from(size_of::<IMAGEHLP_LINEW64>()).unwrap_or(0),
+            ..IMAGEHLP_LINEW64::default()
+        };
+        let mut within = 0_u32;
+        let lined = unsafe {
+            (inline.line)(
+                self.session,
+                address,
+                context,
+                0,
+                &raw mut within,
+                &raw mut line,
+            )
+        } != 0;
+        let file = (lined && !line.FileName.is_null())
+            .then(|| unsafe { line.FileName.to_string() }.ok())
+            .flatten();
+        Some(Frame {
+            name: self.symbol_name(),
+            line: if file.is_some() { line.LineNumber } else { 0 },
+            file,
+            inlined: false,
         })
     }
 }
