@@ -1121,9 +1121,64 @@ static SENT_THROUGH: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static SENT_APART: AtomicU64 = AtomicU64::new(0);
 
+/// The thread that took the turn of sends last, by its id; 0 before any.
+static TURN_TAKER: AtomicU32 = AtomicU32::new(0);
+
+/// When it took it, in microseconds of the card waits' clock.
+static TURN_TAKEN_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Notes this thread taking the turn of sends now.
+fn taken() {
+    TURN_TAKER.store(crate::card_waits::thread_id(), Ordering::Relaxed);
+    TURN_TAKEN_AT.store(crate::card_waits::now_micros(), Ordering::Relaxed);
+}
+
 /// The turn of sends, waited for.
 fn turn() -> MutexGuard<'static, merge::Grains> {
-    SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner)
+    let turn = SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    taken();
+    turn
+}
+
+/// The fed heap's turn of sends as a wait for the card that stands long
+/// tells it: held or free, the thread that took it last and how long ago,
+/// the sends wanting it, the number below which every copy cut is on the
+/// copy queue, and of the feed the sends waiting for copies' bytes, the
+/// next copy's number and the copies queued with their bytes. No lock
+/// waited for.
+pub(crate) fn turn_told() -> String {
+    let held = match SEND_TURN.try_lock() {
+        Ok(_) | Err(TryLockError::Poisoned(_)) => "free",
+        Err(TryLockError::WouldBlock) => "held",
+    };
+    let taker = TURN_TAKER.load(Ordering::Relaxed);
+    let last = if taker == 0 {
+        String::from("never taken")
+    } else {
+        format!(
+            "taken last by thread {} {} ms ago",
+            crate::card_waits::thread_told(taker),
+            crate::card_waits::millis_since(TURN_TAKEN_AT.load(Ordering::Relaxed))
+        )
+    };
+    let fed = crate::card_waits::unless_busy(
+        &FEED,
+        |feed| {
+            format!(
+                "sends waiting for copies' bytes {}, next copy {}, queued {} copies of {} KiB",
+                feed.waiting,
+                feed.next,
+                feed.backlog.0,
+                feed.backlog.1 >> 10
+            )
+        },
+        String::from("the feed's lock held"),
+    );
+    format!(
+        "{held}, {last}, {} sends wanting it, sent through copy {}, {fed}",
+        WANTING.load(Ordering::Acquire),
+        SENT_THROUGH.load(Ordering::Acquire)
+    )
 }
 
 /// The turn of sends for a sender pass that keeps up with the cuts, never
@@ -1138,6 +1193,7 @@ fn free_turn() -> Option<MutexGuard<'static, merge::Grains>> {
         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(TryLockError::WouldBlock) => return None,
     };
+    taken();
     (WANTING.load(Ordering::Acquire) == 0).then_some(turn)
 }
 
@@ -1294,11 +1350,13 @@ fn fed_pass(
 
 /// The turn of sends where no other thread has it, never waited for.
 fn try_turn() -> Option<MutexGuard<'static, merge::Grains>> {
-    match SEND_TURN.try_lock() {
-        Ok(turn) => Some(turn),
-        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    }
+    let turn = match SEND_TURN.try_lock() {
+        Ok(turn) => turn,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    taken();
+    Some(turn)
 }
 
 /// The value of the fed heap's lane a submission prepared on `host` now

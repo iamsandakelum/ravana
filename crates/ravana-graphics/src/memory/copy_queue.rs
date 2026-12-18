@@ -132,6 +132,16 @@ pub enum Lane {
     Fed = 1,
 }
 
+impl Lane {
+    /// Its name, as a line tells it.
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Fed => "fed heap's",
+        }
+    }
+}
+
 /// The copy queue and its lanes' fences, made at the first send.
 #[derive(Debug)]
 struct Queue {
@@ -416,6 +426,67 @@ pub fn finished() -> u64 {
 /// The value of `lane`'s fence signalled behind its last send or pass.
 pub fn sent_on(lane: Lane) -> u64 {
     track(lane).sent.load(Ordering::Acquire)
+}
+
+/// The copy queue's lanes as a wait for the card that stands long tells
+/// them: of each, the last value handed out, the value promised to its
+/// next pass and for how long, the fed heap's lane's value owed, the value
+/// signalled behind its last send or pass and the value the card has run;
+/// the highest value promised to the shared lane's passes; and the values
+/// of each lane each of the host's queues was told to wait for last. No
+/// lock waited for.
+pub(crate) fn told() -> String {
+    let lanes: Vec<String> = [Lane::Shared, Lane::Fed]
+        .into_iter()
+        .map(|lane| {
+            let track = track(lane);
+            let handed = crate::card_waits::unless_busy(
+                &track.handing,
+                |handing| {
+                    let promised = handing.promised.map_or_else(
+                        || String::from("none"),
+                        |value| {
+                            let since =
+                                handing.promised_at.map_or(0, |at| at.elapsed().as_millis());
+                            format!("{value} {since} ms ago")
+                        },
+                    );
+                    format!("handed {}, promised {promised}", handing.last)
+                },
+                String::from("its values' lock held"),
+            );
+            let owed = if lane == Lane::Fed {
+                format!(", owed {}", track.owed.load(Ordering::Acquire))
+            } else {
+                String::new()
+            };
+            format!(
+                "{} lane {handed}{owed}, sent {}, run {}",
+                lane.word(),
+                sent_on(lane),
+                finished_on(lane)
+            )
+        })
+        .collect();
+    let told = crate::card_waits::unless_busy(
+        &WAITED,
+        |waited| {
+            if waited.is_empty() {
+                return String::from("nothing");
+            }
+            waited
+                .iter()
+                .map(|&(_, told)| format!("shared {} fed {}", told[0], told[1]))
+                .collect::<Vec<String>>()
+                .join(", ")
+        },
+        String::from("? (its lock held)"),
+    );
+    format!(
+        "{}; shared passes promised up to {}; the host's queues told to wait for {told}",
+        lanes.join("; "),
+        PROMISED.load(Ordering::Acquire)
+    )
 }
 
 /// Sends `ups` on `host`'s copy queue in the order given, the order their

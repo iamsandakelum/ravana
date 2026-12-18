@@ -32,7 +32,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -141,6 +141,7 @@ impl Sending {
     /// in order, each behind the pass of the fed heap's lane promised to it
     /// where one was, the value signalled.
     fn send(self, host: &Host) {
+        at(Stage::Views, self.value);
         let device = host.device();
         for (slot, address, size) in self.collected.views {
             let description = D3D12_CONSTANT_BUFFER_VIEW_DESC {
@@ -150,15 +151,19 @@ impl Sending {
             let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: slot };
             unsafe { device.CreateConstantBufferView(Some(&raw const description), handle) };
         }
+        at(Stage::Feeding, self.value);
         let feeding = Instant::now();
         if crate::memory::feed::send_through(host, self.collected.fed) {
             tally(Count::FedMicros, feeding);
             COUNTS[Count::FedSends as usize].fetch_add(1, Ordering::Relaxed);
         }
+        at(Stage::Round, self.value);
         let waiting = Instant::now();
         self.round.wait();
         tally(Count::RoundMicros, waiting);
+        at(Stage::Slots, self.value);
         super::handoff::remake_slots_sending(host, &self.firsts);
+        at(Stage::Lists, self.value);
         for put in &self.collected.puts {
             match put {
                 Put::Lists(which, after, lists) => {
@@ -177,11 +182,115 @@ impl Sending {
                 }
             }
         }
+        at(Stage::Signal, self.value);
         crate::output::keepalive::submitted();
         if let Err(error) = host.signal_value_on(self.queue, self.value) {
             crate::failure::fail(&format!("a published submission's signal: {error}"));
         }
     }
+}
+
+/// What the thread sending submissions apart does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// It waits for a submission to be published.
+    Idle,
+    /// It writes the constant views the steps on the card point at.
+    Views,
+    /// It puts the fed heap's copies the lists read on the copy queue.
+    Feeding,
+    /// It waits for the submission's record round.
+    Round,
+    /// It makes again the slots that waited for textures.
+    Slots,
+    /// It puts the lists on the queue.
+    Lists,
+    /// It signals the submission's value.
+    Signal,
+}
+
+impl Stage {
+    /// Every stage, in the order of their numbers.
+    const ALL: [Self; 7] = [
+        Self::Idle,
+        Self::Views,
+        Self::Feeding,
+        Self::Round,
+        Self::Slots,
+        Self::Lists,
+        Self::Signal,
+    ];
+
+    /// What the thread does at it, as a line tells it.
+    const fn words(self) -> &'static str {
+        match self {
+            Self::Idle => "waits for a submission to send",
+            Self::Views => "writes its constant views",
+            Self::Feeding => "sends the fed heap's copies its lists read",
+            Self::Round => "waits for its record round",
+            Self::Slots => "makes again the slots that waited for textures",
+            Self::Lists => "puts its lists on the queue",
+            Self::Signal => "signals its value",
+        }
+    }
+}
+
+/// What the sending thread does, by its number among [`Stage::ALL`].
+static STAGE: AtomicU8 = AtomicU8::new(0);
+
+/// The value of the submission it sends; 0 while it waits for one.
+static STAGE_VALUE: AtomicU64 = AtomicU64::new(0);
+
+/// When it began what it does, in microseconds of the card waits' clock.
+static STAGE_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// Notes the sending thread at `stage` of the submission of `value`.
+fn at(stage: Stage, value: u64) {
+    STAGE_VALUE.store(value, Ordering::Relaxed);
+    STAGE_SINCE.store(crate::card_waits::now_micros(), Ordering::Relaxed);
+    STAGE.store(stage as u8, Ordering::Release);
+}
+
+/// The submissions sent apart as a wait for the card that stands long
+/// tells them: those published, sent and waiting to be sent, by value, and
+/// what the sending thread does, for which submission and for how long;
+/// no lock waited for.
+pub(crate) fn told() -> String {
+    let sends = crate::card_waits::unless_busy(
+        &SENDS,
+        |sends| {
+            let waiting: Vec<String> = sends
+                .waiting
+                .iter()
+                .map(|sending| sending.value.to_string())
+                .collect();
+            let waiting = if waiting.is_empty() {
+                String::from("none")
+            } else {
+                waiting.join(" ")
+            };
+            format!(
+                "{} published, {} sent, waiting to be sent {waiting}",
+                sends.published, sends.sent
+            )
+        },
+        String::from("the sends' lock held"),
+    );
+    let stage = Stage::ALL
+        .get(usize::from(STAGE.load(Ordering::Acquire)))
+        .copied()
+        .unwrap_or(Stage::Idle);
+    let value = STAGE_VALUE.load(Ordering::Relaxed);
+    let since = crate::card_waits::millis_since(STAGE_SINCE.load(Ordering::Relaxed));
+    let of = if stage == Stage::Idle {
+        String::new()
+    } else {
+        format!(", submission {value},")
+    };
+    format!(
+        "{sends}; the sending thread {}{of} for {since} ms",
+        stage.words()
+    )
 }
 
 /// What the sender counts.
@@ -434,6 +543,7 @@ fn serve() {
             };
             let working = Instant::now();
             sending.send(host);
+            at(Stage::Idle, 0);
             tally(Count::Micros, working);
             COUNTS[Count::Sent as usize].fetch_add(1, Ordering::Relaxed);
             signaled();

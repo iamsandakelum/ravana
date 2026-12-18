@@ -283,6 +283,23 @@ pub fn counts() -> (u64, u64) {
     )
 }
 
+/// The releasing thread as a wait for the card that stands long tells it:
+/// the objects and bytes waiting on it, the number of the submission it
+/// waits for, 0 for none, whether it was raised to normal priority, and
+/// the objects handed to it past the bound and those their callers
+/// dropped.
+pub(crate) fn backlog() -> String {
+    format!(
+        "{} objects of {} MiB waiting, the thread waiting for {}, raised {}, {} handed past the bound, {} dropped by callers",
+        WAITING.load(Ordering::Relaxed),
+        WAITING_BYTES.load(Ordering::Relaxed) >> 20,
+        AWAITED.load(Ordering::Acquire),
+        RAISED.load(Ordering::Acquire),
+        PAST_BOUND.load(Ordering::Relaxed),
+        DROPPED_HERE.load(Ordering::Relaxed),
+    )
+}
+
 /// The number of the submission the card must have run before the
 /// releasing thread drops what it holds now, 0 while that waits for none.
 #[cfg(test)]

@@ -378,6 +378,28 @@ fn serve(host: &'static Host) {
     }
 }
 
+/// The record rounds as a wait for the card that stands long tells them:
+/// those asked, begun and done, and how long ago the last asked began; no
+/// lock waited for.
+pub(crate) fn told() -> String {
+    crate::card_waits::unless_busy(
+        &COUNTS,
+        |counts| {
+            let began = counts.began.map_or_else(String::new, |began| {
+                format!(
+                    ", the last asked begun {} ms ago",
+                    began.elapsed().as_millis()
+                )
+            });
+            format!(
+                "asked {}, begun {}, done {}{began}",
+                counts.asked, counts.running, counts.done
+            )
+        },
+        String::from("the rounds' lock held"),
+    )
+}
+
 /// Microseconds submissions waited for their rounds, and unasked rounds
 /// run, so far.
 pub fn counted() -> (u64, u64) {

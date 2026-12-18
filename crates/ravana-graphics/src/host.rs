@@ -79,6 +79,16 @@ pub(crate) fn numbered_elsewhere(value: u64) {
     NUMBERED.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
 }
 
+/// The numbers `open` holds as a line tells them: none, one, or the first
+/// and last with how many.
+fn open_told(open: &VecDeque<u64>) -> String {
+    match (open.front(), open.back()) {
+        (Some(first), Some(last)) if first == last => first.to_string(),
+        (Some(first), Some(last)) => format!("{first} to {last} ({})", open.len()),
+        _ => String::from("none"),
+    }
+}
+
 /// The next value of the submit fence after `submitted`, the submission
 /// lock's count, taken and noted handed out.
 fn number(submitted: &mut u64) -> u64 {
@@ -114,6 +124,14 @@ impl HostQueue {
         match self {
             Self::Main => Self::Second,
             Self::Second => Self::Main,
+        }
+    }
+
+    /// Its name, as a line tells it.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Second => "second",
         }
     }
 }
@@ -683,6 +701,7 @@ impl Host {
             if unsafe { fence.SetEventOnCompletion(target, event.0) }.is_err() {
                 return false;
             }
+            let _standing = crate::card_waits::stand(which, target);
             self.wait_card(event.0, "a submission waited for", WAIT_HANG);
         }
         true
@@ -728,6 +747,7 @@ impl Host {
             }
             if waited >= WAIT_TOLD && !std::mem::replace(&mut told, true) {
                 tracing::warn!(target: "d3d12", what, seconds = waited.as_secs(), "a wait of Ravana's for the card stands: the game is held until the card finishes (RAVANA_CARD_WAIT_LIMIT)");
+                crate::card_waits::tell(self, what);
             }
         }
     }
@@ -753,6 +773,40 @@ impl Host {
             .filter_map(|open| open.front().copied())
             .min()
             .map_or_else(numbered, |first| first - 1)
+    }
+
+    /// The submit fences as a wait for the card that stands long tells
+    /// them: the value the card set each queue's fence to, the highest
+    /// value signalled and handed out, with a second queue the numbers each
+    /// queue has open, and the submission lock with the last value taken
+    /// under it; no lock waited for.
+    pub(crate) fn fences_told(&self) -> String {
+        let main = unsafe { self.submit_fence.GetCompletedValue() };
+        let second = self.second.as_ref().map_or_else(String::new, |second| {
+            let done = unsafe { second.fence.GetCompletedValue() };
+            let open = crate::card_waits::unless_busy(
+                &self.numbers,
+                |numbers| {
+                    format!(
+                        ", open on main {} and second {}",
+                        open_told(&numbers.open[HostQueue::Main.index()]),
+                        open_told(&numbers.open[HostQueue::Second.index()])
+                    )
+                },
+                String::from(", numbers held"),
+            );
+            format!(", second {done}{open}")
+        });
+        let lock = crate::card_waits::unless_busy(
+            &self.submitted,
+            |submitted| format!("free at {submitted}"),
+            String::from("held"),
+        );
+        format!(
+            "main {main}{second}, signalled {}, numbered {}, submission lock {lock}",
+            signalled(),
+            numbered()
+        )
     }
 
     /// Runs `lists` on the main queue and waits for the card to finish them,
@@ -799,6 +853,7 @@ impl Host {
                 self.submit_fence
                     .SetEventOnCompletion(value, self.submit_event.0)
             })?;
+            let _standing = crate::card_waits::stand(HostQueue::Main, value);
             self.wait_card(self.submit_event.0, "a host submission", WAIT_HANG);
         }
         drop(submitted);

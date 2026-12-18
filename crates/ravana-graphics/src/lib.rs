@@ -13,6 +13,7 @@ use ravana_core::Console;
 pub mod adapter;
 pub mod aftermath;
 pub mod antilag;
+mod card_waits;
 pub mod descriptor;
 pub mod device;
 pub mod draw;

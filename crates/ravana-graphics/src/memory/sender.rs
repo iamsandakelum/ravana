@@ -44,7 +44,7 @@
 //! sender ends the run, as a promised pass it would have made may be
 //! waited for.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -96,6 +96,73 @@ static ASKED: Mutex<bool> = Mutex::new(false);
 
 /// Rung when a submission asks the sender for a pass.
 static BELL: Condvar = Condvar::new();
+
+/// What the sender does, by its number among [`Doing::ALL`].
+static DOING: AtomicU8 = AtomicU8::new(0);
+
+/// When it began what it does, in microseconds of the card waits' clock.
+static DOING_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// What the sender does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Doing {
+    /// It rests between passes.
+    Resting,
+    /// It sends the buffer objects' uploads.
+    Objects,
+    /// It sends the fed heap's copies.
+    Fed,
+    /// It sends the allotments' copies whose bytes are in.
+    Allotted,
+    /// It makes a pass of all of the sending.
+    Aside,
+}
+
+impl Doing {
+    /// Every kind, in the order of their numbers.
+    const ALL: [Self; 5] = [
+        Self::Resting,
+        Self::Objects,
+        Self::Fed,
+        Self::Allotted,
+        Self::Aside,
+    ];
+
+    /// What the sender does, as a line tells it.
+    const fn words(self) -> &'static str {
+        match self {
+            Self::Resting => "rests",
+            Self::Objects => "sends the buffer objects' uploads",
+            Self::Fed => "sends the fed heap's copies",
+            Self::Allotted => "sends the allotments' copies",
+            Self::Aside => "makes a pass of all of the sending",
+        }
+    }
+}
+
+/// Notes the sender doing `what` from now.
+fn doing(what: Doing) {
+    DOING_SINCE.store(crate::card_waits::now_micros(), Ordering::Relaxed);
+    DOING.store(what as u8, Ordering::Release);
+}
+
+/// The sender as a wait for the card that stands long tells it: whether
+/// it started, whether the fed heap's passes are promised, whether a pass
+/// was asked of it, and what it does and for how long.
+pub(crate) fn told() -> String {
+    let started = STARTED.get().copied().unwrap_or(false);
+    let asked = crate::card_waits::unless_busy(&ASKED, |asked| *asked, false);
+    let what = Doing::ALL
+        .get(usize::from(DOING.load(Ordering::Acquire)))
+        .copied()
+        .unwrap_or(Doing::Resting);
+    let since = crate::card_waits::millis_since(DOING_SINCE.load(Ordering::Relaxed));
+    format!(
+        "started {started}, passes promised {}, a pass asked {asked}, it {} for {since} ms",
+        promised(),
+        what.words()
+    )
+}
 
 #[cfg(test)]
 /// Whether a test does the sending aside, making the passes itself.
@@ -233,6 +300,7 @@ fn serve() {
     }
     let mut objects_sent = Instant::now();
     loop {
+        doing(Doing::Resting);
         rest(aside || keeps_up || promised());
         let Some(host) = crate::host::made() else {
             continue;
@@ -283,6 +351,7 @@ pub fn pass(host: &Host) {
 fn pass_as(host: &Host, aside: bool, objects: bool) {
     let began = Instant::now();
     let went = if aside {
+        doing(Doing::Aside);
         let mut went = false;
         copy_queue::pass(host, |pass| {
             let objects = super::uploaded::send_in(pass, host);
@@ -293,9 +362,13 @@ fn pass_as(host: &Host, aside: bool, objects: bool) {
         went
     } else {
         let owed = copy_queue::owed_fed() != 0;
+        doing(Doing::Fed);
         let fed_first = owed && super::feed::send_early(host);
+        doing(Doing::Objects);
         let objects = objects && super::uploaded::send_queued(host);
+        doing(Doing::Fed);
         let fed = fed_first || (!owed && super::feed::send_early(host));
+        doing(Doing::Allotted);
         let allotted = super::allotted::send_early(host);
         objects || fed || allotted
     };
