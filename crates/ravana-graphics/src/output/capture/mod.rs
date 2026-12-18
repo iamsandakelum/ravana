@@ -75,7 +75,7 @@ static SHOWN_SOMETHING: AtomicBool = AtomicBool::new(false);
 static BURST: Text = Text::new("RAVANA_CAPTURE_BURST");
 
 /// The most frames a burst keeps.
-const MOST_BURST: u64 = 120;
+const MOST_BURST: u64 = 1200;
 
 /// No frame: the burst has not begun.
 const NOT_BEGUN: u64 = u64::MAX;
@@ -589,7 +589,9 @@ fn file_name(frame: &Frame) -> String {
 /// Hashes `frame`, checks whether it is one colour, writes its PNG to
 /// the logs folder when its format is one read here, a texture the frame
 /// drew scaled to show what it holds, with its raw values beside it where
-/// [`pixels::raw_values`] reads them, and logs all three.
+/// [`pixels::raw_values`] reads them and its bytes beside it as a `.bin`
+/// file where `RAVANA_CAPTURE_ONLY` narrows what is kept, and logs all
+/// three.
 fn save(frame: &Frame) {
     let hash = blake3::hash(&frame.pixels).to_hex();
     let one_colour = uniform(frame);
@@ -612,6 +614,9 @@ fn save(frame: &Frame) {
             .ok()?;
         if drawn && let Some(raw) = pixels::raw_values(frame) {
             let _ = std::fs::write(path.with_extension("txt"), raw);
+        }
+        if drawn && targets::narrowed() {
+            let _ = std::fs::write(path.with_extension("bin"), &frame.pixels);
         }
         Some(path)
     });

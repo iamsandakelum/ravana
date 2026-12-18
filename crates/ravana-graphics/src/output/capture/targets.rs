@@ -5,17 +5,23 @@
 //! order first written, and held, so the title cannot let it go before its
 //! frame shows. At that frame's present each is copied back beside the
 //! frame, its first level, and saved as
-//! `frame-<process>-<frame>-t<order>-f<format>-<width>x<height>.png`,
+//! `frame-<process>-<frame>-t<order>-f<format>-<width>x<height>-a<address>.png`,
+//! the title address in hexadecimal,
 //! colours scaled by the 99.5th hundredth of what they hold and depth by
 //! its range, so a pass whose output went wrong shows in what it wrote; a
 //! line names each with the state and the list it was first wanted in,
 //! and `frame-<process>-<frame>-calls.txt` keeps the order of the frame's
 //! calls, each with its list and its stages' short hashes, and of the first
-//! writes among them. Copying many textures back stalls the frame it keeps.
+//! writes among them, each with the title address of the texture written,
+//! so one texture is found in every kept frame whatever order the lists
+//! first write in. With `RAVANA_CAPTURE_ONLY` naming title addresses, a
+//! kept frame keeps only the textures at those addresses and no order of
+//! calls, so a long burst can follow a few passes' outputs frame by frame.
+//! Copying many textures back stalls the frame it keeps.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::{Flag, Rule, Text};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATES, ID3D12Device, ID3D12GraphicsCommandList,
 };
@@ -26,6 +32,10 @@ use crate::resource::copies::PcTexture;
 /// Whether kept frames keep the textures they drew too:
 /// `RAVANA_CAPTURE_TARGETS`, on when set to anything but 0.
 static TARGETS: Flag = Flag::new("RAVANA_CAPTURE_TARGETS", Rule::SetNotZero);
+
+/// The title addresses of the only textures kept frames keep, hexadecimal
+/// and comma-separated: `RAVANA_CAPTURE_ONLY`.
+static ONLY: Text = Text::new("RAVANA_CAPTURE_ONLY");
 
 /// The states that write a texture: render target, unordered access,
 /// depth write, copy destination and resolve destination.
@@ -77,15 +87,49 @@ pub(super) fn switched_on() -> bool {
     TARGETS.on()
 }
 
+/// The title addresses `text` names, hexadecimal with or without `0x`,
+/// comma-separated, the ones that do not read left out.
+pub fn addresses(text: &str) -> Vec<u64> {
+    text.split(',')
+        .map(|item| item.trim().trim_start_matches("0x"))
+        .filter_map(|item| u64::from_str_radix(item, 16).ok())
+        .collect()
+}
+
+/// The only title addresses whose textures kept frames keep, read once;
+/// empty for every texture.
+fn only() -> &'static [u64] {
+    static ONLY_AT: OnceLock<Vec<u64>> = OnceLock::new();
+    ONLY_AT.get_or_init(|| ONLY.get().map_or_else(Vec::new, addresses))
+}
+
+/// Whether `RAVANA_CAPTURE_ONLY` narrows what kept frames keep, so each
+/// texture kept is saved with its raw bytes too.
+pub(super) fn narrowed() -> bool {
+    !only().is_empty()
+}
+
+/// Whether the frame being built, `frame`, is kept with its textures and
+/// its order of calls: noted, and no `RAVANA_CAPTURE_ONLY` narrowing what
+/// it keeps.
+pub(super) fn listing(frame: u64) -> bool {
+    noting(frame) && only().is_empty()
+}
+
 /// Notes `copy`, which list number `list` wants in `state`, when that
-/// state writes it and the frame being built is one kept: once a frame, in
-/// the order first written, at most 256 a frame.
+/// state writes it and the frame being built is one kept, and its title
+/// address is one `RAVANA_CAPTURE_ONLY` names where it names any: once a
+/// frame, in the order first written, at most 512 a frame.
 pub fn note(copy: &Arc<PcTexture>, state: u32, list: u64) {
     if state & WRITES == 0 {
         return;
     }
     let frame = crate::queue::presents() + 1;
     if !noting(frame) {
+        return;
+    }
+    let kept = only();
+    if !kept.is_empty() && !kept.contains(&copy.title_address()) {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -98,10 +142,11 @@ pub fn note(copy: &Arc<PcTexture>, state: u32, list: u64) {
         drop(noted);
         let shape = unsafe { copy.texture().GetDesc() };
         let line = format!(
-            "list {list} writes t{count:03} f{} {}x{} in state {state:#x}",
+            "list {list} writes t{count:03} f{} {}x{} in state {state:#x} at {:#x}",
             copy.format(),
             shape.Width,
-            shape.Height
+            shape.Height,
+            copy.title_address()
         );
         add_op(frame, line);
     }
@@ -130,10 +175,10 @@ pub(super) fn add_op(frame: u64, line: String) {
 
 /// Adds a call list number `list` records, as `what` tells it, to the
 /// order of calls and first writes of the frame being built when it is one
-/// kept with its textures.
+/// kept with its order of calls.
 pub fn op(list: u64, what: impl FnOnce() -> String) {
     let frame = crate::queue::presents() + 1;
-    if noting(frame) {
+    if listing(frame) {
         add_op(frame, format!("list {list} {}", what()));
     }
 }
@@ -204,8 +249,10 @@ pub fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, number: u
         };
         let shape = unsafe { copy.texture().GetDesc() };
         made.tag = Some(format!(
-            "t{order:03}-f{format}-{}x{}",
-            shape.Width, shape.Height
+            "t{order:03}-f{format}-{}x{}-a{:x}",
+            shape.Width,
+            shape.Height,
+            copy.title_address()
         ));
         made.writer = Some(*writer);
         tracing::info!(target: "host", frame = number, order, format, width = shape.Width, height = shape.Height, first_state = format_args!("{first:#x}"), list = writer, "a texture the kept frame drew");

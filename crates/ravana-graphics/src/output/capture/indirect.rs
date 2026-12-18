@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, ID3D12Resource,
 };
 
-use super::targets::noting;
+use super::targets::listing;
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer, Kind};
@@ -69,7 +69,7 @@ static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 /// Copies, on `list` of `host`, the first record of the indirect
 /// execution of records of `kind`, `stride` bytes apart, numbered
 /// `number`, which the list just recorded, when the frame being built is
-/// one kept with its textures: from the card address `card` of title
+/// one kept with its order of calls: from the card address `card` of title
 /// address `title`, where its clamp read it, and from byte `clamped_at`
 /// of `clamped`, which the execution read and which is left readable as
 /// arguments; title memory's record is read now.
@@ -81,7 +81,7 @@ pub fn note(
     (clamped, clamped_at): (&ID3D12Resource, u64),
 ) {
     let frame = crate::queue::presents() + 1;
-    if !noting(frame) {
+    if !listing(frame) {
         return;
     }
     super::targets::op(list.number(), || format!("  number {number}"));

@@ -228,6 +228,17 @@ fn watched_programs_are_named_by_short_hashes() {
     assert_eq!(super::at::parse(""), Vec::<String>::new());
 }
 
+/// The addresses that narrow what kept frames keep read as hexadecimal,
+/// with or without `0x`, those that do not read left out.
+#[test]
+fn only_reads_title_addresses() {
+    assert_eq!(
+        super::targets::addresses(" 0x1687bd00, 1687a200 ,zz,"),
+        vec![0x1687_bd00, 0x1687_a200]
+    );
+    assert_eq!(super::targets::addresses(""), Vec::<u64>::new());
+}
+
 /// A burst reads as seconds and frames, the frames held to the most a
 /// burst keeps, and nothing else reads; it holds the frames from its first
 /// on, as many as asked, and none before it has begun.
@@ -235,7 +246,8 @@ fn watched_programs_are_named_by_short_hashes() {
 fn bursts_read_and_hold_their_frames() {
     assert_eq!(burst_of("100,30"), Some((100.0, 30)));
     assert_eq!(burst_of(" 98.5 , 4 "), Some((98.5, 4)));
-    assert_eq!(burst_of("10,1000"), Some((10.0, MOST_BURST)));
+    assert_eq!(burst_of("10,5000"), Some((10.0, MOST_BURST)));
+    assert_eq!(burst_of("10,1000"), Some((10.0, 1000)));
     assert_eq!(burst_of("10,0"), None);
     assert_eq!(burst_of("-1,5"), None);
     assert_eq!(burst_of("30"), None);
