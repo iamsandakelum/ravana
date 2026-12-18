@@ -18,14 +18,14 @@ static CLOCK: Text = Text::new("RAVANA_CLOCK");
 
 /// The game's clock: from its fifth byte the day, the month from 0, the
 /// year, the hour, the minute and the second, four bytes each.
-const CLOCK_AT: usize = 0xAB5_CDC0;
+pub(crate) const CLOCK_AT: usize = 0xAB5_CDC0;
 
 /// The weather update's read of the whole clock.
-const READ_AT: usize = 0x237_1038;
+pub(crate) const READ_AT: usize = 0x237_1038;
 
 /// The code at [`READ_AT`]: `vmovups ymm0, [rip + 0x87ebd80]`, which
 /// names [`CLOCK_AT`].
-const READ_CODE: [u8; 8] = [0xC5, 0xFC, 0x10, 0x05, 0x80, 0xBD, 0x7E, 0x08];
+pub(crate) const READ_CODE: [u8; 8] = [0xC5, 0xFC, 0x10, 0x05, 0x80, 0xBD, 0x7E, 0x08];
 
 /// The hour's place in the clock, the minute and the second after it.
 const HOUR_AT: usize = 0x10;
@@ -136,7 +136,7 @@ fn set_each(clock: usize, settings: &[Setting]) {
 
 /// `time`, an hour, minute and second, as `HH:MM:SS`; `?` where the clock
 /// could not be read.
-fn shown(time: Option<[i32; 3]>) -> String {
+pub(crate) fn shown(time: Option<[i32; 3]>) -> String {
     time.map_or_else(
         || "?".to_owned(),
         |[hour, minute, second]| format!("{hour:02}:{minute:02}:{second:02}"),
@@ -145,7 +145,7 @@ fn shown(time: Option<[i32; 3]>) -> String {
 
 /// The hour, minute and second of the clock at `clock`; none where it
 /// cannot be read.
-fn time_at(clock: usize) -> Option<[i32; 3]> {
+pub(crate) fn time_at(clock: usize) -> Option<[i32; 3]> {
     let mut bytes = [0_u8; 12];
     if !ravana_sys::safe::read(clock + HOUR_AT, &mut bytes) {
         return None;
