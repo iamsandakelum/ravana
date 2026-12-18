@@ -7,7 +7,11 @@
 //! closure and all, into its list's chunk of words behind the calls before
 //! it, with no allocation and no lock but the list's own; a chunk goes to
 //! the threads once it holds 1,024 words, or at the list's close, and a
-//! thread applies a list's chunks in order, several lists at once. There
+//! thread applies a list's chunks in order, several lists at once. A
+//! list's first call after a hand-over or a reset takes a chunk with room
+//! for a whole chunk from those the threads gave back
+//! (`RAVANA_THIN_ROOM`), so none grows a step at a time on the game's
+//! thread, and a list at rest holds no room. There
 //! are as many threads as logical processors the run's placement leaves
 //! beside the game's fast cores and the submission line's core, eight at
 //! least, as the game's busiest frames hold far more lists than threads
@@ -296,6 +300,44 @@ const CHUNK_WORDS: usize = 1024;
 /// The words a chunk kept for use again may hold room for at most.
 const SPARE_WORDS: usize = 16 * CHUNK_WORDS;
 
+/// Whether a list's chunk comes with room for a whole chunk of calls, a
+/// list's own left without one between its recordings:
+/// `RAVANA_THIN_ROOM`, on unless 0.
+static ROOM: Flag = Flag::new("RAVANA_THIN_ROOM", Rule::OnUnlessZero);
+
+/// A test's word on the chunks' room: 0 as `RAVANA_THIN_ROOM` says, 1
+/// off, 2 on.
+#[cfg(test)]
+static ROOM_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether chunks come with their room, `RAVANA_THIN_ROOM`, a test's word
+/// first.
+fn room_on() -> bool {
+    #[cfg(test)]
+    match ROOM_FORCED.load(Ordering::SeqCst) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    ROOM.on()
+}
+
+/// Has chunks come with their room or not, whatever `RAVANA_THIN_ROOM`
+/// says; none goes back to it.
+#[cfg(test)]
+pub(crate) fn force_room(on: Option<bool>) {
+    let word = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    ROOM_FORCED.store(word, Ordering::SeqCst);
+}
+
+/// The words of room a chunk comes with: a whole chunk and the largest
+/// closure past it.
+const ROOM_WORDS: usize = CHUNK_WORDS + 64;
+
 /// Since the streams' last line: calls applied by the threads and their
 /// microseconds, chunks applied, streams emptied, calls dropped unapplied,
 /// binds of a bake's pipeline from which a list was applied at its calls,
@@ -505,6 +547,27 @@ impl Chunk {
         self.entries.is_empty()
     }
 
+    /// An empty chunk with room for a whole chunk of calls.
+    fn with_room() -> Self {
+        Self {
+            entries: Vec::with_capacity(CHUNK_WORDS),
+            words: Vec::with_capacity(ROOM_WORDS),
+        }
+    }
+
+    /// Whether it has room for a whole chunk of calls.
+    fn roomy(&self) -> bool {
+        self.entries.capacity() >= CHUNK_WORDS && self.words.capacity() >= ROOM_WORDS
+    }
+
+    /// Makes room in it for a whole chunk of calls.
+    fn make_room(&mut self) {
+        self.entries
+            .reserve(CHUNK_WORDS.saturating_sub(self.entries.len()));
+        self.words
+            .reserve(ROOM_WORDS.saturating_sub(self.words.len()));
+    }
+
     /// Whether it is full enough to go to the threads.
     fn full(&self) -> bool {
         self.words.len() >= CHUNK_WORDS || self.entries.len() >= CHUNK_WORDS
@@ -646,20 +709,49 @@ unsafe fn drop_at<F>(at: *mut u64) {
     unsafe { std::ptr::drop_in_place(at.cast::<F>()) };
 }
 
-/// A chunk kept for use again, or a new one.
+/// A chunk kept for use again, or a new one: with its room made where
+/// chunks come with room (`RAVANA_THIN_ROOM`), which those kept have.
 fn spare() -> Chunk {
-    locked(&SPARE).pop().unwrap_or_default()
+    let kept = locked(&SPARE).pop();
+    if !room_on() {
+        return kept.unwrap_or_default();
+    }
+    match kept {
+        Some(mut chunk) => {
+            if !chunk.roomy() {
+                chunk.make_room();
+            }
+            chunk
+        }
+        None => Chunk::with_room(),
+    }
 }
 
 /// Keeps `chunk`, emptied, for use again, while few are kept, 256 at most
 /// or 64 with 16 GiB of memory or less, and its room is not out of the
-/// ordinary.
+/// ordinary; where chunks come with room, only one that has it, as every
+/// chunk a list fills came with it and a list at rest gives back one with
+/// none, which nothing would make room in but an allocation.
 fn give_spare(chunk: Chunk) {
-    if chunk.is_empty() && chunk.words.capacity() <= SPARE_WORDS {
-        let mut spare = locked(&SPARE);
-        if spare.len() < ravana_sys::memory::tiered().thin_spare_chunks {
-            spare.push(chunk);
-        }
+    if !chunk.is_empty() || chunk.words.capacity() > SPARE_WORDS {
+        return;
+    }
+    if room_on() && !chunk.roomy() {
+        return;
+    }
+    let mut spare = locked(&SPARE);
+    if spare.len() < ravana_sys::memory::tiered().thin_spare_chunks {
+        spare.push(chunk);
+    }
+}
+
+/// Gives `front`, a list's chunk of calls not handed over, a chunk with
+/// room in its place where it is empty and has none, where chunks come
+/// with room: a list's own is left without room between its recordings,
+/// as a hand-over or a drop leaves it, so a list at rest holds none.
+fn roomed(front: &mut Chunk) {
+    if front.is_empty() && !front.roomy() && room_on() {
+        *front = spare();
     }
 }
 
@@ -759,6 +851,7 @@ impl Stream {
         kind: fn() -> &'static str,
     ) {
         let mut front = locked(&self.front);
+        roomed(&mut front);
         front.push(call, kind);
         if front.full() {
             self.send_front(&mut front, false);
@@ -785,6 +878,7 @@ impl Stream {
         kind: fn() -> &'static str,
     ) {
         let mut front = locked(&self.front);
+        roomed(&mut front);
         front.push(call, kind);
         self.send_front(&mut front, true);
     }
@@ -802,7 +896,8 @@ impl Stream {
         if front.is_empty() {
             return;
         }
-        let chunk = std::mem::replace(front, spare());
+        let left = if room_on() { Chunk::default() } else { spare() };
+        let chunk = std::mem::replace(front, left);
         let mut pending = locked(&self.pending);
         pending.chunks.push_back(chunk);
         self.waiting.store(pending.chunks.len(), Ordering::Release);
