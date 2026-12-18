@@ -71,6 +71,12 @@ pub(super) fn noting(frame: u64) -> bool {
     TARGETS.on() && super::wanted(frame)
 }
 
+/// Whether kept frames keep the textures they drew too, as
+/// `RAVANA_CAPTURE_TARGETS` says: where not, nothing is noted for any frame.
+pub(super) fn switched_on() -> bool {
+    TARGETS.on()
+}
+
 /// Notes `copy`, which list number `list` wants in `state`, when that
 /// state writes it and the frame being built is one kept: once a frame, in
 /// the order first written, at most 256 a frame.

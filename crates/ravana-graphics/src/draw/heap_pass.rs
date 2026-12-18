@@ -1991,6 +1991,8 @@ pub fn table_slots(
     (read, keep): (bool, bool),
     batch: Option<&mut Batch<'_>>,
 ) {
+    #[cfg(test)]
+    let slots = noted_tested(slots, (read, keep));
     let Some(state) = state_of(heap) else {
         return;
     };
@@ -2016,6 +2018,59 @@ pub fn table_slots(
             }
         }
     }
+}
+
+/// The slots a [`table_slots`] call noted on a test thread, with whether
+/// they were read and kept.
+#[cfg(test)]
+pub(crate) type SlotsNoted = (Vec<u32>, bool, bool);
+
+#[cfg(test)]
+thread_local! {
+    /// The slots each [`table_slots`] call on this test thread noted, in
+    /// order, where the test keeps them.
+    pub(crate) static SLOTS_NOTED_TESTED: std::cell::RefCell<Option<Vec<SlotsNoted>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The slots a [`table_slots`] call notes on a test thread: as given, or
+/// taken whole where the thread keeps them.
+#[cfg(test)]
+#[derive(Debug)]
+enum NotedTested<I> {
+    /// As given.
+    Given(I),
+    /// Taken whole.
+    Kept(std::vec::IntoIter<u32>),
+}
+
+#[cfg(test)]
+impl<I: Iterator<Item = u32>> Iterator for NotedTested<I> {
+    type Item = u32;
+
+    /// The next slot.
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::Given(slots) => slots.next(),
+            Self::Kept(slots) => slots.next(),
+        }
+    }
+}
+
+/// `slots`, noted with `read` and `keep` where this test thread keeps the
+/// slots [`table_slots`] notes, in their order; else as given.
+#[cfg(test)]
+fn noted_tested<I: Iterator<Item = u32>>(slots: I, (read, keep): (bool, bool)) -> NotedTested<I> {
+    if SLOTS_NOTED_TESTED.with_borrow(Option::is_none) {
+        return NotedTested::Given(slots);
+    }
+    let slots: Vec<u32> = slots.collect();
+    SLOTS_NOTED_TESTED.with_borrow_mut(|noted| {
+        if let Some(noted) = noted {
+            noted.push((slots.clone(), read, keep));
+        }
+    });
+    NotedTested::Kept(slots.into_iter())
 }
 
 /// A batch of changes to the pick backlog of a heap, kept by a list for

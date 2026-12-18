@@ -9,7 +9,7 @@
 //! writes, one table to a level, show in `frame-<process>-<frame>-calls.txt`
 //! before the call that reads them.
 
-use super::targets::{add_op, noting};
+use super::targets::{add_op, noting, switched_on};
 use crate::descriptor::view::{TitleView, placed_address};
 use crate::descriptor::write::view_at;
 use crate::list::state::Root;
@@ -24,6 +24,13 @@ const RAW: u32 = 1;
 
 /// The words of a view's description, the PC's layout.
 const DESCRIPTION_WORDS: usize = 10;
+
+/// Whether a call's slots may be told at all, `RAVANA_CAPTURE_TARGETS`
+/// being on: where not, [`slot`] tells nothing of any slot, so a bind
+/// readying many need not ask it of each.
+pub fn telling() -> bool {
+    switched_on()
+}
 
 /// Adds to the order of calls of the frame being built, when it is one
 /// kept with its textures, what the slot at title handle `handle` shows
