@@ -219,7 +219,7 @@ pub fn called() -> (u64, u64) {
 /// `this` is a live list.
 unsafe fn binding(this: *mut c_void, bind: impl FnOnce(&mut DrawState) + Send + 'static) {
     if !lean_binds() {
-        unsafe { binding_given::<u32>(this, &[], move |state, _| bind(state)) };
+        unsafe { binding_given(this, &[], move |state, _| bind(state)) };
         return;
     }
     let bound = move |this: *mut c_void| {
@@ -234,17 +234,18 @@ unsafe fn binding(this: *mut c_void, bind: impl FnOnce(&mut DrawState) + Send + 
 }
 
 /// As [`binding`], for a bind that reads `given` too, the title's words,
-/// copied at the call with `RAVANA_THIN`.
+/// kept at the call with `RAVANA_THIN`, in the call's own words where they
+/// are few (`crate::list::thin::write_words`).
 ///
 /// # Safety
 ///
 /// `this` is a live list.
-unsafe fn binding_given<T: Clone + Send + 'static>(
+unsafe fn binding_given(
     this: *mut c_void,
-    given: &[T],
-    bind: impl FnOnce(&mut DrawState, &[T]) + Send + 'static,
+    given: &[u32],
+    bind: impl FnOnce(&mut DrawState, &[u32]) + Send + 'static,
 ) {
-    let bound = move |this: *mut c_void, given: &[T]| {
+    let bound = move |this: *mut c_void, given: &[u32]| {
         let list = unsafe { Object::<List>::state(this) };
         let mut fields = list.lock();
         let ListState { host, state, .. } = &mut *fields;
@@ -252,7 +253,7 @@ unsafe fn binding_given<T: Clone + Send + 'static>(
             bind(state, given);
         }
     };
-    unsafe { crate::list::thin::write_copied(this, given, bound) };
+    unsafe { crate::list::thin::write_words(this, given, bound) };
 }
 
 /// Counts a draw when `draw`, else a dispatch, as a title call on the

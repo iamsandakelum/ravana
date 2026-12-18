@@ -11,7 +11,9 @@
 //! list's first call after a hand-over or a reset takes a chunk with room
 //! for a whole chunk from those the threads gave back
 //! (`RAVANA_THIN_ROOM`), so none grows a step at a time on the game's
-//! thread, and a list at rest holds no room. There
+//! thread, and a list at rest holds no room. A call reading a few of the
+//! title's words, as root constants are, keeps them among its own words
+//! too (`RAVANA_THIN_WORDS_IN_PLACE`), with no vector of their own. There
 //! are as many threads as logical processors the run's placement leaves
 //! beside the game's fast cores and the submission line's core, eight at
 //! least, as the game's busiest frames hold far more lists than threads
@@ -1584,6 +1586,86 @@ pub unsafe fn write_copied<T: Clone + Send + 'static>(
     }
     let given = given.to_vec();
     unsafe { write(this, move |this| call(this, &given)) };
+}
+
+/// Whether a call reading a few of the title's words keeps them in its
+/// own words written down, where it copied them into a vector of their
+/// own: `RAVANA_THIN_WORDS_IN_PLACE`, on unless 0.
+static WORDS_IN_PLACE: Flag = Flag::new("RAVANA_THIN_WORDS_IN_PLACE", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`words_in_place`] says on this test thread; as the switch
+    /// says where none.
+    pub(crate) static WORDS_TESTED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether calls keep a few words in place, `RAVANA_THIN_WORDS_IN_PLACE`;
+/// in tests the test thread's word first.
+fn words_in_place() -> bool {
+    #[cfg(test)]
+    if let Some(tested) = WORDS_TESTED.get() {
+        return tested;
+    }
+    WORDS_IN_PLACE.on()
+}
+
+/// Up to `N` of the title's words kept in a call's own words.
+#[derive(Debug, Clone, Copy)]
+struct Words<const N: usize> {
+    /// The words, the first `count` of them held.
+    words: [u32; N],
+    /// How many are held.
+    count: usize,
+}
+
+impl<const N: usize> Words<N> {
+    /// `given`, which is at most `N` words, kept.
+    fn of(given: &[u32]) -> Self {
+        let mut words = [0; N];
+        let count = given.len().min(N);
+        words[..count].copy_from_slice(&given[..count]);
+        Self { words, count }
+    }
+
+    /// The words held.
+    fn as_slice(&self) -> &[u32] {
+        &self.words[..self.count]
+    }
+}
+
+/// The most words a call keeps in its own words in the smaller of the two
+/// sizes it keeps them in.
+const FEW_WORDS: usize = 4;
+
+/// The most words a call keeps in its own words.
+const MOST_WORDS: usize = 16;
+
+/// As [`write_copied`], for a call that reads `given`, a run of the title's
+/// words: where they are 16 or fewer and calls keep words in place
+/// (`RAVANA_THIN_WORDS_IN_PLACE`), kept in the call's own words written
+/// down, in one of two sizes, with no allocation; else copied into a
+/// vector of their own.
+///
+/// # Safety
+///
+/// As [`write()`].
+pub unsafe fn write_words(
+    this: *mut c_void,
+    given: &[u32],
+    call: impl FnOnce(*mut c_void, &[u32]) + Send + 'static,
+) {
+    if !THIN.on() || !words_in_place() || given.len() > MOST_WORDS {
+        unsafe { write_copied(this, given, call) };
+        return;
+    }
+    if given.len() <= FEW_WORDS {
+        let kept = Words::<FEW_WORDS>::of(given);
+        unsafe { write(this, move |this| call(this, kept.as_slice())) };
+    } else {
+        let kept = Words::<MOST_WORDS>::of(given);
+        unsafe { write(this, move |this| call(this, kept.as_slice())) };
+    }
 }
 
 /// Waits until the list at `this` has applied its calls written down, for

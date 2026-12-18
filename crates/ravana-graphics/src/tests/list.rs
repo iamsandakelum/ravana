@@ -553,3 +553,79 @@ fn discards_and_event_markers() {
         crate::draw::run::execute_indirect as *const ()
     );
 }
+
+/// A call reading the title's words gets them whole, in order, of every
+/// count up to past the most kept in place, with the words kept in the
+/// call's own words and copied into vectors of their own alike.
+#[test]
+fn words_kept_in_place_reach_their_call_whole() {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use crate::list::thin::{WORDS_TESTED, settle, write_words};
+    let made = list(3, false);
+    let counts = [0_u32, 1, 3, 4, 5, 15, 16, 17, 40];
+    let wanted: Vec<Vec<u32>> = counts
+        .iter()
+        .map(|&count| (0..count).map(|word| word * 7 + count).collect())
+        .collect();
+    for in_place in [false, true] {
+        WORDS_TESTED.set(Some(in_place));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for given in &wanted {
+            let seen = Arc::clone(&seen);
+            unsafe {
+                write_words(made, given, move |_, words| {
+                    seen.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(words.to_vec());
+                });
+            }
+        }
+        unsafe { settle(made) };
+        assert_eq!(
+            *seen.lock().unwrap_or_else(PoisonError::into_inner),
+            wanted,
+            "in place {in_place}"
+        );
+    }
+    WORDS_TESTED.set(None);
+    assert_eq!(release(made), 0);
+}
+
+/// A bench, with `--ignored --nocapture` in release: 200,000 calls each
+/// reading four of the title's words written down on one list, kept in
+/// place and copied into vectors in turn, five rounds of each, the list's
+/// calls applied after each round; the nanoseconds a call took its writer
+/// at the median round of each way.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release"]
+#[expect(clippy::print_stdout, reason = "a bench tells its times")]
+fn words_in_place_bench() {
+    use crate::list::thin::{WORDS_TESTED, settle, write_words};
+    let made = list(3, false);
+    let given = [1_u32, 2, 3, 4];
+    let mut taken = [Vec::new(), Vec::new()];
+    for round in 0..10 {
+        let in_place = round % 2 == 1;
+        WORDS_TESTED.set(Some(in_place));
+        let began = std::time::Instant::now();
+        for _ in 0..200_000 {
+            unsafe {
+                write_words(made, &given, |_, words| {
+                    std::hint::black_box(words);
+                });
+            }
+        }
+        taken[usize::from(in_place)].push(began.elapsed().as_secs_f64() * 1e9 / 200_000.0);
+        unsafe { settle(made) };
+    }
+    WORDS_TESTED.set(None);
+    for times in &mut taken {
+        times.sort_by(f64::total_cmp);
+    }
+    println!(
+        "calls reading four words written down: {:.1} ns a call copied into vectors, {:.1} ns kept in place",
+        taken[0][2], taken[1][2]
+    );
+    assert_eq!(release(made), 0);
+}
