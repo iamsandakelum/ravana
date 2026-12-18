@@ -13,7 +13,11 @@
 //! (`RAVANA_THIN_ROOM`), so none grows a step at a time on the game's
 //! thread, and a list at rest holds no room. A call reading a few of the
 //! title's words, as root constants are, keeps them among its own words
-//! too (`RAVANA_THIN_WORDS_IN_PLACE`), with no vector of their own. There
+//! too (`RAVANA_THIN_WORDS_IN_PLACE`), with no vector of their own. A
+//! thread that finds no stream in line looks for one a while before it
+//! sleeps, at most two at once (`RAVANA_THIN_SPIN_US`), so a hand-over
+//! meanwhile wakes no thread from the game's, where a wake is a system
+//! call. There
 //! are as many threads as logical processors the run's placement leaves
 //! beside the game's fast cores and the submission line's core, eight at
 //! least, as the game's busiest frames hold far more lists than threads
@@ -1063,14 +1067,85 @@ struct Workers {
     waiting: Mutex<VecDeque<Arc<Stream>>>,
     /// Woken as a stream comes.
     came: Condvar,
+    /// The streams in line, set under the line's lock and read without it
+    /// by the threads looking at it, on a line of memory of its own, apart
+    /// from the line's lock the hand-overs take.
+    lined: Apart<AtomicUsize>,
+    /// The threads looking at the line between streams
+    /// (`RAVANA_THIN_SPIN_US`), counted in before they look and out before
+    /// their last look under the line's lock, on a line of memory of its
+    /// own.
+    looking: Apart<AtomicUsize>,
+}
+
+/// A value on lines of memory of its own, so threads reading it often
+/// meet no other value's writes there.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct Apart<T>(T);
+
+impl<T> std::ops::Deref for Apart<T> {
+    type Target = T;
+
+    /// The value.
+    fn deref(&self) -> &T {
+        &self.0
+    }
 }
 
 impl Workers {
-    /// Gives `stream` to a thread, noting when it went in line.
+    /// Gives `stream` to a thread, noting when it went in line, and wakes
+    /// one unless a thread looks at the line, which takes it with no wake.
     fn send(&self, stream: Arc<Stream>) {
         stream.queued.store(micros_now(), Ordering::Relaxed);
-        locked(&self.waiting).push_back(stream);
-        self.came.notify_one();
+        {
+            let mut waiting = locked(&self.waiting);
+            waiting.push_back(stream);
+            self.lined.store(waiting.len(), Ordering::Release);
+        }
+        if self.looking.load(Ordering::SeqCst) == 0 {
+            self.came.notify_one();
+        }
+    }
+
+    /// The stream a thread takes next from the line `waiting` holds, as
+    /// [`take_next`] takes it, the streams left counted.
+    fn take(&self, waiting: &mut VecDeque<Arc<Stream>>) -> Option<Arc<Stream>> {
+        let stream = take_next(waiting, due_first(), DUE_LARGEST.on())?;
+        self.lined.store(waiting.len(), Ordering::Release);
+        Some(stream)
+    }
+
+    /// Looks at the line for a stream with no lock for up to
+    /// `RAVANA_THIN_SPIN_US` microseconds, where fewer than
+    /// [`MOST_LOOKING`] threads look: whether one came. The thread is
+    /// counted out before it returns, and must look under the line's lock
+    /// before it sleeps.
+    fn look_awhile(&self) -> bool {
+        let us = look_us();
+        if us == 0 {
+            return false;
+        }
+        if self.looking.fetch_add(1, Ordering::SeqCst) >= MOST_LOOKING {
+            self.looking.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        }
+        let began = Instant::now();
+        let came = 'looking: loop {
+            for _ in 0..LOOKS_A_TIME {
+                if self.lined.load(Ordering::Acquire) > 0 {
+                    break 'looking true;
+                }
+                std::hint::spin_loop();
+            }
+            if began.elapsed().as_micros() >= u128::from(us) {
+                break false;
+            }
+        };
+        self.looking.fetch_sub(1, Ordering::SeqCst);
+        LOOKS[usize::from(!came)].fetch_add(1, Ordering::Relaxed);
+        LOOKS[2].fetch_add(micros_since(began), Ordering::Relaxed);
+        came
     }
 
     /// Whether a stream holding calls of a submitted recording waits in
@@ -1102,26 +1177,97 @@ impl Workers {
 
     /// Applies each stream that comes whole, the oldest first, or with
     /// `RAVANA_THIN_DUE_FIRST` one holding calls of a submitted recording
-    /// first, as [`take_next`] takes them.
+    /// first, as [`take_next`] takes them. With the line empty a thread
+    /// looks at it a while before it sleeps, [`Workers::look_awhile`]; a
+    /// thread that took a stream while more wait and none looks wakes
+    /// another, as a hand-over a looking thread took woke none.
     fn serve_for_ever(&self) {
         loop {
-            let stream = {
-                let mut waiting = locked(&self.waiting);
-                loop {
-                    let largest = DUE_LARGEST.on();
-                    if let Some(stream) = take_next(&mut waiting, due_first(), largest) {
-                        break stream;
-                    }
-                    waiting = self
-                        .came
-                        .wait(waiting)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-            };
+            let stream = self.next_stream();
+            if look_us() > 0
+                && self.lined.load(Ordering::Acquire) > 0
+                && self.looking.load(Ordering::SeqCst) == 0
+            {
+                LOOKS[3].fetch_add(1, Ordering::Relaxed);
+                self.came.notify_one();
+            }
             stream.apply();
         }
     }
+
+    /// The next stream from the line: at once where one waits, else after
+    /// a look a while, else after a sleep until one comes, looked for
+    /// under the line's lock before each sleep.
+    fn next_stream(&self) -> Arc<Stream> {
+        let mut waiting = locked(&self.waiting);
+        loop {
+            if let Some(stream) = self.take(&mut waiting) {
+                return stream;
+            }
+            drop(waiting);
+            let came = self.look_awhile();
+            waiting = locked(&self.waiting);
+            if came {
+                continue;
+            }
+            if let Some(stream) = self.take(&mut waiting) {
+                return stream;
+            }
+            waiting = self
+                .came
+                .wait(waiting)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
+
+/// The microseconds a thread applying list calls looks at the empty line
+/// before it sleeps, so the game's hand-overs that come meanwhile wake no
+/// thread: `RAVANA_THIN_SPIN_US`, [`LOOK_US`] unless set, 0 sleeping at
+/// once, at most [`MOST_LOOK_US`].
+static SPIN_US: Number = Number::new("RAVANA_THIN_SPIN_US");
+
+/// The microseconds a thread looks unless `RAVANA_THIN_SPIN_US` says.
+const LOOK_US: i64 = 30;
+
+/// The most microseconds a thread looks.
+const MOST_LOOK_US: i64 = 500;
+
+/// The most threads looking at the line at once.
+const MOST_LOOKING: usize = 2;
+
+/// The looks at the line between two readings of the clock.
+const LOOKS_A_TIME: u32 = 64;
+
+/// A test's word on the looks: `u64::MAX` as `RAVANA_THIN_SPIN_US` says,
+/// else the microseconds.
+#[cfg(test)]
+static LOOK_FORCED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Has the threads look for `us` microseconds whatever
+/// `RAVANA_THIN_SPIN_US` says; none goes back to it.
+#[cfg(test)]
+pub(crate) fn force_look(us: Option<u64>) {
+    LOOK_FORCED.store(us.unwrap_or(u64::MAX), Ordering::SeqCst);
+}
+
+/// The microseconds a thread looks at the empty line,
+/// `RAVANA_THIN_SPIN_US`, a test's word first.
+fn look_us() -> u64 {
+    #[cfg(test)]
+    {
+        let forced = LOOK_FORCED.load(Ordering::SeqCst);
+        if forced != u64::MAX {
+            return forced;
+        }
+    }
+    u64::try_from(SPIN_US.or(LOOK_US).clamp(0, MOST_LOOK_US)).unwrap_or(0)
+}
+
+/// Since the streams' last line: the looks at the line that found a
+/// stream and those that found none, the microseconds looking, and the
+/// wakes threads made for the streams left in line.
+static LOOKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The stream a thread takes next from `waiting`, the streams in line in
 /// the order they came: with `due_first` the first holding calls of a
@@ -1247,6 +1393,9 @@ fn speak(frames: u64, _long: bool) {
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let yielded = YIELDED.swap(0, Ordering::Relaxed);
+    let [found, idle, looked, chained] = LOOKS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
     let each = processor_ms(frames);
     if calls + dropped + binds == 0 {
         return;
@@ -1262,7 +1411,7 @@ fn speak(frames: u64, _long: bool) {
     );
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
-    tracing::info!(target: "host", applied = per(calls), applying_ms = millis(micros), chunks = per(chunks), emptied = per(emptied), dropped = per(dropped), bake_binds = per(binds), bake_waited_ms = millis(waited), bake_order = bake_order(), on_processor_ms = format_args!("{on_processor:.1}"), threads_ms = %threads.join(" "), performance_ms = millis(by_core[0]), efficiency_ms = millis(by_core[1]), untold_ms = millis(by_core[2]), efficiency_streams = format_args!("{efficient_share:.2}"), due_streams = per(due), due_in_line_ms = format_args!("{:.2}", due_micros as f64 / 1000.0 / due.max(1) as f64), due_in_line_longest_ms = format_args!("{:.2}", due_longest as f64 / 1000.0), due_passed = per(due_passed), due_first = due_first(), yielded = per(yielded), "the game's list calls applied on Ravana's threads, a frame (RAVANA_THIN), with the threads' processor time, all and each, and the time applying by the kind of core a stream's thread began on; the streams holding calls of a submitted recording taken from the line, their milliseconds in line on average and at the longest, and the streams in line ahead of them they were taken before (RAVANA_THIN_DUE_FIRST), and the streams of calls recorded ahead put back in line for them (RAVANA_THIN_YIELD_TO_DUE)");
+    tracing::info!(target: "host", applied = per(calls), applying_ms = millis(micros), chunks = per(chunks), emptied = per(emptied), dropped = per(dropped), bake_binds = per(binds), bake_waited_ms = millis(waited), bake_order = bake_order(), on_processor_ms = format_args!("{on_processor:.1}"), threads_ms = %threads.join(" "), performance_ms = millis(by_core[0]), efficiency_ms = millis(by_core[1]), untold_ms = millis(by_core[2]), efficiency_streams = format_args!("{efficient_share:.2}"), due_streams = per(due), due_in_line_ms = format_args!("{:.2}", due_micros as f64 / 1000.0 / due.max(1) as f64), due_in_line_longest_ms = format_args!("{:.2}", due_longest as f64 / 1000.0), due_passed = per(due_passed), due_first = due_first(), yielded = per(yielded), looks_found = per(found), looks_idle = per(idle), looking_ms = millis(looked), chained = per(chained), spin_us = look_us(), "the game's list calls applied on Ravana's threads, a frame (RAVANA_THIN), with the threads' processor time, all and each, and the time applying by the kind of core a stream's thread began on; the streams holding calls of a submitted recording taken from the line, their milliseconds in line on average and at the longest, and the streams in line ahead of them they were taken before (RAVANA_THIN_DUE_FIRST), and the streams of calls recorded ahead put back in line for them (RAVANA_THIN_YIELD_TO_DUE); the threads' looks at the empty line before they sleep that found a stream, handed over with no wake, and that found none, their milliseconds, and the wakes threads made for the streams left in line (RAVANA_THIN_SPIN_US)");
 }
 
 /// The costs line each meter second, with `RAVANA_THIN_COSTS=1`: the

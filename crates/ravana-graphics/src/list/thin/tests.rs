@@ -800,6 +800,43 @@ fn written_down_cost() {
     );
 }
 
+/// Lists handed over while the threads look at the empty line and while
+/// they sleep are all applied, with the looks and without: eight writers
+/// each hand over 300 lists of one call, pausing between some for longer
+/// than a look, and every call is applied, each writer's settle returning.
+#[test]
+fn hand_overs_reach_a_thread_looking_or_asleep() {
+    let _turn = ORDER_TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    for look in [0, 30] {
+        super::force_look(Some(look));
+        let applied = Arc::new(AtomicUsize::new(0));
+        let writers: Vec<_> = (0..8_u32)
+            .map(|writer| {
+                let applied = Arc::clone(&applied);
+                std::thread::spawn(move || {
+                    let stream = Arc::new(Stream::default());
+                    for list in 0..300_u32 {
+                        let applied = Arc::clone(&applied);
+                        stream.defer(move || {
+                            applied.fetch_add(1, Ordering::Relaxed);
+                        });
+                        stream.flush();
+                        if (list + writer).is_multiple_of(37) {
+                            std::thread::sleep(Duration::from_micros(100));
+                        }
+                    }
+                    stream.settle();
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(applied.load(Ordering::Relaxed), 8 * 300, "looks {look}");
+    }
+    super::force_look(None);
+}
+
 /// The lists each game-shaped bench writer records into in turn.
 const BENCH_LISTS: usize = 4;
 
@@ -862,30 +899,35 @@ fn game_writers_cost(per_list: u32, touches: u32, written: bool) -> (f64, f64) {
     (each[each.len() / 2], super::take_processor_ms())
 }
 
-/// The cost of the game's recordings to its threads with chunks coming
-/// with their room and without, a bench: with `--ignored --nocapture` in
-/// release, [`game_writers_cost`] for lists of [`BENCH_SMALL_LIST`] calls
-/// and of [`BENCH_PER_LIST`], each call after [`BENCH_TOUCHES`] words of
-/// the writer's own work, five rounds each way in turn: the nanoseconds a
-/// call took its writer at the median round of each way, the work alone
-/// taken away, and the processor milliseconds the threads applying the
-/// calls had.
+/// The cost of the game's recordings to its threads by the chunks' room
+/// and the threads' looks at the empty line, a bench: with `--ignored
+/// --nocapture` in release, [`game_writers_cost`] for lists of
+/// [`BENCH_SMALL_LIST`] calls and of [`BENCH_PER_LIST`], each call after
+/// [`BENCH_TOUCHES`] words of the writer's own work, with neither, with
+/// chunks coming with their room, and with both, the threads looking for
+/// 30 microseconds before they sleep, five rounds of each in turn: the
+/// nanoseconds a call took its writer at the median round of each way,
+/// the work alone taken away, and the processor milliseconds the threads
+/// applying the calls had.
 #[test]
 #[ignore = "a bench: run with --ignored --nocapture, in release"]
 #[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
 fn game_recordings_cost() {
     let _turn = ORDER_TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let ways = [(false, 0), (true, 0), (true, 30)];
     for per_list in [BENCH_SMALL_LIST, BENCH_PER_LIST] {
         let work = game_writers_cost(per_list, BENCH_TOUCHES, false).0;
-        let mut taken = [Vec::new(), Vec::new()];
+        let mut taken: Vec<Vec<(f64, f64)>> = vec![Vec::new(); ways.len()];
         for _ in 0..5 {
-            for room in [false, true] {
+            for (way, &(room, look)) in ways.iter().enumerate() {
                 super::force_room(Some(room));
-                taken[usize::from(room)].push(game_writers_cost(per_list, BENCH_TOUCHES, true));
+                super::force_look(Some(look));
+                taken[way].push(game_writers_cost(per_list, BENCH_TOUCHES, true));
             }
         }
         super::force_room(None);
-        for (room, times) in [false, true].into_iter().zip(&mut taken) {
+        super::force_look(None);
+        for (&(room, look), times) in ways.iter().zip(&mut taken) {
             times.sort_by(|a, b| a.0.total_cmp(&b.0));
             let (call, processor) = times[times.len() / 2];
             let calls: Vec<String> = times
@@ -893,7 +935,7 @@ fn game_recordings_cost() {
                 .map(|time| format!("{:.1}", time.0 - work))
                 .collect();
             println!(
-                "game-shaped recordings of {per_list} calls a list, room {room}: {:.1} ns a call at the median round past {work:.1} of work ({}), the list threads {processor:.0} ms on a processor",
+                "game-shaped recordings of {per_list} calls a list, room {room}, looks {look} us: {:.1} ns a call at the median round past {work:.1} of work ({}), the list threads {processor:.0} ms on a processor",
                 call - work,
                 calls.join(" ")
             );
