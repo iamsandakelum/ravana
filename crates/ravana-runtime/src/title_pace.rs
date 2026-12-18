@@ -43,7 +43,7 @@ static HOLDING: AtomicBool = AtomicBool::new(false);
 
 /// The start and the length, in seconds, `text` asks a hold for, as
 /// `seconds,length`; none for anything else or for no length.
-fn hold_of(text: &str) -> Option<(f64, f64)> {
+pub(crate) fn hold_of(text: &str) -> Option<(f64, f64)> {
     let (from, length) = text.split_once(',')?;
     let from = from.trim().parse::<f64>().ok()?;
     let length = length.trim().parse::<f64>().ok()?;
@@ -411,13 +411,13 @@ fn count(frame: u64, asked: f32) {
 }
 
 /// In place of the timelines' clock picker: its step, nothing while
-/// `RAVANA_HOLD` holds every timeline still, else held to a thirtieth of a
-/// second while a card plays.
+/// `RAVANA_HOLD` holds every timeline still or `RAVANA_FREEZE` the whole
+/// world, else held to a thirtieth of a second while a card plays.
 extern "system" fn clock_step(kind: u64, custom: f32, r8: u64, r9: u64) -> f32 {
     let at = ORIGINALS[CLOCK].load(Ordering::Acquire);
     let original = unsafe { std::mem::transmute::<usize, Clock>(at) };
     let asked = original(kind, custom, r8, r9);
-    if held() {
+    if held() || crate::world_freeze::holding() {
         return 0.0;
     }
     let frame = frame_count().unwrap_or(0);

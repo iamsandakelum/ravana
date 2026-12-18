@@ -83,6 +83,7 @@ mod views;
 mod waits;
 mod watchdog;
 mod weather;
+mod world_freeze;
 
 #[cfg(test)]
 mod tests;
@@ -525,6 +526,7 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     frame_watch::install(base, BUILD.get());
     turn_limit::install(base, BUILD.get());
     game_clock::install(base, BUILD.get());
+    world_freeze::install(base, BUILD.get());
     views::install(base, BUILD.get());
     graph::install(base, BUILD.get());
     shape::install(base, BUILD.get());
