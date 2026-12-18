@@ -30,7 +30,8 @@ thread_local! {
     /// The descriptors the walks of this test thread stepped on below
     /// their bound, declared or picked, read or not.
     pub(crate) static STEPS_TESTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The entries this test thread asked [`Fresh::reads`] of.
+    /// The entries the walks of this test thread asked [`Fresh::reads`]
+    /// of, counted a step at a time.
     pub(crate) static ASKED_TESTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -130,7 +131,14 @@ impl Iterator for Reads<'_> {
                 entries,
                 inside,
             } => walk((declared, picked), *entries, *inside),
-            Self::Asked { table, numbers } => numbers.find(|&number| table.reads(number)),
+            Self::Asked { table, numbers } => {
+                #[cfg(test)]
+                let from = numbers.start;
+                let found = numbers.find(|&number| table.reads(number));
+                #[cfg(test)]
+                ASKED_TESTED.set(ASKED_TESTED.get() + u64::from(numbers.start - from));
+                found
+            }
         }
     }
 }
