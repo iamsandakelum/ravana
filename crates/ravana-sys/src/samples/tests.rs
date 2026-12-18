@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::names::{Image, Named, Source};
 use super::profile::{Group, Plan, Profile, Telling, Told, class_of};
-use super::tally::{Ranked, State, Tally, percent, short, told};
+use super::tally::{Counts, Ranked, State, Tally, percent, short, told};
 use super::{DEPTH, Frames, Waits};
 use crate::library;
 
@@ -270,7 +270,9 @@ fn spinning_here(stop: &AtomicBool) -> u64 {
 /// A profile of two threads of the test's own, one spinning in a known
 /// function and one waiting on a channel, names the spinning thread's
 /// function from the test's PDB as the one it stood in, finds the other
-/// waiting, and writes a tally that reads back with the same counts.
+/// waiting, and writes a tally that reads back with the same counts, its
+/// stacks walked from the spinning function through to the thread's
+/// start in the native layer.
 #[test]
 fn a_spinning_thread_is_sampled_and_named() {
     let stop = Arc::new(AtomicBool::new(false));
@@ -278,16 +280,19 @@ fn a_spinning_thread_is_sampled_and_named() {
     let spinning = Arc::clone(&stop);
     let spun_ids = ids.clone();
     let spinner = std::thread::spawn(move || {
-        spun_ids.send(crate::cpu::current_thread_id()).unwrap();
+        spun_ids.send((0, crate::cpu::current_thread_id())).unwrap();
         spinning_here(&spinning)
     });
     let (wake, woken) = mpsc::channel::<()>();
     let waiter = std::thread::spawn(move || {
-        ids.send(crate::cpu::current_thread_id()).unwrap();
+        ids.send((1, crate::cpu::current_thread_id())).unwrap();
         woken.recv().unwrap();
     });
-    let first = gathered.recv().unwrap();
-    let second = gathered.recv().unwrap();
+    let mut threads = [0_u32; 2];
+    for _ in 0..2 {
+        let (class, id): (usize, u32) = gathered.recv().unwrap();
+        threads[class] = id;
+    }
     let own =
         Image::holding((spinning_here as fn(&AtomicBool) -> u64 as *const ()).expose_provenance())
             .unwrap();
@@ -295,7 +300,6 @@ fn a_spinning_thread_is_sampled_and_named() {
     let file = std::env::temp_dir().join(format!("ravana-samples-{}.tsv", std::process::id()));
     let told: Arc<Mutex<(Option<Source>, Option<Telling>)>> = Arc::default();
     let hearing = Arc::clone(&told);
-    let threads = [first, second];
     let plan = Plan {
         classes: vec![String::from("first"), String::from("second")],
         image: own,
@@ -360,13 +364,40 @@ fn a_spinning_thread_is_sampled_and_named() {
         blocked.counts
     );
     let written = telling.written.clone().unwrap().unwrap();
-    let read = Tally::read(&std::fs::read_to_string(&written).unwrap()).unwrap();
-    assert_eq!(read.tally.counts(0), spun.counts);
+    read_back(&written, spun.counts);
+    let _ = std::fs::remove_file(&written);
+}
+
+/// Reads the tally at `written` back and checks it against the spinning
+/// thread's `counts`: the same counts and classes, the spinning function
+/// named from the PDB, and a busy stack of it walked from that function
+/// through to the thread's start in the native layer.
+fn read_back(written: &std::path::Path, counts: Counts) {
+    let read = Tally::read(&std::fs::read_to_string(written).unwrap()).unwrap();
+    assert_eq!(read.tally.counts(0), counts);
     assert_eq!(read.header.classes, ["first", "second"]);
     assert!(
         read.functions
             .iter()
             .any(|named| named.known && named.name.ends_with("spinning_here"))
     );
-    let _ = std::fs::remove_file(&written);
+    let whole = read
+        .tally
+        .stacks()
+        .filter(|&(class, state, _, _)| class == 0 && state == State::Busy)
+        .map(|(_, _, functions, _)| {
+            functions
+                .iter()
+                .map(|&number| &read.functions[usize::try_from(number).unwrap()])
+                .collect::<Vec<&Named>>()
+        })
+        .find(|stack| stack[0].name.ends_with("spinning_here"))
+        .unwrap();
+    assert!(whole.len() >= 4, "{whole:?}");
+    assert!(
+        whole[whole.len() - 1]
+            .module
+            .eq_ignore_ascii_case("ntdll.dll"),
+        "{whole:?}"
+    );
 }
