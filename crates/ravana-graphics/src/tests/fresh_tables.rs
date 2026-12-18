@@ -142,6 +142,8 @@ fn makes_tables_afresh_on_the_card() {
         descriptors: vec![(0, 0), (1, 1)],
         given: Vec::new(),
         given_key: 0,
+        listed: None,
+        listed_key: 0,
     };
     let table = Fresh {
         handle: first_handle as u64,
@@ -228,6 +230,8 @@ fn tables_take_out_only_what_they_read() {
         descriptors: vec![(0, 0)],
         given: Vec::new(),
         given_key: 0,
+        listed: None,
+        listed_key: 0,
     };
     let table = Fresh {
         handle: state.handle(4).unwrap() as u64,
@@ -316,6 +320,8 @@ fn tables_leave_what_they_show_with_their_list() {
         descriptors: vec![(0, 0)],
         given: Vec::new(),
         given_key: 0,
+        listed: None,
+        listed_key: 0,
     };
     let table = Fresh {
         handle: handle as u64,
@@ -406,6 +412,8 @@ fn bind_three(
         descriptors: vec![(0, 0), (1, 1), (2, 1)],
         given: Vec::new(),
         given_key: 0,
+        listed: None,
+        listed_key: 0,
     };
     let table = Fresh {
         handle: state.handle(2).unwrap() as u64,

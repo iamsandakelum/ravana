@@ -135,8 +135,8 @@ pub(super) struct DataJoin {
 /// The entries of a program's tables, by root slot and number, read
 /// through their lists: those read as root constant views, in the order
 /// first read, which gives each its register; those read through their
-/// list's word as a view; and those the attempt reads only as views, as an
-/// attempt before found both.
+/// list's word as a view; those the attempt reads only as views, as an
+/// attempt before found both; and those whose list word its code reads.
 #[derive(Debug, Default)]
 pub(super) struct ListedReads {
     /// Those read as root constant views, by first read.
@@ -145,6 +145,9 @@ pub(super) struct ListedReads {
     pub(super) viewed: BTreeSet<(u8, u32)>,
     /// Those read only as views.
     pub(super) excluded: BTreeSet<(u8, u32)>,
+    /// Those whose list word its code reads, as [`Attempt::list_word`]
+    /// reads them.
+    pub(super) words: BTreeSet<(u8, u32)>,
 }
 
 /// One attempt's state.
@@ -633,6 +636,7 @@ impl<'a> Attempt<'a> {
             samplers: self.sampler_slots.iter().map(|&(words, _)| words).collect(),
             structures,
             listed: self.listed.given,
+            list_reads: self.listed.words.into_iter().collect(),
             finished: self.out.finish(self.switches.optimisation.passes()),
             mesh,
         };

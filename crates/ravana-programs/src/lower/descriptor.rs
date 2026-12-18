@@ -1072,8 +1072,10 @@ impl<'a> Attempt<'a> {
     /// table of root parameter slot `slot`, in the current block: the word
     /// of the lists the host binds at root SRV [`LISTS_SLOT`] at the
     /// table's place, as its [`HostWord::TableList`] word gives it in steps
-    /// of 32, plus the descriptor's.
+    /// of 32, plus the descriptor's. The entry is noted among those whose
+    /// list word the code reads, so the host makes that word.
     pub(super) fn list_word(&mut self, (slot, byte): (u8, u32)) -> dxil::Value {
+        self.listed.words.insert((slot, byte >> VIEW_SHIFT));
         let start = self.host_word(HostWord::TableList, u32::from(slot), 0);
         let skip = self.int(byte);
         let byte = self.binary(Binary::Add, start, skip);

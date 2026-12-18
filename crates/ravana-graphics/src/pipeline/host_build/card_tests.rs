@@ -137,6 +137,7 @@ fn program(kind: Kind, container: Vec<u8>, samplers: usize) -> HostProgram {
         structures: Vec::new(),
         lift: None,
         listed: Vec::new(),
+        list_reads: Some(Vec::new()),
         effects: None,
     }
 }

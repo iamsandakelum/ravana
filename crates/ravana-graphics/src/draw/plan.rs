@@ -47,6 +47,17 @@ pub struct SlotPlan {
     /// as they are named, since every bind of a table read through its
     /// list asks for it: 0 for none.
     pub given_key: u64,
+    /// The descriptors, by number, sorted, whose words a bind's list of the
+    /// table makes with `RAVANA_LIST_WORDS_READ`: those its program
+    /// declares and those its code reads through the list, as the
+    /// translation names them ([`TablePlan::lists_read`]); none where the
+    /// code's reads are not known, as a replacement's, so its list holds
+    /// every word.
+    pub listed: Option<Vec<u32>>,
+    /// A key of `listed`, worked out once as they are named, which the
+    /// lists making only those words fold into their key, so they are told
+    /// apart from lists making others: 0 for none.
+    pub listed_key: u64,
 }
 
 impl SlotPlan {
@@ -87,7 +98,21 @@ impl SlotPlan {
     pub fn by_address(&self, number: u32) -> bool {
         self.given.binary_search(&number).is_ok()
     }
+
+    /// The key `listed_key` holds, worked out from `listed`.
+    fn key_of_listed(&self) -> u64 {
+        self.listed.as_ref().map_or(0, |listed| {
+            listed.iter().fold(LISTED_SEED, |key, &number| {
+                (key ^ (u64::from(number) + 1)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            })
+        })
+    }
 }
+
+/// What the key of the descriptors whose list words a table's binds make
+/// starts from, so a plan listing none keys its lists apart from one
+/// whose lists hold every word.
+const LISTED_SEED: u64 = 0x2545_F491_4F6C_DD1D;
 
 /// What a program reads of its descriptor tables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -118,6 +143,35 @@ impl TablePlan {
         self
     }
 
+    /// The plan with each slot's descriptors whose list words a bind
+    /// makes: those it declares and those of `reads`, the entries whose
+    /// list word its code reads by root slot and number, as the
+    /// translation names them; where `reads` is none, as for a
+    /// replacement's code, none, so every word is made.
+    #[must_use]
+    pub fn lists_read(mut self, reads: Option<&[(u8, u32)]>) -> Self {
+        for slot in &mut self.slots {
+            slot.listed = reads.map(|reads| {
+                let mut listed: Vec<u32> = slot
+                    .descriptors
+                    .iter()
+                    .map(|&(number, _)| number)
+                    .chain(
+                        reads
+                            .iter()
+                            .filter(|&&(root, _)| root == slot.slot)
+                            .map(|&(_, number)| number),
+                    )
+                    .collect();
+                listed.sort_unstable();
+                listed.dedup();
+                listed
+            });
+            slot.listed_key = slot.key_of_listed();
+        }
+        self
+    }
+
     /// The plan of a program reading `resources` and picking `views`.
     pub fn of(resources: &[Binding], views: &[View]) -> Self {
         let mut plan = Self::default();
@@ -144,6 +198,8 @@ impl TablePlan {
                         descriptors: Vec::new(),
                         given: Vec::new(),
                         given_key: 0,
+                        listed: None,
+                        listed_key: 0,
                     });
                     plan.slots.len() - 1
                 });

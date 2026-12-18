@@ -60,6 +60,7 @@ fn translation() -> HostProgram {
         structures: Vec::new(),
         lift: None,
         listed: Vec::new(),
+        list_reads: Some(vec![(1, 0), (1, 3)]),
         effects: None,
     }
 }
@@ -234,7 +235,8 @@ const fn bound(resource: BoundResource) -> Bound {
 
 /// A replacement's code takes the translation's place, and nothing else
 /// of what the host binds for it changes; the forms of the translation's
-/// code are no longer said of it.
+/// code and the list words it reads are no longer said of it, so its
+/// lists hold every word.
 #[test]
 fn replacements_take_the_code_alone() {
     let program = translation();
@@ -249,9 +251,11 @@ fn replacements_take_the_code_alone() {
     let replaced = swapped(program.clone(), &replacement);
     assert_eq!(replaced.finished.container, bytes);
     assert_eq!(replaced.finished.inexact, [] as [&str; 0]);
+    assert_eq!(replaced.list_reads, None);
     let mut expected = program;
     expected.finished.container = bytes;
     expected.finished.inexact.clear();
+    expected.list_reads = None;
     assert_eq!(replaced, expected);
     let wider = container(Kind::Compute, &[resource(7, 1, (6, 6), 11)], &[]);
     let (_, wider) = read("0123456789abcdef.compute.dxil", wider, String::new()).unwrap();

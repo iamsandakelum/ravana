@@ -287,6 +287,11 @@ pub struct LowerOutput {
     /// ([`HostFacts::lists_by_address`]), the `k`-th at register
     /// [`crate::emit::binding::TABLE_CBVS`] plus `k`.
     pub listed: Vec<(u8, u32)>,
+    /// The entries of its tables, by root slot and number, sorted, whose
+    /// word in their table's list ([`HostFacts::table_lists`]) its code
+    /// reads, each a load naming its place outright; a word the finished
+    /// program no longer reads may stay among them.
+    pub list_reads: Vec<(u8, u32)>,
     /// What it made of a mesh program's counts and outputs.
     pub mesh: MeshMade,
 }

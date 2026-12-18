@@ -694,6 +694,7 @@ mod tests {
             structures: Vec::new(),
             lift: None,
             listed: Vec::new(),
+            list_reads: Some(Vec::new()),
             effects: None,
         }
     }

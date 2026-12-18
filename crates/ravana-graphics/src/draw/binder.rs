@@ -300,8 +300,9 @@ pub trait Heaps: Copies {
     /// slots are free.
     fn fresh(&mut self, table: &Fresh<'_>) -> Option<u32>;
     /// The list of `table`, read through lists, its entries readied: for
-    /// each of its descriptors the heap slot showing its view; none when the
-    /// list cannot be had.
+    /// each of its descriptors the heap slot showing its view, with
+    /// `RAVANA_LIST_WORDS_READ` the null slot for one no reader reads
+    /// ([`super::listing`]); none when the list cannot be had.
     fn list(&mut self, _table: &Fresh<'_>) -> Option<Arc<[u32]>> {
         None
     }

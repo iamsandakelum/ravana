@@ -104,7 +104,11 @@ fn table_at<'a>(
 /// Writes into each of `slots` of `state` a typed view of 64 elements of
 /// the buffer `object`, from an element the slot picks, so the records of
 /// slots 32 apart alone are alike.
-fn write_typed(state: &DescriptorHeap, object: *mut c_void, slots: impl Iterator<Item = u32>) {
+pub(super) fn write_typed(
+    state: &DescriptorHeap,
+    object: *mut c_void,
+    slots: impl Iterator<Item = u32>,
+) {
     for slot in slots {
         let mut typed: [u32; 10] = [41, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0];
         typed[4] = (slot % 32) * 64;
@@ -236,7 +240,7 @@ fn binds(
 /// over the records of slots `first + 3`, `first + 7` and `first + 10`
 /// those of the slots 16 on, other views, the copies left to the rounds,
 /// so the card views there show older records.
-fn mirrored_with_older(state: &DescriptorHeap, object: *mut c_void, first: u32) {
+pub(super) fn mirrored_with_older(state: &DescriptorHeap, object: *mut c_void, first: u32) {
     write_typed(state, object, first..first + 32);
     crate::descriptor::copy::TESTED.set(true);
     for at in [3, 7, 10] {
@@ -348,7 +352,7 @@ const MADE_PLACES: u32 = 32;
 const BENCH_ROUNDS: usize = 16;
 
 /// The median of `times`, sorted on the way.
-fn median(times: &mut [f64]) -> f64 {
+pub(super) fn median(times: &mut [f64]) -> f64 {
     times.sort_by(f64::total_cmp);
     times.get(times.len() / 2).copied().unwrap_or(0.0)
 }
