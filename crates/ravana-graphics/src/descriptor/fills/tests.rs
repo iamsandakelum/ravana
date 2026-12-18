@@ -3,7 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
-use super::{COUNTS, Counted, MINE, cut, filled, noted, take_described};
+use super::{COUNTS, Counted, HELD_TESTED, MINE, cut, filled, noted, take_described};
 
 /// The count of `what` now.
 fn counted(what: Counted) -> u64 {
@@ -63,4 +63,47 @@ fn the_round_takes_every_threads_tables() {
     let taken = take_described();
     assert!(taken.contains(&(0x7_0000, 4)) && taken.contains(&(0x8_0000, 2)));
     assert!(!take_described().contains(&(0x7_0000, 4)));
+}
+
+/// A bench, with `--ignored --nocapture` in release: eight threads each
+/// filling and binding 500,000 tables at once, a fill and a bind taking its
+/// note, the counts held on each thread as the game holds them and added
+/// at once in turn, five rounds each; the nanoseconds a fill and its bind
+/// took at the median thread of the median round of each way.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release"]
+#[expect(clippy::print_stdout, reason = "a bench tells its times")]
+fn fill_counts_bench() {
+    crate::output::tally::GAME_BATCHES.store(true, Ordering::Relaxed);
+    let mut taken = [Vec::new(), Vec::new()];
+    for round in 0..10 {
+        let held = round % 2 == 1;
+        let mut each: Vec<f64> = (0..8_u64)
+            .map(|thread| {
+                std::thread::spawn(move || {
+                    HELD_TESTED.set(Some(held));
+                    let began = std::time::Instant::now();
+                    for table in 0..500_000_u64 {
+                        let at = (thread << 32 | table) * 64;
+                        filled(at, 0xA0);
+                        std::hint::black_box(noted(at));
+                    }
+                    began.elapsed().as_secs_f64() * 1e9 / 500_000.0
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        each.sort_by(f64::total_cmp);
+        taken[usize::from(held)].push(each[each.len() / 2]);
+    }
+    crate::output::tally::GAME_BATCHES.store(false, Ordering::Relaxed);
+    for times in &mut taken {
+        times.sort_by(f64::total_cmp);
+    }
+    println!(
+        "a table's fill and bind on eight threads at once: {:.1} ns counted at once, {:.1} ns held",
+        taken[0][2], taken[1][2]
+    );
 }

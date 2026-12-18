@@ -12,7 +12,8 @@
 //! the round reads the table's records with the rest of their pages and
 //! takes them as seen, so no later round finds them new. A line a frame
 //! counts the fills, the binds that took a note and those that found none,
-//! and the tables and slots left to the draws.
+//! and the tables and slots left to the draws, each thread holding its
+//! counts and adding them in batches (`RAVANA_FILL_COUNTS_HELD`).
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -27,6 +28,11 @@ static TABLE_FILLS: Flag = Flag::new("RAVANA_TABLE_FILLS", Rule::OnUnlessZero);
 /// Whether rounds leave the slots of tables the fills told to the draws:
 /// `RAVANA_TABLE_FILLS_ROUNDS`, on unless 0, with the fills heard.
 static ROUNDS: Flag = Flag::new("RAVANA_TABLE_FILLS_ROUNDS", Rule::OnUnlessZero);
+
+/// Whether the fills and binds are counted on each thread and added to the
+/// line's totals in batches, the line's speaker asked for with a look
+/// first: `RAVANA_FILL_COUNTS_HELD`, on unless 0.
+static COUNTS_HELD: Flag = Flag::new("RAVANA_FILL_COUNTS_HELD", Rule::OnUnlessZero);
 
 /// The offset in a layout of its slot count, two bytes, as the runtime
 /// gives it from the hook table.
@@ -43,6 +49,9 @@ thread_local! {
     /// The thread's last fill no bind has taken: the table's address and
     /// its layout's; (0, 0) for none.
     static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+
+    /// This thread's counts not yet added to [`COUNTS`].
+    static HELD: crate::output::tally::Held<COUNTED> = const { crate::output::tally::Held::new() };
 
     /// The tables this thread's binds told since the last round.
     static MINE: Told = {
@@ -81,12 +90,40 @@ static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 
-/// Counts `amount` of `what`.
+/// Counts `amount` of `what`: with `RAVANA_FILL_COUNTS_HELD` on this
+/// thread, added to the totals at every [`crate::output::tally::batch`]th
+/// count of its own, the line's speaker asked for once a look finds none,
+/// where every count wrote the shared totals and the speaker's mark, lines
+/// of memory every thread filling and binding tables meets on.
 fn tally(what: Counted, amount: u64) {
-    if !SPEAKING.swap(true, Ordering::Relaxed) {
+    if !counts_held() {
+        if !SPEAKING.swap(true, Ordering::Relaxed) {
+            crate::output::meter::add_speaker(speak);
+        }
+        COUNTS[what as usize].fetch_add(amount, Ordering::Relaxed);
+        return;
+    }
+    if !SPEAKING.load(Ordering::Relaxed) && !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
-    COUNTS[what as usize].fetch_add(amount, Ordering::Relaxed);
+    crate::output::tally::add_many(&HELD, &COUNTS, what as usize, amount);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`counts_held`] says on this test thread; as the switch says
+    /// where none.
+    pub(crate) static HELD_TESTED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether the fills and binds are counted on each thread,
+/// `RAVANA_FILL_COUNTS_HELD`; in tests the test thread's word first.
+fn counts_held() -> bool {
+    #[cfg(test)]
+    if let Some(tested) = HELD_TESTED.get() {
+        return tested;
+    }
+    COUNTS_HELD.on()
 }
 
 /// Whether the game's table fills are heard: `RAVANA_TABLE_FILLS`.
