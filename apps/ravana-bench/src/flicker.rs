@@ -1,4 +1,4 @@
-//! `ravana-bench flicker <folder>... [--area x,y,width,height]`: how much
+//! `ravana-bench flicker <folder>... [--area x,y,width,height] [--map]`: how much
 //! the pictures of a burst of frames kept in a row change from one to the
 //! next along their high-contrast edges, where flashing shows, against how
 //! much they change elsewhere, so runs of one scene with different
@@ -15,7 +15,10 @@
 //! share of changes past [`FLASH`] levels, and the mean spread (standard
 //! deviation) of each pixel over the burst; and the shift of the last
 //! picture against the first that matches its edges best, which is 0,0
-//! when the camera held still.
+//! when the camera held still. With `--map`, each folder also gets
+//! `flicker-map.png`: its first picture dimmed to grey, red where a pixel
+//! spreads over the burst, [`MAP_GAIN`] levels of red a level of spread,
+//! so where the burst flashes shows.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -35,6 +38,10 @@ pub(crate) const FLAT: f32 = 8.0;
 
 /// The change from one frame to the next that counts as a flash.
 pub(crate) const FLASH: f32 = 24.0;
+
+/// The levels of red a level of a pixel's spread over the burst makes on
+/// the map `--map` writes.
+pub(crate) const MAP_GAIN: f32 = 12.0;
 
 /// The farthest shift, each way, tried between the first picture and the
 /// last.
@@ -265,6 +272,52 @@ pub(crate) fn measure(planes: &[Vec<f32>], width: usize) -> Burst {
     }
 }
 
+/// The spread (standard deviation) of each pixel of `planes` over the
+/// burst, in levels.
+pub(crate) fn spreads(planes: &[Vec<f32>]) -> Vec<f32> {
+    let Some(first) = planes.first() else {
+        return Vec::new();
+    };
+    let count = real(u64::try_from(planes.len()).unwrap_or(u64::MAX).max(1));
+    (0..first.len())
+        .map(|at| {
+            let mean = planes.iter().map(|plane| f64::from(plane[at])).sum::<f64>() / count;
+            let variance = planes
+                .iter()
+                .map(|plane| (f64::from(plane[at]) - mean).powi(2))
+                .sum::<f64>()
+                / count;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a spread of levels from 0 to 255 fits an f32"
+            )]
+            let spread = variance.sqrt() as f32;
+            spread
+        })
+        .collect()
+}
+
+/// `first` dimmed to a third of its grey, with red as strong as each
+/// pixel's spread in `spreads`, [`MAP_GAIN`] levels a level of spread.
+pub(crate) fn map(first: &Picture, spreads: &[f32]) -> Picture {
+    let mut out = Picture::filled(first.width, first.height, [0, 0, 0]);
+    for y in 0..first.height {
+        for x in 0..first.width {
+            let [r, g, b] = first.at(x, y);
+            let grey = u8::try_from((u16::from(r) + u16::from(g) + u16::from(b)) / 9).unwrap_or(0);
+            let heat = spreads.get(y * first.width + x).copied().unwrap_or(0.0) * MAP_GAIN;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "the heat is clamped to the levels of a byte first"
+            )]
+            let red = heat.clamp(f32::from(grey), 255.0) as u8;
+            out.set(x, y, [red, grey, grey]);
+        }
+    }
+    out
+}
+
 /// The burst's pictures in `folder`: the files `frame-<process>-<number>.png`
 /// without `-screen`, by their numbers.
 ///
@@ -331,18 +384,23 @@ fn line(folder: &Path, burst: &Burst) -> String {
 }
 
 /// Runs `ravana-bench flicker` with `args`: folders, then `--area` and
-/// its rectangle where asked; one line for each folder.
+/// its rectangle where asked; one line for each folder, and with `--map`
+/// the folder's `flicker-map.png`.
 ///
 /// # Errors
 ///
 /// Returns an error when the arguments do not read, a folder holds no
-/// burst, a picture cannot be read, or the pictures differ in size.
+/// burst, a picture cannot be read or the map written, or the pictures
+/// differ in size.
 pub(crate) fn run(args: &[String]) -> Result<()> {
     let mut folders = Vec::new();
     let mut area = None;
+    let mut mapped = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
-        if arg == "--area" {
+        if arg == "--map" {
+            mapped = true;
+        } else if arg == "--area" {
             let text = rest.next().context("--area needs x,y,width,height")?;
             area = Some(Area::parse(text)?);
         } else {
@@ -350,11 +408,12 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         }
     }
     if folders.is_empty() {
-        bail!("usage: ravana-bench flicker <folder>... [--area x,y,width,height]");
+        bail!("usage: ravana-bench flicker <folder>... [--area x,y,width,height] [--map]");
     }
     for folder in folders {
         let mut planes = Vec::new();
         let mut width = 0;
+        let mut first = None;
         for path in burst_files(&folder)? {
             let picture = Picture::read(&path)?;
             let picture = match area {
@@ -370,15 +429,22 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             }
             width = picture.width;
             planes.push(picture.luma());
+            if mapped && first.is_none() {
+                first = Some(picture);
+            }
         }
         println!("{}", line(&folder, &measure(&planes, width)));
+        if let Some(first) = first {
+            map(&first, &spreads(&planes)).write(&folder.join("flicker-map.png"))?;
+        }
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BRIGHT, EDGE, FLASH, Kind, kind, measure};
+    use super::{BRIGHT, EDGE, FLASH, Kind, MAP_GAIN, kind, map, measure, spreads};
+    use crate::picture::Picture;
 
     /// A burst of `frames` pictures 16 pixels square, dark on the left and
     /// bright from column 8, whose column 8 alternates between `bright`
@@ -429,6 +495,19 @@ mod tests {
         assert!(flashing.bright.spread > 4.0, "{flashing:?}");
         assert!(flashing.flat.mean.abs() < 1.0e-9, "{flashing:?}");
         assert!(flashing.edges.mean > 0.0 && flashing.edges.mean <= flashing.bright.mean);
+    }
+
+    /// The map is red where a pixel flashes over the burst and grey where
+    /// it holds still.
+    #[test]
+    fn the_map_shows_where_a_burst_flashes() {
+        let burst = edge_burst(8, 240.0, 100.0);
+        let spread = spreads(&burst);
+        assert!(spread[8] * MAP_GAIN > 255.0 && spread[0].abs() < 1.0e-6);
+        let first = Picture::filled(16, 16, [90, 90, 90]);
+        let made = map(&first, &spread);
+        assert_eq!(made.at(8, 4), [255, 30, 30]);
+        assert_eq!(made.at(2, 4), [30, 30, 30]);
     }
 
     /// A picture moved two pixels to the right between the first and the
