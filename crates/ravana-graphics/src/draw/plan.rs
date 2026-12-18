@@ -43,6 +43,10 @@ pub struct SlotPlan {
     /// reads as root constant views bound at their address, as the
     /// translation names them ([`SlotPlan::by_address`]).
     pub given: Vec<u32>,
+    /// The key of `given` ([`SlotPlan::by_address_key`]), worked out once
+    /// as they are named, since every bind of a table read through its
+    /// list asks for it: 0 for none.
+    pub given_key: u64,
 }
 
 impl SlotPlan {
@@ -59,8 +63,15 @@ impl SlotPlan {
     /// ([`SlotPlan::by_address`]) and of whether each is read as constants,
     /// as its list gives each the null slot rather than a view, so the
     /// lists made for it are told apart from those of a program reading
-    /// them through views or reading others so: 0 for none.
-    pub fn by_address_key(&self) -> u64 {
+    /// them through views or reading others so: 0 for none. Worked out as
+    /// the descriptors are named ([`TablePlan::given`]).
+    pub const fn by_address_key(&self) -> u64 {
+        self.given_key
+    }
+
+    /// The key [`SlotPlan::by_address_key`] gives, worked out from `given`
+    /// and the entries.
+    fn key_of_given(&self) -> u64 {
         self.given.iter().fold(0, |key, &number| {
             let constants = self
                 .entry(number)
@@ -102,6 +113,7 @@ impl TablePlan {
                 .collect();
             slot.given.sort_unstable();
             slot.given.dedup();
+            slot.given_key = slot.key_of_given();
         }
         self
     }
@@ -131,6 +143,7 @@ impl TablePlan {
                             .collect(),
                         descriptors: Vec::new(),
                         given: Vec::new(),
+                        given_key: 0,
                     });
                     plan.slots.len() - 1
                 });
@@ -224,7 +237,9 @@ mod tests {
 
     /// A plan giving no descriptor by address keys its lists 0, as before;
     /// one giving descriptors by address names them, and plans giving
-    /// others, or the same ones read as other kinds, key theirs apart.
+    /// others, or the same ones read as other kinds, key theirs apart; each
+    /// key, worked out once as the descriptors are named, is the one their
+    /// entries give.
     #[test]
     fn keys_lists_by_what_they_give() {
         let mixed = [
@@ -244,5 +259,7 @@ mod tests {
         assert_eq!(both.slots[0].given, [0, 1]);
         assert!(both.slots[0].by_address(1) && !first.slots[0].by_address(1));
         assert!(keys[1] != keys[2] && keys[1] != keys[3] && keys[2] != 0);
+        let worked = [&none, &both, &first, &read_alike].map(|plan| plan.slots[0].key_of_given());
+        assert_eq!(keys, worked);
     }
 }

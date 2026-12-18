@@ -47,7 +47,7 @@ use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::write::{constant, placed_resource, shader_resource};
 use crate::draw::binder::{Fresh, Heaps};
 use crate::draw::lists::{HADS, Had};
-use crate::draw::plan::{Entry, SlotPlan};
+use crate::draw::plan::{Entry, SlotPlan, TablePlan};
 use crate::draw::run::CardHeaps;
 use crate::draw::tables::{FreshKey, records_hash_at};
 use crate::host::Host;
@@ -154,6 +154,7 @@ fn plan_of(kinds: &[ResourceKind]) -> SlotPlan {
         views: Vec::new(),
         descriptors: numbers.zip(0..).collect(),
         given: Vec::new(),
+        given_key: 0,
     }
 }
 
@@ -376,10 +377,13 @@ fn constant_buffers_read_as_root_views_are_left_out_of_lists() {
         ResourceKind::Srv,
         ResourceKind::Cbv,
     ];
-    let rooted = SlotPlan {
-        given: vec![1, 2, 4],
-        ..plan_of(&kinds)
-    };
+    let rooted = TablePlan {
+        slots: vec![plan_of(&kinds)],
+        order: Vec::new(),
+    }
+    .given(&[(1, 1), (1, 2), (1, 4)])
+    .slots
+    .swap_remove(0);
     let through_views = plan_of(&kinds);
     let table = Fresh {
         handle: state.handle(past).unwrap() as u64,
@@ -1177,6 +1181,7 @@ fn plan_reading(read: &[u32]) -> SlotPlan {
         views: Vec::new(),
         descriptors: read.iter().copied().zip(0..).collect(),
         given: Vec::new(),
+        given_key: 0,
     }
 }
 
