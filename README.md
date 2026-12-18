@@ -69,7 +69,7 @@ On Linux, the same `ravana.exe` runs through Wine or Proton, with Direct3D 12 on
 You need your own legally obtained copy of the game. Ravana contains no game files and never will. It works offline and never writes to the game folder.
 
 > [!IMPORTANT]
-> Ravana is in early development. The story plays, but not smoothly everywhere yet: on the reference laptop (RTX 5070 Laptop GPU), light scenes run at 35 to 40 fps and the busiest fall to about 21. The current goal is a steady 30 fps without frame generation.
+> Ravana is in early development. The story plays, but not smoothly everywhere yet: on the reference laptop (RTX 5070 Laptop GPU), light scenes run at about 36 fps, the city at a median of about 26, and the busiest scenes fall to about 19. The current goal is a steady 30 fps without frame generation.
 
 ## Contents
 
@@ -938,11 +938,13 @@ Ravana is not affiliated with any of their makers. You are responsible for using
 
 | Reference laptop | Today | Goal |
 |---|---|---|
-| Frame rate in the story | 35 to 40 fps in light scenes, a median of about 30, about 21 in the busiest | A steady 30 fps without frame generation |
-| RAM used by the game | About 14 GB, up to 20 GB | 12 GB |
+| Frame rate in the story | About 36 fps in light scenes, a median of about 26 in the city, about 19 in the busiest | A steady 30 fps without frame generation |
+| RAM used by the game | About 11 GB, up to 16 GB | 12 GB |
 | Pipeline stalls | Every pipeline is built before play | None |
 
-Today's figures are from the first 94 minutes of a session with 0.4.0-beta5: Series S profile, DLSS Performance, ray tracing on the hardware, frame rate unlimited. Time in menus is left out. The game ran at 30 fps or more for 53% of the rest. In the busiest scenes, Ravana's own work on the threads that apply the game's command lists holds the frame back, not the GPU.
+Today's figures are from 97 minutes of play in a two-hour session with 0.9.0-beta1, mostly in the city: Series S profile, DLSS Performance, ray tracing on the hardware, frame rate capped at 60. Menus and loading screens are left out. The game ran at 30 fps or more for 29% of that time, and the session's 1% low was 12.4 fps. These scenes are busier than those of the earlier figures: a median of 5,500 draws a frame, 8,800 in the busiest tenth.
+
+In the busiest scenes the GPU waits on the CPU, not the other way round: on Ravana's threads that apply the game's command lists, and on the game's own threads, which spend part of their time in Ravana's code.
 
 On NVIDIA GPUs, NVIDIA Reflex is on by default, in low latency mode with boost. Boost keeps the GPU's clocks up while the CPU holds the frame back, so the GPU's share of each frame stays short. The game's 30 fps pacing is unchanged. With DLSS Frame Generation, Reflex runs through Streamline. The full panel (<kbd>F2</kbd>) shows the Reflex mode. `set RAVANA_REFLEX=0` turns it off; see [the switches](FLAGS.md#frames-and-pacing).
 
