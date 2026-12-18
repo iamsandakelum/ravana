@@ -23,12 +23,16 @@
 //! for it is worked out again under the lock before it is cut. An
 //! announcement cuts its pieces and queues their copies under the lock, in
 //! the order cut, then takes the bytes into them with the lock let go and
-//! marks them taken under it again, so the title's threads announcing
-//! together wait for none of one another's bytes; a submission sends every
-//! copy cut before it began, waiting for the bytes of those still being
-//! taken, so copies go up in the order cut and none before its bytes. A
-//! copy cut later takes bytes no older than its own announcement, which
-//! comes after every write it announces, so the card ends with the newest.
+//! marks them taken, so the title's threads announcing together wait for
+//! none of one another's bytes; a submission sends every copy cut before
+//! it began, waiting for the bytes of those still being taken, so copies
+//! go up in the order cut and none before its bytes. A copy cut later
+//! takes bytes no older than its own announcement, which comes after every
+//! write it announces, so the card ends with the newest. The marks go on a
+//! ring of bits with no lock (`marks`, `RAVANA_FEED_MARKS`), where they
+//! went under the lock again, the title's threads meeting on it twice an
+//! announcement; and an announcement keeps its pieces and its copies in
+//! place (`few`), allocating nothing.
 //!
 //! Small writes, of 4 KiB or less, are merged before upload (the `merge`
 //! module). Their bytes go into cached memory at the announcement. A send
@@ -76,11 +80,43 @@ use super::copy_queue::{self, Lane, Up};
 use super::factory::{self, Kind};
 use crate::host::Host;
 
+mod few;
+mod marks;
 mod merge;
 mod seen;
 
+use few::Few;
+use marks::Marks;
+
 /// Whether the heap may be fed: `RAVANA_HEAP_FEED`, on unless 0.
 static HEAP_FEED: Flag = Flag::new("RAVANA_HEAP_FEED", Rule::OnUnlessZero);
+
+/// Whether announcements mark their copies taken on the ring with no lock:
+/// `RAVANA_FEED_MARKS`, on unless 0.
+static MARKS_ON: Flag = Flag::new("RAVANA_FEED_MARKS", Rule::OnUnlessZero);
+
+/// A test's word on the marks, for the threads it announces on: 0 as
+/// `RAVANA_FEED_MARKS` says, 1 off, 2 on.
+#[cfg(test)]
+pub(crate) static MARKS_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether announcements mark their copies on the ring,
+/// `RAVANA_FEED_MARKS`, a test's word first.
+fn marks_on() -> bool {
+    #[cfg(test)]
+    match MARKS_FORCED.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    MARKS_ON.on()
+}
+
+/// The ring the feed's copies are marked on.
+static MARKS: Marks = Marks::new();
+
+/// The pieces of an announcement kept in place.
+const FEW_PIECES: usize = 8;
 
 /// Whether small writes are merged before upload: `RAVANA_FEED_MERGE`, on
 /// unless 0.
@@ -292,9 +328,12 @@ struct Queued {
     length: u64,
     /// Its number, in the order pieces are cut.
     number: u64,
-    /// Whether its bytes are in its piece: an announcement takes them with
-    /// the lock let go once the piece is cut.
+    /// Whether its bytes are in its piece, marked under the lock: an
+    /// announcement takes them with the lock let go once the piece is cut.
     taken: bool,
+    /// Whether it was cut onto the ring of marks, where its announcement
+    /// marks it with no lock.
+    ringed: bool,
 }
 
 /// A small write taken out of the queue, with the index of its chunk.
@@ -384,8 +423,9 @@ impl Scratch {
 
 /// A copy an announcement cut and queued, whose bytes it takes with the
 /// feed's lock let go: its number, the title address its bytes come from,
-/// where they go in upload memory and how many.
-#[derive(Debug, Clone, Copy)]
+/// where they go in upload memory, how many, and whether it is marked on
+/// the ring.
+#[derive(Debug, Clone, Copy, Default)]
 struct Cut {
     /// The copy's number.
     number: u64,
@@ -395,6 +435,8 @@ struct Cut {
     into: usize,
     /// How many bytes.
     length: usize,
+    /// Whether it was cut onto the ring of marks.
+    ringed: bool,
 }
 
 /// The card buffer's title range.
@@ -435,6 +477,8 @@ struct Feed {
     backlog: (u32, u64),
     /// Whether the sender was rung for the copies queued.
     rung: bool,
+    /// The ring its copies are marked on with no lock.
+    marks: &'static Marks,
 }
 
 /// The feed.
@@ -451,6 +495,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     smalls: 0,
     backlog: (0, 0),
     rung: false,
+    marks: &MARKS,
 });
 
 /// Told, while a send waits, when an announcement has taken its copies'
@@ -696,9 +741,13 @@ pub fn used() -> Option<[u64; 5]> {
 impl Feed {
     /// The copy of title bytes `[from, to)` of the heap, whose card buffer
     /// starts at title address `start`, queued with the next number, its
-    /// bytes not taken yet. A small write gets cached memory. Other writes
-    /// get upload memory, taking `made` first if the caller made some with
-    /// the lock released.
+    /// bytes not taken yet, cut onto the ring of marks with its bit
+    /// cleared where the marks are on and the ring has room. A small write
+    /// gets cached memory. Other writes get upload memory, taking `made`
+    /// first if the caller made some with the lock released. The feed is
+    /// marked queued where it is not yet: a send clears the mark before it
+    /// takes the lock, so a cut after its take finds the mark cleared, and
+    /// the line of memory holding it stays shared between cuts.
     ///
     /// # Errors
     ///
@@ -721,11 +770,16 @@ impl Feed {
         };
         let number = self.next;
         self.next += 1;
+        let ringed = marks_on() && Marks::room(number, self.front);
+        if ringed {
+            self.marks.cleared(number);
+        }
         let cut = Cut {
             number,
             from,
             into,
             length: to - from,
+            ringed,
         };
         self.queued.push(Queued {
             source,
@@ -733,10 +787,13 @@ impl Feed {
             length,
             number,
             taken: false,
+            ringed,
         });
         self.backlog.0 = self.backlog.0.saturating_add(1);
         self.backlog.1 = self.backlog.1.saturating_add(length);
-        QUEUED.store(true, Ordering::Release);
+        if !QUEUED.load(Ordering::Acquire) {
+            QUEUED.store(true, Ordering::Release);
+        }
         Ok(cut)
     }
 
@@ -818,12 +875,13 @@ impl Feed {
         self.next
     }
 
-    /// Whether every copy numbered below `until` has its bytes.
+    /// Whether every copy numbered below `until` has its bytes: marked
+    /// under the lock, or on the ring where it was cut onto it.
     fn taken_before(&self, until: u64) -> bool {
         self.queued
             .iter()
             .take_while(|queued| queued.number < until)
-            .all(|queued| queued.taken)
+            .all(|queued| queued.taken || (queued.ringed && self.marks.is_set(queued.number)))
     }
 
     /// The copies numbered below `until`, each with its bytes, taken out of
@@ -860,9 +918,27 @@ fn take(cut: Cut) {
     }
 }
 
-/// `[from, to)` without the ranges in `skip`, sorted and apart, in order.
-fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// The copies `cuts` an announcement cut have their bytes: on the ring
+/// with no lock where every one was cut onto it, a send counted in woken
+/// once the lock was taken and let go; else all under the lock, as before.
+fn marked(cuts: &[Cut]) {
+    if !cuts.iter().all(|cut| cut.ringed) {
+        feed().mark(cuts);
+        return;
+    }
+    for cut in cuts {
+        MARKS.set(cut.number);
+    }
+    if MARKS.watched() {
+        drop(feed());
+        TAKEN.notify_all();
+    }
+}
+
+/// `[from, to)` without the ranges in `skip`, sorted and apart, in order,
+/// kept in place while they are few.
+fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Few<(usize, usize), FEW_PIECES> {
+    let mut out = Few::new();
     let mut at = from;
     for &(start, stop) in skip
         .iter()
@@ -919,21 +995,16 @@ pub fn written(address: usize, length: usize, event: Event) {
         };
         let (from, to) = (at.max(heap.start), end.min(heap.end));
         let mut wanted: Option<(Want, usize)> = None;
-        let mut cuts = Vec::new();
+        let mut cuts: Few<Cut, FEW_PIECES> = Few::new();
         let mut ring = false;
+        let (mut kept, mut refused) = (0, 0);
         if from < to {
             let pieces = outside(from, to, &held.cards_own);
-            let mut kept = 0;
-            for (low, high) in pieces {
+            for &(low, high) in pieces.as_slice() {
                 match held.cut(heap.start, (low, high), &mut made) {
                     Ok(cut) => {
                         cuts.push(cut);
                         kept += high - low;
-                        count(2 * event as usize, 1);
-                        count(
-                            2 * event as usize + 1,
-                            u64::try_from(high - low).unwrap_or(0),
-                        );
                     }
                     Err(want) => {
                         wanted = Some((want, low));
@@ -942,20 +1013,24 @@ pub fn written(address: usize, length: usize, event: Event) {
                 }
             }
             let passed = wanted.as_ref().map_or(to, |&(_, low)| low) - from;
-            if kept < passed {
-                if !refused_once {
-                    count(REFUSED, 1);
-                    refused_once = true;
-                }
-                count(REFUSED + 1, u64::try_from(passed - kept).unwrap_or(0));
-            }
+            refused = passed.saturating_sub(kept);
             ring = held.bell();
         }
         drop(held);
         drop(made.take());
         if !cuts.is_empty() {
-            cuts.iter().copied().for_each(take);
-            feed().mark(&cuts);
+            let copies = cuts.as_slice().len();
+            count(2 * event as usize, u64::try_from(copies).unwrap_or(0));
+            count(2 * event as usize + 1, u64::try_from(kept).unwrap_or(0));
+            cuts.as_slice().iter().copied().for_each(take);
+            marked(cuts.as_slice());
+        }
+        if refused > 0 {
+            if !refused_once {
+                count(REFUSED, 1);
+                refused_once = true;
+            }
+            count(REFUSED + 1, u64::try_from(refused).unwrap_or(0));
         }
         if ring {
             super::sender::ring();
@@ -1539,8 +1614,9 @@ fn span_pieces(lengths: &[u64]) -> Vec<Piece> {
 /// Takes the held small writes, then every copy cut so far, or with
 /// `capped` those of the first [`PASS_COPIES`] or [`PASS_BYTES`] queued,
 /// once all of them have their bytes, with the number below which every
-/// copy is taken. Waits with the lock released, and counts the wait in
-/// `waits`. The feed stays marked queued if copies remain.
+/// copy is taken. Counted in on the ring of marks before each look, waits
+/// with the lock released, and counts the wait in `waits`. The feed stays
+/// marked queued if copies remain.
 fn take_until_now(capped: bool, waits: &AtomicU64) -> (Vec<Entry>, u64) {
     let mut held = feed();
     let until = if capped {
@@ -1548,11 +1624,18 @@ fn take_until_now(capped: bool, waits: &AtomicU64) -> (Vec<Entry>, u64) {
     } else {
         held.next
     };
+    let marks = held.marks;
     let began = std::time::Instant::now();
-    while !held.taken_before(until) {
+    loop {
+        marks.look();
+        if held.taken_before(until) {
+            marks.looked();
+            break;
+        }
         held.waiting += 1;
         held = TAKEN.wait(held).unwrap_or_else(PoisonError::into_inner);
         held.waiting -= 1;
+        marks.looked();
     }
     waits.fetch_add(
         u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),

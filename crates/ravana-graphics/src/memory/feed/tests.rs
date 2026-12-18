@@ -9,8 +9,8 @@
 use std::sync::{Arc, PoisonError};
 
 use super::{
-    Cut, Event, Feed, HEAP_FLAGS, Scratch, cards_own, cut_until, holds, hooked, made, promised_for,
-    queued, send, send_early, send_through, settle, written,
+    Cut, Event, Feed, HEAP_FLAGS, MARKS_FORCED, Marks, Scratch, cards_own, cut_until, holds,
+    hooked, made, promised_for, queued, send, send_early, send_through, settle, written,
 };
 use crate::list::host::HostList;
 use crate::memory::arena::{Arenas, Want};
@@ -18,6 +18,26 @@ use crate::memory::copy::Copy;
 use crate::memory::copy_queue::{self, Lane};
 use crate::memory::factory::{Buffer, Kind, make};
 use crate::memory::sender::decide_lane_tested;
+
+/// A feed of no heap and nothing queued, its copies marked on a ring of
+/// its own, for tests of its queue apart from the process's feed.
+fn bare_feed() -> Feed {
+    Feed {
+        heap: None,
+        queued: Vec::new(),
+        arenas: Arenas::new(),
+        cards_own: Vec::new(),
+        next: 0,
+        front: 0,
+        waiting: 0,
+        scratch: Scratch::new(),
+        held: Vec::new(),
+        smalls: 0,
+        backlog: (0, 0),
+        rung: false,
+        marks: Box::leak(Box::new(Marks::new())),
+    }
+}
 
 /// The `bytes` bytes from `at` of `resource` on the card, read back by a
 /// list run at once.
@@ -130,20 +150,7 @@ fn copies_go_up_in_the_order_cut() {
     if memory.is_none() {
         return;
     }
-    let mut feed = Feed {
-        heap: None,
-        queued: Vec::new(),
-        arenas: Arenas::new(),
-        cards_own: Vec::new(),
-        next: 0,
-        front: 0,
-        waiting: 0,
-        scratch: Scratch::new(),
-        held: Vec::new(),
-        smalls: 0,
-        backlog: (0, 0),
-        rung: false,
-    };
+    let mut feed = bare_feed();
     let start = 0x1000_usize;
     let cuts: Vec<Cut> = (0..3)
         .map(|piece| {
@@ -174,6 +181,42 @@ fn copies_go_up_in_the_order_cut() {
     assert_eq!((feed.front, feed.next), (3, 3));
 }
 
+/// Copies cut onto the ring of marks are taken once their bits are set,
+/// in any order and with no lock, and a send's take finds them; with the
+/// marks off a copy is cut off the ring and taken only once marked under
+/// the lock, a bit set for it never counted. Small writes, which take no
+/// upload memory; the ring's room is `marks`' own test.
+#[test]
+fn copies_are_marked_on_the_ring_while_it_has_room() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut feed = bare_feed();
+    let marks = feed.marks;
+    let start = 0x1000_usize;
+    let mut none = None;
+    let mut cut = |feed: &mut Feed, piece: usize| {
+        let from = start + piece * 64;
+        feed.cut(start, (from, from + 64), &mut none).unwrap()
+    };
+    let cuts: Vec<Cut> = (0..3).map(|piece| cut(&mut feed, piece)).collect();
+    assert!(cuts.iter().all(|cut| cut.ringed));
+    marks.set(cuts[2].number);
+    marks.set(cuts[1].number);
+    assert!(!feed.taken_before(2) && !feed.taken_before(3));
+    marks.set(cuts[0].number);
+    assert!(feed.taken_before(3));
+    assert_eq!(feed.take_before(3).len(), 3);
+    MARKS_FORCED.store(1, std::sync::atomic::Ordering::Relaxed);
+    let locked = cut(&mut feed, 4);
+    MARKS_FORCED.store(0, std::sync::atomic::Ordering::Relaxed);
+    assert!(!locked.ringed);
+    marks.set(locked.number);
+    assert!(!feed.taken_before(locked.number + 1));
+    feed.mark(&[locked]);
+    assert!(feed.taken_before(locked.number + 1));
+}
+
 /// The sender is rung once when 256 copies or a mebibyte of them wait, and
 /// again only after a send took the queue.
 #[test]
@@ -192,20 +235,7 @@ fn the_sender_is_rung_once_enough_copies_wait() {
     if memory.is_none() {
         return;
     }
-    let mut feed = Feed {
-        heap: None,
-        queued: Vec::new(),
-        arenas: Arenas::new(),
-        cards_own: Vec::new(),
-        next: 0,
-        front: 0,
-        waiting: 0,
-        scratch: Scratch::new(),
-        held: Vec::new(),
-        smalls: 0,
-        backlog: (0, 0),
-        rung: false,
-    };
+    let mut feed = bare_feed();
     let start = 0x1000_usize;
     let mut cut = |feed: &mut Feed, piece: usize, length: usize| {
         let from = start + piece * 4096;
@@ -245,20 +275,7 @@ fn a_keeping_pass_takes_at_most_its_share() {
     if memory.is_none() {
         return;
     }
-    let mut feed = Feed {
-        heap: None,
-        queued: Vec::new(),
-        arenas: Arenas::new(),
-        cards_own: Vec::new(),
-        next: 0,
-        front: 0,
-        waiting: 0,
-        scratch: Scratch::new(),
-        held: Vec::new(),
-        smalls: 0,
-        backlog: (0, 0),
-        rung: false,
-    };
+    let mut feed = bare_feed();
     let start = 0x1000_usize;
     let mut cut = |feed: &mut Feed, at: usize, length: usize| {
         let range = (start + at, start + at + length);
@@ -1437,4 +1454,235 @@ fn costs_child() {
     println!(
         "fed copies of a 500-write submission, promised {promised}, {taken} copies taken and {uploaded} uploaded a round: the sending threads' share median {ask_median} us, p90 {ask_tail} us; the pass made apart median {pass_median} us, p90 {pass_tail} us"
     );
+}
+
+/// The child test for announcements from many threads at once, in a
+/// process of its own as the fed heap's card buffer is made once a
+/// process.
+const MANY_CHILD: &str = "memory::feed::tests::many_child";
+
+/// On the card: eight threads announcing writes into parts of the heap of
+/// their own while this thread sends the copies cut so far, the marks on
+/// the ring, leave the card buffer byte for byte as title memory.
+#[test]
+fn announcements_from_many_threads_go_up_byte_for_byte() {
+    crate::tests::in_own_process(MANY_CHILD);
+}
+
+/// [`announcements_from_many_threads_go_up_byte_for_byte`] with the marks
+/// under the feed's lock, `RAVANA_FEED_MARKS=0`.
+#[test]
+fn announcements_from_many_threads_marked_under_the_lock_go_up_byte_for_byte() {
+    crate::tests::in_own_process_with(MANY_CHILD, &[("RAVANA_FEED_MARKS", "0")]);
+}
+
+/// The threads announcing at once in [`many_child`] and [`announcing_child`].
+const ANNOUNCERS: usize = 8;
+
+/// A thread's draws of writes for its part of `part` bytes, from `seed`:
+/// mostly up to 4 KiB, one in ten up to 24 KiB, at random places in it.
+fn draws(seed: u64, part: usize) -> impl FnMut() -> (usize, usize) {
+    let mut seed = seed;
+    move || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let draw = usize::try_from(seed >> 33).unwrap();
+        let length = if draw.is_multiple_of(10) {
+            4_097 + draw % 20_000
+        } else {
+            1 + draw % 4_096
+        };
+        (draw / 11 % (part - length), length)
+    }
+}
+
+/// The body of [`announcements_from_many_threads_go_up_byte_for_byte`]:
+/// the fed heap over a 2 MiB reservation filled with 0x11, then
+/// [`ANNOUNCERS`] threads each writing and announcing 3,000 writes of a
+/// byte value each in a part of the heap of its own while this thread
+/// makes sends of every kind in turn until they are done; then a
+/// submission's send, nothing left owed, and the card buffer read back,
+/// which must hold every part's newest bytes.
+#[test]
+fn many_child() {
+    if !crate::tests::own_process(MANY_CHILD) {
+        return;
+    }
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let _ = decide_lane_tested();
+    let size = 2 << 20;
+    let Some((memory, copy)) = fed_heap(host, size) else {
+        return;
+    };
+    send(host);
+    let part = size / ANNOUNCERS;
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let wanted: Vec<Vec<u8>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..ANNOUNCERS)
+            .map(|thread| {
+                let done = &done;
+                scope.spawn(move || {
+                    let base = memory + thread * part;
+                    let mut wanted = vec![0x11_u8; part];
+                    let mut next = draws(0xA11_0CA7 + u64::try_from(thread).unwrap(), part);
+                    for write in 0..3_000_usize {
+                        let (at, length) = next();
+                        let byte = u8::try_from(0x20 + write % 200).unwrap();
+                        assert!(ravana_sys::safe::write(base + at, &vec![byte; length]));
+                        written(base + at, length, Event::WriteBack);
+                        wanted[at..at + length].fill(byte);
+                    }
+                    done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    wanted
+                })
+            })
+            .collect();
+        let mut turn = 0_usize;
+        while done.load(std::sync::atomic::Ordering::Acquire) < ANNOUNCERS {
+            match turn % 3 {
+                0 => {
+                    send(host);
+                }
+                1 => {
+                    send_early(host);
+                }
+                _ => {
+                    send_through(host, cut_until());
+                }
+            }
+            turn += 1;
+            if turn.is_multiple_of(16) {
+                assert!(host.run_now(&[]).is_ok());
+            }
+        }
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    send(host);
+    settle(host);
+    assert_eq!(copy_queue::owed_fed(), 0);
+    let read = read_back(
+        host,
+        &copy.shader_buffer().resource,
+        0,
+        u64::try_from(size).unwrap(),
+    );
+    for (thread, wanted) in wanted.iter().enumerate() {
+        assert_holds(&read[thread * part..(thread + 1) * part], wanted, thread);
+    }
+}
+
+/// The child bench of what announcements cost the threads that make them,
+/// in a process of its own as the fed heap's card buffer is made once a
+/// process.
+const ANNOUNCING_CHILD: &str = "memory::feed::tests::announcing_child";
+
+/// A bench of what announcing the fed heap's writes costs the title's
+/// threads, the marks on the ring and at `RAVANA_FEED_MARKS=0` in turn,
+/// three times each, every one in a process of its own,
+/// [`announcing_child`]: prints what each measured.
+#[test]
+#[ignore = "bench: cargo test --release -p ravana-graphics announcements_cost -- --ignored --nocapture"]
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn announcements_cost() {
+    for _ in 0..3 {
+        for variables in [&[][..], &[("RAVANA_FEED_MARKS", "0")][..]] {
+            let told = crate::tests::in_own_process_told(ANNOUNCING_CHILD, variables);
+            for line in told
+                .lines()
+                .filter_map(|line| line.find("announcements").map(|at| &line[at..]))
+            {
+                println!("{line}");
+            }
+        }
+    }
+}
+
+/// The body of [`announcements_cost`]: the fed heap over a 4 MiB
+/// reservation, then one thread and then [`ANNOUNCERS`] at once each
+/// announcing 20,000 writes in a part of the heap of its own, mostly up to
+/// 4 KiB, while this thread makes a sender's pass every half millisecond
+/// and a submission's send every eighth turn, the card caught up every
+/// 64th. Prints the nanoseconds an announcement took on its thread, the
+/// median of the threads and the slowest, and the whole time.
+#[test]
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn announcing_child() {
+    if !crate::tests::own_process(ANNOUNCING_CHILD) {
+        return;
+    }
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let _ = decide_lane_tested();
+    let size = 4 << 20;
+    let Some((memory, _copy)) = fed_heap(host, size) else {
+        return;
+    };
+    send(host);
+    let marks = super::marks_on();
+    for threads in [1, ANNOUNCERS] {
+        let part = size / threads;
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let began = std::time::Instant::now();
+        let mut each: Vec<u128> = std::thread::scope(|scope| {
+            let announcing: Vec<_> = (0..threads)
+                .map(|thread| {
+                    let done = &done;
+                    scope.spawn(move || {
+                        let base = memory + thread * part;
+                        let mut next = draws(0xC0_57 + u64::try_from(thread).unwrap(), part);
+                        let began = std::time::Instant::now();
+                        for _ in 0..20_000 {
+                            let (at, length) = next();
+                            written(base + at, length, Event::WriteBack);
+                        }
+                        let took = began.elapsed().as_nanos() / 20_000;
+                        done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        took
+                    })
+                })
+                .collect();
+            let mut turn = 0_usize;
+            while done.load(std::sync::atomic::Ordering::Acquire) < threads {
+                std::thread::sleep(std::time::Duration::from_micros(500));
+                send_early(host);
+                turn += 1;
+                if turn.is_multiple_of(8) {
+                    send(host);
+                }
+                if turn.is_multiple_of(64) {
+                    assert!(host.run_now(&[]).is_ok());
+                }
+            }
+            announcing
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect()
+        });
+        send(host);
+        assert!(host.run_now(&[]).is_ok());
+        each.sort_unstable();
+        let median = each[each.len() / 2];
+        let slowest = each[each.len() - 1];
+        println!(
+            "announcements, marks on the ring {marks}, {threads} threads: {median} ns an announcement at the median thread, {slowest} ns at the slowest, {} ms in all",
+            began.elapsed().as_millis()
+        );
+    }
 }
