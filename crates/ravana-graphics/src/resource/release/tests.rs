@@ -1,12 +1,21 @@
 //! Spec 07 3.14's sweep letting go on a thread of its own, and waiting
 //! there for the card to run the submissions in the air.
 
-use std::sync::PoisonError;
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{after, awaited, elsewhere, takes};
+use super::{after, after_bytes, awaited, elsewhere, priority, takes};
 use crate::host::Host;
+
+/// The tests of the line one at a time: one that fills it past its bound
+/// would have another's objects dropped by their callers.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// The turn of the tests of the line.
+fn turn() -> MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Tells, as it is dropped, the name of the thread that drops it.
 struct Told(Sender<Option<String>>);
@@ -24,6 +33,7 @@ impl Drop for Told {
 /// in the order it was let go.
 #[test]
 fn objects_let_go_drop_on_their_own_thread() {
+    let _line = turn();
     let (tell, heard) = mpsc::channel();
     let (order, ordered) = mpsc::channel();
     for number in 0..3_u8 {
@@ -61,6 +71,7 @@ fn objects_let_go_wait_for_the_card() {
     let _turn = crate::tests::host::CARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let _line = turn();
     ravana_sys::probe::install();
     let Some(host) = crate::host::host() else {
         return;
@@ -76,6 +87,77 @@ fn objects_let_go_wait_for_the_card() {
     assert!(!early);
     assert!(ran);
     assert_eq!(name.as_deref(), Some("ravana-release"));
+}
+
+/// On the card, the cycle of the hangs at the first world frames: past
+/// its bound the releasing thread waits for a submission numbered and not
+/// yet on the queue, and the thread that is to send it lets go of
+/// something first, as a published submission's send lets go of what the
+/// slots it makes again held. That thread hands it over all the same,
+/// raising the releasing thread to normal priority, and goes on to send
+/// the submission; nothing drops before the card has run it, both drop on
+/// the releasing thread after, and it is below normal again. With
+/// `RAVANA_RELEASE_NEVER_WAITS=0` the thread waits for the card to run the
+/// submission it has yet to send: the test sees it still waiting after
+/// five seconds, sends the submission itself so the wait ends, and fails.
+#[test]
+fn a_thread_past_the_bound_never_waits_for_the_submission_it_sends() {
+    use windows::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let _line = turn();
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let number = host.number_ahead();
+    let (tell, heard) = mpsc::channel();
+    after_bytes(number, 600 << 20, Told(tell.clone()));
+    assert!(waits_for(number));
+    let (let_go, went_on) = mpsc::channel();
+    let (go, going) = mpsc::channel::<()>();
+    let sender = std::thread::spawn(move || {
+        after(number, Told(tell));
+        let _ = let_go.send(());
+        let _ = going.recv();
+        ran_until(host, number)
+    });
+    let returned = went_on.recv_timeout(Duration::from_secs(5)).is_ok();
+    let early = heard.try_recv().is_ok();
+    let raised = priority();
+    let _ = go.send(());
+    if !returned {
+        ran_until(host, number);
+    }
+    let ran = sender.join().unwrap_or(false);
+    let names: Vec<Option<String>> = (0..2)
+        .map(|_| heard.recv_timeout(Duration::from_secs(5)).ok().flatten())
+        .collect();
+    let lowered = settles_at(THREAD_PRIORITY_BELOW_NORMAL.0);
+    assert!(
+        returned,
+        "a thread past the bound waited for the card to run the submission it sends"
+    );
+    assert!(!early);
+    assert!(ran);
+    assert_eq!(raised, Some(THREAD_PRIORITY_NORMAL.0));
+    let releasing = Some(String::from("ravana-release"));
+    assert_eq!(names, [releasing.clone(), releasing]);
+    assert!(lowered);
+}
+
+/// Whether the releasing thread's priority comes to `wanted` within five
+/// seconds.
+fn settles_at(wanted: i32) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while priority() != Some(wanted) {
+        if Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
 }
 
 /// Whether the releasing thread came to what waits for the card to run
