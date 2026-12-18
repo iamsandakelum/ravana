@@ -315,6 +315,14 @@ const CORE_KINDS: usize = 3;
 /// line, in units of 100 nanoseconds.
 static CLOCKS: Mutex<Vec<(ravana_sys::cpu::ThreadClock, u64)>> = Mutex::new(Vec::new());
 
+/// The threads' ids, as each began serving.
+static IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The ids of the threads applying list calls, those started so far.
+pub fn thread_ids() -> Vec<u32> {
+    locked(&IDS).clone()
+}
+
 /// One call in this many on each of the game's threads is timed, its time
 /// standing for all of them.
 const TIMED_ONE_IN: u64 = 16;
@@ -984,6 +992,7 @@ impl Workers {
     /// run, as the streams it held would never be applied.
     fn serve(&self) {
         ravana_watch::place_list_thread();
+        locked(&IDS).push(ravana_sys::cpu::current_thread_id());
         if let Ok(clock) = ravana_sys::cpu::ThreadClock::current() {
             let spent = clock.spent().unwrap_or(0);
             locked(&CLOCKS).push((clock, spent));

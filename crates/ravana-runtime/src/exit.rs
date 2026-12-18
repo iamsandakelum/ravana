@@ -54,8 +54,9 @@ pub(crate) fn register() {
 }
 
 /// Ravana's handler for the process's end: the session's frame time lows
-/// are said, the pipeline library and play history are saved while every
-/// thread still runs, as one ended may hold their locks, a build
+/// are said and the play samples of the whole run told, the pipeline
+/// library and play history are saved while every thread still runs, as
+/// one ended may hold their locks, a build
 /// instrumented for profile-guided optimisation writes its path counts,
 /// the game's mappings Ravana changed for its keyboard device are put back,
 /// and the log's lines are given a short while to reach its file, then the
@@ -65,6 +66,7 @@ extern "C" fn at_exit() {
     let images = notices::take_all_for_exit();
     start_watchdog();
     ravana_graphics::output::meter::say_lows();
+    crate::play_samples::finish();
     ravana_graphics::pipeline::build_queue::save_now();
     ravana_graphics::upscale::shut_down();
     ravana_core::pgo::finish();

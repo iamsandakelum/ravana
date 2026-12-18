@@ -51,6 +51,7 @@ mod pad_effects;
 mod pad_shown;
 mod pager;
 mod phases;
+mod play_samples;
 mod pools;
 mod private;
 mod process_heaps;
@@ -348,11 +349,12 @@ fn figures(frames: u64) -> ravana_graphics::output::meter::Figures {
 }
 
 /// What runs just before the process ends once the title is suspended:
-/// the session's frame time lows are said, then the pipeline library is
-/// saved, and a build instrumented for profile-guided optimisation writes
-/// its path counts.
+/// the session's frame time lows are said and the play samples of the
+/// whole run told, then the pipeline library is saved, and a build
+/// instrumented for profile-guided optimisation writes its path counts.
 fn end_of_run() {
     ravana_graphics::output::meter::say_lows();
+    play_samples::finish();
     ravana_graphics::pipeline::build_queue::save_now();
     ravana_core::pgo::finish();
 }
@@ -533,11 +535,13 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
 }
 
 /// Starts what watches the process's threads: the stack reports asked
-/// for, the stall reports and the driver's background threads' placement.
+/// for, the stall reports, the driver's background threads' placement and
+/// the play samples asked for.
 fn watch_threads() {
     stacks::schedule();
     stacks::report_stalls();
     driver_threads::schedule();
+    play_samples::start();
 }
 
 /// Runs the title; its exit code.

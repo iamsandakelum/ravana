@@ -42,8 +42,12 @@
 //! switches named, on made-up or random inputs, what each leaves compared
 //! byte for byte, the switched form taking the built-in replacement its
 //! settings make the runtime take where asked;
-//! and `ravana-bench sample` and `ravana-bench shot`, a game run's memory,
-//! card memory, focus and window seen from outside its processes.
+//! `ravana-bench sample` and `ravana-bench shot`, a game run's memory,
+//! card memory, focus and window seen from outside its processes; and
+//! `ravana-bench play-samples <file> [--pdb <file or folder>] [--image
+//! <library>] [--most <n>] [--focus <names>] [--callers <names>]`, the
+//! play samples a run wrote with `RAVANA_PLAY_SAMPLES=1`, its runtime's
+//! functions named from their PDB.
 
 #![allow(
     clippy::print_stdout,
@@ -73,6 +77,7 @@ mod outside;
 mod pack;
 mod picture;
 mod pipelines;
+mod play_samples;
 mod probe;
 mod rate;
 mod shots;
@@ -141,9 +146,10 @@ fn main() -> ExitCode {
         Some("count") => count::run(&args[1..]),
         Some("sample") => outside::sample(&args[1..]),
         Some("shot") => outside::shot(&args[1..]),
+        Some("play-samples") => play_samples::run(&args[1..]),
         _ => {
             eprintln!(
-                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench binds | ravana-bench cores | ravana-bench dred | ravana-bench draws | ravana-bench corpus <game folder> [reference cache | --exact <folder>] [--capped [--reports] [--events]] | ravana-bench lift <game folder> | ravana-bench fuzz <game folder> | ravana-bench probe <folder> | ravana-bench shots <kind> <baseline folder> <candidate folder> [options] | ravana-bench frames --window <from>-<to> <run folder>... | ravana-bench flicker <folder>... [--area x,y,width,height] | ravana-bench layer [<game folder | folder | file>...] --translator <command> [--validator <command>] [--seconds <n>] [--keep <folder>] [--only <names>] | ravana-bench join <game folder> <spec cache folder> <out.csv> <spec log>... | ravana-bench count <game folder> <spec cache folder> <out folder> <spec log>... [--heavy <ranking>] | ravana-bench sample <out.csv> <seconds> <stop file> <ids file> | ravana-bench shot <out.png> <Windows process id>"
+                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench binds | ravana-bench cores | ravana-bench dred | ravana-bench draws | ravana-bench corpus <game folder> [reference cache | --exact <folder>] [--capped [--reports] [--events]] | ravana-bench lift <game folder> | ravana-bench fuzz <game folder> | ravana-bench probe <folder> | ravana-bench shots <kind> <baseline folder> <candidate folder> [options] | ravana-bench frames --window <from>-<to> <run folder>... | ravana-bench flicker <folder>... [--area x,y,width,height] | ravana-bench layer [<game folder | folder | file>...] --translator <command> [--validator <command>] [--seconds <n>] [--keep <folder>] [--only <names>] | ravana-bench join <game folder> <spec cache folder> <out.csv> <spec log>... | ravana-bench count <game folder> <spec cache folder> <out folder> <spec log>... [--heavy <ranking>] | ravana-bench sample <out.csv> <seconds> <stop file> <ids file> | ravana-bench shot <out.png> <Windows process id> | ravana-bench play-samples <file> [--pdb <file or folder>] [--image <library>] [--most <n>] [--focus <names>] [--callers <names>]"
             );
             return ExitCode::FAILURE;
         }

@@ -33,6 +33,7 @@ pub mod process;
 pub mod raw;
 pub mod registry;
 pub mod safe;
+pub mod samples;
 pub mod scheduling;
 pub mod section;
 pub mod terminal;
