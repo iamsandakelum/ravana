@@ -32,7 +32,11 @@
 //! ring of bits with no lock (`marks`, `RAVANA_FEED_MARKS`), where they
 //! went under the lock again, the title's threads meeting on it twice an
 //! announcement; and an announcement keeps its pieces and its copies in
-//! place (`few`), allocating nothing.
+//! place (`few`), allocating nothing. A range of at most 4 KiB goes on its
+//! thread's own lane instead, taking no lock the threads share (`lanes`,
+//! `RAVANA_FEED_LANES`): numbered from the same counter, its bytes taken
+//! into a block of the small writes' memory the thread holds, joined to the
+//! copies queued in number order by the send that takes it.
 //!
 //! Small writes, of 4 KiB or less, are merged before upload (the `merge`
 //! module). Their bytes go into cached memory at the announcement. A send
@@ -81,12 +85,22 @@ use super::factory::{self, Kind};
 use crate::host::Host;
 
 mod few;
+mod lanes;
 mod marks;
 mod merge;
 mod seen;
 
 use few::Few;
 use marks::Marks;
+
+/// The number the next copy cut takes, on lines of memory of its own, as
+/// every announcing thread takes numbers from it.
+#[derive(Debug)]
+#[repr(align(128))]
+struct Numbers(AtomicU64);
+
+/// The numbers of the process's feed, its lanes' too.
+static NEXT: Numbers = Numbers(AtomicU64::new(0));
 
 /// Whether the heap may be fed: `RAVANA_HEAP_FEED`, on unless 0.
 static HEAP_FEED: Flag = Flag::new("RAVANA_HEAP_FEED", Rule::OnUnlessZero);
@@ -336,13 +350,17 @@ struct Queued {
     ringed: bool,
 }
 
-/// A small write taken out of the queue, with the index of its chunk.
-#[derive(Debug, Clone, Copy)]
+/// A small write taken out of the queue or a lane, with the index of its
+/// chunk.
+#[derive(Debug, Clone, Copy, Default)]
 struct Held {
     /// The write.
     small: merge::Small,
     /// Index of the chunk holding its bytes.
     chunk: usize,
+    /// Whether it was taken on a lane, its bytes in a lane's block, not
+    /// counted among the small writes waiting.
+    laned: bool,
 }
 
 /// One chunk of cached memory for small writes. Chunks are never freed.
@@ -379,7 +397,30 @@ impl Scratch {
     /// Reserves `length` bytes, rounded up to 16. Returns the chunk index
     /// and the address, or `None` when all [`CHUNKS`] chunks are in use.
     fn cut(&mut self, length: usize) -> Option<(usize, usize)> {
-        let step = length.max(1).next_multiple_of(16);
+        self.take(length.max(1).next_multiple_of(16), 1)
+    }
+
+    /// Reserves a block of [`lanes::BLOCK`] bytes for a lane, counted as
+    /// [`lanes::BLOCK_WRITES`] writes until [`Scratch::retire`]: the chunk index
+    /// and the address, or `None` when all [`CHUNKS`] chunks are in use.
+    fn reserve(&mut self) -> Option<(usize, usize)> {
+        self.take(lanes::BLOCK, lanes::BLOCK_WRITES)
+    }
+
+    /// A lane's block in chunk `place` holds the `cut` writes cut from it
+    /// and no more.
+    fn retire(&mut self, place: usize, cut: u32) {
+        if let Some(chunk) = self.chunks.get_mut(place) {
+            chunk.live = chunk
+                .live
+                .saturating_sub(lanes::BLOCK_WRITES.saturating_sub(cut));
+        }
+    }
+
+    /// Reserves `step` bytes, a multiple of 16, counted as `writes` live
+    /// writes: the chunk index and the address, or `None` when all
+    /// [`CHUNKS`] chunks are in use.
+    fn take(&mut self, step: usize, writes: u32) -> Option<(usize, usize)> {
         let room = self.current.filter(|&place| {
             self.chunks
                 .get(place)
@@ -409,7 +450,7 @@ impl Scratch {
         let chunk = self.chunks.get_mut(place)?;
         let address = chunk.address + chunk.used;
         chunk.used += step;
-        chunk.live += 1;
+        chunk.live += writes;
         Some((place, address))
     }
 
@@ -461,8 +502,8 @@ struct Feed {
     arenas: Arenas,
     /// The ranges only the card writes, `[from, to)`, sorted and apart.
     cards_own: Vec<(usize, usize)>,
-    /// The number the next copy cut takes.
-    next: u64,
+    /// The number the next copy cut takes, shared with the lanes.
+    next: &'static AtomicU64,
     /// The number of the first copy queued; the next's while none is.
     front: u64,
     /// The sends waiting for the bytes of copies cut before them.
@@ -487,7 +528,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     queued: Vec::new(),
     arenas: Arenas::new(),
     cards_own: Vec::new(),
-    next: 0,
+    next: &NEXT.0,
     front: 0,
     waiting: 0,
     scratch: Scratch::new(),
@@ -768,8 +809,7 @@ impl Feed {
             Source::Piece(piece) => piece.cpu(),
             Source::Scratch { bytes, .. } => *bytes,
         };
-        let number = self.next;
-        self.next += 1;
+        let number = self.next.fetch_add(1, Ordering::SeqCst);
         let ringed = marks_on() && Marks::room(number, self.front);
         if ringed {
             self.marks.cleared(number);
@@ -824,14 +864,15 @@ impl Feed {
     }
 
     /// The copies `cuts` have their bytes: marked so, and a send waiting
-    /// for them told.
+    /// for them told. A copy is found by its number, as the lanes take
+    /// numbers between those queued.
     fn mark(&mut self, cuts: &[Cut]) {
         for cut in cuts {
-            let place = cut
-                .number
-                .checked_sub(self.front)
-                .and_then(|place| usize::try_from(place).ok());
-            if let Some(queued) = place.and_then(|place| self.queued.get_mut(place)) {
+            if let Ok(place) = self
+                .queued
+                .binary_search_by_key(&cut.number, |queued| queued.number)
+                && let Some(queued) = self.queued.get_mut(place)
+            {
                 queued.taken = true;
             }
         }
@@ -872,7 +913,7 @@ impl Feed {
                 return queued.number;
             }
         }
-        self.next
+        self.next.load(Ordering::SeqCst)
     }
 
     /// Whether every copy numbered below `until` has its bytes: marked
@@ -894,7 +935,10 @@ impl Feed {
             .take_while(|queued| queued.number < until)
             .count();
         let queued: Vec<Queued> = self.queued.drain(..ready).collect();
-        self.front = self.queued.first().map_or(self.next, |left| left.number);
+        self.front = self
+            .queued
+            .first()
+            .map_or_else(|| self.next.load(Ordering::SeqCst), |left| left.number);
         if !self.queued.is_empty() {
             QUEUED.store(true, Ordering::Release);
         }
@@ -966,7 +1010,8 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Few<(usize, usize
 /// any title thread. Where a range needs upload memory not yet made, the
 /// lock is let go while it is made on `host` and the announcement goes on
 /// from that range with the lock taken again, the card's own ranges as
-/// they are then.
+/// they are then. A range of the heap of at most a small write's bytes
+/// goes on the thread's lane instead, where it can (`lanes`).
 pub fn written(address: usize, length: usize, event: Event) {
     if length == 0 || !on() {
         return;
@@ -981,6 +1026,14 @@ pub fn written(address: usize, length: usize, event: Event) {
     }
     if super::ledger::on() {
         seen::stated(address, end);
+    }
+    if last != 0 && lanes::on() {
+        let (from, to) = (address.max(first), end.min(last));
+        if u64::try_from(to - from).is_ok_and(|bytes| bytes <= merge::SMALL)
+            && lanes::written(first, (from, to), event)
+        {
+            return;
+        }
     }
     let mut at = address;
     let mut made: Option<Made> = None;
@@ -1063,7 +1116,8 @@ pub fn layer_wrote(at: usize, length: usize) {
 /// The title address ranges `[from, to)` only the card writes are now
 /// `ranges`: what an announcement holds there is refused, and fills of
 /// their bytes are copied out of the card's buffer, as title memory never
-/// holds what the card wrote there.
+/// holds what the card wrote there. Announcements take the feed's lock
+/// while they change, the lanes' too.
 pub fn cards_own(ranges: &[(usize, usize)]) {
     let mut own: Vec<(usize, usize)> = ranges
         .iter()
@@ -1079,6 +1133,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
         }
     }
     seen::cards_own(&joined);
+    lanes::own_begin(&joined);
     let told: Vec<(u64, u64)> = joined
         .iter()
         .map(|&(from, to)| {
@@ -1091,6 +1146,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     *CARDS.lock().unwrap_or_else(PoisonError::into_inner) =
         (!told.is_empty()).then(|| Arc::new(told));
     feed().cards_own = joined;
+    lanes::own_end();
 }
 
 /// Whether copies wait for a submission.
@@ -1167,7 +1223,7 @@ pub(crate) fn turn_told() -> String {
             format!(
                 "sends waiting for copies' bytes {}, next copy {}, queued {} copies of {} KiB",
                 feed.waiting,
-                feed.next,
+                feed.next.load(Ordering::SeqCst),
                 feed.backlog.0,
                 feed.backlog.1 >> 10
             )
@@ -1233,9 +1289,10 @@ pub fn sent_apart() -> bool {
 }
 
 /// The number the next copy cut takes: every copy a submission prepared
-/// now may need lies below it.
+/// now may need lies below it. A send that takes it waits for the copies
+/// below it still taking their bytes, under the lock or on a lane.
 pub fn cut_until() -> u64 {
-    feed().next
+    NEXT.0.load(Ordering::SeqCst)
 }
 
 /// Makes sure every copy cut before the one numbered `needed` is on
@@ -1523,12 +1580,12 @@ enum Planned {
 /// `RAVANA_COPY_PLANS_SORTED`, else over ranges. `holding` applies only
 /// while the held writes total at most [`MOST_HELD`] bytes. Returns the
 /// steps in order, the held writes, and the chunk of each uploaded small
-/// write.
+/// write with whether a lane took it.
 fn plan_entries(
     entries: Vec<Entry>,
     holding: bool,
     grains: &mut merge::Grains,
-) -> (Vec<Planned>, Vec<Held>, Vec<usize>) {
+) -> (Vec<Planned>, Vec<Held>, Vec<(usize, bool)>) {
     let shape: Vec<(bool, u64, u64)> = entries
         .iter()
         .map(|entry| match entry {
@@ -1574,7 +1631,7 @@ fn plan_entries(
                 let mut writes = Vec::with_capacity(indexes.len());
                 for index in indexes {
                     if let Some(Entry::Small(held)) = take(index) {
-                        chunks.push(held.chunk);
+                        chunks.push((held.chunk, held.laned));
                         writes.push(held.small);
                     }
                 }
@@ -1631,8 +1688,9 @@ fn lay_out(
         }
     }
     let mut held = feed();
-    held.smalls = held.smalls.saturating_sub(chunks.len());
-    for chunk in chunks {
+    let locked = chunks.iter().filter(|&&(_, laned)| !laned).count();
+    held.smalls = held.smalls.saturating_sub(locked);
+    for (chunk, _) in chunks {
         held.scratch.give_back(chunk);
     }
     (outs, kept)
@@ -1673,14 +1731,16 @@ fn span_pieces(lengths: &[u64]) -> Vec<Piece> {
 /// `capped` those of the first [`PASS_COPIES`] or [`PASS_BYTES`] queued,
 /// once all of them have their bytes, with the number below which every
 /// copy is taken. Counted in on the ring of marks before each look, waits
-/// with the lock released, and counts the wait in `waits`. The feed stays
+/// with the lock released, and counts the wait in `waits`. The lanes'
+/// writes below that number join the copies queued in number order, once
+/// no lane takes bytes for one, the wait counted too. The feed stays
 /// marked queued if copies remain.
 fn take_until_now(capped: bool, waits: &AtomicU64) -> (Vec<Entry>, u64) {
     let mut held = feed();
     let until = if capped {
         held.capped_until()
     } else {
-        held.next
+        held.next.load(Ordering::SeqCst)
     };
     let marks = held.marks;
     let began = std::time::Instant::now();
@@ -1705,7 +1765,22 @@ fn take_until_now(capped: bool, waits: &AtomicU64) -> (Vec<Entry>, u64) {
         .map(Entry::Small)
         .collect();
     drop(held);
-    entries.extend(queued.into_iter().map(|queued| match queued.source {
+    let laned = lanes::take_below(until, waits);
+    entries.reserve(queued.len() + laned.len());
+    let mut laned = laned.into_iter().peekable();
+    for queued in queued {
+        while let Some(held) = laned.next_if(|held| held.small.number < queued.number) {
+            entries.push(Entry::Small(held));
+        }
+        entries.push(entry_of(queued));
+    }
+    entries.extend(laned.map(Entry::Small));
+    (entries, until)
+}
+
+/// The copy `queued` as the planner sees it.
+fn entry_of(queued: Queued) -> Entry {
+    match queued.source {
         Source::Piece(piece) => Entry::Alone(queued.at, queued.length, piece),
         Source::Scratch { chunk, bytes } => Entry::Small(Held {
             small: merge::Small {
@@ -1715,9 +1790,9 @@ fn take_until_now(capped: bool, waits: &AtomicU64) -> (Vec<Entry>, u64) {
                 bytes,
             },
             chunk,
+            laned: false,
         }),
-    }));
-    (entries, until)
+    }
 }
 
 /// The microseconds the submitting thread's own sends and passes, made
@@ -1795,7 +1870,8 @@ fn speak(frames: u64, _long: bool) {
 /// passes threads about to wait for the card made, apart those the threads
 /// that land flights made, and the waits for the card that left a pass
 /// owed to the thread that had the turn of sends or to the sender. Copies
-/// taken and uploaded per frame also go to the panels.
+/// taken and uploaded per frame also go to the panels. Then, where any
+/// were, the threads' lanes' counts, `lanes::told`.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's copies are far below 2^52"
@@ -1810,6 +1886,10 @@ fn merged(frames: u64) {
     let [helps, owed, settles, relay_settles, settles_left] = lane;
     let per = frames.max(1) as f64;
     crate::output::overlay::fed_second(taken as f64 / per, sent as f64 / per);
+    let [laned, no_block, changing, waits, waited, let_go, made] = lanes::told();
+    if laned + no_block + changing + waits > 0 {
+        tracing::info!(target: "d3d12", laned, no_block, changing, waits, waited_us = waited, let_go, lanes = made, "fed heap small writes in the last second taken on their threads' own lanes (RAVANA_FEED_LANES): the writes, the small announcements that took the feed's lock for want of a block of cached memory and while the card's own ranges changed, the sends that waited for a lane still taking bytes below their cut and their microseconds, the blocks of idle lanes sends let go, and the lanes made");
+    }
     if taken == 0 && past == 0 && lane.iter().all(|&count| count == 0) {
         return;
     }

@@ -25,7 +25,7 @@ pub(super) const SMALL: u64 = 4 << 10;
 pub(super) const MOST_SPAN: u64 = 256 << 10;
 
 /// A small write waiting to be uploaded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct Small {
     /// Cut order. A higher number is a newer write.
     pub number: u64,

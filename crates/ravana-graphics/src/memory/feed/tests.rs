@@ -27,7 +27,7 @@ fn bare_feed() -> Feed {
         queued: Vec::new(),
         arenas: Arenas::new(),
         cards_own: Vec::new(),
-        next: 0,
+        next: Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0))),
         front: 0,
         waiting: 0,
         scratch: Scratch::new(),
@@ -178,7 +178,13 @@ fn copies_go_up_in_the_order_cut() {
     feed.mark(&cuts[2..]);
     assert!(feed.taken_before(3));
     assert_eq!(feed.take_before(3).len(), 1);
-    assert_eq!((feed.front, feed.next), (3, 3));
+    assert_eq!(
+        (
+            feed.front,
+            feed.next.load(std::sync::atomic::Ordering::SeqCst)
+        ),
+        (3, 3)
+    );
 }
 
 /// Copies cut onto the ring of marks are taken once their bits are set,
@@ -249,7 +255,7 @@ fn the_sender_is_rung_once_enough_copies_wait() {
     assert!(feed.bell());
     cut(&mut feed, 256, 16);
     assert!(!feed.bell());
-    let until = feed.next;
+    let until = feed.next.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(feed.take_before(until).len(), 257);
     assert!(!feed.bell());
     cut(&mut feed, 300, 1 << 20);
@@ -288,14 +294,17 @@ fn a_keeping_pass_takes_at_most_its_share() {
     }
     assert_eq!(feed.capped_until(), 1_024);
     assert_eq!(feed.take_before(1_024).len(), 1_024);
-    assert_eq!(feed.capped_until(), feed.next);
-    let until = feed.next;
+    assert_eq!(
+        feed.capped_until(),
+        feed.next.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    let until = feed.next.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(feed.take_before(until).len(), 76);
     for piece in 0..3 {
         cut(&mut feed, piece << 21, 2 << 20);
     }
     assert_eq!(feed.capped_until(), until + 2);
-    let until = feed.next;
+    let until = feed.next.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(feed.take_before(until).len(), 3);
     cut(&mut feed, 0, 8 << 20);
     cut(&mut feed, 8 << 20, 16);
@@ -1474,6 +1483,14 @@ fn announcements_from_many_threads_go_up_byte_for_byte() {
 #[test]
 fn announcements_from_many_threads_marked_under_the_lock_go_up_byte_for_byte() {
     crate::tests::in_own_process_with(MANY_CHILD, &[("RAVANA_FEED_MARKS", "0")]);
+}
+
+/// [`announcements_from_many_threads_go_up_byte_for_byte`] with every
+/// announcement under the feed's lock, no thread's lane taking the small
+/// ones, `RAVANA_FEED_LANES=0`.
+#[test]
+fn announcements_from_many_threads_off_their_lanes_go_up_byte_for_byte() {
+    crate::tests::in_own_process_with(MANY_CHILD, &[("RAVANA_FEED_LANES", "0")]);
 }
 
 /// The threads announcing at once in [`many_child`] and [`announcing_child`].
