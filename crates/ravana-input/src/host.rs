@@ -1039,7 +1039,9 @@ impl Input {
             self.wheel_up = wheel || given;
         }
         let (x, y) = match context.stack {
-            Stack::Base(base, Some(Layer::Wheel)) if crate::defaults::seated_menu(base) => {
+            Stack::Base(base, Some(Layer::Wheel))
+                if crate::defaults::seated_menu(base) && self.mapper.vehicle_menu_held() =>
+            {
                 camera::clear();
                 self.flick.step(motion, now)
             }

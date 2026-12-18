@@ -616,9 +616,12 @@ fn notches_release_held_triggers() {
 /// the accelerator the keys hold stays down.
 #[test]
 fn notches_step_the_vehicle_menus_stations() {
-    let mut run = Run::new(Stack::Base(Layer::Driving, Some(Layer::Wheel)));
-    run.step(&[Event::Down(key("W"))]);
-    run.wait(200_000);
+    let mut run = Run::new(Stack::Base(Layer::Driving, None));
+    run.step(&[Event::Down(key("W")), Event::Down(key("Q"))]);
+    run.wait(100_000);
+    run.switch(Stack::Base(Layer::Driving, Some(Layer::Wheel)));
+    assert!(run.mapper.vehicle_menu_held());
+    run.wait(100_000);
     run.step(&[Event::Notch(Key::WHEEL_DOWN)]);
     run.wait(400_000);
     run.step(&[Event::Notch(Key::WHEEL_UP)]);
@@ -638,6 +641,38 @@ fn notches_step_the_vehicle_menus_stations() {
         .count();
     assert_eq!(released, 0);
     assert_eq!(run.last.right_trigger, 1.0);
+}
+
+/// The weapon and item wheel opened in a vehicle, held by a key that is
+/// not the D-pad's left, is not the vehicle menu: its notches step its
+/// items on the triggers, as on foot, and press no shoulder.
+#[test]
+fn the_weapon_wheel_in_a_vehicle_keeps_its_item_steps() {
+    let mut run = Run::new(Stack::Base(Layer::Driving, None));
+    run.step(&[Event::Down(key("Tab"))]);
+    run.wait(100_000);
+    run.switch(Stack::Base(Layer::Driving, Some(Layer::Wheel)));
+    assert!(!run.mapper.vehicle_menu_held());
+    run.wait(100_000);
+    run.step(&[Event::Notch(Key::WHEEL_DOWN)]);
+    run.wait(400_000);
+    run.step(&[Event::Notch(Key::WHEEL_UP)]);
+    run.wait(400_000);
+    let presses = |button: u32| {
+        run.pads
+            .windows(2)
+            .filter(|pair| pair[0].1.buttons & button == 0 && pair[1].1.buttons & button != 0)
+            .count()
+    };
+    assert_eq!(presses(pad::RIGHT_SHOULDER), 0);
+    let pulled = |trigger: fn(&Pad) -> f32| {
+        run.pads
+            .windows(2)
+            .filter(|pair| is(trigger(&pair[0].1), 0.0) && is(trigger(&pair[1].1), 1.0))
+            .count()
+    };
+    assert_eq!(pulled(|pad| pad.right_trigger), 1);
+    assert_eq!(pulled(|pad| pad.left_trigger), 1);
 }
 
 /// Toggle aim: a click aims until the next click, and a menu ends it.

@@ -805,11 +805,10 @@ impl Mapper {
         if let Output::Native(native) = output {
             self.pulses.notch(native);
         } else if let Some(control) = output.control() {
-            let control = match self.stack {
-                Stack::Base(base, Some(Layer::Wheel)) if crate::defaults::seated_menu(base) => {
-                    stations(control)
-                }
-                _ => control,
+            let control = if self.vehicle_menu() {
+                stations(control)
+            } else {
+                control
             };
             self.pressers[control.index()].owe(now);
         }
@@ -845,6 +844,24 @@ impl Mapper {
     #[must_use]
     pub(crate) const fn pointer(&self) -> bool {
         self.modes.pointer
+    }
+
+    /// Whether a key held now went down as the D-pad's left, the button
+    /// that holds the vehicle's radio and vehicle menu open; the weapon and
+    /// item wheel opened in a vehicle is held by another.
+    #[must_use]
+    pub(crate) fn vehicle_menu_held(&self) -> bool {
+        self.keys.iter().any(|state| {
+            state.down && state.output.and_then(Output::control) == Some(Control::Left)
+        })
+    }
+
+    /// Whether the open wheel is the vehicle's radio and vehicle menu read
+    /// the way its controls ask: a wheel over a seat that
+    /// [`crate::defaults::seated_menu`] takes, held open by the D-pad's left.
+    fn vehicle_menu(&self) -> bool {
+        matches!(self.stack, Stack::Base(base, Some(Layer::Wheel)) if crate::defaults::seated_menu(base))
+            && self.vehicle_menu_held()
     }
 
     /// The actions of the game's keyboard device the keys and the wheel's

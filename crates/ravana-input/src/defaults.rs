@@ -198,12 +198,14 @@ const PARACHUTE: &[(&str, &[&str])] = &[("open", &["Space", "LShift"])];
 /// back in menus.
 const UNKNOWN: &[(&str, &[&str])] = &[("back", &["Backspace"])];
 
-/// Whether a wheel over `base` is the vehicle's radio and vehicle menu
-/// read the way its controls ask, `RAVANA_VEHICLE_MENU`, on unless 0: in a
-/// car, boat or motorbike, at the wheel or beside it, the menu's tabs take
-/// the right stick up and down and its stations the shoulder buttons, so
-/// the mouse's flicks push the stick one step each and the mouse wheel
-/// steps through the stations.
+/// Whether a wheel over `base` may be the vehicle's radio and vehicle
+/// menu read the way its controls ask, `RAVANA_VEHICLE_MENU`, on unless 0:
+/// in a car, boat or motorbike, at the wheel or beside it, the menu's tabs
+/// take the right stick up and down and its stations the shoulder buttons,
+/// so the mouse's flicks push the stick one step each and the mouse wheel
+/// steps through the stations. It is that menu only while the D-pad's left
+/// holds it open; the weapon and item wheel opened in a vehicle keeps the
+/// mouse's pointer and its item steps.
 pub(crate) fn seated_menu(base: Layer) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     matches!(base, Layer::Driving | Layer::Passenger)
