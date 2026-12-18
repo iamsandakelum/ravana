@@ -193,8 +193,7 @@ pub(crate) fn moved(thread: HANDLE) {
 }
 
 /// The ids of the game's live threads.
-#[cfg(test)]
-fn live_ids() -> Vec<u32> {
+pub fn live_ids() -> Vec<u32> {
     LIVE.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()

@@ -193,6 +193,14 @@ static SERVED: OnceLock<bool> = OnceLock::new();
 /// The line's thread's processor time, once it runs.
 static LINE_CLOCK: OnceLock<ravana_sys::cpu::ThreadClock> = OnceLock::new();
 
+/// The line's thread's id, once it runs; 0 before.
+static LINE_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// The id of the line's thread, once it runs.
+pub fn line_thread() -> Option<u32> {
+    Some(LINE_THREAD.load(Ordering::Relaxed)).filter(|&id| id != 0)
+}
+
 /// The line's thread's processor time at the last meter second, in units
 /// of 100 nanoseconds.
 static LINE_SPENT: AtomicU64 = AtomicU64::new(0);
@@ -977,6 +985,7 @@ fn start(line: &'static SubmitLine<LineJob>) -> bool {
 /// ends the run, as nothing would do the title's work after it.
 fn serve(line: &'static SubmitLine<LineJob>) {
     ravana_watch::place_line();
+    LINE_THREAD.store(ravana_sys::cpu::current_thread_id(), Ordering::Relaxed);
     if let Ok(clock) = ravana_sys::cpu::ThreadClock::current() {
         LINE_SPENT.store(clock.spent().unwrap_or(0), Ordering::Relaxed);
         let _ = LINE_CLOCK.set(clock);
