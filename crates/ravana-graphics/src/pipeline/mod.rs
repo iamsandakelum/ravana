@@ -375,6 +375,30 @@ pub fn intern(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     Arc::clone(shader)
 }
 
+/// Whether a pipeline keeps what its binds ask of it: whether a stage of
+/// it is a bake shader, worked out as it is made, and whether a list bound
+/// it, looked at before it is marked: `RAVANA_PIPELINE_FACTS_KEPT`, on
+/// unless 0.
+static FACTS_KEPT: Flag = Flag::new("RAVANA_PIPELINE_FACTS_KEPT", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`facts_kept`] says on this test thread; as the switch says
+    /// where none.
+    pub(crate) static FACTS_TESTED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether pipelines keep what their binds ask of them,
+/// `RAVANA_PIPELINE_FACTS_KEPT`; in tests the test thread's word first.
+pub fn facts_kept() -> bool {
+    #[cfg(test)]
+    if let Some(tested) = FACTS_TESTED.get() {
+        return tested;
+    }
+    FACTS_KEPT.on()
+}
+
 /// A pipeline object: the 32 bytes the title may look at after the
 /// header, which stay zero, then Ravana's fields.
 #[repr(C)]
@@ -390,6 +414,8 @@ pub struct Pipeline {
     bound: AtomicBool,
     /// What its host pipeline is made from.
     record: Arc<Record>,
+    /// Whether a stage of it is a bake shader.
+    bake_stage: bool,
 }
 
 impl Answers for Pipeline {
@@ -403,9 +429,31 @@ impl Answers for Pipeline {
 }
 
 impl Pipeline {
+    /// A pipeline of `root` and `stages` made from `record`, not bound
+    /// yet, whether a stage is a bake shader worked out.
+    fn made(root: usize, stages: Vec<Arc<Shader>>, record: Arc<Record>) -> Self {
+        let bake_stage = stages
+            .iter()
+            .any(|shader| crate::draw::bake::is_bake_shader(&shader.short));
+        Self {
+            packet: [0; 4],
+            root,
+            stages,
+            bound: AtomicBool::new(false),
+            record,
+            bake_stage,
+        }
+    }
+
     /// The shaders of its stages.
     pub fn stages(&self) -> &[Arc<Shader>] {
         &self.stages
+    }
+
+    /// Whether a stage of it is a bake shader, as worked out when it was
+    /// made.
+    pub const fn bake_stage(&self) -> bool {
+        self.bake_stage
     }
 
     /// The title's root signature it was made with.
@@ -413,8 +461,13 @@ impl Pipeline {
         self.root
     }
 
-    /// Notes a list's first bind of it: true the first time.
+    /// Notes a list's first bind of it: true the first time. Where
+    /// pipelines keep their facts, a bind after the first only looks, so
+    /// the line holding the mark stays shared by the threads binding it.
     pub fn first_bind(&self) -> bool {
+        if facts_kept() && self.bound.load(Ordering::Relaxed) {
+            return false;
+        }
         !self.bound.swap(true, Ordering::Relaxed)
     }
 
@@ -476,13 +529,7 @@ unsafe fn give(
     book::note(&record);
     builder::note(&record);
     build_queue::created(&record);
-    let pipeline = Pipeline {
-        packet: [0; 4],
-        root,
-        stages,
-        bound: AtomicBool::new(false),
-        record,
-    };
+    let pipeline = Pipeline::made(root, stages, record);
     unsafe { object::give::<Pipeline>(Object::boxed(&TABLE, pipeline), iid, out) }
 }
 
@@ -497,14 +544,7 @@ pub(crate) fn made_for_bench(
 ) -> *mut c_void {
     let record = Arc::new(Record::new(stages.clone(), None));
     record.publish(Ok(made));
-    let pipeline = Pipeline {
-        packet: [0; 4],
-        root: 0,
-        stages,
-        bound: AtomicBool::new(false),
-        record,
-    };
-    Object::boxed(&TABLE, pipeline)
+    Object::boxed(&TABLE, Pipeline::made(0, stages, record))
 }
 
 /// A graphics description's root signature and its five containers:
@@ -765,5 +805,79 @@ mod kept_tests {
         assert_eq!(shader.facts, facts);
         assert_eq!(shader.facts.names.len(), 1);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
+#[cfg(test)]
+mod facts_tests {
+    use std::sync::Arc;
+
+    use super::{FACTS_TESTED, Pipeline, Shader};
+    use crate::draw::bake::{BAKE_SHADERS, bakes_with};
+    use crate::pipeline::record::Record;
+
+    /// A pipeline of a vertex stage and a pixel stage whose short hash is
+    /// `pixel`.
+    fn pipeline(pixel: &str) -> Pipeline {
+        let stages = vec![
+            Arc::new(Shader::hashed(
+                "vertex",
+                "0123456789abcdef".to_owned(),
+                [1; 32],
+                &[],
+            )),
+            Arc::new(Shader::hashed("pixel", pixel.to_owned(), [2; 32], &[])),
+        ];
+        let record = Arc::new(Record::new(stages.clone(), None));
+        Pipeline::made(0, stages, record)
+    }
+
+    /// A pipeline with a bake shader's stage bakes and one without does
+    /// not, kept as made and compared at the bind alike; a list's first
+    /// bind of it is told once, kept or not.
+    #[test]
+    fn kept_facts_answer_as_the_binds_did() {
+        for kept in [false, true] {
+            FACTS_TESTED.set(Some(kept));
+            let baking = pipeline(BAKE_SHADERS[4]);
+            let plain = pipeline("fedcba9876543210");
+            assert!(baking.bake_stage() && !plain.bake_stage());
+            assert!(bakes_with(&baking) && !bakes_with(&plain), "kept {kept}");
+            assert!(plain.first_bind());
+            assert!(!plain.first_bind() && !plain.first_bind());
+        }
+        FACTS_TESTED.set(None);
+    }
+
+    /// A bench, with `--ignored --nocapture` in release: a million binds'
+    /// asks whether a pipeline of two stages bakes, kept and compared at
+    /// the bind in turn, five rounds each; the nanoseconds an ask took at
+    /// the median round of each way.
+    #[test]
+    #[ignore = "a bench: run with --ignored --nocapture, in release"]
+    #[expect(clippy::print_stdout, reason = "a bench tells its times")]
+    fn kept_facts_bench() {
+        let plain = pipeline("fedcba9876543210");
+        let mut taken = [Vec::new(), Vec::new()];
+        for round in 0..10 {
+            let kept = round % 2 == 1;
+            FACTS_TESTED.set(Some(kept));
+            let began = std::time::Instant::now();
+            let mut baking = 0_u32;
+            for _ in 0..1_000_000 {
+                baking += u32::from(bakes_with(std::hint::black_box(&plain)));
+                baking += u32::from(std::hint::black_box(&plain).first_bind());
+            }
+            std::hint::black_box(baking);
+            taken[usize::from(kept)].push(began.elapsed().as_secs_f64() * 1e3);
+        }
+        FACTS_TESTED.set(None);
+        for times in &mut taken {
+            times.sort_by(f64::total_cmp);
+        }
+        println!(
+            "a bind's asks of its pipeline: {:.1} ns compared at the bind, {:.1} ns kept",
+            taken[0][2], taken[1][2]
+        );
     }
 }

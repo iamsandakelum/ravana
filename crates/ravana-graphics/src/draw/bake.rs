@@ -208,13 +208,25 @@ fn budget(switch: &Number, default: i64) -> u64 {
 }
 
 /// Whether draws with `pipeline` bake, as a list's order is judged at its
-/// bind: the bake's budget is on and a stage of it is a bake shader.
+/// bind: the bake's budget is on and a stage of it is a bake shader, as
+/// the pipeline worked it out when it was made where pipelines keep their
+/// facts (`RAVANA_PIPELINE_FACTS_KEPT`), else each stage's hash compared
+/// with the bake shaders' at every bind.
 pub fn bakes_with(pipeline: &Pipeline) -> bool {
     budget(&BAKE, BAKE_DEFAULT) > 0
-        && pipeline
-            .stages()
-            .iter()
-            .any(|shader| BAKE_SHADERS.contains(&shader.short.as_str()))
+        && if crate::pipeline::facts_kept() {
+            pipeline.bake_stage()
+        } else {
+            pipeline
+                .stages()
+                .iter()
+                .any(|shader| is_bake_shader(&shader.short))
+        }
+}
+
+/// Whether the shader of short hash `short` is a bake shader.
+pub fn is_bake_shader(short: &str) -> bool {
+    BAKE_SHADERS.contains(&short)
 }
 
 /// What a bake draw's shape is judged by: whether a depth target is
