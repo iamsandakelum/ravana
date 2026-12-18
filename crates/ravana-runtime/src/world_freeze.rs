@@ -15,6 +15,16 @@
 //! frames the loop went on drawing and the time of day. Build 1.0.2.1
 //! only, the pause's two request functions, the timer update's taking of
 //! them and its reads of the clocks checked first.
+//!
+//! With `RAVANA_FREEZE_SCALE`, a scale from 0 to 1, the world is held by
+//! the game's own time scale instead of its pause: one of the seven scales
+//! the timer update takes the least of each frame as the step of the
+//! game's clock is held at that value for the window and given back after,
+//! so the frames are drawn as in play, every pass on, the sun's cascades
+//! and its distant traces among them, which the pause leaves out. A value
+//! the game writes there inside the window is written over within a few
+//! milliseconds, counted and said at the end. The timer update's read of
+//! that scale and the one write of it the game has are checked first.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -25,6 +35,10 @@ use ravana_sys::patch;
 /// `RAVANA_FREEZE`: from when, in seconds after the game opens its input,
 /// and for how long the world stands still.
 static FREEZE: Text = Text::new("RAVANA_FREEZE");
+
+/// `RAVANA_FREEZE_SCALE`: the game's time scale the world is held at
+/// instead of its pause.
+static SCALE: Text = Text::new("RAVANA_FREEZE_SCALE");
 
 /// Whether the world is held still now.
 static HOLDING: AtomicBool = AtomicBool::new(false);
@@ -89,6 +103,22 @@ const READS: [(usize, [u8; 6]); 2] = [
 /// How often the holder looks at the input's clock and the pause.
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 
+/// One of the game's seven time scales, a float: the timer update takes
+/// the least of them each frame as the step of the game's clock, and only
+/// the slow motion whose write is [`SCALE_WRITE`] sets this one.
+const SCALE_AT: usize = 0x6DD_8904;
+
+/// The timer update's read of [`SCALE_AT`] among the seven:
+/// `vmovss xmm2, [rip + 0x4bb22a1]`.
+const SCALE_READ: (usize, [u8; 8]) = (0x222_665B, [0xC5, 0xFA, 0x10, 0x15, 0xA1, 0x22, 0xBB, 0x04]);
+
+/// The game's one write of [`SCALE_AT`]: `vmovss [rip + 0x5e4faec], xmm0`.
+const SCALE_WRITE: (usize, [u8; 8]) =
+    (0x0F8_8E10, [0xC5, 0xFA, 0x11, 0x05, 0xEC, 0xFA, 0xE4, 0x05]);
+
+/// How often the scale is looked at and written over while it is held.
+const KEEP_EVERY: Duration = Duration::from_millis(2);
+
 /// How often a line tells the clocks while the world stands still.
 const LINE_EVERY: Duration = Duration::from_secs(1);
 
@@ -119,6 +149,19 @@ fn byte(address: usize) -> Option<u8> {
 fn word(address: usize) -> Option<u32> {
     let mut out = [0_u8; 4];
     ravana_sys::safe::read(address, &mut out).then(|| u32::from_le_bytes(out))
+}
+
+/// The float at `address`, none where it cannot be read.
+fn float(address: usize) -> Option<f32> {
+    word(address).map(f32::from_bits)
+}
+
+/// The time scale `text` asks for: a number from 0 to 1.
+fn scale_of(text: &str) -> Option<f32> {
+    text.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|scale| (0.0..=1.0).contains(scale))
 }
 
 /// The clocks of the image at `base`, none where one cannot be read.
@@ -205,10 +248,47 @@ fn hold(base: usize, (from, length): (f64, f64)) {
     tracing::info!(target: "host", ended, "the world moves again (RAVANA_FREEZE)");
 }
 
+/// Holds the world of the image at `base` still by the game's time scale
+/// at `scale` from `from` seconds after the game opens its input for
+/// `length` seconds, then gives the scale back as it was.
+fn hold_scaled(base: usize, (from, length): (f64, f64), scale: f32) {
+    while !reached(from) {
+        std::thread::sleep(LOOK_EVERY);
+    }
+    let address = base + SCALE_AT;
+    let had = float(address).unwrap_or(1.0);
+    let set = ravana_sys::safe::write(address, &scale.to_le_bytes());
+    HOLDING.store(true, Ordering::Relaxed);
+    tracing::info!(target: "host", from, seconds = length, scale, had, set, "the world is held still: the game's time scale held, every pass drawn as in play, every timeline a step of nothing (RAVANA_FREEZE_SCALE)");
+    let mut written_over = 0_u32;
+    let mut before = clocks(base);
+    let mut since = Instant::now();
+    while !reached(from + length) {
+        std::thread::sleep(KEEP_EVERY);
+        if float(address).is_some_and(|now| now.to_bits() != scale.to_bits())
+            && ravana_sys::safe::write(address, &scale.to_le_bytes())
+        {
+            written_over += 1;
+        }
+        if since.elapsed() >= LINE_EVERY {
+            let now = clocks(base);
+            if let (Some(before), Some(now)) = (before, now) {
+                tell(base, before, now, since.elapsed());
+            }
+            before = now;
+            since = Instant::now();
+        }
+    }
+    HOLDING.store(false, Ordering::Relaxed);
+    let given_back = ravana_sys::safe::write(address, &had.to_le_bytes());
+    tracing::info!(target: "host", given_back, written_over, "the world moves again: the time scale given back (RAVANA_FREEZE_SCALE)");
+}
+
 /// Starts the holder of the freeze `RAVANA_FREEZE` asks for in the image
 /// at `base` whose executable hashes to `build`, where the build is the
 /// known one and its pause's requests, their taking and the clocks' reads
-/// are where they were found. Called before the game runs.
+/// are where they were found, or with `RAVANA_FREEZE_SCALE` the time
+/// scale's read and write. Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
     let Some(text) = FREEZE.get() else {
         return;
@@ -238,9 +318,26 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         tracing::warn!(target: "host", offset = format_args!("{offset:#x}"), "the game's pause differs from the known build's; the world is not held (RAVANA_FREEZE)");
         return;
     }
+    let scale = SCALE.get().map(|text| (text, scale_of(text)));
+    if let Some((text, None)) = scale {
+        tracing::warn!(target: "host", text, "a time scale to hold is not a number from 0 to 1; the world is not held (RAVANA_FREEZE_SCALE)");
+        return;
+    }
+    let scale = scale.and_then(|(_, scale)| scale);
+    if scale.is_some()
+        && let Some((offset, _)) = [SCALE_READ, SCALE_WRITE]
+            .into_iter()
+            .find(|(offset, bytes)| !patch::holds(base + offset, bytes))
+    {
+        tracing::warn!(target: "host", offset = format_args!("{offset:#x}"), "the game's time scale differs from the known build's; the world is not held (RAVANA_FREEZE_SCALE)");
+        return;
+    }
     let started = std::thread::Builder::new()
         .name("ravana freeze".to_owned())
-        .spawn(move || hold(base, window));
+        .spawn(move || match scale {
+            Some(scale) => hold_scaled(base, window, scale),
+            None => hold(base, window),
+        });
     if let Err(error) = started {
         tracing::warn!(target: "host", %error, "the holder of the world could not start (RAVANA_FREEZE)");
     }
@@ -250,7 +347,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
 mod tests {
     use super::{
         ASK_AT, ASK_CODE, END_ASKED, END_AT, END_CODE, GAME_CLOCK, LOOP_FRAMES, PAUSE_ASKED,
-        PAUSED, READS, TAKE_AT, TAKE_CODE, lifted,
+        PAUSED, READS, SCALE_AT, SCALE_READ, SCALE_WRITE, TAKE_AT, TAKE_CODE, lifted, scale_of,
     };
 
     /// The address the 4-byte displacement at `at` of the code at
@@ -298,6 +395,26 @@ mod tests {
         assert_eq!(named(game_at, &game_code, 2, 6), GAME_CLOCK);
     }
 
+    /// The timer update's read and the game's write of the held scale both
+    /// name it.
+    #[test]
+    fn the_scale_read_and_write_name_the_scale() {
+        let [(read_at, read_code), (write_at, write_code)] = [SCALE_READ, SCALE_WRITE];
+        assert_eq!(named(read_at, &read_code, 4, 8), SCALE_AT);
+        assert_eq!(named(write_at, &write_code, 4, 8), SCALE_AT);
+    }
+
+    /// A scale to hold is a number from 0 to 1.
+    #[test]
+    fn a_scale_is_a_number_from_0_to_1() {
+        assert_eq!(scale_of("0"), Some(0.0));
+        assert_eq!(scale_of(" 0.25 "), Some(0.25));
+        assert_eq!(scale_of("1"), Some(1.0));
+        assert_eq!(scale_of("1.5"), None);
+        assert_eq!(scale_of("-0.1"), None);
+        assert_eq!(scale_of("slow"), None);
+    }
+
     /// The pause is asked for again only where Ravana asked for it, the
     /// request was taken and the pause is off.
     #[test]
@@ -321,6 +438,8 @@ mod tests {
             (TAKE_AT, &TAKE_CODE[..]),
             (READS[0].0, &READS[0].1[..]),
             (READS[1].0, &READS[1].1[..]),
+            (SCALE_READ.0, &SCALE_READ.1[..]),
+            (SCALE_WRITE.0, &SCALE_WRITE.1[..]),
         ] {
             assert_eq!(
                 crate::tests::image_bytes(&game, u32::try_from(offset).unwrap(), bytes.len()),
