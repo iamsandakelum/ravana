@@ -11,8 +11,10 @@
 //! into the destination ranges in order, in plain copies split at every
 //! range's end; a null range on either side is passed over. A line a
 //! second tells the copies a frame, their slots, the microseconds the
-//! copying threads spent in them and the slots rounds made from copies
-//! into heaps in Ravana's own memory.
+//! copying threads spent in them, from one copy in sixteen timed on each
+//! thread (`RAVANA_COPY_TIMES_SAMPLED`), where every copy read the clock
+//! twice, and the slots rounds made from copies into heaps in Ravana's own
+//! memory.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -30,6 +32,15 @@ static SAME_RECORDS: Flag = Flag::new("RAVANA_SAME_RECORDS", Rule::OnUnlessZero)
 /// Whether copies leave the card side to the rounds and the draws:
 /// `RAVANA_COPIES_TO_ROUNDS`, on unless 0.
 static TO_ROUNDS: Flag = Flag::new("RAVANA_COPIES_TO_ROUNDS", Rule::OnUnlessZero);
+
+/// Whether a thread times one copy in [`TIMED_ONE_IN`] for the copies'
+/// line, its time standing for them all, rather than every copy:
+/// `RAVANA_COPY_TIMES_SAMPLED`, on unless 0.
+static TIMES_SAMPLED: Flag = Flag::new("RAVANA_COPY_TIMES_SAMPLED", Rule::OnUnlessZero);
+
+/// One copy in this many on each thread is timed where copies' times are
+/// sampled.
+const TIMED_ONE_IN: u64 = 16;
 
 #[cfg(test)]
 thread_local! {
@@ -65,11 +76,29 @@ pub fn to_rounds() -> bool {
     TO_ROUNDS.on()
 }
 
-/// Counts a copy of `slots` slots begun at `began` among this thread's,
-/// adding them to [`COUNTS`] every 64 copies, the line given to the meter
-/// with the first.
-fn counted(slots: u32, began: Instant) {
-    let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+/// When this thread times the copy it makes now: always, or with
+/// `RAVANA_COPY_TIMES_SAMPLED` one copy in [`TIMED_ONE_IN`] of those it
+/// counts, the time standing for that many.
+fn timing() -> Option<(Instant, u64)> {
+    if !TIMES_SAMPLED.on() {
+        return Some((Instant::now(), 1));
+    }
+    let copies = HELD.with(|held| held.get()[0]);
+    copies
+        .is_multiple_of(TIMED_ONE_IN)
+        .then(|| (Instant::now(), TIMED_ONE_IN))
+}
+
+/// Counts a copy of `slots` slots among this thread's, with its time where
+/// `timed` began timing it, times the copies that time stands for, adding
+/// them to [`COUNTS`] every 64 copies, the line given to the meter with
+/// the first.
+fn counted(slots: u32, timed: Option<(Instant, u64)>) {
+    let nanos = timed.map_or(0, |(began, standing)| {
+        u64::try_from(began.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(standing)
+    });
     HELD.with(|held| {
         let [copies, total, spent] = held.get();
         let now = [
@@ -169,7 +198,7 @@ pub unsafe extern "system" fn simple(
     if step == 0 || count == 0 {
         return;
     }
-    let began = Instant::now();
+    let timed = timing();
     if destination != 0 && source != 0 {
         let slots = usize::try_from(count).unwrap_or(0);
         let bytes = usize::try_from(step).unwrap_or(0);
@@ -180,7 +209,7 @@ pub unsafe extern "system" fn simple(
     } else {
         heap::follow_range(destination, count, step);
     }
-    counted(count, began);
+    counted(count, timed);
 }
 
 /// The ranges `count` starts at `starts` give, each `sizes`' count of
