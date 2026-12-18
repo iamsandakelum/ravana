@@ -37,6 +37,7 @@ mod object;
 mod own;
 mod pacing;
 mod pages;
+mod patterns_held;
 mod pipeline;
 mod placed;
 mod queue;

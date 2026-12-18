@@ -11,7 +11,10 @@
 //! Records are decoded with no lock unless `RAVANA_VIEW_TABLE_UNLOCKED=0`,
 //! from the entries and patterns kept again for it, `unlocked`; with
 //! `RAVANA_VIEW_TABLE_CHECK=1` every such read is read under the lock too
-//! and a difference counted and said.
+//! and a difference counted and said. A pattern keeps its number for the
+//! run, and each thread holds the patterns it numbered lately
+//! (`RAVANA_PATTERNS_HELD`), so a placed view's write finds its pattern's
+//! number with no lock where its thread wrote one of that pattern before.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -258,13 +261,84 @@ fn token_words(view: &TitleView) -> Option<(u32, u32)> {
 }
 
 /// The number of `pattern`, given one when it has none and fewer than 2^22
-/// are given.
+/// are given: from the patterns this thread holds where it holds it, with
+/// `RAVANA_PATTERNS_HELD`, else from the table, then held.
 fn pattern_number(pattern: Pattern) -> Option<u32> {
+    if !held_on() {
+        return numbered(pattern);
+    }
+    let place = held_place(&pattern);
+    let found = HELD.with_borrow(|held| match held.get(place) {
+        Some(Some((kept, number))) if *kept == pattern => Some(*number),
+        _ => None,
+    });
+    if found.is_some() {
+        return found;
+    }
+    let number = numbered(pattern)?;
+    HELD.with_borrow_mut(|held| {
+        if held.is_empty() {
+            held.resize(HELD_PATTERNS, None);
+        }
+        if let Some(kept) = held.get_mut(place) {
+            *kept = Some((pattern, number));
+        }
+    });
+    Some(number)
+}
+
+/// The number of `pattern` from the table, given one when it has none and
+/// fewer than 2^22 are given.
+fn numbered(pattern: Pattern) -> Option<u32> {
     let found = shared().numbers.get(&pattern).copied();
     match found {
         Some(number) => Some(number),
         None => alone().number(pattern),
     }
+}
+
+/// Whether each thread holds the patterns it numbered lately:
+/// `RAVANA_PATTERNS_HELD`, on unless 0.
+static PATTERNS_HELD: Flag = Flag::new("RAVANA_PATTERNS_HELD", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`held_on`] says on this test thread; as the switch says
+    /// where none.
+    pub(crate) static HELD_TESTED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether threads hold the patterns they numbered,
+/// `RAVANA_PATTERNS_HELD`; in tests the test thread's word first.
+fn held_on() -> bool {
+    #[cfg(test)]
+    if let Some(tested) = HELD_TESTED.get() {
+        return tested;
+    }
+    PATTERNS_HELD.on()
+}
+
+/// The patterns a thread holds, one a place, as a power of two.
+const HELD_PATTERNS: usize = 1024;
+
+thread_local! {
+    /// The patterns this thread numbered lately, each at the place its
+    /// hash gives, with its number: a pattern keeps its number for the
+    /// run, so none held goes stale, and a pattern at another's place
+    /// takes it.
+    static HELD: std::cell::RefCell<Vec<Option<(Pattern, u32)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The place among a thread's held patterns of `pattern`: the high bits
+/// of a multiplicative hash of its words.
+fn held_place(pattern: &Pattern) -> usize {
+    let mut hash = u64::from(pattern.0);
+    for &word in pattern.1.iter().chain(&pattern.2) {
+        hash = (hash.rotate_left(5) ^ u64::from(word)).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    usize::try_from(hash >> (u64::BITS - HELD_PATTERNS.trailing_zeros())).unwrap_or(0)
 }
 
 /// The view the record words `(i, g)` name: `None` for an entry at an
