@@ -56,7 +56,10 @@ impl Flag {
         }
     }
 
-    /// Whether the switch is on; read the first time it is asked.
+    /// Whether the switch is on; read the first time it is asked. Inlined
+    /// into its callers, so a switch read already costs them a load and a
+    /// test, not a call into this crate.
+    #[inline]
     pub fn on(&self) -> bool {
         *self
             .value
@@ -64,6 +67,7 @@ impl Flag {
     }
 
     /// The variable's name.
+    #[inline]
     pub fn name(&self) -> &'static str {
         self.name
     }
@@ -89,6 +93,8 @@ impl Number {
 
     /// The number, `None` when the switch is unset or not a whole number
     /// (spaces around it are allowed); read the first time it is asked.
+    /// Inlined into its callers, as [`Flag::on`] is.
+    #[inline]
     pub fn get(&self) -> Option<i64> {
         *self
             .value
@@ -97,11 +103,13 @@ impl Number {
 
     /// The number, or `default` when the switch is unset or not a whole
     /// number.
+    #[inline]
     pub fn or(&self, default: i64) -> i64 {
         self.get().unwrap_or(default)
     }
 
     /// The variable's name.
+    #[inline]
     pub fn name(&self) -> &'static str {
         self.name
     }
@@ -126,12 +134,14 @@ impl Text {
     }
 
     /// The text, `None` when the switch is unset; read the first time it is
-    /// asked.
+    /// asked. Inlined into its callers, as [`Flag::on`] is.
+    #[inline]
     pub fn get(&self) -> Option<&str> {
         self.value.get_or_init(|| read(self.name)).as_deref()
     }
 
     /// The variable's name.
+    #[inline]
     pub fn name(&self) -> &'static str {
         self.name
     }
