@@ -11,12 +11,18 @@
 //! round's from the write log, and one into a heap in Ravana's own memory
 //! is marked for the round in a bit of its slot, with no lock. A view heap
 //! carries what the heap passes keep of it, made once, so a slot made or a
-//! table read reaches its heap's state with no lock of every heap's.
+//! table read reaches its heap's state with no lock of every heap's. The
+//! registry is kept whole in 16 shards, each behind a lock on lines of
+//! memory of its own, a thread reading only its own shard and a change
+//! made in all of them (`RAVANA_HEAP_REGISTRY_SHARDED`), so the game's
+//! threads writing descriptors at once never meet on the lock's line.
 
 use std::alloc::Layout;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
+
+use ravana_core::switches::{Flag, Rule};
 
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12DescriptorHeap, ID3D12DeviceChild, ID3D12Object, ID3D12Pageable,
@@ -39,8 +45,95 @@ const ALIGNMENT: usize = 64;
 const SHADER_VISIBLE: u32 = 1;
 
 /// The shader-visible heaps of views or samplers: start, end and the heap
-/// object.
-static REGISTRY: RwLock<Vec<(usize, usize, usize)>> = RwLock::new(Vec::new());
+/// object, whole in every shard.
+static REGISTRY: Registry = Registry::new();
+
+/// The registry's shards.
+const SHARDS: usize = 16;
+
+/// Whether each thread reads a shard of the registry of its own:
+/// `RAVANA_HEAP_REGISTRY_SHARDED`, on unless 0.
+static SHARDED: Flag = Flag::new("RAVANA_HEAP_REGISTRY_SHARDED", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`sharded`] says on this test thread; as the switch says where
+    /// none.
+    pub(crate) static SHARDED_TESTED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether this thread reads a shard of its own, `RAVANA_HEAP_REGISTRY_SHARDED`;
+/// in tests the test thread's word first.
+fn sharded() -> bool {
+    #[cfg(test)]
+    if let Some(tested) = SHARDED_TESTED.get() {
+        return tested;
+    }
+    SHARDED.on()
+}
+
+/// The shard the next thread to read the registry takes.
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// The shard this thread reads, once it read one.
+    static MY_SHARD: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// The registered heaps: start, end and the heap object.
+type Registered = Vec<(usize, usize, usize)>;
+
+/// One shard of the registry, on lines of memory of its own.
+#[derive(Debug)]
+#[repr(align(128))]
+struct Shard(RwLock<Registered>);
+
+/// The registry, whole in each of its shards.
+#[derive(Debug)]
+struct Registry {
+    /// The shards.
+    shards: [Shard; SHARDS],
+}
+
+impl Registry {
+    /// No heap in any shard.
+    const fn new() -> Self {
+        Self {
+            shards: [const { Shard(RwLock::new(Vec::new())) }; SHARDS],
+        }
+    }
+
+    /// The shard this thread reads, held for reading: its own with the
+    /// switch on, taken in turn at its first read, else the first.
+    fn read(&self) -> RwLockReadGuard<'_, Registered> {
+        let at = if sharded() {
+            MY_SHARD.with(|mine| {
+                if mine.get() == usize::MAX {
+                    mine.set(NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS);
+                }
+                mine.get()
+            })
+        } else {
+            0
+        };
+        self.shards
+            .get(at)
+            .map_or(&self.shards[0], |shard| shard)
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every shard changed by `change`, one after another, each held for
+    /// writing while it changes: once done, no reader holds the registry
+    /// as it was.
+    fn change(&self, change: impl Fn(&mut Registered)) {
+        for shard in &self.shards {
+            change(&mut shard.0.write().unwrap_or_else(PoisonError::into_inner));
+        }
+    }
+}
 
 /// Slots written before the heap's card side exists, each once.
 #[derive(Debug, Default)]
@@ -419,10 +512,7 @@ impl Drop for DescriptorHeap {
         crate::draw::heap_pass::forget_heap(self);
         if self.visible {
             let object = Object::<Self>::address_of(self);
-            REGISTRY
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retain(|&(_, _, heap)| heap != object);
+            REGISTRY.change(|registered| registered.retain(|&(_, _, heap)| heap != object));
         }
         if let Some(layout) = self.own {
             let memory = std::ptr::with_exposed_provenance_mut(self.start);
@@ -550,10 +640,8 @@ pub unsafe extern "system" fn create(
     };
     let made = Object::boxed(&TABLE, heap);
     if visible {
-        REGISTRY
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((start, start + size, made.expose_provenance()));
+        let object = made.expose_provenance();
+        REGISTRY.change(|registered| registered.push((start, start + size, object)));
     }
     unsafe { object::give::<DescriptorHeap>(made, iid, out) }
 }
@@ -563,7 +651,7 @@ pub unsafe extern "system" fn create(
 /// does.
 pub fn in_placed(address: u64, length: u64) -> bool {
     let end = address.saturating_add(length);
-    let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    let registry = REGISTRY.read();
     registry.iter().any(|&(start, past, heap)| {
         (start as u64) < end
             && address < past as u64
@@ -575,7 +663,7 @@ pub fn in_placed(address: u64, length: u64) -> bool {
 /// Runs `visit` over every registered heap, the registry held so none
 /// goes meanwhile.
 pub fn each_visible(mut visit: impl FnMut(&DescriptorHeap)) {
-    let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    let registry = REGISTRY.read();
     for &(_, _, heap) in registry.iter() {
         visit(unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance(heap)) });
     }
@@ -626,7 +714,7 @@ pub unsafe fn heap_of(heap: usize) -> Option<Arc<PcHeap>> {
 /// heap, past the mirrored slots, or without a card side.
 pub fn gpu_table(handle: u64) -> Option<u64> {
     let handle = usize::try_from(handle).ok()?;
-    let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    let registry = REGISTRY.read();
     let &(_, _, heap) = registry
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))?;
@@ -640,7 +728,7 @@ pub fn gpu_table(handle: u64) -> Option<u64> {
 /// there, the registry held so the heap stays meanwhile; `None` outside
 /// every heap.
 pub fn holding<T>(handle: usize, visit: impl FnOnce(&DescriptorHeap, u32) -> T) -> Option<T> {
-    let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    let registry = REGISTRY.read();
     let &(_, _, heap) = registry
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))?;
@@ -682,7 +770,7 @@ fn each_written(first: usize, count: u32, step: u32, visit: impl Fn(&DescriptorH
     }
     let bytes = usize::try_from(u64::from(count) * u64::from(step)).unwrap_or(usize::MAX);
     let end = first.saturating_add(bytes);
-    let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    let registry = REGISTRY.read();
     let mut found = registry
         .iter()
         .filter(|&&(start, stop, _)| start < end && first < stop);
