@@ -14,7 +14,11 @@
 //! and a difference counted and said. A pattern keeps its number for the
 //! run, and each thread holds the patterns it numbered lately
 //! (`RAVANA_PATTERNS_HELD`), so a placed view's write finds its pattern's
-//! number with no lock where its thread wrote one of that pattern before.
+//! number with no lock where its thread wrote one of that pattern before;
+//! the place a pattern takes among them comes from a hash of its words in
+//! four lanes of eight bytes at once (`RAVANA_PATTERNS_HASH_WIDE`), where
+//! one word after another took a chain of 30 multiplies, the most of the
+//! write's own time in the busy streets.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -267,10 +271,19 @@ fn pattern_number(pattern: Pattern) -> Option<u32> {
     if !held_on() {
         return numbered(pattern);
     }
-    let place = held_place(&pattern);
+    let place = if wide_on() {
+        wide_place(&pattern)
+    } else {
+        held_place(&pattern)
+    };
     let found = HELD.with_borrow(|held| match held.get(place) {
         Some(Some((kept, number))) if *kept == pattern => Some(*number),
         _ => None,
+    });
+    numbered_count(if found.is_some() {
+        FOUND_HELD
+    } else {
+        FROM_TABLE
     });
     if found.is_some() {
         return found;
@@ -332,13 +345,118 @@ thread_local! {
 }
 
 /// The place among a thread's held patterns of `pattern`: the high bits
-/// of a multiplicative hash of its words.
+/// of a multiplicative hash of its words, one after another.
 fn held_place(pattern: &Pattern) -> usize {
     let mut hash = u64::from(pattern.0);
     for &word in pattern.1.iter().chain(&pattern.2) {
         hash = (hash.rotate_left(5) ^ u64::from(word)).wrapping_mul(0x517C_C1B7_2722_0A95);
     }
     usize::try_from(hash >> (u64::BITS - HELD_PATTERNS.trailing_zeros())).unwrap_or(0)
+}
+
+/// Whether a pattern's place among those held comes from its words hashed
+/// in four lanes: `RAVANA_PATTERNS_HASH_WIDE`, on unless 0.
+static HASH_WIDE: Flag = Flag::new("RAVANA_PATTERNS_HASH_WIDE", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`wide_on`] says on this test thread; as the switch says
+    /// where none.
+    pub(crate) static WIDE_TESTED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether patterns' places come from [`wide_place`],
+/// `RAVANA_PATTERNS_HASH_WIDE`; in tests the test thread's word first.
+fn wide_on() -> bool {
+    #[cfg(test)]
+    if let Some(tested) = WIDE_TESTED.get() {
+        return tested;
+    }
+    HASH_WIDE.on()
+}
+
+/// The multipliers of [`wide_place`]'s four lanes, odd and of mixed bits.
+const LANE_KEYS: [u64; 4] = [
+    0x9E37_79B9_7F4A_7C15,
+    0xC2B2_AE3D_27D4_EB4F,
+    0x1656_67B1_9E37_79F9,
+    0x85EB_CA77_C2B2_AE63,
+];
+
+/// The place among a thread's held patterns of `pattern`, as
+/// [`held_place`] gives one, from a hash of its words two at a time in
+/// four lanes that do not wait on one another, joined and mixed at the
+/// end: a chain of four multiplies a lane where one hash took 30.
+fn wide_place(pattern: &Pattern) -> usize {
+    let mut lanes = [u64::from(pattern.0), 1, 2, 3];
+    for (at, &[low, high]) in pattern
+        .1
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .chain(pattern.2.as_chunks::<2>().0)
+        .enumerate()
+    {
+        let lane = at % LANE_KEYS.len();
+        let words = u64::from(low) | u64::from(high) << 32;
+        lanes[lane] = (lanes[lane] ^ words).wrapping_mul(LANE_KEYS[lane]);
+    }
+    let [a, b, c, d] = lanes;
+    let mut hash = a ^ b.rotate_left(17) ^ c.rotate_left(31) ^ d.rotate_left(47);
+    hash = (hash ^ hash >> 32).wrapping_mul(LANE_KEYS[0]);
+    hash ^= hash >> 29;
+    usize::try_from(hash >> (u64::BITS - HELD_PATTERNS.trailing_zeros())).unwrap_or(0)
+}
+
+/// Since the line last spoke: placed views' patterns found among those
+/// their thread holds, and those numbered from the view table.
+static NUMBERED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Where [`NUMBERED`] counts the patterns found among those held.
+const FOUND_HELD: usize = 0;
+
+/// Where it counts those numbered from the table.
+const FROM_TABLE: usize = 1;
+
+/// Whether the patterns' line was given to the meter.
+static SPEAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// This thread's counts of [`NUMBERED`] not yet added to them.
+    static NUMBERED_HELD: crate::output::tally::Held<2> = const { crate::output::tally::Held::new() };
+}
+
+/// Counts a pattern numbered at `which` of [`NUMBERED`], on this thread
+/// first, the line given to the meter at the first.
+fn numbered_count(which: usize) {
+    if !SPEAKING.load(Ordering::Relaxed) && !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_numbered);
+    }
+    crate::output::tally::add(&NUMBERED_HELD, &NUMBERED, which);
+}
+
+/// Tells, a frame over the second's `frames`, the placed views' patterns
+/// found among those their thread holds and those numbered from the table.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts are far below 2^52"
+)]
+fn speak_numbered(frames: u64, _long: bool) {
+    let [held, table] = NUMBERED
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if held + table == 0 {
+        return;
+    }
+    let frames = frames.max(1) as f64;
+    tracing::info!(
+        target: "d3d12",
+        held = format_args!("{:.1}", held as f64 / frames),
+        table = format_args!("{:.1}", table as f64 / frames),
+        hash_wide = wide_on(),
+        "placed views' patterns numbered a frame: found among those their thread holds, and numbered from the view table (RAVANA_PATTERNS_HELD, RAVANA_PATTERNS_HASH_WIDE)"
+    );
 }
 
 /// The view the record words `(i, g)` name: `None` for an entry at an
