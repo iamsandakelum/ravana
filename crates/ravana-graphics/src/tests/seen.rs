@@ -121,6 +121,7 @@ fn plan() -> SlotPlan {
         views: Vec::new(),
         descriptors: vec![(0, 0)],
         given: Vec::new(),
+        given_key: 0,
     }
 }
 

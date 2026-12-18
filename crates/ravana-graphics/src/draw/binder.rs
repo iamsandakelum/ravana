@@ -249,6 +249,8 @@ impl Fresh<'_> {
     /// Whether the program reads descriptor `number` of the table: one it
     /// declares or one a root constant picks.
     pub fn reads(&self, number: u32) -> bool {
+        #[cfg(test)]
+        super::reads::ASKED_TESTED.set(super::reads::ASKED_TESTED.get() + 1);
         self.plan.entry(number).is_some() || self.selected.binary_search(&number).is_ok()
     }
 }

@@ -720,6 +720,7 @@ fn slot_plan(offsets: &[u32], cbv: bool, views: Vec<View>) -> SlotPlan {
         entries,
         views,
         given: Vec::new(),
+        given_key: 0,
     }
 }
 

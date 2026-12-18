@@ -47,7 +47,7 @@ use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::write::{constant, placed_resource, shader_resource};
 use crate::draw::binder::{Fresh, Heaps};
 use crate::draw::lists::{HADS, Had};
-use crate::draw::plan::{Entry, SlotPlan};
+use crate::draw::plan::{Entry, SlotPlan, TablePlan};
 use crate::draw::run::CardHeaps;
 use crate::draw::tables::{FreshKey, records_hash_at};
 use crate::host::Host;
@@ -58,7 +58,7 @@ use crate::resource::formats::ResourceDescription;
 use crate::resource::objects::create_at;
 
 /// A method taking only the object and giving a count.
-type Count = unsafe extern "system" fn(*mut c_void) -> u32;
+pub(super) type Count = unsafe extern "system" fn(*mut c_void) -> u32;
 
 /// A shader-visible title view heap of `count` slots.
 fn view_heap(count: u32) -> *mut c_void {
@@ -79,7 +79,7 @@ fn view_heap(count: u32) -> *mut c_void {
 }
 
 /// A buffer of 8 KiB over title memory at `start`.
-fn buffer(start: u64) -> *mut c_void {
+pub(super) fn buffer(start: u64) -> *mut c_void {
     let description = ResourceDescription {
         dimension: 1,
         width: 8192,
@@ -154,6 +154,7 @@ fn plan_of(kinds: &[ResourceKind]) -> SlotPlan {
         views: Vec::new(),
         descriptors: numbers.zip(0..).collect(),
         given: Vec::new(),
+        given_key: 0,
     }
 }
 
@@ -186,14 +187,14 @@ fn write_views(
 
 /// 8 KiB of title memory on 256 bytes inside `backing`, 256 bytes more
 /// than that: its start.
-fn on_256(backing: &[u8]) -> u64 {
+pub(super) fn on_256(backing: &[u8]) -> u64 {
     (backing.as_ptr().expose_provenance() as u64).next_multiple_of(256)
 }
 
 /// A title heap as large as the card's view heap on `host`, its card side
 /// made with a staged region: the heap and its card side; none, the heap
 /// let go, on a card that shows every title slot.
-fn large_heap(host: &Host) -> Option<(*mut c_void, Arc<PcHeap>)> {
+pub(super) fn large_heap(host: &Host) -> Option<(*mut c_void, Arc<PcHeap>)> {
     let count = host.views().views;
     let views = view_heap(count);
     let state = unsafe { Object::<DescriptorHeap>::state(views) };
@@ -376,10 +377,13 @@ fn constant_buffers_read_as_root_views_are_left_out_of_lists() {
         ResourceKind::Srv,
         ResourceKind::Cbv,
     ];
-    let rooted = SlotPlan {
-        given: vec![1, 2, 4],
-        ..plan_of(&kinds)
-    };
+    let rooted = TablePlan {
+        slots: vec![plan_of(&kinds)],
+        order: Vec::new(),
+    }
+    .given(&[(1, 1), (1, 2), (1, 4)])
+    .slots
+    .swap_remove(0);
     let through_views = plan_of(&kinds);
     let table = Fresh {
         handle: state.handle(past).unwrap() as u64,
@@ -742,7 +746,7 @@ fn key_at(state: &DescriptorHeap, slot: u32) -> u64 {
 /// Copies the `count` records from title slot `from` of `state` to each of
 /// `places`, as the game fills a table anew for a call, the copies left to
 /// the rounds.
-fn fill_again(state: &DescriptorHeap, (from, count): (u32, u32), places: &[u32]) {
+pub(super) fn fill_again(state: &DescriptorHeap, (from, count): (u32, u32), places: &[u32]) {
     crate::descriptor::copy::TESTED.set(true);
     for &to in places {
         let (to, from) = (state.handle(to).unwrap(), state.handle(from).unwrap());
@@ -1177,6 +1181,7 @@ fn plan_reading(read: &[u32]) -> SlotPlan {
         views: Vec::new(),
         descriptors: read.iter().copied().zip(0..).collect(),
         given: Vec::new(),
+        given_key: 0,
     }
 }
 
@@ -1184,7 +1189,7 @@ fn plan_reading(read: &[u32]) -> SlotPlan {
 /// while what they rest on stands, standing alone and by kind, records read
 /// once, staged slots readied once, and the memory table's answers and
 /// staged views trusted by their regions; else none of it.
-fn readying(on: bool) {
+pub(super) fn readying(on: bool) {
     crate::draw::tables::READY_TESTED.set(on);
     crate::draw::tables::RECORDS_TESTED.set(on);
     crate::draw::tables::KIND_TESTED.set(on);

@@ -52,10 +52,11 @@ use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::lists::{Had, Moves, RecordsKey, Stood};
 use super::plan::DESCRIPTOR_DWORDS;
 use super::primitive::{Element, Expansion};
+use super::reads::{ByAddress, Reads};
 use super::runs::{OpenRun, Way};
 use super::seen::Lasts;
 use super::stand_ins;
-use super::tables::{FreshKey, Owing, ReadyAt, records_hash_at};
+use super::tables::{FreshKey, Inline, Owing, ReadyAt, records_hash_at};
 use super::trail::{self, Note, What};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::DescriptorHeap;
@@ -827,15 +828,15 @@ impl CardHeaps<'_> {
         Rests::Memory
     }
 
-    /// Makes the views of the entries of `table` its program reads, from
-    /// title slot `first_title` of `heap`, whose card side is `pc`, on,
-    /// `inside` of them in the heap, readable by the list's commands as
-    /// its list `words` names them, the list held as `key`, `null` the null
-    /// slot: a slot the PC heap mirrors that the list names in place made
-    /// again for the draw; the views of the entries the list readied at
-    /// `ready` not readied again where nothing they rest on moved, as the
-    /// readying of another program's entries stands for those alone, else
-    /// a staged slot through what the list readied there,
+    /// Makes the views of the entries `read` of `table` its program reads,
+    /// those of its entries in the heap, from title slot `first_title` of
+    /// `heap`, whose card side is `pc`, on, readable by the list's commands
+    /// as its list `words` names them, the list held as `key`, `null` the
+    /// null slot: a slot the PC heap mirrors that the list names in place
+    /// made again for the draw; the views of the entries the list readied
+    /// at `ready` not readied again where nothing they rest on moved, as
+    /// the readying of another program's entries stands for those alone,
+    /// else a staged slot through what the list readied there,
     /// `RAVANA_STAGED_SEEN`, the buffer objects such slots read noted open
     /// again first where a lock opened since, and any other entry as
     /// [`CardHeaps::ready_entry`] readies it, the table noted as readied at
@@ -844,10 +845,11 @@ impl CardHeaps<'_> {
         &mut self,
         (pc, heap): (&PcHeap, &DescriptorHeap),
         table: &Fresh<'_>,
-        (first_title, inside, null): (u32, u32, u32),
+        (read, first_title, null): (Reads<'_>, u32, u32),
         (words, key, ready): (&[u32], &FreshKey, Option<ReadyAt>),
     ) {
-        let read = (0..inside).filter(|&number| table.reads(number));
+        let telling = views::telling();
+        let mut by_address = ByAddress::of(table.plan);
         let seen_in = if super::seen::on() {
             self.list.seen_opened();
             pc.staged().and_then(|region| {
@@ -866,11 +868,13 @@ impl CardHeaps<'_> {
             let Some(handle) = heap.handle(slot) else {
                 continue;
             };
-            if table.plan.by_address(number) {
+            if by_address.at(number) {
                 if owing.owes(number) {
                     owing.readied(number, Rests::Memory);
                 }
-                unsafe { views::slot(self.list.number(), handle) };
+                if telling {
+                    unsafe { views::slot(self.list.number(), handle) };
+                }
                 continue;
             }
             let place = usize::try_from(number).unwrap_or(usize::MAX);
@@ -893,7 +897,9 @@ impl CardHeaps<'_> {
                 };
                 owing.readied(number, rests);
             }
-            unsafe { views::slot(self.list.number(), handle) };
+            if telling {
+                unsafe { views::slot(self.list.number(), handle) };
+            }
         }
         if owing.any()
             && let Some(stamp) = self.list.ready_stamp(before)
@@ -961,6 +967,10 @@ impl CardHeaps<'_> {
         let moves = super::lists::record_slots().then(Moves::now);
         let answers = table::answers();
         let frame = crate::queue::presents();
+        let records_once = super::tables::records_once();
+        let mirroring = staged::mirrored();
+        let checked = super::lists::check_on();
+        let mut by_address = ByAddress::of(table.plan);
         let mut words = LIST_WORDS.take();
         words.clear();
         words.reserve(usize::try_from(table.count).ok()?);
@@ -977,21 +987,18 @@ impl CardHeaps<'_> {
             let read = unsafe { record::read(handle, VIEW_TAG) };
             let key = read.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
             keys.push(key);
-            let constant = if super::tables::records_once() {
+            let constant = if records_once {
                 read.and_then(|(i, g)| record::named_constant(i, g))
             } else {
                 unsafe { constant_view(handle) }
             };
-            if table.plan.by_address(number) {
+            if by_address.at(number) {
                 words.push(null);
                 continue;
             }
             let in_slot = constant.is_none() && title_slot < mirrored;
             if in_slot
-                && (key == 0
-                    || region.is_none()
-                    || !staged::mirrored()
-                    || pc.built_key(title_slot) == key)
+                && (key == 0 || region.is_none() || !mirroring || pc.built_key(title_slot) == key)
             {
                 words.push(title_slot);
                 anywhere = false;
@@ -1023,7 +1030,7 @@ impl CardHeaps<'_> {
                     let slot = self.list.take_from(pc, 1, || heap.made_card_side())?;
                     self.make_fresh_slot(pc, heap, (title_slot, slot), None);
                     anywhere &= constant.is_some();
-                    if super::lists::check_on() {
+                    if checked {
                         self.list.listed.made_for(slot, constant);
                     }
                     slot
@@ -1748,10 +1755,13 @@ impl Heaps for CardHeaps<'_> {
             made,
             by_records,
         } = had;
-        let read = (0..inside).filter(|&number| table.reads(number));
+        let read = Reads::of(table, inside);
         if crate::list::thin::costs_on() {
             let elsewhere = made && self.list.listed.made_elsewhere(&key);
-            list_counted((made, elsewhere, by_records), read.clone().count());
+            list_counted(
+                (made, elsewhere, by_records),
+                (read.clone().count(), inside),
+            );
         }
         if super::census::on() {
             let listed = super::census::entries::Listed {
@@ -1763,32 +1773,21 @@ impl Heaps for CardHeaps<'_> {
             super::census::entries::table((pc, heap), &listed, (self.list.number(), made));
         }
         laps.lap(FreshPart::Found as usize);
+        let (in_place, elsewhere) = listed_places(pc, read.clone(), (first_title, &words));
+        let mut batch = self.list.backlog_batch(heap);
         if here {
-            let made_slots = (0..inside)
-                .filter(|&number| !table.reads(number))
-                .map(|number| first_title + number);
-            let batch = self.list.backlog_batch(heap);
-            heap_pass::table_slots(heap, made_slots, (false, false), batch);
+            let made_slots = read.clone().unread().map(|number| first_title + number);
+            heap_pass::table_slots(heap, made_slots, (false, false), batch.as_deref_mut());
         }
-        let mirrored = pc.sizing().mirrored;
-        let staged_for = |number: u32| {
-            let slot = first_title + number;
-            let place = usize::try_from(number).unwrap_or(usize::MAX);
-            staged::mirrored() && slot < mirrored && words.get(place) != Some(&slot)
-        };
-        let in_place = read.clone().filter(|&number| !staged_for(number));
-        let batch = self.list.backlog_batch(heap);
         heap_pass::table_slots(
             heap,
-            in_place.map(|n| first_title + n),
+            in_place.as_slice().iter().copied(),
             (true, false),
-            batch,
+            batch.as_deref_mut(),
         );
-        let elsewhere = read.clone().filter(|&number| staged_for(number));
-        let batch = self.list.backlog_batch(heap);
         heap_pass::table_slots(
             heap,
-            elsewhere.map(|n| first_title + n),
+            elsewhere.as_slice().iter().copied(),
             (true, true),
             batch,
         );
@@ -1796,7 +1795,7 @@ impl Heaps for CardHeaps<'_> {
         self.ready_listed(
             (pc, heap),
             table,
-            (first_title, inside, null),
+            (read, first_title, null),
             (&words, &held_as, ready),
         );
         self.list.listed.took(table.plan.slot, Arc::clone(&words));
@@ -1876,6 +1875,31 @@ impl Heaps for CardHeaps<'_> {
     fn pool(&mut self) -> Option<u64> {
         crate::structures::pool()
     }
+}
+
+/// The title slots of the entries `read` of a table from title slot
+/// `first_title` whose list gives `words`, sorted in one pass: those the
+/// list names in place, and those it names elsewhere, a staged view for a
+/// slot the PC heap `pc` mirrors, `RAVANA_STAGED_MIRRORED`; each ascending.
+fn listed_places(
+    pc: &PcHeap,
+    read: Reads<'_>,
+    (first_title, words): (u32, &[u32]),
+) -> (Inline<u32, 32>, Inline<u32, 32>) {
+    let mirrored = pc.sizing().mirrored;
+    let mirroring = staged::mirrored();
+    let mut in_place = Inline::default();
+    let mut elsewhere = Inline::default();
+    for number in read {
+        let slot = first_title + number;
+        let place = usize::try_from(number).unwrap_or(usize::MAX);
+        if mirroring && slot < mirrored && words.get(place) != Some(&slot) {
+            elsewhere.push(slot);
+        } else {
+            in_place.push(slot);
+        }
+    }
+    (in_place, elsewhere)
 }
 
 /// Notes a table's making of slot `slot` of the title view heap `heap`,
@@ -2147,33 +2171,38 @@ pub fn take_fresh_parts() -> [u64; FRESH_PARTS] {
 
 /// The counts of the tables read through lists the parts line tells, in
 /// their order.
-const LIST_COUNT_NAMES: [&str; 6] = [
+const LIST_COUNT_NAMES: [&str; 7] = [
     "calls",
     "held",
     "made",
     "elsewhere",
     "entries",
     "by_records",
+    "spanned",
 ];
 
 /// Since the parts line, with `RAVANA_THIN_COSTS=1`: the tables read through
 /// lists, those whose list the list held already, those it made, those made
 /// whose records it had made a list of at another place, the entries read,
-/// and of those held the lists found by their records elsewhere, by
+/// of those held the lists found by their records elsewhere, and the
+/// entries the tables held in the heap, read or not, by
 /// [`LIST_COUNT_NAMES`].
-static LIST_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static LIST_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 thread_local! {
     /// This thread's counts of the tables read through lists not yet in
     /// [`LIST_COUNTS`].
-    static LIST_HELD: crate::output::tally::Held<6> = const { crate::output::tally::Held::new() };
+    static LIST_HELD: crate::output::tally::Held<7> = const { crate::output::tally::Held::new() };
 }
 
 /// Counts a table read through a list: made or held already, made where
 /// the list had made one for the same records at another place
 /// (`elsewhere`), held as found by its records elsewhere (`by_records`),
-/// and its `entries` read.
-fn list_counted((made, elsewhere, by_records): (bool, bool, bool), entries: usize) {
+/// its `entries` read and the entries it holds in the heap, `spanned`.
+fn list_counted(
+    (made, elsewhere, by_records): (bool, bool, bool),
+    (entries, spanned): (usize, u32),
+) {
     use crate::output::tally::{add, add_many};
     add(&LIST_HELD, &LIST_COUNTS, 0);
     add(&LIST_HELD, &LIST_COUNTS, if made { 2 } else { 1 });
@@ -2189,6 +2218,7 @@ fn list_counted((made, elsewhere, by_records): (bool, bool, bool), entries: usiz
         4,
         u64::try_from(entries).unwrap_or(u64::MAX),
     );
+    add_many(&LIST_HELD, &LIST_COUNTS, 6, u64::from(spanned));
 }
 
 /// Since the parts line, with `RAVANA_THIN_COSTS=1`: the nanoseconds the

@@ -1,8 +1,9 @@
 //! Draws and dispatches, spec 06 3.6 to 3.10: what a draw or dispatch
 //! binds on the PC list, run on the card. So far the parts that stand on
 //! their own: rectangle lists expanded on the CPU, thread-counted and mesh
-//! dispatches, table plans of translated shaders, the pieces of tables
-//! made afresh, indirect layouts with their command signatures, the
+//! dispatches, table plans of translated shaders, the entries of a table
+//! its program reads walked in order, the pieces of tables made afresh,
+//! indirect layouts with their command signatures, the
 //! clamp that bounds indirect arguments on the card and its pass that
 //! bounds many executions' at once, the user data a
 //! stage is given, the binder that sets them, render targets, the draws
@@ -56,6 +57,7 @@ pub mod past_title;
 pub mod plan;
 pub mod primitive;
 pub mod quad_mask;
+pub mod reads;
 pub mod run;
 pub mod runs;
 pub mod scratch;
