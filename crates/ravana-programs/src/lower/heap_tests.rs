@@ -1148,7 +1148,8 @@ fn tables_among_the_title_slots_read_a_view_of_nothing_past_them() {
 /// entry's, whatever the title slots the host shows, as the host made every
 /// word; a word at or past the null slot reads the null slot's view. The
 /// list form declares the lists' root view and reads the list word, not the
-/// table word; the plain form does neither.
+/// table word, and names the two words it reads; the plain form does
+/// neither and names none.
 #[test]
 fn tables_read_through_lists_read_the_slots_their_words_name() {
     let elements = |shift: f32| -> Vec<u32> {
@@ -1198,6 +1199,8 @@ fn tables_read_through_lists_read_the_slots_their_words_name() {
     assert!(!plain.finished.root_srvs.contains(&LISTS_SLOT));
     assert_eq!(table_words(&output.user_data), 0);
     assert_eq!(table_words(&plain.user_data), 1);
+    assert_eq!(output.list_reads, [(TABLE_SLOT, 0), (TABLE_SLOT, 1)]);
+    assert_eq!(plain.list_reads, []);
     let list_word = list_word.expect("the list form reads the table's list word");
     let lanes = lanes();
     let [at_31, at_40, at_41, at_null] = &held;
@@ -1221,7 +1224,8 @@ fn tables_read_through_lists_read_the_slots_their_words_name() {
 /// past the last descriptor the program's bindings declare in the table is
 /// read the plain way, at the table's place in the heap through its table
 /// word, as the host's list of a table holds only the declared descriptors;
-/// the declared descriptor of the same table is read through the list.
+/// the declared descriptor of the same table is read through the list, the
+/// one word the program names among those it reads.
 #[test]
 fn reads_past_the_declared_descriptors_keep_the_table_word() {
     let elements = |shift: f32| -> Vec<u32> {
@@ -1264,6 +1268,7 @@ fn reads_past_the_declared_descriptors_keep_the_table_word() {
     };
     assert!(output.finished.root_srvs.contains(&LISTS_SLOT));
     assert_eq!(found(WordKind::Table), Some(6));
+    assert_eq!(output.list_reads, [(TABLE_SLOT, 0)]);
     let list_word = found(WordKind::Host(HostWord::TableList))
         .expect("the declared descriptor is read through the list");
     let lanes = lanes();
@@ -1285,6 +1290,41 @@ fn reads_past_the_declared_descriptors_keep_the_table_word() {
             wanted.extend_from_slice(&at_11[element..element + 4]);
             assert_eq!(got.as_slice(), wanted.as_slice());
         }
+    }
+}
+
+/// Tables read through lists: the words a program names among those it
+/// reads are the places it loads a descriptor from outright, a place
+/// between those its bindings declare too, which the host's list of the
+/// table must then hold; a declared place it never loads is not named.
+/// Made once and as before alike.
+#[test]
+fn list_reads_name_every_word_the_program_reads() {
+    let entries = [
+        (ResourceKind::Srv, 0, 0),
+        (ResourceKind::Srv, 16, 0),
+        (ResourceKind::Srv, 32, 0),
+    ];
+    let body = [
+        loaded(3),
+        vec![vop2("v_and_b32", INDEX, int(31), LOADED)],
+        indexed("buffer_load_format_xyzw", STORED, INDEX, 0).to_vec(),
+        indexed("buffer_load_format_xyzw", STORED + 4, INDEX, 1).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4], None);
+    let native = table_program(&words, &entries, false);
+    let facts = HostFacts {
+        table_lists: true,
+        ..past_facts(true)
+    };
+    for once in [true, false] {
+        let output = validated_with(&native, facts, handles(once));
+        assert_eq!(
+            output.list_reads,
+            [(TABLE_SLOT, 0), (TABLE_SLOT, 1)],
+            "handles made once: {once}"
+        );
     }
 }
 

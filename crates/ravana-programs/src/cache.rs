@@ -26,8 +26,9 @@
 //!             the lift (u8 0 none, 1 walks lifted then u32 count, 2 kept
 //!             then u32 length and the reason); copy registers (u32 count,
 //!             then each); listed table entries (u32 count, slot and
-//!             number each); the screen effects (u8 0 none, 1 left out, 2
-//!             kept, then u8 the effects' bits)
+//!             number each); the list words read (u8 0 not known, 1 then
+//!             u32 count, slot and number each); the screen effects (u8 0
+//!             none, 1 left out, 2 kept, then u8 the effects' bits)
 //! ```
 //!
 //! A listed program translated with the lift on is kept in a file of its
@@ -67,7 +68,7 @@ use crate::trace::View;
 const MAGIC: [u8; 4] = *b"RVPG";
 
 /// The layout version of the files.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 /// The folder of the kept translations, under the cache.
 pub const FOLDER: &str = "shaders";
@@ -535,6 +536,15 @@ impl Writer {
             self.word(word);
         }
     }
+
+    /// Adds table `entries`, root slot and number, after their count.
+    fn entries(&mut self, entries: &[(u8, u32)]) {
+        self.length(entries.len());
+        for &(slot, number) in entries {
+            self.word(u32::from(slot));
+            self.word(number);
+        }
+    }
 }
 
 /// `result` as a kept file's bytes.
@@ -620,10 +630,13 @@ pub fn encode(result: &Result<HostProgram, String>) -> Vec<u8> {
                 }
             }
             out.words(&finished.copies);
-            out.length(program.listed.len());
-            for &(slot, number) in &program.listed {
-                out.word(u32::from(slot));
-                out.word(number);
+            out.entries(&program.listed);
+            match &program.list_reads {
+                None => out.0.push(0),
+                Some(reads) => {
+                    out.0.push(1);
+                    out.entries(reads);
+                }
             }
             match program.effects {
                 None => out.0.push(0),
@@ -696,6 +709,13 @@ impl<'a> Reader<'a> {
         let count = self.count(4)?;
         (0..count).map(|_| self.word()).collect()
     }
+
+    /// The next list of table entries, root slot and number.
+    fn entries(&mut self) -> Option<Vec<(u8, u32)>> {
+        (0..self.count(8)?)
+            .map(|_| Some((u8::try_from(self.word()?).ok()?, self.word()?)))
+            .collect()
+    }
 }
 
 /// The translation or refusal a kept file's `bytes` hold; none when they
@@ -737,6 +757,22 @@ fn traced_structures(
         _ => return None,
     };
     Some((structures, traced, lift))
+}
+
+/// The table entries a program reads as root constant views, and the
+/// list words its code reads where they are known, as a kept file holds
+/// them.
+type ListedEntries = (Vec<(u8, u32)>, Option<Vec<(u8, u32)>>);
+
+/// The [`ListedEntries`] `reader` holds next.
+fn listed_entries(reader: &mut Reader<'_>) -> Option<ListedEntries> {
+    let listed = reader.entries()?;
+    let list_reads = match reader.byte()? {
+        0 => None,
+        1 => Some(reader.entries()?),
+        _ => return None,
+    };
+    Some((listed, list_reads))
 }
 
 /// The translation `reader` holds next.
@@ -800,9 +836,7 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
         .collect::<Option<Vec<_>>>()?;
     let (structures, traced, lift) = traced_structures(reader)?;
     let copies = reader.words()?;
-    let listed = (0..reader.count(8)?)
-        .map(|_| Some((u8::try_from(reader.word()?).ok()?, reader.word()?)))
-        .collect::<Option<Vec<_>>>()?;
+    let (listed, list_reads) = listed_entries(reader)?;
     let effects = match reader.byte()? {
         0 => None,
         kind => Some(effects_note(kind, reader.byte()?)?),
@@ -839,6 +873,7 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
         structures: traced,
         lift,
         listed,
+        list_reads,
         effects,
     })
 }
@@ -932,11 +967,35 @@ mod tests {
                 },
             ],
             lift: Some(Lifted::Kept(String::from("a reason"))),
-            listed: Vec::new(),
+            listed: vec![(1, 4)],
+            list_reads: Some(vec![(0, 3), (1, 4), (1, 9)]),
             effects: Some(EffectsLeftOut::Changed(
                 ScreenEffects::DEPTH_OF_FIELD.union(ScreenEffects::HEAT_HAZE),
             )),
         }
+    }
+
+    /// The list words a program reads read back as they were kept, known,
+    /// none or not known; a note of another kind does not read.
+    #[test]
+    fn keeps_the_list_words_read() {
+        for list_reads in [Some(vec![(2, 0), (2, 57)]), Some(Vec::new()), None] {
+            let made = Ok(HostProgram {
+                list_reads,
+                ..program()
+            });
+            assert_eq!(decode(&encode(&made)), Some(made));
+        }
+        let unknown = HostProgram {
+            list_reads: None,
+            effects: None,
+            ..program()
+        };
+        let mut bytes = encode(&Ok(unknown));
+        let note = bytes.len() - 2;
+        assert_eq!(bytes[note], 0);
+        bytes[note] = 2;
+        assert_eq!(decode(&bytes), None);
     }
 
     /// A translation and a refusal read back as they were kept; a file cut

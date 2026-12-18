@@ -43,7 +43,8 @@ use crate::descriptor::view::{TitleView, placed_address};
 use crate::descriptor::write::view_at;
 use crate::draw::binder::Heaps;
 use crate::draw::heap_pass;
-use crate::draw::plan::DESCRIPTOR_DWORDS;
+use crate::draw::listing;
+use crate::draw::plan::{DESCRIPTOR_DWORDS, TablePlan};
 use crate::draw::run::CardHeaps;
 use crate::host::Host;
 use crate::list::host::HostList;
@@ -485,15 +486,23 @@ pub struct Tables<'a> {
     heap: &'a DescriptorHeap,
     /// The descriptors the program reads.
     resources: &'a [Binding],
+    /// What the program reads of its tables.
+    plan: &'a TablePlan,
 }
 
 impl<'a> Tables<'a> {
-    /// The tables of `roots` in `heap` for a program reading `resources`.
-    pub fn new(roots: &'a [Root], heap: &'a DescriptorHeap, resources: &'a [Binding]) -> Self {
+    /// The tables of `roots` in `heap` for a program reading `resources`,
+    /// its tables as `plan` says.
+    pub fn new(
+        roots: &'a [Root],
+        heap: &'a DescriptorHeap,
+        (resources, plan): (&'a [Binding], &'a TablePlan),
+    ) -> Self {
         Self {
             roots,
             heap,
             resources,
+            plan,
         }
     }
 
@@ -798,23 +807,25 @@ impl<'a> Tables<'a> {
     }
 }
 
-/// Readies the view at `place` of `roots` on the list of `card` for the
+/// Readies the view at `place` of `tables` on the list of `card` for the
 /// passes, written by them when `writes`: the PC handle they bind it by.
 /// Where the dispatch's bind made its table afresh and the table reaches
 /// the view, the scratch slot it was made in, or where it took the table's
-/// list and the list reaches the view, the slot the list names, its copy
-/// made readable as the bind makes its own entries; else its mirrored slot,
-/// readied as a draw readies its table's entries, when the slot shows it.
+/// list and the list reaches the view, the slot the list names, a word the
+/// list left out, `RAVANA_LIST_WORDS_READ`, made now as the list makes its
+/// words, its copy made readable as the bind makes its own entries; else
+/// its mirrored slot, readied as a draw readies its table's entries, when
+/// the slot shows it.
 fn readied(
     card: &mut CardHeaps<'_>,
-    roots: &[Root],
-    heap: &DescriptorHeap,
+    tables: &Tables<'_>,
     place: Place,
     writes: bool,
 ) -> Option<u64> {
-    let Some(Root::Table(table)) = roots.get(usize::from(place.slot)) else {
+    let Some(Root::Table(table)) = tables.roots.get(usize::from(place.slot)) else {
         return None;
     };
+    let heap = tables.heap;
     let handle = usize::try_from(table.checked_add(u64::from(place.dword) * 4)?).ok()?;
     let slot = heap.slot(handle)?;
     let pc = heap.card_side()?;
@@ -826,60 +837,65 @@ fn readied(
         heap_pass::table_slot(heap, slot, true);
         return Some(pc.gpu(first + number));
     }
-    let listed = card
-        .list
-        .listed
-        .taken(place.slot)
-        .and_then(|words| words.get(usize::try_from(number).ok()?).copied());
-    if let Some(listed) = listed {
+    let listed = card.list.listed.taken(place.slot).and_then(|words| {
+        let word = words.get(usize::try_from(number).ok()?).copied()?;
+        Some((word, u32::try_from(words.len()).ok()?))
+    });
+    if let Some((word, count)) = listed {
+        let left_out = tables
+            .plan
+            .slots
+            .iter()
+            .find(|plan| plan.slot == place.slot)
+            .filter(|plan| !listing::makes(plan, number));
+        let word = match left_out {
+            Some(plan) => card.listed_word((*table, count), plan, number)?,
+            None => word,
+        };
         readable(card.host, card.list, heap, slot, writes);
         heap_pass::table_slot(heap, slot, true);
-        return Some(pc.gpu(listed));
+        return Some(pc.gpu(word));
     }
     card.ready(*table, place.dword, writes);
     (slot < pc.sizing().mirrored && pc.shows(slot)).then(|| pc.gpu(slot))
 }
 
-/// The targets of the passes over `image` and `depth`, found in the
-/// tables of `roots` with the title `heaps` bound, readied on `pc` of
-/// `host`: the image for writing and the depth for reading; where the
-/// image stands for the depth, which the passes then read nothing of, or
-/// the depth is the one kept from the reflections' pre-pass, which the
-/// passes read as a root view, the view heap's null 2D shader view in the
-/// depth's place, as a shader view of the image's unordered view is no
-/// view the depth's table takes. The glass's depth and the camera's rows,
-/// where found, are readied for reading too, each left out where its slot
-/// does not show it. None when the image's or the depth's slot does not
-/// show its view.
+/// The targets of the passes over `image` and `depth`, found in `tables`
+/// with the title `heaps` bound, readied on `pc` of `host`: the image for
+/// writing and the depth for reading; where the image stands for the
+/// depth, which the passes then read nothing of, or the depth is the one
+/// kept from the reflections' pre-pass, which the passes read as a root
+/// view, the view heap's null 2D shader view in the depth's place, as a
+/// shader view of the image's unordered view is no view the depth's table
+/// takes. The glass's depth and the camera's rows, where found, are
+/// readied for reading too, each left out where its slot does not show
+/// it. None when the image's or the depth's slot does not show its view.
 pub fn bound(
     host: &Host,
     pc: &mut HostList,
-    (roots, heaps): (&[Root], [usize; 2]),
+    (tables, heaps): (&Tables<'_>, [usize; 2]),
     (image, depth): (Hit, Depth),
     (origin, camera): (Option<Hit>, Option<Place>),
 ) -> Option<Targets> {
-    let view_heap = unsafe { title_heap(heaps[0]) };
     let mut card = CardHeaps {
         host,
         list: pc,
         title: heaps,
     };
-    let image_slot = readied(&mut card, roots, view_heap, image.place, true)?;
+    let image_slot = readied(&mut card, tables, image.place, true)?;
     let null = || {
-        view_heap
+        tables
+            .heap
             .card_side()
             .map(|pc| pc.gpu(host.views().null_slot()))
     };
     let (depth_slot, kept) = match depth {
         Depth::View(hit) if hit.place == image.place => (null()?, None),
-        Depth::View(hit) => (
-            readied(&mut card, roots, view_heap, hit.place, false)?,
-            None,
-        ),
+        Depth::View(hit) => (readied(&mut card, tables, hit.place, false)?, None),
         Depth::Kept { address, .. } => (null()?, Some(address)),
     };
-    let origin_slot = origin.and_then(|hit| readied(&mut card, roots, view_heap, hit.place, false));
-    let camera_slot = camera.and_then(|place| readied(&mut card, roots, view_heap, place, false));
+    let origin_slot = origin.and_then(|hit| readied(&mut card, tables, hit.place, false));
+    let camera_slot = camera.and_then(|place| readied(&mut card, tables, place, false));
     let shape = depth.shape();
     Some(Targets {
         image: image_slot,
@@ -894,26 +910,25 @@ pub fn bound(
 }
 
 /// The targets of the pass keeping the picture's depth the reflections'
-/// pre-pass reads, `depth` among the tables of `roots` with the title
-/// `heaps` bound, readied for reading on `pc` of `host`, into the buffer at
-/// card address `kept`: the view heap's null 2D shader view in the image's
-/// place, as the pass writes no image, and the depth's size for both.
-/// None when the depth's slot does not show its view.
+/// pre-pass reads, `depth` among `tables` with the title `heaps` bound,
+/// readied for reading on `pc` of `host`, into the buffer at card address
+/// `kept`: the view heap's null 2D shader view in the image's place, as
+/// the pass writes no image, and the depth's size for both. None when the
+/// depth's slot does not show its view.
 pub fn keeping(
     host: &Host,
     pc: &mut HostList,
-    (roots, heaps): (&[Root], [usize; 2]),
+    (tables, heaps): (&Tables<'_>, [usize; 2]),
     depth: Hit,
     kept: u64,
 ) -> Option<Targets> {
-    let view_heap = unsafe { title_heap(heaps[0]) };
     let mut card = CardHeaps {
         host,
         list: pc,
         title: heaps,
     };
-    let depth_slot = readied(&mut card, roots, view_heap, depth.place, false)?;
-    let null = view_heap.card_side()?.gpu(host.views().null_slot());
+    let depth_slot = readied(&mut card, tables, depth.place, false)?;
+    let null = tables.heap.card_side()?.gpu(host.views().null_slot());
     let size = [u32::try_from(depth.shape.width).ok()?, depth.shape.height];
     Some(Targets {
         image: null,

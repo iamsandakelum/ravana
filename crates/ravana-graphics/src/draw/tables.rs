@@ -750,11 +750,30 @@ pub fn records_hash(records: &[u8]) -> u64 {
 /// `start` is the handle of a descriptor of a view heap holding `count`
 /// descriptors from it.
 pub unsafe fn records_hash_at(start: usize, count: u32) -> u64 {
-    (0..count).fold(begun(u64::from(count)), |hash, place| {
-        let at = start + usize::try_from(place).unwrap_or(0) * RECORD_BYTES;
-        let record = std::ptr::with_exposed_provenance::<[u8; HASHED_BYTES]>(at);
-        mixed(hash, u64::from(place), unsafe { record.read_unaligned() })
-    })
+    unsafe { records_hash_of(start, count, 0..count) }
+}
+
+/// The hash of the records at `places` among the `count` records from
+/// title handle `start`, each read where it lies and mixed with its place
+/// as [`records_hash_at`] mixes it, begun from `count`: the places
+/// `0..count` give [`records_hash_at`]'s hash.
+///
+/// # Safety
+///
+/// `start` is the handle of a descriptor of a view heap holding `count`
+/// descriptors from it, and each of `places` is below `count`.
+pub unsafe fn records_hash_of(
+    start: usize,
+    count: u32,
+    places: impl IntoIterator<Item = u32>,
+) -> u64 {
+    places
+        .into_iter()
+        .fold(begun(u64::from(count)), |hash, place| {
+            let at = start + usize::try_from(place).unwrap_or(0) * RECORD_BYTES;
+            let record = std::ptr::with_exposed_provenance::<[u8; HASHED_BYTES]>(at);
+            mixed(hash, u64::from(place), unsafe { record.read_unaligned() })
+        })
 }
 
 /// What a table was made ready for: the plan reading it, the depth target

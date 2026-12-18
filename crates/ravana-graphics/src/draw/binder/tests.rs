@@ -369,6 +369,7 @@ fn stage_storing(
         structures: Vec::new(),
         lift: None,
         listed: Vec::new(),
+        list_reads: Some(Vec::new()),
         effects: None,
     };
     StageBinding {
@@ -721,6 +722,8 @@ fn slot_plan(offsets: &[u32], cbv: bool, views: Vec<View>) -> SlotPlan {
         views,
         given: Vec::new(),
         given_key: 0,
+        listed: None,
+        listed_key: 0,
     }
 }
 

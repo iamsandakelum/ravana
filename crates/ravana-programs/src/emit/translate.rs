@@ -82,6 +82,12 @@ pub struct HostProgram {
     /// [`crate::emit::binding::TABLE_CBVS`] plus `k`, which the host binds
     /// at the constants' address.
     pub listed: Vec<(u8, u32)>,
+    /// The entries of its tables, by root slot and number, sorted, whose
+    /// word in their table's list its code reads, at
+    /// [`crate::emit::binding::LISTS_SLOT`]: none where they are not known,
+    /// as for code a replacement put in place, whose lists then hold every
+    /// word.
+    pub list_reads: Option<Vec<(u8, u32)>>,
     /// What leaving screen effects out did to it, where it draws one of
     /// those left out.
     pub effects: Option<EffectsLeftOut>,
@@ -454,7 +460,8 @@ pub(super) fn emit(
 
 /// The host program `lowered` makes of `program`, readied as `prepared`:
 /// the static samplers of its sampler words, comparing where the program
-/// compares, and the table descriptors a root constant indexes.
+/// compares, the table descriptors a root constant indexes and the list
+/// words its code reads.
 fn host_program(
     program: &native::Program,
     prepared: &Prepared,
@@ -475,6 +482,7 @@ fn host_program(
         structures: lowered.structures,
         lift: None,
         listed: lowered.listed,
+        list_reads: Some(lowered.list_reads),
         effects: None,
     }
 }

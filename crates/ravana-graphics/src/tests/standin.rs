@@ -101,6 +101,8 @@ fn table_plan() -> SlotPlan {
         descriptors: vec![(0, 0)],
         given: Vec::new(),
         given_key: 0,
+        listed: None,
+        listed_key: 0,
     }
 }
 

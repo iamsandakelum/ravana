@@ -721,7 +721,8 @@ fn assemble(
             .map(|((shader, translation), roots)| StageBinding {
                 shader: Arc::clone(shader),
                 plan: TablePlan::of(&translation.resources, &translation.program.views)
-                    .given(&translation.program.listed),
+                    .given(&translation.program.listed)
+                    .lists_read(translation.program.list_reads.as_deref()),
                 translation: Arc::clone(translation),
                 roots,
             })

@@ -23,7 +23,10 @@
 //! views. With `RAVANA_RECORD_SLOTS`, on unless 0, the staged slot a list
 //! made found for a record whose view shows no texture is named again for
 //! that record by the lists it makes after, with no look at the staged
-//! region, while the moves read before it was found stand.
+//! region, while the moves read before it was found stand. With
+//! `RAVANA_LIST_WORDS_READ`, on unless 0, a list makes words only for the
+//! entries a reader may read ([`super::listing`]), the null slot for the
+//! rest.
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;

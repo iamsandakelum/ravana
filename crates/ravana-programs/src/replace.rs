@@ -265,9 +265,10 @@ pub fn other_interface(program: &HostProgram, replacement: &Replacement) -> Opti
 }
 
 /// The translation `program` with `replacement`'s code in place of its
-/// own, which no form of the translation's is then said of, and no entry
-/// of its tables read as a root constant view, as a replacement reads
-/// views.
+/// own, which no form of the translation's is then said of, no entry of
+/// its tables read as a root constant view, as a replacement reads views,
+/// and no list word known read, as a replacement reads the words it was
+/// written to, so its lists hold every word.
 pub fn swapped(mut program: HostProgram, replacement: &Replacement) -> HostProgram {
     program
         .finished
@@ -275,6 +276,7 @@ pub fn swapped(mut program: HostProgram, replacement: &Replacement) -> HostProgr
         .clone_from(&replacement.container);
     program.finished.inexact.clear();
     program.listed.clear();
+    program.list_reads = None;
     program
 }
 

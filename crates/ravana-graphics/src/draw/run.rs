@@ -49,14 +49,15 @@ use super::fill_light;
 use super::fold;
 use super::heap_pass;
 use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
+use super::listing::{self, Listing};
 use super::lists::{Had, Moves, RecordsKey, Stood};
-use super::plan::DESCRIPTOR_DWORDS;
+use super::plan::{DESCRIPTOR_DWORDS, SlotPlan};
 use super::primitive::{Element, Expansion};
 use super::reads::{ByAddress, Reads};
 use super::runs::{OpenRun, Way};
 use super::seen::Lasts;
 use super::stand_ins;
-use super::tables::{FreshKey, Inline, Owing, ReadyAt, records_hash_at};
+use super::tables::{FreshKey, Inline, Owing, ReadyAt, records_hash_at, records_hash_of};
 use super::trail::{self, Note, What};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::DescriptorHeap;
@@ -152,6 +153,109 @@ struct MadeList {
     keys: Option<Box<[u64]>>,
     /// Whether a staged view it names shows a texture.
     textures: bool,
+}
+
+/// What making the words of a table's list reads once for the list: the
+/// card side and the title heap, the staged region, the moves read before
+/// the words were taken with `RAVANA_RECORD_SLOTS`, the memory table's
+/// answers, the frame, the switches the making reads, the slots the card
+/// mirrors, the table's first title slot and how many of its descriptors
+/// lie in the heap, and the null slot.
+#[derive(Clone, Copy)]
+struct Making<'a> {
+    /// The card side of the view heap.
+    pc: &'a PcHeap,
+    /// The title view heap.
+    heap: &'a DescriptorHeap,
+    /// The staged region of the card side, when it has one.
+    region: Option<&'a staged::Region>,
+    /// The moves read before the words were taken, with
+    /// `RAVANA_RECORD_SLOTS`.
+    moves: Option<Moves>,
+    /// The memory table's answers.
+    answers: u64,
+    /// The frame.
+    frame: u64,
+    /// Whether records are read once, `RAVANA_RECORDS_ONCE`.
+    records_once: bool,
+    /// Whether staged views stand for mirrored slots showing older
+    /// records, `RAVANA_STAGED_MIRRORED`.
+    mirroring: bool,
+    /// Whether lists found by their records are checked,
+    /// `RAVANA_LISTS_BY_RECORDS_CHECK`.
+    checked: bool,
+    /// The title slots the card mirrors.
+    mirrored: u32,
+    /// The table's first title slot.
+    first_title: u32,
+    /// How many of the table's descriptors lie in the heap.
+    inside: u32,
+    /// The null slot.
+    null: u32,
+}
+
+impl<'a> Making<'a> {
+    /// The making of the words of a table's list from title slot
+    /// `first_title` of `heap`, whose card side is `pc`, `inside` of its
+    /// descriptors lying in the heap, `null` the null slot, read now.
+    fn now(
+        (pc, heap): (&'a PcHeap, &'a DescriptorHeap),
+        (first_title, inside): (u32, u32),
+        null: u32,
+    ) -> Self {
+        Self {
+            pc,
+            heap,
+            region: pc.staged(),
+            moves: super::lists::record_slots().then(Moves::now),
+            answers: table::answers(),
+            frame: crate::queue::presents(),
+            records_once: super::tables::records_once(),
+            mirroring: staged::mirrored(),
+            checked: super::lists::check_on(),
+            mirrored: pc.sizing().mirrored,
+            first_title,
+            inside,
+            null,
+        }
+    }
+}
+
+/// The word a table's list gives one entry, with what bears on the list:
+/// the key of the entry's record where the entry lies in the heap, whether
+/// the word is the table's own alone, a title slot named by its place or a
+/// scratch slot made for a view other than constants, which a table of the
+/// same records elsewhere may not name, and whether a staged view it names
+/// shows a texture.
+#[derive(Debug, Clone, Copy)]
+struct EntryWord {
+    /// The word.
+    word: u32,
+    /// The key of the entry's record, 0 for none; none past the heap.
+    key: Option<u64>,
+    /// Whether the word is the table's own alone.
+    placed: bool,
+    /// Whether a staged view it names shows a texture.
+    texture: bool,
+}
+
+impl EntryWord {
+    /// `word` for an entry whose record's key is `key`, none past the heap,
+    /// shared by tables of the same records, naming no texture.
+    const fn plain(word: u32, key: Option<u64>) -> Self {
+        Self {
+            word,
+            key,
+            placed: false,
+            texture: false,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The words the lists made on this test thread made for their entries.
+    pub(crate) static WORDS_MADE_TESTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A table's list as a bind had it: its words, the key the list holds it
@@ -937,24 +1041,17 @@ impl CardHeaps<'_> {
 
     /// The words of the list of `table`, read through lists, from title slot
     /// `first_title` of `heap`, `inside` of its descriptors lying in the
-    /// heap, each naming the slot of `pc` that shows the descriptor's view:
-    /// the null slot `null` past the heap and for a descriptor of no record;
-    /// a constant view the staged one over the copy holding it on 256 bytes
-    /// ([`CardHeaps::staged_constant`]), or one made into a scratch slot of
-    /// the list as a table made afresh makes it, over constants filled into
-    /// its scratch; a title slot the PC heap mirrors, itself; any other the
-    /// staged view of its record, made the first time a list asks for it, or
-    /// into a scratch slot of the list where it cannot be staged; and
-    /// whether a staged view it names shows a texture's copy or a registry
-    /// texture. With `keep`, the keys of its records too, 0 for a slot of
-    /// none, where the table lies whole in the heap and the list names no
-    /// slot by its place and no view that can go unseen: no title slot where
-    /// it lies and no scratch slot but a constant view's, so a table of the
-    /// same records elsewhere may name the same words while the moves they
-    /// stand on stand and no texture of theirs went. An entry whose constant
-    /// buffer the table's program reads as a root constant view,
-    /// `RAVANA_LISTS_BY_ADDRESS`, gets the null slot, no view made for it.
-    /// None when no scratch slot can be had.
+    /// heap, each naming the slot of `pc` that shows the descriptor's view,
+    /// those of the entries [`Listing`] gives made as
+    /// [`CardHeaps::entry_word`] makes each, the null slot `null` for the
+    /// rest, `RAVANA_LIST_WORDS_READ`; and whether a staged view it names
+    /// shows a texture's copy or a registry texture. With `keep`, the keys
+    /// of the records of the entries made too, 0 for a slot of none, where
+    /// the table lies whole in the heap and the list names no slot by its
+    /// place and no view that can go unseen: no title slot where it lies and
+    /// no scratch slot but a constant view's, so a table of the same records
+    /// elsewhere may name the same words while the moves they stand on stand
+    /// and no texture of theirs went. None when no scratch slot can be had.
     fn list_words(
         &mut self,
         (pc, heap): (&PcHeap, &DescriptorHeap),
@@ -962,81 +1059,25 @@ impl CardHeaps<'_> {
         (first_title, inside): (u32, u32),
         (null, keep): (u32, bool),
     ) -> Option<MadeList> {
-        let mirrored = pc.sizing().mirrored;
-        let region = pc.staged();
-        let moves = super::lists::record_slots().then(Moves::now);
-        let answers = table::answers();
-        let frame = crate::queue::presents();
-        let records_once = super::tables::records_once();
-        let mirroring = staged::mirrored();
-        let checked = super::lists::check_on();
+        let making = Making::now((pc, heap), (first_title, inside), null);
         let mut by_address = ByAddress::of(table.plan);
         let mut words = LIST_WORDS.take();
         words.clear();
-        words.reserve(usize::try_from(table.count).ok()?);
+        words.resize(usize::try_from(table.count).ok()?, null);
         let mut keys = LIST_KEYS.take();
         keys.clear();
         let mut anywhere = keep && inside == table.count;
         let mut textures = false;
-        for number in 0..table.count {
-            let title_slot = first_title + number;
-            let Some(handle) = heap.handle(title_slot).filter(|_| number < inside) else {
-                words.push(null);
-                continue;
-            };
-            let read = unsafe { record::read(handle, VIEW_TAG) };
-            let key = read.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
-            keys.push(key);
-            let constant = if records_once {
-                read.and_then(|(i, g)| record::named_constant(i, g))
-            } else {
-                unsafe { constant_view(handle) }
-            };
-            if by_address.at(number) {
-                words.push(null);
-                continue;
+        for number in Listing::of(table, table.count) {
+            let made = self.entry_word(&making, number, by_address.at(number))?;
+            keys.extend(made.key);
+            anywhere &= !made.placed;
+            textures |= made.texture;
+            if let Some(word) = words.get_mut(usize::try_from(number).ok()?) {
+                *word = made.word;
             }
-            let in_slot = constant.is_none() && title_slot < mirrored;
-            if in_slot
-                && (key == 0 || region.is_none() || !mirroring || pc.built_key(title_slot) == key)
-            {
-                words.push(title_slot);
-                anywhere = false;
-                continue;
-            }
-            if key == 0 {
-                words.push(null);
-                continue;
-            }
-            let found = self.staged_or_named(
-                (pc, heap, region),
-                (title_slot, handle, key),
-                (read, constant),
-                (frame, answers, moves),
-            );
-            let slot = match found {
-                Some((slot, texture)) => {
-                    if in_slot {
-                        staged::named_for_mirrored();
-                    }
-                    textures |= texture;
-                    slot
-                }
-                None if in_slot => {
-                    anywhere = false;
-                    title_slot
-                }
-                None => {
-                    let slot = self.list.take_from(pc, 1, || heap.made_card_side())?;
-                    self.make_fresh_slot(pc, heap, (title_slot, slot), None);
-                    anywhere &= constant.is_some();
-                    if checked {
-                        self.list.listed.made_for(slot, constant);
-                    }
-                    slot
-                }
-            };
-            words.push(slot);
+            #[cfg(test)]
+            WORDS_MADE_TESTED.set(WORDS_MADE_TESTED.get() + 1);
         }
         let made = MadeList {
             words: Arc::from(words.as_slice()),
@@ -1046,6 +1087,111 @@ impl CardHeaps<'_> {
         LIST_WORDS.set(words);
         LIST_KEYS.set(keys);
         Some(made)
+    }
+
+    /// The word a table's list gives its entry `number`, its making read
+    /// once for the list as `making` holds, the entry's constants read by
+    /// address where `given`: the null slot past the heap and for a
+    /// descriptor of no record; an entry whose constant buffer the table's
+    /// program reads as a root constant view, `RAVANA_LISTS_BY_ADDRESS`, the
+    /// null slot too, no view made for it; a constant view the staged one
+    /// over the copy holding it on 256 bytes ([`CardHeaps::staged_constant`]),
+    /// or one made into a scratch slot of the list as a table made afresh
+    /// makes it, over constants filled into its scratch; a title slot the PC
+    /// heap mirrors, itself; any other the staged view of its record, made
+    /// the first time a list asks for it, or into a scratch slot of the list
+    /// where it cannot be staged. None when no scratch slot can be had.
+    fn entry_word(&mut self, making: &Making<'_>, number: u32, given: bool) -> Option<EntryWord> {
+        let Making {
+            pc,
+            heap,
+            region,
+            null,
+            ..
+        } = *making;
+        let title_slot = making.first_title + number;
+        let Some(handle) = heap.handle(title_slot).filter(|_| number < making.inside) else {
+            return Some(EntryWord::plain(null, None));
+        };
+        let read = unsafe { record::read(handle, VIEW_TAG) };
+        let key = read.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+        let constant = if making.records_once {
+            read.and_then(|(i, g)| record::named_constant(i, g))
+        } else {
+            unsafe { constant_view(handle) }
+        };
+        if given {
+            return Some(EntryWord::plain(null, Some(key)));
+        }
+        let in_slot = constant.is_none() && title_slot < making.mirrored;
+        if in_slot
+            && (key == 0
+                || region.is_none()
+                || !making.mirroring
+                || pc.built_key(title_slot) == key)
+        {
+            return Some(EntryWord {
+                placed: true,
+                ..EntryWord::plain(title_slot, Some(key))
+            });
+        }
+        if key == 0 {
+            return Some(EntryWord::plain(null, Some(key)));
+        }
+        let found = self.staged_or_named(
+            (pc, heap, region),
+            (title_slot, handle, key),
+            (read, constant),
+            (making.frame, making.answers, making.moves),
+        );
+        let made = match found {
+            Some((slot, texture)) => {
+                if in_slot {
+                    staged::named_for_mirrored();
+                }
+                EntryWord {
+                    texture,
+                    ..EntryWord::plain(slot, Some(key))
+                }
+            }
+            None if in_slot => EntryWord {
+                placed: true,
+                ..EntryWord::plain(title_slot, Some(key))
+            },
+            None => {
+                let slot = self.list.take_from(pc, 1, || heap.made_card_side())?;
+                self.make_fresh_slot(pc, heap, (title_slot, slot), None);
+                if making.checked {
+                    self.list.listed.made_for(slot, constant);
+                }
+                EntryWord {
+                    placed: constant.is_none(),
+                    ..EntryWord::plain(slot, Some(key))
+                }
+            }
+        };
+        Some(made)
+    }
+
+    /// The word the list of `plan`'s table of `count` descriptors from
+    /// title handle `table` gives its entry `number`, made now as
+    /// [`CardHeaps::list_words`] makes it, for a reader of an entry the
+    /// list made no word for, `RAVANA_LIST_WORDS_READ`: the passes after a
+    /// program that look in its tables. None when the view heap bound does
+    /// not hold the table's start or no scratch slot can be had.
+    pub(crate) fn listed_word(
+        &mut self,
+        (table, count): (u64, u32),
+        plan: &SlotPlan,
+        number: u32,
+    ) -> Option<u32> {
+        let (heap, pc) = self.view_heap()?;
+        let first_title = heap.slot(usize::try_from(table).ok()?)?;
+        let inside = count.min(heap.count() - first_title);
+        let null = self.host.views().null_slot();
+        let making = Making::now((pc, heap), (first_title, inside), null);
+        let made = self.entry_word(&making, number, plan.by_address(number))?;
+        Some(made.word)
     }
 
     /// [`CardHeaps::staged_found`], with `RAVANA_RECORD_SLOTS`, the moves
@@ -1165,7 +1311,7 @@ impl CardHeaps<'_> {
             written: key.written,
         };
         if inside == table.count
-            && let Some(found) = self.by_records((heap, first_title), &records, moves)
+            && let Some(found) = self.by_records((heap, first_title), (table, &records), moves)
             && (!found.3 || !self.went(pc, &found.1))
         {
             return self.checked_list((pc, heap), table, (shape, null), (key, found, moves));
@@ -1199,13 +1345,14 @@ impl CardHeaps<'_> {
     }
 
     /// The list the list made for the records `records` names elsewhere, as
-    /// it stands at `moves`, the table's records read from title slot
-    /// `first_title` of `heap` on to compare with its keys whole, only where
-    /// a list was made for those records.
+    /// it stands at `moves`, the records of `table` read from title slot
+    /// `first_title` of `heap` on to compare with its keys whole, those of
+    /// the entries its list makes words for ([`Listing`]), only where a
+    /// list was made for those records.
     fn by_records(
         &mut self,
         (heap, first_title): (&DescriptorHeap, u32),
-        records: &RecordsKey,
+        (table, records): (&Fresh<'_>, &RecordsKey),
         moves: Moves,
     ) -> Option<super::lists::FoundByRecords> {
         if !self.list.listed.has_records(records) {
@@ -1213,7 +1360,7 @@ impl CardHeaps<'_> {
         }
         let mut keys = LOOKED_KEYS.take();
         keys.clear();
-        for number in 0..records.count {
+        for number in Listing::of(table, records.count) {
             let key = heap
                 .handle(first_title + number)
                 .and_then(|handle| unsafe { record::read(handle, VIEW_TAG) })
@@ -1738,11 +1885,12 @@ impl Heaps for CardHeaps<'_> {
             };
             return Some((0..table.count).map(in_place).collect());
         }
-        let given = table.plan.by_address_key();
+        let read_as = table.plan.by_address_key() ^ listing::key(table);
+        let records = unsafe { records_hash_of(start, inside, Listing::of(table, inside)) };
         let key = FreshKey {
             handle: table.handle,
             count: table.count,
-            hash: unsafe { records_hash_at(start, inside) } ^ given,
+            hash: records ^ read_as,
             written: self.list.scratch.written(),
         };
         laps.lap(FreshPart::Hashed as usize);
@@ -1758,9 +1906,10 @@ impl Heaps for CardHeaps<'_> {
         let read = Reads::of(table, inside);
         if crate::list::thin::costs_on() {
             let elsewhere = made && self.list.listed.made_elsewhere(&key);
+            let listed = Listing::of(table, inside).count();
             list_counted(
                 (made, elsewhere, by_records),
-                (read.clone().count(), inside),
+                (read.clone().count(), inside, listed),
             );
         }
         if super::census::on() {
@@ -2171,7 +2320,7 @@ pub fn take_fresh_parts() -> [u64; FRESH_PARTS] {
 
 /// The counts of the tables read through lists the parts line tells, in
 /// their order.
-const LIST_COUNT_NAMES: [&str; 7] = [
+const LIST_COUNT_NAMES: [&str; 8] = [
     "calls",
     "held",
     "made",
@@ -2179,29 +2328,32 @@ const LIST_COUNT_NAMES: [&str; 7] = [
     "entries",
     "by_records",
     "spanned",
+    "listed",
 ];
 
 /// Since the parts line, with `RAVANA_THIN_COSTS=1`: the tables read through
 /// lists, those whose list the list held already, those it made, those made
 /// whose records it had made a list of at another place, the entries read,
-/// of those held the lists found by their records elsewhere, and the
-/// entries the tables held in the heap, read or not, by
-/// [`LIST_COUNT_NAMES`].
-static LIST_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// of those held the lists found by their records elsewhere, the entries
+/// the tables held in the heap, read or not, and of those the entries
+/// whose words their lists make and whose records their keys hash,
+/// `RAVANA_LIST_WORDS_READ`, by [`LIST_COUNT_NAMES`].
+static LIST_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 thread_local! {
     /// This thread's counts of the tables read through lists not yet in
     /// [`LIST_COUNTS`].
-    static LIST_HELD: crate::output::tally::Held<7> = const { crate::output::tally::Held::new() };
+    static LIST_HELD: crate::output::tally::Held<8> = const { crate::output::tally::Held::new() };
 }
 
 /// Counts a table read through a list: made or held already, made where
 /// the list had made one for the same records at another place
 /// (`elsewhere`), held as found by its records elsewhere (`by_records`),
-/// its `entries` read and the entries it holds in the heap, `spanned`.
+/// its `entries` read, the entries it holds in the heap, `spanned`, and of
+/// those the entries its list makes words for, `listed`.
 fn list_counted(
     (made, elsewhere, by_records): (bool, bool, bool),
-    (entries, spanned): (usize, u32),
+    (entries, spanned, listed): (usize, u32, usize),
 ) {
     use crate::output::tally::{add, add_many};
     add(&LIST_HELD, &LIST_COUNTS, 0);
@@ -2212,13 +2364,10 @@ fn list_counted(
     if by_records {
         add(&LIST_HELD, &LIST_COUNTS, 5);
     }
-    add_many(
-        &LIST_HELD,
-        &LIST_COUNTS,
-        4,
-        u64::try_from(entries).unwrap_or(u64::MAX),
-    );
+    let many = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+    add_many(&LIST_HELD, &LIST_COUNTS, 4, many(entries));
     add_many(&LIST_HELD, &LIST_COUNTS, 6, u64::from(spanned));
+    add_many(&LIST_HELD, &LIST_COUNTS, 7, many(listed));
 }
 
 /// Since the parts line, with `RAVANA_THIN_COSTS=1`: the nanoseconds the

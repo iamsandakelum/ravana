@@ -33,6 +33,8 @@ fn plan(entries: Vec<Entry>) -> SlotPlan {
         descriptors: Vec::new(),
         given: Vec::new(),
         given_key: 0,
+        listed: None,
+        listed_key: 0,
     }
 }
 

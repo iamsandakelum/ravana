@@ -2,7 +2,8 @@
 //! binds on the PC list, run on the card. So far the parts that stand on
 //! their own: rectangle lists expanded on the CPU, thread-counted and mesh
 //! dispatches, table plans of translated shaders, the entries of a table
-//! its program reads walked in order, the pieces of tables made afresh,
+//! its program reads walked in order and those its list makes words for,
+//! the pieces of tables made afresh,
 //! indirect layouts with their command signatures, the
 //! clamp that bounds indirect arguments on the card and its pass that
 //! bounds many executions' at once, the user data a
@@ -49,6 +50,7 @@ pub mod gathers;
 pub mod heap_pass;
 pub mod indirect;
 pub mod kept_tables;
+pub mod listing;
 pub mod lists;
 pub mod mesh_records;
 pub mod notices;

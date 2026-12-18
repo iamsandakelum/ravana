@@ -1162,7 +1162,7 @@ pub(crate) fn after_dispatch(
     let roots = state.compute.as_slice();
     let resources = first_stage.translation.resources.as_slice();
     if program == Program::PrePass {
-        keep_depth(host, pc, (roots, heaps), (resources, &made.name), settings);
+        keep_depth(host, pc, (roots, heaps), made, settings);
         return;
     }
     let rays = layer(roots, resources);
@@ -1179,7 +1179,7 @@ pub(crate) fn after_dispatch(
         return;
     }
     let view_heap = unsafe { find::title_heap(heaps[0]) };
-    let tables = find::Tables::new(roots, view_heap, resources);
+    let tables = find::Tables::new(roots, view_heap, (resources, &first_stage.plan));
     if program == Program::Diffuse && settings.gather && planned.is_ok() && resolve_fed(&tables) {
         counted_as(program, Came::Fed);
         return;
@@ -1215,7 +1215,7 @@ pub(crate) fn after_dispatch(
         .flatten();
     let camera = room.then(|| tables.camera()).flatten();
     let extras = (origin, camera.map(|(place, _)| place));
-    let Some(targets) = find::bound(host, pc, (roots, heaps), (image, depth), extras) else {
+    let Some(targets) = find::bound(host, pc, (&tables, heaps), (image, depth), extras) else {
         unfound(program, &tables, &made.name, settings);
         return;
     };
@@ -1351,7 +1351,7 @@ fn picture(
 
 /// After a dispatch of the reflections' pre-pass, recorded on `pc` of
 /// `host` with the compute `roots` and title `heaps` bound, its program
-/// reading `resources` and named `name`: the depth it reads kept in the
+/// the first stage of `made`: the depth it reads kept in the
 /// fill light's buffer of its size by a pass right after it, while the
 /// reflections are asked for and `RAVANA_AMBIENT_SPECULAR_KEPT_DEPTH`
 /// leaves it on; said the first time. Only once that pass is recorded is
@@ -1362,7 +1362,7 @@ fn keep_depth(
     host: &Host,
     pc: &mut HostList,
     (roots, heaps): (&[Root], [usize; 2]),
-    (resources, name): (&[Binding], &str),
+    made: &HostPipeline,
     settings: &Settings,
 ) {
     let program = Program::PrePass;
@@ -1373,8 +1373,13 @@ fn keep_depth(
         count(program, false);
         return;
     }
+    let Some(stage) = made.stages.first() else {
+        return;
+    };
+    let name = made.name.as_str();
     let view_heap = unsafe { find::title_heap(heaps[0]) };
-    let tables = find::Tables::new(roots, view_heap, resources);
+    let read = (stage.translation.resources.as_slice(), &stage.plan);
+    let tables = find::Tables::new(roots, view_heap, read);
     let Some(depth) = tables.picture_depth() else {
         unfound(program, &tables, name, settings);
         return;
@@ -1392,7 +1397,7 @@ fn keep_depth(
         count(program, false);
         return;
     };
-    let Some(targets) = find::keeping(host, pc, (roots, heaps), depth, kept) else {
+    let Some(targets) = find::keeping(host, pc, (&tables, heaps), depth, kept) else {
         unfound(program, &tables, name, settings);
         return;
     };

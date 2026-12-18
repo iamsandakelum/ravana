@@ -155,6 +155,8 @@ fn plan_of(kinds: &[ResourceKind]) -> SlotPlan {
         descriptors: numbers.zip(0..).collect(),
         given: Vec::new(),
         given_key: 0,
+        listed: None,
+        listed_key: 0,
     }
 }
 
@@ -1182,6 +1184,8 @@ fn plan_reading(read: &[u32]) -> SlotPlan {
         descriptors: read.iter().copied().zip(0..).collect(),
         given: Vec::new(),
         given_key: 0,
+        listed: None,
+        listed_key: 0,
     }
 }
 
