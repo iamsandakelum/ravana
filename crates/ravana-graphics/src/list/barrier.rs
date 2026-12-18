@@ -614,8 +614,8 @@ pub fn may_lay() -> bool {
 /// `this` is a live list.
 pub unsafe extern "system" fn sync_cache(
     this: *mut c_void,
-    _flags: u32,
-    _control: u32,
+    flags: u32,
+    control: u32,
     _address: u64,
     _size: u64,
 ) -> u32 {
@@ -623,11 +623,32 @@ pub unsafe extern "system" fn sync_cache(
     if with_scopes() {
         scopes::synced(false);
         counts::count(Counted::Dropped, 1);
+        unsafe { told_cache(this, flags, control) };
         return 0;
     }
     counts::count(Counted::Uav, 1);
     unsafe { wait_for_every_access(this) };
     0
+}
+
+/// Adds to the calls list of a frame kept with its textures a cache action
+/// of the title's on the list at `this`, its `flags` and `control`, which
+/// records nothing with the title's scopes.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn told_cache(this: *mut c_void, flags: u32, control: u32) {
+    if !crate::output::capture::targets::listing_now() {
+        return;
+    }
+    let list = unsafe { Object::<List>::state(this) };
+    let fields = list.lock();
+    if let Some(host) = fields.host.as_ref() {
+        crate::output::capture::targets::op(host.number(), || {
+            format!("cache action {flags:#x} {control:#x}, nothing recorded")
+        });
+    }
 }
 
 /// `SyncBottomOfPipeX(flags, control, address, size)`, a wait for earlier
@@ -726,8 +747,27 @@ unsafe fn laid_now(this: *mut c_void, kept: &[scopes::Scope], entries: &[scopes:
     host.indirect.waited();
     host.targets.waited();
     time_barrier(host);
+    told(host, "barrier with layouts", kept);
     unsafe { laid::record(host, kept, entries) };
     title_orders(host, kept);
+}
+
+/// Adds to the calls list of a frame kept with its textures the scopes
+/// `kept` a barrier call of the title's gave `host`, `what` naming the
+/// call: each scope's syncs and accesses before and after, in hexadecimal.
+fn told(host: &HostList, what: &str, kept: &[scopes::Scope]) {
+    crate::output::capture::targets::op(host.number(), || {
+        let scopes: Vec<String> = kept
+            .iter()
+            .map(|scope| {
+                format!(
+                    "sync {:#x}>{:#x} access {:#x}>{:#x}",
+                    scope.sync[0], scope.sync[1], scope.access[0], scope.access[1]
+                )
+            })
+            .collect();
+        format!("{what}: {}", scopes.join("; "))
+    });
 }
 
 /// Stamps the card's clock ahead of a barrier of the title's about to be
@@ -782,6 +822,7 @@ unsafe fn scopes_now(this: *mut c_void, kept: &[scopes::Scope]) {
     if !host.holds_barriers() {
         time_barrier(host);
     }
+    told(host, "barrier", kept);
     host.title_barrier(kept);
     title_orders(host, kept);
 }

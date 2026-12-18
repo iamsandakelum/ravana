@@ -156,6 +156,25 @@ pub(super) fn listing(frame: u64) -> bool {
     noting(frame) && only().is_empty()
 }
 
+/// Whether `copy` is one `RAVANA_CAPTURE_ONLY` names, by address or
+/// shape; every copy is where it names none.
+pub(super) fn asked(copy: &PcTexture) -> bool {
+    let kept = only();
+    if kept.is_empty() {
+        return true;
+    }
+    let shape = unsafe { copy.texture().GetDesc() };
+    let own = (copy.format(), shape.Width, shape.Height);
+    kept.iter()
+        .any(|asked| asked.holds(copy.title_address(), own))
+}
+
+/// Whether the frame being built is kept with its textures and its order
+/// of calls, with no `RAVANA_CAPTURE_ONLY` narrowing what it keeps.
+pub fn listing_now() -> bool {
+    listing(crate::queue::presents() + 1)
+}
+
 /// Notes `copy`, which list number `list` wants in `state`, when that
 /// state writes it and the frame being built is one kept, and it is one
 /// `RAVANA_CAPTURE_ONLY` names, by address or shape, where it names any:
@@ -168,16 +187,10 @@ pub fn note(copy: &Arc<PcTexture>, state: u32, list: u64) {
     if !noting(frame) {
         return;
     }
-    let shape = unsafe { copy.texture().GetDesc() };
-    let kept = only();
-    let own = (copy.format(), shape.Width, shape.Height);
-    if !kept.is_empty()
-        && !kept
-            .iter()
-            .any(|asked| asked.holds(copy.title_address(), own))
-    {
+    if !asked(copy) {
         return;
     }
+    let shape = unsafe { copy.texture().GetDesc() };
     let mut noted = NOTED.lock().unwrap_or_else(PoisonError::into_inner);
     let known = noted
         .iter()

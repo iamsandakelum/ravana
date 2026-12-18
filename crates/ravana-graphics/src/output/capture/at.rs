@@ -136,7 +136,8 @@ pub fn end() -> Vec<Arc<PcTexture>> {
 /// stand `when` the watched call `watch` runs: its first four levels,
 /// the first level of its twins, and of its stencil plane when it has
 /// one, each left in the state the list has it in; those the list does
-/// not move are left out. Kept for the frame's present.
+/// not move are left out, as are those `RAVANA_CAPTURE_ONLY` does not
+/// name where it names any. Kept for the frame's present.
 pub fn snap(
     device: &ID3D12Device,
     list: &HostList,
@@ -145,6 +146,9 @@ pub fn snap(
 ) {
     let mut kept = Vec::new();
     for (number, copy) in copies.iter().enumerate() {
+        if !super::targets::asked(copy) {
+            continue;
+        }
         let own = (0..levels(copy).min(LEVELS)).map(|level| {
             let part = if level == 0 {
                 String::new()
