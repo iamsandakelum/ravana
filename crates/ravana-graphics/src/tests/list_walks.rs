@@ -11,7 +11,9 @@
 //! a wide table reading eight of its 128 entries. Off, each bind asks of
 //! every entry the heap holds whether the program reads it, twice when the
 //! list was held and three times when it is new at the table's place; on,
-//! it asks none and steps on the entries read alone, as often.
+//! it asks none and steps on the entries read alone, as often. A bench, run
+//! by hand in release, times binds of the wide table's list held and binds
+//! making it, the switch off and on in turn.
 
 use std::ffi::c_void;
 
@@ -334,4 +336,108 @@ fn lists_walking_the_entries_read_alone_bind_alike() {
             (0, 16)
         ]
     );
+}
+
+/// Binds held a round of the bench.
+const HELD_BINDS: u32 = 4_000;
+
+/// Places a round of the bench makes a list at.
+const MADE_PLACES: u32 = 32;
+
+/// Rounds of the bench, the switch off and on in turn.
+const BENCH_ROUNDS: usize = 16;
+
+/// The median of `times`, sorted on the way.
+fn median(times: &mut [f64]) -> f64 {
+    times.sort_by(f64::total_cmp);
+    times.get(times.len() / 2).copied().unwrap_or(0.0)
+}
+
+/// A bench, with `--ignored --nocapture` in release: a table of 128 entries
+/// past the mirrored slots whose program reads 8, its views readied as play
+/// readies them, bound by one list after another with the switch off and on
+/// in turn, 16 rounds: each round makes the list, binds it held 4,000 times
+/// and makes lists of the same records filled anew at 32 places, lists not
+/// found by their records; it tells the microseconds a held bind and a bind
+/// making its list took at the median of each way, and the paired ratios of
+/// on to off.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release"]
+#[expect(clippy::print_stdout, reason = "a bench tells its times")]
+fn lists_walking_bench() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let _calm = crate::descriptor::aside::hold_off();
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let wide = pc.sizing().mirrored + 800;
+    let title = vec![0_u8; 8192 + 256];
+    let start = on_256(&title);
+    let object = buffer(start);
+    write_typed(state, object, wide..wide + 128);
+    let places: Vec<u32> = (0..MADE_PLACES).map(|at| wide + 128 * (at + 1)).collect();
+    fill_again(state, (wide, 128), &places);
+    let plan = plan_reading(&[3, 17, 30, 44, 61, 80, 99, 127], &[]);
+    readying(true);
+    let mut held = [Vec::new(), Vec::new()];
+    let mut made = [Vec::new(), Vec::new()];
+    for round in 0..BENCH_ROUNDS {
+        let walked = round % 2 == 1;
+        READS_ONLY_TESTED.set(Some(walked));
+        let mut list = HostList::fresh(host).unwrap();
+        let mut card = CardHeaps {
+            host,
+            list: &mut list,
+            title: [views.expose_provenance(), 0],
+        };
+        let table = table_at(state, wide, (&plan, &[][..]));
+        assert!(card.list(&table).is_some());
+        let began = std::time::Instant::now();
+        for _ in 0..HELD_BINDS {
+            card.list.listed.begin_bind();
+            assert!(card.list(&table).is_some());
+        }
+        held[usize::from(walked)].push(began.elapsed().as_secs_f64() * 1e6 / f64::from(HELD_BINDS));
+        let began = std::time::Instant::now();
+        for &place in &places {
+            card.list.listed.begin_bind();
+            assert!(
+                card.list(&table_at(state, place, (&plan, &[][..])))
+                    .is_some()
+            );
+        }
+        made[usize::from(walked)]
+            .push(began.elapsed().as_secs_f64() * 1e6 / f64::from(MADE_PLACES));
+        assert!(list.reset().is_ok());
+    }
+    READS_ONLY_TESTED.set(None);
+    readying(false);
+    drop(pc);
+    let let_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    for (name, times) in [("held", &mut held), ("made", &mut made)] {
+        let mut ratios: Vec<f64> = times[1]
+            .iter()
+            .zip(&times[0])
+            .map(|(on, off)| on / off)
+            .collect();
+        println!(
+            "lists walking bench, a bind {name}: off {:.3} us, on {:.3} us at the median, on to off paired {:.3} (range {:.3}-{:.3}, {} pairs)",
+            median(&mut times[0]),
+            median(&mut times[1]),
+            median(&mut ratios),
+            ratios.first().copied().unwrap_or(0.0),
+            ratios.last().copied().unwrap_or(0.0),
+            ratios.len()
+        );
+    }
 }
