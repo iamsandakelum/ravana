@@ -221,25 +221,34 @@ fn wait_awake(most: u64, ready: impl Fn() -> bool) {
 
 /// The helpers, made and started at the first call.
 fn helpers() -> &'static Helpers {
-    started(&HELPERS, count(), "ravana-helper")
+    started(&HELPERS, count, "ravana-helper")
 }
 
 /// The landing helpers, made and started at the first call: one fewer
 /// than the threads that land, as the relay lands too.
 fn landers() -> &'static Helpers {
-    let threads = landers_for(
-        LAND_THREADS.get(),
-        std::thread::available_parallelism().ok().map(usize::from),
-    );
-    started(&LANDERS, threads - 1, "ravana-land")
+    let threads = || {
+        landers_for(
+            LAND_THREADS.get(),
+            std::thread::available_parallelism().ok().map(usize::from),
+        ) - 1
+    };
+    started(&LANDERS, threads, "ravana-land")
 }
 
-/// The helpers `kept` holds, made with `count` threads named after
-/// `name` and started at the first call.
-fn started(kept: &'static OnceLock<Helpers>, count: usize, name: &str) -> &'static Helpers {
+/// The helpers `kept` holds, made with the threads `counted` counts,
+/// named after `name`, and started at the first call: counted then alone,
+/// as the logical processors are asked of Windows, where every call of the
+/// helpers asked them.
+fn started(
+    kept: &'static OnceLock<Helpers>,
+    counted: impl FnOnce() -> usize,
+    name: &str,
+) -> &'static Helpers {
     let mut fresh = false;
     let helpers = kept.get_or_init(|| {
         fresh = true;
+        let count = counted();
         Helpers {
             queue: Mutex::new(Queues::default()),
             woken: Condvar::new(),
