@@ -11,8 +11,14 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
+use ravana_core::switches::{Flag, Rule};
 use ravana_graphics::memory::feed::{self, Event};
 use ravana_title::hooks::{Function, HeapEvents};
+
+/// Whether the hooks read the game's bytes, words and pointers with one
+/// guarded load each, where each was a guarded copy, whose string move
+/// costs more to start than the load: `RAVANA_SAFE_LOADS`, on unless 0.
+static SAFE_LOADS: Flag = Flag::new("RAVANA_SAFE_LOADS", Rule::OnUnlessZero);
 
 /// The build's table and the image's base, set before the first function
 /// is taken over.
@@ -117,24 +123,39 @@ fn bytes<const N: usize>(address: usize) -> [u8; N] {
     out
 }
 
+/// What `load` reads at `address` with one guarded load, with
+/// `RAVANA_SAFE_LOADS`: the default at address 0 or where it cannot be
+/// read, as [`bytes`] gives zeros; none without the switch.
+fn loaded<T: Default>(address: usize, load: fn(usize) -> Option<T>) -> Option<T> {
+    SAFE_LOADS.on().then(|| {
+        (address != 0)
+            .then(|| load(address))
+            .flatten()
+            .unwrap_or_default()
+    })
+}
+
 /// The byte at `address`.
 fn byte(address: usize) -> u8 {
-    bytes::<1>(address)[0]
+    loaded(address, ravana_sys::safe::load_u8).unwrap_or_else(|| bytes::<1>(address)[0])
 }
 
 /// The two-byte word at `address`.
 fn word(address: usize) -> u16 {
-    u16::from_le_bytes(bytes(address))
+    loaded(address, ravana_sys::safe::load_u16)
+        .unwrap_or_else(|| u16::from_le_bytes(bytes(address)))
 }
 
 /// The four-byte word at `address`.
 fn dword(address: usize) -> u32 {
-    u32::from_le_bytes(bytes(address))
+    loaded(address, ravana_sys::safe::load_u32)
+        .unwrap_or_else(|| u32::from_le_bytes(bytes(address)))
 }
 
 /// The eight-byte word at `address`.
 fn qword(address: usize) -> u64 {
-    u64::from_le_bytes(bytes(address))
+    loaded(address, ravana_sys::safe::load_u64)
+        .unwrap_or_else(|| u64::from_le_bytes(bytes(address)))
 }
 
 /// The address stored at `address`.

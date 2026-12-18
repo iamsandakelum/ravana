@@ -11,7 +11,9 @@
 //! ([`handled_by`]), so the plain one never runs before it.
 //!
 //! The merge kernel has an AVX2 form and a scalar one; the scalar one runs
-//! where the processor lacks AVX2.
+//! where the processor lacks AVX2. A read of one to eight bytes has a
+//! routine of one load for each width ([`load_u8`] to [`load_u64`]), where
+//! a copy of so few bytes pays a string move's start.
 
 #[cfg(test)]
 mod tests;
@@ -52,6 +54,58 @@ core::arch::global_asm!(
     "    ret",
     "ravana_safe_put32_end:",
     "ravana_safe_put32_out:",
+    "    xor eax, eax",
+    "    ret",
+    ".globl ravana_safe_load8",
+    ".globl ravana_safe_load8_end",
+    ".globl ravana_safe_load8_out",
+    ".p2align 4",
+    "ravana_safe_load8:",
+    "    movzx eax, byte ptr [rcx]",
+    "ravana_safe_load8_end:",
+    "    mov qword ptr [rdx], rax",
+    "    mov eax, 1",
+    "    ret",
+    "ravana_safe_load8_out:",
+    "    xor eax, eax",
+    "    ret",
+    ".globl ravana_safe_load16",
+    ".globl ravana_safe_load16_end",
+    ".globl ravana_safe_load16_out",
+    ".p2align 4",
+    "ravana_safe_load16:",
+    "    movzx eax, word ptr [rcx]",
+    "ravana_safe_load16_end:",
+    "    mov qword ptr [rdx], rax",
+    "    mov eax, 1",
+    "    ret",
+    "ravana_safe_load16_out:",
+    "    xor eax, eax",
+    "    ret",
+    ".globl ravana_safe_load32",
+    ".globl ravana_safe_load32_end",
+    ".globl ravana_safe_load32_out",
+    ".p2align 4",
+    "ravana_safe_load32:",
+    "    mov eax, dword ptr [rcx]",
+    "ravana_safe_load32_end:",
+    "    mov qword ptr [rdx], rax",
+    "    mov eax, 1",
+    "    ret",
+    "ravana_safe_load32_out:",
+    "    xor eax, eax",
+    "    ret",
+    ".globl ravana_safe_load64",
+    ".globl ravana_safe_load64_end",
+    ".globl ravana_safe_load64_out",
+    ".p2align 4",
+    "ravana_safe_load64:",
+    "    mov rax, qword ptr [rcx]",
+    "ravana_safe_load64_end:",
+    "    mov qword ptr [rdx], rax",
+    "    mov eax, 1",
+    "    ret",
+    "ravana_safe_load64_out:",
     "    xor eax, eax",
     "    ret",
     ".globl ravana_safe_merge_blocks",
@@ -196,6 +250,31 @@ unsafe extern "C" {
     fn ravana_safe_put32_end();
     /// Where a fault in [`ravana_safe_put32`] resumes.
     fn ravana_safe_put32_out();
+    /// The byte at `src` into `out`, zero-extended, with one load: 1, or 0
+    /// when it could not be read.
+    fn ravana_safe_load8(src: usize, out: *mut u64) -> u32;
+    /// The end of [`ravana_safe_load8`]'s faulting range.
+    fn ravana_safe_load8_end();
+    /// Where a fault in [`ravana_safe_load8`] resumes.
+    fn ravana_safe_load8_out();
+    /// The two bytes at `src` into `out`, as [`ravana_safe_load8`].
+    fn ravana_safe_load16(src: usize, out: *mut u64) -> u32;
+    /// The end of [`ravana_safe_load16`]'s faulting range.
+    fn ravana_safe_load16_end();
+    /// Where a fault in [`ravana_safe_load16`] resumes.
+    fn ravana_safe_load16_out();
+    /// The four bytes at `src` into `out`, as [`ravana_safe_load8`].
+    fn ravana_safe_load32(src: usize, out: *mut u64) -> u32;
+    /// The end of [`ravana_safe_load32`]'s faulting range.
+    fn ravana_safe_load32_end();
+    /// Where a fault in [`ravana_safe_load32`] resumes.
+    fn ravana_safe_load32_out();
+    /// The eight bytes at `src` into `out`, as [`ravana_safe_load8`].
+    fn ravana_safe_load64(src: usize, out: *mut u64) -> u32;
+    /// The end of [`ravana_safe_load64`]'s faulting range.
+    fn ravana_safe_load64_end();
+    /// Where a fault in [`ravana_safe_load64`] resumes.
+    fn ravana_safe_load64_out();
     /// The merge kernel over `blocks` 32-byte blocks (see [`merge`]):
     /// returns the blocks left, the faulting one included, and writes the
     /// blocks with new bytes and the dwords stored to `counts`.
@@ -268,7 +347,7 @@ pub struct Routine {
 }
 
 /// Every routine that touches memory that may vanish.
-fn routines() -> [Routine; 5] {
+fn routines() -> [Routine; 9] {
     [
         Routine {
             start: ravana_safe_copy as *const () as usize,
@@ -279,6 +358,26 @@ fn routines() -> [Routine; 5] {
             start: ravana_safe_put32 as *const () as usize,
             end: ravana_safe_put32_end as *const () as usize,
             failed: ravana_safe_put32_out as *const () as usize,
+        },
+        Routine {
+            start: ravana_safe_load8 as *const () as usize,
+            end: ravana_safe_load8_end as *const () as usize,
+            failed: ravana_safe_load8_out as *const () as usize,
+        },
+        Routine {
+            start: ravana_safe_load16 as *const () as usize,
+            end: ravana_safe_load16_end as *const () as usize,
+            failed: ravana_safe_load16_out as *const () as usize,
+        },
+        Routine {
+            start: ravana_safe_load32 as *const () as usize,
+            end: ravana_safe_load32_end as *const () as usize,
+            failed: ravana_safe_load32_out as *const () as usize,
+        },
+        Routine {
+            start: ravana_safe_load64 as *const () as usize,
+            end: ravana_safe_load64_end as *const () as usize,
+            failed: ravana_safe_load64_out as *const () as usize,
         },
         Routine {
             start: ravana_safe_merge_blocks as *const () as usize,
@@ -395,6 +494,36 @@ pub fn copy(dst: usize, src: usize, len: usize) -> bool {
 /// Fills `out` from `src`: false when a page could not be read.
 pub fn read(src: usize, out: &mut [u8]) -> bool {
     copy(out.as_mut_ptr().addr(), src, out.len())
+}
+
+/// The byte at `src`, read with one load: none where it could not be read.
+pub fn load_u8(src: usize) -> Option<u8> {
+    let mut value = 0_u64;
+    (unsafe { ravana_safe_load8(src, &raw mut value) } != 0)
+        .then(|| u8::try_from(value).unwrap_or(0))
+}
+
+/// The two bytes at `src`, little-endian, read with one load: none where
+/// they could not all be read.
+pub fn load_u16(src: usize) -> Option<u16> {
+    let mut value = 0_u64;
+    (unsafe { ravana_safe_load16(src, &raw mut value) } != 0)
+        .then(|| u16::try_from(value).unwrap_or(0))
+}
+
+/// The four bytes at `src`, little-endian, read with one load: none where
+/// they could not all be read.
+pub fn load_u32(src: usize) -> Option<u32> {
+    let mut value = 0_u64;
+    (unsafe { ravana_safe_load32(src, &raw mut value) } != 0)
+        .then(|| u32::try_from(value).unwrap_or(0))
+}
+
+/// The eight bytes at `src`, little-endian, read with one load: none where
+/// they could not all be read.
+pub fn load_u64(src: usize) -> Option<u64> {
+    let mut value = 0_u64;
+    (unsafe { ravana_safe_load64(src, &raw mut value) } != 0).then_some(value)
 }
 
 /// The keys of the 32-byte records from `records`, one for each of

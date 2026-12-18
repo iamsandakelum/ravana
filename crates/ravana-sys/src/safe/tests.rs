@@ -1,5 +1,6 @@
 use super::{
-    Merged, changed_keys, copy, differ, install, merge_with, read, record_keys, routine_at, write,
+    Merged, changed_keys, copy, differ, install, load_u8, load_u16, load_u32, load_u64, merge_with,
+    read, record_keys, routine_at, write,
 };
 use crate::vm::{self, Placement};
 
@@ -334,7 +335,110 @@ fn a_rounds_compare_takes() {
 fn routines_know_their_ranges() {
     let start = super::ravana_safe_copy as *const () as usize;
     assert!(routine_at(start).is_some());
+    for load in [
+        super::ravana_safe_load8 as *const () as usize,
+        super::ravana_safe_load16 as *const () as usize,
+        super::ravana_safe_load32 as *const () as usize,
+        super::ravana_safe_load64 as *const () as usize,
+    ] {
+        assert!(routine_at(load).is_some());
+    }
     assert!(routine_at(routines_know_their_ranges as *const () as usize).is_none());
+}
+
+/// `PAGE_NOACCESS`.
+const NO_ACCESS: u32 = 0x01;
+
+/// The loads of one, two, four and eight bytes read what a copy reads, at
+/// every place of a page's last 16 bytes, and fail where it fails: from a
+/// page that cannot be read, across into one, from memory never
+/// committed, and from a guard page, which stays guarded.
+#[test]
+fn loads_read_what_copies_read_and_fail_where_they_fail() {
+    assert!(install());
+    let pages = Pages::new(2);
+    let bytes: Vec<u8> = (0..64_u8)
+        .map(|byte| byte.wrapping_mul(37) ^ 0x5A)
+        .collect();
+    pages.fill(PAGE - 64, &bytes);
+    for at in pages.base + PAGE - 16..pages.base + PAGE {
+        let copied = |length: usize| {
+            let mut out = [0_u8; 8];
+            read(at, &mut out[..length]).then_some(u64::from_le_bytes(out))
+        };
+        assert_eq!(load_u8(at).map(u64::from), copied(1), "{at:#x}");
+        let whole = |length: usize| at + length <= pages.base + PAGE;
+        if whole(2) {
+            assert_eq!(load_u16(at).map(u64::from), copied(2), "{at:#x}");
+        }
+        if whole(4) {
+            assert_eq!(load_u32(at).map(u64::from), copied(4), "{at:#x}");
+        }
+        if whole(8) {
+            assert_eq!(load_u64(at), copied(8), "{at:#x}");
+        }
+    }
+    unsafe { vm::protect(pages.base + PAGE, PAGE, NO_ACCESS) }.unwrap();
+    assert_eq!(load_u8(pages.base + PAGE), None);
+    assert_eq!(load_u32(pages.base + PAGE - 2), None);
+    assert_eq!(load_u64(pages.base + PAGE - 4), None);
+    assert_eq!(
+        load_u16(pages.base + PAGE - 2).map(u64::from),
+        Some(u64::from(u16::from_le_bytes([bytes[62], bytes[63]])))
+    );
+    unsafe { vm::protect(pages.base + PAGE, PAGE, READ_WRITE | GUARD) }.unwrap();
+    for _ in 0..3 {
+        assert_eq!(load_u64(pages.base + PAGE), None);
+        assert!(vm::query(pages.base + PAGE).unwrap().protect & GUARD != 0);
+    }
+    unsafe { vm::protect(pages.base + PAGE, PAGE, READ_WRITE) }.unwrap();
+    let reserved = vm::allocate(None, 0x1_0000, RESERVE, READ_WRITE, Placement::ANYWHERE).unwrap();
+    assert_eq!(load_u32(reserved + 0x100), None);
+    assert_eq!(load_u64(0x10), None);
+    unsafe { vm::free(reserved, 0, RELEASE) }.unwrap();
+}
+
+/// What a read of one, two, four and eight bytes of memory in the cache
+/// costs as a copy and as one load, a bench: with `--ignored --nocapture`
+/// in release, ten million reads of each width each way, five rounds, the
+/// nanoseconds a read at the best round.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release"]
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn small_reads_cost() {
+    assert!(install());
+    let pages = Pages::new(1);
+    pages.fill(0, &[0x3C; 64]);
+    let at = pages.base + 8;
+    let reads = 10_000_000_u32;
+    let timed = |read_once: &dyn Fn(usize) -> u64| {
+        (0..5)
+            .map(|_| {
+                let began = std::time::Instant::now();
+                let mut sum = 0_u64;
+                for step in 0..reads {
+                    sum =
+                        sum.wrapping_add(read_once(std::hint::black_box(at + (step & 7) as usize)));
+                }
+                std::hint::black_box(sum);
+                began.elapsed().as_secs_f64() * 1e9 / f64::from(reads)
+            })
+            .fold(f64::MAX, f64::min)
+    };
+    for length in [1_usize, 2, 4, 8] {
+        let copied = timed(&|at| {
+            let mut out = [0_u8; 8];
+            let _ = read(at, &mut out[..length]);
+            u64::from_le_bytes(out)
+        });
+        let loaded = timed(&|at| match length {
+            1 => load_u8(at).map_or(0, u64::from),
+            2 => load_u16(at).map_or(0, u64::from),
+            4 => load_u32(at).map_or(0, u64::from),
+            _ => load_u64(at).unwrap_or(0),
+        });
+        println!("reads of {length} bytes: {copied:.2} ns as a copy, {loaded:.2} ns as one load");
+    }
 }
 
 /// What a merge should leave: the game's memory and the held bytes.
