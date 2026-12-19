@@ -962,7 +962,7 @@ Frames from frame generation do not count toward the 30 fps goal.
 
 | Area | Approach |
 |---|---|
-| CPU | Native execution. AMD-only instructions (CLZERO, MONITORX/MWAITX, RDPRU, SSE4a) are rewritten into native code before the game runs, and emulated where one cannot be. About 90 game functions are hooked after a byte-for-byte check. |
+| CPU | Native execution. AMD-only instructions (CLZERO, MONITORX/MWAITX, RDPRU, SSE4a) are rewritten into native code before the game runs, and emulated where one cannot be. About 90 game functions are hooked after a byte-for-byte check, and four small ones the game runs many times a frame are replaced whole by faster code of Ravana's own. |
 | Memory | Game memory sits at the game's own addresses. Console physical pages are slices of Windows sections. Shaders read copies of game memory, refreshed from a write log, with the busiest copies in VRAM. |
 | Graphics | Console Direct3D 12 is translated to PC Direct3D 12, with each shader-visible descriptor heap mirrored slot for slot. |
 | Shaders | RDNA 2 (GFX10.3) machine code is translated to DXIL. Wave64 programs run as two 32-lane halves that share data through group memory. |
