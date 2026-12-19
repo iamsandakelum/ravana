@@ -74,6 +74,7 @@ mod subscriptions;
 mod tables;
 mod text_entry;
 mod threads;
+mod title_jobs;
 mod title_pace;
 mod title_sync;
 mod turn_limit;
@@ -524,6 +525,7 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     first_person::install(base, BUILD.get());
     pools::install(base, BUILD.get());
     join_wake::install(base, BUILD.get());
+    title_jobs::install(base, BUILD.get());
     frame_watch::install(base, BUILD.get());
     turn_limit::install(base, BUILD.get());
     game_clock::install(base, BUILD.get());

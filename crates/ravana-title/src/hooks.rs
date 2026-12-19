@@ -31,6 +31,7 @@ mod streamed;
 mod structures;
 mod subscriptions;
 mod tables;
+mod title_jobs;
 mod unbuilt;
 mod video;
 mod views;
@@ -100,6 +101,7 @@ pub use streamed::VertexCopyFills;
 pub use structures::{ARENA_HANDED_OUT, ARENA_OWNS, Arena as StructureArena, StructureMemory};
 pub use subscriptions::{Unsubscribe, Unsubscribes};
 pub use tables::{TableFills, TableLayout};
+pub use title_jobs::TitleJobs;
 pub use unbuilt::UnbuiltWork;
 pub use video::{
     PLANE_BYTES, PLANES, PLAYER_OWN_TEXTURES, PLAYER_PLANES, PLAYER_SET, PLAYER_STATE, PLAYING,
@@ -310,6 +312,9 @@ pub struct Hooks {
     pub unsubscribes: Unsubscribes,
     /// The frame loop's tick and frame token post.
     pub frame_loop: FrameLoop,
+    /// Four small functions run many times a frame, which Ravana's own
+    /// replace whole.
+    pub title_jobs: TitleJobs,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -437,6 +442,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     interface_movies: interface::INTERFACE_MOVIES_1_0_2_1,
     unsubscribes: subscriptions::UNSUBSCRIBES_1_0_2_1,
     frame_loop: frame_loop::FRAME_LOOP_1_0_2_1,
+    title_jobs: title_jobs::TITLE_JOBS_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
