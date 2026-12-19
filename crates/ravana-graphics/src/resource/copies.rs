@@ -3176,12 +3176,16 @@ pub fn current(copy: &PcTexture) -> bool {
 
 /// [`ask_upload`] for the title texture at `resource` whose copy, `copy`,
 /// the caller has just had of [`copy_of`], so the texture's copy is not
-/// looked up again under its lock; whether it was asked.
+/// looked up again under its lock; whether it was asked. A draw's
+/// readying asks here, told to the records' census while it is taken.
 ///
 /// # Safety
 ///
 /// `resource` is a live title texture whose copy is `copy`.
 pub unsafe fn ask_upload_of(list: &mut HostList, resource: usize, copy: &Arc<PcTexture>) -> bool {
+    if crate::descriptor::census::on() {
+        crate::descriptor::census::upload_readied(copy.serial());
+    }
     unsafe { ask_with(list, resource, copy, (false, false, true, false)) }
 }
 
@@ -3234,7 +3238,8 @@ pub unsafe fn ask_bake_source(list: &mut HostList, resource: usize) -> bool {
 /// one on its way ahead of the lists, or when `kept`, never carried; else
 /// going ahead itself when `ahead` and it may; a bake's own source when
 /// `source`, as [`ask_upload`], [`ask_upload_now`], [`ask_bake_source`]
-/// and [`ask_upload_ahead`] say.
+/// and [`ask_upload_ahead`] say; told to the records' census, while it is
+/// taken, as asked other than by a draw's readying.
 ///
 /// # Safety
 ///
@@ -3244,6 +3249,9 @@ unsafe fn ask(list: &mut HostList, resource: usize, ways: (bool, bool, bool, boo
     let Some((copy, _)) = (unsafe { copy_of(resource, Ask::Make) }) else {
         return false;
     };
+    if crate::descriptor::census::on() {
+        crate::descriptor::census::upload_asked(copy.serial());
+    }
     unsafe { ask_with(list, resource, &copy, ways) }
 }
 
@@ -3578,7 +3586,8 @@ impl Unwatched {
 /// gives no footprints of (said once), or a detile that fails, the copy
 /// noted as uploaded so that views show it as it is; and when the host
 /// gives no staging memory now, the upload then left for a later
-/// submission.
+/// submission. An upload staged is told to the records' census while it
+/// is taken.
 pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let frame = crate::queue::presenting().then(crate::queue::presents);
     let copy = &upload.copy;
@@ -3614,6 +3623,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         return None;
     }
     if let Some(read) = super::ahead::take_reread(upload, (from, size)) {
+        census_staged(upload, size);
         return Some(read);
     }
     let unwatched = || {
@@ -3664,7 +3674,20 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         }
         digest
     };
-    stage_timed(host, upload, (&texture, &title), (stamp, digest))
+    let staged = stage_timed(host, upload, (&texture, &title), (stamp, digest));
+    if staged.is_some() {
+        census_staged(upload, size);
+    }
+    staged
+}
+
+/// Tells the records' census, while it is taken, that `upload` was staged
+/// from the `size` bytes of its texture's memory.
+fn census_staged(upload: &Upload, size: usize) {
+    if crate::descriptor::census::on() {
+        let bytes = u64::try_from(size).unwrap_or(u64::MAX);
+        crate::descriptor::census::upload_staged(upload.copy.serial(), (upload.address, bytes));
+    }
 }
 
 /// [`due`], timed, and counted when the upload is not due.

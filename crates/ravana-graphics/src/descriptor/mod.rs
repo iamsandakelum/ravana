@@ -7,6 +7,7 @@
 //! thread of their own.
 
 pub mod aside;
+pub mod census;
 pub mod copy;
 pub mod fills;
 pub mod fit;

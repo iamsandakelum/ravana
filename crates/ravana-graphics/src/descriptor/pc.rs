@@ -2348,7 +2348,7 @@ unsafe fn read_resource(
 /// stride, a raw view's word or its format's element; the whole width for
 /// a view of no buffer, of no elements or of no size, or one reaching past
 /// the width.
-fn view_bytes(
+pub(crate) fn view_bytes(
     (address, width): (u64, u64),
     description: Option<&[u32; 10]>,
     unordered: bool,

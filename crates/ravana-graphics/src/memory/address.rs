@@ -707,6 +707,38 @@ pub fn entry_at(page: u64) -> Option<(u32, u32)> {
     Some(halves(state.directory.eight(page)))
 }
 
+/// How many copies of title memory may answer for the bytes `[start, end)`
+/// of a directory page, as the memory table answers them, counted to 2:
+/// one where the fed heap, as `fed` tells of a range, or the allotments'
+/// range, as `allotted` tells of an address, holds all of it; else the fed
+/// heap and the allotments' range where either holds a part, and each of
+/// the extents of the buffer objects meeting the page, `extents`, that
+/// lies outside both, as each has a copy of its own. A page answered by
+/// more than one is split: one entry cannot name them all.
+pub fn page_holders(
+    (start, end): (u64, u64),
+    fed: impl Fn(u64, u64) -> bool,
+    allotted: impl Fn(u64) -> bool,
+    extents: impl FnOnce() -> Vec<(u64, u64)>,
+) -> u8 {
+    let last = end.saturating_sub(1).max(start);
+    if fed(start, end.saturating_sub(start)) || (allotted(start) && allotted(last)) {
+        return 1;
+    }
+    let fed_part = fed(start, 1) || fed(last, 1);
+    let allotted_part = allotted(start) || allotted(last);
+    let mut holders = u8::from(fed_part) + u8::from(allotted_part);
+    for (from, to) in extents() {
+        if holders >= 2 {
+            break;
+        }
+        let in_fed = fed_part && fed(from, to.saturating_sub(from));
+        let in_allotted = allotted_part && allotted(from) && allotted(to.saturating_sub(1));
+        holders += u8::from(!in_fed && !in_allotted);
+    }
+    holders.min(2)
+}
+
 /// An entry's eight bytes as its value and offset.
 fn halves(both: u64) -> (u32, u32) {
     let value = u32::try_from(both & u64::from(u32::MAX)).unwrap_or(0);
@@ -724,8 +756,8 @@ mod tests {
     use ravana_watch::{mapping, notices, views};
 
     use super::{
-        Directory, Kind, LAST_PAGE, LOWEST_PAGE, READ_ONLY, both_halves, factory, halves,
-        store_entry, title_memory, to_place,
+        Directory, Kind, LAST_PAGE, LOWEST_PAGE, PAGE, READ_ONLY, both_halves, factory, halves,
+        page_holders, store_entry, title_memory, to_place,
     };
     use crate::list::handoff::{Run, Side};
     use crate::list::host::HostList;
@@ -905,5 +937,31 @@ mod tests {
         let placed = to_place(&pages, |page| page % 2 == 0, 2_048);
         assert_eq!(placed.len(), 150);
         assert!(placed.iter().all(|page| page % 2 == 0));
+    }
+
+    /// A page the fed heap or the allotments hold whole, or one buffer
+    /// object fills, has one copy, and one nothing holds none; two objects
+    /// in it have two, and a part of the fed heap has one of its own, the
+    /// objects inside that part counted with it.
+    #[test]
+    fn pages_count_the_copies_that_answer_them() {
+        let page = (0x40 * PAGE, 0x41 * PAGE);
+        let (start, end) = page;
+        let half = start + PAGE / 2;
+        let fed_from =
+            |from: u64| move |at: u64, bytes: u64| at >= from && at + bytes <= from + (1 << 30);
+        let unfed = |_: u64, _: u64| false;
+        let unallotted = |_: u64| false;
+        assert_eq!(page_holders(page, fed_from(0), unallotted, Vec::new), 1);
+        assert_eq!(page_holders(page, unfed, |at| at >= start, Vec::new), 1);
+        assert_eq!(page_holders(page, unfed, unallotted, Vec::new), 0);
+        let whole = || vec![(start - PAGE, end + PAGE)];
+        assert_eq!(page_holders(page, unfed, unallotted, whole), 1);
+        let two = || vec![(start, start + 256), (start + 256, end)];
+        assert_eq!(page_holders(page, unfed, unallotted, two), 2);
+        let inside = || vec![(half, half + 512)];
+        assert_eq!(page_holders(page, fed_from(half), unallotted, inside), 1);
+        let beside = || vec![(start, start + 512), (half, half + 512)];
+        assert_eq!(page_holders(page, fed_from(half), unallotted, beside), 2);
     }
 }

@@ -1156,6 +1156,17 @@ pub fn meets_object(start: usize, end: usize) -> bool {
         .is_some_and(|(_, object)| object.in_class() && start < object.start + object.length)
 }
 
+/// Whether a write lock is open on the object of the class holding all of
+/// title memory `[at, at + length)`; none where no object holds it or
+/// objects are not registered. Nothing is made.
+pub fn held(at: u64, length: u64) -> Option<bool> {
+    if !wanted() {
+        return None;
+    }
+    let (at, length) = (usize::try_from(at).ok()?, usize::try_from(length).ok()?);
+    holding(at, length).map(|object| object.lock_open())
+}
+
 /// The copy of the object of the class holding title memory `[at, at +
 /// length)`, when it was made and objects are registered.
 pub fn copy_holding(at: u64, length: u64) -> Option<Arc<Copy>> {

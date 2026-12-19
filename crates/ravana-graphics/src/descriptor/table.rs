@@ -582,3 +582,9 @@ pub fn standing() -> (usize, usize, usize) {
     let table = shared();
     (table.entries.len(), table.free.len(), table.patterns.len())
 }
+
+/// How many of the views live entries hold `picked` takes, read under the
+/// table's lock, for the records' census.
+pub fn live_where(picked: impl Fn(&TitleView) -> bool) -> usize {
+    shared().reverse.keys().filter(|view| picked(view)).count()
+}

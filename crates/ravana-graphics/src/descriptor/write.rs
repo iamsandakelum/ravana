@@ -2,10 +2,11 @@
 //! sampler becomes a record naming it, and the card side of a
 //! shader-visible heap holding the handle follows; a placed shader view of
 //! a buffer has its staged view made there at once with
-//! `RAVANA_VIEWS_AHEAD` (`super::staged::ahead`). A render-target or
-//! depth view becomes a target record of 40 bytes: tag, whether the title
-//! described it, the resource and the six description words; targets
-//! have no card side of their own. Handle 0 writes nothing.
+//! `RAVANA_VIEWS_AHEAD` (`super::staged::ahead`). Each record written is
+//! told to the records' census while it is taken (`super::census`). A
+//! render-target or depth view becomes a target record of 40 bytes: tag,
+//! whether the title described it, the resource and the six description
+//! words; targets have no card side of their own. Handle 0 writes nothing.
 
 use std::ffi::c_void;
 
@@ -29,8 +30,9 @@ pub struct TargetRecord {
     pub words: [u32; 6],
 }
 
-/// Writes the record naming `view` at `handle` and makes the card side
-/// follow; nothing for handle 0.
+/// Writes the record naming `view` at `handle`, told to the records'
+/// census while it is taken, and makes the card side follow; nothing for
+/// handle 0.
 ///
 /// # Safety
 ///
@@ -41,13 +43,16 @@ unsafe fn put(handle: usize, view: TitleView) {
     }
     let words = table::encode(view);
     unsafe { record::write(handle, VIEW_TAG, words) };
+    if super::census::on() {
+        super::census::written(words);
+    }
     heap::follow(handle);
 }
 
 /// [`put`] for a view `RAVANA_VIEWS_AHEAD` makes at the write: the record
-/// written, then the card side follows and the view's staged view is made
-/// in one look at the heaps ([`super::staged::ahead::written`]); nothing
-/// for handle 0.
+/// written and told to the census as [`put`] tells it, then the card side
+/// follows and the view's staged view is made in one look at the heaps
+/// ([`super::staged::ahead::written`]); nothing for handle 0.
 ///
 /// # Safety
 ///
@@ -58,6 +63,9 @@ unsafe fn put_ahead(handle: usize, view: TitleView) {
     }
     let words = table::encode(view);
     unsafe { record::write(handle, VIEW_TAG, words) };
+    if super::census::on() {
+        super::census::written(words);
+    }
     super::staged::ahead::written(handle);
 }
 

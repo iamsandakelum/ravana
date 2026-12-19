@@ -1151,6 +1151,23 @@ fn note_null_reads(
     }
 }
 
+/// With `RAVANA_RECORD_CENSUS=1`, tells the records' census the slots of
+/// each of `stage`'s tables in the view heap `bound` that its program
+/// reads, as its plan names them.
+fn note_records(stage: &StageBinding, inputs: &Inputs<'_>, bound: Option<BoundHeap>) {
+    if !crate::descriptor::census::on() {
+        return;
+    }
+    let Some(heap) = bound else {
+        return;
+    };
+    for slot in &stage.plan.slots {
+        if let Root::Table(handle) = root(inputs.roots, u32::from(slot.slot)) {
+            crate::descriptor::census::table(*handle, slot, heap, &stage.shader.short);
+        }
+    }
+}
+
 /// Binds the stage `stage` from `inputs`, the bound heaps being `bound`:
 /// its tables, title memory by address when it reads it, its user data,
 /// its root views, then the host top levels its ray queries trace, each
@@ -1187,6 +1204,7 @@ fn bind_stage_parts(
         return false;
     };
     note_null_reads(stage, inputs, (bound[0], &made), &*heaps);
+    note_records(stage, inputs, bound[0]);
     let memory = if reads_memory(stage) {
         let ready = ready_memory(stage, inputs, heaps, host);
         if ready.is_none() {

@@ -543,6 +543,17 @@ pub fn unlocking(lock: &Lock) -> bool {
     true
 }
 
+/// Whether an object holds all of `[at, at + length)`.
+pub fn holds(at: u64, length: u64) -> bool {
+    if !ANY.load(Ordering::Acquire) {
+        return false;
+    }
+    let (Ok(at), Ok(length)) = (usize::try_from(at), usize::try_from(length)) else {
+        return false;
+    };
+    SPAN.may_meet(at, length) && holding_in(&objects(), at, length).is_some()
+}
+
 /// The copy of the object holding all of `[at, at + length)`, when made.
 pub fn copy_holding(at: u64, length: u64) -> Option<Arc<Copy>> {
     if !ANY.load(Ordering::Acquire) {

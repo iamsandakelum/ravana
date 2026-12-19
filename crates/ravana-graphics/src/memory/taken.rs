@@ -620,6 +620,17 @@ pub fn meets(at: u64, length: u64) -> bool {
             .is_some()
 }
 
+/// Whether a take holds all of `[at, at + length)`.
+pub fn holds(at: u64, length: u64) -> bool {
+    if !ANY.load(Ordering::Acquire) {
+        return false;
+    }
+    let (Ok(at), Ok(length)) = (usize::try_from(at), usize::try_from(length)) else {
+        return false;
+    };
+    SPAN.may_meet(at, length) && holding_in(&taken(), at, length).is_some()
+}
+
 /// Counts a read of `reader`'s of title memory `[at, at + length)` when a
 /// take holds any of it.
 pub fn note_read(reader: Reader, at: u64, length: u64) {

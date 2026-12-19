@@ -527,6 +527,25 @@ pub fn meets_buffer(start: u64, end: u64) -> bool {
         .any(|(&(at, _), entry)| at < end && entry.end > start)
 }
 
+/// The extents `(start, end)` of the buffer objects sharing a byte with
+/// `[start, end)`, looking back at 64 entries at most, in order, objects of
+/// one extent given once, as the table answers them all from one copy.
+pub fn extents_meeting(start: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut found: Vec<(u64, u64)> = {
+        let buffers = BUFFERS.read().unwrap_or_else(PoisonError::into_inner);
+        buffers
+            .range(..(end, 0))
+            .rev()
+            .take(LOOK_BACK)
+            .filter(|&(&(at, _), entry)| at < end && entry.end > start)
+            .map(|(&(at, _), entry)| (at, entry.end))
+            .collect()
+    };
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
 /// The buffer object holding `[address, address + length)`, as its start,
 /// end and object, without making a copy.
 pub fn containing(address: u64, length: u64) -> Option<(u64, u64, usize)> {
