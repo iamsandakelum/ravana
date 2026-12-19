@@ -8,7 +8,11 @@
 //! up to 24 of them. With `RAVANA_CAPTURE_BURST=seconds,frames` that many
 //! frames in a row are kept from the first presented at or after that many
 //! seconds on the clock the runtime gives, the time since the game opened
-//! its input, so a scene's flashing can be measured frame to frame. A frame
+//! its input, so a scene's flashing can be measured frame to frame. With
+//! `RAVANA_CAPTURE_TRIGGER=<file>`, a burst begins at the next frame each
+//! time that file appears, which is then removed, so a burst can be asked
+//! for from outside while someone plays; it keeps the frames
+//! `RAVANA_CAPTURE_BURST` names, or 300. A frame
 //! shown alone has the swap chain's buffer it was drawn into kept too, as
 //! the screen showed it, the logo included; a frame of two planes is kept
 //! as the screen showed it. The first frame kept that is not all one
@@ -26,6 +30,7 @@ pub mod targets;
 mod tests;
 pub mod views;
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -83,6 +88,16 @@ const NOT_BEGUN: u64 = u64::MAX;
 /// The first frame of the burst, once its time came; [`NOT_BEGUN`] before.
 static BURST_FROM: AtomicU64 = AtomicU64::new(NOT_BEGUN);
 
+/// The file whose appearing begins a burst: `RAVANA_CAPTURE_TRIGGER`.
+static TRIGGER: Text = Text::new("RAVANA_CAPTURE_TRIGGER");
+
+/// How many frames apart the trigger's file is looked for.
+const TRIGGER_EVERY: u64 = 15;
+
+/// The frames a triggered burst keeps where `RAVANA_CAPTURE_BURST` names
+/// none.
+const TRIGGERED_FRAMES: u64 = 300;
+
 /// The clock bursts are timed by, which the runtime gives: the time since
 /// the game opened its input.
 static CLOCK: OnceLock<fn() -> Option<Duration>> = OnceLock::new();
@@ -128,6 +143,34 @@ const fn in_burst(number: u64, from: u64, frames: u64) -> bool {
     from != NOT_BEGUN && number >= from && number - from < frames
 }
 
+/// The file `RAVANA_CAPTURE_TRIGGER` names, read once.
+fn trigger_file() -> Option<&'static Path> {
+    static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        TRIGGER
+            .get()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(PathBuf::from)
+    })
+    .as_deref()
+}
+
+/// The frames a burst keeps: those `RAVANA_CAPTURE_BURST` names, else
+/// [`TRIGGERED_FRAMES`] with a trigger; none without either.
+fn burst_frames() -> Option<u64> {
+    burst_asked()
+        .map(|(_, frames)| frames)
+        .or_else(|| trigger_file().map(|_| TRIGGERED_FRAMES))
+}
+
+/// Whether frame `number` is one the trigger's file is looked for at: one
+/// of every [`TRIGGER_EVERY`], with no burst of `frames` from `from`
+/// still keeping frames.
+const fn trigger_looked_for(number: u64, from: u64, frames: u64) -> bool {
+    number.is_multiple_of(TRIGGER_EVERY) && !in_burst(number, from, frames)
+}
+
 /// The frame numbers `RAVANA_CAPTURE` names.
 fn named() -> &'static [u64] {
     static NAMED: OnceLock<Vec<u64>> = OnceLock::new();
@@ -151,8 +194,8 @@ fn count(switch: &Number) -> u64 {
 /// Whether the title's frame `number` is one to keep.
 pub fn wanted(number: u64) -> bool {
     let every = count(&EVERY);
-    let burst = burst_asked()
-        .is_some_and(|(_, frames)| in_burst(number, BURST_FROM.load(Ordering::Relaxed), frames));
+    let burst = burst_frames()
+        .is_some_and(|frames| in_burst(number, BURST_FROM.load(Ordering::Relaxed), frames));
     named().contains(&number)
         || (every > 0 && number.is_multiple_of(every))
         || burst
@@ -184,15 +227,34 @@ fn begin_burst(number: u64) {
     }
 }
 
+/// Begins a burst at the frame after `number` where the file
+/// `RAVANA_CAPTURE_TRIGGER` names has appeared, removing it, said each
+/// time; looked for every [`TRIGGER_EVERY`] frames while no burst keeps
+/// frames.
+fn begin_triggered(number: u64) {
+    let (Some(file), Some(frames)) = (trigger_file(), burst_frames()) else {
+        return;
+    };
+    if !trigger_looked_for(number, BURST_FROM.load(Ordering::Relaxed), frames)
+        || std::fs::remove_file(file).is_err()
+    {
+        return;
+    }
+    BURST_FROM.store(number + 1, Ordering::Relaxed);
+    tracing::info!(target: "host", first = number + 1, frames, file = %file.display(), "frames are kept in a row from here (RAVANA_CAPTURE_TRIGGER)");
+}
+
 /// Notes that the title presented frame `number` after `draws` draws:
 /// with `RAVANA_CAPTURE_WORLD_AFTER`, the frames that many frames after the
 /// first frame of at least `WORLD_DRAWS` draws are kept; with
 /// `RAVANA_CAPTURE_WORLD=n`, the frame after every n-th frame of at least
 /// `WORLD_DRAWS` draws is kept, up to `MOST_WORLD` of them, whatever number
 /// the world starts at; with `RAVANA_CAPTURE_BURST`, the burst begins at
-/// the next frame once its time has come.
+/// the next frame once its time has come, and with
+/// `RAVANA_CAPTURE_TRIGGER` each time its file appears.
 pub fn presented(number: u64, draws: u64) {
     begin_burst(number);
+    begin_triggered(number);
     if draws >= WORLD_DRAWS && !WORLD_BEGUN.swap(true, Ordering::Relaxed) {
         let after: Vec<u64> = WORLD_AFTER.get().map_or_else(Vec::new, |list| {
             list.split(',')

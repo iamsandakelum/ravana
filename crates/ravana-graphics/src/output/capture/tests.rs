@@ -5,8 +5,8 @@ use super::indirect::words;
 use super::pixels::{half_float, non_finite, png, rgb, scaled, small_float, texel};
 use super::views::{covers, told};
 use super::{
-    Counted, Frame, MOST_BURST, NOT_BEGUN, burst_of, file_name, first_call, in_burst,
-    non_finite_lines, uniform,
+    Counted, Frame, MOST_BURST, NOT_BEGUN, TRIGGER_EVERY, burst_of, file_name, first_call,
+    in_burst, non_finite_lines, trigger_looked_for, uniform,
 };
 use crate::descriptor::view::{TitleView, with_address};
 
@@ -244,6 +244,24 @@ fn only_reads_addresses_and_shapes() {
         ]
     );
     assert_eq!(super::targets::kept_of(""), Vec::<Kept>::new());
+}
+
+/// The trigger's file is looked for every few frames, never while a burst
+/// still keeps frames.
+#[test]
+fn the_trigger_is_looked_for_between_bursts() {
+    assert!(trigger_looked_for(TRIGGER_EVERY * 4, NOT_BEGUN, 300));
+    assert!(!trigger_looked_for(TRIGGER_EVERY * 4 + 1, NOT_BEGUN, 300));
+    assert!(!trigger_looked_for(
+        TRIGGER_EVERY * 4,
+        TRIGGER_EVERY * 4 - 10,
+        300
+    ));
+    assert!(trigger_looked_for(
+        TRIGGER_EVERY * 40,
+        TRIGGER_EVERY * 4 - 10,
+        300
+    ));
 }
 
 /// A burst reads as seconds and frames, the frames held to the most a
