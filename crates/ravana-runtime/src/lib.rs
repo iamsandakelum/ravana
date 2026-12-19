@@ -53,6 +53,7 @@ mod pager;
 mod phases;
 mod play_samples;
 mod pools;
+mod press_trigger;
 mod private;
 mod process_heaps;
 mod rain_range;
@@ -526,6 +527,7 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     frame_watch::install(base, BUILD.get());
     turn_limit::install(base, BUILD.get());
     game_clock::install(base, BUILD.get());
+    press_trigger::install();
     world_freeze::install(base, BUILD.get());
     views::install(base, BUILD.get());
     graph::install(base, BUILD.get());

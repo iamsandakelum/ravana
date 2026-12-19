@@ -5,8 +5,8 @@ use super::indirect::words;
 use super::pixels::{half_float, non_finite, png, rgb, scaled, small_float, texel};
 use super::views::{covers, told};
 use super::{
-    Counted, Frame, MOST_BURST, NOT_BEGUN, burst_of, file_name, first_call, in_burst,
-    non_finite_lines, uniform,
+    Counted, Frame, MOST_BURST, NOT_BEGUN, TRIGGER_EVERY, TRIGGERED_FRAMES, burst_of, file_name,
+    first_call, in_burst, non_finite_lines, trigger_looked_for, triggered_frames, uniform,
 };
 use crate::descriptor::view::{TitleView, with_address};
 
@@ -244,6 +244,36 @@ fn only_reads_addresses_and_shapes() {
         ]
     );
     assert_eq!(super::targets::kept_of(""), Vec::<Kept>::new());
+}
+
+/// The trigger's file is looked for every few frames, never while a burst
+/// still keeps frames.
+#[test]
+fn the_trigger_is_looked_for_between_bursts() {
+    assert!(trigger_looked_for(TRIGGER_EVERY * 4, NOT_BEGUN, 300));
+    assert!(!trigger_looked_for(TRIGGER_EVERY * 4 + 1, NOT_BEGUN, 300));
+    assert!(!trigger_looked_for(
+        TRIGGER_EVERY * 4,
+        TRIGGER_EVERY * 4 - 10,
+        300
+    ));
+    assert!(trigger_looked_for(
+        TRIGGER_EVERY * 40,
+        TRIGGER_EVERY * 4 - 10,
+        300
+    ));
+}
+
+/// A trigger's file names the frames its burst keeps, held to the most a
+/// burst keeps; a file naming none keeps the frames a burst keeps unasked.
+#[test]
+fn a_trigger_names_its_frames() {
+    assert_eq!(triggered_frames("1"), 1);
+    assert_eq!(triggered_frames(" 40\r\n"), 40);
+    assert_eq!(triggered_frames("5000"), MOST_BURST);
+    for none in ["", "0", "-3", "many"] {
+        assert_eq!(triggered_frames(none), TRIGGERED_FRAMES, "{none}");
+    }
 }
 
 /// A burst reads as seconds and frames, the frames held to the most a

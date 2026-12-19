@@ -6,8 +6,12 @@
 //! comma-separated, each once, in order of time. The game moves its clock
 //! on from there as ever. The clock is the 32 bytes of day, month, year,
 //! hour, minute and second the weather's update reads whole, its address
-//! checked in that read before anything is written. Build 1.0.2.1 only.
+//! checked in that read before anything is written. With
+//! `RAVANA_CLOCK_TRIGGER=<file>`, each time that file appears holding
+//! `HH:MM`, the clock is set to it and the file removed, so the hour can be
+//! set from outside while someone plays. Build 1.0.2.1 only.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ravana_core::switches::Text;
@@ -15,6 +19,13 @@ use ravana_sys::patch;
 
 /// `RAVANA_CLOCK`: the times of day to set and when.
 static CLOCK: Text = Text::new("RAVANA_CLOCK");
+
+/// `RAVANA_CLOCK_TRIGGER`: the file whose appearing sets the clock to the
+/// `HH:MM` it holds.
+static TRIGGER: Text = Text::new("RAVANA_CLOCK_TRIGGER");
+
+/// How often the trigger's file is looked for.
+const TRIGGER_EVERY: Duration = Duration::from_millis(250);
 
 /// The game's clock: from its fifth byte the day, the month from 0, the
 /// year, the hour, the minute and the second, four bytes each.
@@ -47,6 +58,23 @@ struct Setting {
     at: f64,
 }
 
+/// The hour and minute `text` names as `HH:MM`, an hour under 24 and a
+/// minute under 60; none for anything else.
+fn time_of(text: &str) -> Option<(i32, i32)> {
+    let (hour, minute) = text.trim().split_once(':')?;
+    let hour = hour
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|hour| (0..24).contains(hour))?;
+    let minute = minute
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|minute| (0..60).contains(minute))?;
+    Some((hour, minute))
+}
+
 /// The settings `text` asks for, in order of time; the first item that is
 /// not `HH:MM@seconds` with an hour under 24 and a minute under 60 as the
 /// error.
@@ -58,17 +86,7 @@ fn settings_of(text: &str) -> Result<Vec<Setting>, String> {
         .filter(|item| !item.is_empty())
     {
         let parsed = item.split_once('@').and_then(|(time, at)| {
-            let (hour, minute) = time.trim().split_once(':')?;
-            let hour = hour
-                .trim()
-                .parse::<i32>()
-                .ok()
-                .filter(|hour| (0..24).contains(hour))?;
-            let minute = minute
-                .trim()
-                .parse::<i32>()
-                .ok()
-                .filter(|minute| (0..60).contains(minute))?;
+            let (hour, minute) = time_of(time)?;
             let at = at
                 .trim()
                 .parse::<f64>()
@@ -82,36 +100,70 @@ fn settings_of(text: &str) -> Result<Vec<Setting>, String> {
     Ok(settings)
 }
 
-/// Starts the setter of the times `RAVANA_CLOCK` asks for in the image at
-/// `base` whose executable hashes to `build`, where the build is the known
-/// one and its read of the clock is where it was found. Called before the
-/// game runs.
+/// Starts the setter of the times `RAVANA_CLOCK` asks for, and the watcher
+/// of the file `RAVANA_CLOCK_TRIGGER` names, in the image at `base` whose
+/// executable hashes to `build`, where the build is the known one and its
+/// read of the clock is where it was found. Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    let Some(text) = CLOCK.get() else {
+    let asked = CLOCK.get();
+    let trigger = TRIGGER
+        .get()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(PathBuf::from);
+    if asked.is_none() && trigger.is_none() {
         return;
-    };
+    }
     if build.and_then(ravana_title::hooks::hooks).is_none() {
         tracing::warn!(target: "host", "the game's clock is known only in build 1.0.2.1; nothing is set (RAVANA_CLOCK)");
         return;
     }
-    let settings = match settings_of(text) {
-        Ok(settings) if !settings.is_empty() => settings,
-        Ok(_) => return,
-        Err(item) => {
-            tracing::warn!(target: "host", item, "a time of day to set is not HH:MM@seconds; nothing is set (RAVANA_CLOCK)");
-            return;
-        }
-    };
     if !patch::holds(base + READ_AT, &READ_CODE) {
         tracing::warn!(target: "host", "the game's read of its clock differs from the known build's; nothing is set (RAVANA_CLOCK)");
         return;
     }
     let clock = base + CLOCK_AT;
+    if let Some(file) = trigger {
+        let started = std::thread::Builder::new()
+            .name("ravana clock trigger".to_owned())
+            .spawn(move || watch(clock, &file));
+        if let Err(error) = started {
+            tracing::warn!(target: "host", %error, "the watcher of the clock's trigger could not start (RAVANA_CLOCK_TRIGGER)");
+        }
+    }
+    let settings = match asked.map(settings_of) {
+        Some(Ok(settings)) if !settings.is_empty() => settings,
+        Some(Err(item)) => {
+            tracing::warn!(target: "host", item, "a time of day to set is not HH:MM@seconds; nothing is set (RAVANA_CLOCK)");
+            return;
+        }
+        _ => return,
+    };
     let started = std::thread::Builder::new()
         .name("ravana clock".to_owned())
         .spawn(move || set_each(clock, &settings));
     if let Err(error) = started {
         tracing::warn!(target: "host", %error, "the setter of the game's clock could not start (RAVANA_CLOCK)");
+    }
+}
+
+/// Sets the clock at `clock` to the `HH:MM` the file `file` holds each
+/// time it appears, removing it, and tells the time it held and the time
+/// set; a file holding anything else is removed and told.
+fn watch(clock: usize, file: &Path) {
+    loop {
+        std::thread::sleep(TRIGGER_EVERY);
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let _ = std::fs::remove_file(file);
+        let Some((hour, minute)) = time_of(&text) else {
+            tracing::warn!(target: "host", text = text.trim(), "a time of day to set is not HH:MM; nothing is set (RAVANA_CLOCK_TRIGGER)");
+            continue;
+        };
+        let held = time_at(clock);
+        let written = set_time(clock, [hour, minute, 0]);
+        tracing::info!(target: "host", held = %shown(held), set = %shown(time_at(clock)), written, "the game's clock set (RAVANA_CLOCK_TRIGGER)");
     }
 }
 
@@ -169,7 +221,19 @@ fn set_time(clock: usize, time: [i32; 3]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{CLOCK_AT, READ_AT, READ_CODE, Setting, settings_of};
+    use super::{CLOCK_AT, READ_AT, READ_CODE, Setting, settings_of, time_of};
+
+    /// A trigger's time is `HH:MM`, an hour under 24 and a minute under 60,
+    /// spaces and a line's end around it left out.
+    #[test]
+    fn a_trigger_holds_hh_mm() {
+        assert_eq!(time_of("10:01"), Some((10, 1)));
+        assert_eq!(time_of(" 09:58\r\n"), Some((9, 58)));
+        assert_eq!(time_of("24:00"), None);
+        assert_eq!(time_of("10:60"), None);
+        assert_eq!(time_of("10"), None);
+        assert_eq!(time_of(""), None);
+    }
 
     /// Times are read as `HH:MM@seconds`, comma-separated, in order of
     /// time; an hour past 23, a minute past 59, a missing part or a

@@ -8,7 +8,11 @@
 //! up to 24 of them. With `RAVANA_CAPTURE_BURST=seconds,frames` that many
 //! frames in a row are kept from the first presented at or after that many
 //! seconds on the clock the runtime gives, the time since the game opened
-//! its input, so a scene's flashing can be measured frame to frame. A frame
+//! its input, so a scene's flashing can be measured frame to frame. With
+//! `RAVANA_CAPTURE_TRIGGER=<file>`, a burst begins at the next frame each
+//! time that file appears, which is then removed, so a burst can be asked
+//! for from outside while someone plays; it keeps as many frames as the
+//! file names, else those `RAVANA_CAPTURE_BURST` names, or 300. A frame
 //! shown alone has the swap chain's buffer it was drawn into kept too, as
 //! the screen showed it, the logo included; a frame of two planes is kept
 //! as the screen showed it. The first frame kept that is not all one
@@ -26,11 +30,12 @@ pub mod targets;
 mod tests;
 pub mod views;
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use ravana_core::switches::{Number, Text};
+use ravana_core::switches::{Flag, Number, Rule, Text};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATES,
@@ -83,6 +88,35 @@ const NOT_BEGUN: u64 = u64::MAX;
 /// The first frame of the burst, once its time came; [`NOT_BEGUN`] before.
 static BURST_FROM: AtomicU64 = AtomicU64::new(NOT_BEGUN);
 
+/// The frames the burst begun keeps.
+static BURST_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// The file whose appearing begins a burst: `RAVANA_CAPTURE_TRIGGER`.
+static TRIGGER: Text = Text::new("RAVANA_CAPTURE_TRIGGER");
+
+/// How many frames apart the trigger's file is looked for.
+const TRIGGER_EVERY: u64 = 15;
+
+/// The frames a triggered burst keeps where `RAVANA_CAPTURE_BURST` names
+/// none.
+const TRIGGERED_FRAMES: u64 = 300;
+
+/// Kept frames sent ahead like any other, their copies read once the card
+/// has run them: `RAVANA_CAPTURE_AHEAD=1`.
+static AHEAD: Flag = Flag::new("RAVANA_CAPTURE_AHEAD", Rule::OnlyIfOne);
+
+/// How long a kept frame sent ahead is waited for before it is left.
+const AHEAD_LONGEST: Duration = Duration::from_secs(30);
+
+/// How often a kept frame sent ahead looks whether the card has run it.
+const AHEAD_LOOK: Duration = Duration::from_millis(1);
+
+/// Whether kept frames are sent ahead like any other instead of waited
+/// for, so frames kept overlap on the card as frames of play do.
+pub fn ahead() -> bool {
+    AHEAD.on()
+}
+
 /// The clock bursts are timed by, which the runtime gives: the time since
 /// the game opened its input.
 static CLOCK: OnceLock<fn() -> Option<Duration>> = OnceLock::new();
@@ -128,6 +162,39 @@ const fn in_burst(number: u64, from: u64, frames: u64) -> bool {
     from != NOT_BEGUN && number >= from && number - from < frames
 }
 
+/// The file `RAVANA_CAPTURE_TRIGGER` names, read once.
+fn trigger_file() -> Option<&'static Path> {
+    static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        TRIGGER
+            .get()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(PathBuf::from)
+    })
+    .as_deref()
+}
+
+/// The frames a triggered burst keeps: those its file names, `text`, held
+/// to [`MOST_BURST`], else those `RAVANA_CAPTURE_BURST` names, else
+/// [`TRIGGERED_FRAMES`].
+fn triggered_frames(text: &str) -> u64 {
+    text.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&frames| frames > 0)
+        .map(|frames| frames.min(MOST_BURST))
+        .or_else(|| burst_asked().map(|(_, frames)| frames))
+        .unwrap_or(TRIGGERED_FRAMES)
+}
+
+/// Whether frame `number` is one the trigger's file is looked for at: one
+/// of every [`TRIGGER_EVERY`], with no burst of `frames` from `from`
+/// still keeping frames.
+const fn trigger_looked_for(number: u64, from: u64, frames: u64) -> bool {
+    number.is_multiple_of(TRIGGER_EVERY) && !in_burst(number, from, frames)
+}
+
 /// The frame numbers `RAVANA_CAPTURE` names.
 fn named() -> &'static [u64] {
     static NAMED: OnceLock<Vec<u64>> = OnceLock::new();
@@ -151,8 +218,11 @@ fn count(switch: &Number) -> u64 {
 /// Whether the title's frame `number` is one to keep.
 pub fn wanted(number: u64) -> bool {
     let every = count(&EVERY);
-    let burst = burst_asked()
-        .is_some_and(|(_, frames)| in_burst(number, BURST_FROM.load(Ordering::Relaxed), frames));
+    let burst = in_burst(
+        number,
+        BURST_FROM.load(Ordering::Relaxed),
+        BURST_FRAMES.load(Ordering::Relaxed),
+    );
     named().contains(&number)
         || (every > 0 && number.is_multiple_of(every))
         || burst
@@ -175,13 +245,40 @@ fn begin_burst(number: u64) {
         .get()
         .and_then(|clock| clock())
         .is_some_and(|since| since.as_secs_f64() >= seconds);
-    if due
-        && BURST_FROM
-            .compare_exchange(NOT_BEGUN, number + 1, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
+    if !due {
+        return;
+    }
+    BURST_FRAMES.store(frames, Ordering::Relaxed);
+    if BURST_FROM
+        .compare_exchange(NOT_BEGUN, number + 1, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
     {
         tracing::info!(target: "host", first = number + 1, frames, seconds, "frames are kept in a row from here (RAVANA_CAPTURE_BURST)");
     }
+}
+
+/// Begins a burst at the frame after `number` where the file
+/// `RAVANA_CAPTURE_TRIGGER` names has appeared, keeping as many frames as
+/// [`triggered_frames`] reads from it, removing it, said each time; looked
+/// for every [`TRIGGER_EVERY`] frames while no burst keeps frames.
+fn begin_triggered(number: u64) {
+    let Some(file) = trigger_file() else {
+        return;
+    };
+    let from = BURST_FROM.load(Ordering::Relaxed);
+    if !trigger_looked_for(number, from, BURST_FRAMES.load(Ordering::Relaxed)) {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return;
+    };
+    if std::fs::remove_file(file).is_err() {
+        return;
+    }
+    let frames = triggered_frames(&text);
+    BURST_FRAMES.store(frames, Ordering::Relaxed);
+    BURST_FROM.store(number + 1, Ordering::Relaxed);
+    tracing::info!(target: "host", first = number + 1, frames, file = %file.display(), "frames are kept in a row from here (RAVANA_CAPTURE_TRIGGER)");
 }
 
 /// Notes that the title presented frame `number` after `draws` draws:
@@ -190,9 +287,11 @@ fn begin_burst(number: u64) {
 /// `RAVANA_CAPTURE_WORLD=n`, the frame after every n-th frame of at least
 /// `WORLD_DRAWS` draws is kept, up to `MOST_WORLD` of them, whatever number
 /// the world starts at; with `RAVANA_CAPTURE_BURST`, the burst begins at
-/// the next frame once its time has come.
+/// the next frame once its time has come, and with
+/// `RAVANA_CAPTURE_TRIGGER` each time its file appears.
 pub fn presented(number: u64, draws: u64) {
     begin_burst(number);
+    begin_triggered(number);
     if draws >= WORLD_DRAWS && !WORLD_BEGUN.swap(true, Ordering::Relaxed) {
         let after: Vec<u64> = WORLD_AFTER.get().map_or_else(Vec::new, |list| {
             list.split(',')
@@ -423,12 +522,49 @@ impl Copy {
 /// records first and the NaNs and infinities of the textures it drew
 /// last; a copy that cannot be read is said.
 pub fn keep(number: u64, copies: Vec<Copy>) {
+    keep_once_run(number, copies, None);
+}
+
+/// Saves `copies` of the title's frame `number` as [`keep`] does, made by a
+/// list sent ahead whose submission is numbered `value`: its thread reads
+/// them once the card has run it.
+pub fn keep_after(number: u64, copies: Vec<Copy>, value: u64) {
+    keep_once_run(number, copies, Some(value));
+}
+
+/// Whether the card has run the submission numbered `value`, looking every
+/// [`AHEAD_LOOK`] for [`AHEAD_LONGEST`] at most.
+fn run_by_card(value: u64) -> bool {
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let started = std::time::Instant::now();
+    while host.finished() < value {
+        if started.elapsed() >= AHEAD_LONGEST {
+            return false;
+        }
+        std::thread::sleep(AHEAD_LOOK);
+    }
+    true
+}
+
+/// Saves `copies` of the title's frame `number` on a thread of their own,
+/// once the card has run the submission numbered `after` where one is
+/// given; a frame the card has not run in [`AHEAD_LONGEST`] is said and
+/// left.
+fn keep_once_run(number: u64, copies: Vec<Copy>, after: Option<u64>) {
     if copies.is_empty() {
         return;
     }
     let spawned = std::thread::Builder::new()
         .name(String::from("ravana capture"))
         .spawn(move || {
+            if let Some(value) = after
+                && !run_by_card(value)
+            {
+                tracing::warn!(target: "host", frame = number, value, "a kept frame sent ahead was not run by the card in time; it is left (RAVANA_CAPTURE_AHEAD)");
+                return;
+            }
             indirect::write(number);
             let mut counted = Vec::new();
             for copy in &copies {

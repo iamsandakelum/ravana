@@ -4,7 +4,8 @@
 //! same way (`LS-Up`, `RS-Down`, `LT`, `RT`), and a hold after a `+` keeps
 //! any press longer: `RS-Down@87+1.5`. Keys, mouse buttons, the wheel and
 //! mouse motion go through the keys as if pressed: `key:Enter@46`,
-//! `mouse:Left@52+0.5`, `wheel:Down*3@67`, `move:+300,0@46+0.5`.
+//! `mouse:Left@52+0.5`, `wheel:Down*3@67`, `move:+300,0@46+0.5`. Pad
+//! presses can be added while the game runs as well, timed from then.
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -42,17 +43,33 @@ const KEPT_AFTER: Duration = Duration::from_secs(1);
 /// Presses the pad's `control` now, for [`HOLD`]; nothing before the game
 /// opened its input.
 pub fn press_now(control: Control) {
-    let Some(at) = since_opened() else {
-        return;
+    press_from_now(&[Press {
+        what: What::Pad(control),
+        at: Duration::ZERO,
+        hold: HOLD,
+    }]);
+}
+
+/// Presses the pad presses of `presses`, their times counted from now
+/// instead of from the game's opening of its input; how many. Keys, the
+/// wheel and the mouse are left out, and everything before the game opened
+/// its input.
+pub fn press_from_now(presses: &[Press]) -> usize {
+    let Some(now) = since_opened() else {
+        return 0;
     };
-    ADDED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(Press {
-            what: What::Pad(control),
-            at,
-            hold: HOLD,
-        });
+    let mut added = ADDED.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = added.len();
+    added.extend(
+        presses
+            .iter()
+            .filter(|press| matches!(press.what, What::Pad(_)))
+            .map(|press| Press {
+                at: now + press.at,
+                ..*press
+            }),
+    );
+    added.len() - before
 }
 
 /// What a press does.
@@ -385,7 +402,7 @@ impl Schedule {
 mod tests {
     use std::time::Duration;
 
-    use super::{HOLD, Press, Schedule, What, open, parse, since_opened};
+    use super::{HOLD, Press, Schedule, What, open, parse, press_from_now, since_opened};
     use crate::action::Control;
     use crate::key::Key;
     use crate::pad::{self, Pad};
@@ -495,6 +512,22 @@ mod tests {
         let rest = schedule.motion(Duration::from_secs(5));
         assert_eq!((half.0 + rest.0, half.1 + rest.1), (107, -40));
         assert_eq!(schedule.motion(Duration::from_secs(6)), (0, 0));
+    }
+
+    /// Presses from now hold from their time counted from now, the pad's
+    /// only; an hour on, so no other test's pad sees them.
+    #[test]
+    fn presses_from_now() {
+        open();
+        let presses = parse("A@3600+1, key:W@3600+1, RS-Left@3600.5+0.2").unwrap();
+        assert_eq!(press_from_now(&presses), 2);
+        let now = since_opened().unwrap();
+        let schedule = Schedule::default();
+        let held = schedule.pad(now + Duration::from_millis(3_600_600));
+        assert_eq!(held.buttons, pad::A);
+        assert_eq!((held.right_x, held.right_y), (-1.0, 0.0));
+        let after = schedule.pad(now + Duration::from_secs(3602));
+        assert_eq!(after, Pad::default());
     }
 
     /// The clock opens once: every later opening gives the first instant,

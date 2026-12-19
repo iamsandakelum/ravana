@@ -720,7 +720,9 @@ impl Presenter {
         panels: Option<Recorded>,
     ) -> bool {
         let value = if let Some(at) = ahead {
-            Some(self.send_ahead(host, at, command, kept))
+            let value = self.send_ahead(host, at, command, kept);
+            capture::keep_after(number, copies, value);
+            Some(value)
         } else {
             if host.run_now(&[Some(command)]).is_err() {
                 return false;
@@ -788,10 +790,13 @@ impl Presenter {
     /// without a wait, spec 03 3.9 stage 3: one the card is past, its
     /// copies let go, else a new one while the ring holds fewer than
     /// [`AHEAD`]. None below stage 3, while the logo shows, for a frame
-    /// kept, and while every slot is still on the card: such a present's
-    /// list is waited for.
+    /// kept unless `RAVANA_CAPTURE_AHEAD=1`, and while every slot is still
+    /// on the card: such a present's list is waited for.
     fn ahead_slot(&mut self, host: &Host, number: u64) -> Option<usize> {
-        if crate::list::flights::stage() < 3 || self.splash.is_some() || capture::wanted(number) {
+        if crate::list::flights::stage() < 3
+            || self.splash.is_some()
+            || (capture::wanted(number) && !capture::ahead())
+        {
             return None;
         }
         let finished = host.finished();
