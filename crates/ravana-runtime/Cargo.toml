@@ -46,6 +46,7 @@ features = [
 
 [dev-dependencies]
 blake3.workspace = true
+ravana-pe.workspace = true
 tempfile.workspace = true
 
 [lints]
