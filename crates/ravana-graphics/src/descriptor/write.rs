@@ -1,5 +1,6 @@
 //! Writing views, samplers and targets at descriptor handles. A view or
-//! sampler becomes a record naming it, and the card side of a
+//! sampler becomes a record naming it, a view's slot whole with its shader
+//! words after the record (`super::shader_words`), and the card side of a
 //! shader-visible heap holding the handle follows; a placed shader view of
 //! a buffer has its staged view made there at once with
 //! `RAVANA_VIEWS_AHEAD` (`super::staged::ahead`). Each record written is
@@ -12,6 +13,7 @@ use std::ffi::c_void;
 
 use super::heap;
 use super::record::{self, DEPTH_TAG, TARGET_TAG, VIEW_TAG};
+use super::shader_words;
 use super::table;
 use super::view::{TitleView, placed_address};
 use crate::resource::tokens;
@@ -30,9 +32,9 @@ pub struct TargetRecord {
     pub words: [u32; 6],
 }
 
-/// Writes the record naming `view` at `handle`, told to the records'
-/// census while it is taken, and makes the card side follow; nothing for
-/// handle 0.
+/// Writes the record naming `view` at `handle`, a view's with the slot's
+/// shader words, told to the records' census while it is taken, and makes
+/// the card side follow; nothing for handle 0.
 ///
 /// # Safety
 ///
@@ -41,8 +43,9 @@ unsafe fn put(handle: usize, view: TitleView) {
     if handle == 0 {
         return;
     }
+    let shader = shader_words::of(&view);
     let words = table::encode(view);
-    unsafe { record::write(handle, VIEW_TAG, words) };
+    unsafe { shader_words::put(handle, words, shader) };
     if super::census::on() {
         super::census::written(words);
     }
@@ -50,9 +53,10 @@ unsafe fn put(handle: usize, view: TitleView) {
 }
 
 /// [`put`] for a view `RAVANA_VIEWS_AHEAD` makes at the write: the record
-/// written and told to the census as [`put`] tells it, then the card side
-/// follows and the view's staged view is made in one look at the heaps
-/// ([`super::staged::ahead::written`]); nothing for handle 0.
+/// and its shader words written, the record told to the census as [`put`]
+/// tells it, then the card side follows and the view's staged view is made
+/// in one look at the heaps ([`super::staged::ahead::written`]); nothing
+/// for handle 0.
 ///
 /// # Safety
 ///
@@ -61,8 +65,9 @@ unsafe fn put_ahead(handle: usize, view: TitleView) {
     if handle == 0 {
         return;
     }
+    let shader = shader_words::of(&view);
     let words = table::encode(view);
-    unsafe { record::write(handle, VIEW_TAG, words) };
+    unsafe { shader_words::put(handle, words, shader) };
     if super::census::on() {
         super::census::written(words);
     }

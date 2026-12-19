@@ -1,10 +1,10 @@
 //! Descriptors: the title's descriptor heaps, the records Ravana writes in
-//! their slots, the table of views those records name, render-target and
-//! depth records, descriptor copies, root and command signatures, and
-//! samplers. The card's side of a shader-visible heap is made the first
-//! time something asks for it, and the slots written follow it, those
-//! the title copies as bytes into its placed heaps through rounds run on a
-//! thread of their own.
+//! their slots with the shader words after them, the table of views those
+//! records name, render-target and depth records, descriptor copies, root
+//! and command signatures, and samplers. The card's side of a
+//! shader-visible heap is made the first time something asks for it, and
+//! the slots written follow it, those the title copies as bytes into its
+//! placed heaps through rounds run on a thread of their own.
 
 pub mod aside;
 pub mod census;
@@ -21,6 +21,7 @@ pub mod record;
 pub mod round;
 pub mod sampler;
 pub mod scratch;
+pub mod shader_words;
 pub mod signature;
 pub mod staged;
 pub mod standin;

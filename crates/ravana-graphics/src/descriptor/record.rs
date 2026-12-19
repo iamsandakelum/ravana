@@ -1,11 +1,19 @@
 //! Slot records, what Ravana writes at a descriptor handle: twelve bytes,
-//! a tag marking a record, then words `i` and `g`; the rest of the slot
-//! keeps what was there. The two bits at the top of `g` say what the 62
-//! bits below hold: an entry of the view table at a generation, a whole
-//! constant view by address and size code, a view of placed memory by
-//! address and pattern number, or under the last kind a view of a token's
-//! texture by the token's 40 bits a record carries and pattern number, a
-//! payload of 0 there being nothing.
+//! a tag marking a record, then words `i` and `g`. The two bits at the top
+//! of `g` say what the 62 bits below hold: an entry of the view table at a
+//! generation, a whole constant view by address and size code, a view of
+//! placed memory by address and pattern number, or under the last kind a
+//! view of a token's texture by the token's 40 bits a record carries and
+//! pattern number, a payload of 0 there being nothing.
+//!
+//! A view slot is 32 bytes, as the console's are. Past the record it holds
+//! the slot's shader words where they are written
+//! (`super::shader_words`): dword 3 the kind word, [`MAGIC`] in its top
+//! byte, its [`Kind`] in bits 20 to 23 and a heap index in its low 20 bits
+//! for the kinds read through a view made once; dwords 4 to 7 the
+//! console's buffer descriptor or an image's fields. Where none are
+//! written the rest of the slot keeps what was there, as a sampler's slot
+//! of 16 bytes always does.
 
 /// The tag of a view or sampler record.
 pub const VIEW_TAG: u32 = u32::from_le_bytes(*b"Rv:v");
@@ -36,6 +44,92 @@ const UNIT: u64 = 256;
 
 /// How many placed patterns there can be.
 pub const MOST_PATTERNS: u32 = 1 << 22;
+
+/// The dwords of a view slot.
+pub const SLOT_DWORDS: usize = 8;
+
+/// The dword of a view slot holding the kind word, after the record's.
+pub const KIND_DWORD: usize = 3;
+
+/// The top byte of a kind word, `R`. No descriptor of the console's has it
+/// in its dword 3: a buffer's top two bits are 0 there and an image's top
+/// four bits 8 to 15.
+pub const MAGIC: u32 = 0x52;
+
+/// Where a kind word's magic starts.
+const MAGIC_SHIFT: u32 = 24;
+
+/// Where a kind word's kind starts.
+const KIND_SHIFT: u32 = 20;
+
+/// The bits of a kind word's heap index.
+pub const INDEX_MASK: u32 = (1 << KIND_SHIFT) - 1;
+
+/// What a view slot's shader words say of its record, as its kind word
+/// gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// No descriptor: a texture's view, an unordered view, or a view of
+    /// no buffer.
+    None = 0,
+    /// A buffer whose descriptor's whole range the card reads by address.
+    ByAddress = 1,
+    /// A buffer read through the view at the word's heap index.
+    ByHandle = 2,
+    /// An image read through the view at the word's heap index.
+    Image = 3,
+    /// A buffer whose descriptor's range cannot be read by address as it
+    /// stands.
+    Inexact = 4,
+}
+
+impl Kind {
+    /// The kind numbered `number` in a kind word; none for a number no kind
+    /// has.
+    pub const fn numbered(number: u32) -> Option<Self> {
+        match number {
+            0 => Some(Self::None),
+            1 => Some(Self::ByAddress),
+            2 => Some(Self::ByHandle),
+            3 => Some(Self::Image),
+            4 => Some(Self::Inexact),
+            _ => None,
+        }
+    }
+
+    /// Whether a word of this kind carries a heap index.
+    pub const fn indexed(self) -> bool {
+        matches!(self, Self::ByHandle | Self::Image)
+    }
+}
+
+/// The kind word of `kind`, with heap index `index` held to 20 bits for
+/// the kinds that carry one and 0 for the others.
+pub const fn kind_word(kind: Kind, index: u32) -> u32 {
+    let index = if kind.indexed() {
+        index & INDEX_MASK
+    } else {
+        0
+    };
+    MAGIC << MAGIC_SHIFT | (kind as u32) << KIND_SHIFT | index
+}
+
+/// Whether `word` is a kind word: its top byte the magic.
+pub const fn marked(word: u32) -> bool {
+    word >> MAGIC_SHIFT == MAGIC
+}
+
+/// The kind and heap index the kind word `word` gives; none for a word
+/// without the magic or of a kind there is none of.
+pub const fn kind_of(word: u32) -> Option<(Kind, u32)> {
+    if !marked(word) {
+        return None;
+    }
+    match Kind::numbered(word >> KIND_SHIFT & 0xF) {
+        Some(kind) => Some((kind, word & INDEX_MASK)),
+        None => None,
+    }
+}
 
 /// What a record names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +276,18 @@ pub fn named_constant(i: u32, g: u32) -> Option<(u64, u32)> {
 pub unsafe fn write(handle: usize, tag: u32, (i, g): (u32, u32)) {
     let at = std::ptr::with_exposed_provenance_mut::<[u32; 3]>(handle);
     unsafe { at.write_unaligned([tag, i, g]) };
+}
+
+/// Writes a record with `tag` and the words `(i, g)` at `handle` and the
+/// shader words `shader` after it, the slot whole in one store.
+///
+/// # Safety
+///
+/// `handle` is a view slot: 32 writable bytes.
+pub unsafe fn write_slot(handle: usize, tag: u32, (i, g): (u32, u32), shader: [u32; 5]) {
+    let [kind, first, second, third, fourth] = shader;
+    let at = std::ptr::with_exposed_provenance_mut::<[u32; SLOT_DWORDS]>(handle);
+    unsafe { at.write_unaligned([tag, i, g, kind, first, second, third, fourth]) };
 }
 
 /// The words of the record at `handle` when it carries `tag`; `None` for

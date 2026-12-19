@@ -10,10 +10,10 @@ use ravana_programs::native::{Binding, ResourceKind, RootKind};
 
 use super::{
     Asked, Asker, BUFFER, BY_HEAP, BYTES, Buffer, Class, Context, DESCRIPTORS, Form, Keys, Live,
-    Memory, PAGE, Pages, READS, READYING_ONLY, RECORDS, Sorted, TABLES, TEXTURES, UPLOAD_COUNTS,
-    Unrecorded, WRITES, WRITTEN, asker, bit, cell, class_field, class_of, counted, heap_counted,
-    heap_named, held_by, hex_words, page_holders, readying_field, section_field, serial_bit,
-    set_bit, share, sort_view, table_in, touches_split, written_in,
+    Memory, PAGE, Pages, READS, READYING_ONLY, RECORDS, Sorted, TABLES, TEXTURES, UNMARKED,
+    UPLOAD_COUNTS, Unrecorded, WRITES, WRITTEN, asker, bit, cell, class_field, class_of, counted,
+    heap_counted, heap_named, held_by, hex_words, page_holders, readying_field, section_field,
+    serial_bit, set_bit, share, sort_view, table_in, touches_split, written_in,
 };
 use crate::descriptor::record::{self, Named, VIEW_TAG};
 use crate::descriptor::view::TitleView;
@@ -482,23 +482,64 @@ fn uploads_tell_what_asked_them() {
     assert_eq!(asker(&asked, serial + 1), Asker::Otherwise);
 }
 
-/// A slot holding no record holds nothing past its first word, where the
-/// pool's link may lie; a record naming a view under that link, freed; or
-/// bytes no device method wrote, such as a buffer descriptor of the
-/// console's.
+/// Where no kind words are written, a slot holding no record holds nothing
+/// past its first word, where the pool's link may lie; a record naming a
+/// view under that link, freed; or bytes no device method wrote, such as a
+/// buffer descriptor of the console's.
 #[test]
 fn slots_without_records_tell_what_they_hold() {
     let mut linked = [0_u32; 8];
     linked[0] = 0x1234;
-    assert_eq!(held_by(&linked), Unrecorded::Unwritten);
+    assert_eq!(held_by(&linked, false), Unrecorded::Unwritten);
     let (i, g) = record::words(Named::Constant {
         address: 0x1_0000,
         size: 256,
     })
     .unwrap();
-    assert_eq!(held_by(&[0x1234, i, g, 0, 0, 0, 0, 0]), Unrecorded::Freed);
+    assert_eq!(
+        held_by(&[0x1234, i, g, 0, 0, 0, 0, 0], false),
+        Unrecorded::Freed
+    );
     let console = [0x8000_0000, 0x0010_0003, 0x1000, 0x2700_0FAC, 0, 0, 0, 0];
-    assert_eq!(held_by(&console), Unrecorded::Foreign);
+    assert_eq!(held_by(&console, false), Unrecorded::Foreign);
+}
+
+/// Where kind words are written, a slot with no record is freed by the
+/// magic its kind word keeps under the pool's link, whatever its record's
+/// words name, and foreign without it, even where words after the first
+/// would name a view; a slot holding nothing past its first word is never
+/// written. A console descriptor's dword 3 never holds the magic.
+#[test]
+fn slots_without_records_tell_foreign_by_the_magic() {
+    let (i, g) = record::words(Named::Constant {
+        address: 0x1_0000,
+        size: 256,
+    })
+    .unwrap();
+    let kind = record::kind_word(record::Kind::Inexact, 0);
+    let linked = [0x1234, i, g, kind, 0x1_0000, 0x0010_0000, 16, 0x0002_403C];
+    assert_eq!(held_by(&linked, true), Unrecorded::Freed);
+    let gone = [0x1234, 0x0FFF_FFFF, 0x0000_0007, kind, 0, 0, 0, 0];
+    assert_eq!(held_by(&gone, true), Unrecorded::Freed);
+    assert_eq!(held_by(&gone, false), Unrecorded::Freed);
+    let unmarked = [0x1234, i, g, 0, 0, 0, 0, 0];
+    assert_eq!(held_by(&unmarked, true), Unrecorded::Foreign);
+    let console = [0x8000_0000, 0x0010_0003, 0x1000, 0x2700_0FAC, 0, 0, 0, 0];
+    assert_eq!(held_by(&console, true), Unrecorded::Foreign);
+    let image = [
+        0x0800_0000,
+        0x00F0_0000,
+        0x0FF3_FC3F,
+        0x9200_0FAC,
+        0,
+        0,
+        0,
+        0,
+    ];
+    assert_eq!(held_by(&image, true), Unrecorded::Foreign);
+    let mut never = [0_u32; 8];
+    never[0] = 0x1234;
+    assert_eq!(held_by(&never, true), Unrecorded::Unwritten);
 }
 
 /// A table plan of root slot 1 reading one descriptor of each of `kinds`
@@ -555,6 +596,7 @@ fn tables_count_the_slots_their_programs_read() {
         pages: &pages,
         keys: &keys,
         frame: 1 << 41,
+        marked: false,
     };
     let before = counted();
     table_in(context, (start, &read), heap, "7e57c0de00000002");
@@ -564,23 +606,93 @@ fn tables_count_the_slots_their_programs_read() {
     let grew = |which: usize| after[which] - before[which];
     let raw_window = cell(Class::Windows, false, Form::Raw);
     assert_eq!(
-        [TABLES, DESCRIPTORS, RECORDS, TEXTURES].map(grew),
-        [1, 4, 2, 1]
+        [TABLES, DESCRIPTORS, RECORDS, TEXTURES, UNMARKED].map(grew),
+        [1, 4, 2, 1, 0]
     );
     assert_eq!(grew(READS + raw_window), 1);
     assert_eq!(grew(READS + BYTES + Class::Windows as usize), 64);
     assert_eq!(grew(WRITTEN), 1);
     assert_eq!(grew(WRITES + raw_window), 1);
-    let place = BY_HEAP
+    assert_eq!(held_in(start), [1, 0, 1]);
+    assert_eq!(BY_HEAP.slots[heap_at(start)].load(Ordering::Relaxed), 5);
+    drop(slots);
+}
+
+/// The place of the heap whose first slot is at `start` among those the
+/// census tells apart.
+fn heap_at(start: u64) -> usize {
+    BY_HEAP
         .starts
         .iter()
         .position(|known| known.load(Ordering::Relaxed) == start)
-        .unwrap();
-    let held = BY_HEAP.counts[place]
+        .unwrap()
+}
+
+/// The slots read with no record in the heap whose first slot is at
+/// `start`, by what they held.
+fn held_in(start: u64) -> [u64; 3] {
+    BY_HEAP.counts[heap_at(start)]
         .each_ref()
-        .map(|count| count.load(Ordering::Relaxed));
-    assert_eq!(held, [1, 0, 1]);
-    assert_eq!(BY_HEAP.slots[place].load(Ordering::Relaxed), 5);
+        .map(|count| count.load(Ordering::Relaxed))
+}
+
+/// Where kind words are written, a table's records read with none after
+/// them are counted apart, and its slots under the pool's link are freed
+/// with the magic and foreign without it; where they are not, no record is
+/// counted apart and the link's slots are told by their record's words.
+#[test]
+fn tables_count_records_with_no_kind_word() {
+    let memory = Fake::default();
+    let mut slots = vec![[0_u32; 8]; 4];
+    let base = slots.as_mut_ptr().expose_provenance();
+    let texture = crate::descriptor::table::encode(placed_texture(0x7_3000_0000));
+    let none = [record::kind_word(record::Kind::None, 0), 0, 0, 0, 0];
+    unsafe { record::write_slot(base, VIEW_TAG, texture, none) };
+    unsafe { record::write(base + 32, VIEW_TAG, texture) };
+    unsafe { record::write_slot(base + 64, VIEW_TAG, texture, none) };
+    unsafe { record::write(base + 96, VIEW_TAG, texture) };
+    slots[2][0] = 0x1234;
+    slots[3][0] = 0x1234;
+    let start = u64::try_from(base).unwrap();
+    let heap = BoundHeap {
+        start,
+        descriptor: 32,
+        count: 4,
+    };
+    let read = plan(&[ResourceKind::Srv; 4]);
+    let (pages, keys) = (Pages::new(), Keys::new());
+    let marked = Context {
+        memory: &memory,
+        pages: &pages,
+        keys: &keys,
+        frame: 1 << 42,
+        marked: true,
+    };
+    let before = counted();
+    table_in(marked, (start, &read), heap, "7e57c0de00000003");
+    let between = counted();
+    let held = held_in(start);
+    table_in(
+        Context {
+            marked: false,
+            ..marked
+        },
+        (start, &read),
+        heap,
+        "7e57c0de00000003",
+    );
+    let after = counted();
+    let grew = |which: usize, from: &[u64], to: &[u64]| to[which] - from[which];
+    assert_eq!(
+        [DESCRIPTORS, RECORDS, UNMARKED].map(|which| grew(which, &before, &between)),
+        [4, 2, 1]
+    );
+    assert_eq!(held, [0, 1, 1]);
+    assert_eq!(
+        [DESCRIPTORS, RECORDS, UNMARKED].map(|which| grew(which, &between, &after)),
+        [4, 2, 0]
+    );
+    assert_eq!(held_in(start), [0, 3, 1]);
     drop(slots);
 }
 

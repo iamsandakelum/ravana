@@ -141,6 +141,28 @@ impl TitleView {
         }
     }
 
+    /// The buffer a shader-resource view of a buffer reads, and its
+    /// description's first ten words, the PC's layout: a resource object's
+    /// described as a buffer, or placed buffer memory's from the address
+    /// its description gives; none for any other view.
+    pub fn buffer_read(&self) -> Option<(BufferShown, [u32; DESCRIPTION_WORDS])> {
+        match self {
+            Self::Resource {
+                resource,
+                description: Some(words),
+            } if words[1] == BUFFER => Some((BufferShown::Object(*resource), *words)),
+            Self::Placed {
+                unordered: false,
+                resource,
+                view,
+            } if resource[0] == BUFFER && view[1] == BUFFER => Some((
+                BufferShown::Placed(placed_address(view)),
+                std::array::from_fn(|at| view[at]),
+            )),
+            _ => None,
+        }
+    }
+
     /// The title memory, address and bytes, a shader-resource view of a
     /// buffer in placed memory read raw or as structures shows: from its
     /// first element, its elements of their stride, or of four bytes read
@@ -163,6 +185,16 @@ impl TitleView {
         let bytes = u64::from(view[RESOURCE_UNION + 2]).checked_mul(element)?;
         Some((placed_address(view).checked_add(first)?, bytes))
     }
+}
+
+/// Where a shader-resource view of a buffer finds the memory it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferShown {
+    /// The buffer object at this address, from the first byte of its
+    /// memory; 0 for none.
+    Object(usize),
+    /// Title memory from this address.
+    Placed(u64),
 }
 
 /// What a view shows, as the tables' census sorts views.
