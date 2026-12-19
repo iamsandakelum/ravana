@@ -21,7 +21,8 @@
 //! the timer update takes the least of each frame as the step of the
 //! game's clock is held at that value for the window and given back after,
 //! so the frames are drawn as in play, every pass on, the sun's cascades
-//! and its distant traces among them, which the pause leaves out. A value
+//! and its distant traces among them, which the pause leaves out; the
+//! game's clock still moves about a third of a millisecond a frame. A value
 //! the game writes there inside the window is written over within a few
 //! milliseconds, counted and said at the end. The timer update's read of
 //! that scale and a write of it the game has are checked first.
