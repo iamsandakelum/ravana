@@ -9,7 +9,7 @@
 //! writes, one table to a level, show in `frame-<process>-<frame>-calls.txt`
 //! before the call that reads them.
 
-use super::targets::{add_op, noting, switched_on};
+use super::targets::{add_op, listing, switched_on};
 use crate::descriptor::view::{TitleView, placed_address};
 use crate::descriptor::write::view_at;
 use crate::list::state::Root;
@@ -33,7 +33,7 @@ pub fn telling() -> bool {
 }
 
 /// Adds to the order of calls of the frame being built, when it is one
-/// kept with its textures, what the slot at title handle `handle` shows
+/// kept with its order of calls, what the slot at title handle `handle` shows
 /// as list number `list` readies it for its next call.
 ///
 /// # Safety
@@ -41,7 +41,7 @@ pub fn telling() -> bool {
 /// `handle` is 0 or twelve readable bytes.
 pub unsafe fn slot(list: u64, handle: usize) {
     let frame = crate::queue::presents() + 1;
-    if !noting(frame) {
+    if !listing(frame) {
         return;
     }
     let shown = unsafe { view_at(handle) }.map_or_else(|| "nothing".to_owned(), |view| told(&view));
@@ -49,11 +49,11 @@ pub unsafe fn slot(list: u64, handle: usize) {
 }
 
 /// Adds to the order of calls of the frame being built, when it is one
-/// kept with its textures, the root arguments `roots` list number `list`
+/// kept with its order of calls, the root arguments `roots` list number `list`
 /// binds for its next call, each by its number.
 pub fn roots(list: u64, roots: &[Root]) {
     let frame = crate::queue::presents() + 1;
-    if !noting(frame) {
+    if !listing(frame) {
         return;
     }
     let told: Vec<String> = roots

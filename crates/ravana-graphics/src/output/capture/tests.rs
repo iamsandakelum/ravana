@@ -228,6 +228,24 @@ fn watched_programs_are_named_by_short_hashes() {
     assert_eq!(super::at::parse(""), Vec::<String>::new());
 }
 
+/// The textures that narrow what kept frames keep read as title addresses
+/// in hexadecimal, with or without `0x`, and as shapes, those that read as
+/// neither left out.
+#[test]
+fn only_reads_addresses_and_shapes() {
+    use super::targets::Kept;
+    assert_eq!(
+        super::targets::kept_of(" 0x1687bd00, 1687a200 ,zz,f62-2048x1040, f42-5760x68,f1-2x"),
+        vec![
+            Kept::At(0x1687_bd00),
+            Kept::At(0x1687_a200),
+            Kept::Shaped(62, 2048, 1040),
+            Kept::Shaped(42, 5760, 68)
+        ]
+    );
+    assert_eq!(super::targets::kept_of(""), Vec::<Kept>::new());
+}
+
 /// A burst reads as seconds and frames, the frames held to the most a
 /// burst keeps, and nothing else reads; it holds the frames from its first
 /// on, as many as asked, and none before it has begun.
@@ -235,7 +253,8 @@ fn watched_programs_are_named_by_short_hashes() {
 fn bursts_read_and_hold_their_frames() {
     assert_eq!(burst_of("100,30"), Some((100.0, 30)));
     assert_eq!(burst_of(" 98.5 , 4 "), Some((98.5, 4)));
-    assert_eq!(burst_of("10,1000"), Some((10.0, MOST_BURST)));
+    assert_eq!(burst_of("10,5000"), Some((10.0, MOST_BURST)));
+    assert_eq!(burst_of("10,1000"), Some((10.0, 1000)));
     assert_eq!(burst_of("10,0"), None);
     assert_eq!(burst_of("-1,5"), None);
     assert_eq!(burst_of("30"), None);
