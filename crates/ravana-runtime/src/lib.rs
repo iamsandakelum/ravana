@@ -23,6 +23,7 @@ mod caps;
 mod changes;
 mod cold;
 mod combined;
+mod constant_heap;
 mod constants;
 mod copy_back;
 mod cpu;
@@ -37,6 +38,7 @@ mod graph;
 mod heap;
 mod image;
 mod interface_movies;
+mod intro;
 mod join_wake;
 mod keyboard;
 mod levels;
@@ -59,6 +61,7 @@ mod process_heaps;
 mod rain_range;
 mod ram;
 mod rays;
+mod record_pool;
 mod recording;
 mod records;
 mod releases;
@@ -80,6 +83,7 @@ mod title_sync;
 mod turn_limit;
 mod unbuilt;
 mod upscaler;
+mod vehicle_pool;
 mod video;
 mod views;
 mod waits;
@@ -482,8 +486,9 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// menus, the game's keyboard device, the reader of the game's camera for
 /// frame generation, the weather a test
 /// asks for, the readout of the shape the game draws for, the interface
-/// movies' 16:9 box and lines, and the check in front of the game's
-/// unsubscribes.
+/// movies' 16:9 box and lines, the check in front of the game's
+/// unsubscribes, the size of its pool of draw records, its constant
+/// heap's overflow and the lock held across its vehicle updates.
 ///
 /// # Errors
 ///
@@ -524,6 +529,9 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     pad_effects::install(base, BUILD.get());
     first_person::install(base, BUILD.get());
     pools::install(base, BUILD.get());
+    record_pool::install(base, BUILD.get());
+    constant_heap::install(base, BUILD.get());
+    vehicle_pool::install(base, BUILD.get());
     join_wake::install(base, BUILD.get());
     title_jobs::install(base, BUILD.get());
     frame_watch::install(base, BUILD.get());

@@ -596,6 +596,7 @@ dependencies = [
  "ravana-graphics",
  "ravana-input",
  "ravana-loader",
+ "ravana-pe",
  "ravana-platform",
  "ravana-prompts",
  "ravana-sys",

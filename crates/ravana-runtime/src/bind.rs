@@ -188,7 +188,9 @@ enum Source {
 
 /// What `symbol` of `dll` binds to: the input layer's ordinal, Ravana's
 /// table, Windows for a DLL that may pass through, then the first of
-/// `libraries` of that name that exports it; `None` for nothing.
+/// `libraries` of that name that exports it, or Ravana's function in its
+/// place where the upscalers or the intro's skip take it; `None` for
+/// nothing.
 fn resolve(dll: &str, symbol: &Symbol, libraries: &[Library]) -> Option<(Source, usize)> {
     if let Symbol::Ordinal(ordinal) = symbol
         && let Some(address) = ravana_input::find_ordinal(dll, *ordinal)
@@ -200,14 +202,17 @@ fn resolve(dll: &str, symbol: &Symbol, libraries: &[Library]) -> Option<(Source,
         (Provenance::Host, Some(address)) => return Some((Source::Host, address)),
         _ => {}
     }
-    let found = libraries
+    let (base, found) = libraries
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case(dll))
-        .find_map(|&(_, base)| export(base, symbol))?;
-    if let Symbol::Name(name) = symbol
-        && let Some(ours) = ravana_graphics::upscale::interposed(dll, name, found)
-    {
-        return Some((Source::Ravana, ours));
+        .find_map(|&(_, base)| export(base, symbol).map(|found| (base, found)))?;
+    if let Symbol::Name(name) = symbol {
+        let other = |other: &str| export(base, &Symbol::Name(other.to_owned()));
+        let ours = ravana_graphics::upscale::interposed(dll, name, found)
+            .or_else(|| crate::intro::interposed(dll, name, found, &other));
+        if let Some(ours) = ours {
+            return Some((Source::Ravana, ours));
+        }
     }
     Some((Source::Game, found))
 }
