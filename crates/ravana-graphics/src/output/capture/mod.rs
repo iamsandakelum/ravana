@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use ravana_core::switches::{Number, Text};
+use ravana_core::switches::{Flag, Number, Rule, Text};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATES,
@@ -100,6 +100,22 @@ const TRIGGER_EVERY: u64 = 15;
 /// The frames a triggered burst keeps where `RAVANA_CAPTURE_BURST` names
 /// none.
 const TRIGGERED_FRAMES: u64 = 300;
+
+/// Kept frames sent ahead like any other, their copies read once the card
+/// has run them: `RAVANA_CAPTURE_AHEAD=1`.
+static AHEAD: Flag = Flag::new("RAVANA_CAPTURE_AHEAD", Rule::OnlyIfOne);
+
+/// How long a kept frame sent ahead is waited for before it is left.
+const AHEAD_LONGEST: Duration = Duration::from_secs(30);
+
+/// How often a kept frame sent ahead looks whether the card has run it.
+const AHEAD_LOOK: Duration = Duration::from_millis(1);
+
+/// Whether kept frames are sent ahead like any other instead of waited
+/// for, so frames kept overlap on the card as frames of play do.
+pub fn ahead() -> bool {
+    AHEAD.on()
+}
 
 /// The clock bursts are timed by, which the runtime gives: the time since
 /// the game opened its input.
@@ -506,12 +522,49 @@ impl Copy {
 /// records first and the NaNs and infinities of the textures it drew
 /// last; a copy that cannot be read is said.
 pub fn keep(number: u64, copies: Vec<Copy>) {
+    keep_once_run(number, copies, None);
+}
+
+/// Saves `copies` of the title's frame `number` as [`keep`] does, made by a
+/// list sent ahead whose submission is numbered `value`: its thread reads
+/// them once the card has run it.
+pub fn keep_after(number: u64, copies: Vec<Copy>, value: u64) {
+    keep_once_run(number, copies, Some(value));
+}
+
+/// Whether the card has run the submission numbered `value`, looking every
+/// [`AHEAD_LOOK`] for [`AHEAD_LONGEST`] at most.
+fn run_by_card(value: u64) -> bool {
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let started = std::time::Instant::now();
+    while host.finished() < value {
+        if started.elapsed() >= AHEAD_LONGEST {
+            return false;
+        }
+        std::thread::sleep(AHEAD_LOOK);
+    }
+    true
+}
+
+/// Saves `copies` of the title's frame `number` on a thread of their own,
+/// once the card has run the submission numbered `after` where one is
+/// given; a frame the card has not run in [`AHEAD_LONGEST`] is said and
+/// left.
+fn keep_once_run(number: u64, copies: Vec<Copy>, after: Option<u64>) {
     if copies.is_empty() {
         return;
     }
     let spawned = std::thread::Builder::new()
         .name(String::from("ravana capture"))
         .spawn(move || {
+            if let Some(value) = after
+                && !run_by_card(value)
+            {
+                tracing::warn!(target: "host", frame = number, value, "a kept frame sent ahead was not run by the card in time; it is left (RAVANA_CAPTURE_AHEAD)");
+                return;
+            }
             indirect::write(number);
             let mut counted = Vec::new();
             for copy in &copies {
