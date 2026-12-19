@@ -24,7 +24,7 @@
 //! and its distant traces among them, which the pause leaves out. A value
 //! the game writes there inside the window is written over within a few
 //! milliseconds, counted and said at the end. The timer update's read of
-//! that scale and the one write of it the game has are checked first.
+//! that scale and a write of it the game has are checked first.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -104,17 +104,18 @@ const READS: [(usize, [u8; 6]); 2] = [
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 
 /// One of the game's seven time scales, a float: the timer update takes
-/// the least of them each frame as the step of the game's clock, and only
-/// the slow motion whose write is [`SCALE_WRITE`] sets this one.
-const SCALE_AT: usize = 0x6DD_8904;
+/// the least of them each frame as the step of the game's clock. The
+/// game sets this one only as two of its states start and end, where the
+/// one beside it is set every frame.
+const SCALE_AT: usize = 0x6DD_8908;
 
 /// The timer update's read of [`SCALE_AT`] among the seven:
-/// `vmovss xmm2, [rip + 0x4bb22a1]`.
-const SCALE_READ: (usize, [u8; 8]) = (0x222_665B, [0xC5, 0xFA, 0x10, 0x15, 0xA1, 0x22, 0xBB, 0x04]);
+/// `vmovss xmm1, [rip + 0x4bb229d]`.
+const SCALE_READ: (usize, [u8; 8]) = (0x222_6663, [0xC5, 0xFA, 0x10, 0x0D, 0x9D, 0x22, 0xBB, 0x04]);
 
-/// The game's one write of [`SCALE_AT`]: `vmovss [rip + 0x5e4faec], xmm0`.
+/// A write of [`SCALE_AT`] of the game's: `vmovss [rip + 0x219982d], xmm0`.
 const SCALE_WRITE: (usize, [u8; 8]) =
-    (0x0F8_8E10, [0xC5, 0xFA, 0x11, 0x05, 0xEC, 0xFA, 0xE4, 0x05]);
+    (0x4C3_F0D3, [0xC5, 0xFA, 0x11, 0x05, 0x2D, 0x98, 0x19, 0x02]);
 
 /// How often the scale is looked at and written over while it is held.
 const KEEP_EVERY: Duration = Duration::from_millis(2);
@@ -395,8 +396,8 @@ mod tests {
         assert_eq!(named(game_at, &game_code, 2, 6), GAME_CLOCK);
     }
 
-    /// The timer update's read and the game's write of the held scale both
-    /// name it.
+    /// The timer update's read and a write of the game's of the held scale
+    /// both name it.
     #[test]
     fn the_scale_read_and_write_name_the_scale() {
         let [(read_at, read_code), (write_at, write_code)] = [SCALE_READ, SCALE_WRITE];
