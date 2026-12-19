@@ -7,9 +7,10 @@ use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Register};
 
 use super::overflow::{Overflow, STEP, UNIT};
 use super::{
-    ALL_USED, ALL_USED_CODE, ARGUMENT, ARGUMENT_CODE, FIRST_ARENA_BYTES, FREE, FREE_CODE, GIVEN,
-    GIVEN_CODE, HEAP_START, NO_RUN, NO_RUN_CODE, PAGE, RECORD, RECORD_CODE, RESERVE, RESERVE_CODE,
-    TAIL, TO_NO_RUN, argument_code, give_code, no_run_call, tail_start, units_freed,
+    ALL_USED, ALL_USED_CODE, ARENA_SIZES, ARGUMENT, ARGUMENT_CODE, FREE, FREE_CODE, GIVEN,
+    GIVEN_CODE, HEAP_START, LAST_ARENA_BYTES, LAST_PART, LAST_PART_CODE, LAST_SIZE, LAST_SIZE_FROM,
+    NO_RUN, NO_RUN_CODE, PAGE, RECORD, RECORD_CODE, RESERVE, RESERVE_CODE, TAIL, TO_NO_RUN,
+    argument_code, give_code, no_run_call, tail_start, units_freed,
 };
 
 /// Where the tests' tails start.
@@ -123,35 +124,34 @@ fn the_overflow_takes_back_only_its_own() {
     assert_eq!(overflow.bytes().1, (STEP_UNITS - 2) * UNIT);
 }
 
-/// The tail starts at the first arena's end by the game's record, only
-/// where the last arena lies the tail's bytes after it on a page.
+/// The tail starts at the last arena's end by the game's record, only
+/// where the reservation holding it ends the tail's bytes after it, on a
+/// page.
 #[test]
-fn the_tail_starts_where_the_first_arena_ends() {
-    let first = 0xE51_0000;
-    let bytes = 0x2A0_0000;
-    assert_eq!(
-        tail_start(first, bytes, first + bytes + TAIL),
-        Some(first + bytes)
-    );
+fn the_tail_starts_where_the_last_arena_ends() {
+    let (first, last, bytes) = (0xE00_0000, 0xE80_0000, 0x330_0000);
+    let start = last + bytes;
+    let held = |end: usize| Some((first, end - first));
+    assert_eq!(tail_start(last, bytes, held(start + TAIL)), Some(start));
     let cases = [
-        ("regions not made", 0, 0, TAIL),
-        ("no tail", first, bytes, first + bytes),
+        ("regions not made", 0, 0, Some((0, TAIL))),
+        ("no reservation holds it", last, bytes, None),
+        ("a reservation of the arena alone", last, bytes, held(start)),
         (
             "a tail of another size",
-            first,
+            last,
             bytes,
-            first + bytes + TAIL + PAGE,
+            held(start + TAIL + PAGE),
         ),
         (
             "an end inside a page",
-            first,
+            last,
             bytes + 0x1000,
-            first + bytes + 0x1000 + TAIL,
+            held(start + 0x1000 + TAIL),
         ),
-        ("the last arena before the first's end", first, bytes, first),
     ];
-    for (name, first, bytes, last) in cases {
-        assert_eq!(tail_start(first, bytes, last), None, "{name}");
+    for (name, last, bytes, reservation) in cases {
+        assert_eq!(tail_start(last, bytes, reservation), None, "{name}");
     }
 }
 
@@ -260,9 +260,10 @@ fn the_allocators_paths_reach_the_stub() {
     assert_eq!(no_run_call(0, 1 << 40), None, "out of reach");
 }
 
-/// The stub at the reservation's call moves the first arena's size into
-/// `r9` as the game does and adds the tail to it; the call is the
-/// reservation's, the record after it reads `xmm6`, and the free's
+/// The stub in the last arena's store stores its size as the game does,
+/// past the call's return address, and adds the tail to it; the
+/// reservation's part for the last arena reads that argument, the call is
+/// the reservation's, the record after it reads `xmm6`, and the free's
 /// offset is taken from the heap's first byte.
 #[test]
 fn the_sites_name_what_the_overflow_reads() {
@@ -270,19 +271,46 @@ fn the_sites_name_what_the_overflow_reads() {
     let codes: Vec<Code> = instructions.iter().map(Instruction::code).collect();
     assert_eq!(
         codes,
-        [Code::VEX_Vmovq_rm64_xmm, Code::Add_rm64_imm32, Code::Retnq]
+        [
+            Code::VEX_Vpextrq_rm64_xmm_imm8,
+            Code::Add_rm64_imm32,
+            Code::Retnq
+        ]
     );
-    assert_eq!(instructions[0].op0_register(), Register::R9);
-    assert_eq!(instructions[0].op1_register(), Register::XMM6);
+    let store = &ARGUMENT_CODE[LAST_SIZE_FROM..LAST_SIZE_FROM + LAST_SIZE];
+    let game = decoded(store, 0);
+    assert_eq!(game.len(), 1);
+    assert_eq!(game[0].code(), instructions[0].code());
+    assert_eq!(game[0].op1_register(), Register::XMM6);
+    assert_eq!(game[0].immediate8(), instructions[0].immediate8());
+    assert_eq!(game[0].memory_base(), Register::RSP);
+    assert_eq!(instructions[0].memory_base(), Register::RSP);
+    assert_eq!(
+        instructions[0].memory_displacement64(),
+        game[0].memory_displacement64() + 8
+    );
+    assert_eq!(instructions[1].memory_base(), Register::RSP);
+    assert_eq!(
+        instructions[1].memory_displacement64(),
+        instructions[0].memory_displacement64()
+    );
     assert_eq!(
         instructions[1].immediate32to64(),
         i64::try_from(TAIL).unwrap()
+    );
+    let part = decoded(&LAST_PART_CODE, u64::try_from(LAST_PART).unwrap());
+    assert_eq!(part[0].memory_base(), Register::RBP);
+    assert_eq!(
+        part[0].memory_displacement64(),
+        0x80,
+        "the last arena's size on the stack"
     );
     let call = decoded(&ARGUMENT_CODE, u64::try_from(ARGUMENT).unwrap());
     let reserve_function = 0x1E8_6440;
     assert_eq!(call.last().unwrap().near_branch_target(), reserve_function);
     const { assert!(RESERVE > 0x1E8_6440 && RESERVE < 0x1E8_6480) };
-    assert_eq!(named(&RECORD_CODE, RECORD), FIRST_ARENA_BYTES);
+    assert_eq!(named(&RECORD_CODE, RECORD), ARENA_SIZES);
+    assert_eq!(LAST_ARENA_BYTES, ARENA_SIZES + 8);
     assert_eq!(named(&FREE_CODE[24..], FREE + 24), HEAP_START);
     assert_eq!(GIVEN_CODE.last(), Some(&0xC3));
 }
@@ -298,6 +326,7 @@ fn the_games_executable_holds_the_overflows_sites() {
         (ARGUMENT, ARGUMENT_CODE.as_slice()),
         (RECORD, RECORD_CODE.as_slice()),
         (RESERVE, RESERVE_CODE.as_slice()),
+        (LAST_PART, LAST_PART_CODE.as_slice()),
         (NO_RUN, NO_RUN_CODE.as_slice()),
         (ALL_USED, ALL_USED_CODE.as_slice()),
         (GIVEN, GIVEN_CODE.as_slice()),

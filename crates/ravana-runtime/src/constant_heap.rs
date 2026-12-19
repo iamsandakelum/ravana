@@ -13,12 +13,13 @@
 //! graphics regions, as wide as their reservation, and Ravana keeps that
 //! whole reservation on the card as one buffer, filled at its making and
 //! fed as the game states ranges written (`ravana_graphics::memory::feed`).
-//! So the call reserving the regions is asked a first arena [`TAIL`] bytes
+//! So the call reserving the regions is asked a last arena [`TAIL`] bytes
 //! larger than the game's configuration makes it, while the game keeps its
 //! own record of the arena's size: the game reserves, maps and pages the
-//! tail with the arena, the card's buffer and the fed heap span it, and the
-//! game's layout of the arena never reaches it. The tail costs its bytes of
-//! memory and of the card's from the start.
+//! tail with the arena, the card's buffer and the fed heap span it, nothing
+//! the game lays out moves, and the game's layout of the arena never
+//! reaches it. The tail costs its bytes of memory and of the card's from
+//! the start.
 //!
 //! Where the allocator finds no run, and where it finds every unit used,
 //! from which it read past its bitmap, a call goes to a stub that asks
@@ -48,17 +49,17 @@ use self::overflow::{Overflow, STEP, UNIT};
 static CONSTANT_HEAP_OVERFLOW: Flag =
     Flag::new("RAVANA_CONSTANT_HEAP_OVERFLOW", Rule::OnUnlessZero);
 
-/// The bytes the first graphics arena is asked larger than the game makes
+/// The bytes the last graphics arena is asked larger than the game makes
 /// it, the overflow's tail: 32 MiB, near twice the heap.
 const TAIL: usize = 32 << 20;
 
 /// The game's page, on which its arenas lie.
 const PAGE: usize = 64 << 10;
 
-/// Where the game passes the first arena's size to the call reserving its
-/// graphics regions: `vmovq r9, xmm6`, the size in `r9`, then
-/// `vpextrq [rsp+0x20], xmm6, 1`, the last arena's, `mov rbx, r15`,
-/// `imul rbx, r14`, `mov r8, rbx` and the call.
+/// Where the game passes its arenas' sizes to the call reserving its
+/// graphics regions: `vmovq r9, xmm6`, the first's in `r9`, then from
+/// [`LAST_SIZE_FROM`] `vpextrq [rsp+0x20], xmm6, 1`, the last's on the
+/// stack, `mov rbx, r15`, `imul rbx, r14`, `mov r8, rbx` and the call.
 const ARGUMENT: usize = 0x5C5_FFAA;
 
 /// The bytes at [`ARGUMENT`].
@@ -67,11 +68,15 @@ const ARGUMENT_CODE: [u8; 28] = [
     0x49, 0x0F, 0xAF, 0xDE, 0x49, 0x89, 0xD8, 0xE8, 0x7A, 0x64, 0x22, 0xFC,
 ];
 
-/// The bytes of [`ARGUMENT_CODE`] the stub's call covers: the `vmovq`.
-const ARGUMENT_COVERED: usize = 5;
+/// Where in [`ARGUMENT_CODE`] the last arena's size is stored.
+const LAST_SIZE_FROM: usize = 5;
+
+/// The bytes of that store, which the stub's call covers.
+const LAST_SIZE: usize = 8;
 
 /// The game's record of its arenas' sizes after the call:
-/// `vmovdqu [rip+...], xmm6`, from `xmm6`, which the stub leaves as it was.
+/// `vmovdqu [rip+...], xmm6`, from `xmm6`, which the stub leaves as it was,
+/// into [`ARENA_SIZES`].
 const RECORD: usize = 0x5C5_FFDF;
 
 /// The bytes at [`RECORD`].
@@ -79,7 +84,7 @@ const RECORD_CODE: [u8; 8] = [0xC5, 0xFA, 0x7F, 0x35, 0x89, 0xF1, 0x97, 0x01];
 
 /// The reservation's sum of its five sizes: `lea rdi, [rdx+rcx]`,
 /// `lea rsi, [r8+r9]`, `mov r13, r9` and on to `add rsi, [rbp+0x80]`, the
-/// first arena's size from `r9`, which also splits, pages and maps it.
+/// last arena's size from the stack.
 const RESERVE: usize = 0x1E8_645B;
 
 /// The bytes at [`RESERVE`].
@@ -88,9 +93,24 @@ const RESERVE_CODE: [u8; 31] = [
     0xCE, 0x48, 0x89, 0x55, 0x10, 0x48, 0x01, 0xFE, 0x48, 0x03, 0xB5, 0x80, 0x00, 0x00, 0x00,
 ];
 
-/// `add r9, imm32`, the tail's bytes following, then `ret`, after the
-/// `vmovq` in the stub.
-const ADD_TO_R9: [u8; 3] = [0x49, 0x81, 0xC1];
+/// The reservation's part for the last arena: `mov rbx, [rbp+0x80]`, its
+/// size from the stack, its first byte, flags, kind and protection, and the
+/// call of `XMemVirtualAlloc`; its pages are counted from `rbx` after.
+const LAST_PART: usize = 0x1E8_664A;
+
+/// The bytes at [`LAST_PART`].
+const LAST_PART_CODE: [u8; 39] = [
+    0x48, 0x8B, 0x9D, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x4D, 0x08, 0x41, 0xB9, 0x27, 0x00, 0x00,
+    0x00, 0x41, 0xB8, 0x00, 0x60, 0x40, 0x20, 0xC7, 0x44, 0x24, 0x20, 0x04, 0x20, 0x00, 0x00, 0x48,
+    0x89, 0xDA, 0xE8, 0x4F, 0x96, 0x0B, 0x04,
+];
+
+/// `vpextrq [rsp+0x28], xmm6, 1`: the last arena's size stored where the
+/// call's argument lies past the stub's return address.
+const STORE_LAST: [u8; 8] = [0xC4, 0xE3, 0xF9, 0x16, 0x74, 0x24, 0x28, 0x01];
+
+/// `add qword [rsp+0x28], imm32`, the tail's bytes following, then `ret`.
+const ADD_TAIL: [u8; 5] = [0x48, 0x81, 0x44, 0x24, 0x28];
 
 /// The allocator where its second pass found no run: `mov r8d, -1` and
 /// `mov r14d, r15d`, which claim the whole heap and hand out the 16 bytes
@@ -140,14 +160,14 @@ const HEAP_START: usize = 0x760_E158;
 /// See [`HEAP_START`].
 const HEAP_BYTES: usize = 0x760_E160;
 
-/// The game's record of its first arena's first byte.
-const FIRST_ARENA: usize = 0x75D_F148;
-
-/// The game's record of its first arena's size.
-const FIRST_ARENA_BYTES: usize = 0x75D_F170;
-
 /// The game's record of its last arena's first byte.
 const LAST_ARENA: usize = 0x75D_F150;
+
+/// The game's record of its arenas' sizes, the first's, then the last's.
+const ARENA_SIZES: usize = 0x75D_F170;
+
+/// The game's record of its last arena's size.
+const LAST_ARENA_BYTES: usize = ARENA_SIZES + 8;
 
 /// The opcode of `call rel32`.
 const CALL: u8 = 0xE8;
@@ -221,14 +241,15 @@ fn overflow() -> MutexGuard<'static, Option<Overflow>> {
     OVERFLOW.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Where the tail starts: the first arena's end by the game's record, where
-/// the last arena starts [`TAIL`] bytes after it and the tail lies on a
-/// page; none otherwise, as while the regions are not made or were made
-/// without the tail.
-fn tail_start(first: usize, bytes: usize, last: usize) -> Option<usize> {
-    let start = first.checked_add(bytes)?;
-    (first != 0 && start.is_multiple_of(PAGE) && last.checked_sub(start) == Some(TAIL))
-        .then_some(start)
+/// Where the tail starts: the last arena's end by the game's record, where
+/// the reservation holding it, `reservation`, ends [`TAIL`] bytes after it
+/// and the tail lies on a page; none otherwise, as while the regions are
+/// not made or were made without the tail.
+fn tail_start(last: usize, bytes: usize, reservation: Option<(usize, usize)>) -> Option<usize> {
+    let start = last.checked_add(bytes)?;
+    let (first, length) = reservation?;
+    let ends = first.checked_add(length)? == start.checked_add(TAIL)?;
+    (last != 0 && start.is_multiple_of(PAGE) && ends).then_some(start)
 }
 
 /// The word at `address` of the game's memory, none where it cannot be
@@ -241,13 +262,12 @@ fn word(address: usize) -> Option<usize> {
 }
 
 /// Where the tail starts in the image at `base`, by the game's record of
-/// its arenas.
+/// its last arena and the platform's of the reservation holding the tail.
 fn tail(base: usize) -> Option<usize> {
-    tail_start(
-        word(base + FIRST_ARENA)?,
-        word(base + FIRST_ARENA_BYTES)?,
-        word(base + LAST_ARENA)?,
-    )
+    let last = word(base + LAST_ARENA)?;
+    let bytes = word(base + LAST_ARENA_BYTES)?;
+    let reservation = ravana_platform::xmem::virt::reservation_32(last.checked_add(bytes)?, TAIL);
+    tail_start(last, bytes, reservation)
 }
 
 /// Called by the stub where the allocator found no room, with the units
@@ -359,11 +379,11 @@ fn give_code(give: u64, given: u64) -> Vec<u8> {
     code
 }
 
-/// The stub the call at [`ARGUMENT`] reaches: the `vmovq` it covers, then
-/// [`TAIL`] added to the first arena's size in `r9`.
+/// The stub the call in the last arena's store reaches: the store it
+/// covers, past the call's return address, then [`TAIL`] added to it.
 fn argument_code() -> Vec<u8> {
-    let mut code = ARGUMENT_CODE[..ARGUMENT_COVERED].to_vec();
-    code.extend_from_slice(&ADD_TO_R9);
+    let mut code = STORE_LAST.to_vec();
+    code.extend_from_slice(&ADD_TAIL);
     code.extend_from_slice(&u32::try_from(TAIL).unwrap_or(0).to_le_bytes());
     code.push(0xC3);
     code
@@ -386,7 +406,7 @@ fn failed(what: &'static str) -> impl Fn(PatchError) -> String {
 /// Puts the overflow's code into the image at `base`: the free's detour
 /// first, as no block of the overflow exists before the allocator can give
 /// one, then the stub at [`NO_RUN`], the jump at [`ALL_USED`] and the tail
-/// at the reservation's call.
+/// in the last arena's size passed to the reservation.
 ///
 /// # Errors
 ///
@@ -416,9 +436,10 @@ unsafe fn hook(base: usize) -> Result<(), String> {
         .map_err(failed("the allocator where it finds no run"))?;
     unsafe { detour::rewrite(base + ALL_USED, &ALL_USED_CODE, &TO_NO_RUN) }
         .map_err(failed("the allocator where it finds every unit used"))?;
-    let argument = &ARGUMENT_CODE[..ARGUMENT_COVERED];
-    unsafe { detour::call_stub(base + ARGUMENT, argument, &argument_code()) }
-        .map_err(failed("the first arena's size"))
+    let store = &ARGUMENT_CODE[LAST_SIZE_FROM..LAST_SIZE_FROM + LAST_SIZE];
+    let at = base + ARGUMENT + LAST_SIZE_FROM;
+    unsafe { detour::call_stub(at, store, &argument_code()) }
+        .map_err(failed("the last arena's size"))
 }
 
 /// Gives the game's constant heap its overflow in the image at `base`,
@@ -434,10 +455,11 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         tracing::info!(target: "host", "this build is unknown to Ravana; the game's constant heap keeps no overflow (RAVANA_CONSTANT_HEAP_OVERFLOW)");
         return;
     }
-    let sites: [(usize, &[u8]); 7] = [
+    let sites: [(usize, &[u8]); 8] = [
         (ARGUMENT, &ARGUMENT_CODE),
         (RECORD, &RECORD_CODE),
         (RESERVE, &RESERVE_CODE),
+        (LAST_PART, &LAST_PART_CODE),
         (NO_RUN, &NO_RUN_CODE),
         (ALL_USED, &ALL_USED_CODE),
         (GIVEN, &GIVEN_CODE),
@@ -453,7 +475,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     BASE.store(base, Ordering::Release);
     match unsafe { hook(base) } {
         Ok(()) => {
-            tracing::info!(target: "host", tail_mib = TAIL >> 20, step_mib = STEP >> 20, "the game's constant heap has an overflow where its first graphics arena ends, which the card reads as it reads the heap (RAVANA_CONSTANT_HEAP_OVERFLOW)");
+            tracing::info!(target: "host", tail_mib = TAIL >> 20, step_mib = STEP >> 20, "the game's constant heap has an overflow where its last graphics arena ends, which the card reads as it reads the heap (RAVANA_CONSTANT_HEAP_OVERFLOW)");
         }
         Err(error) => {
             tracing::warn!(target: "host", %error, "the game's constant heap could not be given its overflow; what was written before stands, and the allocator keeps its own path where the overflow has no room (RAVANA_CONSTANT_HEAP_OVERFLOW)");
