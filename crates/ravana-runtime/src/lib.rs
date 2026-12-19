@@ -59,6 +59,7 @@ mod process_heaps;
 mod rain_range;
 mod ram;
 mod rays;
+mod record_pool;
 mod recording;
 mod records;
 mod releases;
@@ -481,8 +482,8 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// menus, the game's keyboard device, the reader of the game's camera for
 /// frame generation, the weather a test
 /// asks for, the readout of the shape the game draws for, the interface
-/// movies' 16:9 box and lines, and the check in front of the game's
-/// unsubscribes.
+/// movies' 16:9 box and lines, the check in front of the game's
+/// unsubscribes and the size of its pool of draw records.
 ///
 /// # Errors
 ///
@@ -523,6 +524,7 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     pad_effects::install(base, BUILD.get());
     first_person::install(base, BUILD.get());
     pools::install(base, BUILD.get());
+    record_pool::install(base, BUILD.get());
     join_wake::install(base, BUILD.get());
     frame_watch::install(base, BUILD.get());
     turn_limit::install(base, BUILD.get());
