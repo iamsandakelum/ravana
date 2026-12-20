@@ -17,7 +17,11 @@
 //! D3D12 makes no sampler in a view heap's slot, and AMD's driver faulted
 //! later on one made there. A null unordered view takes the channel class
 //! of the title's view, and a null buffer's is raw unless the title's view
-//! is typed, unless `RAVANA_NULL_VIEW_KINDS=0`.
+//! is typed, unless `RAVANA_NULL_VIEW_KINDS=0`. A view heap's scratch ends
+//! where the region of image handles begins, at one place in every view
+//! heap of the card (`super::handles`); the region shows the handles' views
+//! of the process's registry where the heap is its host's, else nulls, and
+//! the nulls of every kind past it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -180,6 +184,20 @@ impl Sizing {
             ..self
         }
     }
+
+    /// The layout with its scratch ending short of the region of image
+    /// handles `handles`, where there is one; a scratch ending below it
+    /// kept whole.
+    #[must_use]
+    pub fn keeping_handles(self, handles: Option<super::handles::Layout>) -> Self {
+        let Some(handles) = handles else {
+            return self;
+        };
+        Self {
+            scratch: self.scratch.min(handles.base.saturating_sub(self.ring)),
+            ..self
+        }
+    }
 }
 
 /// The layout of a PC view heap for a title heap of `count` slots, with
@@ -284,6 +302,9 @@ pub struct PcHeap {
     /// names the reasons; never written until a making says otherwise. None
     /// without the switch.
     nulls: Option<Box<[AtomicU8]>>,
+    /// Where the region of image handles and its nulls lie in a view heap;
+    /// none for a sampler heap or with `RAVANA_HANDLE_SLOTS=0`.
+    handles: Option<super::handles::Layout>,
 }
 
 /// What a shard of a heap's slots keeps alive, by slot, hashed through
@@ -317,8 +338,12 @@ fn heap_size(slots: u32, increment: u32) -> u64 {
 }
 
 impl Drop for PcHeap {
-    /// Takes its slots out of the heaps' bytes.
+    /// Takes its region of image handles out of those the registry sends
+    /// views to, and its slots out of the heaps' bytes.
     fn drop(&mut self) {
+        if let Some(handles) = self.handles {
+            super::handles::detach(self.cpu(handles.base).ptr);
+        }
         HEAP_BYTES.fetch_sub(
             heap_size(self.sizing.slots, self.increment),
             Ordering::Relaxed,
@@ -380,6 +405,12 @@ impl PcHeap {
     /// How it is laid out.
     pub fn sizing(&self) -> Sizing {
         self.sizing
+    }
+
+    /// Where its region of image handles and their nulls lie; none for a
+    /// sampler heap or with `RAVANA_HANDLE_SLOTS=0`.
+    pub fn handles(&self) -> Option<super::handles::Layout> {
+        self.handles
     }
 
     /// Whether mirrored slot `slot` shows a view made from a record.
@@ -739,9 +770,14 @@ pub fn report_from(limit: crate::views::ViewLimit) -> u32 {
 /// card of view limit `limit`, as [`view_sizing`] lays it out with the
 /// scratch slots `RAVANA_DYNAMIC_SLOTS` asks for, its scratch ending short
 /// of the slot below the null slot where programs report their reads,
-/// `reported`, and of the slot two below it where they report their
-/// events, `events`.
-fn kept_sizing(count: u32, limit: crate::views::ViewLimit, reported: bool, events: bool) -> Sizing {
+/// `reported`, of the slot two below it where they report their events,
+/// `events`, and of the region of image handles `handles`.
+fn kept_sizing(
+    count: u32,
+    limit: crate::views::ViewLimit,
+    [reported, events]: [bool; 2],
+    handles: Option<super::handles::Layout>,
+) -> Sizing {
     let null = limit.null_slot();
     let laid = view_sizing(count, Some(null), limit.twins, dynamic_slots());
     let laid = if reported {
@@ -749,11 +785,12 @@ fn kept_sizing(count: u32, limit: crate::views::ViewLimit, reported: bool, event
     } else {
         laid
     };
-    if events {
+    let laid = if events {
         laid.keeping_events(null)
     } else {
         laid
-    }
+    };
+    laid.keeping_handles(handles)
 }
 
 /// Makes on `host` the raw views translated programs report into, in the
@@ -780,14 +817,21 @@ fn report_views(host: &Host, start: (usize, u32), null: u32, [reads, events]: [b
 /// card mirrors is cut, warned of. Where programs report their reads, the
 /// view heap's last scratch slot holds the view the reports land in, and
 /// where they report their events, the slot two below its null slot holds
-/// the view the events land in.
+/// the view the events land in. A view heap's region of image handles
+/// takes the views of the process's registry where `host` is the
+/// process's, and holds the nulls of every kind past it either way.
 pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
     let views = kind == VIEWS;
     let limit = host.views();
     let reported = views && report_from(limit) != 0;
     let events = views && crate::draw::shader_events::on();
+    let handles = if views {
+        super::handles::layout_for(limit)
+    } else {
+        None
+    };
     let sizing = if views {
-        kept_sizing(count, limit, reported, events)
+        kept_sizing(count, limit, [reported, events], handles)
     } else {
         Sizing {
             slots: count.max(1),
@@ -832,6 +876,9 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
         limit.null_slot(),
         [reported, events],
     );
+    if let Some(layout) = handles {
+        handle_region(host, layout, (cpu_start, increment));
+    }
     HEAP_BYTES.fetch_add(heap_size(sizing.slots, increment), Ordering::Relaxed);
     let built = (0..sizing.mirrored).map(|_| AtomicU64::new(0)).collect();
     let staged_slots = if views {
@@ -870,7 +917,51 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
         gates: (0..HELD_SHARDS).map(|_| Mutex::new(())).collect(),
         scratch_holds: AtomicU64::new(0),
         nulls: null_reasons(views, sizing.slots),
+        handles,
     })
+}
+
+/// Fills the region of image handles `layout` of the view heap whose first
+/// slot's processor handle and bytes a slot are `start`, made by `host`:
+/// with the views of the process's registry and its nulls where it takes
+/// them, else with the nulls of every kind made in their places, the
+/// handles showing the plain null the heap was filled with.
+fn handle_region(host: &Host, layout: super::handles::Layout, (start, increment): (usize, u32)) {
+    let at = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: start + usize::try_from(u64::from(slot) * u64::from(increment)).unwrap_or(0),
+    };
+    if super::handles::attach(host, layout, at(layout.base).ptr) {
+        return;
+    }
+    for null in super::handles::Null::all() {
+        make_null(host.device(), at(layout.null_slot(null)), null);
+    }
+}
+
+/// Makes at `at` the null of kind `null`, so a shader reads zeros and its
+/// writes are dropped.
+pub(crate) fn make_null(
+    device: &ID3D12Device,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    null: super::handles::Null,
+) {
+    let words = null.description();
+    if null.unordered {
+        let description: D3D12_UNORDERED_ACCESS_VIEW_DESC = unsafe { std::mem::transmute(words) };
+        unsafe { device.CreateUnorderedAccessView(None, None, Some(&raw const description), at) };
+    } else {
+        let description: D3D12_SHADER_RESOURCE_VIEW_DESC = unsafe { std::mem::transmute(words) };
+        unsafe { device.CreateShaderResourceView(None, Some(&raw const description), at) };
+    }
+}
+
+/// Lets go of `held`, which no list can read any more: on the releasing
+/// thread where nothing else holds what it keeps alive, else here, which
+/// only counts it down.
+pub(crate) fn let_go(held: Held) {
+    if held.alone() {
+        crate::resource::release::elsewhere(held);
+    }
 }
 
 /// The reasons a view heap's `slots` show the null view, each never

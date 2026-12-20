@@ -5,7 +5,9 @@
 //! shader-visible heap is made the first time something asks for it, and
 //! the slots written follow it, those the title copies as bytes into its
 //! placed heaps through rounds run on a thread of their own. Each
-//! shader-visible view heap's bytes have an image on the card.
+//! shader-visible view heap's bytes have an image on the card, and every
+//! view heap of the card a region of image handles, views made once and
+//! named by number.
 
 pub mod aside;
 pub mod census;
@@ -13,6 +15,7 @@ pub mod copy;
 pub mod fills;
 pub mod fit;
 pub mod freed;
+pub mod handles;
 pub mod heap;
 pub mod heap_image;
 pub mod helpers;

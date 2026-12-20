@@ -22,6 +22,7 @@ mod fill_light;
 mod fills_after;
 mod flight_copies;
 mod fresh_tables;
+mod handles;
 mod heap_buffers;
 mod heap_image;
 pub(crate) mod host;

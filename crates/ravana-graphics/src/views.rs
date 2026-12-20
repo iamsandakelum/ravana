@@ -12,7 +12,9 @@
 //! translations bind there as on the cards they are tested on and Ravana's
 //! own programs, built for that heap, are taken. Translated programs clamp
 //! every view index to the last view, the null slot: an index past a
-//! heap's end hung one card and removed another's device.
+//! heap's end hung one card and removed another's device. The region of
+//! image handles ends at the slot of the programs' events, so it lies at
+//! one place in every view heap of a card.
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
@@ -54,6 +56,15 @@ impl ViewLimit {
     /// Where the raw twins start; 0 for none.
     pub const fn twin_base(self) -> u32 {
         if self.twins { WHOLE } else { 0 }
+    }
+
+    /// The slot past the region of image handles and their nulls: the one
+    /// the programs' events view lies in, two below the null slot. So the
+    /// region lies at one place in every view heap of the card, below the
+    /// twins, and clear of the slots of the events, the reports and the
+    /// null.
+    pub const fn handles_end(self) -> u32 {
+        ravana_programs::emit::binding::events_slot(self.null_slot())
     }
 }
 
