@@ -186,6 +186,7 @@ pub fn barriers(moves: &[Move]) -> Vec<TitleTexture> {
 /// to take back.
 pub fn submitted(laid: &[Lay], moves: &[Move]) {
     let mut named: Vec<(&Arc<PcTexture>, bool)> = Vec::new();
+    let any_astray = ANY_ASTRAY.load(Ordering::Acquire);
     for moved in moves {
         let Some(kept) = moved.copy.laid() else {
             continue;
@@ -203,7 +204,7 @@ pub fn submitted(laid: &[Lay], moves: &[Move]) {
                 tally(Counted::Returned, 1);
             }
         }
-        name(&mut named, &moved.copy, kept.astray());
+        name(&mut named, any_astray, &moved.copy, kept.astray());
     }
     for lay in laid {
         let Some(kept) = lay.copy.laid() else {
@@ -237,7 +238,7 @@ pub fn submitted(laid: &[Lay], moves: &[Move]) {
             How::Own(by) => kept.moved(lay.range, lay.layout[1], by),
             How::Start(_) => {}
         }
-        name(&mut named, &lay.copy, kept.astray());
+        name(&mut named, any_astray, &lay.copy, kept.astray());
     }
     for (copy, astray) in named {
         keep_astray(copy, astray);
@@ -245,8 +246,17 @@ pub fn submitted(laid: &[Lay], moves: &[Move]) {
 }
 
 /// Notes in `named` whether `copy` is `astray`, where it is now, in place
-/// of what was noted of it before.
-fn name<'a>(named: &mut Vec<(&'a Arc<PcTexture>, bool)>, copy: &'a Arc<PcTexture>, astray: bool) {
+/// of what was noted of it before; nothing while no copy is astray or was
+/// before the list, `any_astray`, as there is nothing to keep or let go.
+fn name<'a>(
+    named: &mut Vec<(&'a Arc<PcTexture>, bool)>,
+    any_astray: bool,
+    copy: &'a Arc<PcTexture>,
+    astray: bool,
+) {
+    if !astray && !any_astray && named.is_empty() {
+        return;
+    }
     match named.iter_mut().find(|(known, _)| Arc::ptr_eq(known, copy)) {
         Some((_, noted)) => *noted = astray,
         None => named.push((copy, astray)),
