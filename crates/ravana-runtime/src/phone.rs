@@ -129,6 +129,14 @@ unsafe fn counter(base: usize) -> &'static AtomicU32 {
     unsafe { AtomicU32::from_ptr(at) }
 }
 
+/// The counter of frames the auto exposure takes its target at once, as
+/// the game holds it now; none before [`install`] checked the build's
+/// sites or with `RAVANA_PHONE_EXPOSURE=0`.
+pub(crate) fn exposure_count() -> Option<u32> {
+    let base = BASE.load(Ordering::Acquire);
+    (base != 0).then(|| unsafe { counter(base) }.load(Ordering::Relaxed))
+}
+
 /// The script's modifier of the image at `base`.
 ///
 /// # Safety

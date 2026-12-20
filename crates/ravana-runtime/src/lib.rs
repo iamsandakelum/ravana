@@ -32,6 +32,7 @@ mod crash;
 mod driver_threads;
 mod effects;
 mod exit;
+mod exposure_cuts;
 mod first_person;
 mod frame_loop;
 mod frame_watch;

@@ -204,9 +204,11 @@ extern "system" fn fill(block: u64, first: u64, r8: u64, r9: u64) -> u64 {
         let turn = camera::take(block, frame, held_still(block));
         crate::turn_limit::looked(frame, turn.turns());
         let clock = word(CLOCK_AT.load(Ordering::Relaxed));
-        if let Some((heading, pitch)) = apply(block, turn, clock) {
+        let added = apply(block, turn, clock);
+        if let Some((heading, pitch)) = added {
             camera::turned(heading, pitch);
         }
+        crate::exposure_cuts::frame(frame, added);
     }
     filled
 }
