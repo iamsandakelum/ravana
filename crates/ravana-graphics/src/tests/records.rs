@@ -76,6 +76,32 @@ fn combined(lowest: usize) -> Option<usize> {
     Some(memory)
 }
 
+/// A buffer object the processor writes over the page of write-combined
+/// memory at `memory`, made as the title makes one whose making allocates
+/// its memory, and registered in the memory table as the device would:
+/// the buffer made.
+fn object(memory: usize) -> finals::Buffer {
+    let length = usize::try_from(PAGE).unwrap();
+    let made = finals::Buffer {
+        flags: 4,
+        memory,
+        length,
+    };
+    uploaded::creating(Creating {
+        bind: 8,
+        flags: 0,
+        allocates: true,
+        initial_data: false,
+        ring: false,
+        object_ring: false,
+        taken_ring: false,
+    });
+    assert!(uploaded::created(made));
+    uploaded::create_ended();
+    table::register(memory as u64, PAGE, OBJECT);
+    made
+}
+
 /// Frees the tests' memory at `memory`.
 fn free(memory: usize) {
     unsafe { ravana_sys::vm::free(memory, 0, 0x8000) }.unwrap();
@@ -251,23 +277,7 @@ fn objects_under_open_locks_go_up_without_readying() {
     let length = usize::try_from(PAGE).unwrap();
     let first = pattern(length, 3);
     put(at, &first);
-    let made = finals::Buffer {
-        flags: 4,
-        memory,
-        length,
-    };
-    uploaded::creating(Creating {
-        bind: 8,
-        flags: 0,
-        allocates: true,
-        initial_data: false,
-        ring: false,
-        object_ring: false,
-        taken_ring: false,
-    });
-    assert!(uploaded::created(made));
-    uploaded::create_ended();
-    table::register(at, PAGE, OBJECT);
+    let made = object(memory);
     assert!(!exact_or_ask(at, PAGE));
     pass(host);
     assert!(exact(at, PAGE));
@@ -353,4 +363,123 @@ fn the_switch_keeps_every_submission_or_none() {
     release(views);
     assert_eq!(every, (true, 1));
     assert_eq!(never, (true, 0));
+}
+
+/// Nanoseconds a call of `work` takes, `calls` calls with `before` run
+/// ahead of each and `after` behind it, both left out of the time: the
+/// median of five runs.
+fn timed_apart(
+    calls: u32,
+    mut before: impl FnMut(u32),
+    mut work: impl FnMut(),
+    mut after: impl FnMut(),
+) -> f64 {
+    let mut runs: Vec<f64> = (0..5)
+        .map(|_| {
+            let mut spent = std::time::Duration::ZERO;
+            for call in 0..calls {
+                before(call);
+                let began = std::time::Instant::now();
+                work();
+                spent += began.elapsed();
+                after();
+            }
+            spent.as_secs_f64() * 1e9 / f64::from(calls)
+        })
+        .collect();
+    runs.sort_by(f64::total_cmp);
+    runs[2]
+}
+
+/// A bench of what keeping the places current costs the submitting
+/// thread, with `--ignored --nocapture` in release, medians of five runs:
+/// a submission whose lists read no records; then, every submission
+/// keeping them, a window of 64 placed pages with nothing written since,
+/// with 64 bytes of one page written before each, and a buffer object
+/// under an open write lock sent.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release"]
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn keeping_costs() {
+    use std::hint::black_box;
+
+    use crate::memory::address::keep;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some((card, views)) = card_heap() else {
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (Some(memory), Some(combined)) = (watched(0x1D_8000_0000), combined(0x1E_4000_0000)) else {
+        drop(card);
+        release(views);
+        return;
+    };
+    let base = memory as u64;
+    for page in 0..WINDOW / PAGE {
+        exact_or_ask(base + page * PAGE, PAGE);
+    }
+    pass(host);
+    let unbound = HostList::fresh(host).unwrap();
+    let idle = super::address::timed(1_000_000, || {
+        black_box(keep(black_box(&[&unbound])));
+    });
+    MODE_TESTED.set(Mode::Every);
+    let standing = |_| ravana_watch::ask::submission(&[]);
+    let kept = || {
+        black_box(keep(&[]));
+    };
+    let ended = ravana_watch::ask::end_standing;
+    standing(0);
+    kept();
+    ended();
+    let quiet = timed_apart(1000, standing, kept, ended);
+    let written = timed_apart(
+        1000,
+        |call| {
+            let page = u64::from(call) % (WINDOW / PAGE);
+            put(base + page * PAGE, &[u8::try_from(call % 251).unwrap(); 64]);
+            ravana_watch::ask::submission(&[]);
+        },
+        kept,
+        ended,
+    );
+    let objects = Objects::on();
+    let at = combined as u64;
+    let length = usize::try_from(PAGE).unwrap();
+    let made = object(combined);
+    exact_or_ask(at, PAGE);
+    pass(host);
+    let lock = Lock {
+        pointer: combined,
+        size: length,
+        mode: 2,
+        buffer: Some(made),
+    };
+    assert!(uploaded::locked(&lock));
+    let sent = timed_apart(100, standing, kept, || {
+        ended();
+        uploaded::send(host);
+    });
+    assert!(uploaded::unlocking(&lock));
+    uploaded::released(combined);
+    table::unregister(at, OBJECT);
+    pass(host);
+    MODE_TESTED.set(Mode::Records);
+    println!(
+        "keeping places current, a submission: lists reading no records {idle:.1} ns; a window of 64 pages, nothing written {:.1} us, 64 bytes of a page written {:.1} us; an object under an open lock sent {:.1} us",
+        quiet / 1e3,
+        written / 1e3,
+        sent / 1e3
+    );
+    drop((unbound, objects));
+    free(combined);
+    free(memory);
+    drop(card);
+    release(views);
 }

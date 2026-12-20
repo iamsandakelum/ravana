@@ -627,7 +627,7 @@ fn median(mut runs: Vec<f64>, calls: u32) -> f64 {
 
 /// Nanoseconds `work` takes a call over `calls` calls, the median of five
 /// runs.
-fn timed(calls: u32, mut work: impl FnMut()) -> f64 {
+pub(super) fn timed(calls: u32, mut work: impl FnMut()) -> f64 {
     let runs = (0..5)
         .map(|_| {
             let began = Instant::now();

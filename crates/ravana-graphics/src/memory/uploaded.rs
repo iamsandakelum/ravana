@@ -1038,8 +1038,10 @@ fn lock_object(lock: &Lock) -> Option<Arc<Object>> {
 /// close still waiting for a helper taken first; a read lock takes it out
 /// of the class and any other is noted open on it, with
 /// `RAVANA_LOCKED_PARTS=1` the part of it the lock reaches noted written,
-/// and the object listed open while such objects are listed. Whether the
-/// lock was on an object of the class, so nothing else is made of it.
+/// and the object listed open at its first lock open while such objects
+/// are listed, a lock opened over another finding it listed by then.
+/// Whether the lock was on an object of the class, so nothing else is
+/// made of it.
 pub fn locked(lock: &Lock) -> bool {
     let Some(object) = lock_object(lock).filter(|object| object.in_class()) else {
         return false;
@@ -1058,8 +1060,8 @@ pub fn locked(lock: &Lock) -> bool {
             parts.open.push(range);
             joined(&mut parts.written, range);
         }
-        object.open.fetch_add(1, Ordering::SeqCst);
-        if super::address::lists_open_objects() {
+        let before = object.open.fetch_add(1, Ordering::SeqCst);
+        if before == 0 && super::address::lists_open_objects() {
             note_open(&object);
         }
         object.events.fetch_add(1, Ordering::AcqRel);
