@@ -332,6 +332,16 @@ pub fn exact_or_ask(base: u64, size: u64) -> bool {
     false
 }
 
+/// The address map's directory on the card and its fault buffer, once the
+/// map is made, for a table of views over them; none before, or with
+/// `RAVANA_ADDRESS_MAP=0`.
+pub fn buffers() -> Option<(Buffer, Buffer)> {
+    if !on() {
+        return None;
+    }
+    state::buffers()
+}
+
 /// The fed heap's first byte and bytes as value 1 reads it, once placed:
 /// what a program reads through value 1's view with no directory read.
 pub fn fed() -> Option<(u64, u64)> {

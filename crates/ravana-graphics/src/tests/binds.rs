@@ -429,23 +429,19 @@ fn program(host: &Host, rooted: bool) -> (ID3D12RootSignature, ID3D12PipelineSta
     compiled_program(host, if rooted { PROGRAM_ROOTED } else { PROGRAM })
 }
 
-/// The root signature of the bench's programs reading their tables through
-/// their records: sixteen user dwords, [`PROGRAM`]'s root views, the two
-/// root constant views more where `rooted`, then the image of the view
-/// heap, and the directory and the fault list where they read `buffers`.
-pub(super) fn reading_root(rooted: bool, buffers: bool) -> String {
+/// The root signature of the bench's programs reading their tables'
+/// buffers or textures through their records: sixteen user dwords,
+/// [`PROGRAM`]'s root views, the two root constant views more where
+/// `rooted`, then the table of Ravana's own views
+/// (`crate::pipeline::root::OWN_TABLE`), the same whatever they read.
+pub(super) fn reading_root(rooted: bool) -> String {
     let constants = if rooted {
         ", CBV(b128, space=1), CBV(b129, space=1)"
     } else {
         ""
     };
-    let memory = if buffers {
-        ", SRV(t254, space=1), UAV(u253, space=1)"
-    } else {
-        ""
-    };
     format!(
-        "RootConstants(num32BitConstants=16, b0), CBV(b1), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)){constants}, SRV(t246, space=1){memory}"
+        "RootConstants(num32BitConstants=16, b0), CBV(b1), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)){constants}, DescriptorTable(SRV(t246, space=1), SRV(t254, space=1), UAV(u253, space=1), SRV(t255, space=1), SRV(t252, space=1))"
     )
 }
 
@@ -608,6 +604,7 @@ pub(super) fn pipeline_with(
             copies: Vec::new(),
             ordered: None,
             table_cbvs,
+            own: None,
         },
     };
     HostPipeline {
@@ -632,12 +629,11 @@ pub(super) fn pipeline_with(
 /// [`pipeline_with`] reading all three tables through lists, as a program
 /// translated to read through their records reads them: the textures of
 /// `textures`, by root slot and number, through their records, and, where
-/// it reads `buffers`, every other shader view of its tables too; the image
-/// bound as a root view after its other parameters, and the directory and
-/// the fault list with the buffers; sixteen user dwords, the copies' base,
-/// the fed heap's start and bytes, the image's slots and each table's byte
-/// in it among them; its constant buffers as root constant views where
-/// `rooted`.
+/// it reads `buffers`, every other shader view of its tables too; the table
+/// of Ravana's own views bound after its other parameters, whatever it
+/// reads; sixteen user dwords, the copies' base, the fed heap's start and
+/// bytes, the image's slots and each table's byte in it among them; its
+/// constant buffers as root constant views where `rooted`.
 pub(super) fn pipeline_reading(
     host: &Host,
     rooted: bool,
@@ -650,7 +646,7 @@ pub(super) fn pipeline_reading(
         .is_some_and(|stage| !stage.roots.table_cbvs.is_empty());
     let source = format!(
         "#define BENCH_ROOT \"{}\"\n[RootSignature(BENCH_ROOT)]\n[numthreads(64, 1, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) {{}}\n",
-        reading_root(rooted, buffers)
+        reading_root(rooted)
     );
     let (root, pipeline) = compiled_program(host, &source);
     made.root = root;
@@ -696,18 +692,8 @@ pub(super) fn pipeline_reading(
     stage.plan = std::mem::take(&mut stage.plan)
         .records(&reads)
         .images(textures);
-    let own = if rooted { 6 } else { 4 };
-    let view = |slot: u32, parameter: u32| RootView {
-        slot,
-        parameter,
-        tabled: false,
-    };
     stage.roots.user = Some((0, 16));
-    stage.roots.srvs.push(view(IMAGE_SLOT, own));
-    if buffers {
-        stage.roots.srvs.push(view(DIRECTORY_SLOT, own + 1));
-        stage.roots.uavs.push(view(FAULTS_SLOT, own + 2));
-    }
+    stage.roots.own = Some(if rooted { 6 } else { 4 });
     made
 }
 

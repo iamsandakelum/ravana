@@ -4,21 +4,24 @@
 //! to space 1 at their slots: CBVs as root CBVs, SRVs and UAVs as tables of
 //! one view, as a root descriptor has no size and a fetch past a buffer's
 //! copy must read zeros, but for Ravana's own slots (the strides tables,
-//! the memory directory and the faults, the tables' lists and the image of
-//! the view heap records are read from), which stay root views, as all do
-//! with `RAVANA_ROOT_SRV_DIRECT` set. A pixel program's ordered views come
-//! as one table of the view heap from `u0` of each of their spaces. The
-//! constant buffers a program reads from its tables' entries as root
-//! constant views, at their registers from `TABLE_CBVS` of space 1, come
-//! after every stage's other parameters: root CBVs while the signature
-//! keeps room in its 64 dwords for one table more for each stage still to
-//! place, the rest of a stage's in one table of constant views, counted.
-//! Its
-//! immediate samplers are static samplers of space 0 at their slots, an
-//! anisotropic filter with a point mip filter blending two levels where the
-//! card cannot. Both heaps are directly indexed, and graphics root
-//! signatures take an input layout. Each stage keeps where its user data
-//! and root views went, for the draws that bind them.
+//! the memory directory and the faults, the tables' lists), which stay
+//! root views, as all do with `RAVANA_ROOT_SRV_DIRECT` set. A pipeline one
+//! of whose programs reads buffers through their records takes the image of
+//! the view heap, the directory, the faults and the strides tables in one
+//! table of the view heap seen by every stage instead ([`OWN_TABLE`]), as
+//! root views of their own would leave most of the game's pipelines past
+//! 64 dwords. A pixel program's ordered views come as one table of the
+//! view heap from `u0` of each of their spaces. The constant buffers a
+//! program reads from its tables' entries as root constant views, at their
+//! registers from `TABLE_CBVS` of space 1, come after every stage's other
+//! parameters: root CBVs while the signature keeps room in its 64 dwords
+//! for one table more for each stage still to place, the rest of a stage's
+//! in one table of constant views, counted. Its immediate samplers are
+//! static samplers of space 0 at their slots, an anisotropic filter with a
+//! point mip filter blending two levels where the card cannot. Both heaps
+//! are directly indexed, and graphics root signatures take an input
+//! layout. Each stage keeps where its user data and root views went, for
+//! the draws that bind them.
 
 use std::ffi::c_void;
 
@@ -54,15 +57,20 @@ use windows::Win32::Graphics::Direct3D12::{
 /// tables, at any value.
 static DIRECT: Text = Text::new("RAVANA_ROOT_SRV_DIRECT");
 
-/// Ravana's own root SRV slots, which stay root views: the strides tables,
-/// the memory directory, the tables' lists and the image of the view heap
-/// records are read from.
-const OWN_SRVS: [u32; 5] = [
-    STRIDES_SLOT,
-    TABLE_STRIDES_SLOT,
-    DIRECTORY_SLOT,
-    LISTS_SLOT,
-    IMAGE_SLOT,
+/// Ravana's own root SRV slots, which stay root views.
+const OWN_SRVS: [u32; 4] = [STRIDES_SLOT, TABLE_STRIDES_SLOT, DIRECTORY_SLOT, LISTS_SLOT];
+
+/// Ravana's own views a pipeline whose programs read buffers through their
+/// records takes in one table of the view heap, seen by every stage, one
+/// descriptor each in this order, by what they give and their register in
+/// the root views' space: the image of the view heap records are read
+/// from, the memory directory, the fault list and the two strides tables.
+pub const OWN_TABLE: [(ViewKind, u32); 5] = [
+    (ViewKind::Srv, IMAGE_SLOT),
+    (ViewKind::Srv, DIRECTORY_SLOT),
+    (ViewKind::Uav, FAULTS_SLOT),
+    (ViewKind::Srv, STRIDES_SLOT),
+    (ViewKind::Srv, TABLE_STRIDES_SLOT),
 ];
 
 /// The dwords a root signature holds at the most.
@@ -155,6 +163,9 @@ pub enum Parameter {
         /// The stage seeing it.
         visibility: Visibility,
     },
+    /// The table of Ravana's own views ([`OWN_TABLE`]), seen by every
+    /// stage.
+    Own,
 }
 
 /// Where a title root view went.
@@ -204,6 +215,10 @@ pub struct StageRoots {
     /// The constant buffers of its tables' entries it reads as root
     /// constant views (`ravana_programs::emit::binding::TABLE_CBVS`).
     pub table_cbvs: Vec<TableCbv>,
+    /// The parameter of the table of Ravana's own views ([`OWN_TABLE`]) it
+    /// reads them through, where a program of its pipeline reads buffers
+    /// through their records; none where it reads them as root views.
+    pub own: Option<u32>,
 }
 
 /// A static sampler and the stage seeing it.
@@ -243,7 +258,10 @@ pub fn direct() -> bool {
 /// The layout of the root signature of `stages`, each seen by its
 /// visibility, a graphics one when `graphics`; title root SRVs and UAVs
 /// all root views when `direct`; samplers made for a card that filters
-/// anisotropically with a point mip filter when `anisotropic_point_mip`.
+/// anisotropically with a point mip filter when `anisotropic_point_mip`;
+/// the table of Ravana's own views first where a stage reads buffers
+/// through their records, every stage's own views of [`OWN_TABLE`] read
+/// through it.
 pub fn layout(
     stages: &[(Visibility, &HostProgram)],
     graphics: bool,
@@ -253,9 +271,21 @@ pub fn layout(
     let mut parameters = Vec::new();
     let mut samplers = Vec::new();
     let mut roots = Vec::new();
+    let own = if stages
+        .iter()
+        .any(|(_, program)| program.finished.root_srvs.contains(&IMAGE_SLOT))
+    {
+        parameters.push(Parameter::Own);
+        Some(0)
+    } else {
+        None
+    };
     for &(visibility, program) in stages {
         let finished = &program.finished;
-        let mut stage = StageRoots::default();
+        let mut stage = StageRoots {
+            own,
+            ..StageRoots::default()
+        };
         if finished.user_dwords > 0 {
             stage.user = Some((next(&parameters), finished.user_dwords));
             parameters.push(Parameter::UserData {
@@ -280,6 +310,9 @@ pub fn layout(
             (ViewKind::Uav, &finished.root_uavs, &mut stage.uavs),
         ] {
             for &slot in slots {
+                if own.is_some() && OWN_TABLE.contains(&(kind, slot)) {
+                    continue;
+                }
                 let own = match kind {
                     ViewKind::Uav => slot == FAULTS_SLOT,
                     ViewKind::Srv | ViewKind::Cbv => OWN_SRVS.contains(&slot),
@@ -342,7 +375,10 @@ const fn dwords(parameter: &Parameter) -> u32 {
     match parameter {
         Parameter::UserData { dwords, .. } => *dwords,
         Parameter::Root { .. } => 2,
-        Parameter::OneView { .. } | Parameter::Constants { .. } | Parameter::Ordered { .. } => 1,
+        Parameter::OneView { .. }
+        | Parameter::Constants { .. }
+        | Parameter::Ordered { .. }
+        | Parameter::Own => 1,
     }
 }
 
@@ -505,6 +541,20 @@ fn ranges(parameter: &Parameter) -> Vec<D3D12_DESCRIPTOR_RANGE1> {
             .iter()
             .map(|&space| range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, u32::MAX, 0, space))
             .collect(),
+        Parameter::Own => (0..)
+            .zip(OWN_TABLE)
+            .map(|(offset, (kind, slot))| {
+                let kind = if kind == ViewKind::Uav {
+                    D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                } else {
+                    D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                };
+                D3D12_DESCRIPTOR_RANGE1 {
+                    OffsetInDescriptorsFromTableStart: offset,
+                    ..range(kind, 1, slot, ROOT_SPACE)
+                }
+            })
+            .collect(),
         Parameter::UserData { .. } | Parameter::Root { .. } => Vec::new(),
     }
 }
@@ -554,6 +604,11 @@ fn described(parameter: &Parameter, ranges: &[D3D12_DESCRIPTOR_RANGE1]) -> D3D12
             D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             table(),
             *visibility,
+        ),
+        Parameter::Own => (
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            table(),
+            Visibility::All,
         ),
     };
     D3D12_ROOT_PARAMETER1 {
@@ -674,7 +729,9 @@ mod tests {
 
     use ravana_programs::emit::binding::TABLE_CBVS;
 
-    use super::{Layout, Parameter, RootView, TableCbv, ViewKind, Visibility, layout};
+    use super::{
+        Layout, OWN_TABLE, Parameter, RootView, TableCbv, ViewKind, Visibility, layout, ranges,
+    };
 
     /// A program reading `user` dwords of user data and the root views
     /// given, with `samplers` immediate samplers.
@@ -877,6 +934,92 @@ mod tests {
         assert_eq!(made.samplers[1].register, 1);
         assert_eq!(made.samplers[1].visibility, Visibility::Pixel);
         assert!(made.serialize().is_ok());
+    }
+
+    /// A pipeline one of whose programs reads buffers through their records
+    /// takes Ravana's own views of every stage in one table first, seen by
+    /// every stage: the image, the directory, the faults and both strides
+    /// tables, a descriptor each at its place; no stage lays them out as root
+    /// views, its other views laid out as before. A pipeline reading no
+    /// records has none.
+    #[test]
+    fn lays_own_views_out_in_one_table_where_records_are_read() {
+        let vertex = program(8, [&[2], &[246, 254, 247, 3], &[253]], 0);
+        let pixel = program(4, [&[], &[255, 252, 5], &[1]], 0);
+        let made = layout(
+            &[(Visibility::Vertex, &vertex), (Visibility::Pixel, &pixel)],
+            true,
+            false,
+            false,
+        );
+        let expected = vec![
+            Parameter::Own,
+            Parameter::UserData {
+                dwords: 8,
+                visibility: Visibility::Vertex,
+            },
+            Parameter::Root {
+                kind: ViewKind::Cbv,
+                slot: 2,
+                visibility: Visibility::Vertex,
+            },
+            Parameter::Root {
+                kind: ViewKind::Srv,
+                slot: 247,
+                visibility: Visibility::Vertex,
+            },
+            Parameter::OneView {
+                kind: ViewKind::Srv,
+                slot: 3,
+                visibility: Visibility::Vertex,
+            },
+            Parameter::UserData {
+                dwords: 4,
+                visibility: Visibility::Pixel,
+            },
+            Parameter::OneView {
+                kind: ViewKind::Srv,
+                slot: 5,
+                visibility: Visibility::Pixel,
+            },
+            Parameter::OneView {
+                kind: ViewKind::Uav,
+                slot: 1,
+                visibility: Visibility::Pixel,
+            },
+        ];
+        assert_eq!(made.parameters, expected);
+        assert_eq!(made.stages[0].own, Some(0));
+        assert_eq!(made.stages[1].own, Some(0));
+        assert_eq!(made.stages[0].user, Some((1, 8)));
+        assert!(made.stages[1].srvs.iter().all(|view| view.slot == 5));
+        assert_eq!(made.dwords(), 1 + 8 + 2 + 2 + 1 + 4 + 1 + 1);
+        let table: Vec<(u32, u32, u32)> = ranges(&Parameter::Own)
+            .iter()
+            .map(|range| {
+                (
+                    range.BaseShaderRegister,
+                    range.RegisterSpace,
+                    range.OffsetInDescriptorsFromTableStart,
+                )
+            })
+            .collect();
+        assert_eq!(
+            table,
+            [
+                (246, 1, 0),
+                (254, 1, 1),
+                (253, 1, 2),
+                (255, 1, 3),
+                (252, 1, 4)
+            ]
+        );
+        assert_eq!(OWN_TABLE[2], (ViewKind::Uav, 253));
+        assert!(made.serialize().is_ok());
+        let plain = program(8, [&[], &[254, 255], &[253]], 0);
+        let unowned = layout(&[(Visibility::All, &plain)], false, false, false);
+        assert_eq!(unowned.stages[0].own, None);
+        assert!(!unowned.parameters.contains(&Parameter::Own));
     }
 
     /// With root views direct, every title root view is a root view; an

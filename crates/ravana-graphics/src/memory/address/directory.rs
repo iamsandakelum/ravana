@@ -247,9 +247,8 @@ impl Directory {
         self.card.as_ref().map_or(0, |card| card.gpu)
     }
 
-    /// The card's buffer, for the tests that copy it back.
-    #[cfg(test)]
-    pub(crate) const fn card(&self) -> Option<&Buffer> {
+    /// The card's buffer, for views of it and the tests that copy it back.
+    pub(super) const fn card(&self) -> Option<&Buffer> {
         self.card.as_ref()
     }
 

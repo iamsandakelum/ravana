@@ -19,29 +19,48 @@
 //! (`super::images::unreadied`), noted apart, as their slots stay with the
 //! texture pass.
 //!
-//! A stage reading records binds the image at t246 of space 1, or 64 KiB of
-//! zeros where there is none, the directory, the fault list and the copies
-//! run, and four words: each table's byte in the image, the fed heap's
-//! start and bytes as value 1 reads it, and the image's slots. A line a
-//! second counts the stages bound for records, those whose programs also
+//! A pipeline reading records binds one table of Ravana's own views for
+//! every stage (`crate::pipeline::root::OWN_TABLE`): the image of the view
+//! heap at t246 of space 1, a null view where it has none on the card yet,
+//! the directory, the fault list and the strides tables, made once for the
+//! view heap's card side and its image and never written again, as root
+//! views of their own would leave most of the game's pipelines past the
+//! 64 dwords of a root signature. A stage reading records binds the
+//! copies run and four words more: each table's byte in the image, the fed
+//! heap's start and bytes as value 1 reads it, and the image's slots. A line
+//! a second counts the stages bound for records, those whose programs also
 //! guess addresses, the entries read by address and those through views,
 //! and the views of placed buffers the game wrote whose staged views were
 //! left to records rather than made ahead.
 
-use std::sync::Once;
 #[cfg(not(test))]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 
-use ravana_programs::emit::binding::{BY_ADDRESS, FED_START_SHIFT};
+use ravana_programs::emit::binding::{
+    BY_ADDRESS, DIRECTORY_SLOT, FAULTS_SLOT, FED_START_SHIFT, IMAGE_SLOT, STRIDES_SLOT,
+    TABLE_STRIDES_SLOT,
+};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW,
+    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_BUFFER,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
 use super::plan::SlotPlan;
 use super::tables::Inline;
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::heap_image::{self, SLOT};
+use crate::descriptor::pc::PcHeap;
 use crate::descriptor::record::KIND_DWORD;
+use crate::host::Host;
 use crate::memory::address::PART;
+use crate::memory::factory::Buffer;
 use crate::output::tally;
+use crate::pipeline::root::{OWN_TABLE, ViewKind};
 
 /// Whether the stage is on, the switches read once.
 #[cfg(not(test))]
@@ -50,7 +69,7 @@ static ON: OnceLock<bool> = OnceLock::new();
 /// Whether the tests of this process read records: off unless one turns it
 /// on, as the kinds of the views every test writes follow it.
 #[cfg(test)]
-pub(crate) static TESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static TESTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether programs read buffers through their records and draws bind what
 /// they read: `RAVANA_BUFFER_RECORDS` at `1` with what it stands on; in
@@ -318,6 +337,186 @@ pub fn fed_words(fed: Option<(u64, u64)>) -> (u32, u32) {
             (units, u32::try_from(bytes.min(PART)).unwrap_or(0))
         }
         _ => (0, 0),
+    }
+}
+
+/// The tables of Ravana's own views kept at most: a view heap's card side
+/// with no image and with its image, for 32 heaps.
+const MOST_OWN: usize = 64;
+
+/// The slots of a table of Ravana's own views.
+const OWN_SLOTS: u32 = 5;
+
+/// The tables of Ravana's own views made: each its view heap's card side,
+/// by address, the card address of the image it shows, 0 for none, and its
+/// first slot; read with no lock, added to under [`OWN_HELD`].
+#[derive(Debug)]
+struct OwnTables {
+    /// The heaps' card sides.
+    heaps: [AtomicUsize; MOST_OWN],
+    /// The images shown.
+    images: [AtomicU64; MOST_OWN],
+    /// The first slots.
+    firsts: [AtomicU32; MOST_OWN],
+    /// How many there are.
+    count: AtomicUsize,
+}
+
+impl OwnTables {
+    /// The first slot of the table of the card side at `heap` showing the
+    /// image at `image`, where one was made.
+    fn find(&self, heap: usize, image: u64) -> Option<u32> {
+        let count = self.count.load(Ordering::Acquire).min(MOST_OWN);
+        (0..count)
+            .find(|&at| {
+                self.heaps[at].load(Ordering::Acquire) == heap
+                    && self.images[at].load(Ordering::Acquire) == image
+            })
+            .map(|at| self.firsts[at].load(Ordering::Acquire))
+    }
+}
+
+/// The tables made.
+static OWN: OwnTables = OwnTables {
+    heaps: [const { AtomicUsize::new(0) }; MOST_OWN],
+    images: [const { AtomicU64::new(0) }; MOST_OWN],
+    firsts: [const { AtomicU32::new(0) }; MOST_OWN],
+    count: AtomicUsize::new(0),
+};
+
+/// The card sides the tables lie in, held for good, as the tables' slots
+/// are; the lock the tables are added under.
+static OWN_HELD: Mutex<Vec<Arc<PcHeap>>> = Mutex::new(Vec::new());
+
+/// Whether a table that could not be made was said.
+static OWN_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The handle of the table of Ravana's own views ([`OWN_TABLE`]) in `pc`,
+/// the card side of the title view heap `heap`, showing its image as
+/// `image` gives it, a null view where it has none: made the first time,
+/// five scratch slots taken for good, over the address map's directory
+/// and fault list, and never written again, so a list holding its handle
+/// reads the same views. None where the map is not made, no slot is free or
+/// the tables are full, said once.
+pub fn own_table(
+    host: &Host,
+    (pc, heap): (&Arc<PcHeap>, &DescriptorHeap),
+    image: &Image,
+) -> Option<u64> {
+    let key = (Arc::as_ptr(pc).addr(), image.gpu.unwrap_or(0));
+    if let Some(first) = OWN.find(key.0, key.1) {
+        return Some(pc.gpu(first));
+    }
+    let mut held = OWN_HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(first) = OWN.find(key.0, key.1) {
+        return Some(pc.gpu(first));
+    }
+    let at = OWN.count.load(Ordering::Acquire);
+    let made = (at < MOST_OWN)
+        .then(crate::memory::address::buffers)
+        .flatten()
+        .and_then(|buffers| Some((buffers, pc.take(OWN_SLOTS)?)));
+    let Some(((directory, faults), first)) = made else {
+        if !OWN_REFUSED_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "no table of Ravana's own views could be made: draws of pipelines reading buffers through their records are dropped");
+        }
+        return None;
+    };
+    let shown = image
+        .gpu
+        .and_then(|_| heap.image())
+        .and_then(|held| heap_image::card_of(held))
+        .map(|(resource, at)| (resource.clone(), at, u64::from(image.slots) * SLOT));
+    let views = OwnViews {
+        image: shown,
+        directory: &directory,
+        faults: &faults,
+        strides: pc.strides_buffer(),
+    };
+    for (slot, (kind, register)) in (first..).zip(OWN_TABLE) {
+        views.write(host, pc, slot, (kind, register));
+    }
+    OWN.heaps[at].store(key.0, Ordering::Release);
+    OWN.images[at].store(key.1, Ordering::Release);
+    OWN.firsts[at].store(first, Ordering::Release);
+    OWN.count.store(at + 1, Ordering::Release);
+    held.push(Arc::clone(pc));
+    Some(pc.gpu(first))
+}
+
+/// What a table of Ravana's own views shows: the image, its buffer, where
+/// it starts there and its bytes, none for a null view; the directory; the
+/// fault list; and the strides table, none for a null view.
+struct OwnViews<'a> {
+    /// The image.
+    image: Option<(ID3D12Resource, u64, u64)>,
+    /// The directory on the card.
+    directory: &'a Buffer,
+    /// The fault list.
+    faults: &'a Buffer,
+    /// The strides table.
+    strides: Option<&'a Buffer>,
+}
+
+impl OwnViews<'_> {
+    /// Writes into slot `slot` of `pc` the view of `register`, of `kind`: a
+    /// raw view over what it shows, or a null raw view.
+    fn write(&self, host: &Host, pc: &PcHeap, slot: u32, (kind, register): (ViewKind, u32)) {
+        let whole = |buffer: &Buffer| (buffer.resource.clone(), buffer.at, buffer.size);
+        let shown = match register {
+            IMAGE_SLOT => self.image.clone(),
+            DIRECTORY_SLOT => Some(whole(self.directory)),
+            FAULTS_SLOT => Some(whole(self.faults)),
+            STRIDES_SLOT | TABLE_STRIDES_SLOT => self.strides.map(whole),
+            _ => None,
+        };
+        let (resource, first, elements) = shown.map_or((None, 0, 1), |(resource, at, bytes)| {
+            (
+                Some(resource),
+                at / 4,
+                u32::try_from(bytes / 4).unwrap_or(u32::MAX).max(1),
+            )
+        });
+        let device = host.device();
+        let at = pc.cpu(slot);
+        if kind == ViewKind::Uav {
+            let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: first,
+                        NumElements: elements,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    },
+                },
+            };
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    resource.as_ref(),
+                    None::<&ID3D12Resource>,
+                    Some(&raw const view),
+                    at,
+                );
+            }
+            return;
+        }
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first,
+                    NumElements: elements,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        unsafe { device.CreateShaderResourceView(resource.as_ref(), Some(&raw const view), at) };
     }
 }
 

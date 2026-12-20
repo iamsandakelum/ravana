@@ -53,18 +53,21 @@
 //! tables lie for good spread over the heap past the ring, most past the
 //! mirrored slots. With `RAVANA_BENCH_FED=1` the game-shaped scene's buffers lie
 //! in the title's graphics heap fed on the card, as most of the game's
-//! buffers do, so the copy every find of them gives is the heap's one; with
+//! buffers do, so the copy every find of them gives is the heap's one, in
+//! memory below 128 GiB, as the game's is; with `RAVANA_BENCH_FED_DRAWS=1`
+//! besides, the ring of per-draw memory the whole frames view lies there
+//! too, as the game's per-draw memory does; with
 //! `RAVANA_BENCH_SAMPLES=1` the whole-frames bench samples the list
-//! threads' stacks (`super::sampler`). With `RAVANA_BUFFER_RECORDS=1` the
-//! game-shaped scene's programs read every shader view of their tables
-//! through its record, as programs translated so do, the view heaps keep
-//! images and the address map places the scene's memory: the fed heap
-//! before the materials' records are written, the per-draw memory as the
-//! warming frames view it. With `RAVANA_BENCH_TEXTURES=1` the game-shaped
-//! materials' tables hold textures in their places, as the game's do, and
-//! with `RAVANA_IMAGE_RECORDS=1` too the programs read those textures
-//! through their records, the slots naming image handles, nothing readied
-//! for them.
+//! threads' stacks (`super::sampler`). The game-shaped scene's view heaps
+//! keep images as `RAVANA_HEAP_IMAGE` says. With `RAVANA_BUFFER_RECORDS=1`
+//! its programs read every shader view of their tables through its record,
+//! as programs translated so do, and the address map places the scene's
+//! memory: the fed heap before the materials' records are written, the
+//! per-draw memory as the warming frames view it. With
+//! `RAVANA_BENCH_TEXTURES=1` the game-shaped materials' tables hold
+//! textures in their places, as the game's do, and with
+//! `RAVANA_IMAGE_RECORDS=1` too the programs read those textures through
+//! their records, the slots naming image handles, nothing readied for them.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -129,6 +132,26 @@ const GAME_MATERIALS: u32 = 2_048;
 /// fed on the card: `RAVANA_BENCH_FED=1`.
 static BENCH_FED: ravana_core::switches::Flag =
     ravana_core::switches::Flag::new("RAVANA_BENCH_FED", ravana_core::switches::Rule::OnlyIfOne);
+
+/// Whether the ring of per-draw memory lies in the fed heap with the
+/// scene's buffers: `RAVANA_BENCH_FED_DRAWS=1`, with `RAVANA_BENCH_FED=1`.
+static BENCH_FED_DRAWS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_BENCH_FED_DRAWS",
+    ravana_core::switches::Rule::OnlyIfOne,
+);
+
+/// Where the fed scene's memory may lie: below 128 GiB, where the game's
+/// memory lies and the address map places pages.
+const FED_PLACEMENT: ravana_sys::vm::Placement = ravana_sys::vm::Placement {
+    lowest: 0x10_0000_0000,
+    highest: (1 << 37) - 1,
+    alignment: 64 << 10,
+    top_down: false,
+};
+
+/// The first byte of the ring of per-draw memory where it lies in the fed
+/// heap, `RAVANA_BENCH_FED_DRAWS`; 0 where it lies apart.
+static FED_RING: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the whole frames' tables are shaped as the busy streets' are:
 /// `RAVANA_BENCH_STREETS`, on unless 0 ([`Shape::Streets`]).
@@ -276,33 +299,46 @@ const PER_DRAW_PLACEMENT: ravana_sys::vm::Placement = ravana_sys::vm::Placement 
 };
 
 /// The ring of per-draw memory the whole frames view: its start, below
-/// 2^40, and the buffer objects over it, by address.
+/// 2^40, the buffer objects over it, by address, and whether its memory is
+/// its own.
 #[derive(Debug)]
 struct PerDraw {
     /// Its start.
     start: u64,
     /// The buffer objects over it, one a [`PIECE`].
     objects: Vec<usize>,
+    /// Whether it took its memory itself, rather than the fed scene's.
+    own: bool,
 }
 
 impl PerDraw {
-    /// The ring, written-watched title memory below 2^40 with a buffer
-    /// object over each [`PIECE`] of it; none where Windows gives no memory
-    /// there.
+    /// The ring: in the fed heap where the scene laid it there
+    /// ([`FED_RING`]), else written-watched title memory below 2^40, with a
+    /// buffer object over each [`PIECE`] of it; none where Windows gives no
+    /// memory there.
     fn made() -> Option<Self> {
         let bytes = usize::try_from(PER_DRAW_RING).ok()?;
-        let start =
-            ravana_sys::vm::allocate(None, bytes, 0x20_3000, 0x04, PER_DRAW_PLACEMENT).ok()?;
-        let start = u64::try_from(start).ok()?;
+        let fed = FED_RING.load(Ordering::Relaxed);
+        let start = if fed == 0 {
+            let start =
+                ravana_sys::vm::allocate(None, bytes, 0x20_3000, 0x04, PER_DRAW_PLACEMENT).ok()?;
+            u64::try_from(start).ok()?
+        } else {
+            fed
+        };
         let objects = (0..PER_DRAW_RING / PIECE)
             .map(|piece| {
                 object_at(start + piece * PIECE, &buffer_description(false)).expose_provenance()
             })
             .collect();
-        Some(Self { start, objects })
+        Some(Self {
+            start,
+            objects,
+            own: fed == 0,
+        })
     }
 
-    /// Lets the objects and the memory go.
+    /// Lets the objects go, and the memory where it is its own.
     fn release(self) {
         for object in self.objects {
             assert_eq!(
@@ -310,8 +346,10 @@ impl PerDraw {
                 0
             );
         }
-        let start = usize::try_from(self.start).unwrap_or(0);
-        assert!(unsafe { ravana_sys::vm::free(start, 0, 0x8000) }.is_ok());
+        if self.own {
+            let start = usize::try_from(self.start).unwrap_or(0);
+            assert!(unsafe { ravana_sys::vm::free(start, 0, 0x8000) }.is_ok());
+        }
     }
 }
 
@@ -1673,16 +1711,16 @@ const GAME_TEXTURES: u32 = 256;
 /// on the card, [`GAME_MATERIALS`] materials' records over them, and a ring
 /// of `slots` slots with a staged region, the materials' first two tables
 /// laid in it for good as [`persistent_slot`] says for the busy streets or
-/// not, `streets`. With records read, the heaps keep images and the fed
-/// heap is made and placed in the address map before any record is
-/// written.
+/// not, `streets`. The view heaps keep images as `RAVANA_HEAP_IMAGE` says,
+/// as in play; with records read, the fed heap is made and placed in the
+/// address map before any record is written.
 fn game_scene(host: &crate::host::Host, slots: u32, streets: bool) -> Scene {
     let records = reads_records();
     let images = reads_images();
     crate::draw::records::TESTED.store(records, Ordering::Relaxed);
     crate::draw::images::TESTED[0].store(images, Ordering::Relaxed);
     crate::draw::images::TESTED[1].store(images, Ordering::Relaxed);
-    crate::descriptor::heap_image::TESTED.store(records || images, Ordering::Relaxed);
+    crate::descriptor::heap_image::TESTED.store(true, Ordering::Relaxed);
     let ring = ring_heap(slots, true).expose_provenance();
     let held_textures = if BENCH_TEXTURES.on() {
         GAME_TEXTURES
@@ -1690,13 +1728,18 @@ fn game_scene(host: &crate::host::Host, slots: u32, streets: bool) -> Scene {
         0
     };
     let pieces = u64::from(GAME_BUFFERS + GAME_WRITTEN + held_textures) + 1;
-    let memory = vec![0_u8; usize::try_from(pieces * PIECE).unwrap_or(0)];
-    let first = (memory.as_ptr().expose_provenance() as u64).next_multiple_of(PIECE);
+    let (memory, first) = scene_memory(pieces * PIECE);
     if BENCH_FED.on() {
         let bytes = u64::from(GAME_BUFFERS + GAME_WRITTEN) * PIECE;
+        let fed_ring = FED_RING.load(Ordering::Relaxed);
+        let reserved = if fed_ring == 0 {
+            bytes
+        } else {
+            fed_ring + PER_DRAW_RING - first
+        };
         ravana_watch::notices::reserved(
             usize::try_from(first).unwrap_or(0),
-            usize::try_from(bytes).unwrap_or(0),
+            usize::try_from(reserved).unwrap_or(0),
             (crate::memory::feed::HEAP_FLAGS, 0x04),
         );
         crate::memory::feed::TESTED.store(true, Ordering::Relaxed);
@@ -1752,6 +1795,39 @@ fn game_scene(host: &crate::host::Host, slots: u32, streets: bool) -> Scene {
     scene
 }
 
+/// The game-shaped scene's memory of `bytes` bytes and its first byte on
+/// 64 KiB: with `RAVANA_BENCH_FED=1` memory of its own below 128 GiB, with
+/// the ring of per-draw memory after it where `RAVANA_BENCH_FED_DRAWS=1`
+/// ([`FED_RING`]), kept while the process runs, as the fed heap made over
+/// it is; else, or where Windows gives no such memory, the process's
+/// heap's.
+fn scene_memory(bytes: u64) -> (Vec<u8>, u64) {
+    if BENCH_FED.on() {
+        let ring = if BENCH_FED_DRAWS.on() {
+            PER_DRAW_RING
+        } else {
+            0
+        };
+        let whole = bytes + ring;
+        if let Ok(start) = ravana_sys::vm::allocate(
+            None,
+            usize::try_from(whole).unwrap_or(0),
+            0x3000,
+            0x04,
+            FED_PLACEMENT,
+        ) {
+            let start = start as u64;
+            if ring != 0 {
+                FED_RING.store(start + bytes, Ordering::Relaxed);
+            }
+            return (Vec::new(), start);
+        }
+    }
+    let memory = vec![0_u8; usize::try_from(bytes).unwrap_or(0)];
+    let first = (memory.as_ptr().expose_provenance() as u64).next_multiple_of(PIECE);
+    (memory, first)
+}
+
 /// The bench's compute pipeline on `host`, its three tables read through
 /// lists, their constant buffers as root constant views unless
 /// `RAVANA_LISTS_BY_ADDRESS` is 0, their buffers' views through their
@@ -1780,17 +1856,14 @@ fn painter(host: &crate::host::Host, made: HostPipeline) -> HostPipeline {
         .stages
         .first()
         .is_some_and(|stage| !stage.roots.table_cbvs.is_empty());
-    let slots = |slot: u32| {
-        made.stages
-            .first()
-            .is_some_and(|stage| stage.roots.srvs.iter().any(|view| view.slot == slot))
-    };
-    let records = slots(ravana_programs::emit::binding::IMAGE_SLOT);
-    let buffers = slots(ravana_programs::emit::binding::DIRECTORY_SLOT);
+    let records = made
+        .stages
+        .first()
+        .is_some_and(|stage| stage.roots.own.is_some());
     let source = match (records, rooted) {
         (true, _) => format!(
             "#define BENCH_ROOT \"{}\"\n{PAINT_BODY}",
-            reading_root(rooted, buffers)
+            reading_root(rooted)
         ),
         (false, true) => PAINT_ROOTED.to_owned(),
         (false, false) => PAINT.to_owned(),

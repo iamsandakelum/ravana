@@ -2023,6 +2023,13 @@ impl Heaps for CardHeaps<'_> {
         Image::of(unsafe { title_heap(self.title[0]) })
     }
 
+    fn own_table(&mut self, image: &Image) -> Option<u64> {
+        let (heap, _) = self.view_heap()?;
+        let pc = heap.made_card_side()?;
+        address::bind(self.host, self.list, &pc)?;
+        records::own_table(self.host, (&pc, heap), image)
+    }
+
     fn by_record(&self, handle: u64, dword: u32) -> bool {
         self.imaged_word(handle, dword) == Some(ravana_programs::emit::binding::BY_ADDRESS)
     }
