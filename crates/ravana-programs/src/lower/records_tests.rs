@@ -1029,8 +1029,19 @@ fn descriptors_read_as_numbers_take_their_records_dwords() {
 }
 
 /// The programs [`measures_the_games_programs`] takes, the first so many
-/// of the archive's.
+/// of the archive's, unless `RAVANA_RECORDS_SAMPLE` names another count;
+/// `all` takes every one.
 const SAMPLE: usize = 2000;
+
+/// The programs [`measures_the_games_programs`] takes, as
+/// `RAVANA_RECORDS_SAMPLE` says, else [`SAMPLE`].
+fn sample() -> usize {
+    match std::env::var("RAVANA_RECORDS_SAMPLE").ok().as_deref() {
+        Some("all") => usize::MAX,
+        Some(count) => count.parse().unwrap_or(SAMPLE),
+        None => SAMPLE,
+    }
+}
 
 /// The translations of one program without records and with them, each
 /// the fastest of two, and the time each took.
@@ -1039,13 +1050,14 @@ type Both = [(
     std::time::Duration,
 ); 2];
 
-/// The first [`SAMPLE`] programs the game's archive ships translated as
-/// a capped card's runtime translates them, without records and with
-/// them, the fed heap first and split pages, each the fastest of two
-/// runs: none refused with records that is taken without, every
-/// translation with records taken by the validator, and the programs, the
-/// ones reading records, their bytes and the time spent, printed. Skipped
-/// without `RAVANA_GAME_DIR`.
+/// The first [`SAMPLE`] programs the game's archive ships, or as many as
+/// [`sample`] says, translated as a capped card's runtime translates them,
+/// without records and with them, the fed heap first and split pages, each
+/// the fastest of two runs: none refused with records that is taken
+/// without, every translation with records taken by the validator where it
+/// takes the one without, and the programs, the ones reading records, their
+/// bytes and the time spent, printed, with the programs the validator
+/// refuses both ways. Skipped without `RAVANA_GAME_DIR`.
 #[test]
 #[ignore = "a measurement, printed: run with --ignored --nocapture and RAVANA_GAME_DIR"]
 #[expect(clippy::print_stdout, reason = "a measurement prints what it found")]
@@ -1082,12 +1094,13 @@ fn measures_the_games_programs() {
             both[place].1 = both[place].1.min(again.1);
         }
         made.push(both);
-        if made.len() == SAMPLE {
+        if made.len() == sample() {
             break;
         }
     }
     let mut new_refusals = 0;
     let mut invalid = 0;
+    let mut both_invalid = 0;
     let mut reading = 0;
     let mut bytes = [0_u64; 2];
     let mut reading_bytes = [0_u64; 2];
@@ -1098,11 +1111,18 @@ fn measures_the_games_programs() {
             new_refusals += usize::from(before.is_ok());
             continue;
         };
-        if !matches!(
-            ravana_d3d::sign_dxil(&after.finished.container),
-            Some(Ok(_))
-        ) {
-            invalid += 1;
+        let valid = |program: &crate::emit::translate::HostProgram| {
+            matches!(
+                ravana_d3d::sign_dxil(&program.finished.container),
+                Some(Ok(_))
+            )
+        };
+        if !valid(after) {
+            if valid(before) {
+                invalid += 1;
+            } else {
+                both_invalid += 1;
+            }
         }
         let sizes = [before, after].map(|program| program.finished.container.len() as u64);
         let reads = after.finished.root_srvs.contains(&IMAGE_SLOT);
@@ -1117,7 +1137,7 @@ fn measures_the_games_programs() {
         reading += usize::from(reads);
     }
     println!(
-        "{} programs; with records {reading} read them, {new_refusals} refused that were taken without, {invalid} the validator refuses",
+        "{} programs; with records {reading} read them, {new_refusals} refused that were taken without, {invalid} the validator refuses that it takes without, {both_invalid} it refuses both ways",
         made.len()
     );
     println!(

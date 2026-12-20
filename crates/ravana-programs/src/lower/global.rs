@@ -523,13 +523,15 @@ impl Attempt<'_> {
     /// page without a copy reads zeros through the null view at the base
     /// and drops what is written; in the lanes `guard` holds in it is
     /// recorded in the fault list. A store, where `store`, through a copy
-    /// only for reading goes to the null view.
+    /// only for reading goes to the null view. A check on made-up views
+    /// cannot run the program, as it makes no title memory at the address.
     pub(super) fn memory_lookup(
         &mut self,
         [low, high]: [dxil::Value; 2],
         guard: Option<dxil::Value>,
         store: bool,
     ) -> (dxil::Value, dxil::Value, dxil::Value) {
+        reads::unseen(BY_ADDRESS);
         let (page, _, found) = self.page_entry([low, high]);
         let (first, start) = (found[0], found[1]);
         let copy = self.masked(first, !READ_ONLY);
@@ -584,7 +586,6 @@ impl Attempt<'_> {
         let page = self.select(inside, page, last);
         let eight = self.int(8);
         let entry = self.binary(Binary::Mul, page, eight);
-        reads::unseen(BY_ADDRESS);
         let directory = self.out.root_srv(DIRECTORY);
         let undefined = self.out.module.undef(self.out.types.int);
         let found = self.load_raw(directory, [entry, undefined], 2);

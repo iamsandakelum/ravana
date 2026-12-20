@@ -5,14 +5,20 @@
 //! `RAVANA_GAME_DIR` names the dump, translated as the runtime translates
 //! them on a card capping its view heap; and the mechanism's own test, a
 //! console program made here, run against a replacement doing what it
-//! does and one doing otherwise.
+//! does and one doing otherwise. A second mode runs a program's two
+//! translations instead, without records and reading buffers through their
+//! records (`RAVANA_BUFFER_RECORDS`), over the same views, each buffer view
+//! for reading laid in made-up title memory by turns, in the fed graphics
+//! heap, a buffer object's pages, half of a split page or where its record
+//! is not exact, and the view of an entry read only through a record that
+//! reads by address showing a decoy.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use ravana_d3d::{
-    ComputeProgram, DescriptorHeap, Gpu, RootParameter as Root, RootView, SamplerHeap,
+    BufferView, ComputeProgram, DescriptorHeap, Gpu, RootParameter as Root, RootView, SamplerHeap,
     SamplerState, StaticSampler as HostSampler, TexelFormat, Timestamps,
 };
 
@@ -20,15 +26,20 @@ use super::{
     NULL_SLOT, TITLE_SLOTS, other_group, other_interface, read, read_built_in, undeclared,
 };
 use crate::archive;
-use crate::container::Tag;
 use crate::container::tests::build;
-use crate::emit::binding::ROOT_SPACE;
+use crate::container::{Container, Tag};
+use crate::emit::binding::{
+    BY_ADDRESS, DIRECTORY_PAGES, DIRECTORY_SLOT, FAULT_DWORDS, FAULTS_SLOT, FED_START_SHIFT,
+    FED_VALUE, HostWord, IMAGE_SLOT, LISTS_SLOT, NOT_EXACT, ROOT_SPACE, SPLIT_ENTRIES,
+    SPLIT_SLOT_BYTES, SUB_PAGES, WordKind, split_first,
+};
 use crate::emit::switches::{host_float, ladder_switches, lower_switches};
 use crate::emit::translate::tests::{fspx, storing};
 use crate::emit::translate::{HostProgram, Options, translate};
 use crate::lift;
 use crate::lower::card::{HeapView, Held, Resource, dwords_of, filled, gpus_of_wave, resource};
 use crate::lower::options::HostFacts;
+use crate::native::{self, Binding, RootKind, Stage};
 
 /// The lanes of the card's waves the translations are made for.
 const CARD_WAVE: u32 = 32;
@@ -63,6 +74,9 @@ pub(crate) struct Inputs<'a> {
     pub(crate) roots: &'a [RootBuffer<'a>],
     /// The groups dispatched along X, Y and Z.
     pub(crate) groups: [u32; 3],
+    /// The slots of views for writing whose bytes are inputs only, which
+    /// the outputs leave out: the copies a form reading records reads.
+    pub(crate) unread: &'a [u32],
 }
 
 /// How an output's bytes read: as 32-bit words, 16-bit halves or bits
@@ -318,7 +332,7 @@ fn written(
 ) -> Written {
     let mut outputs = Vec::new();
     for (view, made) in inputs.views.iter().zip(viewed) {
-        if !view.writable {
+        if !view.writable || inputs.unread.contains(&view.slot) {
             continue;
         }
         match (view.held, made) {
@@ -531,12 +545,559 @@ pub(crate) fn both_written(short: &str, inputs: &Inputs<'_>) -> Option<(Written,
     Some((replaced, translated))
 }
 
+/// The views of the copies run a game run's address map makes, whose last
+/// eighth's values name split pages.
+const ADDRESS_RUN: u32 = 16_384;
+
+/// The first byte of the fed graphics heap of a record form's title
+/// memory, a game run's.
+const FED_START: u64 = 0xE000_0000;
+
+/// The first page of the buffer objects' copies, past 4 GiB.
+const OBJECTS: u64 = 0x2_4000_0000;
+
+/// The first split page.
+const SPLITS: u64 = 0x3_8000_0000;
+
+/// The first page of the buffers whose records are not exact.
+const INEXACT: u64 = 0x4_C000_0000;
+
+/// The bytes of a page of title memory.
+const PAGE: u64 = 1 << 16;
+
+/// The bytes from a page's start, or a split page's half's, to the base
+/// of the buffer there, so no base starts one.
+const INTO_PAGE: u64 = 0x40;
+
+/// The tag a record starts with.
+const TAG: u32 = u32::from_le_bytes(*b"Rv:v");
+
+/// The bit of a directory entry that marks a copy only for reading.
+const READ_ONLY: u32 = 1 << 31;
+
+/// The dword every dword of a decoy holds.
+const DECOY: u32 = 0xDEAD_BEEF;
+
+/// The options the runtime translates with on a card capping its view
+/// heap, as [`card_options`] gives them, buffers read through their
+/// records with the fed heap first and split pages.
+pub(crate) fn record_options() -> Options {
+    let mut options = card_options();
+    options.host.buffer_records = true;
+    options.host.split_first = split_first(ADDRESS_RUN);
+    options.host.fed_path = true;
+    options
+}
+
+/// Whether a mode's translations take the gates pass over work no lane
+/// takes, as the runtime's do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gates {
+    /// As the runtime translates.
+    On,
+    /// Without the gates pass.
+    Off,
+}
+
+impl Gates {
+    /// `options` with the gates pass as this says.
+    const fn applied(self, mut options: Options) -> Options {
+        if matches!(self, Self::Off) {
+            options.switches.optimisation = options.switches.optimisation.without_gates();
+        }
+        options
+    }
+}
+
+/// Where a buffer read through its record lies in title memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lies {
+    /// In the fed graphics heap.
+    Fed,
+    /// In pages of its own, a buffer object's.
+    Object,
+    /// In half of a page whose other half another copy answers.
+    Split,
+    /// Anywhere, its record not exact.
+    Inexact,
+}
+
+/// The made-up title memory a form reading records reads over a program's
+/// views: each buffer view for reading laid out by turns, its record in
+/// the image at its slot, the directory and the copies run.
+#[derive(Debug)]
+struct Title {
+    /// Where each laid view's buffer lies, by its slot.
+    laid: BTreeMap<u32, Lies>,
+    /// The image's dwords, a slot past the highest view's.
+    image: Vec<u32>,
+    /// The directory's dwords: every page's entry, then the split slots.
+    directory: Vec<u32>,
+    /// The copies run's first slot, past the views'.
+    base: u32,
+    /// The copies' dwords by value: value 0's zeros, the fed heap's, then
+    /// each object's and each split half's.
+    copies: Vec<Vec<u32>>,
+}
+
+impl Title {
+    /// The title memory of the buffer views for reading of `views`, the
+    /// raw and structured ones, by turns in the fed heap, an object's pages,
+    /// half of a split page, a buffer past its half's room in pages of its
+    /// own, or where the record is not exact; each record's descriptor the
+    /// console's of the bytes its view shows, at least
+    /// [`crate::lower::card::VIEW_BYTES`] as the harness makes its buffers,
+    /// a structured view's of the stride
+    /// `stride` gives the view's slot where that is more than a byte, as the
+    /// device methods write one for the structured view a game makes for
+    /// such an entry.
+    fn over(views: &[HeapView<'_>], stride: impl Fn(u32) -> u32) -> Self {
+        let slots = views.iter().map(|view| view.slot + 1).max().unwrap_or(1);
+        let first_split = split_first(ADDRESS_RUN);
+        let mut title = Self {
+            laid: BTreeMap::new(),
+            image: vec![0; slots as usize * 8],
+            directory: vec![0; DIRECTORY_PAGES as usize * 2],
+            base: slots.next_multiple_of(64),
+            copies: vec![vec![0; 64], Vec::new()],
+        };
+        let mut fed = vec![0; (INTO_PAGE / 4) as usize];
+        let (mut objects, mut splits, mut inexact) = (0, 0, 0);
+        let half_room = PAGE / 2 - INTO_PAGE;
+        for view in views {
+            let (seen, dwords) = match view.held {
+                Held::Buffer(seen, dwords) if !view.writable => (seen, dwords),
+                _ => continue,
+            };
+            let stride = match seen {
+                BufferView::Raw => stride(view.slot),
+                BufferView::Structured(stride) => stride,
+                _ => continue,
+            };
+            let mut bytes = dwords.to_vec();
+            bytes.resize(bytes.len().max(crate::lower::card::VIEW_BYTES / 4), 0);
+            let size = 4 * bytes.len() as u64;
+            let turn = title.laid.len() % 4;
+            let lies = match [Lies::Fed, Lies::Object, Lies::Split, Lies::Inexact][turn] {
+                Lies::Split if size > half_room => Lies::Object,
+                lies => lies,
+            };
+            let base = match lies {
+                Lies::Fed => {
+                    let base = FED_START + 4 * fed.len() as u64;
+                    fed.extend_from_slice(&bytes);
+                    fed.resize(fed.len() + (INTO_PAGE / 4) as usize, 0);
+                    base
+                }
+                Lies::Object => {
+                    let base = OBJECTS + objects * PAGE + INTO_PAGE;
+                    objects += size.div_ceil(PAGE) + 1;
+                    let value = title.copy(bytes);
+                    for page in base / PAGE..=(base + size - 1) / PAGE {
+                        let start = low(page * PAGE).wrapping_sub(low(base));
+                        title.entry(page, [value | READ_ONLY, start]);
+                    }
+                    base
+                }
+                Lies::Split => {
+                    let near = splits % 2 == 0;
+                    let page = SPLITS + splits * PAGE;
+                    let base = page + if near { 0 } else { PAGE / 2 } + INTO_PAGE;
+                    let value = title.copy(bytes);
+                    let other = title.copy(vec![DECOY; (PAGE / 8) as usize]);
+                    let (near_value, far_value) =
+                        if near { (value, other) } else { (other, value) };
+                    let slot = u32::try_from(splits).unwrap();
+                    title.entry(page / PAGE, [(first_split + slot) | READ_ONLY, 0]);
+                    title.split_slot([near_value, far_value]);
+                    splits += 1;
+                    base
+                }
+                Lies::Inexact => {
+                    inexact += 1;
+                    INEXACT + inexact * PAGE + INTO_PAGE
+                }
+            };
+            let descriptor = match low(size).checked_div(stride).filter(|_| stride > 1) {
+                None => [low(base), high(base), low(size), 0x3101_4FAC],
+                Some(records) => [low(base), high(base) | stride << 16, records, 0x1101_4FAC],
+            };
+            let kind = if lies == Lies::Inexact {
+                NOT_EXACT
+            } else {
+                BY_ADDRESS
+            };
+            let at = view.slot as usize * 8;
+            title.image[at..at + 8].copy_from_slice(&[
+                TAG,
+                0,
+                0,
+                kind,
+                descriptor[0],
+                descriptor[1],
+                descriptor[2],
+                descriptor[3],
+            ]);
+            title.laid.insert(view.slot, lies);
+        }
+        title.copies[usize::try_from(FED_VALUE).unwrap()] = fed;
+        title
+    }
+
+    /// The copies run's value of a new copy of `dwords`.
+    fn copy(&mut self, dwords: Vec<u32>) -> u32 {
+        self.copies.push(dwords);
+        u32::try_from(self.copies.len() - 1).unwrap()
+    }
+
+    /// Sets the directory's entry of `page`.
+    fn entry(&mut self, page: u64, entry: [u32; 2]) {
+        let at = usize::try_from(page * 2).unwrap();
+        self.directory[at..at + 2].copy_from_slice(&entry);
+    }
+
+    /// Adds a split page's slot past the directory's page entries: the
+    /// copies of its near half and its far half, `values`, at entries 1
+    /// and 2, each from the byte the page starts at there, and each
+    /// sub-page's nibble naming its half's entry.
+    fn split_slot(&mut self, values: [u32; 2]) {
+        let mut slot = vec![0; (SPLIT_SLOT_BYTES / 4) as usize];
+        for (entry, (value, half)) in (1..).zip(values.into_iter().zip([0, PAGE / 2])) {
+            let start = 0_u32.wrapping_sub(low(half + INTO_PAGE));
+            slot[2 * entry..2 * entry + 2].copy_from_slice(&[value | READ_ONLY, start]);
+        }
+        for (dword, word) in slot[(SPLIT_ENTRIES * 2) as usize..].iter_mut().enumerate() {
+            let entry: u32 = if dword * 8 < (SUB_PAGES / 2) as usize {
+                1
+            } else {
+                2
+            };
+            *word = (0..8).fold(0, |word, place| word | entry << (4 * place));
+        }
+        self.directory.extend(slot);
+    }
+
+    /// The slots of the views of the entries `program` reads only through
+    /// their records where those read by address, its tables starting at
+    /// the bytes `starts` gives by root slot.
+    fn decoys(&self, program: &HostProgram, starts: &BTreeMap<u32, u32>) -> BTreeSet<u32> {
+        program
+            .record_reads
+            .iter()
+            .filter_map(|&(table, entry)| {
+                let slot = starts.get(&u32::from(table))? / 32 + entry;
+                let lies = self.laid.get(&slot)?;
+                (*lies != Lies::Inexact).then_some(slot)
+            })
+            .collect()
+    }
+
+    /// The fed heap's bytes.
+    fn fed_bytes(&self) -> u32 {
+        u32::try_from(4 * self.copies[usize::try_from(FED_VALUE).unwrap()].len()).unwrap()
+    }
+
+    /// The image's slots.
+    fn slots(&self) -> u32 {
+        u32::try_from(self.image.len() / 8).unwrap()
+    }
+}
+
+/// The stride the console program's `bindings` give the elements of the
+/// view at heap slot `slot`, in the table of `starts` starting latest at or
+/// before it: of that table's bindings, the one starting latest at or
+/// before the view's dword, as the translation finds an entry's binding; 0
+/// where none does.
+fn slot_stride(bindings: &[Binding], starts: &BTreeMap<u32, u32>, slot: u32) -> u32 {
+    let byte = slot * 32;
+    let Some((&table, &start)) = starts
+        .iter()
+        .filter(|&(_, &start)| start <= byte)
+        .max_by_key(|&(_, &start)| start)
+    else {
+        return 0;
+    };
+    let dword = (byte - start) / 4;
+    bindings
+        .iter()
+        .filter(|binding| {
+            binding.root == RootKind::Table
+                && u32::from(binding.slot) == table
+                && binding.table_offset <= dword
+        })
+        .max_by_key(|binding| binding.table_offset)
+        .map_or(0, |binding| binding.stride)
+}
+
+/// The dwords of the buffer `view` shows, a buffer for reading read raw
+/// whose binding gives its elements `stride` bytes, more than one, padded
+/// with zeros to a whole number of elements of at least the bytes the
+/// harness makes a buffer of, so that the view shows every byte the records
+/// of its descriptor reach; any other's as they are.
+fn whole_elements(view: &HeapView<'_>, stride: u32) -> Vec<u32> {
+    let Held::Buffer(seen, dwords) = view.held else {
+        return Vec::new();
+    };
+    let laid = !view.writable && matches!(seen, BufferView::Raw | BufferView::Structured(_));
+    let mut padded = dwords.to_vec();
+    if laid && stride > 1 {
+        let bytes = (4 * dwords.len()).max(crate::lower::card::VIEW_BYTES);
+        let whole = bytes.next_multiple_of(stride as usize);
+        padded.resize(whole.div_ceil(4), 0);
+    }
+    padded
+}
+
+/// The bindings of the compute program `container` holds.
+///
+/// # Panics
+///
+/// Panics when it holds none.
+fn compute_bindings(container: &[u8]) -> Vec<Binding> {
+    let parsed = Container::parse(container).unwrap();
+    let part = parsed
+        .part(Tag::DXIL)
+        .or_else(|| parsed.part(Tag::ACCC))
+        .unwrap();
+    native::programs(part)
+        .unwrap()
+        .into_iter()
+        .find(|program| program.stage == Stage::Cs)
+        .unwrap()
+        .bindings
+}
+
+/// The low dword of `value`.
+fn low(value: u64) -> u32 {
+    u32::try_from(value & 0xFFFF_FFFF).unwrap()
+}
+
+/// The bits 32 to 47 of `value`.
+fn high(value: u64) -> u32 {
+    u32::try_from(value >> 32 & 0xFFFF).unwrap()
+}
+
+/// The byte each table of `program` starts at in the heap, by its root
+/// slot, as `user` gives its words and `roots` the tables' lists: a table
+/// word itself, or for a table read through its list, its first entry's
+/// list word's slot.
+fn table_starts(
+    program: &HostProgram,
+    user: &[u32],
+    roots: &[RootBuffer<'_>],
+) -> BTreeMap<u32, u32> {
+    let lists = roots
+        .iter()
+        .find(|root| root.kind == RootView::Srv && root.register == LISTS_SLOT)
+        .map_or(&[][..], |root| root.dwords);
+    let mut starts = BTreeMap::new();
+    for word in &program.user_words {
+        let value = user.get(word.index as usize).copied().unwrap_or(0);
+        let start = match word.kind {
+            WordKind::Table => value,
+            WordKind::Host(HostWord::TableList) => {
+                lists.get((value >> 5) as usize).copied().unwrap_or(0) << 5
+            }
+            _ => continue,
+        };
+        starts.insert(word.slot, start);
+    }
+    starts
+}
+
+/// The user data of the form `recorded` reading records, from the data
+/// `user` gives the form `today` without them: each word `today` reads too
+/// the value `user` gives it there, each table's place in the image the
+/// byte `starts` gives it, and the copies run's base, the fed heap's start
+/// and bytes and the image's slots as `title` lays them out.
+fn recorded_user(
+    (today, recorded): (&HostProgram, &HostProgram),
+    user: &[u32],
+    (starts, title): (&BTreeMap<u32, u32>, &Title),
+) -> Vec<u32> {
+    let mut data = vec![0; recorded.finished.user_dwords as usize];
+    for word in &recorded.user_words {
+        let value = match word.kind {
+            WordKind::Host(HostWord::TableRecords) => starts.get(&word.slot).copied().unwrap_or(0),
+            WordKind::Host(HostWord::CopiesBase) => title.base,
+            WordKind::Host(HostWord::FedStart) => low(FED_START >> FED_START_SHIFT),
+            WordKind::Host(HostWord::FedLength) => title.fed_bytes(),
+            WordKind::Host(HostWord::ImageSlots) => title.slots(),
+            kind => today
+                .user_words
+                .iter()
+                .find(|known| {
+                    known.kind == kind && known.slot == word.slot && known.dword == word.dword
+                })
+                .and_then(|known| user.get(known.index as usize))
+                .copied()
+                .unwrap_or(0),
+        };
+        if let Some(place) = data.get_mut(word.index as usize) {
+            *place = value;
+        }
+    }
+    data
+}
+
+/// The root views of `program`, reading records, in the order its root
+/// signature takes them: the image and the directory of `title`, the fault
+/// list `faults`, and the others `given` names.
+fn recorded_roots<'a>(
+    program: &HostProgram,
+    given: &[RootBuffer<'a>],
+    (title, faults): (&'a Title, &'a [u32]),
+) -> Vec<RootBuffer<'a>> {
+    root_views(program)
+        .into_iter()
+        .map(|(kind, register)| {
+            let dwords = match (kind, register) {
+                (RootView::Srv, IMAGE_SLOT) => &title.image[..],
+                (RootView::Srv, DIRECTORY_SLOT) => &title.directory[..],
+                (RootView::Uav, FAULTS_SLOT) => faults,
+                _ => given
+                    .iter()
+                    .find(|root| root.kind == kind && root.register == register)
+                    .map_or(&[][..], |root| root.dwords),
+            };
+            RootBuffer {
+                kind,
+                register,
+                dwords,
+            }
+        })
+        .collect()
+}
+
+/// Runs the translations the runtime makes of the console program `short`
+/// without records and reading buffers through their records, each with
+/// the gates pass as `gates` says, over the views, samplers, root views and
+/// groups of `inputs`, every buffer read through a record padded to whole
+/// elements for both, the second with the user data the first's words give
+/// it, its title memory laid out over the views by [`Title::over`], the
+/// image, directory and fault list bound and each entry it reads only
+/// through a record that reads by address shown a decoy; holds what they
+/// write to `rule` and the second to no page reached without a copy.
+/// Skipped without the game's archive or a card whose waves have 32 lanes.
+///
+/// # Panics
+///
+/// Panics when a form does not translate, the second reads no records, it
+/// reaches a page without a copy, or the two write otherwise than `rule`
+/// allows.
+#[expect(
+    clippy::print_stdout,
+    reason = "the card time of each form is the test's record of what records cost"
+)]
+pub(crate) fn records_alike(short: &str, inputs: &Inputs<'_>, (rule, gates): (Rule, Gates)) {
+    let Some(container) = console(short) else {
+        return;
+    };
+    let Some(mut gpu) = gpus_of_wave(CARD_WAVE).into_iter().last() else {
+        return;
+    };
+    let today = translate(&container, &gates.applied(card_options()))
+        .unwrap_or_else(|error| panic!("{short} does not translate: {error}"));
+    let recorded = translate(&container, &gates.applied(record_options()))
+        .unwrap_or_else(|error| panic!("{short} does not translate with records: {error}"));
+    assert!(
+        recorded.finished.root_srvs.contains(&IMAGE_SLOT),
+        "{short} reads no records"
+    );
+    let starts = table_starts(&today, inputs.user, inputs.roots);
+    let bindings = compute_bindings(&container);
+    let stride = |slot| slot_stride(&bindings, &starts, slot);
+    let padded: Vec<Vec<u32>> = inputs
+        .views
+        .iter()
+        .map(|view| whole_elements(view, stride(view.slot)))
+        .collect();
+    let shown: Vec<HeapView<'_>> = inputs
+        .views
+        .iter()
+        .zip(&padded)
+        .map(|(view, dwords)| match view.held {
+            Held::Buffer(seen, _) => HeapView {
+                held: Held::Buffer(seen, dwords),
+                ..*view
+            },
+            _ => *view,
+        })
+        .collect();
+    let plain = Inputs {
+        views: &shown,
+        ..*inputs
+    };
+    let inputs = &plain;
+    let title = Title::over(inputs.views, stride);
+    let decoys = title.decoys(&recorded, &starts);
+    let decoyed: Vec<Vec<u32>> = inputs
+        .views
+        .iter()
+        .map(|view| match view.held {
+            Held::Buffer(_, dwords) => vec![DECOY; dwords.len()],
+            _ => Vec::new(),
+        })
+        .collect();
+    let mut views: Vec<HeapView<'_>> = inputs
+        .views
+        .iter()
+        .zip(&decoyed)
+        .map(|(view, decoy)| match view.held {
+            Held::Buffer(seen, _) if decoys.contains(&view.slot) => HeapView {
+                held: Held::Buffer(seen, decoy),
+                ..*view
+            },
+            _ => *view,
+        })
+        .collect();
+    let copies: Vec<u32> = (title.base..).take(title.copies.len()).collect();
+    views.extend(
+        copies
+            .iter()
+            .zip(&title.copies)
+            .map(|(&slot, dwords)| raw(slot, dwords, true)),
+    );
+    let faults = vec![0; FAULT_DWORDS as usize];
+    let roots = recorded_roots(&recorded, inputs.roots, (&title, &faults));
+    let user = recorded_user((&today, &recorded), inputs.user, (&starts, &title));
+    let switched = Inputs {
+        user: &user,
+        views: &views,
+        roots: &roots,
+        unread: &copies,
+        ..*inputs
+    };
+    let (before, plain) = run(&mut gpu, &today, &today.finished.container, inputs);
+    let (mut after, through) = run(&mut gpu, &recorded, &recorded.finished.container, &switched);
+    let uavs = &recorded.finished.root_uavs;
+    let at = after.outputs.len() - uavs.len()
+        + uavs
+            .iter()
+            .position(|&register| register == FAULTS_SLOT)
+            .unwrap();
+    let (recorded_faults, _) = after.outputs.remove(at);
+    assert!(
+        recorded_faults.iter().all(|&byte| byte == 0),
+        "{short} reached a page without a copy"
+    );
+    println!(
+        "{short}: without records {:.3} ms, through records {:.3} ms on the card, {} views decoyed",
+        milliseconds(plain),
+        milliseconds(through),
+        decoys.len()
+    );
+    if let Err(why) = compare(&before, &after, rule) {
+        panic!("{short}: reading through records writes otherwise: {why}");
+    }
+}
+
 /// A raw view of `dwords` at `slot`, written when `writable`.
 pub(crate) const fn raw(slot: u32, dwords: &[u32], writable: bool) -> HeapView<'_> {
     HeapView {
         slot,
         writable,
-        held: Held::Buffer(ravana_d3d::BufferView::Raw, dwords),
+        held: Held::Buffer(BufferView::Raw, dwords),
     }
 }
 
@@ -780,7 +1341,7 @@ fn times_pipelines_with_skips_kept() {
     let Some(gpu) = gpus_of_wave(CARD_WAVE).into_iter().last() else {
         return;
     };
-    let wanted: std::collections::BTreeSet<String> = std::fs::read_to_string(&list)
+    let wanted: BTreeSet<String> = std::fs::read_to_string(&list)
         .unwrap()
         .lines()
         .filter_map(|line| line.split_whitespace().find(|word| word.len() == 16))
@@ -790,7 +1351,7 @@ fn times_pipelines_with_skips_kept() {
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or(1);
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut salt = 0;
     let mut totals = [Duration::ZERO; 2];
     let mut sizes = [0_usize; 2];

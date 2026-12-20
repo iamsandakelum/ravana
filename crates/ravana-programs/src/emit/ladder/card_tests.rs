@@ -220,6 +220,7 @@ fn written(gpu: &mut Gpu, program: &HostProgram, scene: &Scene) -> (Written, Dur
         samplers: &[],
         roots: &roots,
         groups: [GROUPS, 1, 1],
+        unread: &[],
     };
     run(gpu, program, &program.finished.container, &inputs)
 }
