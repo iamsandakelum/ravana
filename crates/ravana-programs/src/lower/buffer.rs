@@ -4,12 +4,16 @@
 //! counted in its stride; loads and stores of a byte or 16 bits, through
 //! the dwords that hold them; typed loads and stores of one to four
 //! channels at the element their index gives; and loads of a constant
-//! buffer's rows. Each goes through the resource its descriptor names.
+//! buffer's rows. Each goes through the resource its descriptor names; a
+//! raw load, or one of a byte or 16 bits, through a table's view for
+//! reading reads the view's record where the host reads records
+//! ([`Attempt::record_entry`]).
 
 use super::atomic::atomic;
 use super::attempt::Attempt;
 use super::descriptor::Need;
 use super::operand::UNREAD;
+use super::records::Moved;
 use crate::dxil::{self, Binary, Predicate, op::Operation};
 use crate::front::ir::Op;
 use crate::isa::effects::Register;
@@ -35,7 +39,7 @@ const HALF_BITS: u32 = 0xFFFF;
 
 /// Why an indexed access whose stride is not a whole number of dwords is
 /// refused.
-const UNKNOWN_STRIDE: &str = "a structured buffer of unknown stride";
+pub(super) const UNKNOWN_STRIDE: &str = "a structured buffer of unknown stride";
 
 /// Why a typed load at an offset is refused.
 const TYPED_LOAD_AT: &str = "a typed buffer load at an offset";
@@ -44,14 +48,14 @@ const TYPED_LOAD_AT: &str = "a typed buffer load at an offset";
 const TYPED_STORE: &str = "a typed buffer store of some channels or at an offset";
 
 /// The source code of the inline constant 0.
-const ZERO: u16 = 128;
+pub(super) const ZERO: u16 = 128;
 
 /// The bytes of a constant buffer's row.
 const ROW: u32 = 16;
 
 /// Why a byte or 16-bit access by an index that does not count bytes is
 /// refused.
-const NARROW_INDEX: &str = "a byte or 16-bit buffer access by index";
+pub(super) const NARROW_INDEX: &str = "a byte or 16-bit buffer access by index";
 
 /// The host's atomic operation code of a bitwise and.
 const ATOMIC_AND: u32 = 1;
@@ -65,13 +69,13 @@ const ABOVE_LOW_BYTE: u32 = 0xFFFF_FF00;
 
 /// A load or store of a byte or 16 bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Narrow {
+pub(super) struct Narrow {
     /// Whether it stores.
-    store: bool,
+    pub(super) store: bool,
     /// Its bits: 8 or 16.
-    bits: u32,
+    pub(super) bits: u32,
     /// Whether a load extends the value's sign.
-    signed: bool,
+    pub(super) signed: bool,
 }
 
 /// The load or store of a byte or 16 bits `name` is; none for any other
@@ -180,8 +184,19 @@ impl<'a> Attempt<'a> {
         }
         let Access { store, count, .. } = access;
         let unordered = store || kind == Some(ResourceKind::Uav);
+        let recorded = if unordered {
+            None
+        } else {
+            self.record_entry(source)
+        };
         if let Some(narrow) = narrow {
+            if let Some(entry) = recorded {
+                return self.record_load(op, &memory, source, entry, Moved::Field(narrow));
+            }
             return self.narrow_access(op, &memory, source, narrow, unordered);
+        }
+        if let Some(entry) = recorded {
+            return self.record_load(op, &memory, source, entry, Moved::Dwords(count));
         }
         let (handle, at) = self.raw_place(op, &memory, source, unordered)?;
         let data = memory.data.ok_or(name)?;
@@ -240,7 +255,7 @@ impl<'a> Attempt<'a> {
     ///
     /// As [`Attempt::raw_place`], and where `narrow` refuses an index that
     /// does not fold into the byte.
-    fn place(
+    pub(super) fn place(
         &mut self,
         op: &Op,
         memory: &Memory,
@@ -343,6 +358,38 @@ impl<'a> Attempt<'a> {
             return Err(name);
         };
         let guard = self.guard()?;
+        let value = self.narrow_loaded(handle, [aligned, within, shift], narrow);
+        self.write_vgpr(op, Register::vector(u16::from(register)), value, guard);
+        Ok(())
+    }
+
+    /// The byte or 16 bits `narrow` loads at `byte` of the raw view
+    /// `handle`, as [`Attempt::narrow_loaded`] reads them.
+    pub(super) fn narrow_at(
+        &mut self,
+        handle: dxil::Value,
+        byte: dxil::Value,
+        narrow: Narrow,
+    ) -> dxil::Value {
+        let within = self.masked(byte, 3);
+        let aligned = self.masked(byte, !3);
+        let three = self.int(3);
+        let shift = self.binary(Binary::Shl, within, three);
+        self.narrow_loaded(handle, [aligned, within, shift], narrow)
+    }
+
+    /// The byte or 16 bits `narrow` loads from the dword at `aligned` of
+    /// the raw view `handle`, at byte `within` of it, `shift` its bits: the
+    /// dword shifted down, a half's high byte from the next dword where it
+    /// begins at the dword's last byte, masked or widened by its sign.
+    fn narrow_loaded(
+        &mut self,
+        handle: dxil::Value,
+        [aligned, within, shift]: [dxil::Value; 3],
+        narrow: Narrow,
+    ) -> dxil::Value {
+        let field = (1_u32 << narrow.bits) - 1;
+        let three = self.int(3);
         let undefined = self.out.module.undef(self.out.types.int);
         let low = self.load_raw(handle, [aligned, undefined], 1)[0];
         let mut value = self.binary(Binary::LShr, low, shift);
@@ -357,15 +404,13 @@ impl<'a> Attempt<'a> {
             let high = self.select(straddles, high, zero);
             value = self.binary(Binary::Or, value, high);
         }
-        let value = if narrow.signed {
+        if narrow.signed {
             let up = self.int(32 - narrow.bits);
             let raised = self.binary(Binary::Shl, value, up);
             self.binary(Binary::AShr, raised, up)
         } else {
             self.masked(value, field)
-        };
-        self.write_vgpr(op, Register::vector(u16::from(register)), value, guard);
-        Ok(())
+        }
     }
 
     /// Puts the `bits`-bit `value` at byte `within` of the dword at

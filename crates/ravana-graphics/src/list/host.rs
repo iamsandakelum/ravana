@@ -488,6 +488,10 @@ pub struct HostList {
     /// Its place in the order of lists of the staged regions it asked for
     /// views, ended once the card has run it or it is reset.
     pub live: crate::descriptor::staged::Live,
+    /// Its place in the order of lists that read the address map, from its
+    /// first bind of the map, ended once the card has run it or it is
+    /// reset.
+    pub address: memory::address::Live,
     /// The tables it read through lists and the words of its calls' lists,
     /// until it is reset.
     pub listed: crate::draw::lists::Listed,
@@ -933,6 +937,7 @@ impl HostList {
             scratch: crate::draw::scratch::Scratch::default(),
             tables: crate::draw::tables::FreshTables::default(),
             live: crate::descriptor::staged::Live::default(),
+            address: memory::address::Live::default(),
             listed: crate::draw::lists::Listed::default(),
             seen: crate::draw::seen::Seen::default(),
             found: crate::list::found::Found::default(),
@@ -2759,13 +2764,22 @@ impl HostList {
 
     /// Hands every scratch slot the list took to `returns`, which gives
     /// them back with the slots of other lists in one step a heap, and ends
-    /// its place in the order of lists, as the card has run it: the staged
-    /// views that ended while it was live and waited for it alone go back.
+    /// its places in the orders of lists, as the card has run it: the
+    /// staged views that ended while it was live and waited for it alone go
+    /// back, and the address map's values retired while it was live wait
+    /// for it no more.
     pub fn hand_back_slots(&mut self, returns: &mut SlotReturns) {
-        self.live.end();
+        self.end_places();
         for taken in self.slots.drain(..) {
             returns.add(taken);
         }
+    }
+
+    /// Ends its places in the orders of lists: the staged regions' and the
+    /// address map's.
+    fn end_places(&mut self) {
+        self.live.end();
+        self.address.end();
     }
 
     /// Lets go, once the card has run it, of its scratch slots alone, spec
@@ -3077,7 +3091,7 @@ impl HostList {
         self.alias_fills.clear();
         self.scratch.reset();
         self.tables.reset();
-        self.live.end();
+        self.end_places();
         self.listed.reset();
         self.seen.clear();
         self.found.clear();

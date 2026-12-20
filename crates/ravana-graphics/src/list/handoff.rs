@@ -1005,7 +1005,7 @@ impl Run {
         let mut handed = Vec::new();
         let ((refreshed, copied), late_waits) =
             super::pending::prepare_waiting(&lists, &mut handed, late);
-        let brought = refreshed + copied;
+        let brought = refreshed + copied + crate::memory::address::keep(&lists);
         costs::timed(Part::WatchAsk, ravana_watch::ask::end_standing);
         let copying = refreshing
             .elapsed()

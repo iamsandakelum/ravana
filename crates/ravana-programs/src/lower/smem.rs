@@ -123,9 +123,10 @@ impl Attempt<'_> {
 
     /// The `count` dwords a scalar buffer load whose memory fields are
     /// `memory` reads: from the constant table for a descriptor built
-    /// around the code; else through the descriptor's buffer, raw where
-    /// the buffer used is a view for reading or writing, else a constant
-    /// buffer.
+    /// around the code; through the buffer's record where a table's view
+    /// for reading is read so ([`Attempt::record_entry`]); else through the
+    /// descriptor's buffer, raw where the buffer used is a view for reading
+    /// or writing, else a constant buffer.
     ///
     /// # Errors
     ///
@@ -152,6 +153,11 @@ impl Attempt<'_> {
             && self.heap_loaded(*load)
         {
             return self.picked_dwords(op, memory, *load, *first, count);
+        }
+        if kind == Some(ResourceKind::Srv)
+            && let Some(entry) = self.record_entry(source)
+        {
+            return self.record_scalar(op, memory, source, entry, count);
         }
         let raw = matches!(kind, Some(ResourceKind::Srv | ResourceKind::Uav));
         let need = if raw {
@@ -229,7 +235,7 @@ impl Attempt<'_> {
     /// # Errors
     ///
     /// Returns why the scalar offset is missing.
-    fn scalar_offsets(
+    pub(super) fn scalar_offsets(
         &mut self,
         op: &Op,
         memory: &Memory,
@@ -267,7 +273,12 @@ impl Attempt<'_> {
 
     /// The `count` dwords from `byte` on of the raw buffer `handle`: one
     /// load a dword, or one a four dwords with wide loads.
-    fn raw_words(&mut self, handle: dxil::Value, byte: dxil::Value, count: u8) -> Vec<dxil::Value> {
+    pub(super) fn raw_words(
+        &mut self,
+        handle: dxil::Value,
+        byte: dxil::Value,
+        count: u8,
+    ) -> Vec<dxil::Value> {
         let step: u8 = if self.switches.optimisation.wide_loads() {
             4
         } else {

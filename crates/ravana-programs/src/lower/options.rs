@@ -127,6 +127,28 @@ pub struct HostFacts {
     /// writes memory no view holds: under the compatibility layer on an
     /// NVIDIA card. Accesses into structured views are left as they are.
     pub bounded_offsets: bool,
+    /// Whether a load of a buffer a table's entry holds as a view for
+    /// reading of four dwords, raw, by index, of a byte or 16 bits or by a
+    /// scalar load, reads the entry's record in the image of the title's
+    /// view heap at root SRV [`crate::emit::binding::IMAGE_SLOT`]: where
+    /// its kind word says the buffer reads by address, at the address its
+    /// descriptor gives, through the copies run and the memory directory,
+    /// bounded as the console bounds it; elsewhere as before. The entries
+    /// are named to the host ([`crate::lower::LowerOutput::record_reads`]).
+    pub buffer_records: bool,
+    /// With [`Self::buffer_records`], the copies run's first split value:
+    /// a page entry naming one at or past it names a split page's slot in
+    /// the directory past its page entries, one a split value, read for
+    /// the sub-page a record's base lies in; 0 reads the page's entry
+    /// alone.
+    pub split_first: u32,
+    /// With [`Self::buffer_records`], whether a record whose descriptor's
+    /// base lies in the fed graphics heap, as the host words
+    /// [`crate::emit::binding::HostWord::FedStart`] and
+    /// [`crate::emit::binding::HostWord::FedLength`] give it, reads through
+    /// the fed heap's value, the place of its base found with no directory
+    /// read where a branch can be made.
+    pub fed_path: bool,
 }
 
 impl HostFacts {

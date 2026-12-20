@@ -147,6 +147,7 @@ fn output_of(made: &HostProgram) -> LowerOutput {
         structures: made.structures.clone(),
         listed: Vec::new(),
         list_reads: Vec::new(),
+        record_reads: Vec::new(),
         mesh: crate::lower::meshes::MeshMade::default(),
     }
 }

@@ -5,7 +5,9 @@
 //! view's dimensions, asked where the descriptor is loaded, are rebuilt in
 //! the GFX10 fields. A dword the host has no value for, an address or a
 //! format, stays missing, and so does every dword of a load nothing reads
-//! as a number.
+//! as a number. A buffer's descriptor read through its record takes the
+//! record's dwords, the console's own, where its kind word says the slot
+//! holds one.
 
 use super::attempt::{Attempt, Form};
 use super::descriptor::Need;
@@ -167,6 +169,7 @@ impl<'a> Attempt<'a> {
             }
             return forms;
         }
+        self.record_numbers(site, &read, &mut forms);
         if u32::from(count) <= BUFFER_DWORDS
             && let Some((slot, dword)) = self.view_entry(site)
         {

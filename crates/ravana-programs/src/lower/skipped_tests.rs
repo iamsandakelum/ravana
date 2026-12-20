@@ -169,6 +169,7 @@ fn stored(made: &HostProgram, s0: u32) -> Vec<Vec<[u32; 2]>> {
         structures: made.structures.clone(),
         listed: Vec::new(),
         list_reads: Vec::new(),
+        record_reads: Vec::new(),
         mesh: crate::lower::meshes::MeshMade::default(),
     };
     let start = vec![0; 4 * THREADS as usize];

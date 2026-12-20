@@ -27,8 +27,10 @@
 //!             then u32 length and the reason); copy registers (u32 count,
 //!             then each); listed table entries (u32 count, slot and
 //!             number each); the list words read (u8 0 not known, 1 then
-//!             u32 count, slot and number each); the screen effects (u8 0
-//!             none, 1 left out, 2 kept, then u8 the effects' bits)
+//!             u32 count, slot and number each); the entries read through
+//!             records (u32 count, slot and number each); the screen
+//!             effects (u8 0 none, 1 left out, 2 kept, then u8 the effects'
+//!             bits)
 //! ```
 //!
 //! A listed program translated with the lift on is kept in a file of its
@@ -68,7 +70,7 @@ use crate::trace::View;
 const MAGIC: [u8; 4] = *b"RVPG";
 
 /// The layout version of the files.
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 
 /// The folder of the kept translations, under the cache.
 pub const FOLDER: &str = "shaders";
@@ -638,6 +640,7 @@ pub fn encode(result: &Result<HostProgram, String>) -> Vec<u8> {
                     out.entries(reads);
                 }
             }
+            out.entries(&program.record_reads);
             match program.effects {
                 None => out.0.push(0),
                 Some(EffectsLeftOut::Changed(effects)) => out.0.extend([1, effects.bits()]),
@@ -759,10 +762,10 @@ fn traced_structures(
     Some((structures, traced, lift))
 }
 
-/// The table entries a program reads as root constant views, and the
-/// list words its code reads where they are known, as a kept file holds
-/// them.
-type ListedEntries = (Vec<(u8, u32)>, Option<Vec<(u8, u32)>>);
+/// The table entries a program reads as root constant views, the list
+/// words its code reads where they are known, and the entries it reads
+/// through records, as a kept file holds them.
+type ListedEntries = (Vec<(u8, u32)>, Option<Vec<(u8, u32)>>, Vec<(u8, u32)>);
 
 /// The [`ListedEntries`] `reader` holds next.
 fn listed_entries(reader: &mut Reader<'_>) -> Option<ListedEntries> {
@@ -772,7 +775,7 @@ fn listed_entries(reader: &mut Reader<'_>) -> Option<ListedEntries> {
         1 => Some(reader.entries()?),
         _ => return None,
     };
-    Some((listed, list_reads))
+    Some((listed, list_reads, reader.entries()?))
 }
 
 /// The translation `reader` holds next.
@@ -836,7 +839,7 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
         .collect::<Option<Vec<_>>>()?;
     let (structures, traced, lift) = traced_structures(reader)?;
     let copies = reader.words()?;
-    let (listed, list_reads) = listed_entries(reader)?;
+    let (listed, list_reads, record_reads) = listed_entries(reader)?;
     let effects = match reader.byte()? {
         0 => None,
         kind => Some(effects_note(kind, reader.byte()?)?),
@@ -874,6 +877,7 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
         lift,
         listed,
         list_reads,
+        record_reads,
         effects,
     })
 }
@@ -969,6 +973,7 @@ mod tests {
             lift: Some(Lifted::Kept(String::from("a reason"))),
             listed: vec![(1, 4)],
             list_reads: Some(vec![(0, 3), (1, 4), (1, 9)]),
+            record_reads: vec![(1, 2), (1, 4)],
             effects: Some(EffectsLeftOut::Changed(
                 ScreenEffects::DEPTH_OF_FIELD.union(ScreenEffects::HEAT_HAZE),
             )),
@@ -988,13 +993,37 @@ mod tests {
         }
         let unknown = HostProgram {
             list_reads: None,
+            record_reads: Vec::new(),
             effects: None,
             ..program()
         };
         let mut bytes = encode(&Ok(unknown));
-        let note = bytes.len() - 2;
+        let note = bytes.len() - 6;
         assert_eq!(bytes[note], 0);
         bytes[note] = 2;
+        assert_eq!(decode(&bytes), None);
+    }
+
+    /// The entries a program reads through records read back as they were
+    /// kept, some or none; a count past the bytes left does not read.
+    #[test]
+    fn keeps_the_entries_read_through_records() {
+        for record_reads in [vec![(2, 0), (2, 1), (5, 70)], Vec::new()] {
+            let made = Ok(HostProgram {
+                record_reads,
+                ..program()
+            });
+            assert_eq!(decode(&encode(&made)), Some(made));
+        }
+        let none = HostProgram {
+            record_reads: Vec::new(),
+            effects: None,
+            ..program()
+        };
+        let mut bytes = encode(&Ok(none));
+        let count = bytes.len() - 5;
+        assert_eq!(bytes[count..count + 4], [0; 4]);
+        bytes[count] = 1;
         assert_eq!(decode(&bytes), None);
     }
 

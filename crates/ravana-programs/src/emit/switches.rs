@@ -363,6 +363,14 @@ pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches 
     }
 }
 
+/// Whether buffers read through a table's entries are read through their
+/// records ([`crate::lower::options::HostFacts::buffer_records`]), as
+/// `read` gives `RAVANA_BUFFER_RECORDS`: only at `1`, until the runtime's
+/// draws bind what such programs read.
+pub fn buffer_records(read: impl Fn(&str) -> Option<String>) -> bool {
+    read("RAVANA_BUFFER_RECORDS").as_deref() == Some("1")
+}
+
 /// The float forms an NVIDIA host takes, as `RAVANA_HOST_FLOAT`'s `text`
 /// sets them: masked to the bits exact there; all of them when unset or
 /// unreadable, none at 0.

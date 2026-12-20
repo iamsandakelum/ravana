@@ -138,6 +138,7 @@ fn program(kind: Kind, container: Vec<u8>, samplers: usize) -> HostProgram {
         lift: None,
         listed: Vec::new(),
         list_reads: Some(Vec::new()),
+        record_reads: Vec::new(),
         effects: None,
     }
 }

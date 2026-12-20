@@ -137,6 +137,7 @@ fn stored(made: &HostProgram) -> Vec<Vec<[u32; 3]>> {
         structures: made.structures.clone(),
         listed: Vec::new(),
         list_reads: Vec::new(),
+        record_reads: Vec::new(),
         mesh: crate::lower::meshes::MeshMade::default(),
     };
     let start = vec![1; 4 * WAVE as usize];
