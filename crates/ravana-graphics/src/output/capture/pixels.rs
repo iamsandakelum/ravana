@@ -5,6 +5,8 @@
 
 use std::fmt::Write as _;
 
+use ravana_programs::emit::binding::HALF_TOP;
+
 use super::Frame;
 
 /// The pixels of `frame` as 8-bit red, green and blue, for the formats
@@ -319,20 +321,47 @@ pub(super) fn scaled(frame: &Frame) -> Option<Vec<u8>> {
     )
 }
 
+/// What the texels of a texture a kept frame drew hold, counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Texels {
+    /// Texels holding a NaN in a channel.
+    pub nan: u64,
+    /// Texels holding an infinity and no NaN.
+    pub inf: u64,
+    /// Finite texels of a colour format of 16-bit or smaller floats whose
+    /// largest red, green or blue is at the top of 16-bit floats
+    /// ([`HALF_TOP`]) or past it: values no lit surface has, where an
+    /// infinity was cut to the largest finite value.
+    pub top: u64,
+    /// All its texels.
+    pub all: u64,
+}
+
+/// Whether `format` is a colour format of 16-bit or smaller floats, whose
+/// largest finite value is about [`HALF_TOP`]: four, two or one half
+/// floats, or the packed 11, 11 and 10-bit floats.
+const fn half_colour(format: u32) -> bool {
+    matches!(format, 10 | 26 | 34 | 54)
+}
+
 /// The texels of `frame`, a texture a kept frame drew, holding a NaN in a
-/// channel, those holding an infinity and no NaN, and all its texels, for
+/// channel, those holding an infinity and no NaN, those at the top of
+/// 16-bit floats in a colour format of them, and all its texels, for
 /// formats [`texel`] reads; `None` for others.
-pub(super) fn non_finite(frame: &Frame) -> Option<(u64, u64, u64)> {
+pub(super) fn non_finite(frame: &Frame) -> Option<Texels> {
     let size = frame.row_bytes / usize::try_from(frame.width.max(1)).ok()?;
-    let mut counts = (0_u64, 0_u64, 0_u64);
+    let half = half_colour(frame.format);
+    let mut counts = Texels::default();
     for bytes in frame.pixels.chunks_exact(size.max(1)) {
         let (values, channels) = texel(frame.format, bytes)?;
         let held = values.get(..channels).unwrap_or(&values);
-        counts.2 += 1;
+        counts.all += 1;
         if held.iter().any(|value| value.is_nan()) {
-            counts.0 += 1;
+            counts.nan += 1;
         } else if held.iter().any(|value| value.is_infinite()) {
-            counts.1 += 1;
+            counts.inf += 1;
+        } else if half && held.iter().take(3).any(|value| *value >= HALF_TOP) {
+            counts.top += 1;
         }
     }
     Some(counts)

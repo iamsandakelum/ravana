@@ -685,7 +685,7 @@ struct Counted {
     /// The list that first wrote it.
     writer: Option<u64>,
     /// Its NaNs, infinities and texels, where its format is read.
-    counts: Option<(u64, u64, u64)>,
+    counts: Option<pixels::Texels>,
 }
 
 /// The call that first wrote the texture of order `order`, such as
@@ -704,49 +704,56 @@ fn first_call(calls: &str, order: &str, writer: u64) -> Option<String> {
 
 /// The lines of `frame-<process>-<frame>-nonfinite.txt` for the textures
 /// `counted` in the order first written, the frame's `calls` naming the
-/// call that first wrote the first holding NaN or infinity: that first,
-/// then a line for each texture.
+/// call that first wrote the first holding NaN or infinity, and the first
+/// holding values at the top of half floats: those two first, then a line
+/// for each texture.
 fn non_finite_lines(counted: &[Counted], calls: &str) -> Vec<String> {
-    let first = counted.iter().find(|texture| {
-        texture
-            .counts
-            .is_some_and(|(nan, inf, _)| nan > 0 || inf > 0)
-    });
-    let head = first.map_or_else(
-        || String::from("no texture holds NaN or infinity"),
-        |texture| {
-            let order = texture.tag.split('-').next().unwrap_or_default();
-            let call = texture
-                .writer
-                .and_then(|writer| first_call(calls, order, writer))
-                .unwrap_or_else(|| String::from("not in the calls"));
-            format!(
-                "first holding NaN or infinity: {}, written first by list {}: {call}",
-                texture.tag,
-                texture
-                    .writer
-                    .map_or_else(|| String::from("?"), |writer| writer.to_string())
+    let first_where = |held: fn(&pixels::Texels) -> bool, what: &str| {
+        counted
+            .iter()
+            .find(|texture| texture.counts.as_ref().is_some_and(held))
+            .map_or_else(
+                || format!("no texture holds {what}"),
+                |texture| {
+                    let order = texture.tag.split('-').next().unwrap_or_default();
+                    let call = texture
+                        .writer
+                        .and_then(|writer| first_call(calls, order, writer))
+                        .unwrap_or_else(|| String::from("not in the calls"));
+                    format!(
+                        "first holding {what}: {}, written first by list {}: {call}",
+                        texture.tag,
+                        texture
+                            .writer
+                            .map_or_else(|| String::from("?"), |writer| writer.to_string())
+                    )
+                },
             )
-        },
-    );
-    std::iter::once(head)
-        .chain(counted.iter().map(|texture| {
-            let writer = texture
-                .writer
-                .map_or_else(String::new, |writer| format!(" list {writer}"));
-            match texture.counts {
-                Some((nan, inf, texels)) => {
-                    format!("{}{writer}: nan {nan} inf {inf} of {texels}", texture.tag)
-                }
-                None => format!("{}{writer}: not read", texture.tag),
-            }
-        }))
-        .collect()
+    };
+    [
+        first_where(|counts| counts.nan > 0 || counts.inf > 0, "NaN or infinity"),
+        first_where(|counts| counts.top > 0, "the top of half floats"),
+    ]
+    .into_iter()
+    .chain(counted.iter().map(|texture| {
+        let writer = texture
+            .writer
+            .map_or_else(String::new, |writer| format!(" list {writer}"));
+        match texture.counts {
+            Some(counts) => format!(
+                "{}{writer}: nan {} inf {} top {} of {}",
+                texture.tag, counts.nan, counts.inf, counts.top, counts.all
+            ),
+            None => format!("{}{writer}: not read", texture.tag),
+        }
+    }))
+    .collect()
 }
 
-/// Writes the NaNs and infinities of the textures `counted` that the
-/// title's frame `number` drew beside its pictures, and says the first
-/// holding any, or that none does.
+/// Writes the NaNs, infinities and values at the top of half floats of
+/// the textures `counted` that the title's frame `number` drew beside its
+/// pictures, and says the first holding a NaN or an infinity, or that none
+/// does, and the first holding values at the top, where one does.
 fn write_non_finite(number: u64, counted: &[Counted]) {
     if counted.is_empty() {
         return;
@@ -771,13 +778,20 @@ fn write_non_finite(number: u64, counted: &[Counted]) {
     let held = counted.iter().any(|texture| {
         texture
             .counts
-            .is_some_and(|(nan, inf, _)| nan > 0 || inf > 0)
+            .is_some_and(|counts| counts.nan > 0 || counts.inf > 0)
     });
     let first = lines.first().map_or("", String::as_str);
     if held {
         tracing::warn!(target: "host", frame = number, first, "textures the kept frame drew hold NaN or infinity");
     } else {
         tracing::info!(target: "host", frame = number, textures = counted.len(), "no texture the kept frame drew holds NaN or infinity");
+    }
+    let top = counted
+        .iter()
+        .any(|texture| texture.counts.is_some_and(|counts| counts.top > 0));
+    if top {
+        let first = lines.get(1).map_or("", String::as_str);
+        tracing::info!(target: "host", frame = number, first, "textures the kept frame drew hold values at the top of half floats");
     }
 }
 

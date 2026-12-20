@@ -2,7 +2,7 @@
 //! written, the names given and the one-colour check.
 
 use super::indirect::words;
-use super::pixels::{half_float, non_finite, png, rgb, scaled, small_float, texel};
+use super::pixels::{Texels, half_float, non_finite, png, rgb, scaled, small_float, texel};
 use super::views::{covers, told};
 use super::{
     Counted, Frame, MOST_BURST, NOT_BEGUN, TRIGGER_EVERY, TRIGGERED_FRAMES, burst_of, file_name,
@@ -296,8 +296,9 @@ fn bursts_read_and_hold_their_frames() {
 }
 
 /// Half-float texels count as NaN where any channel is one, as infinite
-/// where one is infinite and none a NaN, alpha included; a texture of a
-/// format not read is not counted.
+/// where one is infinite and none a NaN, alpha included, and as at the top
+/// where red, green or blue is 65024 or more and finite; a texture of a
+/// format not read is not counted, and one of 8-bit levels has no top.
 #[test]
 fn counts_nans_and_infinities() {
     let half = |bits: [u16; 4]| bits.into_iter().flat_map(u16::to_le_bytes);
@@ -305,10 +306,16 @@ fn counts_nans_and_infinities() {
         .chain(half([0x7E00, 0x3C00, 0x3C00, 0x3C00]))
         .chain(half([0x7C00, 0x3C00, 0xFC00, 0x3C00]))
         .chain(half([0x3C00, 0x3C00, 0x3C00, 0x7E01]))
+        .chain(half([0x3C00, 0x7BF0, 0x3C00, 0x3C00]))
+        .chain(half([0x3C00, 0x3C00, 0x3C00, 0x7BFF]))
         .collect();
-    assert_eq!(non_finite(&frame(4, 1, 10, pixels)), Some((2, 1, 4)));
+    let counts = |nan, inf, top, all| Texels { nan, inf, top, all };
+    assert_eq!(
+        non_finite(&frame(6, 1, 10, pixels)),
+        Some(counts(2, 1, 1, 6))
+    );
     let ordinary = frame(2, 1, 28, vec![0, 0, 0, 255, 255, 255, 255, 255]);
-    assert_eq!(non_finite(&ordinary), Some((0, 0, 2)));
+    assert_eq!(non_finite(&ordinary), Some(counts(0, 0, 0, 2)));
     assert_eq!(non_finite(&frame(1, 1, 71, vec![0; 8])), None);
 }
 
@@ -335,25 +342,28 @@ list 9 dispatch 4x4x1 [compute cccccccccccccccc]";
         Some("dispatch 8x8x1 [compute aaaaaaaaaaaaaaaa]")
     );
     assert_eq!(first_call(calls, "t005", 7), None);
-    let counted = |tag: &str, writer: u64, counts: Option<(u64, u64, u64)>| Counted {
+    let counted = |tag: &str, writer: u64, counts: Option<(u64, u64, u64, u64)>| Counted {
         tag: tag.to_owned(),
         writer: Some(writer),
-        counts,
+        counts: counts.map(|(nan, inf, top, all)| Texels { nan, inf, top, all }),
     };
     let textures = [
-        counted("t000-f10-64x64", 7, Some((0, 0, 4096))),
-        counted("t001-f10-64x64", 9, Some((3, 1, 4096))),
+        counted("t000-f10-64x64", 7, Some((0, 0, 5, 4096))),
+        counted("t001-f10-64x64", 9, Some((3, 1, 0, 4096))),
         counted("t002-f45-64x64", 9, None),
     ];
     assert_eq!(
         non_finite_lines(&textures, calls),
         [
             "first holding NaN or infinity: t001-f10-64x64, written first by list 9: dispatch 4x4x1 [compute cccccccccccccccc]",
-            "t000-f10-64x64 list 7: nan 0 inf 0 of 4096",
-            "t001-f10-64x64 list 9: nan 3 inf 1 of 4096",
+            "first holding the top of half floats: t000-f10-64x64, written first by list 7: dispatch 8x8x1 [compute aaaaaaaaaaaaaaaa]",
+            "t000-f10-64x64 list 7: nan 0 inf 0 top 5 of 4096",
+            "t001-f10-64x64 list 9: nan 3 inf 1 top 0 of 4096",
             "t002-f45-64x64 list 9: not read",
         ]
     );
+    let lines = non_finite_lines(&textures[1..2], calls);
+    assert_eq!(lines[1], "no texture holds the top of half floats");
     assert_eq!(
         non_finite_lines(&textures[..1], calls)[0],
         "no texture holds NaN or infinity"
