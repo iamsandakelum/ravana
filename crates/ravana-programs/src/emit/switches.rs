@@ -692,6 +692,62 @@ fn number(text: &str) -> Option<u32> {
     }
 }
 
+/// The switches reading textures through their records stands on, each on
+/// unless `0`: the slots' shader words, the view heaps' images and the fed
+/// graphics heap whose sends carry them.
+const IMAGES_NEED: [&str; 3] = [
+    "RAVANA_SHADER_WORDS",
+    "RAVANA_HEAP_IMAGE",
+    "RAVANA_HEAP_FEED",
+];
+
+/// Whether what reading textures through their records stands on is on,
+/// as `read` gives the switches ([`IMAGES_NEED`]): the slots' shader words,
+/// the view heaps' images and the fed heap, each unless `0`; and the
+/// handles `RAVANA_HANDLE_SLOTS` asks a region to hold
+/// ([`crate::emit::binding::handles_asked`]). With `RAVANA_IMAGE_RECORDS`
+/// at `1`, the region laid out where it holds any
+/// ([`crate::emit::binding::handle_region`]), the runtime and `ravana warm`
+/// tell the translator alike.
+pub fn images_need(read: impl Fn(&str) -> Option<String>) -> (bool, u32) {
+    let standing = IMAGES_NEED
+        .iter()
+        .all(|name| read(name).as_deref() != Some("0"));
+    let asked = read("RAVANA_HANDLE_SLOTS").and_then(|text| text.trim().parse::<i64>().ok());
+    (standing, crate::emit::binding::handles_asked(asked))
+}
+
+/// What reading textures through their records stands on, apart from the
+/// other switches' tests.
+#[cfg(test)]
+mod images_need_tests {
+    use super::{IMAGES_NEED, images_need};
+
+    /// What reading textures through records stands on is on unless one
+    /// of its switches is `0`; the region holds 32,768 handles unless a
+    /// whole number asks otherwise, none at or below 0, at most 131,072.
+    #[test]
+    fn reads_what_image_records_stand_on() {
+        let need = |set: &[(&str, &str)]| {
+            images_need(|name: &str| {
+                set.iter()
+                    .find(|&&(held, _)| held == name)
+                    .map(|&(_, value)| value.to_owned())
+            })
+        };
+        assert_eq!(need(&[]), (true, 32_768));
+        assert_eq!(need(&[("RAVANA_HANDLE_SLOTS", " 4096 ")]), (true, 4_096));
+        assert_eq!(need(&[("RAVANA_HANDLE_SLOTS", "many")]), (true, 32_768));
+        assert_eq!(need(&[("RAVANA_HANDLE_SLOTS", "0")]), (true, 0));
+        assert_eq!(need(&[("RAVANA_HANDLE_SLOTS", "-3")]), (true, 0));
+        assert_eq!(need(&[("RAVANA_HANDLE_SLOTS", "999999")]), (true, 1 << 17));
+        for name in IMAGES_NEED {
+            assert!(!need(&[(name, "0")]).0, "{name}");
+            assert!(need(&[(name, "1")]).0, "{name}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

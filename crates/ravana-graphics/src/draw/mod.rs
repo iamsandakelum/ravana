@@ -25,9 +25,9 @@
 //! barrier the title leaves out before its exposure
 //! histogram's sums, the full barriers an AMD card puts around the light
 //! gathers that trace the host's structures, what a draw binds for programs
-//! reading buffers through their records, and, for diagnosis, a full
-//! barrier before the title's calls and a count of the null views programs
-//! read.
+//! reading buffers and textures through their records, and, for diagnosis,
+//! a full barrier before the title's calls and a count of the null views
+//! programs read.
 
 pub mod away;
 pub mod backlog;
@@ -49,6 +49,7 @@ pub mod fold;
 pub mod footprints;
 pub mod gathers;
 pub mod heap_pass;
+pub mod images;
 pub mod indirect;
 pub mod kept_tables;
 pub mod listing;

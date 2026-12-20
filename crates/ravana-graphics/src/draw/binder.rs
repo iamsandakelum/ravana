@@ -13,7 +13,10 @@
 //! reads buffers through their records (`super::records`) binds the
 //! address map with no readying, unless its program guesses addresses too,
 //! and the image of the view heap bound; an entry whose record reads by
-//! address is readied for no table. What the binder asks of
+//! address is readied for no table. A stage whose program reads textures
+//! through their records (`super::images`) binds the image too, its list
+//! made live among the lists reading image handles, and an entry whose
+//! record names a view is readied for no table. What the binder asks of
 //! descriptor heaps and what it records go through traits, so its
 //! decisions stand on their own.
 
@@ -345,6 +348,19 @@ pub trait Heaps: Copies {
     fn by_record(&self, _handle: u64, _dword: u32) -> bool {
         false
     }
+    /// Whether the descriptor at dword `dword` of the table from title
+    /// handle `handle` holds a record whose kind word names an image handle,
+    /// in a view heap whose image is on the card, with nothing readied for
+    /// such records ([`super::images::unreadied`]): a program reading its
+    /// texture through its record reads the handle's view and no list word
+    /// or view of the slot, so nothing is readied for it.
+    fn by_image(&self, _handle: u64, _dword: u32) -> bool {
+        false
+    }
+    /// Makes the list live among the lists reading image handles, before a
+    /// stage whose program reads textures through their records is bound,
+    /// so no handle it may read is given again before the card has run it.
+    fn read_handles(&mut self) {}
     /// The card address of 64 KiB of zeros, for a root view that names no
     /// memory; none without.
     fn zeros(&mut self) -> Option<u64>;
@@ -1120,16 +1136,20 @@ fn tables(
 
 /// Readies the entries of the table of `slot` read where it lies from
 /// title handle `handle`, for a stage that `stores` or not, but those its
-/// program reads through records whose records read by address, which read
-/// no view.
+/// program reads through records whose records read by address, or whose
+/// textures' records name a view, which read no view of the slot.
 fn ready_mirrored(slot: &SlotPlan, (handle, stores): (u64, bool), heaps: &mut dyn Heaps) {
     for entry in &slot.entries {
-        if slot.reads_record(entry.offset / DESCRIPTOR_DWORDS) {
+        let number = entry.offset / DESCRIPTOR_DWORDS;
+        if slot.reads_record(number) {
             let given = heaps.by_record(handle, entry.offset);
             super::records::entry_read(given);
             if given {
                 continue;
             }
+        }
+        if slot.reads_image(number) && heaps.by_image(handle, entry.offset) {
+            continue;
         }
         heaps.ready(handle, entry.offset, stores);
     }
@@ -1201,7 +1221,9 @@ fn list_of(
     {
         for entry in &slot.entries {
             let read = entry.offset / DESCRIPTOR_DWORDS;
-            if slot.reads_record(read) && heaps.by_record(handle, entry.offset) {
+            if (slot.reads_record(read) && heaps.by_record(handle, entry.offset))
+                || (slot.reads_image(read) && heaps.by_image(handle, entry.offset))
+            {
                 continue;
             }
             let number = usize::try_from(read).unwrap_or(usize::MAX);
@@ -1278,6 +1300,16 @@ fn note_records(stage: &StageBinding, inputs: &Inputs<'_>, bound: Option<BoundHe
     }
 }
 
+/// Makes the list live among the lists reading image handles before
+/// `stage` is bound, where its program reads textures through their
+/// records, the stage counted.
+fn reads_handles(stage: &StageBinding, heaps: &mut dyn Heaps) {
+    if stage.plan.reads_images() {
+        super::images::stage_bound();
+        heaps.read_handles();
+    }
+}
+
 /// Binds the stage `stage` from `inputs`, the bound heaps being `bound`:
 /// its tables, title memory by address when it reads it, its user data,
 /// its root views, then the host top levels its ray queries trace, each
@@ -1310,6 +1342,7 @@ fn bind_stage_parts(
 ) -> bool {
     let (heaps, host) = sources;
     let mut laps = Laps::begin(&SPENT, &HELD);
+    reads_handles(stage, heaps);
     let Some(made) = tables(stage, inputs, (bound, &mut *heaps), &mut laps) else {
         return false;
     };

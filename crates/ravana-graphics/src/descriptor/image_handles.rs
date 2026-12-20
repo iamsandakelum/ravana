@@ -1,16 +1,19 @@
-//! Image handles at the game's view writes, `RAVANA_IMAGE_HANDLES=1`, off
-//! until the draws read the records, as a handle let go is retired only
-//! once the lists that may read it have run. Every view slot holding a
-//! shader-resource view of a texture names the handle of its record's view
-//! in the registry (`super::handles`): its kind word the image kind with
-//! the handle's number, its image fields the handle's generation, slot and
-//! naming changed under one lock. The device methods name the slots they
-//! write, a descriptor copy and a fill of a table in a heap of its own the
-//! slots they changed, and a round the slots of a placed heap whose record
-//! it found new; a word found naming a handle other than its record's, as
-//! a copy of bytes may carry after the handle it named was retired, is
-//! written again. Any other view written lets go of what the slot named.
-//! Where every handle is taken a slot gets the kind of none.
+//! Image handles at the game's view writes: with programs reading textures
+//! through their records (`RAVANA_IMAGE_RECORDS`, `crate::draw::images`),
+//! or alone with `RAVANA_IMAGE_HANDLES=1`. A handle let go is retired only
+//! once the lists live then have run, a list being live from its first
+//! bind of a program reading textures through records. Every view slot
+//! holding a shader-resource view of a texture names the handle of its
+//! record's view in the registry (`super::handles`): its kind word the
+//! image kind with the handle's number, its image fields the handle's
+//! generation, slot and naming changed under one lock. The device methods
+//! name the slots they write, a descriptor copy and a fill of a table in a
+//! heap of its own the slots they changed, and a round the slots of a
+//! placed heap whose record it found new; a word found naming a handle
+//! other than its record's, as a copy of bytes may carry after the handle
+//! it named was retired, is written again. Any other view written lets go
+//! of what the slot named. Where every handle is taken a slot gets the kind
+//! of none.
 //!
 //! A handle assigned at a write first shows the view the slot showed
 //! before, where the two read alike as a rewritten slot keeps what it
@@ -30,7 +33,8 @@
 //! taken out or replaced by filled levels. A slot the game's pool takes
 //! back, once no list in flight may read it (`super::freed`), names
 //! nothing and gets the kind of none; the slots of a heap that goes name
-//! nothing.
+//! nothing. Where no draw readies the textures handles show, they are kept
+//! by events of their own (`textures`).
 //!
 //! A line a second tells the views made, those that first showed the view
 //! their slot showed before, those held for a copy, the handles waiting
@@ -43,7 +47,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE;
 
-use super::handles::{Class, Handle, Named, Null, Registry};
+use super::handles::{Class, Handle, Named, Null, Reading, Registry};
 use super::heap::DescriptorHeap;
 use super::pc::{self, Held, Making};
 use super::record::{self, Kind, VIEW_TAG, kind_word};
@@ -51,11 +55,9 @@ use super::shader_words::{self, ImageFields};
 use super::view::{TitleView, placed_address};
 use super::{heap_image, kin, table};
 use crate::host::Host;
+use crate::list::host::HostList;
 use crate::resource::copies::{self, Ask, PcTexture};
 use crate::resource::tokens;
-
-/// Whether slots name image handles: `RAVANA_IMAGE_HANDLES`, only with 1.
-static IMAGE_HANDLES: Flag = Flag::new("RAVANA_IMAGE_HANDLES", Rule::OnlyIfOne);
 
 /// What a test on a thread names slots with.
 #[cfg(test)]
@@ -75,10 +77,15 @@ thread_local! {
     pub(crate) static TESTED: std::cell::Cell<Tested> = const { std::cell::Cell::new(Tested::Switch) };
 }
 
-/// Whether slots name image handles: `RAVANA_IMAGE_HANDLES=1`, with the
-/// shader words and the heap images on.
+/// Whether slots name image handles with no program reading them:
+/// `RAVANA_IMAGE_HANDLES`, only with 1.
+static IMAGE_HANDLES: Flag = Flag::new("RAVANA_IMAGE_HANDLES", Rule::OnlyIfOne);
+
+/// Whether slots name image handles: with programs reading textures
+/// through their records (`crate::draw::images::on`), or alone with
+/// `RAVANA_IMAGE_HANDLES=1`; with the shader words and the heap images on.
 pub fn on() -> bool {
-    IMAGE_HANDLES.on() && shader_words::on() && heap_image::on()
+    (crate::draw::images::on() || IMAGE_HANDLES.on()) && shader_words::on() && heap_image::on()
 }
 
 /// The process's handles, made once its registry is.
@@ -474,7 +481,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Debug)]
 pub struct Images {
     /// The registry.
-    registry: &'static Registry<Held>,
+    registry: &'static Arc<Registry<Held>>,
     /// Per handle: its generation in the top 16 bits, the place of its
     /// kind's null in the next 8 and what it shows in the low 8.
     shows: Box<[AtomicU32]>,
@@ -486,11 +493,13 @@ pub struct Images {
     held: Mutex<Vec<Hold>>,
     /// Whether any handle may be held, read with no lock.
     any_held: AtomicBool,
+    /// The textures the handles show, kept with no draw readying them.
+    textures: textures::Textures,
 }
 
 impl Images {
     /// The handles of `registry`, each showing nothing.
-    fn new(registry: &'static Registry<Held>) -> Self {
+    fn new(registry: &'static Arc<Registry<Held>>) -> Self {
         Self {
             registry,
             shows: (0..registry.layout().handles)
@@ -500,18 +509,25 @@ impl Images {
             any_waiting: AtomicBool::new(false),
             held: Mutex::new(Vec::new()),
             any_held: AtomicBool::new(false),
+            textures: textures::Textures::default(),
         }
     }
 
     /// The handles of a test's own registry, kept for the process.
     #[cfg(test)]
-    pub(crate) fn of(registry: &'static Registry<Held>) -> &'static Self {
+    pub(crate) fn of(registry: &'static Arc<Registry<Held>>) -> &'static Self {
         Box::leak(Box::new(Self::new(registry)))
     }
 
     /// The registry.
     pub fn registry(&self) -> &'static Registry<Held> {
         self.registry
+    }
+
+    /// Makes `reading`, a list's place in the registry's order, live before
+    /// the list's first read of a handle, unless it is already.
+    pub fn begin(&self, reading: &mut Reading) {
+        self.registry.begin(reading);
     }
 
     /// The place of `handle`'s note of what it shows.
@@ -557,17 +573,23 @@ impl Images {
 
     /// Shows at `handle` the view made at `at`, which keeps `held` alive,
     /// its kind's null `null`, noted as `what`; `held` let go of where the
-    /// handle is not live at its generation.
+    /// handle is not live at its generation. Whether it was shown.
     fn show(
         &self,
         handle: Handle,
         (null, what): (Null, u32),
         at: D3D12_CPU_DESCRIPTOR_HANDLE,
         held: Held,
-    ) {
+    ) -> bool {
         match self.registry.show(handle, null, Some(at), held) {
-            Ok(_) => self.note(handle, what, null),
-            Err(held) => pc::let_go(held),
+            Ok(_) => {
+                self.note(handle, what, null);
+                true
+            }
+            Err(held) => {
+                pc::let_go(held);
+                false
+            }
         }
     }
 
@@ -695,7 +717,15 @@ impl Images {
                     pc::let_go(held);
                     return;
                 }
-                self.show(handle, (image.null, OWN), at, held);
+                let copy = match &held {
+                    Held::Texture(copy) => Some(Arc::clone(copy)),
+                    _ => None,
+                };
+                if self.show(handle, (image.null, OWN), at, held)
+                    && let Some(copy) = copy
+                {
+                    self.textures.shown(handle, view, &copy);
+                }
                 count(Counted::Made);
             }
             Making::Made(None) => self.null(handle, image.null),
@@ -771,9 +801,10 @@ impl Images {
     }
 
     /// Notes that `handle`, whose view of `view` could not be made, waits
-    /// for the texture or token it names: a texture with no copy yet, once;
-    /// one whose copy was made meanwhile is told made late again, so the
-    /// next release makes the handle.
+    /// for the texture or token it names: a texture with no copy yet, once,
+    /// its copy wanted where nothing is readied for handles and the texture
+    /// events do not make it; one whose copy was made meanwhile is told made
+    /// late again, so the next release makes the handle.
     fn wait_for(&self, handle: Handle, view: &TitleView) {
         let Some(texture) = waited_for(view) else {
             return;
@@ -790,7 +821,13 @@ impl Images {
             handles.push(handle);
             self.any_waiting.store(true, Ordering::Release);
         }
-        if !token && copied() {
+        if token {
+            return;
+        }
+        if crate::draw::images::unreadied() && !crate::resource::events::takes(view) {
+            self.textures.want(texture);
+        }
+        if copied() {
             super::waits::made(texture);
         }
     }
@@ -1100,12 +1137,25 @@ pub fn made_late(host: &Host, late: &[usize]) {
     }
 }
 
-/// Forgets the handles waiting for the texture object `texture`, as it
-/// goes.
+/// Forgets the handles waiting for the texture object `texture`, and what
+/// was kept of it for them, as it goes.
 pub fn forget(texture: usize) {
     if let Some(images) = active() {
-        let mut waiting = lock(&images.waiting);
-        waiting.remove(&texture);
+        lock(&images.waiting).remove(&texture);
+        images.textures.forget(texture);
+    }
+}
+
+/// Keeps on `host` the textures the active handles show, for a submission
+/// whose first list reading handles is `list`, where nothing is readied for
+/// them (`crate::draw::images::unreadied`): their copies made and uploads
+/// asked by their own events (`textures`).
+pub fn keep(host: &Host, list: &mut HostList) {
+    if !crate::draw::images::unreadied() {
+        return;
+    }
+    if let Some(images) = active() {
+        images.textures.keep(images, host, list);
     }
 }
 
@@ -1132,6 +1182,21 @@ fn speak(_frames: u64, _long: bool) {
         nulled = counts[Counted::Nulled as usize],
         "image handles named at the game's view writes: views made, those first showing what their slot showed, those held for a copy not on the card, those waiting for a texture now, words written again and handles made null, in the second (RAVANA_IMAGE_HANDLES)"
     );
+}
+
+mod textures;
+
+#[cfg(test)]
+pub(crate) use textures::take_counts as textures_counted;
+
+/// Looks on `host` at `now` at the handles of the active registry showing
+/// placed textures for memory away, as a submission does once a frame,
+/// for the tests.
+#[cfg(test)]
+pub(crate) fn look_away_at(host: &Host, now: std::time::Instant) {
+    if let Some(images) = active() {
+        images.textures.look_away(images, host, now);
+    }
 }
 
 #[cfg(test)]

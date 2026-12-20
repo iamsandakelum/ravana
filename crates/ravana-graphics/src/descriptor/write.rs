@@ -122,7 +122,8 @@ unsafe fn put_ahead(handle: usize, view: TitleView) {
     if super::census::on() {
         super::census::written(words);
     }
-    if super::staged::ahead::left_to_records(shader.map(|words| words[0])) {
+    let kind = shader_words::on().then(|| unsafe { crate::draw::records::kind_at(handle) });
+    if super::staged::ahead::left_to_records(kind) {
         heap::follow(handle);
     } else {
         super::staged::ahead::written(handle);

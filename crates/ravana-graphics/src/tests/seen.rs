@@ -125,6 +125,7 @@ fn plan() -> SlotPlan {
         listed: None,
         listed_key: 0,
         records: Vec::new(),
+        images: Vec::new(),
     }
 }
 

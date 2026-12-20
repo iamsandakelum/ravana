@@ -1085,6 +1085,21 @@ impl Run {
         landing.land(host);
     }
 
+    /// Keeps on `host` the textures the image handles show for its lists,
+    /// on the first of them in the order they run that is live among the
+    /// lists reading handles, before the lead-ins take its uploads
+    /// (`crate::descriptor::image_handles::keep`).
+    fn keep_handles(&mut self, host: &Host) {
+        let reading = self.order.iter().copied().find(|&index| {
+            self.sides
+                .get(index)
+                .is_some_and(|side| side.host.handles.is_live())
+        });
+        if let Some(side) = reading.and_then(|index| self.sides.get_mut(index)) {
+            crate::descriptor::image_handles::keep(host, &mut side.host);
+        }
+    }
+
     /// The lists on `host` copying its lists' fills on the card in front of
     /// them, behind what wrote their bytes where title memory does not see
     /// it, [`super::fills_after::behind::take`].
@@ -1099,8 +1114,9 @@ impl Run {
     /// budget of clamps, the buffer
     /// objects its lists used under open locks, each taken once for all of
     /// them, or once for each list with `RAVANA_OPEN_USES_ONCE=0`, the
-    /// repeats counted either way, and the registry's and the streamed
-    /// levels' sends, as [`send_ahead`] gives them. With
+    /// repeats counted either way, the textures image handles show kept for
+    /// its lists ([`Run::keep_handles`]), and the registry's and the
+    /// streamed levels' sends, as [`send_ahead`] gives them. With
     /// `RAVANA_RACED_CONSTANTS=1`, the bytes of the constants each list
     /// reads through the fed heap are taken once the copies are sent. Also
     /// the rounds that had marked the view heaps' images as its copies'
@@ -1133,6 +1149,7 @@ impl Run {
         });
         let noted = crate::descriptor::heap_image::rounds();
         super::send::collect_rounds(noted);
+        self.keep_handles(host);
         let sent = send_ahead(host);
         if crate::list::raced::on() {
             for side in &mut self.sides {

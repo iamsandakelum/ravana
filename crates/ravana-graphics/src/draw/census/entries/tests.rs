@@ -131,6 +131,7 @@ fn entries_read_through_lists_are_told_by_kind() {
         listed: None,
         listed_key: 0,
         records: Vec::new(),
+        images: Vec::new(),
     };
     let table = Fresh {
         handle: first as u64,

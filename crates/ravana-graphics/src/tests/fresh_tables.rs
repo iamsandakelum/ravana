@@ -145,6 +145,7 @@ fn makes_tables_afresh_on_the_card() {
         listed: None,
         listed_key: 0,
         records: Vec::new(),
+        images: Vec::new(),
     };
     let table = Fresh {
         handle: first_handle as u64,
@@ -234,6 +235,7 @@ fn tables_take_out_only_what_they_read() {
         listed: None,
         listed_key: 0,
         records: Vec::new(),
+        images: Vec::new(),
     };
     let table = Fresh {
         handle: state.handle(4).unwrap() as u64,
@@ -325,6 +327,7 @@ fn tables_leave_what_they_show_with_their_list() {
         listed: None,
         listed_key: 0,
         records: Vec::new(),
+        images: Vec::new(),
     };
     let table = Fresh {
         handle: handle as u64,
@@ -418,6 +421,7 @@ fn bind_three(
         listed: None,
         listed_key: 0,
         records: Vec::new(),
+        images: Vec::new(),
     };
     let table = Fresh {
         handle: state.handle(2).unwrap() as u64,

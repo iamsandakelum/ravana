@@ -751,6 +751,7 @@ fn slot_plan(offsets: &[u32], cbv: bool, views: Vec<View>) -> SlotPlan {
         listed: None,
         listed_key: 0,
         records: Vec::new(),
+        images: Vec::new(),
     }
 }
 

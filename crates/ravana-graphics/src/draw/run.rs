@@ -1852,14 +1852,18 @@ impl Heaps for CardHeaps<'_> {
         }
         constants::table(made);
         self.list.tables.took(table.plan.slot, first, table.count);
+        let given = Given::of(table.plan, heap, (first_title, table.count));
         let read = (0..table.count)
             .filter(|&number| table.reads(number))
             .map(|number| first_title + number);
+        let picked = read
+            .clone()
+            .filter(|&slot| !given.has_image(slot - first_title));
         let batch = self.list.backlog_batch(heap);
-        heap_pass::table_slots(heap, read.clone(), (true, false), batch);
+        heap_pass::table_slots(heap, picked.clone(), (true, false), batch);
         laps.lap(FreshPart::Noted as usize);
         if made || moved {
-            for slot in read.clone() {
+            for slot in picked {
                 let batch = self.list.backlog_batch(heap);
                 heap_pass::mirror_tabled(self.host, (pc, heap), slot, batch);
             }
@@ -1868,7 +1872,6 @@ impl Heaps for CardHeaps<'_> {
         let before = self.list.ready_stamp(None);
         let by_kind = super::tables::ready_by_kind();
         let mut owing = Owing::begin(before, ready, (table.stores, by_kind));
-        let given = Given::of(table.plan, heap, (first_title, table.count));
         let mut by_record = given.walk();
         for slot in read {
             let Some(handle) = heap.handle(slot) else {
@@ -1954,7 +1957,7 @@ impl Heaps for CardHeaps<'_> {
             super::census::entries::table((pc, heap), &listed, (self.list.number(), made));
         }
         laps.lap(FreshPart::Found as usize);
-        let (in_place, elsewhere) = listed_places(pc, read.clone(), (first_title, &words));
+        let (in_place, elsewhere) = listed_places(pc, read.clone(), (first_title, &words), &given);
         let mut batch = self.list.backlog_batch(heap);
         if here {
             let made_slots = read.clone().unread().map(|number| first_title + number);
@@ -2021,17 +2024,18 @@ impl Heaps for CardHeaps<'_> {
     }
 
     fn by_record(&self, handle: u64, dword: u32) -> bool {
-        let views = self.title[0];
-        if views == 0 {
-            return false;
-        }
-        let heap = unsafe { title_heap(views) };
-        let Ok(address) = usize::try_from(handle.saturating_add(u64::from(dword) * 4)) else {
-            return false;
-        };
-        heap.slot(address).is_some()
-            && records::imaged(heap)
-            && unsafe { records::by_address(address) }
+        self.imaged_word(handle, dword) == Some(ravana_programs::emit::binding::BY_ADDRESS)
+    }
+
+    fn by_image(&self, handle: u64, dword: u32) -> bool {
+        super::images::unreadied()
+            && self
+                .imaged_word(handle, dword)
+                .is_some_and(|word| super::images::names_handle(word, super::images::handles()))
+    }
+
+    fn read_handles(&mut self) {
+        super::images::begin(self.list);
     }
 
     fn zeros(&mut self) -> Option<u64> {
@@ -2085,6 +2089,21 @@ impl Heaps for CardHeaps<'_> {
 }
 
 impl CardHeaps<'_> {
+    /// The kind word of the descriptor at dword `dword` of the table from
+    /// title handle `handle`, where the view heap bound holds it and its
+    /// image is on the card, as a stage reading records binds it; none
+    /// otherwise.
+    fn imaged_word(&self, handle: u64, dword: u32) -> Option<u32> {
+        let views = self.title[0];
+        if views == 0 {
+            return None;
+        }
+        let heap = unsafe { title_heap(views) };
+        let address = usize::try_from(handle.saturating_add(u64::from(dword) * 4)).ok()?;
+        heap.slot(address)?;
+        records::imaged(heap).then(|| unsafe { records::kind_at(address) })
+    }
+
     /// The key the list holds the list of `table` under at its place, its
     /// first descriptor at title handle `start`, `inside` of them in the
     /// heap: the hash of the records of the entries its list makes words
@@ -2124,16 +2143,19 @@ impl CardHeaps<'_> {
 /// `first_title` whose list gives `words`, sorted in one pass: those the
 /// list names in place, and those it names elsewhere, a staged view for a
 /// slot the PC heap `pc` mirrors, `RAVANA_STAGED_MIRRORED`; each ascending.
+/// The texture entries `given` reads through records with no view are in
+/// neither: their slots stay with the texture pass.
 fn listed_places(
     pc: &PcHeap,
     read: Reads<'_>,
     (first_title, words): (u32, &[u32]),
+    given: &Given,
 ) -> (Inline<u32, 32>, Inline<u32, 32>) {
     let mirrored = pc.sizing().mirrored;
     let mirroring = staged::mirrored();
     let mut in_place = Inline::default();
     let mut elsewhere = Inline::default();
-    for number in read {
+    for number in read.filter(|&number| !given.has_image(number)) {
         let slot = first_title + number;
         let place = usize::try_from(number).unwrap_or(usize::MAX);
         if mirroring && slot < mirrored && words.get(place) != Some(&slot) {

@@ -1,6 +1,7 @@
 //! Buffers read through their records: the words the translator and the
 //! draws share agree; the entries a bind reads by address are walked in
-//! order and keyed apart; the fed heap's words.
+//! order and keyed apart; buffers and textures read through records are
+//! met in one order; the fed heap's words.
 
 use ravana_programs::emit::binding::{
     self, BY_ADDRESS, BY_HANDLE, DESCRIPTOR_BYTE, DIRECTORY_PAGES, FED_START_SHIFT, IMAGE_SLOT,
@@ -8,9 +9,10 @@ use ravana_programs::emit::binding::{
     VIEW_DESCRIPTOR_BYTES,
 };
 
-use super::{Given, fed_words};
+use super::{Given, fed_words, read_through};
 use crate::descriptor::heap_image::{IMAGE_REGISTER, SLOT};
 use crate::descriptor::record::{KIND_DWORD, Kind, MAGIC, kind_word};
+use crate::draw::plan::TablePlan;
 use crate::memory::address::{self, ENTRIES, FED_VALUE, PAGE, PART, SPLIT_BYTES, SUB_PAGE};
 
 /// What the translator reads and what Ravana writes agree: the kind words'
@@ -73,6 +75,51 @@ fn walks_and_keys_the_entries_given() {
     }
     assert_ne!(given.key(), 0);
     assert_ne!(given.key(), other.key());
+}
+
+/// The descriptors a plan reads through records come by number, buffers'
+/// and textures' merged, a descriptor read both ways as a buffer's first;
+/// the texture entries given are asked of by number.
+#[test]
+fn meets_buffers_and_textures_in_one_order() {
+    let bindings: Vec<ravana_programs::native::Binding> = (0..8)
+        .map(|number| ravana_programs::native::Binding {
+            kind: ravana_programs::native::ResourceKind::Srv,
+            root: ravana_programs::native::RootKind::Table,
+            table_offset: 8 * number,
+            lower_bound: 0,
+            stride: 32,
+            descriptor_dwords: 8,
+            user_data: 0,
+            slot: 1,
+        })
+        .collect();
+    let plan = TablePlan::of(&bindings, &[])
+        .records(&[(1, 4), (1, 0), (1, 6)])
+        .images(&[(1, 5), (1, 1), (1, 6), (2, 3)])
+        .slots
+        .swap_remove(0);
+    let met: Vec<(u32, bool)> = read_through(&plan).collect();
+    assert_eq!(
+        met,
+        [
+            (0, false),
+            (1, true),
+            (4, false),
+            (5, true),
+            (6, false),
+            (6, true)
+        ]
+    );
+    let mut given = Given::default();
+    for number in [1, 4, 5] {
+        given.0.push(number);
+    }
+    for number in [1, 5] {
+        given.1.push(number);
+    }
+    assert!(given.has_image(5) && !given.has_image(4));
+    assert_eq!(given.images(), [1, 5]);
 }
 
 /// The fed heap's words: its start in 256 bytes and its bytes, at most 512

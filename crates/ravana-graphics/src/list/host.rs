@@ -492,6 +492,10 @@ pub struct HostList {
     /// first bind of the map, ended once the card has run it or it is
     /// reset.
     pub address: memory::address::Live,
+    /// Its place in the order of lists that read image handles, from its
+    /// first bind of a program reading textures through their records,
+    /// ended once the card has run it or it is reset.
+    pub handles: crate::descriptor::handles::Reading,
     /// The tables it read through lists and the words of its calls' lists,
     /// until it is reset.
     pub listed: crate::draw::lists::Listed,
@@ -938,6 +942,7 @@ impl HostList {
             tables: crate::draw::tables::FreshTables::default(),
             live: crate::descriptor::staged::Live::default(),
             address: memory::address::Live::default(),
+            handles: crate::descriptor::handles::Reading::default(),
             listed: crate::draw::lists::Listed::default(),
             seen: crate::draw::seen::Seen::default(),
             found: crate::list::found::Found::default(),
@@ -2766,8 +2771,8 @@ impl HostList {
     /// them back with the slots of other lists in one step a heap, and ends
     /// its places in the orders of lists, as the card has run it: the
     /// staged views that ended while it was live and waited for it alone go
-    /// back, and the address map's values retired while it was live wait
-    /// for it no more.
+    /// back, and the address map's values and the image handles retired
+    /// while it was live wait for it no more.
     pub fn hand_back_slots(&mut self, returns: &mut SlotReturns) {
         self.end_places();
         for taken in self.slots.drain(..) {
@@ -2775,11 +2780,12 @@ impl HostList {
         }
     }
 
-    /// Ends its places in the orders of lists: the staged regions' and the
-    /// address map's.
+    /// Ends its places in the orders of lists: the staged regions', the
+    /// address map's and the image handles'.
     fn end_places(&mut self) {
         self.live.end();
         self.address.end();
+        self.handles.end();
     }
 
     /// Lets go, once the card has run it, of its scratch slots alone, spec

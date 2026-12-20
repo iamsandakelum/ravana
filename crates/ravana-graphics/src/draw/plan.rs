@@ -64,6 +64,12 @@ pub struct SlotPlan {
     /// address the null slot in its list and readies nothing for it
     /// (`super::records`).
     pub records: Vec<u32>,
+    /// The descriptors, by number, sorted, whose textures its program reads
+    /// through their records, as the translation names them
+    /// ([`TablePlan::images`]): a bind gives each whose record names a view
+    /// the null slot in its list and readies nothing for it
+    /// (`super::images`).
+    pub images: Vec<u32>,
 }
 
 impl SlotPlan {
@@ -111,6 +117,12 @@ impl SlotPlan {
         self.records.binary_search(&number).is_ok()
     }
 
+    /// Whether its program reads the texture of descriptor `number` through
+    /// its record ([`SlotPlan::images`]).
+    pub fn reads_image(&self, number: u32) -> bool {
+        self.images.binary_search(&number).is_ok()
+    }
+
     /// The key `listed_key` holds, worked out from `listed`.
     fn key_of_listed(&self) -> u64 {
         self.listed.as_ref().map_or(0, |listed| {
@@ -125,6 +137,19 @@ impl SlotPlan {
 /// starts from, so a plan listing none keys its lists apart from one
 /// whose lists hold every word.
 const LISTED_SEED: u64 = 0x2545_F491_4F6C_DD1D;
+
+/// The numbers `read` names, by root slot and number, of the table at root
+/// slot `slot`, sorted, each once.
+fn numbers_of(read: &[(u8, u32)], slot: u8) -> Vec<u32> {
+    let mut numbers: Vec<u32> = read
+        .iter()
+        .filter(|&&(root, _)| root == slot)
+        .map(|&(_, number)| number)
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
 
 /// What a program reads of its descriptor tables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -190,15 +215,25 @@ impl TablePlan {
     #[must_use]
     pub fn records(mut self, read: &[(u8, u32)]) -> Self {
         for slot in &mut self.slots {
-            slot.records = read
-                .iter()
-                .filter(|&&(root, _)| root == slot.slot)
-                .map(|&(_, number)| number)
-                .collect();
-            slot.records.sort_unstable();
-            slot.records.dedup();
+            slot.records = numbers_of(read, slot.slot);
         }
         self
+    }
+
+    /// The plan with each slot's descriptors whose textures its program
+    /// reads through their records, `read` by root slot and number, as the
+    /// translation names them.
+    #[must_use]
+    pub fn images(mut self, read: &[(u8, u32)]) -> Self {
+        for slot in &mut self.slots {
+            slot.images = numbers_of(read, slot.slot);
+        }
+        self
+    }
+
+    /// Whether any slot's program reads textures through their records.
+    pub fn reads_images(&self) -> bool {
+        self.slots.iter().any(|slot| !slot.images.is_empty())
     }
 
     /// The plan of a program reading `resources` and picking `views`.
@@ -230,6 +265,7 @@ impl TablePlan {
                         listed: None,
                         listed_key: 0,
                         records: Vec::new(),
+                        images: Vec::new(),
                     });
                     plan.slots.len() - 1
                 });

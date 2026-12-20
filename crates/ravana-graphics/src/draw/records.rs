@@ -14,6 +14,10 @@
 //! The map's places are kept current at each submission instead
 //! (`crate::memory::address::keep`). In a heap whose image is not on the
 //! card yet no entry reads by address, and each takes its word as before.
+//! Textures read through their records are given alike where their kind
+//! words name image handles and nothing is readied for them
+//! (`super::images::unreadied`), noted apart, as their slots stay with the
+//! texture pass.
 //!
 //! A stage reading records binds the image at t246 of space 1, or 64 KiB of
 //! zeros where there is none, the directory, the fault list and the copies
@@ -64,6 +68,16 @@ pub fn on() -> bool {
     }
 }
 
+/// The kind word of the view slot at `handle`.
+///
+/// # Safety
+///
+/// `handle` is a view slot: 32 readable bytes.
+pub unsafe fn kind_at(handle: usize) -> u32 {
+    let at = std::ptr::with_exposed_provenance::<u32>(handle + KIND_DWORD * 4);
+    unsafe { at.read_unaligned() }
+}
+
 /// Whether the view slot at `handle` holds a buffer's record whose kind
 /// word says it reads by address.
 ///
@@ -71,57 +85,142 @@ pub fn on() -> bool {
 ///
 /// `handle` is a view slot: 32 readable bytes.
 pub unsafe fn by_address(handle: usize) -> bool {
-    let at = std::ptr::with_exposed_provenance::<u32>(handle + KIND_DWORD * 4);
-    unsafe { at.read_unaligned() == BY_ADDRESS }
+    unsafe { kind_at(handle) == BY_ADDRESS }
 }
 
 /// Whether `heap`'s image is on the card, as a stage reading records binds
-/// it, with the stage on.
+/// it, with buffers or textures read through records.
 pub fn imaged(heap: &DescriptorHeap) -> bool {
-    on() && heap_image::placement(heap).is_some()
+    (on() || super::images::on()) && heap_image::placement(heap).is_some()
 }
 
 /// The seed of the key of the entries a list gives by address.
 const GIVEN_SEED: u64 = 0x6A09_E667_F3BC_C909;
 
-/// The entries of a table a bind reads by address, by number, ascending:
-/// those its program reads through records whose slots' kind words say by
-/// address, in a view heap whose image is on the card.
+/// The entries of a table a bind reads through their records with no view,
+/// by number, ascending: those its program reads buffers of through records
+/// whose slots' kind words say by address, and, where nothing is readied for
+/// them, those it reads textures of through records whose kind words name
+/// image handles, in a view heap whose image is on the card; beside them,
+/// the texture entries among them.
 #[derive(Debug, Clone, Default)]
-pub struct Given(Inline<u32, 16>);
+pub struct Given(Inline<u32, 16>, Inline<u32, 16>);
+
+/// A descriptor a program reads through its record: its number and
+/// whether it is a texture's.
+type Read = (u32, bool);
+
+/// A descriptor whose reads [`Given::of`] has met so far: its number,
+/// whether they all need no view, and whether one is a texture's.
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    /// Its number.
+    number: u32,
+    /// Whether every read of it met needs no view.
+    viewless: bool,
+    /// Whether one is a texture's.
+    image: bool,
+}
+
+/// The descriptors `plan` reads through records, buffers' and textures'
+/// merged by number, ascending; one read both ways comes as a buffer's and
+/// then a texture's.
+fn read_through(plan: &SlotPlan) -> impl Iterator<Item = Read> + '_ {
+    let mut buffers = plan.records.iter().copied().peekable();
+    let mut images = plan.images.iter().copied().peekable();
+    std::iter::from_fn(
+        move || match (buffers.peek().copied(), images.peek().copied()) {
+            (Some(buffer), Some(image)) if image < buffer => {
+                images.next().map(|number| (number, true))
+            }
+            (Some(_), _) => buffers.next().map(|number| (number, false)),
+            (None, Some(_)) => images.next().map(|number| (number, true)),
+            (None, None) => None,
+        },
+    )
+}
 
 impl Given {
     /// The entries of the table of `plan` from title slot `first_title` of
-    /// `heap` read by address, among the first `inside`, counted for the
-    /// line with those its program reads through records that are not.
+    /// `heap` read through their records with no view, among the first
+    /// `inside`, counted for the lines with those its program reads through
+    /// records that read through views. A descriptor read both as a buffer
+    /// and as a texture is given only where both reads need no view.
     pub fn of(plan: &SlotPlan, heap: &DescriptorHeap, (first_title, inside): (u32, u32)) -> Self {
         let mut given = Self::default();
-        if plan.records.is_empty() || !imaged(heap) {
+        let images = !plan.images.is_empty() && super::images::unreadied();
+        if (plan.records.is_empty() && !images) || !imaged(heap) {
             return given;
         }
-        let mut through = 0;
-        for &number in &plan.records {
+        let mut tally = super::images::Tally::of(if images { super::images::handles() } else { 0 });
+        let (mut buffers, mut through) = (0, 0);
+        let mut pending: Option<Pending> = None;
+        for (number, image) in read_through(plan).filter(|&(_, image)| images || !image) {
             if number >= inside {
                 break;
             }
             let Some(handle) = heap.handle(first_title.saturating_add(number)) else {
                 break;
             };
-            if unsafe { by_address(handle) } {
-                given.0.push(number);
+            let word = unsafe { kind_at(handle) };
+            let viewless = if image {
+                tally.read(word)
             } else {
-                through += 1;
-            }
+                let viewless = word == BY_ADDRESS;
+                if viewless {
+                    buffers += 1;
+                } else {
+                    through += 1;
+                }
+                viewless
+            };
+            pending = match pending {
+                Some(held) if held.number == number => Some(Pending {
+                    viewless: held.viewless && viewless,
+                    image: held.image || image,
+                    ..held
+                }),
+                held => {
+                    given.settle(held);
+                    Some(Pending {
+                        number,
+                        viewless,
+                        image,
+                    })
+                }
+            };
         }
-        let read = u64::try_from(given.numbers().len()).unwrap_or(0);
-        count(Counted::Given, read);
+        given.settle(pending);
+        count(Counted::Given, buffers);
         count(Counted::Through, through);
+        tally.told();
         given
+    }
+
+    /// Adds the descriptor `pending` holds where all its reads need no view.
+    fn settle(&mut self, pending: Option<Pending>) {
+        let Some(held) = pending.filter(|held| held.viewless) else {
+            return;
+        };
+        self.0.push(held.number);
+        if held.image {
+            self.1.push(held.number);
+        }
     }
 
     /// The entries, ascending.
     pub fn numbers(&self) -> &[u32] {
         self.0.as_slice()
+    }
+
+    /// The texture entries among them, ascending.
+    pub fn images(&self) -> &[u32] {
+        self.1.as_slice()
+    }
+
+    /// Whether texture entry `number` is among them.
+    pub fn has_image(&self, number: u32) -> bool {
+        self.images().binary_search(&number).is_ok()
     }
 
     /// A key of the entries, which the list of the table folds into its
@@ -180,9 +279,10 @@ pub struct Image {
 
 impl Image {
     /// What a stage reading records binds of `heap` and the fed heap; none
-    /// of it with the stage off, so every record reads through its view.
+    /// of it with neither buffers nor textures read through records, so
+    /// every record reads through its view.
     pub fn of(heap: &DescriptorHeap) -> Self {
-        if !on() {
+        if !on() && !super::images::on() {
             return Self::default();
         }
         let (gpu, slots) = heap_image::placement(heap).map_or((None, 0), |(gpu, bytes)| {
