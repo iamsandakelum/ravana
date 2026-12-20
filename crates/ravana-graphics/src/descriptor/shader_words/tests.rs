@@ -46,7 +46,7 @@ struct Fake {
 }
 
 impl Memory for Fake {
-    fn fed(&self, at: u64, bytes: u64) -> bool {
+    fn exact(&self, at: u64, bytes: u64) -> bool {
         self.fed
             .is_some_and(|(start, end)| at >= start && at.saturating_add(bytes.max(1)) <= end)
     }

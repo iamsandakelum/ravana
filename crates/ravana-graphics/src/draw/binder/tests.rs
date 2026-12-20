@@ -4,7 +4,9 @@
 //! unordered-access views as tables of one view or, direct, as root
 //! views; tables made afresh or from the mirrored slots; Ravana's own
 //! slots bound with title memory by address and the stride table; tables
-//! read through lists, their lists bound together; a table, list, root view
+//! read through lists, their lists bound together; a stage reading buffers
+//! through their records bound with the address map unreadied and the view
+//! heap's image; a table, list, root view
 //! or own slot that cannot be had drops the call, counted by program when it
 //! was for want of scratch slots.
 
@@ -28,6 +30,7 @@ use super::{
 use crate::descriptor::scratch::dropped_for;
 use crate::draw::buffers::{Copies, Held};
 use crate::draw::plan::{Entry, SlotPlan, TablePlan};
+use crate::draw::records::Image;
 use crate::draw::words::{BoundHeap, HostWords};
 use crate::list::state::{DrawState, Root};
 use crate::memory::address::{Ready, ReadyInputs, Use};
@@ -111,6 +114,15 @@ struct Slots {
     /// The table entries it made each table of constant views of, by table
     /// and number.
     tabled: Vec<Vec<(Option<u64>, u32)>>,
+    /// What title memory by address gives a stage reading records.
+    records: Option<Ready>,
+    /// How many times a stage reading records bound it.
+    recorded: u32,
+    /// The image of the view heap and the fed heap it gives.
+    image: Image,
+    /// The table entries whose records read by address: table handle and
+    /// dword.
+    by_record: Vec<(u64, u32)>,
 }
 
 /// What title memory by address was asked with.
@@ -222,6 +234,19 @@ impl Heaps for Slots {
 
     fn pool(&mut self) -> Option<u64> {
         Some(POOL)
+    }
+
+    fn record_memory(&mut self) -> Option<Ready> {
+        self.recorded += 1;
+        self.records
+    }
+
+    fn image(&mut self) -> Image {
+        self.image
+    }
+
+    fn by_record(&self, handle: u64, dword: u32) -> bool {
+        self.by_record.contains(&(handle, dword))
     }
 
     fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready> {
@@ -726,6 +751,8 @@ fn slot_plan(offsets: &[u32], cbv: bool, views: Vec<View>) -> SlotPlan {
         given_key: 0,
         listed: None,
         listed_key: 0,
+        records: Vec::new(),
+        images: Vec::new(),
     }
 }
 
@@ -1163,6 +1190,119 @@ fn binds_own_slots() {
     let strides_only = self::stage(Vec::new(), vec![view(252, 3, false)], Vec::new());
     heaps.strides = None;
     assert_eq!(bound(&strides_only, &inputs, &mut heaps), None);
+}
+
+/// A stage of eight user dwords reading `words`, three shader views of the
+/// table at root slot 1, the first and the last through their records, the
+/// image and the directory as root views 5 and 6 and the fault list as 7.
+fn reading_records(words: Vec<UserWord>) -> StageBinding {
+    let resources = vec![
+        entry(1, 0, ResourceKind::Srv),
+        entry(1, 8, ResourceKind::Srv),
+        entry(1, 16, ResourceKind::Srv),
+    ];
+    let own = (
+        Vec::new(),
+        vec![view(246, 5, false), view(254, 6, false)],
+        vec![view(253, 7, false)],
+    );
+    let mut stage = program_stage(words, resources, own, Vec::new());
+    stage.roots.user = Some((0, 8));
+    stage.plan = std::mem::take(&mut stage.plan).records(&[(1, 0), (1, 2)]);
+    stage
+}
+
+/// A stage reading buffers through their records binds the address map
+/// with nothing readied, the image of the view heap at t246 and its words:
+/// the table's byte in the view heap, the copies' base, the fed heap's
+/// start and bytes, and the image's slots; a table no bound view heap holds
+/// reads its records from the image's end. A table read where it lies
+/// readies its entries but those its program reads through records whose
+/// records read by address. A program guessing addresses too is readied as
+/// before first; a heap with no image binds zeros there, its slots 0; a
+/// map that cannot be had drops the call.
+#[test]
+fn binds_what_records_read() {
+    let words = vec![
+        word(0, 1, WordKind::Host(HostWord::TableRecords), 0),
+        word(1, 0, WordKind::Host(HostWord::CopiesBase), 0),
+        word(2, 0, WordKind::Host(HostWord::FedStart), 0),
+        word(3, 0, WordKind::Host(HostWord::FedLength), 0),
+        word(4, 0, WordKind::Host(HostWord::ImageSlots), 0),
+        word(5, 2, WordKind::Host(HostWord::TableRecords), 0),
+    ];
+    let stage = reading_records(words.clone());
+    let table = HEAP + 3 * 32;
+    let mut roots = roots();
+    roots[1] = Root::Table(table);
+    roots[2] = Root::Table(0x9000_0000);
+    let inputs = inputs(&roots);
+    let map = Ready {
+        directory: 0xD1D1_0000,
+        faults: 0xFA00_0000,
+        slot_base: 77,
+    };
+    let mut heaps = Slots {
+        records: Some(map),
+        image: Image {
+            gpu: Some(0x1A1A_0000),
+            slots: 1000,
+            fed_start: 0x00E0_0000,
+            fed_length: 4096,
+        },
+        mirrored: Some(1000),
+        by_record: vec![(table, 0)],
+        ..Slots::default()
+    };
+    let words_bound = |image_slots: u32| Bind::Constants {
+        parameter: 0,
+        words: vec![
+            96,
+            77,
+            0x00E0_0000,
+            4096,
+            image_slots,
+            image_slots * 32,
+            0,
+            0,
+        ],
+    };
+    assert_eq!(
+        held_bound(&stage, &inputs, &mut heaps).unwrap(),
+        [
+            (false, words_bound(1000)),
+            root_view(5, ViewKind::Srv, 0x1A1A_0000),
+            root_view(6, ViewKind::Srv, 0xD1D1_0000),
+            root_view(7, ViewKind::Uav, 0xFA00_0000),
+        ]
+    );
+    assert_eq!((heaps.asked.len(), heaps.recorded), (0, 1));
+    assert_eq!(heaps.readied, [(table, 8), (table, 16)]);
+    let mut guessing_words = words;
+    guessing_words.push(word(6, 1, WordKind::Host(HostWord::ViewAddressLow), 8));
+    let guessing = reading_records(guessing_words);
+    heaps.memory = Some(map);
+    assert!(held_bound(&guessing, &inputs, &mut heaps).is_some());
+    assert_eq!((heaps.asked.len(), heaps.recorded), (1, 2));
+    heaps.image.gpu = None;
+    heaps.image.slots = 0;
+    let unimaged = held_bound(&stage, &inputs, &mut heaps).unwrap();
+    assert_eq!(unimaged[0], (false, words_bound(0)));
+    assert_eq!(unimaged[1], root_view(5, ViewKind::Srv, ZEROS));
+    heaps.records = None;
+    assert_eq!(held_bound(&stage, &inputs, &mut heaps), None);
+}
+
+/// What binding `stage` from `inputs` asking `heaps` records, the view heap
+/// bound being [`BOUND`]; none when the call is dropped.
+fn held_bound(
+    stage: &StageBinding,
+    inputs: &Inputs<'_>,
+    heaps: &mut Slots,
+) -> Option<Vec<(bool, Bind)>> {
+    let mut kept = Kept::default();
+    let heaps_bound = [Some(BOUND), None];
+    bind_stage(stage, inputs, heaps_bound, (heaps, &Zero), &mut kept).then_some(kept.0)
 }
 
 /// Spec 06 3.7 steps 4 and 5: vertex buffers in the slots read, up to the

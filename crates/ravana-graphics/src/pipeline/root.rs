@@ -4,7 +4,8 @@
 //! to space 1 at their slots: CBVs as root CBVs, SRVs and UAVs as tables of
 //! one view, as a root descriptor has no size and a fetch past a buffer's
 //! copy must read zeros, but for Ravana's own slots (the strides tables,
-//! the memory directory and the faults), which stay root views, as all do
+//! the memory directory and the faults, the tables' lists and the image of
+//! the view heap records are read from), which stay root views, as all do
 //! with `RAVANA_ROOT_SRV_DIRECT` set. A pixel program's ordered views come
 //! as one table of the view heap from `u0` of each of their spaces. The
 //! constant buffers a program reads from its tables' entries as root
@@ -23,8 +24,8 @@ use std::ffi::c_void;
 
 use ravana_core::switches::Text;
 use ravana_programs::emit::binding::{
-    DIRECTORY_SLOT, FAULTS_SLOT, LISTS_SLOT, OrderedTable, ROOT_SPACE, STRIDES_SLOT, TABLE_CBVS,
-    TABLE_STRIDES_SLOT, USER_SPACE,
+    DIRECTORY_SLOT, FAULTS_SLOT, IMAGE_SLOT, LISTS_SLOT, OrderedTable, ROOT_SPACE, STRIDES_SLOT,
+    TABLE_CBVS, TABLE_STRIDES_SLOT, USER_SPACE,
 };
 use ravana_programs::emit::program::Finished;
 use ravana_programs::emit::samplers::StaticSampler;
@@ -53,8 +54,16 @@ use windows::Win32::Graphics::Direct3D12::{
 /// tables, at any value.
 static DIRECT: Text = Text::new("RAVANA_ROOT_SRV_DIRECT");
 
-/// Ravana's own root SRV slots, which stay root views.
-const OWN_SRVS: [u32; 4] = [STRIDES_SLOT, TABLE_STRIDES_SLOT, DIRECTORY_SLOT, LISTS_SLOT];
+/// Ravana's own root SRV slots, which stay root views: the strides tables,
+/// the memory directory, the tables' lists and the image of the view heap
+/// records are read from.
+const OWN_SRVS: [u32; 5] = [
+    STRIDES_SLOT,
+    TABLE_STRIDES_SLOT,
+    DIRECTORY_SLOT,
+    LISTS_SLOT,
+    IMAGE_SLOT,
+];
 
 /// The dwords a root signature holds at the most.
 const MOST_DWORDS: u32 = 64;

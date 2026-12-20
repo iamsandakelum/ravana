@@ -36,7 +36,7 @@ use ravana_programs::emit::console_signature::ConsoleSignatures;
 use ravana_programs::emit::ladder::Rung;
 use ravana_programs::emit::named::{WaterSwitches, patch_water};
 use ravana_programs::emit::switches::{
-    buffer_records, image_records, ladder_switches, lower_switches,
+    address_run, buffer_records, image_records, ladder_switches, lower_switches,
 };
 use ravana_programs::emit::translate::{HostProgram, Options, TranslateError, translate_ranked};
 use ravana_programs::lower::options::float_forms::{FRACT, LEGACY, MAX_MIN, MED3, ZERO_SIGN};
@@ -86,10 +86,6 @@ pub(crate) fn tell_layer() {
 /// The null slot of a view heap on a card that caps its heaps at a million
 /// views, as NVIDIA's do.
 const CAPPED_NULL: u32 = 999_999;
-
-/// The views of a game run's copies run, as the address map makes it
-/// unless told otherwise.
-const ADDRESS_RUN: u32 = 16_384;
 
 /// Whether translations are told the view heap a capped card's game run
 /// has, its null slot and the title slots it keeps, as `--capped` asks,
@@ -451,10 +447,12 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 /// game run reads them, their constant buffers as root constant views
 /// unless `RAVANA_LISTS_BY_ADDRESS` is `0`, buffers read through their
 /// records with the fed heap first and split pages where
-/// `RAVANA_BUFFER_RECORDS` is `1`, textures through their records where
-/// `RAVANA_IMAGE_RECORDS` is `1`, the region of handles laid out in the
-/// capped heap or the whole one as a game run lays it out, and the
-/// lowering's and the ladder's switches as the environment sets them,
+/// `RAVANA_BUFFER_RECORDS` is `1` and what they stand on is on, the split
+/// values those of the run `RAVANA_ADDRESS_RUN` sizes, textures through
+/// their records where `RAVANA_IMAGE_RECORDS` is `1`, the region of handles
+/// laid out in the capped heap or the whole one as a game run lays it out,
+/// and the lowering's and the ladder's switches as the environment sets
+/// them,
 /// so a corpus can be taken in another order, with other forms or with a
 /// lowering switch on.
 pub(crate) fn card_options() -> Options {
@@ -498,7 +496,11 @@ pub(crate) fn card_options() -> Options {
                 && read("RAVANA_LISTS_BY_ADDRESS").as_deref() != Some("0"),
             events,
             buffer_records: records,
-            split_first: if records { split_first(ADDRESS_RUN) } else { 0 },
+            split_first: if records {
+                split_first(address_run(read))
+            } else {
+                0
+            },
             fed_path: records,
             image_records: region.is_some(),
             handle_base: region.map_or(0, |region| region.base),

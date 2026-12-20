@@ -40,9 +40,9 @@ use crate::resource::tokens;
 
 /// A test's registry of handles, its views copied into a view heap's
 /// region, slots on this thread named with it until it goes.
-struct Named {
+pub(super) struct Named {
     /// The registry.
-    registry: &'static Arc<Registry<Held>>,
+    pub(super) registry: &'static Arc<Registry<Held>>,
     /// The processor handle of the region it sends views to.
     region: usize,
 }
@@ -51,7 +51,7 @@ impl Named {
     /// A registry of `handles` on `host`'s card at the region of `card`,
     /// slots on this thread named with it; none where the heap keeps no
     /// region or the card refuses the registry's heap.
-    fn on(host: &Host, card: &PcHeap, handles: u32) -> Option<Self> {
+    pub(super) fn on(host: &Host, card: &PcHeap, handles: u32) -> Option<Self> {
         let layout = card.handles()?;
         let ours = Layout {
             base: layout.base,
@@ -76,12 +76,12 @@ impl Drop for Named {
 }
 
 /// The eight words of the view slot at `at`.
-fn words(at: usize) -> [u32; 8] {
+pub(super) fn words(at: usize) -> [u32; 8] {
     unsafe { std::ptr::with_exposed_provenance::<[u32; 8]>(at).read_unaligned() }
 }
 
 /// The handle a slot's `words` name.
-fn named_in(words: &[u32; 8]) -> Option<Handle> {
+pub(super) fn named_in(words: &[u32; 8]) -> Option<Handle> {
     let (Kind::Image, number) = record::kind_of(words[record::KIND_DWORD])? else {
         return None;
     };
@@ -113,12 +113,12 @@ fn slot_view(host: &Host, card: &PcHeap, slot: u32) -> Vec<u8> {
 }
 
 /// The bytes of the view handle `handle` shows in `card`'s region.
-fn handle_view(host: &Host, card: &PcHeap, handle: Handle) -> Vec<u8> {
+pub(super) fn handle_view(host: &Host, card: &PcHeap, handle: Handle) -> Vec<u8> {
     slot_view(host, card, card.handles().unwrap().base + handle.number)
 }
 
 /// The bytes of the null of kind `null` on `host`'s card.
-fn null_view(host: &Host, null: Null) -> Vec<u8> {
+pub(super) fn null_view(host: &Host, null: Null) -> Vec<u8> {
     let description = D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
         NumDescriptors: 1,
@@ -135,14 +135,14 @@ fn null_view(host: &Host, null: Null) -> Vec<u8> {
 
 /// Whether `handle`'s view keeps `texture` alive, the only handle of
 /// `registry` whose view does.
-fn shows(registry: &Registry<Held>, handle: Handle, texture: &Arc<PcTexture>) -> bool {
+pub(super) fn shows(registry: &Registry<Held>, handle: Handle, texture: &Arc<PcTexture>) -> bool {
     registry.shown_where(|held| matches!(held, Held::Texture(shown) if Arc::ptr_eq(shown, texture)))
         == [handle]
 }
 
 /// A title texture holding the test pattern `seed` makes, with its copy
 /// made: its memory and its object.
-fn copied_texture(seed: u8) -> (Vec<u8>, *mut c_void) {
+pub(super) fn copied_texture(seed: u8) -> (Vec<u8>, *mut c_void) {
     let (memory, texture) = title_texture(&pattern(seed));
     assert!(unsafe { copy_of(texture.expose_provenance(), Ask::Make) }.is_some());
     (memory, texture)
@@ -150,13 +150,13 @@ fn copied_texture(seed: u8) -> (Vec<u8>, *mut c_void) {
 
 /// Writes the undescribed shader view of the texture object `texture` at
 /// the slot `at`, as the game's device method does.
-fn write_texture(texture: *mut c_void, at: usize) {
+pub(super) fn write_texture(texture: *mut c_void, at: usize) {
     unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), at) };
 }
 
 /// Writes a constant view of 256 bytes at the slot `at`, a view that takes
 /// no handle.
-fn write_constant(at: usize) {
+pub(super) fn write_constant(at: usize) {
     let description = [0xE000_0000_u32, 0, 256, 0];
     unsafe { constant(std::ptr::null_mut(), &raw const description, at) };
 }
@@ -593,7 +593,8 @@ fn texture_view_writes_bench() {
         base: 900_000,
         handles: 4_096,
     };
-    let registry: &'static Registry<Held> = Box::leak(Box::new(Registry::new(layout, pc::let_go)));
+    let registry: &'static Arc<Registry<Held>> =
+        Box::leak(Box::new(Arc::new(Registry::new(layout, pc::let_go))));
     let images = Images::of(registry);
     let textures: Vec<(Vec<u8>, *mut c_void)> =
         (0..16).map(|seed| copied_texture(40 + seed)).collect();

@@ -118,6 +118,18 @@ pub const fn split_first(run: u32) -> u32 {
     run - run / 8
 }
 
+/// The views of the copies run `asked` asks for: 16,384 where it asks
+/// nothing a view count can be, held to 4,096 to 131,072, rounded down to a
+/// multiple of 64.
+pub fn copies_run(asked: Option<i64>) -> u32 {
+    asked
+        .and_then(|views| u32::try_from(views).ok())
+        .unwrap_or(16_384)
+        .clamp(4_096, 1 << 17)
+        / 64
+        * 64
+}
+
 /// The first root CBV register, in the root views' space, of the constant
 /// buffers a program reads from its tables' entries as root constant views
 /// (`HostFacts::lists_by_address`): the program's `k`-th such entry, as
@@ -280,6 +292,51 @@ pub const HALF_TOP: f32 = 65024.0;
 /// scratch while programs report events.
 pub const fn events_slot(null_slot: u32) -> u32 {
     null_slot.saturating_sub(2)
+}
+
+/// The image handles a view heap's region holds unless asked: seven times
+/// the live views of resource objects the busy streets keep.
+pub const DEFAULT_HANDLES: u32 = 32_768;
+
+/// The most image handles a region holds: half the least scratch a view
+/// heap keeps, the rest left to the staged views and the tables made for
+/// draws.
+pub const MOST_HANDLES: u32 = 1 << 17;
+
+/// The slots of the nulls past a region's handles: a null of every kind of
+/// view, then the plain null.
+pub const HANDLE_NULLS: u32 = 64;
+
+/// The handles `asked` asks a region to hold, `RAVANA_HANDLE_SLOTS` read as
+/// a whole number: [`DEFAULT_HANDLES`] where it gives none, none at or
+/// below 0, at most [`MOST_HANDLES`].
+pub fn handles_asked(asked: Option<i64>) -> u32 {
+    asked.map_or(DEFAULT_HANDLES, |asked| {
+        u32::try_from(asked.max(0)).map_or(MOST_HANDLES, |asked| asked.min(MOST_HANDLES))
+    })
+}
+
+/// The region of `handles` image handles, at most [`MOST_HANDLES`], in the
+/// view heaps of a card whose null slot is `null_slot`: the slot of handle
+/// 0 and the handles, then [`HANDLE_NULLS`] nulls, ending at the slot of the
+/// programs' events, so the region lies at one place in every view heap of
+/// the card; none for no handles or a heap too small to hold them.
+pub const fn handle_region(null_slot: u32, handles: u32) -> Option<(u32, u32)> {
+    if handles == 0 {
+        return None;
+    }
+    let handles = if handles < MOST_HANDLES {
+        handles
+    } else {
+        MOST_HANDLES
+    };
+    match events_slot(null_slot).checked_sub(HANDLE_NULLS) {
+        Some(nulls) => match nulls.checked_sub(handles) {
+            Some(base) => Some((base, handles)),
+            None => None,
+        },
+        None => None,
+    }
 }
 
 /// The first title slot whose reads programs report on a capped card whose
@@ -537,6 +594,9 @@ mod tests {
         assert_eq!(super::NOT_EXACT >> 20 & 0xF, 4);
         assert_eq!(super::DESCRIPTOR_BYTE, super::KIND_BYTE + 4);
         assert_eq!(super::split_first(16_384), 14_336);
+        assert_eq!(super::copies_run(None), 16_384);
+        assert_eq!(super::copies_run(Some(4_100)), 4_096);
+        assert_eq!(super::copies_run(Some(-1)), 16_384);
         assert_eq!(super::IMAGE_KIND >> 20 & 0xF, 3);
         assert_eq!(super::NO_KIND >> 20 & 0xF, 0);
         assert_eq!(super::NO_KIND >> 24, super::BY_ADDRESS >> 24);
@@ -576,5 +636,28 @@ mod tests {
         assert_eq!(word_index(18, 1, false), 19);
         assert_eq!(table_offset(3, false), 96);
         assert_eq!(table_offset(3, true), 48);
+    }
+
+    /// The handle region ends at the events' slot with its nulls before
+    /// it: on a capped card's heap of a million views, 32,768 handles from
+    /// slot 967,165; at most 131,072; none for none asked or a heap too
+    /// small; the handles asked 32,768 unless a number says otherwise.
+    #[test]
+    fn lays_out_the_handle_region() {
+        assert_eq!(
+            super::handle_region(999_999, 32_768),
+            Some((967_165, 32_768))
+        );
+        assert_eq!(
+            super::handle_region(999_999, 1 << 20),
+            Some((999_997 - 64 - (1 << 17), 1 << 17))
+        );
+        assert_eq!(super::handle_region(999_999, 0), None);
+        assert_eq!(super::handle_region(100, 64), None);
+        assert_eq!(super::handles_asked(None), 32_768);
+        assert_eq!(super::handles_asked(Some(0)), 0);
+        assert_eq!(super::handles_asked(Some(-5)), 0);
+        assert_eq!(super::handles_asked(Some(4_096)), 4_096);
+        assert_eq!(super::handles_asked(Some(i64::MAX)), 1 << 17);
     }
 }

@@ -51,16 +51,17 @@ use crate::views::ViewLimit;
 static HANDLE_SLOTS: Number = Number::new("RAVANA_HANDLE_SLOTS");
 
 /// The handles a region holds unless asked: seven times the live views of
-/// resource objects the busy streets keep.
-pub const DEFAULT_HANDLES: u32 = 32_768;
+/// resource objects the busy streets keep, as the translator's binding
+/// contract has it.
+pub const DEFAULT_HANDLES: u32 = ravana_programs::emit::binding::DEFAULT_HANDLES;
 
 /// The most handles a region holds: half the least scratch a view heap
 /// keeps, the rest left to the staged views and the tables made for draws.
-pub const MOST_HANDLES: u32 = 1 << 17;
+pub const MOST_HANDLES: u32 = ravana_programs::emit::binding::MOST_HANDLES;
 
 /// The slots of the nulls past the handles: a null of every kind, then the
 /// plain null.
-pub const NULLS: u32 = 64;
+pub const NULLS: u32 = ravana_programs::emit::binding::HANDLE_NULLS;
 
 /// A buffer, as a view's dimension.
 const BUFFER: u32 = 1;
@@ -141,16 +142,12 @@ impl Layout {
     /// The layout of `asked` handles in the view heaps of a card of view
     /// limit `limit`: the handles, at most [`MOST_HANDLES`], then [`NULLS`]
     /// nulls, ending at the slot of the programs' events; none for 0 or a
-    /// limit too small to hold them.
+    /// limit too small to hold them. The translator's binding contract
+    /// lays it out ([`ravana_programs::emit::binding::handle_region`]), so
+    /// `ravana warm` lays it out alike.
     pub fn of(limit: ViewLimit, asked: u32) -> Option<Self> {
-        if asked == 0 {
-            return None;
-        }
-        let handles = asked.min(MOST_HANDLES);
-        let base = limit
-            .handles_end()
-            .checked_sub(NULLS)?
-            .checked_sub(handles)?;
+        let (base, handles) =
+            ravana_programs::emit::binding::handle_region(limit.null_slot(), asked)?;
         Some(Self { base, handles })
     }
 
@@ -185,11 +182,10 @@ impl Layout {
 }
 
 /// The handles `RAVANA_HANDLE_SLOTS` asks for, [`DEFAULT_HANDLES`] unless
-/// it gives a number, 0 for none.
+/// it gives a number, 0 for none
+/// ([`ravana_programs::emit::binding::handles_asked`]).
 fn asked() -> u32 {
-    HANDLE_SLOTS.get().map_or(DEFAULT_HANDLES, |asked| {
-        u32::try_from(asked.max(0)).unwrap_or(MOST_HANDLES)
-    })
+    ravana_programs::emit::binding::handles_asked(HANDLE_SLOTS.get())
 }
 
 /// The layout of the region `RAVANA_HANDLE_SLOTS` asks for in the view

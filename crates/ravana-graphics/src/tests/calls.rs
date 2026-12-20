@@ -55,7 +55,16 @@
 //! in the title's graphics heap fed on the card, as most of the game's
 //! buffers do, so the copy every find of them gives is the heap's one; with
 //! `RAVANA_BENCH_SAMPLES=1` the whole-frames bench samples the list
-//! threads' stacks (`super::sampler`).
+//! threads' stacks (`super::sampler`). With `RAVANA_BUFFER_RECORDS=1` the
+//! game-shaped scene's programs read every shader view of their tables
+//! through its record, as programs translated so do, the view heaps keep
+//! images and the address map places the scene's memory: the fed heap
+//! before the materials' records are written, the per-draw memory as the
+//! warming frames view it. With `RAVANA_BENCH_TEXTURES=1` the game-shaped
+//! materials' tables hold textures in their places, as the game's do, and
+//! with `RAVANA_IMAGE_RECORDS=1` too the programs read those textures
+//! through their records, the slots naming image handles, nothing readied
+//! for them.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -71,8 +80,9 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
 use super::binds::{
-    Named, PIECE, RECORDS, RING, Scene, Span, Ways, buffer_description, fill, heap_at, materials,
-    object_at, pipeline_with, raw_words, ring_heap, scene_shaped, view_heap, write_material,
+    Named, PIECE, RECORDS, RING, Scene, Span, TEXTURE_ENTRIES, Ways, buffer_description, fill,
+    heap_at, materials, object_at, pipeline_reading, pipeline_with, raw_words, reading_root,
+    ring_heap, scene_shaped, texture_description, view_heap, write_material,
 };
 use crate::descriptor::copy::simple;
 use crate::descriptor::heap::DescriptorHeap;
@@ -185,6 +195,18 @@ float4 corner(uint id : SV_VertexID) : SV_Position {
 [RootSignature(BENCH_ROOT)]
 float4 paint() : SV_Target { return float4(0, 1, 0, 1); }
 "#;
+
+/// The draws' programs under a root signature the bench defines before
+/// them as `BENCH_ROOT`.
+const PAINT_BODY: &str = r"
+[RootSignature(BENCH_ROOT)]
+float4 corner(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+[RootSignature(BENCH_ROOT)]
+float4 paint() : SV_Target { return float4(0, 1, 0, 1); }
+";
 
 /// [`PAINT`] under the rooted bench program's root signature, two root
 /// constant views more.
@@ -1474,7 +1496,22 @@ fn tell_blocks(load: Load, taken: u64) {
     );
 }
 
-/// Runs whole frames of `calls`, [`FRAMES_WARMING`] first, then idle and
+/// Runs [`FRAMES_WARMING`] whole frames of `writers` untold, the probes
+/// waking beside, the address map's helper passing after each where records
+/// are read, as its thread would, so the per-draw memory they view is
+/// placed by the frames told.
+fn warm(calls: Calls<'_>, writers: &[Writer], probes: &Probes) {
+    let warming = Crowd::default();
+    for frame in 0..FRAMES_WARMING {
+        let _ = whole_frame(calls, writers, frame, (probes, &warming, 0));
+        if let Some(host) = crate::host::host().filter(|_| crate::draw::records::on()) {
+            crate::memory::address::pass(host);
+        }
+    }
+}
+
+/// Runs whole frames of `calls`, [`FRAMES_WARMING`] first ([`warm`]), then
+/// idle and
 /// with the fast cores crowded in turn, [`FRAME_BLOCKS`] times, the probes
 /// waking beside, and tells each kind; lets the lists, the writers' heaps
 /// and the ring of per-draw memory go after.
@@ -1522,10 +1559,7 @@ fn bench_frames(calls: Calls<'_>) {
         let probing: Vec<_> = (0..PROBES)
             .map(|_| scope.spawn(|| probe(&probes)))
             .collect();
-        let warming = Crowd::default();
-        for frame in 0..FRAMES_WARMING {
-            let _ = whole_frame(calls, &writers, frame, (&probes, &warming, 0));
-        }
+        warm(calls, &writers, &probes);
         let _ = crate::draw::run::told_run_parts();
         let _ = crate::descriptor::staged::take_told();
         let _ = crate::draw::lists::take_had();
@@ -1609,15 +1643,53 @@ fn one_signature(kind: u32, stride: u32) -> *mut c_void {
     out
 }
 
-/// The game-shaped scene: [`GAME_BUFFERS`] buffers to read and
-/// [`GAME_WRITTEN`] to write in fresh title memory, which with
+/// Whether the bench's programs read buffers through their records:
+/// `RAVANA_BUFFER_RECORDS` as the runtime reads it.
+fn reads_records() -> bool {
+    ravana_programs::emit::switches::buffer_records(|name| std::env::var(name).ok())
+}
+
+/// Whether the game-shaped materials' tables hold textures in their places:
+/// `RAVANA_BENCH_TEXTURES`, only with 1.
+static BENCH_TEXTURES: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_BENCH_TEXTURES",
+    ravana_core::switches::Rule::OnlyIfOne,
+);
+
+/// Whether the bench's programs read the textures the game-shaped tables
+/// hold through their records: `RAVANA_IMAGE_RECORDS` at `1` with
+/// `RAVANA_BENCH_TEXTURES=1`, nothing readied for them.
+fn reads_images() -> bool {
+    BENCH_TEXTURES.on() && std::env::var("RAVANA_IMAGE_RECORDS").as_deref() == Ok("1")
+}
+
+/// Textures the game-shaped materials' tables name, with
+/// `RAVANA_BENCH_TEXTURES=1`.
+const GAME_TEXTURES: u32 = 256;
+
+/// The game-shaped scene on `host`'s card: [`GAME_BUFFERS`] buffers to read
+/// and [`GAME_WRITTEN`] to write in fresh title memory, which with
 /// `RAVANA_BENCH_FED=1` is a reservation of the title's graphics heap, fed
 /// on the card, [`GAME_MATERIALS`] materials' records over them, and a ring
 /// of `slots` slots with a staged region, the materials' first two tables
 /// laid in it for good as [`persistent_slot`] says for the busy streets or
-/// not, `streets`.
-fn game_scene(slots: u32, streets: bool) -> Scene {
-    let pieces = u64::from(GAME_BUFFERS + GAME_WRITTEN) + 1;
+/// not, `streets`. With records read, the heaps keep images and the fed
+/// heap is made and placed in the address map before any record is
+/// written.
+fn game_scene(host: &crate::host::Host, slots: u32, streets: bool) -> Scene {
+    let records = reads_records();
+    let images = reads_images();
+    crate::draw::records::TESTED.store(records, Ordering::Relaxed);
+    crate::draw::images::TESTED[0].store(images, Ordering::Relaxed);
+    crate::draw::images::TESTED[1].store(images, Ordering::Relaxed);
+    crate::descriptor::heap_image::TESTED.store(records || images, Ordering::Relaxed);
+    let ring = ring_heap(slots, true).expose_provenance();
+    let held_textures = if BENCH_TEXTURES.on() {
+        GAME_TEXTURES
+    } else {
+        0
+    };
+    let pieces = u64::from(GAME_BUFFERS + GAME_WRITTEN + held_textures) + 1;
     let memory = vec![0_u8; usize::try_from(pieces * PIECE).unwrap_or(0)];
     let first = (memory.as_ptr().expose_provenance() as u64).next_multiple_of(PIECE);
     if BENCH_FED.on() {
@@ -1629,6 +1701,10 @@ fn game_scene(slots: u32, streets: bool) -> Scene {
         );
         crate::memory::feed::TESTED.store(true, Ordering::Relaxed);
         crate::memory::feed::hooked();
+        if records {
+            let _ = crate::memory::table::find(host, first, PIECE);
+            crate::memory::address::pass(host);
+        }
     }
     let at = |piece: u32| first + u64::from(piece) * PIECE;
     let buffers: Vec<u64> = (0..GAME_BUFFERS).map(at).collect();
@@ -1643,19 +1719,23 @@ fn game_scene(slots: u32, streets: bool) -> Scene {
         .iter()
         .map(|&address| object_at(address, &buffer_description(true)))
         .collect();
+    let first_texture = GAME_BUFFERS + GAME_WRITTEN;
+    let textures: Vec<*mut c_void> = (first_texture..first_texture + held_textures)
+        .map(|piece| object_at(at(piece), &texture_description()))
+        .collect();
     let records = view_heap(GAME_MATERIALS * RECORDS, false);
     let heap = unsafe { Object::<DescriptorHeap>::state(records) };
     let named = Named {
         readable: &readable,
         buffers: &buffers,
         writable: &writable,
-        textures: &[],
-        bindless: true,
+        textures: &textures,
+        bindless: textures.is_empty(),
     };
     for material in 0..GAME_MATERIALS {
         write_material(heap, material, &named);
     }
-    let objects = [readable, writable]
+    let objects = [readable, writable, textures]
         .concat()
         .into_iter()
         .map(<*mut c_void>::expose_provenance)
@@ -1666,7 +1746,7 @@ fn game_scene(slots: u32, streets: bool) -> Scene {
         written,
         objects,
         records: records.expose_provenance(),
-        ring: ring_heap(slots, true).expose_provenance(),
+        ring,
     };
     lay_persistent(&scene, streets);
     scene
@@ -1674,23 +1754,49 @@ fn game_scene(slots: u32, streets: bool) -> Scene {
 
 /// The bench's compute pipeline on `host`, its three tables read through
 /// lists, their constant buffers as root constant views unless
-/// `RAVANA_LISTS_BY_ADDRESS` is 0.
+/// `RAVANA_LISTS_BY_ADDRESS` is 0, their buffers' views through their
+/// records where buffers are read so, and their textures' where textures
+/// are.
 fn pipeline_of(host: &crate::host::Host) -> HostPipeline {
-    pipeline_with(host, [true; 3], true, crate::draw::lists::by_address())
+    let (buffers, textures) = (
+        crate::draw::records::on(),
+        crate::draw::images::on() && BENCH_TEXTURES.on(),
+    );
+    let rooted = crate::draw::lists::by_address();
+    if buffers || textures {
+        let read: &[(u8, u32)] = if textures { &TEXTURE_ENTRIES } else { &[] };
+        return pipeline_reading(host, rooted, (buffers, read));
+    }
+    pipeline_with(host, [true; 3], true, rooted)
 }
 
 /// A graphics pipeline on `host` drawing [`PAINT`] into a target of
 /// eight-bit RGBA, its pixel stage bound as `made`'s one stage is, with
 /// [`PAINT_ROOTED`]'s two root constant views more where that stage reads
-/// its tables' constant buffers so.
+/// its tables' constant buffers so, and under [`reading_root`] where it
+/// reads their buffers or textures through their records.
 fn painter(host: &crate::host::Host, made: HostPipeline) -> HostPipeline {
     let rooted = made
         .stages
         .first()
         .is_some_and(|stage| !stage.roots.table_cbvs.is_empty());
-    let source = if rooted { PAINT_ROOTED } else { PAINT };
-    let vertex = ravana_d3d::compile_hlsl(source, "corner", "vs_5_1").unwrap();
-    let pixel = ravana_d3d::compile_hlsl(source, "paint", "ps_5_1").unwrap();
+    let slots = |slot: u32| {
+        made.stages
+            .first()
+            .is_some_and(|stage| stage.roots.srvs.iter().any(|view| view.slot == slot))
+    };
+    let records = slots(ravana_programs::emit::binding::IMAGE_SLOT);
+    let buffers = slots(ravana_programs::emit::binding::DIRECTORY_SLOT);
+    let source = match (records, rooted) {
+        (true, _) => format!(
+            "#define BENCH_ROOT \"{}\"\n{PAINT_BODY}",
+            reading_root(rooted, buffers)
+        ),
+        (false, true) => PAINT_ROOTED.to_owned(),
+        (false, false) => PAINT.to_owned(),
+    };
+    let vertex = ravana_d3d::compile_hlsl(&source, "corner", "vs_5_1").unwrap();
+    let pixel = ravana_d3d::compile_hlsl(&source, "paint", "ps_5_1").unwrap();
     let root: ID3D12RootSignature =
         unsafe { host.device().CreateRootSignature(0, &vertex) }.unwrap();
     let mut description = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -1902,7 +2008,7 @@ fn calls_through_title_lists_game_shaped() {
         return;
     };
     ravana_watch::place_helper();
-    let scene = game_scene(host.views().views, false);
+    let scene = game_scene(host, host.views().views, false);
     bench_scene(host, &scene, (Shape::Game, Run::Each));
 }
 
@@ -1924,7 +2030,7 @@ fn calls_written_down_game_shaped() {
         return;
     };
     ravana_watch::place_helper();
-    let scene = game_scene(host.views().views, false);
+    let scene = game_scene(host, host.views().views, false);
     bench_scene(host, &scene, (Shape::Game, Run::Written));
 }
 
@@ -1956,7 +2062,7 @@ fn game_frames_through_the_list_threads() {
     } else {
         (host.views().views, Shape::Game)
     };
-    let scene = game_scene(slots, streets);
+    let scene = game_scene(host, slots, streets);
     let ways = &crate::descriptor::staged::ahead::apart::WAYS;
     *ways.lock().unwrap_or_else(PoisonError::into_inner) = Some(|| Ways::GAME.take());
     bench_scene(host, &scene, (shape, Run::Frames));

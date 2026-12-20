@@ -54,6 +54,7 @@ use super::lists::{Had, Moves, RecordsKey, Stood};
 use super::plan::{DESCRIPTOR_DWORDS, SlotPlan};
 use super::primitive::{Element, Expansion};
 use super::reads::{ByAddress, Reads};
+use super::records::{self, Given, Image};
 use super::runs::{OpenRun, Way};
 use super::seen::Lasts;
 use super::stand_ins;
@@ -256,6 +257,9 @@ impl EntryWord {
 thread_local! {
     /// The words the lists made on this test thread made for their entries.
     pub(crate) static WORDS_MADE_TESTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// The entries the lists on this test thread readied.
+    pub(crate) static READIED_TESTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A table's list as a bind had it: its words, the key the list holds it
@@ -933,7 +937,8 @@ impl CardHeaps<'_> {
     }
 
     /// Makes the views of the entries `read` of `table` its program reads,
-    /// those of its entries in the heap, from title slot `first_title` of
+    /// those of its entries in the heap but those its records read by
+    /// address, `given`, from title slot `first_title` of
     /// `heap`, whose card side is `pc`, on, readable by the list's commands
     /// as its list `words` names them, the list held as `key`, `null` the
     /// null slot: a slot the PC heap mirrors that the list names in place
@@ -948,12 +953,13 @@ impl CardHeaps<'_> {
     fn ready_listed(
         &mut self,
         (pc, heap): (&PcHeap, &DescriptorHeap),
-        table: &Fresh<'_>,
+        (table, given): (&Fresh<'_>, &Given),
         (read, first_title, null): (Reads<'_>, u32, u32),
         (words, key, ready): (&[u32], &FreshKey, Option<ReadyAt>),
     ) {
         let telling = views::telling();
         let mut by_address = ByAddress::of(table.plan);
+        let mut by_record = given.walk();
         let seen_in = if super::seen::on() {
             self.list.seen_opened();
             pc.staged().and_then(|region| {
@@ -972,7 +978,7 @@ impl CardHeaps<'_> {
             let Some(handle) = heap.handle(slot) else {
                 continue;
             };
-            if by_address.at(number) {
+            if by_address.at(number) || by_record.at(number) {
                 if owing.owes(number) {
                     owing.readied(number, Rests::Memory);
                 }
@@ -987,6 +993,8 @@ impl CardHeaps<'_> {
                 readied_by_list(|| rebuild_slot(self.host, pc, heap, slot, true));
             }
             if owing.owes(number) {
+                #[cfg(test)]
+                READIED_TESTED.set(READIED_TESTED.get() + 1);
                 let staged = word
                     .zip(seen_in)
                     .filter(|&(word, (region, _))| word != null && region.holds(word));
@@ -1044,7 +1052,9 @@ impl CardHeaps<'_> {
     /// heap, each naming the slot of `pc` that shows the descriptor's view,
     /// those of the entries [`Listing`] gives made as
     /// [`CardHeaps::entry_word`] makes each, the null slot `null` for the
-    /// rest, `RAVANA_LIST_WORDS_READ`; and whether a staged view it names
+    /// rest, `RAVANA_LIST_WORDS_READ`, and for the entries `given` whose
+    /// records read by address, their key 0 as the list's key leaves their
+    /// records out; and whether a staged view it names
     /// shows a texture's copy or a registry texture. With `keep`, the keys
     /// of the records of the entries made too, 0 for a slot of none, where
     /// the table lies whole in the heap and the list names no slot by its
@@ -1055,12 +1065,13 @@ impl CardHeaps<'_> {
     fn list_words(
         &mut self,
         (pc, heap): (&PcHeap, &DescriptorHeap),
-        table: &Fresh<'_>,
+        (table, given): (&Fresh<'_>, &Given),
         (first_title, inside): (u32, u32),
         (null, keep): (u32, bool),
     ) -> Option<MadeList> {
         let making = Making::now((pc, heap), (first_title, inside), null);
         let mut by_address = ByAddress::of(table.plan);
+        let mut by_record = given.walk();
         let mut words = LIST_WORDS.take();
         words.clear();
         words.resize(usize::try_from(table.count).ok()?, null);
@@ -1069,7 +1080,11 @@ impl CardHeaps<'_> {
         let mut anywhere = keep && inside == table.count;
         let mut textures = false;
         for number in Listing::of(table, table.count) {
-            let made = self.entry_word(&making, number, by_address.at(number))?;
+            let made = if by_record.at(number) {
+                EntryWord::plain(null, Some(0))
+            } else {
+                self.entry_word(&making, number, by_address.at(number))?
+            };
             keys.extend(made.key);
             anywhere &= !made.placed;
             textures |= made.texture;
@@ -1268,7 +1283,8 @@ impl CardHeaps<'_> {
 
     /// The list of `table`, read through lists, from title slot
     /// `first_title` of `heap`, whose card side is `pc`, `inside` of its
-    /// descriptors lying in the heap, `null` the null slot, the table held
+    /// descriptors lying in the heap, `null` the null slot, the entries
+    /// `given` read by address, the table held
     /// as `key`: the one the list made for it at its place, else made. With
     /// `RAVANA_LISTS_BY_RECORDS`, the one at its place only where the moves
     /// it stands on stand, else the latest one the list made for the same
@@ -1281,7 +1297,7 @@ impl CardHeaps<'_> {
     fn had_list(
         &mut self,
         (pc, heap): (&PcHeap, &DescriptorHeap),
-        table: &Fresh<'_>,
+        (table, given): (&Fresh<'_>, &Given),
         (first_title, inside, null): (u32, u32, u32),
         key: FreshKey,
     ) -> Option<HadList> {
@@ -1290,7 +1306,7 @@ impl CardHeaps<'_> {
             if let Some((words, ready)) = self.list.listed.get(&key) {
                 return Some(HadList::found(words, key, ready, false));
             }
-            let made = self.list_words((pc, heap), table, shape, (null, false))?;
+            let made = self.list_words((pc, heap), (table, given), shape, (null, false))?;
             return Some(self.keep_list((pc, heap), first_title, (key, made.words), None));
         }
         let moves = Moves::now();
@@ -1311,12 +1327,18 @@ impl CardHeaps<'_> {
             written: key.written,
         };
         if inside == table.count
-            && let Some(found) = self.by_records((heap, first_title), (table, &records), moves)
+            && let Some(found) =
+                self.by_records((heap, first_title), (table, given, &records), moves)
             && (!found.3 || !self.went(pc, &found.1))
         {
-            return self.checked_list((pc, heap), table, (shape, null), (key, found, moves));
+            return self.checked_list(
+                (pc, heap),
+                (table, given),
+                (shape, null),
+                (key, found, moves),
+            );
         }
-        let made = self.list_words((pc, heap), table, shape, (null, true))?;
+        let made = self.list_words((pc, heap), (table, given), shape, (null, true))?;
         super::lists::count(Had::Made);
         if outdated {
             super::lists::count(Had::Moved);
@@ -1347,12 +1369,13 @@ impl CardHeaps<'_> {
     /// The list the list made for the records `records` names elsewhere, as
     /// it stands at `moves`, the records of `table` read from title slot
     /// `first_title` of `heap` on to compare with its keys whole, those of
-    /// the entries its list makes words for ([`Listing`]), only where a
-    /// list was made for those records.
+    /// the entries its list makes words for ([`Listing`]), 0 for those
+    /// `given` read by address, only where a list was made for those
+    /// records.
     fn by_records(
         &mut self,
         (heap, first_title): (&DescriptorHeap, u32),
-        (table, records): (&Fresh<'_>, &RecordsKey),
+        (table, given, records): (&Fresh<'_>, &Given, &RecordsKey),
         moves: Moves,
     ) -> Option<super::lists::FoundByRecords> {
         if !self.list.listed.has_records(records) {
@@ -1360,11 +1383,15 @@ impl CardHeaps<'_> {
         }
         let mut keys = LOOKED_KEYS.take();
         keys.clear();
+        let mut by_record = given.walk();
         for number in Listing::of(table, records.count) {
-            let key = heap
-                .handle(first_title + number)
-                .and_then(|handle| unsafe { record::read(handle, VIEW_TAG) })
-                .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+            let key = if by_record.at(number) {
+                0
+            } else {
+                heap.handle(first_title + number)
+                    .and_then(|handle| unsafe { record::read(handle, VIEW_TAG) })
+                    .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i))
+            };
             keys.push(key);
         }
         let found = self.list.listed.by_records(records, &keys, moves);
@@ -1384,7 +1411,7 @@ impl CardHeaps<'_> {
     fn checked_list(
         &mut self,
         (pc, heap): (&PcHeap, &DescriptorHeap),
-        table: &Fresh<'_>,
+        (table, given): (&Fresh<'_>, &Given),
         ((first_title, inside), null): ((u32, u32), u32),
         (key, found, moves): (FreshKey, super::lists::FoundByRecords, Moves),
     ) -> Option<HadList> {
@@ -1394,7 +1421,7 @@ impl CardHeaps<'_> {
             return Some(HadList::found(words, made_as, ready, true));
         }
         let shape = (first_title, inside);
-        let again = self.list_words((pc, heap), table, shape, (null, false))?;
+        let again = self.list_words((pc, heap), (table, given), shape, (null, false))?;
         super::lists::count(Had::Checked);
         if self.same_words(pc, first_title, (&words, &again.words)) {
             return Some(HadList::found(words, made_as, ready, true));
@@ -1825,14 +1852,18 @@ impl Heaps for CardHeaps<'_> {
         }
         constants::table(made);
         self.list.tables.took(table.plan.slot, first, table.count);
+        let given = Given::of(table.plan, heap, (first_title, table.count));
         let read = (0..table.count)
             .filter(|&number| table.reads(number))
             .map(|number| first_title + number);
+        let picked = read
+            .clone()
+            .filter(|&slot| !given.has_image(slot - first_title));
         let batch = self.list.backlog_batch(heap);
-        heap_pass::table_slots(heap, read.clone(), (true, false), batch);
+        heap_pass::table_slots(heap, picked.clone(), (true, false), batch);
         laps.lap(FreshPart::Noted as usize);
         if made || moved {
-            for slot in read.clone() {
+            for slot in picked {
                 let batch = self.list.backlog_batch(heap);
                 heap_pass::mirror_tabled(self.host, (pc, heap), slot, batch);
             }
@@ -1841,13 +1872,18 @@ impl Heaps for CardHeaps<'_> {
         let before = self.list.ready_stamp(None);
         let by_kind = super::tables::ready_by_kind();
         let mut owing = Owing::begin(before, ready, (table.stores, by_kind));
+        let mut by_record = given.walk();
         for slot in read {
             let Some(handle) = heap.handle(slot) else {
                 continue;
             };
             let number = slot - first_title;
             if owing.owes(number) {
-                let rests = self.ready_entry((pc, heap, slot), handle, table.stores);
+                let rests = if by_record.at(number) {
+                    Rests::Memory
+                } else {
+                    self.ready_entry((pc, heap, slot), handle, table.stores)
+                };
                 owing.readied(number, rests);
             }
             unsafe { views::slot(self.list.number(), handle) };
@@ -1885,16 +1921,15 @@ impl Heaps for CardHeaps<'_> {
             };
             return Some((0..table.count).map(in_place).collect());
         }
-        let read_as = table.plan.by_address_key() ^ listing::key(table);
-        let records = unsafe { records_hash_of(start, inside, Listing::of(table, inside)) };
-        let key = FreshKey {
-            handle: table.handle,
-            count: table.count,
-            hash: records ^ read_as,
-            written: self.list.scratch.written(),
-        };
+        let given = Given::of(table.plan, heap, (first_title, inside));
+        let key = self.key_of(table, (start, inside), &given);
         laps.lap(FreshPart::Hashed as usize);
-        let had = self.had_list((pc, heap), table, (first_title, inside, null), key)?;
+        let had = self.had_list(
+            (pc, heap),
+            (table, &given),
+            (first_title, inside, null),
+            key,
+        )?;
         let HadList {
             words,
             key: held_as,
@@ -1922,7 +1957,7 @@ impl Heaps for CardHeaps<'_> {
             super::census::entries::table((pc, heap), &listed, (self.list.number(), made));
         }
         laps.lap(FreshPart::Found as usize);
-        let (in_place, elsewhere) = listed_places(pc, read.clone(), (first_title, &words));
+        let (in_place, elsewhere) = listed_places(pc, read.clone(), (first_title, &words), &given);
         let mut batch = self.list.backlog_batch(heap);
         if here {
             let made_slots = read.clone().unread().map(|number| first_title + number);
@@ -1943,7 +1978,7 @@ impl Heaps for CardHeaps<'_> {
         laps.lap(FreshPart::Noted as usize);
         self.ready_listed(
             (pc, heap),
-            table,
+            (table, &given),
             (read, first_title, null),
             (&words, &held_as, ready),
         );
@@ -1974,6 +2009,33 @@ impl Heaps for CardHeaps<'_> {
     fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready> {
         let pc = self.view_heap()?.0.made_card_side()?;
         address::ready(self.host, self.list, &pc, inputs)
+    }
+
+    fn record_memory(&mut self) -> Option<Ready> {
+        let pc = self.view_heap()?.0.made_card_side()?;
+        address::bind_records(self.host, self.list, &pc)
+    }
+
+    fn image(&mut self) -> Image {
+        if self.title[0] == 0 {
+            return Image::default();
+        }
+        Image::of(unsafe { title_heap(self.title[0]) })
+    }
+
+    fn by_record(&self, handle: u64, dword: u32) -> bool {
+        self.imaged_word(handle, dword) == Some(ravana_programs::emit::binding::BY_ADDRESS)
+    }
+
+    fn by_image(&self, handle: u64, dword: u32) -> bool {
+        super::images::unreadied()
+            && self
+                .imaged_word(handle, dword)
+                .is_some_and(|word| super::images::names_handle(word, super::images::handles()))
+    }
+
+    fn read_handles(&mut self) {
+        super::images::begin(self.list);
     }
 
     fn zeros(&mut self) -> Option<u64> {
@@ -2026,20 +2088,74 @@ impl Heaps for CardHeaps<'_> {
     }
 }
 
+impl CardHeaps<'_> {
+    /// The kind word of the descriptor at dword `dword` of the table from
+    /// title handle `handle`, where the view heap bound holds it and its
+    /// image is on the card, as a stage reading records binds it; none
+    /// otherwise.
+    fn imaged_word(&self, handle: u64, dword: u32) -> Option<u32> {
+        let views = self.title[0];
+        if views == 0 {
+            return None;
+        }
+        let heap = unsafe { title_heap(views) };
+        let address = usize::try_from(handle.saturating_add(u64::from(dword) * 4)).ok()?;
+        heap.slot(address)?;
+        records::imaged(heap).then(|| unsafe { records::kind_at(address) })
+    }
+
+    /// The key the list holds the list of `table` under at its place, its
+    /// first descriptor at title handle `start`, `inside` of them in the
+    /// heap: the hash of the records of the entries its list makes words
+    /// for but the entries `given` read by address, whose numbers the key
+    /// names instead, with the keys of the constants its program reads by
+    /// address and of the entries it lists ([`listing::key`]), and the
+    /// list's writes of title memory so far.
+    fn key_of(&self, table: &Fresh<'_>, (start, inside): (usize, u32), given: &Given) -> FreshKey {
+        let read_as = table.plan.by_address_key() ^ listing::key(table) ^ given.key();
+        let mut by_record = given.walk();
+        let hashed = Listing::of(table, inside).filter(|&number| !by_record.at(number));
+        let records = unsafe { records_hash_of(start, inside, hashed) };
+        FreshKey {
+            handle: table.handle,
+            count: table.count,
+            hash: records ^ read_as,
+            written: self.list.scratch.written(),
+        }
+    }
+
+    /// The key the list holds the list of `table` under at its place, as
+    /// [`Heaps::list`] keys it; none where the view heap bound does not hold
+    /// the table's first descriptor at a slot's start.
+    #[cfg(test)]
+    pub(crate) fn list_key(&self, table: &Fresh<'_>) -> Option<FreshKey> {
+        let (heap, _) = self.view_heap()?;
+        let start = usize::try_from(table.handle).ok()?;
+        let first_title = heap.slot(start)?;
+        (heap.handle(first_title) == Some(start)).then_some(())?;
+        let inside = table.count.min(heap.count() - first_title);
+        let given = Given::of(table.plan, heap, (first_title, inside));
+        Some(self.key_of(table, (start, inside), &given))
+    }
+}
+
 /// The title slots of the entries `read` of a table from title slot
 /// `first_title` whose list gives `words`, sorted in one pass: those the
 /// list names in place, and those it names elsewhere, a staged view for a
 /// slot the PC heap `pc` mirrors, `RAVANA_STAGED_MIRRORED`; each ascending.
+/// The texture entries `given` reads through records with no view are in
+/// neither: their slots stay with the texture pass.
 fn listed_places(
     pc: &PcHeap,
     read: Reads<'_>,
     (first_title, words): (u32, &[u32]),
+    given: &Given,
 ) -> (Inline<u32, 32>, Inline<u32, 32>) {
     let mirrored = pc.sizing().mirrored;
     let mirroring = staged::mirrored();
     let mut in_place = Inline::default();
     let mut elsewhere = Inline::default();
-    for number in read {
+    for number in read.filter(|&number| !given.has_image(number)) {
         let slot = first_title + number;
         let place = usize::try_from(number).unwrap_or(usize::MAX);
         if mirroring && slot < mirrored && words.get(place) != Some(&slot) {

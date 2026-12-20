@@ -16,7 +16,10 @@
 //! region is left to the bind and counted, so a run tells where the game
 //! writes its views. With `RAVANA_VIEWS_APART` the game's thread hands the
 //! bind or the write to a thread of Ravana's own that makes them instead
-//! (`apart`). One bind or write in 16 of each thread is timed.
+//! (`apart`). One bind or write in 16 of each thread is timed. While
+//! programs read buffers through their records (`crate::draw::records`), a
+//! record whose kind word says it reads by address has no staged view
+//! made: no list names a view of it, and it is counted as left to records.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -107,6 +110,18 @@ pub fn wanted(view: &TitleView) -> bool {
     on() && placed_buffer(view)
 }
 
+/// Whether a placed buffer view whose slot's kind word is `kind` is left
+/// to records rather than made ahead: one read by address while programs
+/// read buffers through their records, counted.
+pub fn left_to_records(kind: Option<u32>) -> bool {
+    let left =
+        kind == Some(ravana_programs::emit::binding::BY_ADDRESS) && crate::draw::records::on();
+    if left {
+        crate::draw::records::left_to_records();
+    }
+    left
+}
+
 /// Whether this thread times the bind or write it makes views at now: one
 /// in sixteen.
 fn timed_now() -> bool {
@@ -193,7 +208,8 @@ fn made_past(handle: usize) {
 /// of each placed buffer record of the table made now in the staged region
 /// of the heap holding it, or by the views' own thread once handed the bind
 /// (`apart`), but for one in a slot the card side mirrors and shows that
-/// record in, which lists name in place; 64 entries at most.
+/// record in, which lists name in place, and one left to records
+/// ([`left_to_records`]); 64 entries at most.
 pub fn table_bound(first: u64, layout: u64) {
     if on() {
         timed(|| {
@@ -227,12 +243,25 @@ fn bound(first: u64, layout: u64) {
             let key = u64::from(g) << 32 | u64::from(i);
             let in_place =
                 title_slot < mirrored && (!super::mirrored() || pc.built_key(title_slot) == key);
-            if matches!(record::named(i, g), Named::Placed { .. }) && !in_place {
+            if matches!(record::named(i, g), Named::Placed { .. })
+                && !in_place
+                && !left_to_records(Some(unsafe { kind_at(handle) }))
+            {
                 made(heap, (pc, region), title_slot, moments);
             }
         }
         Some(())
     });
+}
+
+/// The kind word of the view slot at `handle`.
+///
+/// # Safety
+///
+/// `handle` is a view slot: 32 readable bytes.
+unsafe fn kind_at(handle: usize) -> u32 {
+    let at = std::ptr::with_exposed_provenance::<u32>(handle + record::KIND_DWORD * 4);
+    unsafe { at.read_unaligned() }
 }
 
 /// The staged view of the record in title slot `title_slot` of `heap`, a

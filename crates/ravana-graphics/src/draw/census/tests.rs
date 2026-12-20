@@ -35,6 +35,8 @@ fn plan(entries: Vec<Entry>) -> SlotPlan {
         given_key: 0,
         listed: None,
         listed_key: 0,
+        records: Vec::new(),
+        images: Vec::new(),
     }
 }
 

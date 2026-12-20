@@ -159,15 +159,6 @@ const FAULTS_IN_ALL: usize = 2048;
 /// The largest title buffer whose stores by address come back: 256 KiB.
 const BACK: u64 = 256 << 10;
 
-/// The run's views unless `RAVANA_ADDRESS_RUN` says.
-const RUN_VIEWS: u32 = 16_384;
-
-/// The fewest views `RAVANA_ADDRESS_RUN` may ask.
-const FEWEST_RUN: u32 = 4096;
-
-/// The most views `RAVANA_ADDRESS_RUN` may ask.
-const MOST_RUN: u32 = 1 << 17;
-
 /// How a draw or dispatch uses title memory by address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Use {
@@ -248,13 +239,11 @@ pub fn on() -> bool {
 }
 
 /// The address map's run of views, `RAVANA_ADDRESS_RUN`: 16,384 unless
-/// set, from 4,096 to 131,072, rounded down to a multiple of 64.
+/// set, from 4,096 to 131,072, rounded down to a multiple of 64, as the
+/// translator's facts count it
+/// ([`ravana_programs::emit::binding::copies_run`]).
 pub fn run_slots() -> u32 {
-    let asked = ADDRESS_RUN
-        .get()
-        .and_then(|views| u32::try_from(views).ok())
-        .unwrap_or(RUN_VIEWS);
-    asked.clamp(FEWEST_RUN, MOST_RUN) / 64 * 64
+    ravana_programs::emit::binding::copies_run(ADDRESS_RUN.get())
 }
 
 /// The first split value of the address map's run: its last eighth's.
