@@ -9,12 +9,16 @@
 //! is written again each second, as a load starts the weather manager
 //! over; a level below 0 leaves the game its own. The types are told once,
 //! with their hashes and levels, and a line each second tells the weather.
+//! The fixes of the game's own weather cycle, on by default, are
+//! [`cycle`]'s.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ravana_core::switches::Text;
 use ravana_sys::patch;
+
+pub(crate) mod cycle;
 use ravana_title::hooks::{
     WEATHER_DATA_RAIN as DATA_RAIN, WEATHER_DATA_SECOND as DATA_SECOND,
     WEATHER_TYPE_BYTES as TYPE_BYTES, WEATHER_TYPE_DATA as TYPE_DATA, Weather,
