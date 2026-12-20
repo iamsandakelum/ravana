@@ -6,6 +6,7 @@ use super::{
     RESOLVE_DEST, SHADER_RESOURCE, UNDEFINED, UNORDERED_ACCESS, WHOLE, allowed, general, holds,
     made_in, of_state, side, written,
 };
+use crate::list::barrier::laid::own::Own;
 
 /// A render target's flags.
 const TARGET: u32 = 0x1;
@@ -197,4 +198,50 @@ fn ranges_have_one_layout_or_none() {
     assert_eq!(kept.layout_of([3, 0, 0, 0, 0, 0]), Some(GENERIC_READ));
     assert_eq!(kept.layout_of(WHOLE), None);
     assert_eq!(kept.layout_of([7, 0, 0, 0, 0, 0]), None);
+}
+
+/// Ravana's own work leaves a copy elsewhere than the title last stated
+/// it, with the use that did, until a barrier of the title's states it or
+/// a lead-in takes it back; a subresource apart is taken back alone, and
+/// one the title gave up has no way back, as any layout stands for none.
+/// The layouts the title's barriers recorded so far are kept apart from
+/// the card's.
+#[test]
+fn own_work_leaves_copies_astray_until_stated_or_returned() {
+    let mut kept = Kept::new(RENDER_TARGET, [1, 1, 1]);
+    assert!(!kept.astray() && kept.left_by().is_none());
+    kept.moved(WHOLE, GENERIC_READ, Own::Upscale);
+    assert_eq!(kept.layout_of(WHOLE), Some(GENERIC_READ));
+    assert_eq!(kept.title_of(WHOLE), Some(RENDER_TARGET));
+    assert!(kept.astray());
+    assert_eq!(kept.left_by(), Some(Own::Upscale));
+    assert_eq!(kept.back(0), Some(RENDER_TARGET));
+    kept.returned(WHOLE, RENDER_TARGET);
+    assert!(!kept.astray() && kept.left_by().is_none());
+    kept.moved(WHOLE, COMMON, Own::Item);
+    kept.stated(WHOLE, UNORDERED_ACCESS);
+    assert!(!kept.astray());
+    assert_eq!(kept.title_of(WHOLE), Some(UNORDERED_ACCESS));
+    assert_eq!(kept.layout_of(WHOLE), Some(UNORDERED_ACCESS));
+    let mut apart = Kept::new(COMMON, [2, 1, 1]);
+    apart.moved([1, 0, 0, 0, 0, 0], COPY_SOURCE, Own::AliasFill);
+    assert_eq!((apart.back(0), apart.back(1)), (None, Some(COMMON)));
+    assert_eq!(apart.at(1), COPY_SOURCE);
+    apart.stated([1, 0, 0, 0, 0, 0], RENDER_TARGET);
+    assert!(!apart.astray());
+    assert_eq!(apart.ranges().len(), 2);
+    let mut met = Kept::new(COMMON, [2, 1, 1]);
+    met.moved(WHOLE, GENERIC_READ, Own::Upscale);
+    met.stated([0, 0, 0, 0, 0, 0], RENDER_TARGET);
+    assert!(met.astray());
+    met.stated([1, 0, 0, 0, 0, 0], COMMON);
+    assert!(!met.astray() && met.left_by().is_none());
+    let mut given = Kept::new(UNDEFINED, [1, 1, 1]);
+    given.moved(WHOLE, COMMON, Own::Upscale);
+    assert!(!given.astray());
+    assert_eq!(given.back(0), None);
+    let mut heard = Kept::new(RENDER_TARGET, [1, 1, 1]);
+    heard.heard(WHOLE, UNORDERED_ACCESS);
+    assert_eq!(heard.heard_at(0), UNORDERED_ACCESS);
+    assert_eq!(heard.layout_of(WHOLE), Some(RENDER_TARGET));
 }

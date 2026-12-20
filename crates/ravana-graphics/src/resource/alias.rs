@@ -416,8 +416,9 @@ pub unsafe fn fill(host: &Host, list: &mut HostList, object: usize, address: u64
     let before = list.state_of(&writer).unwrap_or_else(|| writer.state());
     list.want(&writer, COPY_SOURCE);
     list.want(&placed, COPY_DEST);
-    list.use_laid(&writer, crate::list::barrier::laid::ACCESS_COPY_SOURCE);
-    list.use_laid(&placed, crate::list::barrier::laid::ACCESS_COPY_DEST);
+    let own = crate::list::barrier::laid::own::Own::AliasFill;
+    list.use_laid(&writer, crate::list::barrier::laid::ACCESS_COPY_SOURCE, own);
+    list.use_laid(&placed, crate::list::barrier::laid::ACCESS_COPY_DEST, own);
     let pc = list.list().clone();
     let pair = (writer.texture(), &buffer.resource);
     move_buffer(&pc, &buffer.resource, 0, COPY_DEST);

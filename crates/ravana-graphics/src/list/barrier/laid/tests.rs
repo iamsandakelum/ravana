@@ -13,13 +13,16 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
+use super::Counted;
+use super::own::Own;
 use super::{
     ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_UNORDERED, around, copies_seen, holds, record,
     record_textures, transitions, twin_crossing,
 };
 use crate::list::barrier::layouts::{
-    COMMON, COPY_DEST, DEPTH_STENCIL_READ, DEPTH_STENCIL_WRITE, DIRECT_UNORDERED_ACCESS,
-    GENERIC_READ, RENDER_TARGET, SHADER_RESOURCE, UNDEFINED, UNORDERED_ACCESS, WHOLE,
+    COMMON, COPY_DEST, DEPTH_STENCIL_READ, DEPTH_STENCIL_WRITE, DIRECT_GENERIC_READ,
+    DIRECT_UNORDERED_ACCESS, GENERIC_READ, RENDER_TARGET, SHADER_RESOURCE, UNDEFINED,
+    UNORDERED_ACCESS, WHOLE,
 };
 use crate::list::barrier::scopes::{LAYOUTS, TESTED, TitleTexture};
 use crate::list::barrier::{TRANSITION, TitleBarrier};
@@ -494,7 +497,7 @@ fn own_work_takes_laid_copies_and_gives_them_back() {
     assert!(ravana_sys::safe::write(upload.cpu, &bytes));
     let back = make(host, Kind::ReadBack, 256 * 32).unwrap();
     let mut list = HostList::fresh(host).unwrap();
-    list.use_laid(&copy, ACCESS_COPY_DEST);
+    list.use_laid(&copy, ACCESS_COPY_DEST, Own::Upscale);
     copy_between(
         &list,
         first_of(copy.texture()),
@@ -508,7 +511,7 @@ fn own_work_takes_laid_copies_and_gives_them_back() {
         [RENDER_TARGET, SHADER_RESOURCE],
     );
     unsafe { record(&mut list, &[], &[read]) };
-    list.use_laid(&copy, super::ACCESS_ANY);
+    list.use_laid(&copy, super::ACCESS_ANY, Own::Upscale);
     copy_between(&list, rows_of(&back.resource, 28), first_of(copy.texture()));
     list.hand_back();
     run_alone(host, list);
@@ -518,4 +521,314 @@ fn own_work_takes_laid_copies_and_gives_them_back() {
     TESTED.store(0, Ordering::Relaxed);
     drop(copy);
     release_last(target);
+}
+
+/// The disagreements, moves led in, moves returned and barriers told
+/// counted since the meter last spoke.
+fn fixes() -> [u64; 4] {
+    [
+        Counted::Disagreed,
+        Counted::LedIn,
+        Counted::Returned,
+        Counted::Told,
+    ]
+    .map(|what| super::COUNTS[what as usize].load(Ordering::Relaxed))
+}
+
+/// What `fixes` counted from `before` to now.
+fn fixed_since(before: [u64; 4]) -> [u64; 4] {
+    let now = fixes();
+    std::array::from_fn(|at| now[at] - before[at])
+}
+
+/// Closes `lists` and runs them in one submission, in that order.
+fn run_in_order(host: &crate::host::Host, lists: Vec<HostList>) {
+    let sides: Vec<Side> = lists
+        .into_iter()
+        .map(|mut list| {
+            assert!(list.close().is_ok());
+            Side {
+                host: list,
+                uploads: Vec::new(),
+            }
+        })
+        .collect();
+    let order = (0..sides.len()).collect();
+    Run { sides, order }.run(host);
+}
+
+/// A title entry of the whole texture `resource` from `layout[0]` to
+/// `layout[1]`, every stage and any access on both sides.
+const fn anywhere(resource: usize, layout: [u32; 2]) -> TitleTexture {
+    entry(resource, [0x1, 0x1], [0, 0], layout)
+}
+
+/// Whether the laid copy `copy` is where the title last stated it.
+fn where_stated(copy: &PcTexture) -> bool {
+    copy.laid()
+        .is_some_and(|kept| !kept.lock().unwrap_or_else(PoisonError::into_inner).astray())
+}
+
+/// Records list B: the upscaler's own work on `copy`, any access, writing
+/// the bytes of `upload` into it, and, when `after` is given, the title's
+/// barrier taking it on from `after[0]` to `after[1]`.
+fn upscaler_list(
+    host: &crate::host::Host,
+    copy: &std::sync::Arc<PcTexture>,
+    upload: &crate::memory::factory::Buffer,
+    after: Option<(usize, [u32; 2])>,
+) -> HostList {
+    let mut list = HostList::fresh(host).unwrap();
+    list.use_laid(copy, super::ACCESS_ANY, Own::Upscale);
+    copy_between(
+        &list,
+        first_of(copy.texture()),
+        rows_of(&upload.resource, 28),
+    );
+    list.hand_back();
+    if let Some((resource, layout)) = after {
+        unsafe { record(&mut list, &[], &[anywhere(resource, layout)]) };
+    }
+    list
+}
+
+/// The bytes of the first level of `copy`, copied out by work of Ravana's
+/// own in a list of its own.
+fn read_out(host: &crate::host::Host, copy: &std::sync::Arc<PcTexture>) -> Vec<u8> {
+    let back = make(host, Kind::ReadBack, 256 * 32).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
+    list.use_laid(copy, ACCESS_COPY_SOURCE, Own::Item);
+    copy_between(&list, rows_of(&back.resource, 28), first_of(copy.texture()));
+    list.hand_back();
+    run_alone(host, list);
+    landed(&back)
+}
+
+/// On the card with the title's barriers passed with their layouts, the
+/// shapes the first run of level 2 found on the targets the game's
+/// upscaler writes, render targets written through unordered views: list
+/// B, holding the upscaler's own work and the title's barrier from
+/// unordered access after it, was recorded before list A ahead of it,
+/// which takes the copy into unordered access, so its work took the copy
+/// to be where the title left it a frame before, generic read or render
+/// target. Its bracket stated that layout with the copy in unordered
+/// access, and the title's barrier stated unordered access with the copy
+/// back in the old layout: stated 1 was 3 and stated 3 was 1, stated 2
+/// was 3 and stated 3 was 2. Now B's lead-in takes the copy to the layout
+/// B took it in and the title's barrier is told where it is: nothing
+/// disagrees, one move is led in and one barrier told, the bytes the work
+/// wrote come out as written and the copy ends where the title's barrier
+/// put it. Recorded in the order they run, B takes the copy where A's
+/// barrier leaves it and needs neither. The debug layer, when it is on,
+/// says nothing.
+#[test]
+fn upscaler_outputs_are_led_in_and_told() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    TESTED.store(LAYOUTS, Ordering::Relaxed);
+    let rounds = [
+        (GENERIC_READ, false, [0, 1, 0, 1]),
+        (RENDER_TARGET, false, [0, 1, 0, 1]),
+        (GENERIC_READ, true, [0, 0, 0, 0]),
+    ];
+    for (round, (stale, in_order, wanted)) in (0_u64..).zip(rounds) {
+        let target = title_texture(
+            0x7721_0040_0000 + round * 0x10_0000,
+            28,
+            0x1 | 0x4,
+            RENDER_TARGET,
+        );
+        let resource = target.expose_provenance();
+        let (copy, _) = unsafe { copy_of(resource, Ask::Make) }.unwrap();
+        if stale != RENDER_TARGET {
+            let mut first = HostList::fresh(host).unwrap();
+            unsafe {
+                record(
+                    &mut first,
+                    &[],
+                    &[anywhere(resource, [RENDER_TARGET, stale])],
+                );
+            };
+            run_alone(host, first);
+        }
+        let bytes: Vec<u8> = (0..256 * 32_u32)
+            .map(|at| u8::try_from(at % 233).unwrap() ^ u8::try_from(round).unwrap())
+            .collect();
+        let upload = make(host, Kind::Upload, 256 * 32).unwrap();
+        assert!(ravana_sys::safe::write(upload.cpu, &bytes));
+        let before = fixes();
+        let into = |list: &mut HostList| unsafe {
+            record(list, &[], &[anywhere(resource, [stale, UNORDERED_ACCESS])]);
+        };
+        let back = Some((resource, [UNORDERED_ACCESS, stale]));
+        let lists = if in_order {
+            let mut ahead = HostList::fresh(host).unwrap();
+            into(&mut ahead);
+            let work = upscaler_list(host, &copy, &upload, back);
+            vec![ahead, work]
+        } else {
+            let work = upscaler_list(host, &copy, &upload, back);
+            let mut ahead = HostList::fresh(host).unwrap();
+            into(&mut ahead);
+            vec![ahead, work]
+        };
+        run_in_order(host, lists);
+        assert_eq!(fixed_since(before), wanted, "round {round}");
+        assert_eq!(kept_layout(&copy), Some(stale));
+        assert!(where_stated(&copy));
+        assert_eq!(read_out(host, &copy), bytes);
+        drop(copy);
+        release_last(target);
+    }
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+    TESTED.store(0, Ordering::Relaxed);
+}
+
+/// As [`upscaler_outputs_are_led_in_and_told`], with the title's barrier
+/// from unordered access in a list C after B rather than in B: B leaves
+/// the copy in the layout it took it in, elsewhere than A's barrier left
+/// it, and C's lead-in takes it back there, so C's barrier finds it where
+/// it states: one move led in, one returned, nothing told or disagreeing.
+#[test]
+fn upscaler_outputs_left_elsewhere_are_returned() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    TESTED.store(LAYOUTS, Ordering::Relaxed);
+    let target = title_texture(0x7721_0080_0000, 28, 0x1 | 0x4, RENDER_TARGET);
+    let resource = target.expose_provenance();
+    let (copy, _) = unsafe { copy_of(resource, Ask::Make) }.unwrap();
+    let mut first = HostList::fresh(host).unwrap();
+    unsafe {
+        record(
+            &mut first,
+            &[],
+            &[anywhere(resource, [RENDER_TARGET, GENERIC_READ])],
+        );
+    };
+    run_alone(host, first);
+    let bytes: Vec<u8> = (0..256 * 32_u32)
+        .map(|at| u8::try_from(at % 229).unwrap() ^ 0x3C)
+        .collect();
+    let upload = make(host, Kind::Upload, 256 * 32).unwrap();
+    assert!(ravana_sys::safe::write(upload.cpu, &bytes));
+    let before = fixes();
+    let work = upscaler_list(host, &copy, &upload, None);
+    let mut ahead = HostList::fresh(host).unwrap();
+    unsafe {
+        record(
+            &mut ahead,
+            &[],
+            &[anywhere(resource, [GENERIC_READ, UNORDERED_ACCESS])],
+        );
+    };
+    let mut later = HostList::fresh(host).unwrap();
+    unsafe {
+        record(
+            &mut later,
+            &[],
+            &[anywhere(resource, [UNORDERED_ACCESS, GENERIC_READ])],
+        );
+    };
+    run_in_order(host, vec![ahead, work]);
+    assert!(!where_stated(&copy));
+    run_alone(host, later);
+    assert_eq!(fixed_since(before), [0, 1, 1, 0]);
+    assert_eq!(kept_layout(&copy), Some(GENERIC_READ));
+    assert!(where_stated(&copy));
+    assert_eq!(read_out(host, &copy), bytes);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+    TESTED.store(0, Ordering::Relaxed);
+    drop(copy);
+    release_last(target);
+}
+
+/// On the card with the title's barriers passed with their layouts, the
+/// shapes the first run of level 2 found on the scene's depth, a depth
+/// texture with a stencil plane the upscaler reads: list B, holding the
+/// upscaler's own work and the title's barrier after it, recorded before
+/// list A ahead of it, took the depth where the title left it earlier,
+/// generic read where A takes it from there to the direct queue's generic
+/// read, or depth write where A takes it to generic read. Its bracket
+/// stated 1 was 19 and the title's barrier 19 was 1; or 4 was 1, then 1
+/// was 4. Now B's lead-in takes the depth to the layout B took it in and
+/// the title's barrier is told where it is: nothing disagrees, one move is
+/// led in and one barrier told, and the depth ends in depth write, where
+/// the title's barrier put it. The debug layer, when it is on, says
+/// nothing.
+#[test]
+fn upscaler_depths_are_led_in_and_told() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    TESTED.store(LAYOUTS, Ordering::Relaxed);
+    let rounds = [
+        (GENERIC_READ, DIRECT_GENERIC_READ),
+        (DEPTH_STENCIL_WRITE, GENERIC_READ),
+    ];
+    for (round, (stale, now)) in (0_u64..).zip(rounds) {
+        let depth = title_texture(
+            0x7721_00C0_0000 + round * 0x10_0000,
+            19,
+            0x2,
+            DEPTH_STENCIL_WRITE,
+        );
+        let resource = depth.expose_provenance();
+        let (copy, _) = unsafe { copy_of(resource, Ask::Make) }.unwrap();
+        assert_eq!(kept_layout(&copy), Some(DEPTH_STENCIL_WRITE));
+        if stale != DEPTH_STENCIL_WRITE {
+            let mut first = HostList::fresh(host).unwrap();
+            unsafe {
+                record(
+                    &mut first,
+                    &[],
+                    &[anywhere(resource, [DEPTH_STENCIL_WRITE, stale])],
+                );
+            };
+            run_alone(host, first);
+        }
+        let before = fixes();
+        let mut work = HostList::fresh(host).unwrap();
+        work.use_laid(&copy, super::ACCESS_ANY, Own::Upscale);
+        work.hand_back();
+        unsafe {
+            record(
+                &mut work,
+                &[],
+                &[anywhere(resource, [now, DEPTH_STENCIL_WRITE])],
+            );
+        };
+        let mut ahead = HostList::fresh(host).unwrap();
+        unsafe { record(&mut ahead, &[], &[anywhere(resource, [stale, now])]) };
+        run_in_order(host, vec![ahead, work]);
+        assert_eq!(fixed_since(before), [0, 1, 0, 1], "round {round}");
+        assert_eq!(kept_layout(&copy), Some(DEPTH_STENCIL_WRITE));
+        assert!(where_stated(&copy));
+        drop(copy);
+        release_last(depth);
+    }
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+    TESTED.store(0, Ordering::Relaxed);
 }

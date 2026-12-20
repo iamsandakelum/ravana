@@ -2749,9 +2749,14 @@ struct Needs {
     staged: Vec<(copies::Upload, Staged)>,
     /// The depth copies whose sides it brings up.
     brought: Vec<(Arc<PcTexture>, bool)>,
-    /// Whether a copy the list names is in another state than the list
-    /// takes it in.
+    /// Whether a copy the list names is in another state or layout than the
+    /// list takes it in.
     moving: bool,
+    /// The moves of laid copies it records: to where the list's own work
+    /// took them in, and back to where the title last stated those an
+    /// earlier list's own work left elsewhere
+    /// (`crate::list::barrier::laid::lead`).
+    laid: Vec<crate::list::barrier::laid::lead::Move>,
 }
 
 impl Needs {
@@ -2760,14 +2765,17 @@ impl Needs {
     /// as that notes where they stand.
     fn of(side: &HostList, staged: Vec<(copies::Upload, Staged)>) -> Self {
         let brought = side.twins_at_submission();
-        let moving = side
-            .noted()
-            .iter()
-            .any(|noted| noted.copy.state() != noted.start);
+        let laid = crate::list::barrier::laid::lead::moves(side.laid(), side.chose_any());
+        let moving = !laid.is_empty()
+            || side
+                .noted()
+                .iter()
+                .any(|noted| noted.copy.state() != noted.start);
         Self {
             staged,
             brought,
             moving,
+            laid,
         }
     }
 
@@ -2792,7 +2800,8 @@ impl Needs {
             .iter()
             .filter(|noted| noted.copy.state() != noted.start)
             .map(|noted| family(&noted.copy));
-        uploads.chain(brought).chain(moved)
+        let laid = self.laid.iter().map(|moved| family(&moved.copy));
+        uploads.chain(brought).chain(moved).chain(laid)
     }
 }
 
@@ -2860,7 +2869,9 @@ impl Shared {
     /// `needs` uploads or brings up for it.
     fn name(&mut self, side: &HostList, needs: &Needs) {
         let noted = side.noted().iter().map(|noted| family(&noted.copy));
-        self.named.extend(noted.chain(needs.touched(side)));
+        let laid = side.laid().iter().map(|lay| family(&lay.copy));
+        self.named
+            .extend(noted.chain(laid).chain(needs.touched(side)));
     }
 
     /// Records the lead-in `needs` of the PC list `side` into it, made on
@@ -2877,7 +2888,7 @@ impl Shared {
     ) -> Lead {
         if needs.is_empty() {
             settle(side.noted());
-            side.lay_submitted();
+            side.lay_submitted(&[]);
             return Lead::Unneeded;
         }
         if self.list.is_none() {
@@ -2893,7 +2904,7 @@ impl Shared {
         let recorded = record_lead(list, side, needs, &mut self.pending);
         self.firsts.extend(recorded.firsts);
         settle(side.noted());
-        side.lay_submitted();
+        side.lay_submitted(&recorded.laid);
         Lead::Joined
     }
 
@@ -2937,13 +2948,16 @@ struct Recorded {
     moved: Vec<(Arc<PcTexture>, u32)>,
     /// The copies whose first upload it carries.
     firsts: Vec<Arc<PcTexture>>,
+    /// The moves of laid copies it recorded.
+    laid: Vec<crate::list::barrier::laid::lead::Move>,
 }
 
 /// Records into `lead` the lead-in `needs` of the PC list `side`: the
 /// uploads staged for it, each copy moved to copy-dest for it; then the
-/// sides of depth copies with twins it brings up; and adds to `pending`
-/// the move of each copy it names from its tracked state to the state it
-/// takes it in, for [`record_moves`] to record after.
+/// sides of depth copies with twins it brings up; then the moves of laid
+/// copies, in one call; and adds to `pending` the move of each copy it
+/// names from its tracked state to the state it takes it in, for
+/// [`record_moves`] to record after.
 fn record_lead(
     lead: &mut HostList,
     side: &HostList,
@@ -2954,6 +2968,7 @@ fn record_lead(
         uploaded: Vec::new(),
         moved: Vec::new(),
         firsts: Vec::new(),
+        laid: Vec::new(),
     };
     let mut common = false;
     for (upload, staged) in needs.staged {
@@ -2970,6 +2985,11 @@ fn record_lead(
     }
     for (depth, into_twins) in &needs.brought {
         recorded.moved.extend(lead.bring_twins(depth, *into_twins));
+    }
+    if !needs.laid.is_empty() {
+        let barriers = crate::list::barrier::laid::lead::barriers(&needs.laid);
+        crate::list::barrier::laid::record_textures(lead.list(), &barriers);
+        recorded.laid = needs.laid;
     }
     moves(side.noted(), pending);
     recorded
@@ -3000,7 +3020,7 @@ fn lead_in(host: &Host, side: &HostList, needs: Needs, firsts: &mut Vec<Arc<PcTe
     let noted = side.noted();
     if needs.is_empty() {
         settle(noted);
-        side.lay_submitted();
+        side.lay_submitted(&[]);
         return Lead::Unneeded;
     }
     let moving = needs.moving;
@@ -3014,7 +3034,7 @@ fn lead_in(host: &Host, side: &HostList, needs: Needs, firsts: &mut Vec<Arc<PcTe
     if lead.close().is_ok() {
         firsts.extend(recorded.firsts);
         settle(noted);
-        side.lay_submitted();
+        side.lay_submitted(&recorded.laid);
         return Lead::Made(Box::new(lead));
     }
     for (texture, state) in recorded.moved.into_iter().rev() {
@@ -3043,7 +3063,7 @@ fn refused(side: &HostList, moving: bool) -> Lead {
         tracing::warn!(target: "d3d12", "a lead-in list could not be made: its uploads and twins are left for a later submission");
     }
     settle(side.noted());
-    side.lay_submitted();
+    side.lay_submitted(&[]);
     Lead::Unneeded
 }
 

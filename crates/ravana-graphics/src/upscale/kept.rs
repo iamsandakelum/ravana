@@ -212,7 +212,11 @@ pub(crate) fn copy_frame(
     )?;
     let frame = turn.into_iter().next()?;
     if source.by_title() {
-        list.use_laid(source, crate::list::barrier::laid::ACCESS_COPY_SOURCE);
+        list.use_laid(
+            source,
+            crate::list::barrier::laid::ACCESS_COPY_SOURCE,
+            crate::list::barrier::laid::own::Own::Frame,
+        );
         unsafe { list.list().CopyResource(&frame, source.texture()) };
         list.hand_back();
     } else {

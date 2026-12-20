@@ -532,7 +532,11 @@ pub(super) fn ready(
         return Err("a texture cannot take the state DLSS is told");
     }
     if copy.by_title() {
-        list.use_laid(&copy, crate::list::barrier::laid::ACCESS_ANY);
+        list.use_laid(
+            &copy,
+            crate::list::barrier::laid::ACCESS_ANY,
+            crate::list::barrier::laid::own::Own::Upscale,
+        );
         return Ok((copy, 0));
     }
     list.want(&copy, state);
