@@ -1265,7 +1265,7 @@ pub struct Graphics {
 }
 
 /// The most [`Graphics::tree_distance`] multiplies the game's distance by.
-pub const TREE_DISTANCE_MOST: u8 = 10;
+const TREE_DISTANCE_MOST: u8 = 10;
 
 /// The upscaling Ravana chooses on `card` where none is set: DLSS on an
 /// NVIDIA RTX card whose DLSS files are here and AMD FSR on an AMD card
