@@ -40,7 +40,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ravana_programs::dxil::container::Kind;
-use ravana_programs::emit::binding::{HostWord, TABLE_CBVS, UserWord, WordKind};
+use ravana_programs::emit::binding::{
+    DIRECTORY_SLOT, FAULTS_SLOT, HostWord, IMAGE_SLOT, TABLE_CBVS, UserWord, WordKind,
+};
 use ravana_programs::emit::program::Finished;
 use ravana_programs::emit::translate::HostProgram;
 use ravana_programs::native::{Binding, ResourceKind, RootKind};
@@ -424,7 +426,27 @@ fn entries(slot: u8, size: u32, constant: bool, writes: bool) -> Vec<Binding> {
 /// The bench's compute program on `host`, with its root signature, two
 /// root constant views more where `rooted`.
 fn program(host: &Host, rooted: bool) -> (ID3D12RootSignature, ID3D12PipelineState) {
-    let source = if rooted { PROGRAM_ROOTED } else { PROGRAM };
+    compiled_program(host, if rooted { PROGRAM_ROOTED } else { PROGRAM })
+}
+
+/// The root signature of the bench's programs reading their tables'
+/// buffers through their records: sixteen user dwords, [`PROGRAM`]'s root
+/// views, the two root constant views more where `rooted`, then the image
+/// of the view heap, the directory and the fault list.
+pub(super) fn records_root(rooted: bool) -> String {
+    let constants = if rooted {
+        ", CBV(b128, space=1), CBV(b129, space=1)"
+    } else {
+        ""
+    };
+    format!(
+        "RootConstants(num32BitConstants=16, b0), CBV(b1), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)){constants}, SRV(t246, space=1), SRV(t254, space=1), UAV(u253, space=1)"
+    )
+}
+
+/// The compute program `source` on `host`, with the root signature it
+/// names.
+fn compiled_program(host: &Host, source: &str) -> (ID3D12RootSignature, ID3D12PipelineState) {
     let code = ravana_d3d::compile_hlsl(source, "main", "cs_5_1").unwrap();
     let root: ID3D12RootSignature = unsafe { host.device().CreateRootSignature(0, &code) }.unwrap();
     let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -584,6 +606,79 @@ pub(super) fn pipeline_with(
         folded: OnceLock::new(),
         runs: Default::default(),
     }
+}
+
+/// [`pipeline_with`] reading all three tables through lists, as a program
+/// translated to read buffers through their records reads them: every
+/// shader view of its tables through its record, the image, the directory
+/// and the fault list bound as root views after its other parameters, and
+/// sixteen user dwords, the copies' base, the fed heap's start and bytes,
+/// the image's slots and each table's byte in it among them; its constant
+/// buffers as root constant views where `rooted`.
+pub(super) fn pipeline_reading_records(host: &Host, rooted: bool) -> HostPipeline {
+    let mut made = pipeline_with(host, [true; 3], true, rooted);
+    let rooted = made
+        .stages
+        .first()
+        .is_some_and(|stage| !stage.roots.table_cbvs.is_empty());
+    let source = format!(
+        "#define BENCH_ROOT \"{}\"\n[RootSignature(BENCH_ROOT)]\n[numthreads(64, 1, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) {{}}\n",
+        records_root(rooted)
+    );
+    let (root, pipeline) = compiled_program(host, &source);
+    made.root = root;
+    made.pipeline = pipeline;
+    let stage = &mut made.stages[0];
+    let resources = stage.translation.resources.clone();
+    let reads: Vec<(u8, u32)> = resources
+        .iter()
+        .filter(|binding| binding.kind == ResourceKind::Srv)
+        .map(|binding| (binding.slot, binding.table_offset / 8))
+        .collect();
+    let mut program = stage.translation.program.clone();
+    let host_word = |index: u32, slot: u32, kind: HostWord| UserWord {
+        index,
+        slot,
+        kind: WordKind::Host(kind),
+        dword: 0,
+    };
+    program.user_words.extend([
+        host_word(7, 0, HostWord::CopiesBase),
+        host_word(8, 0, HostWord::FedStart),
+        host_word(9, 0, HostWord::FedLength),
+        host_word(10, 0, HostWord::ImageSlots),
+        host_word(11, 2, HostWord::TableRecords),
+        host_word(12, 3, HostWord::TableRecords),
+        host_word(13, 4, HostWord::TableRecords),
+    ]);
+    program.finished.user_dwords = 16;
+    program
+        .finished
+        .root_srvs
+        .extend([IMAGE_SLOT, DIRECTORY_SLOT]);
+    program.finished.root_uavs.push(FAULTS_SLOT);
+    program.record_reads = reads.clone();
+    program.record_reads.sort_unstable();
+    stage.translation = Arc::new(Translation::held_whole(
+        program,
+        stage.translation.stores,
+        stage.translation.group,
+        resources,
+    ));
+    stage.plan = std::mem::take(&mut stage.plan).records(&reads);
+    let own = if rooted { 6 } else { 4 };
+    let view = |slot: u32, parameter: u32| RootView {
+        slot,
+        parameter,
+        tabled: false,
+    };
+    stage.roots.user = Some((0, 16));
+    stage
+        .roots
+        .srvs
+        .extend([view(IMAGE_SLOT, own), view(DIRECTORY_SLOT, own + 1)]);
+    stage.roots.uavs.push(view(FAULTS_SLOT, own + 2));
+    made
 }
 
 /// The materials of a frame's calls: runs of one to six calls of one

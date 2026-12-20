@@ -363,12 +363,34 @@ pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches 
     }
 }
 
+/// The switches what records read stands on, each on unless `0`: the
+/// address map, the view heaps' images, the fed graphics heap whose sends
+/// carry them, and the slots' shader words.
+const RECORDS_NEED: [&str; 4] = [
+    "RAVANA_ADDRESS_MAP",
+    "RAVANA_HEAP_IMAGE",
+    "RAVANA_HEAP_FEED",
+    "RAVANA_SHADER_WORDS",
+];
+
 /// Whether buffers read through a table's entries are read through their
 /// records ([`crate::lower::options::HostFacts::buffer_records`]), as
-/// `read` gives `RAVANA_BUFFER_RECORDS`: only at `1`, until the runtime's
-/// draws bind what such programs read.
+/// `read` gives the switches: `RAVANA_BUFFER_RECORDS` at `1`, with none of
+/// what they stand on ([`RECORDS_NEED`]) at `0`, so the stage turns on
+/// whole or not at all.
 pub fn buffer_records(read: impl Fn(&str) -> Option<String>) -> bool {
     read("RAVANA_BUFFER_RECORDS").as_deref() == Some("1")
+        && RECORDS_NEED
+            .iter()
+            .all(|name| read(name).as_deref() != Some("0"))
+}
+
+/// The views of the address map's run, as `read` gives
+/// `RAVANA_ADDRESS_RUN`, a whole number, spaces around it ignored
+/// ([`crate::emit::binding::copies_run`]).
+pub fn address_run(read: impl Fn(&str) -> Option<String>) -> u32 {
+    let asked = read("RAVANA_ADDRESS_RUN").and_then(|text| text.trim().parse::<i64>().ok());
+    crate::emit::binding::copies_run(asked)
 }
 
 /// The float forms an NVIDIA host takes, as `RAVANA_HOST_FLOAT`'s `text`
@@ -673,12 +695,58 @@ fn number(text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GroupSync, LadderSwitches, LoopLimit, LoopsWave, Optimisation, SeeThrough, Steps,
-        WaveForms, WaveLocal, WaveWide, host_float, host_wave, ladder_switches, lower_switches,
-        rdna_float,
+        GroupSync, LadderSwitches, LoopLimit, LoopsWave, Optimisation, RECORDS_NEED, SeeThrough,
+        Steps, WaveForms, WaveLocal, WaveWide, address_run, buffer_records, host_float, host_wave,
+        ladder_switches, lower_switches, rdna_float,
     };
     use crate::dxil::Passes;
     use crate::dxil::container::Kind;
+
+    /// Records are read only with `RAVANA_BUFFER_RECORDS` at `1` and every
+    /// switch they stand on left on; any of those at `0` turns them off.
+    #[test]
+    fn records_turn_on_with_what_they_stand_on() {
+        let records = |set: &[(&str, &str)]| {
+            buffer_records(|name: &str| {
+                set.iter()
+                    .find(|&&(held, _)| held == name)
+                    .map(|&(_, value)| value.to_owned())
+            })
+        };
+        assert!(!records(&[]));
+        assert!(!records(&[("RAVANA_BUFFER_RECORDS", "0")]));
+        assert!(!records(&[("RAVANA_BUFFER_RECORDS", "2")]));
+        assert!(records(&[("RAVANA_BUFFER_RECORDS", "1")]));
+        assert!(records(&[
+            ("RAVANA_BUFFER_RECORDS", "1"),
+            ("RAVANA_ADDRESS_MAP", "1"),
+        ]));
+        for name in RECORDS_NEED {
+            assert!(
+                !records(&[("RAVANA_BUFFER_RECORDS", "1"), (name, "0")]),
+                "{name}"
+            );
+        }
+    }
+
+    /// The run is 16,384 views unless set, held to 4,096 to 131,072 and
+    /// rounded down to 64; text that is no whole number leaves it unset.
+    #[test]
+    fn reads_the_address_run() {
+        let run = |text: Option<&'static str>| {
+            address_run(move |name: &str| {
+                assert_eq!(name, "RAVANA_ADDRESS_RUN");
+                text.map(str::to_owned)
+            })
+        };
+        assert_eq!(run(None), 16_384);
+        assert_eq!(run(Some(" 8192 ")), 8_192);
+        assert_eq!(run(Some("8200")), 8_192);
+        assert_eq!(run(Some("100")), 4_096);
+        assert_eq!(run(Some("1000000")), 1 << 17);
+        assert_eq!(run(Some("-5")), 16_384);
+        assert_eq!(run(Some("many")), 16_384);
+    }
 
     /// The host wave is the card's widest unless the switch names a power
     /// of two the card's waves can have: an RDNA card's 32 is taken, an

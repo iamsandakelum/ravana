@@ -441,10 +441,13 @@ impl Host {
     /// the compatibility layer that runs Windows programs on Linux, whether
     /// programs report their events, `RAVANA_SHADER_EVENTS=1`, and whether
     /// they hold raw accesses' bytes below 2 GiB, under the compatibility
-    /// layer on an NVIDIA card unless `RAVANA_LAYER_BOUNDED_OFFSETS` is 0.
-    /// Buffers are not read through their records, as no draw binds the
-    /// heap image yet.
+    /// layer on an NVIDIA card unless `RAVANA_LAYER_BOUNDED_OFFSETS` is 0;
+    /// and whether buffers are read through their records,
+    /// `RAVANA_BUFFER_RECORDS` with what it stands on, through the fed heap
+    /// first, a split page's sub-page from the address map's first split
+    /// value.
     pub fn facts(&self) -> HostFacts {
+        let records = crate::draw::records::on();
         HostFacts {
             null_slot: self.views.null_slot(),
             title_slots: crate::descriptor::pc::title_slots(self.views),
@@ -462,9 +465,13 @@ impl Host {
             layered: ravana_sys::layer::layered(),
             events: crate::draw::shader_events::on(),
             bounded_offsets: crate::layer::bounded_offsets(self),
-            buffer_records: false,
-            split_first: 0,
-            fed_path: false,
+            buffer_records: records,
+            split_first: if records {
+                crate::memory::address::split_first()
+            } else {
+                0
+            },
+            fed_path: records && crate::memory::feed::wanted(),
         }
     }
 

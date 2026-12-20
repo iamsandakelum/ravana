@@ -31,6 +31,11 @@
 //! was copied into, which the list then names, as the view it would have
 //! made. With `RAVANA_RECORD_SLOTS`, a list names the staged slot it found
 //! for a record again while the moves stand, the words the same as without.
+//! In a process of its own, with `RAVANA_BUFFER_RECORDS`, a placed view of a
+//! buffer whose record reads by address has no staged view made at the
+//! write or at the bind of a table its fill was copied into, left to
+//! records, and a list reading it through its record names the null slot;
+//! one whose record does not is made at the write as before.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -157,6 +162,7 @@ fn plan_of(kinds: &[ResourceKind]) -> SlotPlan {
         given_key: 0,
         listed: None,
         listed_key: 0,
+        records: Vec::new(),
     }
 }
 
@@ -1186,6 +1192,7 @@ fn plan_reading(read: &[u32]) -> SlotPlan {
         given_key: 0,
         listed: None,
         listed_key: 0,
+        records: Vec::new(),
     }
 }
 
@@ -1705,4 +1712,97 @@ fn low_title() -> Option<u64> {
     };
     let start = ravana_sys::vm::allocate(None, 64 << 10, 0x20_3000, 0x04, placement).ok()?;
     u64::try_from(start).ok()
+}
+
+/// The child test of views left to records, in a process of its own.
+const LEFT_CHILD: &str = "tests::table_lists::left_to_records_child";
+
+/// In a process of its own: views of placed buffers read by address are
+/// left to records, [`left_to_records_child`].
+#[test]
+fn views_read_by_address_are_left_to_records() {
+    crate::tests::in_own_process(LEFT_CHILD);
+}
+
+/// The body of [`views_read_by_address_are_left_to_records`], records read
+/// and `RAVANA_VIEWS_AHEAD` on, past the mirrored slots of a large heap: a
+/// placed raw view of the fed heap written there has no staged view made at
+/// the write, and neither has one written into a heap no list reads and
+/// copied there at the bind of the table its fill noted, each counted as
+/// left to records; a placed raw view of memory the address map has not
+/// placed has its staged view made at the write as before. A list reading
+/// the three through their records names the null slot for the first two
+/// and the staged view of the third, making none.
+#[test]
+fn left_to_records_child() {
+    if !crate::tests::own_process(LEFT_CHILD) {
+        return;
+    }
+    let Some((_turn, host)) = super::records::begin_records() else {
+        return;
+    };
+    let Some(fed) = super::records::fed_heap(host, 0x1E_8000_0000, |_| {}) else {
+        return;
+    };
+    crate::memory::address::pass(host);
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let source = cpu_heap(1);
+    let source_state = unsafe { Object::<DescriptorHeap>::state(source) };
+    let Some(start) = low_title() else {
+        assert_eq!(unsafe { release(views) }, 0);
+        return;
+    };
+    let region = pc.staged().unwrap();
+    let past = pc.sizing().mirrored + 50;
+    let _ = crate::draw::records::take_counts();
+    crate::descriptor::staged::ahead::TESTED.set(true);
+    let before = region.standing();
+    super::records::placed_raw(state, past, fed + 0x100, 64);
+    let at_write = region.standing() - before;
+    super::records::placed_raw(source_state, 0, fed + 0x200, 64);
+    let at = state.handle(past + 1).unwrap();
+    let from = source_state.handle(0).unwrap();
+    unsafe { simple(std::ptr::null_mut(), 1, at, from, 0) };
+    let layout = ONE_SLOT.as_ptr().expose_provenance() as u64;
+    crate::descriptor::staged::ahead::table_bound(at as u64, layout);
+    let at_bind = region.standing() - before - at_write;
+    super::records::placed_raw(state, past + 2, start, 64);
+    let inexact = region.standing() - before - at_write - at_bind;
+    crate::descriptor::staged::ahead::TESTED.set(false);
+    let kinds = [past, past + 1, past + 2].map(|slot| super::records::read_by_address(state, slot));
+    let plan = TablePlan {
+        slots: vec![plan_of(&[ResourceKind::Srv; 3])],
+        order: Vec::new(),
+    }
+    .records(&[(1, 0), (1, 1), (1, 2)])
+    .slots
+    .swap_remove(0);
+    let table = table_in(state, past, &plan);
+    let mut list = HostList::fresh(host).unwrap();
+    let words = CardHeaps {
+        host,
+        list: &mut list,
+        title: [views.expose_provenance(), 0],
+    }
+    .list(&table)
+    .unwrap();
+    let after_list = region.standing() - before;
+    let staged = region.holds(words[2]);
+    let counted = crate::draw::records::take_counts();
+    assert!(list.reset().is_ok());
+    drop((list, pc));
+    assert_eq!(unsafe { release(source) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    let freed = usize::try_from(start).unwrap();
+    assert!(unsafe { ravana_sys::vm::free(freed, 0, 0x8000) }.is_ok());
+    assert_eq!(kinds, [true, true, false]);
+    assert_eq!((at_write, at_bind, inexact, after_list), (0, 0, 1, 1));
+    let null = host.views().null_slot();
+    assert_eq!((words[0], words[1]), (null, null));
+    assert!(staged);
+    assert_eq!(counted, [0, 0, 2, 1, 3]);
 }

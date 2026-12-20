@@ -15,8 +15,14 @@
 //! end; a wide table of 128 entries reading 9; and a table of a program
 //! whose reads are not known, as a replacement's. Off, a list made makes a
 //! word for each of its entries; on, for those listed alone, the counts a
-//! bind. A bench, run by hand in release, times binds of the wide table's
-//! list held and binds making it, the switch off and on in turn.
+//! bind. In a process of its own, with `RAVANA_BUFFER_RECORDS`: a table's
+//! binds with records read and not give the same words but the null slot
+//! for the entries whose records read by address, the word the passes after
+//! a program make for such an entry being the one the list made with
+//! records not read; the same slots are noted and the same words made, and
+//! those entries are not readied. A bench, run by hand in release, times
+//! binds of the wide table's list held and binds making it, the switch off
+//! and on in turn.
 
 use std::ffi::c_void;
 
@@ -30,8 +36,8 @@ use crate::draw::binder::{Fresh, Heaps};
 use crate::draw::heap_pass::{SLOTS_NOTED_TESTED, SlotsNoted};
 use crate::draw::listing::{self, Listing, WORDS_READ_TESTED};
 use crate::draw::plan::{SlotPlan, TablePlan};
-use crate::draw::run::{CardHeaps, WORDS_MADE_TESTED};
-use crate::draw::tables::{Covered, FreshKey, records_hash_of};
+use crate::draw::run::{CardHeaps, READIED_TESTED, WORDS_MADE_TESTED};
+use crate::draw::tables::Covered;
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::object::Object;
@@ -99,26 +105,18 @@ fn table_at<'a>(
     }
 }
 
-/// Binds `table`, from title slot `slot` of `state`, through its list on
-/// `card`: what the bind left, the readying read at the table's place
-/// under the key the list holds it by, and each word it left out made
-/// again as the passes after a program make it.
-fn bind(card: &mut CardHeaps<'_>, state: &DescriptorHeap, slot: u32, table: &Fresh<'_>) -> Bound {
+/// Binds `table` through its list on `card`: what the bind left, the
+/// readying read at the table's place under the key the list holds it by,
+/// and each word it left out made again as the passes after a program make
+/// it.
+fn bind(card: &mut CardHeaps<'_>, table: &Fresh<'_>) -> Bound {
     card.list.listed.begin_bind();
     SLOTS_NOTED_TESTED.set(Some(Vec::new()));
     WORDS_MADE_TESTED.set(0);
     let words = card.list(table).unwrap().to_vec();
     let made = WORDS_MADE_TESTED.get();
     let noted = SLOTS_NOTED_TESTED.take().unwrap();
-    let start = state.handle(slot).unwrap();
-    let inside = table.count.min(state.count() - slot);
-    let records = unsafe { records_hash_of(start, inside, Listing::of(table, inside)) };
-    let key = FreshKey {
-        handle: start as u64,
-        count: table.count,
-        hash: records ^ table.plan.by_address_key() ^ listing::key(table),
-        written: card.list.scratch.written(),
-    };
+    let key = card.list_key(table).unwrap();
     let covered = card
         .list
         .listed
@@ -264,12 +262,12 @@ fn binds(
         (places.again, alone(&plans.sparse)),
         (places.sparse, (&plans.picking, &picked[..])),
     ] {
-        bound.push(bind(&mut card, state, slot, &table_at(state, slot, read)));
+        bound.push(bind(&mut card, &table_at(state, slot, read)));
     }
     crate::descriptor::staged::MIRRORED_TESTED.set(true);
     for _ in 0..2 {
         let table = table_at(state, places.mirrored, alone(&plans.mirrored));
-        bound.push(bind(&mut card, state, places.mirrored, &table));
+        bound.push(bind(&mut card, &table));
     }
     crate::descriptor::staged::MIRRORED_TESTED.set(false);
     for (slot, plan) in [
@@ -279,12 +277,7 @@ fn binds(
         (places.wide, &plans.wide),
         (places.unknown, &plans.unknown),
     ] {
-        bound.push(bind(
-            &mut card,
-            state,
-            slot,
-            &table_at(state, slot, alone(plan)),
-        ));
+        bound.push(bind(&mut card, &table_at(state, slot, alone(plan))));
     }
     assert!(list.reset().is_ok());
     crate::draw::lists::TESTED.set((false, false));
@@ -470,4 +463,124 @@ fn lists_making_words_bench() {
             ratios.len()
         );
     }
+}
+
+/// The child test of lists of records read by address, in a process of
+/// its own.
+const RECORD_WORDS_CHILD: &str = "tests::list_words_read::record_words_child";
+
+/// In a process of its own: lists give the entries whose records read by
+/// address the null slot and bind alike otherwise, [`record_words_child`].
+#[test]
+fn lists_of_records_read_by_address_bind_alike_otherwise() {
+    crate::tests::in_own_process(RECORD_WORDS_CHILD);
+}
+
+/// The body of [`lists_of_records_read_by_address_bind_alike_otherwise`], on
+/// a title heap as large as the card's view heap: a sparse table past the
+/// mirrored slots of placed raw views in the fed heap and typed views of a
+/// buffer object, whose program reads five entries through their records,
+/// three of them by address, and one more of the fed heap through its view.
+/// Bound through its list with records not read and then read, each on a
+/// list of its own: the same words but the null slot for the three, whose
+/// words the passes after a program make are those the list made without
+/// records; the same slots noted and words made; the three not readied.
+#[test]
+fn record_words_child() {
+    if !crate::tests::own_process(RECORD_WORDS_CHILD) {
+        return;
+    }
+    let Some((_turn, host)) = super::records::begin_records() else {
+        return;
+    };
+    let _calm = crate::descriptor::aside::hold_off();
+    let Some(fed) = super::records::fed_heap(host, 0x1E_8000_0000, |_| {}) else {
+        return;
+    };
+    crate::memory::address::pass(host);
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let past = pc.sizing().mirrored + 600;
+    let title = vec![0_u8; 8192 + 256];
+    let object = buffer(on_256(&title));
+    write_typed(state, object, [2, 5, 9].map(|at| past + at).into_iter());
+    for (number, at) in [(1, 0x100), (4, 0x200), (6, 0x300), (11, 0x400)] {
+        super::records::placed_raw(state, past + number, fed + at, 64);
+    }
+    let by_address = [1, 4, 6];
+    assert!(
+        by_address
+            .iter()
+            .all(|&number| super::records::read_by_address(state, past + number))
+    );
+    let declared = [1, 2, 4, 5, 6, 9, 11];
+    let bindings: Vec<Binding> = declared
+        .iter()
+        .map(|&number| Binding {
+            kind: ResourceKind::Srv,
+            root: RootKind::Table,
+            table_offset: 8 * number,
+            lower_bound: 0,
+            stride: 32,
+            descriptor_dwords: 4,
+            user_data: 0,
+            slot: 1,
+        })
+        .collect();
+    let plan = TablePlan::of(&bindings, &[])
+        .lists_read(Some(&declared.map(|number| (1, number))))
+        .records(&[1, 2, 4, 6, 9].map(|number| (1, number)))
+        .slots
+        .swap_remove(0);
+    readying(true);
+    WORDS_READ_TESTED.set(Some(true));
+    let table = table_at(state, past, (&plan, &[]));
+    let title_heaps = [views.expose_provenance(), 0];
+    let bind_with = |records: bool| {
+        crate::draw::records::TESTED.store(records, std::sync::atomic::Ordering::Relaxed);
+        let mut list = HostList::fresh(host).unwrap();
+        let mut card = CardHeaps {
+            host,
+            list: &mut list,
+            title: title_heaps,
+        };
+        READIED_TESTED.set(0);
+        let bound = bind(&mut card, &table);
+        let readied = READIED_TESTED.get();
+        let again: Vec<u32> = by_address
+            .iter()
+            .map(|&number| card.listed_word((table.handle, table.count), &plan, number))
+            .collect::<Option<_>>()
+            .unwrap();
+        assert!(list.reset().is_ok());
+        (bound, readied, again)
+    };
+    let (off, off_readied, _) = bind_with(false);
+    let (on, on_readied, again) = bind_with(true);
+    readying(false);
+    WORDS_READ_TESTED.set(None);
+    drop(pc);
+    let let_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    let null = host.views().null_slot();
+    for (number, (&was, &now)) in (0_u32..).zip(off.words.iter().zip(&on.words)) {
+        if by_address.contains(&number) {
+            assert_eq!(now, null, "entry {number}");
+        } else {
+            assert_eq!(now, was, "entry {number}");
+        }
+    }
+    let made_again: Vec<u32> = by_address
+        .iter()
+        .map(|&number| off.words[usize::try_from(number).unwrap()])
+        .collect();
+    assert_eq!(again, made_again);
+    assert_eq!(off.noted, on.noted);
+    assert_eq!(off.made, on.made);
+    assert_eq!((off_readied, on_readied), (7, 4));
 }

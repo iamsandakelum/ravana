@@ -812,8 +812,10 @@ impl<'a> Tables<'a> {
 /// Where the dispatch's bind made its table afresh and the table reaches
 /// the view, the scratch slot it was made in, or where it took the table's
 /// list and the list reaches the view, the slot the list names, a word the
-/// list left out, `RAVANA_LIST_WORDS_READ`, made now as the list makes its
-/// words, its copy made readable as the bind makes its own entries; else
+/// list left out, `RAVANA_LIST_WORDS_READ`, or the null slot it gave an
+/// entry the program reads through its record by address, which names no
+/// view, made now as the list makes a word read through a view, its copy
+/// made readable as the bind makes its own entries; else
 /// its mirrored slot, readied as a draw readies its table's entries, when
 /// the slot shows it.
 fn readied(
@@ -842,12 +844,15 @@ fn readied(
         Some((word, u32::try_from(words.len()).ok()?))
     });
     if let Some((word, count)) = listed {
+        let null = card.host.views().null_slot();
         let left_out = tables
             .plan
             .slots
             .iter()
             .find(|plan| plan.slot == place.slot)
-            .filter(|plan| !listing::makes(plan, number));
+            .filter(|plan| {
+                !listing::makes(plan, number) || (word == null && plan.reads_record(number))
+            });
         let word = match left_out {
             Some(plan) => card.listed_word((*table, count), plan, number)?,
             None => word,

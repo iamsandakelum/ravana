@@ -85,6 +85,18 @@ pub const fn split_first(run: u32) -> u32 {
     run - run / 8
 }
 
+/// The views of the copies run `asked` asks for: 16,384 where it asks
+/// nothing a view count can be, held to 4,096 to 131,072, rounded down to a
+/// multiple of 64.
+pub fn copies_run(asked: Option<i64>) -> u32 {
+    asked
+        .and_then(|views| u32::try_from(views).ok())
+        .unwrap_or(16_384)
+        .clamp(4_096, 1 << 17)
+        / 64
+        * 64
+}
+
 /// The first root CBV register, in the root views' space, of the constant
 /// buffers a program reads from its tables' entries as root constant views
 /// (`HostFacts::lists_by_address`): the program's `k`-th such entry, as
@@ -504,6 +516,9 @@ mod tests {
         assert_eq!(super::NOT_EXACT >> 20 & 0xF, 4);
         assert_eq!(super::DESCRIPTOR_BYTE, super::KIND_BYTE + 4);
         assert_eq!(super::split_first(16_384), 14_336);
+        assert_eq!(super::copies_run(None), 16_384);
+        assert_eq!(super::copies_run(Some(4_100)), 4_096);
+        assert_eq!(super::copies_run(Some(-1)), 16_384);
     }
 
     /// The user data covers the highest word, in rows of four; spilled

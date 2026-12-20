@@ -55,7 +55,12 @@
 //! in the title's graphics heap fed on the card, as most of the game's
 //! buffers do, so the copy every find of them gives is the heap's one; with
 //! `RAVANA_BENCH_SAMPLES=1` the whole-frames bench samples the list
-//! threads' stacks (`super::sampler`).
+//! threads' stacks (`super::sampler`). With `RAVANA_BUFFER_RECORDS=1` the
+//! game-shaped scene's programs read every shader view of their tables
+//! through its record, as programs translated so do, the view heaps keep
+//! images and the address map places the scene's memory: the fed heap
+//! before the materials' records are written, the per-draw memory as the
+//! warming frames view it.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -72,7 +77,8 @@ use windows::core::Interface;
 
 use super::binds::{
     Named, PIECE, RECORDS, RING, Scene, Span, Ways, buffer_description, fill, heap_at, materials,
-    object_at, pipeline_with, raw_words, ring_heap, scene_shaped, view_heap, write_material,
+    object_at, pipeline_reading_records, pipeline_with, raw_words, records_root, ring_heap,
+    scene_shaped, view_heap, write_material,
 };
 use crate::descriptor::copy::simple;
 use crate::descriptor::heap::DescriptorHeap;
@@ -185,6 +191,18 @@ float4 corner(uint id : SV_VertexID) : SV_Position {
 [RootSignature(BENCH_ROOT)]
 float4 paint() : SV_Target { return float4(0, 1, 0, 1); }
 "#;
+
+/// The draws' programs under a root signature the bench defines before
+/// them as `BENCH_ROOT`.
+const PAINT_BODY: &str = r"
+[RootSignature(BENCH_ROOT)]
+float4 corner(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+[RootSignature(BENCH_ROOT)]
+float4 paint() : SV_Target { return float4(0, 1, 0, 1); }
+";
 
 /// [`PAINT`] under the rooted bench program's root signature, two root
 /// constant views more.
@@ -1474,7 +1492,22 @@ fn tell_blocks(load: Load, taken: u64) {
     );
 }
 
-/// Runs whole frames of `calls`, [`FRAMES_WARMING`] first, then idle and
+/// Runs [`FRAMES_WARMING`] whole frames of `writers` untold, the probes
+/// waking beside, the address map's helper passing after each where records
+/// are read, as its thread would, so the per-draw memory they view is
+/// placed by the frames told.
+fn warm(calls: Calls<'_>, writers: &[Writer], probes: &Probes) {
+    let warming = Crowd::default();
+    for frame in 0..FRAMES_WARMING {
+        let _ = whole_frame(calls, writers, frame, (probes, &warming, 0));
+        if let Some(host) = crate::host::host().filter(|_| crate::draw::records::on()) {
+            crate::memory::address::pass(host);
+        }
+    }
+}
+
+/// Runs whole frames of `calls`, [`FRAMES_WARMING`] first ([`warm`]), then
+/// idle and
 /// with the fast cores crowded in turn, [`FRAME_BLOCKS`] times, the probes
 /// waking beside, and tells each kind; lets the lists, the writers' heaps
 /// and the ring of per-draw memory go after.
@@ -1522,10 +1555,7 @@ fn bench_frames(calls: Calls<'_>) {
         let probing: Vec<_> = (0..PROBES)
             .map(|_| scope.spawn(|| probe(&probes)))
             .collect();
-        let warming = Crowd::default();
-        for frame in 0..FRAMES_WARMING {
-            let _ = whole_frame(calls, &writers, frame, (&probes, &warming, 0));
-        }
+        warm(calls, &writers, &probes);
         let _ = crate::draw::run::told_run_parts();
         let _ = crate::descriptor::staged::take_told();
         let _ = crate::draw::lists::take_had();
@@ -1609,14 +1639,25 @@ fn one_signature(kind: u32, stride: u32) -> *mut c_void {
     out
 }
 
-/// The game-shaped scene: [`GAME_BUFFERS`] buffers to read and
-/// [`GAME_WRITTEN`] to write in fresh title memory, which with
+/// Whether the bench's programs read buffers through their records:
+/// `RAVANA_BUFFER_RECORDS` as the runtime reads it.
+fn reads_records() -> bool {
+    ravana_programs::emit::switches::buffer_records(|name| std::env::var(name).ok())
+}
+
+/// The game-shaped scene on `host`'s card: [`GAME_BUFFERS`] buffers to read
+/// and [`GAME_WRITTEN`] to write in fresh title memory, which with
 /// `RAVANA_BENCH_FED=1` is a reservation of the title's graphics heap, fed
 /// on the card, [`GAME_MATERIALS`] materials' records over them, and a ring
 /// of `slots` slots with a staged region, the materials' first two tables
 /// laid in it for good as [`persistent_slot`] says for the busy streets or
-/// not, `streets`.
-fn game_scene(slots: u32, streets: bool) -> Scene {
+/// not, `streets`. With records read, the heaps keep images and the fed
+/// heap is made and placed in the address map before any record is
+/// written.
+fn game_scene(host: &crate::host::Host, slots: u32, streets: bool) -> Scene {
+    let records = reads_records();
+    crate::draw::records::TESTED.store(records, Ordering::Relaxed);
+    crate::descriptor::heap_image::TESTED.store(records, Ordering::Relaxed);
     let pieces = u64::from(GAME_BUFFERS + GAME_WRITTEN) + 1;
     let memory = vec![0_u8; usize::try_from(pieces * PIECE).unwrap_or(0)];
     let first = (memory.as_ptr().expose_provenance() as u64).next_multiple_of(PIECE);
@@ -1629,6 +1670,10 @@ fn game_scene(slots: u32, streets: bool) -> Scene {
         );
         crate::memory::feed::TESTED.store(true, Ordering::Relaxed);
         crate::memory::feed::hooked();
+        if records {
+            let _ = crate::memory::table::find(host, first, PIECE);
+            crate::memory::address::pass(host);
+        }
     }
     let at = |piece: u32| first + u64::from(piece) * PIECE;
     let buffers: Vec<u64> = (0..GAME_BUFFERS).map(at).collect();
@@ -1674,23 +1719,42 @@ fn game_scene(slots: u32, streets: bool) -> Scene {
 
 /// The bench's compute pipeline on `host`, its three tables read through
 /// lists, their constant buffers as root constant views unless
-/// `RAVANA_LISTS_BY_ADDRESS` is 0.
+/// `RAVANA_LISTS_BY_ADDRESS` is 0, their shader views through their records
+/// where records are read.
 fn pipeline_of(host: &crate::host::Host) -> HostPipeline {
+    if crate::draw::records::on() {
+        return pipeline_reading_records(host, crate::draw::lists::by_address());
+    }
     pipeline_with(host, [true; 3], true, crate::draw::lists::by_address())
 }
 
 /// A graphics pipeline on `host` drawing [`PAINT`] into a target of
 /// eight-bit RGBA, its pixel stage bound as `made`'s one stage is, with
 /// [`PAINT_ROOTED`]'s two root constant views more where that stage reads
-/// its tables' constant buffers so.
+/// its tables' constant buffers so, and under [`records_root`] where it
+/// reads their buffers through their records.
 fn painter(host: &crate::host::Host, made: HostPipeline) -> HostPipeline {
     let rooted = made
         .stages
         .first()
         .is_some_and(|stage| !stage.roots.table_cbvs.is_empty());
-    let source = if rooted { PAINT_ROOTED } else { PAINT };
-    let vertex = ravana_d3d::compile_hlsl(source, "corner", "vs_5_1").unwrap();
-    let pixel = ravana_d3d::compile_hlsl(source, "paint", "ps_5_1").unwrap();
+    let records = made.stages.first().is_some_and(|stage| {
+        stage
+            .roots
+            .srvs
+            .iter()
+            .any(|view| view.slot == ravana_programs::emit::binding::IMAGE_SLOT)
+    });
+    let source = match (records, rooted) {
+        (true, _) => format!(
+            "#define BENCH_ROOT \"{}\"\n{PAINT_BODY}",
+            records_root(rooted)
+        ),
+        (false, true) => PAINT_ROOTED.to_owned(),
+        (false, false) => PAINT.to_owned(),
+    };
+    let vertex = ravana_d3d::compile_hlsl(&source, "corner", "vs_5_1").unwrap();
+    let pixel = ravana_d3d::compile_hlsl(&source, "paint", "ps_5_1").unwrap();
     let root: ID3D12RootSignature =
         unsafe { host.device().CreateRootSignature(0, &vertex) }.unwrap();
     let mut description = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -1902,7 +1966,7 @@ fn calls_through_title_lists_game_shaped() {
         return;
     };
     ravana_watch::place_helper();
-    let scene = game_scene(host.views().views, false);
+    let scene = game_scene(host, host.views().views, false);
     bench_scene(host, &scene, (Shape::Game, Run::Each));
 }
 
@@ -1924,7 +1988,7 @@ fn calls_written_down_game_shaped() {
         return;
     };
     ravana_watch::place_helper();
-    let scene = game_scene(host.views().views, false);
+    let scene = game_scene(host, host.views().views, false);
     bench_scene(host, &scene, (Shape::Game, Run::Written));
 }
 
@@ -1956,7 +2020,7 @@ fn game_frames_through_the_list_threads() {
     } else {
         (host.views().views, Shape::Game)
     };
-    let scene = game_scene(slots, streets);
+    let scene = game_scene(host, slots, streets);
     let ways = &crate::descriptor::staged::ahead::apart::WAYS;
     *ways.lock().unwrap_or_else(PoisonError::into_inner) = Some(|| Ways::GAME.take());
     bench_scene(host, &scene, (shape, Run::Frames));

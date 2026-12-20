@@ -58,6 +58,12 @@ pub struct SlotPlan {
     /// lists making only those words fold into their key, so they are told
     /// apart from lists making others: 0 for none.
     pub listed_key: u64,
+    /// The descriptors, by number, sorted, whose buffers its program reads
+    /// through their records, as the translation names them
+    /// ([`TablePlan::records`]): a bind gives each whose record reads by
+    /// address the null slot in its list and readies nothing for it
+    /// (`super::records`).
+    pub records: Vec<u32>,
 }
 
 impl SlotPlan {
@@ -97,6 +103,12 @@ impl SlotPlan {
     /// its list gives the entry the null slot and makes no view of it.
     pub fn by_address(&self, number: u32) -> bool {
         self.given.binary_search(&number).is_ok()
+    }
+
+    /// Whether its program reads the buffer of descriptor `number` through
+    /// its record ([`SlotPlan::records`]).
+    pub fn reads_record(&self, number: u32) -> bool {
+        self.records.binary_search(&number).is_ok()
     }
 
     /// The key `listed_key` holds, worked out from `listed`.
@@ -172,6 +184,23 @@ impl TablePlan {
         self
     }
 
+    /// The plan with each slot's descriptors whose buffers its program
+    /// reads through their records, `read` by root slot and number, as the
+    /// translation names them (`HostProgram::record_reads`).
+    #[must_use]
+    pub fn records(mut self, read: &[(u8, u32)]) -> Self {
+        for slot in &mut self.slots {
+            slot.records = read
+                .iter()
+                .filter(|&&(root, _)| root == slot.slot)
+                .map(|&(_, number)| number)
+                .collect();
+            slot.records.sort_unstable();
+            slot.records.dedup();
+        }
+        self
+    }
+
     /// The plan of a program reading `resources` and picking `views`.
     pub fn of(resources: &[Binding], views: &[View]) -> Self {
         let mut plan = Self::default();
@@ -200,6 +229,7 @@ impl TablePlan {
                         given_key: 0,
                         listed: None,
                         listed_key: 0,
+                        records: Vec::new(),
                     });
                     plan.slots.len() - 1
                 });
