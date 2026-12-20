@@ -20,7 +20,12 @@
 //! memory the write log cannot answer for is looked at whole every round,
 //! said once. Each second the meter is told, a frame, the pages and slots
 //! looked at, the slots made, left to the draws, put to wait and made after
-//! it, and the time spent asking, comparing and making.
+//! it, and the time spent asking, comparing and making. A heap with an
+//! image is looked at whole, past the slots its card side mirrors too, and
+//! every slot found with a new record is marked in the image, and with the
+//! tables the fills told cut out, those tables whole
+//! (`super::heap_image`); a round that marked any has a pass promised for
+//! its marks.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -746,17 +751,25 @@ fn make_all(host: &Host, title: &DescriptorHeap, card: &PcHeap, slots: &[u32]) {
 /// which the draw makes, one of `told_tables`, the game's fills told, or
 /// a constant or placed view's, which waits 4 frames for a draw; then
 /// made, with those that waited, unless a draw reads them through a table
-/// by then. Whether any was made.
+/// by then. A heap with an image is looked at whole, and each slot found
+/// with a new record marked in it, `marked` set where any was. Whether any
+/// was made.
 fn round_of(
     host: &Host,
     (title, card): (&DescriptorHeap, &PcHeap),
     frame: u64,
-    told_tables: &mut FillTables,
+    (told_tables, marked): (&mut FillTables, &mut bool),
 ) -> bool {
+    let mirrored = title.count().min(card.sizing().mirrored);
+    let image = title.image();
     let shape = Shape {
         start: title.start() as u64,
         step: u64::from(title.increment()),
-        count: title.count().min(card.sizing().mirrored),
+        count: if image.is_some() {
+            title.count()
+        } else {
+            mirrored
+        },
     };
     if shape.step == 0 || shape.count == 0 {
         return false;
@@ -774,11 +787,14 @@ fn round_of(
     let runs = if told_tables.seen {
         runs
     } else {
+        if let Some(image) = image {
+            *marked |= image.tables(&told_tables.before);
+        }
         left_to_their_draws(shape, runs, &told_tables.before)
     };
     spend(Spent::Asking, asking);
     let mut make = Vec::new();
-    for slot in waited.into_iter().filter(|&slot| slot < shape.count) {
+    for slot in waited.into_iter().filter(|&slot| slot < mirrored) {
         if tabled(slot) {
             tell(Told::Left, 1);
         } else {
@@ -792,6 +808,16 @@ fn round_of(
     let pieces = pieces(shape, &runs, read_pages());
     let changed = compare(shape, &pieces, &mut seen);
     drop(seen);
+    let changed = match image {
+        Some(image) => {
+            *marked |= image.changed(&changed);
+            changed
+                .into_iter()
+                .filter(|&(slot, _)| slot < mirrored)
+                .collect()
+        }
+        None => changed,
+    };
     told_tables.after_reads();
     let (left, changed) = leave_told(changed, &told_tables.slots(shape));
     super::fills::left(left);
@@ -871,7 +897,9 @@ fn left_to_their_draws(
 /// card side, before a submission's lists run, leaving to their draws the
 /// slots of the tables the game's fills told since the round before when
 /// rounds do so; the first slot made is said once, with the slots looked
-/// at so far, and the rounds' line is given to the meter.
+/// at so far, and the rounds' line is given to the meter. Where it marked
+/// slots in a heap's image, the images are told, for the pass their marks
+/// go in.
 pub fn round(host: &Host) {
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
@@ -879,15 +907,19 @@ pub fn round(host: &Host) {
     let frame = crate::frames_begun();
     let mut tables = FillTables::begin();
     let mut asked = false;
+    let mut marked = false;
     heap::each_visible(|title| {
         if !title.placed() {
             return;
         }
         if let Some(card) = title.made_card_side() {
-            asked |= round_of(host, (title, &card), frame, &mut tables);
+            asked |= round_of(host, (title, &card), frame, (&mut tables, &mut marked));
         }
     });
     tables.end();
+    if marked {
+        super::heap_image::round_marked(host);
+    }
     if asked && !FIRST_SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(
             target: "d3d12",

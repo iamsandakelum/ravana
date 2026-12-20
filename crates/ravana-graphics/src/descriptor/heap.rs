@@ -15,7 +15,9 @@
 //! registry is kept whole in 16 shards, each behind a lock on lines of
 //! memory of its own, a thread reading only its own shard and a change
 //! made in all of them (`RAVANA_HEAP_REGISTRY_SHARDED`), so the game's
-//! threads writing descriptors at once never meet on the lock's line.
+//! threads writing descriptors at once never meet on the lock's line. A
+//! shader-visible view heap carries its image on the card, made with it
+//! (`super::heap_image`).
 
 use std::alloc::Layout;
 use std::ffi::c_void;
@@ -29,6 +31,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{GUID, Interface};
 
+use super::heap_image::{self, Image, Writer};
 use super::pc::{self, PcHeap};
 use super::round::Seen;
 use super::{SAMPLERS, VIEWS, increment};
@@ -321,6 +324,9 @@ pub struct DescriptorHeap {
     /// What the heap passes keep of it, a view heap's, made at the first
     /// asking and reached with no lock after.
     passes: OnceLock<Arc<HeapState>>,
+    /// Its bytes on the card, a shader-visible view heap's while the images
+    /// are on (`super::heap_image`).
+    image: Option<Arc<Image>>,
 }
 
 impl Answers for DescriptorHeap {
@@ -375,6 +381,11 @@ impl DescriptorHeap {
     /// Whether it lies at the title's placement address.
     pub const fn placed(&self) -> bool {
         self.own.is_none()
+    }
+
+    /// Its image on the card, where it has one.
+    pub const fn image(&self) -> Option<&Arc<Image>> {
+        self.image.as_ref()
     }
 
     /// Its card side when it was made, without making it.
@@ -507,12 +518,16 @@ impl DescriptorHeap {
 
 impl Drop for DescriptorHeap {
     /// Forgets its pass state, before its memory can hold another heap,
-    /// takes it out of the registry and gives its own memory back.
+    /// takes it out of the registry and its image out of the sends, and
+    /// gives its own memory back.
     fn drop(&mut self) {
         crate::draw::heap_pass::forget_heap(self);
         if self.visible {
             let object = Object::<Self>::address_of(self);
             REGISTRY.change(|registered| registered.retain(|&(_, _, heap)| heap != object));
+        }
+        if let Some(image) = &self.image {
+            heap_image::forget(image);
         }
         if let Some(layout) = self.own {
             let memory = std::ptr::with_exposed_provenance_mut(self.start);
@@ -627,6 +642,11 @@ pub unsafe extern "system" fn create(
     } else {
         Marked::default()
     };
+    let image = if visible && words[0] == VIEWS {
+        heap_image::made(start, words[1], placed)
+    } else {
+        None
+    };
     let heap = DescriptorHeap {
         description: words,
         start,
@@ -637,6 +657,7 @@ pub unsafe extern "system" fn create(
         seen: Mutex::new(Seen::default()),
         copied,
         passes: OnceLock::new(),
+        image,
     };
     let made = Object::boxed(&TABLE, heap);
     if visible {
@@ -803,6 +824,17 @@ fn each_written(first: usize, count: u32, step: u32, visit: impl Fn(&DescriptorH
 pub fn follow_range(first: usize, count: u32, step: u32) {
     each_written(first, count, step, |heap, slot, count| {
         heap.wait(slot, count);
+    });
+}
+
+/// Marks in the image of each registered heap it lies in a write of `count`
+/// slots from `first`, `step` bytes apart, as `writer` made it, found as
+/// [`follow_range`] finds a write; nothing in a heap with no image.
+pub fn image_written(first: usize, count: u32, step: u32, writer: Writer) {
+    each_written(first, count, step, |heap, slot, count| {
+        if let Some(image) = heap.image() {
+            image.written(slot, count, writer);
+        }
     });
 }
 

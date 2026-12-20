@@ -28,7 +28,11 @@
 //! on the queue go behind them. Where the fed heap's passes are promised
 //! to submissions (`RAVANA_FEED_PROMISED`), the line's thread notes the
 //! value of the pass the lists wait for instead, and the sender puts each
-//! call behind a wait on the card for exactly that pass.
+//! call behind a wait on the card for exactly that pass. Where a round
+//! marked slots of the view heaps' images after the line's thread took
+//! that pass, the sender, once the round is done, puts the calls behind
+//! the pass promised for those marks too, or sends them first
+//! (`crate::descriptor::heap_image::after_round`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -81,6 +85,10 @@ pub struct Collected {
     /// the card, where its passes are promised to submissions; none
     /// otherwise.
     promised: Option<u64>,
+    /// The rounds that had marked slots of the view heaps' images when the
+    /// first of its submissions took its copies' pass; none where it took
+    /// none.
+    rounds: Option<u64>,
 }
 
 /// One thing that would have gone on a queue.
@@ -135,11 +143,12 @@ impl Sending {
 
     /// Sends it on `host`, spec 03 3.11: the constant views written, the
     /// fed heap's copies its lists may read put on the copy queue where
-    /// they are not yet, its record round waited for, the slots that waited
-    /// for textures made again and the held slots showing nothing whose
-    /// copies its lead-ins fill made over them, the calls put on the queue
-    /// in order, each behind the pass of the fed heap's lane promised to it
-    /// where one was, the value signalled.
+    /// they are not yet, its record round waited for and what rounds marked
+    /// in the view heaps' images since sent or waited for, the slots that
+    /// waited for textures made again and the held slots showing nothing
+    /// whose copies its lead-ins fill made over them, the calls put on the
+    /// queue in order, each behind the pass of the fed heap's lane promised
+    /// to it where one was, the value signalled.
     fn send(self, host: &Host) {
         at(Stage::Views, self.value);
         let device = host.device();
@@ -161,6 +170,15 @@ impl Sending {
         let waiting = Instant::now();
         self.round.wait();
         tally(Count::RoundMicros, waiting);
+        let promised = match self.collected.rounds {
+            Some(noted) => crate::descriptor::heap_image::after_round(
+                host,
+                noted,
+                self.collected.promised,
+                false,
+            ),
+            None => self.collected.promised,
+        };
         at(Stage::Slots, self.value);
         super::handoff::remake_slots_sending(host, &self.firsts);
         at(Stage::Lists, self.value);
@@ -168,11 +186,7 @@ impl Sending {
             match put {
                 Put::Lists(which, after, lists) => {
                     let own = self.value.saturating_sub(1);
-                    host.queue_lists_needing(
-                        (*which, Some(after.unwrap_or(own))),
-                        lists,
-                        self.collected.promised,
-                    );
+                    host.queue_lists_needing((*which, Some(after.unwrap_or(own))), lists, promised);
                 }
                 Put::Signal(which, value) => {
                     if let Err(error) = host.signal_value_on(*which, *value) {
@@ -402,6 +416,19 @@ pub fn collect_fed(needed: u64) -> bool {
     COLLECTED.with_borrow_mut(|collected| {
         collected.as_mut().is_some_and(|collected| {
             collected.fed = collected.fed.max(needed);
+            true
+        })
+    })
+}
+
+/// Notes for the submission this thread collects for that `noted` rounds
+/// had marked slots of the view heaps' images as it took its copies' pass,
+/// the fewest noted for a submission prepared within it among them;
+/// whether this thread collects.
+pub fn collect_rounds(noted: u64) -> bool {
+    COLLECTED.with_borrow_mut(|collected| {
+        collected.as_mut().is_some_and(|collected| {
+            collected.rounds = Some(collected.rounds.map_or(noted, |held| held.min(noted)));
             true
         })
     })

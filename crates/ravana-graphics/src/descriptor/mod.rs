@@ -4,7 +4,8 @@
 //! and command signatures, and samplers. The card's side of a
 //! shader-visible heap is made the first time something asks for it, and
 //! the slots written follow it, those the title copies as bytes into its
-//! placed heaps through rounds run on a thread of their own.
+//! placed heaps through rounds run on a thread of their own. Each
+//! shader-visible view heap's bytes have an image on the card.
 
 pub mod aside;
 pub mod census;
@@ -13,6 +14,7 @@ pub mod fills;
 pub mod fit;
 pub mod freed;
 pub mod heap;
+pub mod heap_image;
 pub mod helpers;
 pub mod kept;
 pub mod kin;

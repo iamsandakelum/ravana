@@ -14,7 +14,8 @@
 //! copying threads spent in them, from one copy in sixteen timed on each
 //! thread (`RAVANA_COPY_TIMES_SAMPLED`), where every copy read the clock
 //! twice, and the slots rounds made from copies into heaps in Ravana's own
-//! memory.
+//! memory. The slots a copy changed are marked in their heap's image
+//! (`super::heap_image`).
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -151,13 +152,19 @@ fn speak(frames: u64, _long: bool) {
 
 /// Copies `count` slots of `step` bytes from `source` to `destination`,
 /// writing only those that differ unless the ranges overlap or
-/// `RAVANA_SAME_RECORDS=0`.
+/// `RAVANA_SAME_RECORDS=0`: the first slot written and the one past the
+/// last, none where every slot held its bytes already.
 ///
 /// # Safety
 ///
 /// Both ranges are `count * step` bytes, the source readable and the
 /// destination writable.
-unsafe fn put(destination: usize, source: usize, count: usize, step: usize) {
+unsafe fn put(
+    destination: usize,
+    source: usize,
+    count: usize,
+    step: usize,
+) -> Option<(usize, usize)> {
     let length = count.saturating_mul(step);
     let to = std::ptr::with_exposed_provenance_mut::<u8>(destination);
     let from = std::ptr::with_exposed_provenance::<u8>(source);
@@ -165,8 +172,9 @@ unsafe fn put(destination: usize, source: usize, count: usize, step: usize) {
         || source.saturating_add(length) <= destination;
     if !apart || !SAME_RECORDS.on() {
         unsafe { std::ptr::copy(from, to, length) };
-        return;
+        return (count > 0).then_some((0, count));
     }
+    let mut written: Option<(usize, usize)> = None;
     for slot in 0..count {
         let offset = slot * step;
         let (to, from) = (to.wrapping_add(offset), from.wrapping_add(offset));
@@ -174,15 +182,18 @@ unsafe fn put(destination: usize, source: usize, count: usize, step: usize) {
         let given = unsafe { std::slice::from_raw_parts(from, step) };
         if held != given {
             unsafe { std::ptr::copy_nonoverlapping(from, to, step) };
+            written = Some(written.map_or((slot, slot + 1), |(first, _)| (first, slot + 1)));
         }
     }
+    written
 }
 
 /// `CopyDescriptorsSimple(count, destination, source, kind)`, device slot
 /// 0xc0: nothing for a kind there are no heaps of; the bytes copied when
 /// both handles are given; the destination's card side follows, made at
 /// once, or left to the rounds and the draws with
-/// `RAVANA_COPIES_TO_ROUNDS=1`; the copy counted for the copies' line.
+/// `RAVANA_COPIES_TO_ROUNDS=1`; the slots written marked in the image of
+/// the heap they lie in; the copy counted for the copies' line.
 ///
 /// # Safety
 ///
@@ -199,15 +210,28 @@ pub unsafe extern "system" fn simple(
         return;
     }
     let timed = timing();
-    if destination != 0 && source != 0 {
+    let bytes = usize::try_from(step).unwrap_or(0);
+    let written = if destination != 0 && source != 0 {
         let slots = usize::try_from(count).unwrap_or(0);
-        let bytes = usize::try_from(step).unwrap_or(0);
-        unsafe { put(destination, source, slots, bytes) };
-    }
+        unsafe { put(destination, source, slots, bytes) }
+    } else {
+        None
+    };
     if to_rounds() {
         heap::copied_range(destination, count, step);
     } else {
         heap::follow_range(destination, count, step);
+    }
+    if let Some((first, end)) = written
+        && super::heap_image::on()
+    {
+        let slots = u32::try_from(end - first).unwrap_or(count);
+        heap::image_written(
+            destination + first * bytes,
+            slots,
+            step,
+            super::heap_image::Writer::Copies,
+        );
     }
     counted(count, timed);
 }
