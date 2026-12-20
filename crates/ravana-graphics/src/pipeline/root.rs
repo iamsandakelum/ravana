@@ -6,22 +6,22 @@
 //! copy must read zeros, but for Ravana's own slots (the strides tables,
 //! the memory directory and the faults, the tables' lists), which stay
 //! root views, as all do with `RAVANA_ROOT_SRV_DIRECT` set. A pipeline one
-//! of whose programs reads buffers through their records takes the image of
-//! the view heap, the directory, the faults and the strides tables in one
-//! table of the view heap seen by every stage instead ([`OWN_TABLE`]), as
-//! root views of their own would leave most of the game's pipelines past
-//! 64 dwords. A pixel program's ordered views come as one table of the
-//! view heap from `u0` of each of their spaces. The constant buffers a
-//! program reads from its tables' entries as root constant views, at their
-//! registers from `TABLE_CBVS` of space 1, come after every stage's other
-//! parameters: root CBVs while the signature keeps room in its 64 dwords
-//! for one table more for each stage still to place, the rest of a stage's
-//! in one table of constant views, counted. Its immediate samplers are
-//! static samplers of space 0 at their slots, an anisotropic filter with a
-//! point mip filter blending two levels where the card cannot. Both heaps
-//! are directly indexed, and graphics root signatures take an input
-//! layout. Each stage keeps where its user data and root views went, for
-//! the draws that bind them.
+//! of whose programs reads buffers or textures through their records takes
+//! the image of the view heap, the directory, the faults and the strides
+//! tables in one table of the view heap seen by every stage instead
+//! ([`OWN_TABLE`]), as root views of their own would leave most of the
+//! game's pipelines past 64 dwords. A pixel program's ordered views come as
+//! one table of the view heap from `u0` of each of their spaces. The
+//! constant buffers a program reads from its tables' entries as root
+//! constant views, at their registers from `TABLE_CBVS` of space 1, come
+//! after every stage's other parameters: root CBVs while the signature
+//! keeps room in its 64 dwords for one table more for each stage still to
+//! place, the rest of a stage's in one table of constant views, counted.
+//! Its immediate samplers are static samplers of space 0 at their slots,
+//! an anisotropic filter with a point mip filter blending two levels where
+//! the card cannot. Both heaps are directly indexed, and graphics root
+//! signatures take an input layout. Each stage keeps where its user data
+//! and root views went, for the draws that bind them.
 
 use std::ffi::c_void;
 
@@ -60,11 +60,12 @@ static DIRECT: Text = Text::new("RAVANA_ROOT_SRV_DIRECT");
 /// Ravana's own root SRV slots, which stay root views.
 const OWN_SRVS: [u32; 4] = [STRIDES_SLOT, TABLE_STRIDES_SLOT, DIRECTORY_SLOT, LISTS_SLOT];
 
-/// Ravana's own views a pipeline whose programs read buffers through their
-/// records takes in one table of the view heap, seen by every stage, one
-/// descriptor each in this order, by what they give and their register in
-/// the root views' space: the image of the view heap records are read
-/// from, the memory directory, the fault list and the two strides tables.
+/// Ravana's own views a pipeline whose programs read buffers or textures
+/// through their records takes in one table of the view heap, seen by every
+/// stage, one descriptor each in this order, by what they give and their
+/// register in the root views' space: the image of the view heap records
+/// are read from, the memory directory, the fault list and the two strides
+/// tables.
 pub const OWN_TABLE: [(ViewKind, u32); 5] = [
     (ViewKind::Srv, IMAGE_SLOT),
     (ViewKind::Srv, DIRECTORY_SLOT),
@@ -259,9 +260,9 @@ pub fn direct() -> bool {
 /// visibility, a graphics one when `graphics`; title root SRVs and UAVs
 /// all root views when `direct`; samplers made for a card that filters
 /// anisotropically with a point mip filter when `anisotropic_point_mip`;
-/// the table of Ravana's own views first where a stage reads buffers
-/// through their records, every stage's own views of [`OWN_TABLE`] read
-/// through it.
+/// the table of Ravana's own views first where a stage reads buffers or
+/// textures through their records, every stage's own views of
+/// [`OWN_TABLE`] read through it.
 pub fn layout(
     stages: &[(Visibility, &HostProgram)],
     graphics: bool,

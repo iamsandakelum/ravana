@@ -341,7 +341,7 @@ pub trait Heaps: Copies {
         None
     }
     /// The image of the view heap bound and the fed heap, as a stage whose
-    /// program reads buffers through their records binds them
+    /// program reads buffers or textures through their records binds them
     /// ([`Image::of`]); none of either without.
     fn image(&mut self) -> Image {
         Image::default()
@@ -826,7 +826,7 @@ fn bind_own_table(
     }
     let Some(gpu) = heaps.own_table(image) else {
         if !NO_OWN_TABLE_SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(target: "d3d12", "a call whose pipeline reads buffers through their records, with no table of Ravana's own views to bind, is dropped");
+            tracing::warn!(target: "d3d12", "a call whose pipeline reads buffers or textures through their records, with no table of Ravana's own views to bind, is dropped");
         }
         return false;
     };

@@ -1280,14 +1280,15 @@ fn images_skip_child() {
 
 /// The texture view a program reading textures through their records
 /// takes for each of the two entries of its table, as a program translated
-/// so takes it: the view of the handle the record names, below the region's
+/// so takes it, Ravana's own views in the table its pipeline takes them in
+/// first: the view of the handle the record names, below the region's
 /// `HANDLES` from `HANDLE_BASE`; the null of a 2D texture of floats past them
 /// for a record of another kind; the entry's list word for a record naming
 /// none or no kind word at all. 32 texels of the first row of each, as
 /// eight-bit RGBA, written in order to `u0`. Its words: the table's byte in
 /// the image, the image's slots and the table's list.
 const TEXTURES: &str = r#"
-#define ROOT "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=4, b0), SRV(t246, space=1), SRV(t247, space=1), UAV(u0)"
+#define ROOT "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), DescriptorTable(SRV(t246, space=1), SRV(t254, space=1), UAV(u253, space=1), SRV(t255, space=1), SRV(t252, space=1)), RootConstants(num32BitConstants=4, b0), SRV(t247, space=1), UAV(u0)"
 struct Words { uint table_records; uint image_slots; uint table_list; uint unused; };
 ConstantBuffer<Words> words : register(b0);
 ByteAddressBuffer image : register(t246, space1);
@@ -1358,9 +1359,10 @@ fn textures_reader(host: &Host, (base, handles): (u32, u32)) -> Option<HostPipel
     })
 }
 
-/// The texture reader's stage as its translation would bind it: its words,
-/// the image and the lists as root views 1 and 2, its table's two entries
-/// read through their records and their list words.
+/// The texture reader's stage as its translation would bind it: the table
+/// of Ravana's own views at parameter 0, its words at 1, the lists as root
+/// view 2, its table's two entries read through their records and their
+/// list words.
 fn textures_stage() -> StageBinding {
     let host_word = |index: u32, kind: HostWord| UserWord {
         index,
@@ -1431,14 +1433,15 @@ fn textures_stage() -> StageBinding {
             resources,
         )),
         roots: StageRoots {
-            user: Some((0, 4)),
+            user: Some((1, 4)),
             cbvs: Vec::new(),
-            srvs: vec![view(IMAGE_SLOT, 1), view(LISTS_SLOT, 2)],
+            srvs: vec![view(LISTS_SLOT, 2)],
             uavs: Vec::new(),
             structures: Vec::new(),
             copies: Vec::new(),
             ordered: None,
             table_cbvs: Vec::new(),
+            own: Some(0),
         },
     }
 }

@@ -418,7 +418,7 @@ pub fn own_table(
         .and_then(|buffers| Some((buffers, pc.take(OWN_SLOTS)?)));
     let Some(((directory, faults), first)) = made else {
         if !OWN_REFUSED_SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(target: "d3d12", "no table of Ravana's own views could be made: draws of pipelines reading buffers through their records are dropped");
+            tracing::warn!(target: "d3d12", "no table of Ravana's own views could be made: draws of pipelines reading buffers or textures through their records are dropped");
         }
         return None;
     };

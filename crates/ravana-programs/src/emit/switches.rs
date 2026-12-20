@@ -702,18 +702,20 @@ fn number(text: &str) -> Option<u32> {
 }
 
 /// The switches reading textures through their records stands on, each on
-/// unless `0`: the slots' shader words, the view heaps' images and the fed
-/// graphics heap whose sends carry them.
-const IMAGES_NEED: [&str; 3] = [
+/// unless `0`: the slots' shader words, the view heaps' images, the fed
+/// graphics heap whose sends carry them, and the address map, whose views
+/// the table of Ravana's own views a draw reads the image through holds.
+const IMAGES_NEED: [&str; 4] = [
     "RAVANA_SHADER_WORDS",
     "RAVANA_HEAP_IMAGE",
     "RAVANA_HEAP_FEED",
+    "RAVANA_ADDRESS_MAP",
 ];
 
 /// Whether what reading textures through their records stands on is on,
 /// as `read` gives the switches (`IMAGES_NEED`): the slots' shader words,
-/// the view heaps' images and the fed heap, each unless `0`; and the
-/// handles `RAVANA_HANDLE_SLOTS` asks a region to hold
+/// the view heaps' images, the fed heap and the address map, each unless
+/// `0`; and the handles `RAVANA_HANDLE_SLOTS` asks a region to hold
 /// ([`crate::emit::binding::handles_asked`]). With `RAVANA_IMAGE_RECORDS`
 /// at `1`, the region laid out where it holds any
 /// ([`crate::emit::binding::handle_region`]), the runtime and `ravana warm`

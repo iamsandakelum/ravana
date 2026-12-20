@@ -1,11 +1,14 @@
 //! Textures read through their records, the draws' side of
 //! `RAVANA_IMAGE_RECORDS`. At `1`, with the slots' shader words, the view
-//! heaps' images and the fed graphics heap on and a region of handles kept
-//! (`ravana_programs::emit::switches::images_need`), the whole side turns
-//! on together: programs are translated to read textures through their
-//! records, the slots holding textures' views name image handles
-//! (`crate::descriptor::image_handles`), and the draws bind the image of
-//! the view heap those programs read (`super::records::Image`).
+//! heaps' images, the fed graphics heap and the address map on and a
+//! region of handles kept (`ravana_programs::emit::switches::images_need`),
+//! the whole side turns on together: programs are translated to read
+//! textures through their records, the slots holding textures' views name
+//! image handles (`crate::descriptor::image_handles`), and the draws bind
+//! the image of the view heap those programs read
+//! (`super::records::Image`), through the table of Ravana's own views a
+//! pipeline reading records takes, which holds the address map's views
+//! too (`super::records::own_table`).
 //!
 //! A list whose programs read textures through records is live in the
 //! handles' registry from its first such bind until the card has run it or
