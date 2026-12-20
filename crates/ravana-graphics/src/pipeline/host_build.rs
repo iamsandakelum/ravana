@@ -723,7 +723,8 @@ fn assemble(
                 plan: TablePlan::of(&translation.resources, &translation.program.views)
                     .given(&translation.program.listed)
                     .lists_read(translation.program.list_reads.as_deref())
-                    .records(&translation.program.record_reads),
+                    .records(&translation.program.record_reads)
+                    .images(&translation.program.image_reads),
                 translation: Arc::clone(translation),
                 roots,
             })

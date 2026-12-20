@@ -929,6 +929,7 @@ fn reader_stage() -> StageBinding {
         listed: Vec::new(),
         list_reads: Some(entries.to_vec()),
         record_reads: entries.to_vec(),
+        image_reads: Vec::new(),
         effects: None,
     };
     let plan = plan_reading(0, 3, &[0, 1, 2]);
@@ -1399,6 +1400,7 @@ fn textures_stage() -> StageBinding {
         listed: Vec::new(),
         list_reads: Some(vec![(0, 0), (0, 1)]),
         record_reads: Vec::new(),
+        image_reads: vec![(0, 0), (0, 1)],
         effects: None,
     };
     let plan = plan_of_textures(0, 2, &[0, 1]);
