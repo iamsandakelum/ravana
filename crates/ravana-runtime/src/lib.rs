@@ -18,6 +18,7 @@ mod audio;
 mod bind;
 mod blur;
 mod book;
+mod calibration;
 mod camera;
 mod caps;
 mod changes;
@@ -491,8 +492,9 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// movies' 16:9 box and lines, the check in front of the game's
 /// unsubscribes, the size of its pool of draw records, its constant
 /// heap's overflow, the lock held across its vehicle updates, the
-/// scene kept behind glass seen from under water and the exposure kept
-/// easing as the phone comes up.
+/// scene kept behind glass seen from under water, the exposure kept
+/// easing as the phone comes up and the saved HDR calibration held for
+/// the renderer's listeners.
 ///
 /// # Errors
 ///
@@ -538,6 +540,7 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     vehicle_pool::install(base, BUILD.get());
     glass::install(base, BUILD.get());
     phone::install(base, BUILD.get());
+    calibration::install(base, BUILD.get());
     join_wake::install(base, BUILD.get());
     title_jobs::install(base, BUILD.get());
     frame_watch::install(base, BUILD.get());
