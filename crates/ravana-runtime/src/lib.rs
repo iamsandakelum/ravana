@@ -18,6 +18,7 @@ mod audio;
 mod bind;
 mod blur;
 mod book;
+mod calibration;
 mod camera;
 mod caps;
 mod changes;
@@ -29,11 +30,13 @@ mod copy_back;
 mod cpu;
 mod crash;
 mod driver_threads;
+mod effects;
 mod exit;
 mod first_person;
 mod frame_loop;
 mod frame_watch;
 mod game_clock;
+mod glass;
 mod graph;
 mod heap;
 mod image;
@@ -53,6 +56,7 @@ mod pad_effects;
 mod pad_shown;
 mod pager;
 mod phases;
+mod phone;
 mod play_samples;
 mod pools;
 mod press_trigger;
@@ -80,6 +84,7 @@ mod threads;
 mod title_jobs;
 mod title_pace;
 mod title_sync;
+mod trees;
 mod turn_limit;
 mod unbuilt;
 mod upscaler;
@@ -484,11 +489,15 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// combined passes, rays, settings, render phases, the rain's height
 /// range, structures, the pager's releases, the mouse's camera, map and
 /// menus, the game's keyboard device, the reader of the game's camera for
-/// frame generation, the weather a test
-/// asks for, the readout of the shape the game draws for, the interface
-/// movies' 16:9 box and lines, the check in front of the game's
+/// frame generation, the weather a test asks for and the fixes of the
+/// game's weather cycle, the readout of the shape the game draws for, the
+/// interface movies' 16:9 box and lines, the check in front of the game's
 /// unsubscribes, the size of its pool of draw records, its constant
-/// heap's overflow and the lock held across its vehicle updates.
+/// heap's overflow, the lock held across its vehicle updates, the
+/// scene kept behind glass seen from under water, the exposure kept
+/// easing as the phone comes up, the saved HDR calibration held for the
+/// renderer's listeners, the game's own skip of the depth of field and
+/// heat haze left out and the trees' detail kept further out.
 ///
 /// # Errors
 ///
@@ -509,6 +518,7 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     phases::install(base, BUILD.get());
     rain_range::install(base, BUILD.get());
     weather::install(base, BUILD.get());
+    weather::cycle::install(base, BUILD.get());
     structures::install(base, BUILD.get());
     releases::install(base, BUILD.get());
     streamed::install(base, BUILD.get());
@@ -532,6 +542,11 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     record_pool::install(base, BUILD.get());
     constant_heap::install(base, BUILD.get());
     vehicle_pool::install(base, BUILD.get());
+    glass::install(base, BUILD.get());
+    phone::install(base, BUILD.get());
+    calibration::install(base, BUILD.get());
+    effects::install(base, BUILD.get());
+    trees::install(base, BUILD.get());
     join_wake::install(base, BUILD.get());
     title_jobs::install(base, BUILD.get());
     frame_watch::install(base, BUILD.get());
