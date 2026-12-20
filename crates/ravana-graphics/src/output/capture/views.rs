@@ -8,6 +8,18 @@
 //! memory at the view's first element. So the levels a pass reads and
 //! writes, one table to a level, show in `frame-<process>-<frame>-calls.txt`
 //! before the call that reads them.
+//!
+//! With `RAVANA_CAPTURE_CONSTANTS` naming constant views by title address
+//! (`0x...`) or by size (`s<bytes>`), comma-separated, or `all`, a constant
+//! view it names is told with its bytes as title memory holds them as the
+//! call is bound, word by word, at most 4 KiB; and a call `RAVANA_CAPTURE_AT`
+//! watches copies those it binds out of the fed heap's buffer on the card
+//! just before it runs (`super::at`), so what the game wrote and what the
+//! card read can be told apart.
+
+use std::sync::OnceLock;
+
+use ravana_core::switches::Text;
 
 use super::targets::{add_op, listing, switched_on};
 use crate::descriptor::view::{TitleView, placed_address};
@@ -15,6 +27,98 @@ use crate::descriptor::write::view_at;
 use crate::list::state::Root;
 use crate::resource::formats::element;
 use crate::resource::objects::{buffer_memory_at, description_at};
+
+/// The constant views whose bytes are told: `RAVANA_CAPTURE_CONSTANTS`.
+static CONSTANTS: Text = Text::new("RAVANA_CAPTURE_CONSTANTS");
+
+/// The most bytes of one constant view told.
+pub const CONSTANT_BYTES_MOST: u32 = 4096;
+
+/// The constant views [`CONSTANTS`] names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Named {
+    /// Every constant view.
+    all: bool,
+    /// Views at these title addresses.
+    addresses: Vec<u64>,
+    /// Views of these sizes in bytes.
+    sizes: Vec<u32>,
+}
+
+impl Named {
+    /// The views `list` names: `all`, title addresses as `0x...` and sizes
+    /// as `s<bytes>`, comma-separated; anything else left out.
+    pub fn parse(list: &str) -> Self {
+        let mut named = Self::default();
+        for item in list
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+        {
+            let lower = item.to_ascii_lowercase();
+            if lower == "all" {
+                named.all = true;
+            } else if let Some(hex) = lower.strip_prefix("0x") {
+                named.addresses.extend(u64::from_str_radix(hex, 16).ok());
+            } else if let Some(size) = lower.strip_prefix('s') {
+                named.sizes.extend(size.parse::<u32>().ok());
+            }
+        }
+        named
+    }
+
+    /// Whether a constant view at `address` of `size` bytes is named.
+    pub fn names(&self, address: u64, size: u32) -> bool {
+        self.all || self.addresses.contains(&address) || self.sizes.contains(&size)
+    }
+
+    /// Whether it names nothing.
+    pub fn none(&self) -> bool {
+        !self.all && self.addresses.is_empty() && self.sizes.is_empty()
+    }
+}
+
+/// The views [`CONSTANTS`] names, read once.
+fn named() -> &'static Named {
+    static NAMED: OnceLock<Named> = OnceLock::new();
+    NAMED.get_or_init(|| CONSTANTS.get().map_or_else(Named::default, Named::parse))
+}
+
+/// Whether a constant view at `address` of `size` bytes has its bytes
+/// told: `RAVANA_CAPTURE_CONSTANTS` names it.
+pub fn constant_named(address: u64, size: u32) -> bool {
+    let named = named();
+    !named.none() && named.names(address, size)
+}
+
+/// `bytes` as little-endian words in hexadecimal, eight to a group, a
+/// trailing part of a word padded with zeros.
+pub fn words(bytes: &[u8]) -> String {
+    bytes
+        .chunks(4)
+        .map(|word| {
+            let mut whole = [0_u8; 4];
+            whole[..word.len()].copy_from_slice(word);
+            format!("{:08x}", u32::from_le_bytes(whole))
+        })
+        .collect::<Vec<_>>()
+        .chunks(8)
+        .map(|group| group.join(" "))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// The bytes title memory holds of a constant view at `address` of
+/// `size` bytes, at most [`CONSTANT_BYTES_MOST`], as words; what could not
+/// be read reads as zeros.
+fn constant_bytes(address: u64, size: u32) -> String {
+    let length = size.min(CONSTANT_BYTES_MOST);
+    let mut bytes = vec![0_u8; usize::try_from(length).unwrap_or(0)];
+    if let Ok(source) = usize::try_from(address) {
+        crate::memory::copy::read_title(source, &mut bytes);
+    }
+    words(&bytes)
+}
 
 /// A view's or a resource's dimension: a buffer.
 const BUFFER: u32 = 1;
@@ -34,18 +138,40 @@ pub fn telling() -> bool {
 
 /// Adds to the order of calls of the frame being built, when it is one
 /// kept with its order of calls, what the slot at title handle `handle` shows
-/// as list number `list` readies it for its next call.
+/// as list number `list` readies it for its next call, a constant view's
+/// bytes with it where `RAVANA_CAPTURE_CONSTANTS` names it; and notes a
+/// constant view for the call being watched on this thread, if any.
 ///
 /// # Safety
 ///
 /// `handle` is 0 or twelve readable bytes.
 pub unsafe fn slot(list: u64, handle: usize) {
     let frame = crate::queue::presents() + 1;
-    if !listing(frame) {
+    let listed = listing(frame);
+    if !listed && !super::at::watching() {
         return;
     }
-    let shown = unsafe { view_at(handle) }.map_or_else(|| "nothing".to_owned(), |view| told(&view));
-    add_op(frame, format!("list {list}   slot {handle:#x}: {shown}"));
+    let view = unsafe { view_at(handle) };
+    let constant = match view {
+        Some(TitleView::Constant { address, size }) => Some((address, size)),
+        _ => None,
+    };
+    if let Some((address, size)) = constant {
+        super::at::seen_constant(address, size);
+    }
+    if !listed {
+        return;
+    }
+    let shown = view.as_ref().map_or_else(|| "nothing".to_owned(), told);
+    let bytes = constant
+        .filter(|&(address, size)| constant_named(address, size))
+        .map_or_else(String::new, |(address, size)| {
+            format!(" = {}", constant_bytes(address, size))
+        });
+    add_op(
+        frame,
+        format!("list {list}   slot {handle:#x}: {shown}{bytes}"),
+    );
 }
 
 /// Adds to the order of calls of the frame being built, when it is one

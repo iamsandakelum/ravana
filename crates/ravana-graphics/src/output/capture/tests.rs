@@ -359,3 +359,39 @@ list 9 dispatch 4x4x1 [compute cccccccccccccccc]";
         "no texture holds NaN or infinity"
     );
 }
+
+/// Constant views are named by `all`, by title address and by size, the
+/// rest of a list left out.
+#[test]
+fn names_constant_views_by_address_and_size() {
+    let named = super::views::Named::parse("0xDDBC7EF80, s544,junk, s");
+    assert!(named.names(0xd_dbc7_ef80, 16));
+    assert!(named.names(0x1000, 544));
+    assert!(!named.names(0x1000, 128));
+    assert!(!named.none());
+    assert!(super::views::Named::parse("").none());
+    assert!(super::views::Named::parse("ALL").names(0x1234, 4));
+}
+
+/// A constant view's bytes are told as little-endian words, eight to a
+/// group, a last part of a word padded with zeros.
+#[test]
+fn tells_constant_bytes_as_words() {
+    let bytes: Vec<u8> = (0_u8..38).collect();
+    assert_eq!(
+        super::views::words(&bytes),
+        "03020100 07060504 0b0a0908 0f0e0d0c 13121110 17161514 1b1a1918 1f1e1d1c | 23222120 00002524"
+    );
+}
+
+/// A burst begun for a reason waits out one keeping frames and comes at
+/// most once every 600 frames.
+#[test]
+fn begins_bursts_for_reasons_apart() {
+    use super::may_begin_for;
+    assert!(may_begin_for(100, NOT_BEGUN, (NOT_BEGUN, 0)));
+    assert!(!may_begin_for(100, NOT_BEGUN, (98, 4)));
+    assert!(may_begin_for(102, NOT_BEGUN, (98, 4)));
+    assert!(!may_begin_for(699, 100, (NOT_BEGUN, 0)));
+    assert!(may_begin_for(700, 100, (NOT_BEGUN, 0)));
+}

@@ -39,15 +39,20 @@ use ravana_core::switches::{Flag, Number, Rule, Text};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATES,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 
 use super::draw::transition;
 
 /// The numbers of the frames to keep.
 static CAPTURE: Text = Text::new("RAVANA_CAPTURE");
+
+/// The format of a kept copy of a buffer's bytes, saved as words rather
+/// than as a picture.
+const RAW_BYTES: u32 = 0;
 
 /// Frames between the frames kept besides.
 static EVERY: Number = Number::new("RAVANA_CAPTURE_EVERY");
@@ -230,6 +235,43 @@ pub fn wanted(number: u64) -> bool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&number)
+}
+
+/// The least frames between the starts of two bursts [`begin_for`] begins.
+const BEGUN_FOR_APART: u64 = 600;
+
+/// The frame the last burst [`begin_for`] began at; [`NOT_BEGUN`] before.
+static BEGUN_FOR: AtomicU64 = AtomicU64::new(NOT_BEGUN);
+
+/// Whether a burst may begin at frame `next`, the last begun for a reason
+/// at `last`, with a burst of `frames` from `from`: no burst keeps frames
+/// there and none began for a reason in the [`BEGUN_FOR_APART`] frames
+/// before it.
+const fn may_begin_for(next: u64, last: u64, (from, frames): (u64, u64)) -> bool {
+    !in_burst(next, from, frames) && (last == NOT_BEGUN || next >= last + BEGUN_FOR_APART)
+}
+
+/// Begins a burst of `frames` frames, at most [`MOST_BURST`], at the next
+/// frame, for `why`, said, where [`may_begin_for`] lets it: for what the
+/// runtime finds wrong while nobody is there to ask for one.
+pub fn begin_for(frames: u64, why: &str) {
+    let next = crate::queue::presents() + 1;
+    let last = BEGUN_FOR.load(Ordering::Relaxed);
+    let running = (
+        BURST_FROM.load(Ordering::Relaxed),
+        BURST_FRAMES.load(Ordering::Relaxed),
+    );
+    if !may_begin_for(next, last, running)
+        || BEGUN_FOR
+            .compare_exchange(last, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let frames = frames.min(MOST_BURST);
+    BURST_FRAMES.store(frames, Ordering::Relaxed);
+    BURST_FROM.store(next, Ordering::Relaxed);
+    tracing::info!(target: "host", first = next, frames, why, "frames are kept in a row from here");
 }
 
 /// Begins the burst `RAVANA_CAPTURE_BURST` asks for at the frame after
@@ -483,6 +525,45 @@ impl Copy {
         })
     }
 
+    /// Records into `list` a copy of `length` bytes of the buffer
+    /// `source` from `offset`, in a state a copy reads or promoted to one,
+    /// saved as words with `tag`; `None`, said, when no buffer for them can
+    /// be made on `device` or `length` is past 4 GiB.
+    pub fn record_bytes(
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        (source, offset): (&ID3D12Resource, u64),
+        length: u64,
+        tag: String,
+    ) -> Option<Self> {
+        let width = u32::try_from(length).ok()?;
+        let buffer = super::logo::readback(device, length)
+            .inspect_err(
+                |error| tracing::warn!(target: "host", %error, "no buffer to keep a frame's constants in"),
+            )
+            .ok()?;
+        unsafe { list.CopyBufferRegion(&buffer, 0, source, offset, length) };
+        Some(Self {
+            screen: false,
+            format: RAW_BYTES,
+            buffer,
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    Width: width,
+                    Height: 1,
+                    Depth: 1,
+                    RowPitch: width,
+                },
+            },
+            rows: 1,
+            row_bytes: length,
+            tag: Some(tag),
+            writer: None,
+        })
+    }
+
     /// The texture as copied back, of the title's frame `number`, once the
     /// list that copied it has run.
     ///
@@ -570,6 +651,10 @@ fn keep_once_run(number: u64, copies: Vec<Copy>, after: Option<u64>) {
             for copy in &copies {
                 match copy.read(number) {
                     Ok(frame) => {
+                        if frame.format == RAW_BYTES {
+                            save_bytes(&frame);
+                            continue;
+                        }
                         if let Some(tag) = frame.tag.clone() {
                             counted.push(Counted {
                                 tag,
@@ -720,6 +805,31 @@ fn file_name(frame: &Frame) -> String {
         std::process::id(),
         frame.number
     )
+}
+
+/// Writes the bytes `frame` holds, a copy of a buffer's bytes, as words
+/// in a text file beside the frame's textures, its name the frame's with
+/// `.txt`, and logs it.
+fn save_bytes(frame: &Frame) {
+    let written = ravana_core::Config::load(&ravana_core::ConfigOverrides::default())
+        .ok()
+        .and_then(|config| {
+            let path = config.logs_dir().join(file_name(frame)).with_extension("txt");
+            std::fs::write(&path, views::words(&frame.pixels))
+                .inspect_err(
+                    |error| tracing::warn!(target: "host", %error, "a kept frame's constants could not be written"),
+                )
+                .ok()
+                .map(|()| path)
+        });
+    tracing::info!(
+        target: "host",
+        frame = frame.number,
+        bytes = frame.pixels.len(),
+        hash = &blake3::hash(&frame.pixels).to_hex().as_str()[..16],
+        txt = ?written,
+        "constants a watched call read captured"
+    );
 }
 
 /// Hashes `frame`, checks whether it is one colour, writes its PNG to

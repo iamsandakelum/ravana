@@ -2942,9 +2942,12 @@ fn bind_watched(
     (made, pipeline): (&HostPipeline, &Pipeline),
     words: (Call, bool, u32, u32, u32),
 ) -> Option<Watched> {
-    let watch = crate::output::capture::at::watched(pipeline);
+    let mut watch = crate::output::capture::at::watched(pipeline);
     let call = words.0;
     let bound = bind_call(host, pc, (state, heaps), made, words);
+    if let Some(watched) = watch.as_mut() {
+        watched.take_constants();
+    }
     let named = watched_copies(pc, watch.as_ref(), call == Call::Dispatch);
     if bound {
         super::barrier_every::before(host, pc, call, made);

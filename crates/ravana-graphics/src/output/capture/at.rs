@@ -8,7 +8,12 @@
 //! frame as
 //! `frame-<process>-<frame>-at<call>-<before|after>-<hash>-<n>-f<format>-<width>x<height>.png`,
 //! the call numbered in the order of the frame's watched calls, so what a
-//! pass found and what it left can be told apart.
+//! pass found and what it left can be told apart. Just before the call it
+//! also copies back the constant views it binds that `RAVANA_CAPTURE_CONSTANTS`
+//! names and the fed heap holds, out of the heap's buffer on the card behind
+//! a barrier on all earlier work, saved as words in
+//! `frame-<process>-<frame>-at<call>-before-<hash>-c<n>-<address>-<size>.txt`:
+//! the bytes the call read, beside those title memory held as it was bound.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,7 +58,17 @@ thread_local! {
     /// The copies the call being bound on this thread named, while it is
     /// watched.
     static SEEN: RefCell<Option<Vec<Arc<PcTexture>>>> = const { RefCell::new(None) };
+
+    /// The constant views the call being bound on this thread named, by
+    /// title address and size, while it is watched.
+    static SEEN_CONSTANTS: RefCell<Option<Vec<(u64, u32)>>> = const { RefCell::new(None) };
 }
+
+/// The resource state a copy reads from.
+const COPY_SOURCE: u32 = 0x800;
+
+/// The common state.
+const COMMON: u32 = 0;
 
 /// The short hashes [`AT`] names, read once.
 fn hashes() -> &'static [String] {
@@ -70,8 +85,8 @@ pub fn parse(list: &str) -> Vec<String> {
         .collect()
 }
 
-/// A watched call: its number in its frame, its frame and the hash that
-/// matched.
+/// A watched call: its number in its frame, its frame, the hash that
+/// matched and the constant views it binds.
 #[derive(Debug, Clone)]
 pub struct Watch {
     /// Its number among the frame's watched calls.
@@ -80,6 +95,18 @@ pub struct Watch {
     frame: u64,
     /// The short hash of its program that is watched.
     hash: String,
+    /// The constant views it binds, by title address and size, once its
+    /// binding has ended.
+    constants: Vec<(u64, u32)>,
+}
+
+impl Watch {
+    /// Takes the constant views the call bound on this thread named.
+    pub fn take_constants(&mut self) {
+        self.constants = SEEN_CONSTANTS
+            .with(|seen| seen.borrow_mut().take())
+            .unwrap_or_default();
+    }
 }
 
 /// Begins noting the copies the call of `pipeline` being bound on this
@@ -110,7 +137,30 @@ pub fn watched(pipeline: &Pipeline) -> Option<Watch> {
         calls.0
     };
     SEEN.with(|seen| *seen.borrow_mut() = Some(Vec::new()));
-    Some(Watch { call, frame, hash })
+    SEEN_CONSTANTS.with(|seen| *seen.borrow_mut() = Some(Vec::new()));
+    Some(Watch {
+        call,
+        frame,
+        hash,
+        constants: Vec::new(),
+    })
+}
+
+/// Whether a call being bound on this thread is watched.
+pub fn watching() -> bool {
+    SEEN.with(|seen| seen.borrow().is_some())
+}
+
+/// Notes the constant view at `address` of `size` bytes as named by the
+/// call being bound on this thread, once, when the call is watched.
+pub fn seen_constant(address: u64, size: u32) {
+    SEEN_CONSTANTS.with(|seen| {
+        if let Some(named) = seen.borrow_mut().as_mut()
+            && !named.contains(&(address, size))
+        {
+            named.push((address, size));
+        }
+    });
 }
 
 /// Notes `copy` as named by the call being bound on this thread, once,
@@ -192,10 +242,61 @@ pub fn snap(
             kept.push((watch.frame, made));
         }
     }
+    if when == BEFORE {
+        kept.extend(snap_constants(device, list, watch));
+    }
     TAKEN
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .extend(kept);
+}
+
+/// The moment of a watched call the constants it reads are copied at.
+const BEFORE: &str = "before";
+
+/// Records on `list`, of `device`, copies of the constant views the
+/// watched call `watch` binds that `RAVANA_CAPTURE_CONSTANTS` names and the
+/// fed heap holds, at most 4 KiB of each, out of the heap's buffer on the
+/// card behind a barrier on all earlier work, the buffer let back to the
+/// common state behind them: the bytes the call reads. Each is tagged with
+/// the call, its program's hash, its number among the call's constant
+/// views, its title address and size.
+fn snap_constants(device: &ID3D12Device, list: &HostList, watch: &Watch) -> Vec<Kept> {
+    let mut kept = Vec::new();
+    let mut source = None;
+    let mut barred = false;
+    for (number, &(address, size)) in watch.constants.iter().enumerate() {
+        if !super::views::constant_named(address, size) {
+            continue;
+        }
+        let length = u64::from(size.min(super::views::CONSTANT_BYTES_MOST));
+        let Some(copy) = crate::memory::feed::copy_holding(address, length) else {
+            continue;
+        };
+        if KEPT.fetch_add(1, Ordering::Relaxed) >= MOST {
+            break;
+        }
+        if !barred {
+            crate::list::barrier::everything(device, list.list());
+            barred = true;
+        }
+        let buffer = copy.buffer();
+        let offset = buffer.at + (address - copy.range().0);
+        let tag = format!(
+            "at{:03}-{BEFORE}-{}-c{number:02}-{address:x}-{size}",
+            watch.call, watch.hash
+        );
+        if let Some(made) =
+            Copy::record_bytes(device, list.list(), (&buffer.resource, offset), length, tag)
+        {
+            source = Some(buffer.resource.clone());
+            kept.push((watch.frame, made));
+        }
+    }
+    if let Some(resource) = source {
+        crate::resource::copies::transitions(list.list(), &[(&resource, COPY_SOURCE, COMMON)]);
+    }
+    kept
 }
 
 /// Whether `copy` has a stencil plane: a copy in the 32-bit depth family

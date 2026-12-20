@@ -75,6 +75,14 @@ static FINITE: Flag = Flag::new("RAVANA_DLSS_FINITE", Rule::OnUnlessZero);
 /// game may still write its motion vectors makes DLSS drop its history.
 static MOTION_CHECKED: Flag = Flag::new("RAVANA_DLSS_MOTION_CHECKED", Rule::OnlyIfOne);
 
+/// Whether a burst of frames is kept as the colour DLSS reads is found
+/// holding a NaN or an infinity: `RAVANA_CAPTURE_ON_NONFINITE`, only with
+/// 1, a diagnostic.
+static CAPTURE_ON_NON_FINITE: Flag = Flag::new("RAVANA_CAPTURE_ON_NONFINITE", Rule::OnlyIfOne);
+
+/// The frames such a burst keeps.
+const NON_FINITE_FRAMES: u64 = 4;
+
 /// The inputs' names, as the line saying why one is left gives them.
 const NAMES: [&str; INPUTS] = ["colour", "depth", "motion vectors"];
 
@@ -852,7 +860,14 @@ fn read_oldest(counts: &mut Counts) {
         std::ptr::with_exposed_provenance::<u32>(at + place * 4).read_volatile()
     });
     for (place, added) in added(&mut counts.last, read).into_iter().enumerate() {
-        COUNTS[read_into(place)].fetch_add(added, Ordering::Relaxed);
+        let into = read_into(place);
+        if into == COLOUR && added > 0 && CAPTURE_ON_NON_FINITE.on() {
+            crate::output::capture::begin_for(
+                NON_FINITE_FRAMES,
+                "the colour DLSS reads held a NaN or an infinity (RAVANA_CAPTURE_ON_NONFINITE)",
+            );
+        }
+        COUNTS[into].fetch_add(added, Ordering::Relaxed);
     }
 }
 
