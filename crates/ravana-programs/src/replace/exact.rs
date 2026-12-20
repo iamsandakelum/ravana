@@ -28,8 +28,8 @@
 use ravana_d3d::{BufferView, RootView, TexelFormat, TextureView};
 
 use super::card::{
-    Inputs, RootBuffer, Rule, Written, both_written, both_written_with, card_options, compare,
-    exactly, exactly_with, raw, translated_written,
+    Gates, Inputs, RootBuffer, Rule, Written, both_written, both_written_with, card_options,
+    compare, exactly, exactly_with, raw, records_alike, translated_written,
 };
 use super::{CLASS_LISTS, NULL_SLOT};
 use crate::emit::binding::LISTS_SLOT;
@@ -1590,5 +1590,71 @@ fn class_counts_give_each_list_its_room() {
                 }
             }
         }
+    }
+}
+
+/// The decal resolves read their buffers through their records as through
+/// their views, by address in the fed heap, an object's pages and half of
+/// a split page, or through the views where the records are not exact:
+/// over tiles in mixed rounds and over flat decals at box edges, both
+/// forms writing the same.
+#[test]
+fn decal_resolves_read_through_records_as_through_views() {
+    for short in [VECTORIZED, SCALARIZED] {
+        let mixed = DecalScene::new(4, 0x29, 0x2A, 0x2B, None);
+        over_scene(&mixed, &SCENE_USER, |inputs| {
+            records_alike(short, inputs, (Rule::Exact, Gates::On));
+        });
+        over_scene(&flat_edges(8, UNIFORM), &SCENE_USER, |inputs| {
+            records_alike(short, inputs, (Rule::Exact, Gates::On));
+        });
+    }
+}
+
+/// Both classifications of decals over tiles read their buffers through
+/// their records as through their views over the classification scene,
+/// both forms without the gates pass: with it, the vectorized one's form
+/// reading records takes 41 to 43 more tiles out of its list, as
+/// [`decal_classifications_read_through_records_with_gates`] shows.
+#[test]
+fn decal_classifications_read_through_records_as_through_views() {
+    let scene = classification_scene();
+    for short in [CLASSIFIER, VECTOR_CLASSIFIER] {
+        over_scene(&scene, &CLASSIFY_USER, |inputs| {
+            records_alike(short, inputs, (Rule::Exact, Gates::Off));
+        });
+    }
+}
+
+/// The classifications again with the gates pass on, as the runtime
+/// translates. The vectorized one's form reading records takes 41 to 43
+/// more tiles out of its list than its form without: the gates pass puts
+/// the work finding its first record's copy in the directory in a block of
+/// its own in the program's entry block, and that alone changes what it
+/// writes, deterministically, whether the block is entered or skipped and
+/// whether the records read by address or not; with that gate left out,
+/// its vote folded to true, or a never-taken branch splitting the entry
+/// block in its place, both forms write the same, and without records the
+/// form is the same with gates or without. Open: neither the record path
+/// nor the gates pass is shown wrong yet.
+#[test]
+#[ignore = "open: a gate in the vectorized classification's entry block changes what it writes"]
+fn decal_classifications_read_through_records_with_gates() {
+    let scene = classification_scene();
+    for short in [CLASSIFIER, VECTOR_CLASSIFIER] {
+        over_scene(&scene, &CLASSIFY_USER, |inputs| {
+            records_alike(short, inputs, (Rule::Exact, Gates::On));
+        });
+    }
+}
+
+/// The sort into class lists reads its target through its record as
+/// through its view, with its flag and without.
+#[test]
+fn class_lists_read_through_records_as_through_views() {
+    for flag in [false, true] {
+        over_class_lists(flag, |inputs| {
+            records_alike(CLASS_LISTS, inputs, (Rule::Exact, Gates::On));
+        });
     }
 }

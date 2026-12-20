@@ -37,11 +37,14 @@
 //! instruction counts for gate M1; `ravana-bench compare <game folder>
 //! [--first <n>] [--only <hashes>] [--named <words>] [--save <folder>] [--cut-offs]
 //! [--base <settings>] [--seeds <n>] [--seed-from <n>] [--replaced]
-//! [--replace-from <folder>] [<switch>=<value>...]`, every compute program
+//! [--replace-from <folder>] [--records <class>] [--timed <n>] [--graphics]
+//! [<switch>=<value>...]`, every compute program
 //! run on the card as today, or with the base settings, and with the
 //! switches named, on made-up or random inputs, what each leaves compared
 //! byte for byte, the switched form taking the built-in replacement its
-//! settings make the runtime take where asked;
+//! settings make the runtime take where asked, buffers read through their
+//! records reading made-up title memory, each form's DXIL bytes,
+//! translation time and card time told;
 //! `ravana-bench sample` and `ravana-bench shot`, a game run's memory,
 //! card memory, focus and window seen from outside its processes; and
 //! `ravana-bench play-samples <file> [--pdb <file or folder>] [--image

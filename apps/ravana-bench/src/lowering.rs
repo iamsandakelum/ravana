@@ -88,6 +88,10 @@ pub(crate) fn tell_layer() {
 /// views, as NVIDIA's do.
 const CAPPED_NULL: u32 = 999_999;
 
+/// The views of a game run's copies run, as the address map makes it
+/// unless told otherwise.
+pub(crate) const ADDRESS_RUN: u32 = 16_384;
+
 /// Whether translations are told the view heap a capped card's game run
 /// has, its null slot and the title slots it keeps, as `--capped` asks,
 /// rather than none.

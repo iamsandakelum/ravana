@@ -37,7 +37,6 @@ use super::buffer::{NARROW_INDEX, Narrow, UNKNOWN_STRIDE, ZERO};
 use super::descriptor::{Need, OUTSIDE_HEAPS, VIEW_SHIFT};
 use super::global::BaseEntry;
 use super::operand::UNREAD;
-use super::reads;
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::{self, Binary, Block, Cast, Predicate};
 use crate::emit::binding::{
@@ -51,10 +50,6 @@ use crate::isa::effects::Register;
 use crate::isa::fields::{Field, Memory, NULL};
 use crate::native::{ResourceKind, RootKind};
 use crate::trace::{Address, Base, Source};
-
-/// Why a check on made-up views cannot give a program a buffer it reads
-/// through its record.
-const THROUGH_RECORDS: &str = "a buffer read through its record";
 
 /// The out-of-range select bounding an index by the records and an offset
 /// by the stride.
@@ -537,10 +532,10 @@ impl<'a> Attempt<'a> {
 
     /// Notes the record at byte `byte` of the table of the root parameter
     /// at `place` read at `address`: its entry among those read through
-    /// records where the place is named outright, and the program as one a
-    /// check on made-up views cannot run.
+    /// records where the place is named outright. A check on made-up views
+    /// gives every buffer view it makes a record, so the program stays one
+    /// it can run.
     fn note_record(&mut self, place: usize, address: Address, byte: u32) {
-        reads::unseen(THROUGH_RECORDS);
         if address.computed.is_some() {
             return;
         }
