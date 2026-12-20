@@ -25,8 +25,8 @@ use ravana_programs::emit::binding::{
 use ravana_programs::emit::console_signature;
 use ravana_programs::emit::feeder;
 use ravana_programs::emit::switches::{
-    address_run, buffer_records, host_float, host_wave, images_need, ladder_switches,
-    lower_switches, rdna_float,
+    address_run, buffer_handles, buffer_records, host_float, host_wave, images_need,
+    ladder_switches, lower_switches, rdna_float,
 };
 use ravana_programs::emit::translate::{HostProgram, Options, translate};
 use ravana_programs::fingerprint::fingerprint;
@@ -162,10 +162,13 @@ pub(crate) fn fingerprint_on(gpu: Option<&Gpu>) -> String {
 /// bytes below 2 GiB, as the runtime does; buffers read through their
 /// records where `RAVANA_BUFFER_RECORDS` is `1` and what they stand on is
 /// on, through the fed heap first, the split values those of the run
-/// `RAVANA_ADDRESS_RUN` sizes, as the runtime reads them; and textures read
-/// through their records where `RAVANA_IMAGE_RECORDS` is `1` and what they
-/// stand on is on, through the region of handles `RAVANA_HANDLE_SLOTS` asks
-/// for laid out in that heap as the runtime lays it out.
+/// `RAVANA_ADDRESS_RUN` sizes, as the runtime reads them, those whose
+/// records do not read by address through the buffer handles they name
+/// where `RAVANA_BUFFER_HANDLES` is `1` too; and textures read through
+/// their records where `RAVANA_IMAGE_RECORDS` is `1` and what they stand on
+/// is on; the handles of both in the region `RAVANA_HANDLE_SLOTS` asks for,
+/// laid out in that heap as the runtime lays it out, neither read so where
+/// it holds none.
 fn host_facts(gpu: &Gpu) -> HostFacts {
     let capabilities = device_capabilities(gpu.device());
     let vendor = gpu.vendor().ok();
@@ -195,9 +198,11 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
         .and_then(|value| u32::try_from(value).ok());
     let records = buffer_records(switch);
     let (standing, handles_asked) = images_need(switch);
-    let region = (switch("RAVANA_IMAGE_RECORDS").as_deref() == Some("1") && standing)
-        .then(|| handle_region(null_slot, handles_asked))
-        .flatten();
+    let laid = handle_region(null_slot, handles_asked);
+    let images =
+        switch("RAVANA_IMAGE_RECORDS").as_deref() == Some("1") && standing && laid.is_some();
+    let handled = buffer_handles(switch) && laid.is_some();
+    let region = laid.filter(|_| images || handled);
     HostFacts {
         null_slot,
         title_slots: title_slots(null_slot, asked),
@@ -226,13 +231,14 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
             && nvidia
             && switch("RAVANA_LAYER_BOUNDED_OFFSETS").as_deref() != Some("0"),
         buffer_records: records,
+        buffer_handles: handled,
         split_first: if records {
             split_first(address_run(switch))
         } else {
             0
         },
         fed_path: records,
-        image_records: region.is_some(),
+        image_records: images,
         handle_base: region.map_or(0, |(base, _)| base),
         handles: region.map_or(0, |(_, handles)| handles),
     }

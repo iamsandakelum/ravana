@@ -766,13 +766,9 @@ fn scalar_loads_read_by_address() {
 }
 
 /// The console compiler's waterfall over each lane's table entry, 0 for
-/// an even lane and 1 for an odd one, a buffer load in each pass: each
-/// lane reads its own record, entry 0's reading by address in the fed
-/// heap and entry 1's through its title slot's view, the two kinds in one
-/// wave; the entries, read at a place each lane computes, are named among
-/// none.
-#[test]
-fn a_waterfall_reads_each_lanes_own_record() {
+/// an even lane and 1 for an odd one, a buffer load of the lane's dword
+/// in each pass, stored in one block.
+fn waterfall_program() -> crate::native::Program {
     const PICKED: u32 = 20;
     const REMAINING: u32 = 30;
     const SAVED: u32 = 50;
@@ -808,7 +804,16 @@ fn a_waterfall_reads_each_lanes_own_record() {
     .concat();
     let words = lane_program(&body, &[STORED], None);
     let entries: [Entry; 2] = [(ResourceKind::Srv, 0, 0), (ResourceKind::Srv, 8, 0)];
-    let native = table_program(&words, &entries, false);
+    table_program(&words, &entries, false)
+}
+
+/// The waterfall of [`waterfall_program`]: each lane reads its own record,
+/// entry 0's reading by address in the fed heap and entry 1's through its
+/// title slot's view, the two kinds in one wave; the entries, read at a
+/// place each lane computes, are named among none.
+#[test]
+fn a_waterfall_reads_each_lanes_own_record() {
+    let native = waterfall_program();
     let output = validated_with(&native, facts(true), LowerSwitches::default());
     assert_eq!(output.record_reads, []);
     let copies = Copies::new();
@@ -1131,3 +1136,6 @@ fn measures_the_games_programs() {
     assert_eq!(new_refusals, 0);
     assert_eq!(invalid, 0);
 }
+
+/// The tests of buffers read through their handles.
+mod handles;

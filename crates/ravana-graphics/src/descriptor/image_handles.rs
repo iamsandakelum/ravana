@@ -170,7 +170,7 @@ impl Image {
 }
 
 /// The class `format`'s channels are read as.
-fn class_of(format: u32) -> Class {
+pub(super) fn class_of(format: u32) -> Class {
     if UNSIGNED.contains(&format) {
         Class::Unsigned
     } else if SIGNED.contains(&format) {
@@ -301,7 +301,7 @@ pub fn image_of(view: &TitleView) -> Option<Image> {
 /// # Safety
 ///
 /// `slot` is a view slot: 32 readable bytes.
-unsafe fn slot_words(slot: usize) -> [u32; 8] {
+pub(super) unsafe fn slot_words(slot: usize) -> [u32; 8] {
     unsafe { std::ptr::with_exposed_provenance::<[u32; 8]>(slot).read_unaligned() }
 }
 
@@ -311,7 +311,7 @@ unsafe fn slot_words(slot: usize) -> [u32; 8] {
 /// # Safety
 ///
 /// `slot` is a view slot: 32 writable bytes.
-unsafe fn put_shader(slot: usize, shader: [u32; 5]) {
+pub(super) unsafe fn put_shader(slot: usize, shader: [u32; 5]) {
     let at = std::ptr::with_exposed_provenance_mut::<[u32; 5]>(slot + 4 * record::KIND_DWORD);
     unsafe { at.write_unaligned(shader) };
 }
@@ -868,9 +868,13 @@ impl Images {
 
     /// [`Images::name_found`] once: whether the slot held the record read
     /// until its naming, which stands; else nothing written and the naming
-    /// to be done again.
+    /// to be done again. A slot naming a buffer handle is left to the
+    /// buffer handles where slots name them (`super::buffer_handles`).
     fn name_once(&self, slot: usize) -> bool {
         let words = unsafe { slot_words(slot) };
+        if super::buffer_handles::claims(&words) {
+            return true;
+        }
         let found = handle_in(&words);
         let key = found.map_or(0, |_| super::handles::key(words[1], words[2]));
         let null = null_in(&words);

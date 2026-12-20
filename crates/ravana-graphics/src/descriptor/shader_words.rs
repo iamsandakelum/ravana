@@ -12,7 +12,9 @@
 //!   the address map's word: the fed graphics heap once the map placed it,
 //!   any other memory once the map's helper placed it, a range not exact
 //!   asked of the helper, with no lock but the asks' own; else a range in
-//!   the fed heap alone;
+//!   the fed heap alone. With `RAVANA_BUFFER_HANDLES=1` a shader-resource
+//!   view of a buffer read through a format, or one not exact, names a
+//!   buffer handle instead ([`handled`], `super::buffer_handles`);
 //! - every other view carries a kind word of none, its dwords 4 to 7 zero;
 //! - a sampler, whose slot is 16 bytes, carries none.
 //!
@@ -468,6 +470,35 @@ pub fn of(view: &TitleView) -> Option<[u32; 5]> {
         return None;
     }
     words_in(&Live, view)
+}
+
+/// The console's descriptor in the shader words `shader` of a slot holding
+/// a record of `view`, where the record takes a buffer handle: a
+/// shader-resource view of a buffer read through a format, wherever it
+/// lies, as a card reads such a view through its format alone; one read
+/// raw or as structures whose kind is not read by address. None for any
+/// other view, and for no words.
+pub fn handled(view: &TitleView, shader: Option<[u32; 5]>) -> Option<[u32; 4]> {
+    let [kind, first, second, third, fourth] = shader?;
+    let (_, words) = view.buffer_read()?;
+    let read = BufferView::of(&words, false);
+    let typed = !read.raw && read.stride == 0;
+    let exact = record::kind_of(kind).is_some_and(|(kind, _)| kind == Kind::ByAddress);
+    (typed || !exact).then_some([first, second, third, fourth])
+}
+
+/// The console's descriptor of `view` where its record takes a buffer
+/// handle ([`handled`]), as `memory` answers.
+#[cfg(test)]
+pub(crate) fn handled_in<M: Memory>(memory: &M, view: &TitleView) -> Option<[u32; 4]> {
+    handled(view, words_in(memory, view))
+}
+
+/// The console's descriptor of `view` where it carries one, as the memory
+/// tables stand: a constant view's, or a shader-resource view's of a
+/// buffer.
+pub fn descriptor(view: &TitleView) -> Option<[u32; 4]> {
+    descriptor_of(&Live, view)
 }
 
 /// Writes the record of words `(i, g)` with the view tag at `handle`, and

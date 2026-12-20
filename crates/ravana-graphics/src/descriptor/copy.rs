@@ -225,6 +225,12 @@ pub unsafe extern "system" fn simple(
     {
         images.copied(destination + first * bytes, end - first);
     }
+    if let Some((first, end)) = written
+        && kind == super::VIEWS
+        && let Some(buffers) = super::buffer_handles::active()
+    {
+        buffers.copied(destination + first * bytes, end - first);
+    }
     if to_rounds() {
         heap::copied_range(destination, count, step);
     } else {

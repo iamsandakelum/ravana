@@ -445,12 +445,18 @@ impl Host {
     /// whether buffers are read through their records,
     /// `RAVANA_BUFFER_RECORDS` with what it stands on, through the fed heap
     /// first, a split page's sub-page from the address map's first split
-    /// value; and whether textures are read through their records,
-    /// `RAVANA_IMAGE_RECORDS` with what it stands on, through the region of
-    /// handles its view heaps lay out (`crate::draw::images::facts`).
+    /// value, and those whose records do not read by address through the
+    /// buffer handles they name, `RAVANA_BUFFER_HANDLES` with buffers read
+    /// through their records; and whether textures are read through their
+    /// records, `RAVANA_IMAGE_RECORDS` with what it stands on
+    /// (`crate::draw::images::facts`); the handles of both in the region its
+    /// view heaps lay out, neither read so where they lay out none.
     pub fn facts(&self) -> HostFacts {
         let records = crate::draw::records::on();
-        let (image_records, handle_base, handles) = crate::draw::images::facts(self);
+        let (image_records, _, _) = crate::draw::images::facts(self);
+        let laid = crate::descriptor::handles::layout_for(self.views);
+        let handled = records && crate::descriptor::buffer_handles::on() && laid.is_some();
+        let region = laid.filter(|_| image_records || handled);
         HostFacts {
             null_slot: self.views.null_slot(),
             title_slots: crate::descriptor::pc::title_slots(self.views),
@@ -469,6 +475,7 @@ impl Host {
             events: crate::draw::shader_events::on(),
             bounded_offsets: crate::layer::bounded_offsets(self),
             buffer_records: records,
+            buffer_handles: handled,
             split_first: if records {
                 crate::memory::address::split_first()
             } else {
@@ -476,8 +483,8 @@ impl Host {
             },
             fed_path: records && crate::memory::feed::wanted(),
             image_records,
-            handle_base,
-            handles,
+            handle_base: region.map_or(0, |layout| layout.base),
+            handles: region.map_or(0, |layout| layout.handles),
         }
     }
 

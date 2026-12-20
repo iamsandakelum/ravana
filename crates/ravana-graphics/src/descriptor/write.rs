@@ -2,7 +2,9 @@
 //! sampler becomes a record naming it, a view's slot whole with its shader
 //! words after the record (`super::shader_words`), a texture's shader view
 //! naming its view's image handle with `RAVANA_IMAGE_HANDLES=1`
-//! (`super::image_handles`), and the card side of a
+//! (`super::image_handles`) and a buffer's that a card cannot read by
+//! address its buffer handle with `RAVANA_BUFFER_HANDLES=1`
+//! (`super::buffer_handles`), and the card side of a
 //! shader-visible heap holding the handle follows; a placed shader view of
 //! a buffer has its staged view made there at once with
 //! `RAVANA_VIEWS_AHEAD` (`super::staged::ahead`), but one whose record
@@ -54,7 +56,9 @@ unsafe fn before(handle: usize, view: &TitleView) -> Option<[u8; 32]> {
 
 /// Writes at `handle` the record naming `view`, a view's with the slot's
 /// shader words: where slots name image handles, a texture's shader view
-/// naming its view's handle (`super::image_handles`), any other view
+/// naming its view's handle (`super::image_handles`); where slots name
+/// buffer handles, a shader view of a buffer a card cannot read by address
+/// naming its view's handle (`super::buffer_handles`); any other view
 /// naming none, a sampler's slot left to its record. The record's words.
 ///
 /// # Safety
@@ -71,10 +75,21 @@ unsafe fn record_slot(handle: usize, view: TitleView) -> (u32, u32) {
     }
     let sampler = matches!(view, TitleView::PcSampler(_) | TitleView::ConsoleSampler(_));
     let shader = shader_words::of(&view);
+    let buffers = super::buffer_handles::active();
+    if let Some(buffers) = buffers
+        && let Some(descriptor) = shader_words::handled(&view, shader)
+    {
+        let words = table::encode(view.clone());
+        unsafe { buffers.write(handle, words, descriptor, &view) };
+        return words;
+    }
     let words = table::encode(view);
-    match images.filter(|_| !sampler) {
-        Some(images) => unsafe { images.write_unnamed(handle, words, shader) },
-        None => unsafe { shader_words::put(handle, words, shader) },
+    match (images, buffers) {
+        (Some(images), _) if !sampler => unsafe { images.write_unnamed(handle, words, shader) },
+        (None, Some(buffers)) if !sampler => unsafe {
+            buffers.write_unnamed(handle, words, shader);
+        },
+        _ => unsafe { shader_words::put(handle, words, shader) },
     }
     words
 }
