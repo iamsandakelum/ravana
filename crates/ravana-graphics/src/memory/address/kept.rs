@@ -392,7 +392,7 @@ fn names_object(serial: u64) -> bool {
 }
 
 /// Keeps the map's places current for a submission of `lists`, where
-/// [`keeps`] says it does: every run of a copy the write log keeps that
+/// `keeps` says it does: every run of a copy the write log keeps that
 /// the map names asked of the write log and brought up to date, and the
 /// buffer objects under an open write lock whose copies the map names
 /// taken to go up ahead of its lists, but those its lists noted, which go

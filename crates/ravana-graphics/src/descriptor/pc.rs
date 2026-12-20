@@ -22,7 +22,7 @@
 //! heap of the card (`super::handles`); the region shows the handles' views
 //! of the process's registry where the heap is its host's, else nulls, and
 //! the nulls of every kind past it. A handle's view is made as a mirrored
-//! slot's is, [`make_for_handle`], and made again with the slots showing
+//! slot's is, `make_for_handle`, and made again with the slots showing
 //! the same copy (`super::image_handles`).
 
 use std::cell::RefCell;
