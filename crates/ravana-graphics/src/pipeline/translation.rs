@@ -519,6 +519,9 @@ impl Translator {
         if !effects.is_empty() {
             tracing::info!(target: "pipelines", %effects, "screen effects are left out: the shaders that draw them are translated with their code changed, kept apart from their plain translations");
         }
+        if options.switches.shadow_pairs_off {
+            tracing::info!(target: "pipelines", "the sun shadow's paired pixels are off: the raster classification's count and sort of its tiles give no tile the paired-pixel class of its pair, the sort's built-in replacement through its variant");
+        }
         let cache = cache_root.and_then(|root| {
             Cache::open(root, &fingerprint)
                 .inspect_err(|error| {

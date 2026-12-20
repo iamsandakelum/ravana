@@ -19,13 +19,21 @@
 //! tiles take every path to the masks and the list they write; the sort of
 //! the raster classification's tiles into their classes' lists,
 //! b8f3f7979d6bbc50, over a target that leaves partial tiles and groups
-//! with console waves that have no live tile.
+//! with console waves that have no live tile, also with the sun shadow's
+//! paired pixels off, its variant held to the translation of the console's
+//! code with the predicate made 0; and its count of each class's tiles in
+//! each group, eae3498e6553afa8, held to the entries the sort writes, the
+//! pairs on and off.
 
 use ravana_d3d::{BufferView, RootView, TexelFormat, TextureView};
 
-use super::NULL_SLOT;
-use super::card::{Inputs, RootBuffer, Rule, both_written, compare, exactly, raw};
+use super::card::{
+    Inputs, RootBuffer, Rule, Written, both_written, both_written_with, card_options, compare,
+    exactly, exactly_with, raw, translated_written,
+};
+use super::{CLASS_LISTS, NULL_SLOT};
 use crate::emit::binding::LISTS_SLOT;
+use crate::emit::translate::Options;
 use crate::lower::card::{HeapView, Held};
 
 /// The byte offset in the view heap of the test's table 0, in the
@@ -683,10 +691,7 @@ fn held_over(short: &str, scene: &DecalScene, user: &[u32]) {
 
 /// What the decal resolve `short` and its translation each write over `scene`, in that order; none
 /// without the game's archive or a card whose waves have 32 lanes.
-fn written(
-    short: &str,
-    scene: &DecalScene,
-) -> Option<(super::card::Written, super::card::Written)> {
+fn written(short: &str, scene: &DecalScene) -> Option<(Written, Written)> {
     over_scene(scene, &SCENE_USER, |inputs| both_written(short, inputs))
 }
 
@@ -1339,9 +1344,6 @@ fn vectorized_decal_tiles_classify_as_translated() {
     classifies_as_translated(VECTOR_CLASSIFIER);
 }
 
-/// The sort of the raster classification's results into the lists of their classes.
-const CLASS_LISTS: &str = "b8f3f7979d6bbc50";
-
 /// The class-list scene's tiles a row.
 const LIST_ROW: u32 = 63;
 
@@ -1443,4 +1445,150 @@ fn class_lists_fill_as_translated() {
 #[test]
 fn class_lists_fill_as_translated_with_the_flag() {
     lists_as_translated(true);
+}
+
+/// The count of each class's tiles in each group, which the sort into class lists follows.
+const CLASS_COUNTS: &str = "eae3498e6553afa8";
+
+/// The classes a tile's first class takes as a pair: the plain one, then the paired-pixel one the
+/// predicate gives in its place.
+const CLASS_PAIRS: [(u32, u32); 6] = [(0, 2), (1, 3), (4, 5), (9, 11), (10, 12), (13, 14)];
+
+/// The options the runtime translates with on a card capping its view heap, with the sun shadow's paired
+/// pixels off.
+fn pairs_off() -> Options {
+    let mut options = card_options();
+    options.switches.shadow_pairs_off = true;
+    options
+}
+
+/// The entries `written` holds in the list of class `class`, in the part of group `group`, which the
+/// class-list scene puts 1,024 elements a group past the class's start: the first word of each element
+/// holding any bit.
+fn listed(written: &Written, class: u32, group: u32) -> std::collections::BTreeSet<u32> {
+    let buffer = &written.outputs[2].0;
+    let first = 16 * usize::try_from(class_start(class) + 1024 * group).unwrap();
+    buffer[first..first + 16 * 1024]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .filter(|element| element.iter().any(|&byte| byte != 0))
+        .map(|element| u32::from_le_bytes([element[0], element[1], element[2], element[3]]))
+        .collect()
+}
+
+/// What the sort into class lists writes over the class-list scene, its flag `flag`, with `options`: the
+/// built-in replacement the options take, held first to the translation of its console code with them,
+/// byte for byte; none without the game's archive or a card whose waves have 32 lanes.
+fn sorted(flag: bool, options: &Options) -> Option<Written> {
+    over_class_lists(flag, |inputs| {
+        exactly_with(CLASS_LISTS, options, inputs, Rule::Exact);
+    });
+    over_class_lists(flag, |inputs| {
+        both_written_with(CLASS_LISTS, options, inputs)
+    })
+    .map(|(replaced, _)| replaced)
+}
+
+/// With the sun shadow's paired pixels off, the sort into class lists writes the lists as the translation
+/// of its console code with the predicate made 0 does, byte for byte, without the constants' flag and with
+/// it: every tile the sort gives a paired-pixel class with the pairs on is listed in the plain class of
+/// its pair instead, no tile in a paired-pixel class, and every other class's list holds the tiles it
+/// holds with the pairs on. Skipped without the game's archive or a card whose waves have 32 lanes.
+#[test]
+fn class_lists_with_pairs_off_take_the_plain_class_of_each_pair() {
+    for flag in [false, true] {
+        let (Some(on), Some(off)) = (sorted(flag, &card_options()), sorted(flag, &pairs_off()))
+        else {
+            return;
+        };
+        let paired: usize = (0..LIST_GROUPS)
+            .flat_map(|group| CLASS_PAIRS.map(|(_, other)| listed(&on, other, group).len()))
+            .sum();
+        assert!(
+            paired > 100,
+            "flag {flag}: {paired} tiles in paired-pixel classes"
+        );
+        for group in 0..LIST_GROUPS {
+            for (class, other) in CLASS_PAIRS {
+                assert!(
+                    listed(&off, other, group).is_empty(),
+                    "flag {flag}, group {group}, class {other}"
+                );
+                let both: std::collections::BTreeSet<u32> = listed(&on, class, group)
+                    .union(&listed(&on, other, group))
+                    .copied()
+                    .collect();
+                assert_eq!(
+                    listed(&off, class, group),
+                    both,
+                    "flag {flag}, group {group}, class {class}"
+                );
+            }
+            let unpaired = (0..25).filter(|class| {
+                CLASS_PAIRS
+                    .iter()
+                    .all(|&(one, other)| *class != one && *class != other)
+            });
+            for class in unpaired {
+                assert_eq!(
+                    listed(&off, class, group),
+                    listed(&on, class, group),
+                    "flag {flag}, group {group}, class {class}"
+                );
+            }
+        }
+    }
+}
+
+/// The count of each class's tiles in each group gives each class's list the room the sort fills, without
+/// the constants' flag and with it, the sun shadow's paired pixels on and off: its translation, run alone
+/// over the class-list scene, writes its counts, 25 words a group, where the scene puts the groups' first
+/// elements, and each matches the entries the sort writes to that class in that group, none in a
+/// paired-pixel class with the pairs off. Skipped without the game's archive or a card whose waves have 32
+/// lanes.
+#[test]
+fn class_counts_give_each_list_its_room() {
+    for flag in [false, true] {
+        for options in [card_options(), pairs_off()] {
+            let Some(counts) = over_class_lists(flag, |inputs| {
+                translated_written(CLASS_COUNTS, &options, inputs)
+            }) else {
+                return;
+            };
+            let Some((lists, _)) = over_class_lists(flag, |inputs| {
+                both_written_with(CLASS_LISTS, &options, inputs)
+            }) else {
+                return;
+            };
+            let words: Vec<u32> = counts.outputs[1]
+                .0
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| u32::from_le_bytes(*bytes))
+                .collect();
+            let off = options.switches.shadow_pairs_off;
+            for group in 0..LIST_GROUPS {
+                for class in 0..25 {
+                    let counted = words[usize::try_from(25 * group + class).unwrap()];
+                    let entries = listed(&lists, class, group).len();
+                    assert_eq!(
+                        usize::try_from(counted).unwrap(),
+                        entries,
+                        "flag {flag}, pairs off {off}, group {group}, class {class}"
+                    );
+                }
+                if off {
+                    for (_, other) in CLASS_PAIRS {
+                        assert_eq!(
+                            words[usize::try_from(25 * group + other).unwrap()],
+                            0,
+                            "flag {flag}, group {group}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

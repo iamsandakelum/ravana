@@ -10,9 +10,11 @@
 //! the mesh records switch, on any host, the tessellation pass stores its
 //! mesh records as X by one by one, so the card can run them as made. With
 //! the fog tile bounds switch, on any host, the atmospheric fog's tile
-//! classifier appends no tile past its grid. A program is known by its
-//! container's digest or short key and checked by its code's length, a
-//! hash or the words a patch changes.
+//! classifier appends no tile past its grid. With the shadow pairs switch,
+//! on any host, the raster classification's two passes over the sun
+//! shadow's tiles give no tile the paired-pixel class of its pair. A
+//! program is known by its container's digest or short key and checked by
+//! its code's length, a hash or the words a patch changes.
 
 use crate::ShaderError;
 use crate::native::{self, Stage};
@@ -418,6 +420,56 @@ const FOG_TILES: KeyedWords = KeyedWords {
     ],
 };
 
+/// The word forming the paired-pixel predicate of the raster
+/// classification's two passes over the sun shadow's tiles,
+/// `s_and_b64 s[4:5], s[4:5], s[8:9]`: the lanes whose tile word has bit 9
+/// clear, and those whose word has bit 4 set or whose constants' word 0
+/// has the flag in bit 8. A live tile where it is set takes the
+/// paired-pixel class of its pair, 2, 3, 5, 11, 12 or 14, in place of 0,
+/// 1, 4, 9, 10 or 13; a tile of class 6 or 15 has no pair.
+const PAIRS_PREDICATE: u32 = 0x8784_0804;
+
+/// `s_mov_b64 s[4:5], 0` in place of the predicate: no tile takes a
+/// paired-pixel class. The condition code the predicate set is written
+/// again in both passes before anything reads it.
+const NO_PAIRS: u32 = 0xBE84_0480;
+
+/// The raster classification's count of each class's tiles in each group,
+/// its predicate at 0x1c8.
+const PAIRS_COUNT: KeyedWords = KeyedWords {
+    key: 0xEAE3_498E_6553_AFA8,
+    length: 4864,
+    words: &[Word {
+        at: 0x1C8,
+        expected: PAIRS_PREDICATE,
+        put: NO_PAIRS,
+    }],
+};
+
+/// Its sort of the tiles into the lists of their classes, its predicate
+/// at 0x1c4.
+const PAIRS_LISTS: KeyedWords = KeyedWords {
+    key: 0xB8F3_F797_9D6B_BC50,
+    length: 4544,
+    words: &[Word {
+        at: 0x1C4,
+        expected: PAIRS_PREDICATE,
+        put: NO_PAIRS,
+    }],
+};
+
+/// Whether `program`, of the console container whose short key is `key`,
+/// is one of the raster classification's two passes over the sun shadow's
+/// tiles and was made to give no tile the paired-pixel class of its pair:
+/// both passes alike, so each class's list holds as many tiles as the
+/// count made room for. Any other program, or one of these with other
+/// code, is left as it is.
+pub fn shadow_pairs_off(key: u64, program: &mut native::Program) -> bool {
+    [PAIRS_COUNT, PAIRS_LISTS]
+        .iter()
+        .any(|patch| patched_words(patch, key, program))
+}
+
 /// Whether `program`, of the console container whose short key is `key`,
 /// is the compute program `patch` names with the code it expects, the
 /// patch's words then put in its code; any other program is left as it
@@ -481,8 +533,9 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        APPEND_REGIONS, CLASS_TEST, FILLER, LIGHT_WRITERS, Patched, Region, TILE_LIST,
-        TILE_LIST_LENGTH, UNIT_MOVE, WaterSwitches, append_each, fnv1a64, patch_water, word_at,
+        APPEND_REGIONS, CLASS_TEST, FILLER, KeyedWords, LIGHT_WRITERS, NO_PAIRS, PAIRS_COUNT,
+        PAIRS_LISTS, PAIRS_PREDICATE, Patched, Region, TILE_LIST, TILE_LIST_LENGTH, UNIT_MOVE,
+        WaterSwitches, append_each, fnv1a64, patch_water, shadow_pairs_off, word_at,
     };
     use crate::ShaderError;
     use crate::native::{self, Dispatch, Stage, StageIo};
@@ -689,5 +742,111 @@ mod tests {
                 local_plain: false,
             }
         );
+    }
+
+    /// Code of the length `patch` expects, each byte its place's low byte,
+    /// holding at each place the word it expects there.
+    fn expected_code(patch: &KeyedWords) -> Vec<u8> {
+        let mut code = numbered(patch.length);
+        for word in patch.words {
+            code[word.at..word.at + 4].copy_from_slice(&word.expected.to_le_bytes());
+        }
+        code
+    }
+
+    /// The shadow pairs patch: each pass of the classification, known by
+    /// its key and its code's length, with the predicate at its place,
+    /// comes back with that one word made a move of 0 and every other byte
+    /// as it was; the predicate one bit off, the predicate at the other
+    /// pass's place, code a word longer or shorter, another key, the other
+    /// pass's key or a program of another stage are left as they were.
+    #[test]
+    fn shadow_pairs_change_one_word_in_each_pass() {
+        for (patch, other) in [(PAIRS_COUNT, PAIRS_LISTS), (PAIRS_LISTS, PAIRS_COUNT)] {
+            let &[word] = patch.words else {
+                panic!("the patch of {:016x} changes one word", patch.key);
+            };
+            assert_eq!((word.expected, word.put), (PAIRS_PREDICATE, NO_PAIRS));
+            let code = expected_code(&patch);
+            let mut program = compute(code.clone(), true);
+            assert!(shadow_pairs_off(patch.key, &mut program));
+            let mut expected = code.clone();
+            expected[word.at..word.at + 4].copy_from_slice(&NO_PAIRS.to_le_bytes());
+            assert_eq!(program.code, expected);
+            let mut off_by_a_bit = code.clone();
+            off_by_a_bit[word.at] ^= 1;
+            let mut moved = numbered(patch.length);
+            let elsewhere = other.words[0].at;
+            moved[elsewhere..elsewhere + 4].copy_from_slice(&PAIRS_PREDICATE.to_le_bytes());
+            let mut longer = code.clone();
+            longer.extend_from_slice(&[0; 4]);
+            let shorter = code[..code.len() - 4].to_vec();
+            let cases = [
+                (patch.key, compute(off_by_a_bit, true)),
+                (patch.key, compute(moved, true)),
+                (patch.key, compute(longer, true)),
+                (patch.key, compute(shorter, true)),
+                (patch.key ^ 1, compute(code.clone(), true)),
+                (other.key, compute(code.clone(), true)),
+                (
+                    patch.key,
+                    native::Program {
+                        stage: Stage::Ps,
+                        ..compute(code.clone(), true)
+                    },
+                ),
+            ];
+            for (key, mut program) in cases {
+                let before = program.clone();
+                assert!(!shadow_pairs_off(key, &mut program), "{key:016x}");
+                assert_eq!(program, before, "{key:016x}");
+            }
+        }
+    }
+
+    /// The game's two passes, read from its archive where `RAVANA_GAME_DIR`
+    /// names the dump, are the programs the patch knows: each one's console
+    /// code holds `s_and_b64 s[4:5], s[4:5], s[8:9]` at the patch's place
+    /// and comes back with that instruction made `s_mov_b64 s[4:5], 0` and
+    /// every other word as it was. Skipped without the archive.
+    #[test]
+    fn shadow_pairs_change_the_games_passes() {
+        let passes = [
+            ("eae3498e6553afa8", PAIRS_COUNT),
+            ("b8f3f7979d6bbc50", PAIRS_LISTS),
+        ];
+        for (short, patch) in passes {
+            let Some(container) = crate::replace::card::console(short) else {
+                return;
+            };
+            let key = crate::lift::key(&container);
+            assert_eq!(key, patch.key, "{short}");
+            let program = crate::emit::translate::translated_program(&container).unwrap();
+            let at = patch.words[0].at;
+            let text = |code: &[u8]| {
+                crate::isa::instruction(code, at)
+                    .unwrap()
+                    .text(program.wave64)
+            };
+            assert_eq!(
+                text(&program.code),
+                "s_and_b64 s[4:5], s[4:5], s[8:9]",
+                "{short}"
+            );
+            let mut patched = program.clone();
+            assert!(shadow_pairs_off(key, &mut patched), "{short}");
+            assert_eq!(text(&patched.code), "s_mov_b64 s[4:5], 0", "{short}");
+            let changed: Vec<usize> = program
+                .code
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(patched.code.as_chunks::<4>().0)
+                .enumerate()
+                .filter(|(_, (before, after))| before != after)
+                .map(|(place, _)| place * 4)
+                .collect();
+            assert_eq!(changed, [at], "{short}");
+        }
     }
 }

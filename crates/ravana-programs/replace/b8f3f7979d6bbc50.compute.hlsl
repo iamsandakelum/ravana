@@ -7,7 +7,11 @@
 // 2 count + g of the typed buffer at table 0 +0x780.
 //
 // A live tile whose word has bit 0 set takes one class of 0 to 15 from bits 1, 4, 9, 10 and 11 (and the
-// flag), and a second of 18 to 21 from bits 6 and 13 when bit 2 or 13 is set. Each class's list starts at
+// flag), and a second of 18 to 21 from bits 6 and 13 when bit 2 or 13 is set. Of the first, a tile whose
+// word has bit 9 clear and bit 4 or the flag set takes the paired-pixel class of its pair: 2, 3, 5, 11, 12
+// or 14 in place of 0, 1, 4, 9, 10 or 13. Compiled with SHADOW_PAIRS_OFF, the variant the switch
+// RAVANA_SHADOW_PAIRS_OFF takes, no tile does, as the console's code with its predicate made 0 gives
+// none. Each class's list starts at
 // dword 2 c of table 1 +0x20; the group's part of it at the group's word c of table 1 +0x40 (25 words a
 // group); within it the console waves' parts in order, and within a wave its live lanes in order. A tile
 // stores (y << 8) | x | (word << 16), in all four channels, at its place in each of its classes' lists.
@@ -27,6 +31,7 @@
 // waves of 32 lanes, as the translation's.
 //
 // interface: user data b0 space0 9 dwords [6:DispatchFold/0/0 7:TableList/1/0 8:TableList/0/0]; constant buffers b space1 []; raw views t space1 [247]; raw views u space1 []; structures t space1 []; ordered views from u0 of spaces []; samplers none space0 []
+// variant: SHADOW_PAIRS_OFF
 
 cbuffer UserData : register(b0, space0) { uint4 user[3]; };
 ByteAddressBuffer lists : register(t247, space1);
@@ -36,6 +41,13 @@ struct Rows { uint4 row[4096]; };
 
 static const uint NULL_SLOT = 999999u;
 static const uint FOLD_ROW = 65535u;
+
+// Whether a tile may take the paired-pixel class of its pair: never in the variant SHADOW_PAIRS_OFF.
+#ifdef SHADOW_PAIRS_OFF
+static const bool PAIRS = false;
+#else
+static const bool PAIRS = true;
+#endif
 
 // The classes, and the words a host wave writes: its count of each class, then whether it has a live lane.
 static const uint CLASSES = 25u;
@@ -139,7 +151,7 @@ void main(uint3 id : SV_GroupID)
         bool bit_10 = ((word >> 10u) & 1u) != 0u;
         bool bit_11 = ((word >> 11u) & 1u) != 0u;
         bool bit_13 = ((word >> 13u) & 1u) != 0u;
-        bool alternate = (word & 0x200u) == 0u && ((word & 16u) | ((tiling.x >> 8u) & 1u)) != 0u;
+        bool alternate = PAIRS && (word & 0x200u) == 0u && ((word & 16u) | ((tiling.x >> 8u) & 1u)) != 0u;
         uint first_class;
         if ((word & 2u) == 0u)
         {

@@ -567,7 +567,7 @@ fn found(
             };
             let (program, reads) = collected(|| translate(container, &runtime));
             let program = program.map_err(|_| why)?;
-            let replacement = replacement_of(&short, asked.replace_from.as_deref())?;
+            let replacement = replacement_of(&short, &runtime, asked.replace_from.as_deref())?;
             fits(&program, &replacement)?;
             Ok((replace::swapped(program, &replacement), reads))
         };
@@ -607,21 +607,24 @@ fn replaced_options(options: &Options) -> Options {
 
 /// The replacement of the compute program of short hash `short`: the
 /// compiled one of the folder `from` names, where one is there, else the
-/// built-in one.
+/// built-in one a host told `runtime` takes, the variant its switches ask
+/// for where they ask for one.
 ///
 /// # Errors
 ///
 /// Returns why neither can be had.
-fn replacement_of(short: &str, from: Option<&Path>) -> Result<Replacement, &'static str> {
+fn replacement_of(
+    short: &str,
+    runtime: &Options,
+    from: Option<&Path>,
+) -> Result<Replacement, &'static str> {
     let name = format!("{short}.compute.dxil");
     if let Some(bytes) = from.and_then(|folder| std::fs::read(folder.join(&name)).ok()) {
         return replace::read(&name, bytes, String::from("a folder"))
             .map(|(_, replacement)| replacement)
             .map_err(|_| "the folder's replacement is refused");
     }
-    replace::BUILT_IN
-        .iter()
-        .find(|&&(named, stage, ..)| named == short && stage == "compute")
+    replace::built_in(runtime, short, "compute")
         .ok_or("no built-in replacement")
         .and_then(|entry| {
             replace::read_built_in(entry)

@@ -1,17 +1,19 @@
 //! Programs of Ravana's own in place of the translator's code for title
 //! programs, chosen by a program's short hash and stage
 //! ([`ravana_programs::replace`]): the built-in ones, on a host whose view
-//! heap they were written for, unless `RAVANA_REPLACE=0` leaves them out;
-//! and the compiled ones of the folder `RAVANA_SHADER_REPLACE` names,
-//! `<short>.<stage>.dxil`, read once at the first translation and taken
-//! before the built-in ones whatever that switch says, to try a program
-//! without building Ravana again. A replacement takes its translation's
-//! place as the program is translated, after the translation is made or
-//! found among those kept, only where it binds nothing the translation
-//! does not declare, runs the translation's group and, for a built-in one,
-//! was written against the interface the translation declares; said
-//! either way. `RAVANA_SHADER_SAVE` writes each translation as it came,
-//! which a replacement can start from.
+//! heap they were written for, unless `RAVANA_REPLACE=0` leaves them out,
+//! each the variant the translator's switches ask for where they ask for
+//! one ([`ravana_programs::replace::variant`]); and the compiled ones of
+//! the folder `RAVANA_SHADER_REPLACE` names, `<short>.<stage>.dxil`, read
+//! once at the first translation and taken before the built-in ones
+//! whatever that switch says, to try a program without building Ravana
+//! again. A replacement takes its translation's place as the program is
+//! translated, after the translation is made or found among those kept,
+//! only where it binds nothing the translation does not declare, runs the
+//! translation's group and, for a built-in one, was written against the
+//! interface the translation declares; said either way.
+//! `RAVANA_SHADER_SAVE` writes each translation as it came, which a
+//! replacement can start from.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -33,6 +35,10 @@ static BUILT_INS: Flag = Flag::new("RAVANA_REPLACE", Rule::OnUnlessZero);
 
 /// Replacements by short hash and stage.
 type Found = HashMap<Key, Replacement>;
+
+/// The built-in replacements by short hash and stage, and the define of a
+/// variant: none for the plain ones.
+type BuiltIns = HashMap<(Key, Option<&'static str>), Replacement>;
 
 /// `program`, the translation for a host told `options` of the program of
 /// `stage` whose short hash is `short`, with its code replaced where a
@@ -92,20 +98,21 @@ fn find(stage: &str, short: &str, options: &Options) -> Option<&'static Replacem
 /// host told `options`, from `folder` first, else from `built_in` when
 /// `built_ins` and the host takes the built-in one: its view heap the one
 /// they were written for and the replacement's own switch, where it has
-/// one, on.
+/// one, on; the variant the options ask for where they ask for one.
 fn chosen<'a>(
     (stage, short): (&str, &str),
     options: &Options,
     built_ins: bool,
     folder: &'a Found,
-    built_in: &'a Found,
+    built_in: &'a BuiltIns,
 ) -> Option<&'a Replacement> {
     let key = (short.to_owned(), replace::stage_name(stage)?);
-    folder.get(&key).or_else(|| {
-        (built_ins && replace::takes(options, short))
-            .then(|| built_in.get(&key))
-            .flatten()
-    })
+    if let Some(found) = folder.get(&key) {
+        return Some(found);
+    }
+    (built_ins && replace::takes(options, short))
+        .then(|| built_in.get(&(key, replace::variant(options, short))))
+        .flatten()
 }
 
 /// The replacements of the folder `RAVANA_SHADER_REPLACE` names, read
@@ -119,17 +126,27 @@ fn folder() -> &'static Found {
     })
 }
 
-/// The built-in replacements, read once; those refused said.
-fn built_in() -> &'static Found {
-    static READ: OnceLock<Found> = OnceLock::new();
+/// The built-in replacements and their variants, read once; those refused
+/// said.
+fn built_in() -> &'static BuiltIns {
+    static READ: OnceLock<BuiltIns> = OnceLock::new();
     READ.get_or_init(|| {
-        let mut found = Found::new();
+        let mut found = BuiltIns::new();
         for entry in replace::BUILT_IN {
             match replace::read_built_in(entry) {
                 Ok((key, replacement)) => {
-                    found.insert(key, replacement);
+                    found.insert((key, None), replacement);
                 }
                 Err(why) => refused(&format!("{}.{}.dxil", entry.0, entry.1), &why),
+            }
+        }
+        for variant in replace::VARIANTS {
+            let &(define, (short, stage, ..)) = variant;
+            match replace::read_variant(variant) {
+                Ok((key, replacement)) => {
+                    found.insert((key, Some(define)), replacement);
+                }
+                Err(why) => refused(&format!("{short}.{stage}.{define}.dxil"), &why),
             }
         }
         found
