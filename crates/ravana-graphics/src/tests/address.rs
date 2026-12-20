@@ -401,7 +401,7 @@ fn copied_back(host: &Host, buffer: &Buffer, ranges: &[(u64, u64)]) -> Vec<Vec<u
 
 /// The card's view heap of a title heap of 16 slots, with the heap to
 /// release; none where the card has none.
-fn card_heap() -> Option<(std::sync::Arc<PcHeap>, *mut c_void)> {
+pub(super) fn card_heap() -> Option<(std::sync::Arc<PcHeap>, *mut c_void)> {
     let views = view_heap(16);
     let card = unsafe { heap_of(views.expose_provenance()) };
     if card.is_none() {
@@ -411,7 +411,7 @@ fn card_heap() -> Option<(std::sync::Arc<PcHeap>, *mut c_void)> {
 }
 
 /// Releases the title heap `views`, its last reference.
-fn release(views: *mut c_void) {
+pub(super) fn release(views: *mut c_void) {
     let call: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(views, 0x10) };
     assert_eq!(unsafe { call(views) }, 0);
 }
@@ -627,7 +627,7 @@ fn median(mut runs: Vec<f64>, calls: u32) -> f64 {
 
 /// Nanoseconds `work` takes a call over `calls` calls, the median of five
 /// runs.
-fn timed(calls: u32, mut work: impl FnMut()) -> f64 {
+pub(super) fn timed(calls: u32, mut work: impl FnMut()) -> f64 {
     let runs = (0..5)
         .map(|_| {
             let began = Instant::now();

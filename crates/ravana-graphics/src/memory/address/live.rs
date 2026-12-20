@@ -8,7 +8,9 @@
 //! nothing retired before, and frees what was retired before the oldest
 //! epoch a list is still live in. Epochs share a ring of 64 places; the
 //! epoch moves on only into a place no list holds, so every live list's
-//! epoch lies within the 64 up to the standing one.
+//! epoch lies within the 64 up to the standing one. A list also notes
+//! whether its programs read descriptor records by address, which its
+//! submission keeps the map's places current for (`super::kept`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -90,14 +92,33 @@ pub(super) static ORDER: Order = Order::new();
 
 /// A list's place among the lists that may read the address map: none
 /// until its first bind of the map, then the epoch it joined, until the
-/// card has run it or it is reset or dropped.
+/// card has run it or it is reset or dropped; and whether its programs
+/// read descriptor records by address, for its submission to keep the
+/// map's places current.
 #[derive(Debug, Default)]
 pub struct Live {
     /// The order and the epoch it joined, while it is live.
     joined: Option<(&'static Order, u64)>,
+    /// Whether a program it bound reads descriptor records by address.
+    records: bool,
 }
 
 impl Live {
+    /// Notes that a program it bound reads descriptor records by address,
+    /// the first such list of the run beginning the listing of buffer
+    /// objects under open write locks.
+    pub fn read_records(&mut self) {
+        if !self.records {
+            self.records = true;
+            super::kept::records_bound();
+        }
+    }
+
+    /// Whether a program it bound reads descriptor records by address.
+    pub const fn reads_records(&self) -> bool {
+        self.records
+    }
+
     /// Joins the run's order, unless live already.
     pub fn begin(&mut self) {
         self.begin_in(&ORDER);
@@ -122,8 +143,10 @@ impl Live {
         }
     }
 
-    /// Leaves its order, where it is live.
+    /// Leaves its order, where it is live, its programs' reads of records
+    /// forgotten.
     pub fn end(&mut self) {
+        self.records = false;
         if let Some((order, epoch)) = self.joined.take() {
             order.place(epoch).fetch_sub(1, Ordering::SeqCst);
         }

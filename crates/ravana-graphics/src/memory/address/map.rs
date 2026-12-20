@@ -15,11 +15,13 @@
 //! there as before.
 //!
 //! A page is written whole: its slot first, then its entry, in one store,
-//! so a reader sees the old page or the new. Values count the pages that
-//! name them; one no page names is retired, waits in the order of lists
-//! until every list live then has run, and only then shows nothing and is
-//! free again, its copy let go. A split value is retired with its page's
-//! next change.
+//! so a reader sees the old page or the new. The copies it will read
+//! through are told before the store and those it reads after, so what
+//! keeps them current knows them before a reader can reach them through
+//! the entry (`super::kept`). Values count the pages that name them; one
+//! no page names is retired, waits in the order of lists until every list
+//! live then has run, and only then shows nothing and is free again, its
+//! copy let go. A split value is retired with its page's next change.
 //!
 //! Readers take no lock: the exactness of a range reads its pages'
 //! entries and split slots, and the count of values given again before
@@ -54,6 +56,11 @@ pub(super) trait Shown: Send + Sync {
 pub(super) trait Views<C> {
     /// Shows `value` as part `part` of `copy`, or as nothing.
     fn show(&mut self, value: u32, shown: Option<(&C, u32)>);
+
+    /// Hears the copies page `page` reads through, each with its first
+    /// byte and end in the page: before its entry is stored, what it will
+    /// read, and once `stored`, what it reads.
+    fn reads(&mut self, _page: u64, _pieces: &[(Arc<C>, u32, u32)], _stored: bool) {}
 }
 
 /// A piece of a page: its first byte and its end in the page, and the
@@ -572,16 +579,19 @@ impl<C: Shown> Map<C> {
     }
 
     /// Writes page `page` to read as `reading`: nothing where it reads so
-    /// already; else the values it names counted, a split page's slot
-    /// written and shown first, its entry stored in one store, and the
-    /// values the page named before let go, one no page names any more
-    /// retired, its split value with them.
+    /// already; else `views` told the copies it will read through, the
+    /// values it names counted, a split page's slot written and shown
+    /// first, its entry stored in one store, `views` told what it reads
+    /// now, and the values the page named before let go, one no page names
+    /// any more retired, its split value with them.
     fn write(&mut self, page: u64, reading: Vec<Placed>, views: &mut dyn Views<C>) -> Change {
         let reading = crowded_out(reading, &mut self.counts.crowded);
         let before = self.current(page);
         if before == reading {
             return Change::Same;
         }
+        let copies = self.copies_of(&reading);
+        views.reads(page, &copies, false);
         let (old_value, _) = self.shared.entry(page);
         let old_values = named_values(&before);
         let (entry, offset, named) = match shape(&reading) {
@@ -608,6 +618,7 @@ impl<C: Shown> Map<C> {
         if old_bare >= self.shared.split_first {
             self.retire(old_bare);
         }
+        views.reads(page, if entry == 0 { &[] } else { &copies }, true);
         if entry == 0 {
             self.placed.remove(&page);
             self.counts.cleared += 1;
@@ -617,6 +628,19 @@ impl<C: Shown> Map<C> {
             self.counts.written += 1;
             Change::Written
         }
+    }
+
+    /// The copy each piece of `reading` with an entry reads through, with
+    /// the piece's first byte and end in its page.
+    fn copies_of(&self, reading: &[Placed]) -> Vec<(Arc<C>, u32, u32)> {
+        reading
+            .iter()
+            .filter_map(|&(from, to, entry)| {
+                let (value, _) = entry?;
+                let (copy, _) = self.part(value & !READ_ONLY)?;
+                Some((Arc::clone(copy), from, to))
+            })
+            .collect()
     }
 
     /// Writes a split slot for a page reading as `reading`, shown as its

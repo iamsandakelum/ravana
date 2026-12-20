@@ -44,6 +44,7 @@ mod placed;
 mod queue;
 mod rays;
 mod readied;
+mod records;
 mod registry;
 mod removal;
 mod resource;

@@ -796,3 +796,99 @@ fn the_sweep_lets_go_of_idle_windows_and_old_values() {
     assert_eq!(to_let_go(&parts, 60, 0, 64), (vec![10, 12, 13, 14], 1));
     assert_eq!(to_let_go(&parts, 41, 0, 64), (vec![10, 12, 13], 1));
 }
+
+/// A page told what it reads: the page, the serials and bounds of the
+/// copies it reads through, whether told once stored, and its entry's
+/// value then.
+type Told = (u64, Vec<(u64, u32, u32)>, bool, u32);
+
+/// What a test's map told of its pages, with the entry each page had as
+/// it was told.
+#[derive(Debug)]
+struct Tells {
+    /// The map's readers' side, to read an entry as it stood.
+    shared: Arc<Shared>,
+    /// Each page told, in order.
+    told: Vec<Told>,
+}
+
+impl Views<Fake> for Tells {
+    /// Shows nothing: the test reads what pages read.
+    fn show(&mut self, _value: u32, _shown: Option<(&Fake, u32)>) {}
+
+    /// Keeps what page `page` was told to read, and its entry then.
+    fn reads(&mut self, page: u64, pieces: &[(Arc<Fake>, u32, u32)], stored: bool) {
+        let read = pieces
+            .iter()
+            .map(|(copy, from, to)| (copy.serial, *from, *to))
+            .collect();
+        let (value, _) = self.shared.entry(page);
+        self.told.push((page, read, stored, value & !READ_ONLY));
+    }
+}
+
+/// Before a page's entry is stored the map tells the copies it will read
+/// through, the entry still as it was, and once stored those it reads,
+/// the entry new: one copy, then a split page's two with their bounds,
+/// then, as one is let go, the other alone; a page placed as it reads
+/// tells nothing, and one cleared tells no copy either side of its store.
+#[test]
+fn pages_tell_their_copies_around_the_store() {
+    let mut map = test_map(order());
+    let mut tells = Tells {
+        shared: Arc::clone(map.shared()),
+        told: Vec::new(),
+    };
+    let page = 0xB00;
+    let start = page * PAGE;
+    let one = fake(3, start, PAGE);
+    map.place(page, &whole(&one), &mut tells);
+    let first = map.shared().entry(page).0 & !READ_ONLY;
+    assert_ne!(first, 0);
+    let all = vec![(3, 0, 1 << 16)];
+    assert_eq!(
+        tells.told,
+        [(page, all.clone(), false, 0), (page, all, true, first)]
+    );
+    tells.told.clear();
+    assert_eq!(map.place(page, &whole(&one), &mut tells), Change::Same);
+    assert_eq!(tells.told, [] as [Told; 0]);
+    let below = fake(1, start - 0x1000, 0x9000);
+    let above = fake(2, start + 0x8000, 0x10_0000);
+    let pieces = cut(&[(0, 0x8000, Some(&below)), (0x8000, 1 << 16, Some(&above))]);
+    map.place(page, &pieces, &mut tells);
+    let split = map.shared().entry(page).0 & !READ_ONLY;
+    assert!(split >= map.shared().split_first);
+    let both = vec![(1, 0, 0x8000), (2, 0x8000, 1 << 16)];
+    assert_eq!(
+        tells.told,
+        [
+            (page, both.clone(), false, first),
+            (page, both, true, split)
+        ]
+    );
+    tells.told.clear();
+    let low = map
+        .shared()
+        .directory
+        .slot(split - map.shared().split_first)
+        .unwrap()
+        .values()[0]
+        & !READ_ONLY;
+    map.unplace(low, &mut tells);
+    let left = map.shared().entry(page).0 & !READ_ONLY;
+    let rest = vec![(2, 0x8000, 1 << 16)];
+    assert_eq!(
+        tells.told,
+        [(page, rest.clone(), false, split), (page, rest, true, left)]
+    );
+    tells.told.clear();
+    assert_eq!(
+        map.place(page, &cut(&[(0, 1 << 16, None)]), &mut tells),
+        Change::Cleared
+    );
+    assert_eq!(
+        tells.told,
+        [(page, vec![], false, left), (page, vec![], true, 0)]
+    );
+}
