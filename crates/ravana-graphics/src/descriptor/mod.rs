@@ -54,8 +54,8 @@ const RECORD_READERS: [&str; 5] = [
 ];
 
 /// Whether anything reads the game's descriptor records on the card: one of
-/// [`RECORD_READERS`] at `1`, read once; in tests always, as each test says
-/// what it turns on. The shader words and the heap images are kept only
+/// the switches `RECORD_READERS` names at `1`, read once; in tests always,
+/// as each test says what it turns on. The shader words and the heap images are kept only
 /// then, as they cost every view write and every frame and nothing else
 /// reads them.
 pub fn records_read() -> bool {

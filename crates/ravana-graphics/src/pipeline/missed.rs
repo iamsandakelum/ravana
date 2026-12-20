@@ -172,7 +172,7 @@ pub struct Missed {
     /// Pipelines the driver made, the library not giving them.
     pub built: u64,
     /// How many of those kept for their reasons were missing for each,
-    /// those with any, in [`REASONS`]' order.
+    /// those with any, in the order `REASONS` gives.
     pub reasons: Vec<(Why, u64)>,
     /// The first few made, each its key and name, why, whether it is a
     /// quad-mask variant, and its shaders.

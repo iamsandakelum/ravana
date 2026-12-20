@@ -1258,8 +1258,7 @@ pub struct Graphics {
     #[serde(default)]
     pub dark_edges: Option<bool>,
     /// How many times the game's distance trees keep their detail out to,
-    /// 1 to [`TREE_DISTANCE_MOST`]; none, as by default, keeps the game's,
-    /// as 1 does.
+    /// 1 to 10; none, as by default, keeps the game's, as 1 does.
     #[serde(default, deserialize_with = "tree_multiple")]
     pub tree_distance: Option<u8>,
 }
