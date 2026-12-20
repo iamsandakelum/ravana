@@ -126,6 +126,9 @@ struct Slots {
     /// The handles it gives tables of Ravana's own views at, for a view heap
     /// with an image and for one without; none where it gives none.
     own_tables: Option<[u64; 2]>,
+    /// How many times a bind made its list live among the lists reading
+    /// handles.
+    handles_read: u32,
 }
 
 /// The handle the stand-ins give the table of Ravana's own views of a view
@@ -257,6 +260,10 @@ impl Heaps for Slots {
 
     fn by_record(&self, handle: u64, dword: u32) -> bool {
         self.by_record.contains(&(handle, dword))
+    }
+
+    fn read_handles(&mut self) {
+        self.handles_read += 1;
     }
 
     fn own_table(&mut self, image: &Image) -> Option<u64> {
@@ -1240,9 +1247,10 @@ fn reading_records(words: Vec<UserWord>) -> StageBinding {
     stage
 }
 
-/// A stage reading buffers through their records binds the address map
-/// with nothing readied, the table of Ravana's own views of the view heap
-/// bound and its image, and its words: the table's byte in the view heap,
+/// A stage reading buffers through their records makes its list live among
+/// the lists reading handles, as its records may name buffer handles, and
+/// binds the address map with nothing readied, the table of Ravana's own
+/// views of the view heap bound and its image, and its words: the table's byte in the view heap,
 /// the copies' base, the fed heap's start and bytes, and the image's
 /// slots; a table no bound view heap holds reads its records from the
 /// image's end. A table read where it lies readies its entries but those
@@ -1304,6 +1312,7 @@ fn binds_what_records_read() {
     );
     assert_eq!((heaps.asked.len(), heaps.recorded), (0, 1));
     assert_eq!(heaps.readied, [(table, 8), (table, 16)]);
+    assert_eq!(heaps.handles_read, 1);
     let mut guessing_words = words;
     guessing_words.push(word(6, 1, WordKind::Host(HostWord::ViewAddressLow), 8));
     let guessing = reading_records(guessing_words);

@@ -398,7 +398,8 @@ fn buffer_view_writes_bench() {
         base: 900_000,
         handles: 4_096,
     };
-    let registry: &'static Registry<Held> = Box::leak(Box::new(Registry::new(layout, pc::let_go)));
+    let registry: &'static Arc<Registry<Held>> =
+        Box::leak(Box::new(Arc::new(Registry::new(layout, pc::let_go))));
     let buffers = Buffers::of(registry);
     let objects: Vec<(Vec<u8>, *mut c_void)> = (0..16).map(|_| buffer_object()).collect();
     let mut slots = vec![[0_u32; 8]; 4_096];

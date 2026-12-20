@@ -369,9 +369,10 @@ pub trait Heaps: Copies {
     fn by_image(&self, _handle: u64, _dword: u32) -> bool {
         false
     }
-    /// Makes the list live among the lists reading image handles, before a
-    /// stage whose program reads textures through their records is bound,
-    /// so no handle it may read is given again before the card has run it.
+    /// Makes the list live among the lists reading handles, before a stage
+    /// whose program reads textures or buffers through their records is
+    /// bound, so no handle it may read is given again before the card has
+    /// run it.
     fn read_handles(&mut self) {}
     /// The card address of 64 KiB of zeros, for a root view that names no
     /// memory; none without.
@@ -796,7 +797,7 @@ fn reads_memory(stage: &StageBinding) -> bool {
         || owns(stage, DIRECTORY_SLOT)
 }
 
-/// Whether `stage` reads buffers through their records: its program reads
+/// Whether `stage` reads records, buffers' or textures': its program reads
 /// the image of the view heap through the table of Ravana's own views.
 fn reads_records(stage: &StageBinding) -> bool {
     owns(stage, IMAGE_SLOT)
@@ -1342,12 +1343,17 @@ fn note_records(stage: &StageBinding, inputs: &Inputs<'_>, bound: Option<BoundHe
     }
 }
 
-/// Makes the list live among the lists reading image handles before
-/// `stage` is bound, where its program reads textures through their
-/// records, the stage counted.
+/// Makes the list live among the lists reading handles before `stage` is
+/// bound, where its program reads textures or buffers through their
+/// records, a buffer's record naming a buffer handle where buffers name
+/// them (`crate::descriptor::buffer_handles`); a stage reading textures so
+/// is counted.
 fn reads_handles(stage: &StageBinding, heaps: &mut dyn Heaps) {
-    if stage.plan.reads_images() {
+    let images = stage.plan.reads_images();
+    if images {
         super::images::stage_bound();
+    }
+    if images || reads_records(stage) {
         heaps.read_handles();
     }
 }

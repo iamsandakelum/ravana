@@ -160,10 +160,14 @@ pub fn handles() -> u32 {
 }
 
 /// Makes `list` live in the order of the lists reading the active handles,
-/// unless it is already, before its first read of a handle.
+/// unless it is already, before its first read of a handle: the textures'
+/// handles' registry, or the buffers' where only buffers name handles, the
+/// two one registry in play.
 pub fn begin(list: &mut HostList) {
     if let Some(images) = crate::descriptor::image_handles::active() {
         images.begin(&mut list.handles);
+    } else if let Some(buffers) = crate::descriptor::buffer_handles::active() {
+        buffers.begin(&mut list.handles);
     }
 }
 

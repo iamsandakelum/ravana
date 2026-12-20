@@ -1,19 +1,21 @@
-//! Buffer handles at the game's view writes, `RAVANA_BUFFER_HANDLES=1`, off
-//! until the draws read the records, as a handle let go is retired only
-//! once the lists that may read it have run. Every view slot holding a
-//! shader-resource view of a buffer that a card reading the records cannot
-//! read by address, one read through a format or one whose range is not
-//! exact (`super::shader_words::handled`), names the handle of its record's
-//! view in the registry the image handles share (`super::handles`): its
-//! kind word the buffer handle kind with the handle's number, dwords 4 to 7
-//! the console's descriptor as before, slot and naming changed under one
-//! lock. The device methods name the slots they write, a descriptor copy
-//! and a fill of a table in a heap of its own the slots they changed, and a
-//! round the slots of a placed heap whose record it found new; a word
-//! naming a handle other than its record's, as a copy of bytes may carry
-//! after the handle it named was retired, is written again. Where every
-//! handle is taken a slot keeps the kind of a buffer not exact. A slot the
-//! game's pool takes back, or of a heap that goes, names nothing.
+//! Buffer handles at the game's view writes, `RAVANA_BUFFER_HANDLES=1`. A
+//! handle let go is retired only once the lists that may read it have run:
+//! a list binding a shader that reads records is live in the registry's
+//! order from that bind (`crate::draw::images::begin`). Every view slot
+//! holding a shader-resource view of a buffer that a card reading the
+//! records cannot read by address, one read through a format or one whose
+//! range is not exact (`super::shader_words::handled`), names the handle of
+//! its record's view in the registry the image handles share
+//! (`super::handles`): its kind word the buffer handle kind with the
+//! handle's number, dwords 4 to 7 the console's descriptor as before, slot
+//! and naming changed under one lock. The device methods name the slots
+//! they write, a descriptor copy and a fill of a table in a heap of its own
+//! the slots they changed, and a round the slots of a placed heap whose
+//! record it found new; a word naming a handle other than its record's, as
+//! a copy of bytes may carry after the handle it named was retired, is
+//! written again. Where every handle is taken a slot keeps the kind of a
+//! buffer not exact. A slot the game's pool takes back, or of a heap that
+//! goes, names nothing.
 //!
 //! A handle assigned at a write shows the null of its kind, a raw buffer's
 //! or a typed one of its format's class, then its view is made from its
@@ -31,11 +33,11 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 
-use super::handles::{Class, Handle, Named, Null, Registry};
+use super::handles::{Class, Handle, Named, Null, Reading, Registry};
 use super::heap::DescriptorHeap;
 use super::image_handles::{class_of, put_shader, slot_words};
 use super::pc::{self, BufferView, Held, Making};
@@ -256,7 +258,7 @@ fn due(spans: &BTreeMap<u32, Span>, moved: Option<&[(u64, u64)]>) -> Vec<Handle>
 #[derive(Debug)]
 pub struct Buffers {
     /// The registry.
-    registry: &'static Registry<Held>,
+    registry: &'static Arc<Registry<Held>>,
     /// The memory each buffer handle's view shows, by number.
     spans: Mutex<BTreeMap<u32, Span>>,
     /// Whether any is noted, read with no lock.
@@ -268,7 +270,7 @@ pub struct Buffers {
 impl Buffers {
     /// The buffer handles of `registry`, none noted, the answers as they
     /// stand.
-    fn new(registry: &'static Registry<Held>) -> Self {
+    fn new(registry: &'static Arc<Registry<Held>>) -> Self {
         Self {
             registry,
             spans: Mutex::new(BTreeMap::new()),
@@ -279,13 +281,19 @@ impl Buffers {
 
     /// The buffer handles of a test's own registry, kept for the process.
     #[cfg(test)]
-    pub(crate) fn of(registry: &'static Registry<Held>) -> &'static Self {
+    pub(crate) fn of(registry: &'static Arc<Registry<Held>>) -> &'static Self {
         Box::leak(Box::new(Self::new(registry)))
     }
 
     /// The registry.
     pub fn registry(&self) -> &'static Registry<Held> {
         self.registry
+    }
+
+    /// Makes `reading`, a list's place in the registry's order, live before
+    /// the list's first read of a handle, unless it is already.
+    pub fn begin(&self, reading: &mut Reading) {
+        self.registry.begin(reading);
     }
 
     /// Writes at `slot` the record of words `words` of `view`, whose
