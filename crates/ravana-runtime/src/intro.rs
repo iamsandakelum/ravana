@@ -1,4 +1,4 @@
-//! The game's intro movie skipped at start, unless `RAVANA_SKIP_INTRO=0`:
+//! The game's intro movie skipped at start with `RAVANA_SKIP_INTRO=1`:
 //! the movie of 3840x2160 and 450 frames that plays once before the start
 //! screen. The game plays its movies through the movie library it ships,
 //! whose exports Ravana binds to the game's imports; on the build Ravana
@@ -18,9 +18,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use ravana_core::switches::{Flag, Rule};
 use ravana_sys::patch;
 
-/// Whether the game's intro movie is skipped: `RAVANA_SKIP_INTRO`, on
-/// unless 0.
-static SKIP_INTRO: Flag = Flag::new("RAVANA_SKIP_INTRO", Rule::OnUnlessZero);
+/// Whether the game's intro movie is skipped: `RAVANA_SKIP_INTRO`, only at
+/// 1; the intro plays by default, as on the console.
+static SKIP_INTRO: Flag = Flag::new("RAVANA_SKIP_INTRO", Rule::OnlyIfOne);
 
 /// The movie library's file, as the binder names it.
 const LIBRARY: &str = "bink2scarlett.dll";
