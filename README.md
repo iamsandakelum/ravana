@@ -630,6 +630,7 @@ upscaling = "dlss-balanced"
 | `[graphics] vram_limit` | `auto`, `6` to `24` | `auto` uses what Windows reports. Lower it, in GB, to leave VRAM for other programs. |
 | `[graphics] dark_areas` | `0` to `4` | `0.8`. Estimated light added to shaded areas without hardware ray tracing, less smooth than the console's traced light. `0` leaves black or blocky patches indoors. |
 | `[graphics] vignette`, `depth_of_field`, `heat_haze`, `dark_edges` | `true`, `false` | `true` keeps each of the game's screen effects. `false` leaves it out, for taste; the depth of field and heat haze then skip their passes, which saves their GPU time. The next start translates only the shaders that draw it again. |
+| `[graphics] tree_distance` | `1` to `10` | `1`. How many times the game's distance trees keep their full detail out to; the fade to their far version ends by 500 m. Higher values cost GPU and CPU time. |
 | `[play] warm` | `true`, `false` | `true` builds missing pipelines before each start. |
 | `[overlay] size` | `small`, `medium`, `large` | `medium` |
 

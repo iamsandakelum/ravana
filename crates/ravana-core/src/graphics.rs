@@ -1257,7 +1257,15 @@ pub struct Graphics {
     /// Whether the game darkens the picture's edges, as for the vignette.
     #[serde(default)]
     pub dark_edges: Option<bool>,
+    /// How many times the game's distance trees keep their detail out to,
+    /// 1 to [`TREE_DISTANCE_MOST`]; none, as by default, keeps the game's,
+    /// as 1 does.
+    #[serde(default, deserialize_with = "tree_multiple")]
+    pub tree_distance: Option<u8>,
 }
+
+/// The most [`Graphics::tree_distance`] multiplies the game's distance by.
+pub const TREE_DISTANCE_MOST: u8 = 10;
 
 /// The upscaling Ravana chooses on `card` where none is set: DLSS on an
 /// NVIDIA RTX card whose DLSS files are here and AMD FSR on an AMD card
@@ -1330,6 +1338,23 @@ fn upscaling_set<'de, D: serde::Deserializer<'de>>(
 /// are never NaN, which reading refuses.
 impl Eq for Graphics {}
 
+/// Reads [`Graphics::tree_distance`], refusing a multiple out of range.
+fn tree_multiple<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<u8>, D::Error> {
+    let multiple = Option::<i64>::deserialize(reader)?;
+    match multiple {
+        Some(value) => u8::try_from(value)
+            .ok()
+            .filter(|value| (1..=TREE_DISTANCE_MOST).contains(value))
+            .map(Some)
+            .ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "tree_distance {value}: use 1 to {TREE_DISTANCE_MOST}"
+                ))
+            }),
+        None => Ok(None),
+    }
+}
+
 /// Reads [`Graphics::dark_areas`], refusing a share out of range.
 fn dark_share<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<f32>, D::Error> {
     let share = Option::<f32>::deserialize(reader)?;
@@ -1386,7 +1411,8 @@ impl Graphics {
     /// and spec 15's three, the sharpening and the dark areas' share always,
     /// so the game never falls back on a default of its own, the upscaling,
     /// DLSS's model, the sharpening and frame generation as `card` runs
-    /// them; and `0` for each screen effect left out.
+    /// them; `0` for each screen effect left out; and the trees' distance
+    /// where it is above 1.
     pub fn environment(&self, card: CardFacts) -> Vec<(&'static str, String)> {
         let mut variables: Vec<(&'static str, String)> = self
             .vram_limit
@@ -1425,6 +1451,11 @@ impl Graphics {
             .into_iter()
             .filter(|&(_, drawn)| drawn == Some(false))
             .map(|(variable, _)| (variable, String::from("0"))),
+        );
+        variables.extend(
+            self.tree_distance
+                .filter(|&multiple| multiple > 1)
+                .map(|multiple| ("RAVANA_TREE_DISTANCE", multiple.to_string())),
         );
         variables
     }
@@ -1577,6 +1608,11 @@ mod tests {
             (Some(false), Some(true), Some(false), None)
         );
         assert!(read("dark_edges = \"off\"").is_err());
+        assert_eq!(read("tree_distance = 4").unwrap().tree_distance, Some(4));
+        assert_eq!(read("").unwrap().tree_distance, None);
+        assert!(read("tree_distance = 0").is_err());
+        assert!(read("tree_distance = 11").is_err());
+        assert!(read("tree_distance = 2.5").is_err());
     }
 
     /// The sharpening reads `auto`, `off` and strengths from 0 to 1,
@@ -2346,7 +2382,7 @@ mod tests {
     /// the ray tracing, upscaling, sharpening, frame generation and dark
     /// areas' share asked, their defaults too: a share of 0 turns the light
     /// estimate off, and none set gives 0.8. A screen effect is told only
-    /// where `false` leaves it out.
+    /// where `false` leaves it out, and the trees' distance only above 1.
     #[test]
     fn tells_the_game() {
         let graphics = Graphics {
@@ -2362,6 +2398,7 @@ mod tests {
             depth_of_field: Some(true),
             heat_haze: None,
             dark_edges: Some(false),
+            tree_distance: Some(3),
         };
         assert_eq!(
             graphics.environment(CardFacts {
@@ -2380,6 +2417,7 @@ mod tests {
                 ("RAVANA_AMBIENT", String::from("off")),
                 ("RAVANA_VIGNETTE", String::from("0")),
                 ("RAVANA_DARK_EDGES", String::from("0")),
+                ("RAVANA_TREE_DISTANCE", String::from("3")),
             ]
         );
         assert_eq!(

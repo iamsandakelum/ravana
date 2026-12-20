@@ -84,6 +84,7 @@ mod threads;
 mod title_jobs;
 mod title_pace;
 mod title_sync;
+mod trees;
 mod turn_limit;
 mod unbuilt;
 mod upscaler;
@@ -495,8 +496,8 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// heap's overflow, the lock held across its vehicle updates, the
 /// scene kept behind glass seen from under water, the exposure kept
 /// easing as the phone comes up, the saved HDR calibration held for the
-/// renderer's listeners and the game's own skip of the depth of field and
-/// heat haze left out.
+/// renderer's listeners, the game's own skip of the depth of field and
+/// heat haze left out and the trees' detail kept further out.
 ///
 /// # Errors
 ///
@@ -545,6 +546,7 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     phone::install(base, BUILD.get());
     calibration::install(base, BUILD.get());
     effects::install(base, BUILD.get());
+    trees::install(base, BUILD.get());
     join_wake::install(base, BUILD.get());
     title_jobs::install(base, BUILD.get());
     frame_watch::install(base, BUILD.get());
