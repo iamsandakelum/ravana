@@ -54,6 +54,7 @@ mod pad_effects;
 mod pad_shown;
 mod pager;
 mod phases;
+mod phone;
 mod play_samples;
 mod pools;
 mod press_trigger;
@@ -489,8 +490,9 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// asks for, the readout of the shape the game draws for, the interface
 /// movies' 16:9 box and lines, the check in front of the game's
 /// unsubscribes, the size of its pool of draw records, its constant
-/// heap's overflow, the lock held across its vehicle updates and the
-/// scene kept behind glass seen from under water.
+/// heap's overflow, the lock held across its vehicle updates, the
+/// scene kept behind glass seen from under water and the exposure kept
+/// easing as the phone comes up.
 ///
 /// # Errors
 ///
@@ -535,6 +537,7 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     constant_heap::install(base, BUILD.get());
     vehicle_pool::install(base, BUILD.get());
     glass::install(base, BUILD.get());
+    phone::install(base, BUILD.get());
     join_wake::install(base, BUILD.get());
     title_jobs::install(base, BUILD.get());
     frame_watch::install(base, BUILD.get());
