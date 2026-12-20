@@ -39,6 +39,41 @@ pub mod view;
 pub mod waits;
 pub mod write;
 
+/// The switches that read the game's descriptor records on the card, each
+/// asked for at `1`; the diagnostic comparing the heap images too.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests say themselves what reads the records")
+)]
+const RECORD_READERS: [&str; 5] = [
+    "RAVANA_BUFFER_RECORDS",
+    "RAVANA_IMAGE_RECORDS",
+    "RAVANA_BUFFER_HANDLES",
+    "RAVANA_IMAGE_HANDLES",
+    "RAVANA_HEAP_IMAGE_CHECK",
+];
+
+/// Whether anything reads the game's descriptor records on the card: one of
+/// [`RECORD_READERS`] at `1`, read once; in tests always, as each test says
+/// what it turns on. The shader words and the heap images are kept only
+/// then, as they cost every view write and every frame and nothing else
+/// reads them.
+pub fn records_read() -> bool {
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        static READ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *READ.get_or_init(|| {
+            RECORD_READERS
+                .iter()
+                .any(|name| std::env::var(name).as_deref() == Ok("1"))
+        })
+    }
+}
+
 /// A heap of shader views.
 pub const VIEWS: u32 = 0;
 

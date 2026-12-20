@@ -75,14 +75,15 @@ pub const SLOT: u64 = 32;
 pub const IMAGE_REGISTER: u32 = 246;
 
 /// Whether the view heaps get images: `RAVANA_HEAP_IMAGE`, with the fed
-/// heap's switch on, as an image's sends go with the fed heap's; in tests
-/// only where one turned them on.
+/// heap's switch on, as an image's sends go with the fed heap's, where
+/// anything reads the records on the card ([`super::records_read`]); in
+/// tests only where one turned them on.
 pub fn on() -> bool {
     #[cfg(test)]
     if !TESTED.load(Ordering::Relaxed) {
         return false;
     }
-    IMAGE.on() && feed::wanted()
+    IMAGE.on() && feed::wanted() && super::records_read()
 }
 
 /// Where an image lies.

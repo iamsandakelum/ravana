@@ -52,7 +52,8 @@ thread_local! {
     pub(crate) static TESTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether view slots get their shader words: `RAVANA_SHADER_WORDS`, or
+/// Whether view slots get their shader words: `RAVANA_SHADER_WORDS`, where
+/// anything reads the records on the card ([`super::records_read`]), or
 /// what a test on this thread says. Inlined into the writes, so it costs
 /// them a load and a test.
 #[inline]
@@ -61,7 +62,7 @@ pub fn on() -> bool {
     if let Some(tested) = TESTED.get() {
         return tested;
     }
-    SHADER_WORDS.on()
+    SHADER_WORDS.on() && super::records_read()
 }
 
 /// The bytes of a constant view's rows.
