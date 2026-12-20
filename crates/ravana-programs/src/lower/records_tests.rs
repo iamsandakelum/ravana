@@ -27,6 +27,10 @@ use crate::native::ResourceKind;
 /// The heap slot of the copies' base, value 0's view of nothing.
 const BASE: u32 = 8;
 
+/// The slots from a value's view in the tests' copies run to its twin for
+/// reading, past every other view the tests place.
+const TWINS: u32 = 64;
+
 /// The copies run's value of the object's copy, and of a split page's near
 /// part.
 const OBJECT: u32 = 2;
@@ -191,6 +195,7 @@ fn facts(lists: bool) -> HostFacts {
     HostFacts {
         buffer_records: true,
         split_first: SPLIT,
+        copies_run: TWINS,
         fed_path: true,
         table_lists: lists,
         ..HostFacts::default()
@@ -335,14 +340,26 @@ impl Copies {
         }
     }
 
-    /// The copies run's views of them, at the copies' base.
+    /// The copies run's views of them, at the copies' base, and their
+    /// twins.
     fn views(&self) -> Vec<HeapView<'_>> {
-        vec![
-            view(BASE, true, &self.nothing),
-            view(BASE + 1, true, &self.fed),
-            view(BASE + OBJECT, true, &self.object),
-        ]
+        run(&[(0, &self.nothing), (1, &self.fed), (OBJECT, &self.object)])
     }
+}
+
+/// The views of the tests' copies run of `copies`, each a value's and its
+/// dwords: its view for writing at the copies' base plus the value, and
+/// its twin for reading [`TWINS`] slots past it.
+fn run<'a>(copies: &[(u32, &'a [u32])]) -> Vec<HeapView<'a>> {
+    copies
+        .iter()
+        .flat_map(|&(value, dwords)| {
+            [
+                view(BASE + value, true, dwords),
+                view(BASE + TWINS + value, false, dwords),
+            ]
+        })
+        .collect()
 }
 
 /// The directory of the tests' title memory: page 2 the object's copy,
@@ -474,17 +491,13 @@ fn split_pages_read_through_their_sub_pages() {
     let bases = [page + 0x100, page + NEAR_BYTES + 0x40];
     let held: Vec<Vec<u32>> = bases.iter().map(|&base| copy_of(base, 128)).collect();
     let decoy = vec![0xDEAD_BEEF; 128];
-    let copied = [
-        view(BASE, true, &nothing),
-        view(BASE + OBJECT, true, &near),
-        view(BASE + SECOND, true, &far),
-    ];
-    let mut viewed = copied.to_vec();
+    let copied = run(&[(0, &nothing), (OBJECT, &near), (SECOND, &far)]);
+    let mut viewed = copied.clone();
     viewed.extend([
         view(VIEWS_AT, false, &held[0]),
         view(VIEWS_AT + 1, false, &held[1]),
     ]);
-    let mut decoyed = copied.to_vec();
+    let mut decoyed = copied;
     decoyed.extend([
         view(VIEWS_AT, false, &decoy),
         view(VIEWS_AT + 1, false, &decoy),

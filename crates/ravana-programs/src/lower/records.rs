@@ -15,20 +15,26 @@
 //! found at the program's start with no branch, its fault recorded in the
 //! first block reading it; one at a computed place has it found once a
 //! block, the directory read only where the fed heap does not hold the
-//! base. Each access then
-//! reads that view at the base's place plus its own offset, each dword
-//! bounded as the console bounds it, out of range reading 0, the view's
-//! index the wave's where the descriptor is. Any other record reads through
-//! the entry's view as before; the two ways branch on the kind word.
+//! base. Each access then reads the twin for reading of the copy's view in
+//! the copies run ([`super::options::HostFacts::copies_run`]) at the
+//! base's place plus its own offset, each dword bounded as the console
+//! bounds it, out of range reading 0, the view's index the wave's where the
+//! descriptor is. Any other record reads through the entry's view as
+//! before; the two ways branch on the kind word.
 //!
 //! Where buffers are read through their handles
 //! ([`super::options::HostFacts::buffer_handles`]), a record that does not
 //! read by address reads through the view of the buffer handle its kind
-//! word names instead, or the null of a raw view where it names none,
-//! bounded by the view as the entry's view bounds a read, so no such load
-//! reads the entry's view; a typed load of 32-bit channels reads the
-//! handle's view, or a typed null, too. A record at a fixed place has its
-//! handle made at the program's start.
+//! word names instead, or the null of a raw view where it names none, so
+//! no such load reads the entry's view. Both ways are then raw views for
+//! reading in the view heap, so no access branches: the record's view, the
+//! copy's twin or the handle's, and its base's place in it, the one found
+//! or 0, are picked once a record, and each access reads that view once,
+//! bounded as the console bounds it. A branch and a load in each way for
+//! every access left the driver's compiler minutes on the largest
+//! programs. A typed load of 32-bit channels reads the handle's view, or a
+//! typed null, too. A record at a fixed place has its view made at the
+//! program's start.
 
 use std::collections::BTreeSet;
 
@@ -37,7 +43,7 @@ use super::buffer::{NARROW_INDEX, Narrow, UNKNOWN_STRIDE, ZERO};
 use super::descriptor::{Need, OUTSIDE_HEAPS, VIEW_SHIFT};
 use super::global::BaseEntry;
 use super::operand::UNREAD;
-use crate::dxil::op::{Operation, properties};
+use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Block, Cast, Predicate};
 use crate::emit::binding::{
     BY_ADDRESS, BY_HANDLE, DESCRIPTOR_BYTE, FED_START_SHIFT, FED_VALUE, HostWord, IMAGE_SLOT,
@@ -103,6 +109,14 @@ pub(super) struct Records {
     /// computes name, by the block they are made in, the descriptor load,
     /// its dword and the resource properties.
     handles_made: FastMap<(Block, Site, u32, [u32; 2]), dxil::Value>,
+    /// The views records at places no value moves are read through and
+    /// their bases' places in them, made in the entry block, by root
+    /// parameter and byte.
+    views_early: FastMap<(usize, u32), [dxil::Value; 2]>,
+    /// The views records at places the program computes are read through
+    /// and their bases' places in them, by the block they may be read in,
+    /// the descriptor load and its dword.
+    views_made: FastMap<(Block, Site, u32), [dxil::Value; 2]>,
 }
 
 /// A buffer's record as an access reads it.
@@ -154,13 +168,13 @@ struct Bounds {
 }
 
 /// Where the base of a record at a fixed place reads by address, found in
-/// the entry block: the copy's view and the base's byte in it, and whether
-/// the base's page has no copy, and that page.
+/// the entry block: the copy's value in the copies run and the base's byte
+/// in its view, and whether the base's page has no copy, and that page.
 #[derive(Debug, Clone, Copy)]
 struct Hoisted {
-    /// The copy's view.
-    handle: dxil::Value,
-    /// The base's byte in it.
+    /// The copy's value.
+    value: dxil::Value,
+    /// The base's byte in its view.
     byte: dxil::Value,
     /// Whether the record reads by address through the directory and its
     /// base's page has no copy.
@@ -169,13 +183,13 @@ struct Hoisted {
     page: dxil::Value,
 }
 
-/// Where a record's base reads by address: the copy's view and the base's
-/// byte in it.
+/// Where a record's base reads by address: the copy's value in the copies
+/// run and the base's byte in its view.
 #[derive(Debug, Clone, Copy)]
 struct Placed {
-    /// The copy's view.
-    handle: dxil::Value,
-    /// The base's byte in it.
+    /// The copy's value.
+    value: dxil::Value,
+    /// The base's byte in its view.
     byte: dxil::Value,
 }
 
@@ -222,11 +236,11 @@ impl<'a> Attempt<'a> {
 
     /// Lowers the load `op`, whose memory fields are `memory`, of what
     /// `moved` says through the buffer `source` names, whose record the
-    /// descriptor load `load` reads from its dword `first`: by address where
-    /// the record says so, each dword bounded as the console bounds it;
-    /// else through its buffer handle's view where buffers are read so, or
-    /// as before through the entry's view, either bounded by its view;
-    /// written under the guard.
+    /// descriptor load `load` reads from its dword `first`: where buffers
+    /// are read through their handles, once through the record's view,
+    /// each dword bounded as the console bounds it; else by address where
+    /// the record says so, bounded so too, or as before through the entry's
+    /// view, bounded by it; written under the guard.
     ///
     /// # Errors
     ///
@@ -256,23 +270,25 @@ impl<'a> Attempt<'a> {
         };
         let inside = self.inside(&record, parts, &ends);
         let placed = self.record_place(&record, (load, first));
-        let words = self.arms(
-            record.by_address,
-            |attempt| {
-                let at = attempt.binary(Binary::Add, placed.byte, offset);
-                let words = attempt.moved_at(placed.handle, at, moved);
-                Ok(attempt.bounded(&words, &inside))
-            },
-            |attempt| {
-                if attempt.reads_handles() {
-                    let raw = Need::Raw { unordered: false };
-                    let handle = attempt.handled_view(&record, (load, first), raw);
-                    return Ok(attempt.moved_at(handle, offset, moved));
-                }
-                attempt.in_arm(|arm| arm.entry_load(op, memory, source, moved))
-            },
-        )?;
-        self.keep(record, placed, (load, first));
+        let view = self.record_view(&record, placed, (load, first));
+        let [handle, byte] = view;
+        let words = if self.reads_handles() {
+            let at = self.binary(Binary::Add, byte, offset);
+            let words = self.moved_at(handle, at, moved);
+            self.bounded(&words, &inside)
+        } else {
+            let words = self.arms(
+                record.by_address,
+                |attempt| {
+                    let at = attempt.binary(Binary::Add, byte, offset);
+                    let words = attempt.moved_at(handle, at, moved);
+                    Ok(attempt.bounded(&words, &inside))
+                },
+                |attempt| attempt.in_arm(|arm| arm.entry_load(op, memory, source, moved)),
+            )?;
+            self.keep(record, (placed, view), (load, first));
+            words
+        };
         for (word, register) in words.into_iter().zip(u16::from(register)..) {
             self.write_vgpr(op, Register::vector(register), word, guard);
         }
@@ -281,12 +297,12 @@ impl<'a> Attempt<'a> {
 
     /// The `count` dwords the scalar buffer load `op`, whose memory fields
     /// are `memory`, reads through the buffer `source` names, whose record
-    /// the descriptor load `load` reads from its dword `first`: by address
-    /// where the record says so, at the base and offsets rounded down to
-    /// dwords, each dword past the records, times the stride where it has
-    /// one, read as 0; else through its buffer handle's view at those
-    /// offsets where buffers are read so, or as before, either bounded by
-    /// its view.
+    /// the descriptor load `load` reads from its dword `first`, at the
+    /// base's place and offsets rounded down to dwords, each dword past the
+    /// records, times the stride where it has one, read as 0: where buffers
+    /// are read through their handles, once through the record's view;
+    /// else by address where the record says so, or as before, bounded by
+    /// the entry's view.
     ///
     /// # Errors
     ///
@@ -303,20 +319,23 @@ impl<'a> Attempt<'a> {
         let total = self.scalar_bytes(op, memory)?;
         let inside = self.scalar_inside(&record, total, count);
         let placed = self.record_place(&record, (load, first));
+        let view = self.record_view(&record, placed, (load, first));
+        let [handle, byte] = view;
+        if self.reads_handles() {
+            let byte = self.masked(byte, !3);
+            let at = self.binary(Binary::Add, byte, total);
+            let words = self.raw_words(handle, at, count);
+            return Ok(self.bounded(&words, &inside));
+        }
         let words = self.arms(
             record.by_address,
             |attempt| {
-                let byte = attempt.masked(placed.byte, !3);
+                let byte = attempt.masked(byte, !3);
                 let at = attempt.binary(Binary::Add, byte, total);
-                let words = attempt.raw_words(placed.handle, at, count);
+                let words = attempt.raw_words(handle, at, count);
                 Ok(attempt.bounded(&words, &inside))
             },
             |attempt| {
-                if attempt.reads_handles() {
-                    let raw = Need::Raw { unordered: false };
-                    let handle = attempt.handled_view(&record, (load, first), raw);
-                    return Ok(attempt.raw_words(handle, total, count));
-                }
                 attempt.in_arm(|arm| {
                     let resource = arm.resource(source, Need::Raw { unordered: false })?;
                     let byte = arm.scalar_offsets(op, memory, resource.offset)?;
@@ -324,7 +343,7 @@ impl<'a> Attempt<'a> {
                 })
             },
         )?;
-        self.keep(record, placed, (load, first));
+        self.keep(record, (placed, view), (load, first));
         Ok(words)
     }
 
@@ -520,14 +539,20 @@ impl<'a> Attempt<'a> {
         Ok(made)
     }
 
-    /// Keeps `record` and the place of its base `placed`, of the
-    /// descriptor the load `load` reads from its dword `first`, for the
-    /// accesses lowered on in the current block, which the block they were
-    /// made in leads to.
-    fn keep(&mut self, record: Record, placed: Placed, (load, first): (Site, u32)) {
+    /// Keeps `record`, the place of its base `placed` and the view it is
+    /// read through `view`, of the descriptor the load `load` reads from
+    /// its dword `first`, for the accesses lowered on in the current block,
+    /// which the block they were made in leads to.
+    fn keep(
+        &mut self,
+        record: Record,
+        (placed, view): (Placed, [dxil::Value; 2]),
+        (load, first): (Site, u32),
+    ) {
         let key = (self.current, load, first);
         self.records.made.insert(key, record);
         self.records.placed.insert(key, placed);
+        self.records.views_made.insert(key, view);
     }
 
     /// Notes the record at byte `byte` of the table of the root parameter
@@ -711,16 +736,16 @@ impl<'a> Attempt<'a> {
         }
         let placed = match self.fixed_place(load, first) {
             Some(key) => {
-                let hoisted = self.hoisted(record, key, load);
+                let hoisted = self.hoisted(record, key);
                 if self.out.reports_views() && self.records.faulted.insert(key) {
                     self.fault_at(hoisted.page, hoisted.absent);
                 }
                 Placed {
-                    handle: hoisted.handle,
+                    value: hoisted.value,
                     byte: hoisted.byte,
                 }
             }
-            None => self.block_place(record, load),
+            None => self.block_place(record),
         };
         self.records
             .placed
@@ -743,12 +768,11 @@ impl<'a> Attempt<'a> {
             })
     }
 
-    /// Where the base of `record`, of the descriptor the load `load` reads
-    /// at the fixed place `key`, reads by address, found once in the entry
-    /// block with no branch: the fed heap's view where the fed heap holds
-    /// the base, else the copy the directory gives it, read whatever the
-    /// record says.
-    fn hoisted(&mut self, record: &Record, key: (usize, u32), load: Site) -> Hoisted {
+    /// Where the base of `record`, of a descriptor read at the fixed place
+    /// `key`, reads by address, found once in the entry block with no
+    /// branch: the fed heap's value where the fed heap holds the base, else
+    /// the copy's the directory gives it, read whatever the record says.
+    fn hoisted(&mut self, record: &Record, key: (usize, u32)) -> Hoisted {
         if let Some(&made) = self.records.hoisted.get(&key) {
             return made;
         }
@@ -763,10 +787,9 @@ impl<'a> Attempt<'a> {
         let byte = self.select(wanted, byte, fed_byte);
         let none = self.compare(Predicate::Eq, value, zero);
         let absent = self.binary(Binary::And, wanted, none);
-        let handle = self.copy_view(value, load);
         self.current = current;
         let made = Hoisted {
-            handle,
+            value,
             byte,
             absent,
             page,
@@ -775,13 +798,13 @@ impl<'a> Attempt<'a> {
         made
     }
 
-    /// Where the base of `record`, of the descriptor the load `load` reads
-    /// at a place the program computes, reads by address, found in the
-    /// current block: the fed heap's view where the fed heap holds the
-    /// base; else, where the record reads by address, the copy the
-    /// directory gives it, read in a block only such lanes enter, a page
-    /// with no copy recorded where the program may write views of its own.
-    fn block_place(&mut self, record: &Record, load: Site) -> Placed {
+    /// Where the base of `record`, of a descriptor read at a place the
+    /// program computes, reads by address, found in the current block: the
+    /// fed heap's value where the fed heap holds the base; else, where the
+    /// record reads by address, the copy's the directory gives it, read in
+    /// a block only such lanes enter, a page with no copy recorded where
+    /// the program may write views of its own.
+    fn block_place(&mut self, record: &Record) -> Placed {
         let fed = self.int(FED_VALUE);
         let zero = self.int(0);
         let falsity = self.out.module.bool(false);
@@ -798,28 +821,74 @@ impl<'a> Attempt<'a> {
             vec![value, byte]
         });
         Placed {
-            handle: self.copy_view(found[0], load),
+            value: found[0],
             byte: found[1],
         }
     }
 
-    /// The copies run's view of value `value`, in the current block, its
-    /// index the wave's unless the descriptor the load `load` reads differs
-    /// between lanes.
-    fn copy_view(&mut self, value: dxil::Value, load: Site) -> dxil::Value {
+    /// The view `record`, of the descriptor the load `load` reads from its
+    /// dword `first`, is read through and its base's place in it, the place
+    /// of its base by address being `placed`: where buffers are read
+    /// through their handles, the twin of the copy's view at that place
+    /// where the record reads by address, else the view of the buffer
+    /// handle it names from 0, picked with no branch; else the twin, for
+    /// the record's way by address. Made once in the entry block for a
+    /// record at a fixed place, else once a block.
+    fn record_view(
+        &mut self,
+        record: &Record,
+        placed: Placed,
+        (load, first): (Site, u32),
+    ) -> [dxil::Value; 2] {
+        if let Some(key) = self.fixed_place(load, first) {
+            if let Some(&made) = self.records.views_early.get(&key) {
+                return made;
+            }
+            let current = std::mem::replace(&mut self.current, self.out.entry);
+            let made = self.picked_view(record, placed, load);
+            self.current = current;
+            self.records.views_early.insert(key, made);
+            return made;
+        }
+        let key = (self.current, load, first);
+        if let Some(&made) = self.records.views_made.get(&key) {
+            return made;
+        }
+        let made = self.picked_view(record, placed, load);
+        self.records.views_made.insert(key, made);
+        made
+    }
+
+    /// The view [`Attempt::record_view`] makes, and the base's place in it,
+    /// in the current block, its index the wave's unless the descriptor the
+    /// load `load` reads differs between lanes.
+    fn picked_view(&mut self, record: &Record, placed: Placed, load: Site) -> [dxil::Value; 2] {
         let base = self.host_word(HostWord::CopiesBase, 0, 0);
-        let slot = self.binary(Binary::Add, base, value);
-        let described = self.coherent_described([properties::RAW_BUFFER | properties::WRITABLE, 0]);
-        self.out.heap(
+        let past = self.int(self.host.copies_run);
+        let twins = self.binary(Binary::Add, base, past);
+        let twin = self.binary(Binary::Add, twins, placed.value);
+        let need = Need::Raw { unordered: false };
+        let (index, byte) = if self.reads_handles() {
+            let handle = self.handle_index(record, need);
+            let zero = self.int(0);
+            (
+                self.select(record.by_address, twin, handle),
+                self.select(record.by_address, placed.byte, zero),
+            )
+        } else {
+            (twin, placed.byte)
+        };
+        let view = self.out.heap(
             self.current,
-            slot,
+            index,
             HeapAccess {
                 sampler: false,
                 non_uniform: self.per_lane_load(load),
-                properties: described,
+                properties: Self::described(need),
                 bounded: false,
             },
-        )
+        );
+        [view, byte]
     }
 
     /// The parts of the place of the vector access `op`, whose memory
@@ -1088,11 +1157,30 @@ impl<'a> Attempt<'a> {
     }
 
     /// The view [`Attempt::handled_view`] makes, in the current block, its
-    /// index marked as differing between lanes where `per_lane`. The kind
-    /// word less the buffer handle kind's is the handle's number; any word
-    /// of another kind, or none, lies 2^20 or more past it, beyond every
-    /// region, so one comparison with the handles tells both.
+    /// index marked as differing between lanes where `per_lane`.
     fn handle_of(&mut self, record: &Record, need: Need, per_lane: bool) -> dxil::Value {
+        let index = self.handle_index(record, need);
+        self.out.heap(
+            self.current,
+            index,
+            HeapAccess {
+                sampler: false,
+                non_uniform: per_lane,
+                properties: Self::described(need),
+                bounded: false,
+            },
+        )
+    }
+
+    /// The heap index of the view of the buffer handle `record` names,
+    /// taken as `need` needs, in the current block: the region's first
+    /// slot plus the number its kind word gives, or the null of `need`'s
+    /// kind past the handles for a kind word of another kind or a number
+    /// past them. The kind word less the buffer handle kind's is the
+    /// handle's number; any word of another kind, or none, lies 2^20 or
+    /// more past it, beyond every region, so one comparison with the
+    /// handles tells both.
+    fn handle_index(&mut self, record: &Record, need: Need) -> dxil::Value {
         let first = self.int(BY_HANDLE);
         let number = self.binary(Binary::Sub, record.kind, first);
         let handles = self.int(self.host.handles);
@@ -1106,16 +1194,6 @@ impl<'a> Attempt<'a> {
         };
         let nulls = self.host.handle_base.saturating_add(self.host.handles);
         let null = self.int(nulls.saturating_add(place));
-        let index = self.select(taken, slot, null);
-        self.out.heap(
-            self.current,
-            index,
-            HeapAccess {
-                sampler: false,
-                non_uniform: per_lane,
-                properties: Self::described(need),
-                bounded: false,
-            },
-        )
+        self.select(taken, slot, null)
     }
 }

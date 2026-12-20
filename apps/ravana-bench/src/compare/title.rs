@@ -412,6 +412,9 @@ pub(super) struct Places {
     pub(super) faults: u32,
     /// The slot of the copies run's value 0.
     pub(super) copies: u32,
+    /// The slots from a value's view in the copies run to its twin for
+    /// reading.
+    pub(super) twins: u32,
 }
 
 /// The title memory made on the card: the image, the directory, the fault
@@ -449,8 +452,9 @@ impl Made {
 /// of zeros, a raw view for writing; and the copies run, value 0 a view of
 /// nothing, the fed heap's copy holding each buffer the fed heap holds at
 /// its place, and each other copy its buffer's bytes or a split page's
-/// other half's, the decoy's, every copy a raw view for writing as the
-/// translation reads it. `contents` gives each buffer's bytes by its key.
+/// other half's, the decoy's, every copy a raw view for writing with its
+/// twin for reading `places.twins` slots past it, which the translation
+/// reads. `contents` gives each buffer's bytes by its key.
 ///
 /// # Errors
 ///
@@ -483,6 +487,14 @@ pub(super) fn made(
     let faults = filled(gpu, &vec![0; FAULT_DWORDS as usize * 4], true)?;
     heap.raw_view(gpu, places.faults, Some(&faults))?;
     heap.raw_view(gpu, places.copies, None)?;
+    let nothing = filled(gpu, &[0; 4], false)?;
+    heap.buffer_view(
+        gpu,
+        places.copies + places.twins,
+        &nothing,
+        BufferView::Raw,
+        false,
+    )?;
     let mut fed = vec![0; usize::try_from(title.fed_bytes.max(4)).unwrap_or(0)];
     let mut copies = Vec::new();
     let decoy: Vec<u8> = (0..PART_BYTES / 4)
@@ -499,11 +511,11 @@ pub(super) fn made(
             }
             Class::Object | Class::Split => {
                 let copy = filled(gpu, bytes, true)?;
-                heap.raw_view(gpu, places.copies + laid.value, Some(&copy))?;
+                copied(gpu, (heap, places), laid.value, &copy)?;
                 copies.push(copy);
                 if let Some((_, other)) = laid.split {
                     let copy = filled(gpu, &decoy, true)?;
-                    heap.raw_view(gpu, places.copies + other, Some(&copy))?;
+                    copied(gpu, (heap, places), other, &copy)?;
                     copies.push(copy);
                 }
             }
@@ -511,14 +523,37 @@ pub(super) fn made(
         }
     }
     let fed = filled(gpu, &fed, true)?;
-    heap.raw_view(gpu, places.copies + FED_VALUE, Some(&fed))?;
+    copied(gpu, (heap, places), FED_VALUE, &fed)?;
     copies.push(fed);
+    copies.push(nothing);
     Ok(Made {
         _image: imaged,
         _directory: directory,
         faults,
         _copies: copies,
     })
+}
+
+/// Writes value `value`'s views of `copy` into `heap` at `places`: a raw
+/// view for writing in the copies run and its twin for reading.
+///
+/// # Errors
+///
+/// Returns the card's error.
+fn copied(
+    gpu: &Gpu,
+    (heap, places): (&DescriptorHeap, Places),
+    value: u32,
+    copy: &Buffer,
+) -> D3dResult<()> {
+    heap.raw_view(gpu, places.copies + value, Some(copy))?;
+    heap.buffer_view(
+        gpu,
+        places.copies + places.twins + value,
+        copy,
+        BufferView::Raw,
+        false,
+    )
 }
 
 /// A buffer holding `bytes` on `gpu`, at least a dword, for writing where

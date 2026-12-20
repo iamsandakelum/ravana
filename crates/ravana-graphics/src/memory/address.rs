@@ -24,7 +24,9 @@
 //!   buffer view every driver must take, though the debug layer refuses
 //!   none larger that fits its buffer. A larger copy takes a value for
 //!   each 512 MiB of it, and a range across two is never exact. Value 1
-//!   is the fed heap's first 512 MiB.
+//!   is the fed heap's first 512 MiB. Each view has a twin for reading
+//!   the run's length past it, a raw view for reading of the same words,
+//!   which loads through descriptor records read.
 //! - **Split pages.** A page more than one copy answers takes a value of
 //!   the run's last eighth, from [`split_first`]. Its entry's offset and
 //!   guard, and the view at its value, are those of the piece at the
@@ -80,7 +82,9 @@ use std::sync::Arc;
 
 use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP,
+    D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW,
+    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER,
     D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC,
     D3D12_UNORDERED_ACCESS_VIEW_DESC_0,
 };
@@ -540,6 +544,31 @@ fn part_words(at: u64, size: u64, length: u64, part: u32) -> (u64, u32) {
 fn part_view(buffer: &Buffer, length: u64, part: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let (first, words) = part_words(buffer.at, buffer.size, length, part);
     raw_words(first, words)
+}
+
+/// A raw view for reading of `elements` 32-bit words from word `first` of
+/// a buffer.
+fn read_words(first: u64, elements: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: first,
+                NumElements: elements,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    }
+}
+
+/// The raw view for reading of part `part` of a copy of `length` bytes in
+/// `buffer`, the twin of [`part_view`]'s: the same words.
+fn part_read_view(buffer: &Buffer, length: u64, part: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let (first, words) = part_words(buffer.at, buffer.size, length, part);
+    read_words(first, words)
 }
 
 /// Whether `[at, at + len)` is memory the title mapped that the write log

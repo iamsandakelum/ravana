@@ -237,6 +237,7 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
         } else {
             0
         },
+        copies_run: if records { address_run(switch) } else { 0 },
         fed_path: records,
         image_records: images,
         handle_base: region.map_or(0, |(base, _)| base),

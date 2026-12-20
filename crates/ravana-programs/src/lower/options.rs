@@ -151,6 +151,12 @@ pub struct HostFacts {
     /// the sub-page a record's base lies in; 0 reads the page's entry
     /// alone.
     pub split_first: u32,
+    /// With [`Self::buffer_records`], the views of the copies run: each
+    /// value's view for writing has a twin for reading, a raw view of the
+    /// same copy, this many slots past it, at
+    /// [`crate::emit::binding::HostWord::CopiesBase`] plus this plus the
+    /// value, which loads through records read.
+    pub copies_run: u32,
     /// With [`Self::buffer_records`], whether a record whose descriptor's
     /// base lies in the fed graphics heap, as the host words
     /// [`crate::emit::binding::HostWord::FedStart`] and

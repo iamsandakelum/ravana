@@ -481,6 +481,11 @@ impl Host {
             } else {
                 0
             },
+            copies_run: if records {
+                crate::memory::address::run_slots()
+            } else {
+                0
+            },
             fed_path: records && crate::memory::feed::wanted(),
             image_records,
             handle_base: region.map_or(0, |layout| layout.base),

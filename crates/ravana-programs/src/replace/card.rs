@@ -646,6 +646,7 @@ pub(crate) fn record_options() -> Options {
     let mut options = card_options();
     options.host.buffer_records = true;
     options.host.split_first = split_first(ADDRESS_RUN);
+    options.host.copies_run = ADDRESS_RUN;
     options.host.fed_path = true;
     options
 }
@@ -803,6 +804,29 @@ impl Title {
         }
         title.copies[usize::try_from(FED_VALUE).unwrap()] = fed;
         title
+    }
+
+    /// The copies run's views of this memory and their slots, which the
+    /// outputs leave out: each value's raw view for writing at the run's
+    /// first slot plus the value, and its twin for reading
+    /// [`ADDRESS_RUN`] slots past it.
+    fn run_views(&self) -> (Vec<HeapView<'_>>, Vec<u32>) {
+        let slots: Vec<u32> = (self.base..).take(self.copies.len()).collect();
+        let views = slots
+            .iter()
+            .zip(&self.copies)
+            .flat_map(|(&slot, dwords)| {
+                [
+                    raw(slot, dwords, true),
+                    raw(slot + ADDRESS_RUN, dwords, false),
+                ]
+            })
+            .collect();
+        let unread = slots
+            .iter()
+            .flat_map(|&slot| [slot, slot + ADDRESS_RUN])
+            .collect();
+        (views, unread)
     }
 
     /// The copies run's value of a new copy of `dwords`.
@@ -1035,8 +1059,10 @@ fn recorded_roots<'a>(
 /// the gates pass as `gates` says, over the views, samplers, root views and
 /// groups of `inputs`, every buffer read through a record padded to whole
 /// elements for both, the second with the user data the first's words give
-/// it, its title memory laid out over the views by [`Title::over`], the
-/// image, directory and fault list bound and each entry it reads only
+/// it, its title memory laid out over the views by [`Title::over`], each
+/// copy's view in the run with its twin for reading [`ADDRESS_RUN`] slots
+/// past it, the image, directory and fault list bound and each entry it
+/// reads only
 /// through a record that reads by address shown a decoy; holds what they
 /// write to `rule` and the second to no page reached without a copy.
 /// Skipped without the game's archive or a card whose waves have 32 lanes.
@@ -1112,13 +1138,8 @@ pub(crate) fn records_alike(short: &str, inputs: &Inputs<'_>, (rule, gates): (Ru
             _ => *view,
         })
         .collect();
-    let copies: Vec<u32> = (title.base..).take(title.copies.len()).collect();
-    views.extend(
-        copies
-            .iter()
-            .zip(&title.copies)
-            .map(|(&slot, dwords)| raw(slot, dwords, true)),
-    );
+    let (copied, unread) = title.run_views();
+    views.extend(copied);
     let faults = vec![0; FAULT_DWORDS as usize];
     let roots = recorded_roots(&recorded, inputs.roots, (&title, &faults));
     let user = recorded_user((&today, &recorded), inputs.user, (&starts, &title));
@@ -1126,7 +1147,7 @@ pub(crate) fn records_alike(short: &str, inputs: &Inputs<'_>, (rule, gates): (Ru
         user: &user,
         views: &views,
         roots: &roots,
-        unread: &copies,
+        unread: &unread,
         ..*inputs
     };
     let (before, plain) = run(&mut gpu, &today, &today.finished.container, inputs);

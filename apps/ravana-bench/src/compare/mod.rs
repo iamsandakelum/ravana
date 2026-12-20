@@ -120,8 +120,8 @@ use ravana_programs::replace::{self, Replacement};
 use crate::lowering::{ADDRESS_RUN, card_options};
 use title::Class;
 use views::{
-    EVENTS_VIEW, NULL_SLOT, Poke, Stride, TIMED_RUNS, Views, Written, made, makes, placed, ran,
-    ran_faulting, salted, timed, unran,
+    COPIES, EVENTS_VIEW, NULL_SLOT, Poke, Stride, TIMED_RUNS, Views, Written, made, makes, placed,
+    ran, ran_faulting, salted, timed, unran,
 };
 
 /// The game's shader archive, in its folder.
@@ -760,6 +760,7 @@ fn options(read: impl Fn(&str) -> Option<String> + Copy, cut_offs: bool) -> Opti
             float_forms,
             buffer_records: records,
             split_first: if records { split_first(ADDRESS_RUN) } else { 0 },
+            copies_run: if records { COPIES } else { 0 },
             fed_path: records,
             image_records: false,
             buffer_handles: false,

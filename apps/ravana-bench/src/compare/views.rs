@@ -64,8 +64,9 @@ const FAULTS_VIEW: u32 = NULL_SLOT - 6;
 /// The first slot of the copies run, past the root views'.
 const COPIES_BASE: u32 = 7680;
 
-/// The values of the copies run, up to the fault list's view.
-const COPIES: u32 = FAULTS_VIEW - COPIES_BASE;
+/// The values of the copies run: half the slots up to the fault list's
+/// view, their twins for reading in the other half.
+pub(super) const COPIES: u32 = (FAULTS_VIEW - COPIES_BASE) / 2;
 
 /// Where the views a form reading records binds lie in the heap.
 const PLACES: Places = Places {
@@ -73,6 +74,7 @@ const PLACES: Places = Places {
     directory: DIRECTORY_VIEW,
     faults: FAULTS_VIEW,
     copies: COPIES_BASE,
+    twins: COPIES,
 };
 
 /// The dispatches a form's card time is the median of.

@@ -512,6 +512,7 @@ pub(crate) fn card_options() -> Options {
             } else {
                 0
             },
+            copies_run: if records { address_run(read) } else { 0 },
             fed_path: records,
             image_records: images,
             handle_base: region.map_or(0, |region| region.base),
