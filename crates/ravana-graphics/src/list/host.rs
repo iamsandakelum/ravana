@@ -27,7 +27,11 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::Interface;
 
 use super::barrier::counts::{self, Counted};
-use super::barrier::scopes::Scope;
+use super::barrier::laid;
+use super::barrier::laid::here::{Here, How, Spot};
+use super::barrier::laid::own::Own;
+use super::barrier::layouts::{UNDEFINED, WHOLE};
+use super::barrier::scopes::{Scope, TitleTexture};
 
 use crate::descriptor::pc::{Held, PcHeap, Rests};
 use crate::error::{GraphicsError, check};
@@ -593,8 +597,12 @@ pub struct HostList {
     /// to the title barriers' line as it closes.
     moved: Moved,
     /// The laid copies Ravana's own work in the list took to layouts of its
-    /// own, each with the barrier taking it back.
-    handed: Vec<(Arc<PcTexture>, crate::list::barrier::scopes::TitleTexture)>,
+    /// own, each with the barrier taking it back and the work's use.
+    handed: Vec<(Arc<PcTexture>, TitleTexture, Own)>,
+    /// The laid copies, by address, some of whose subresources the list
+    /// holds in layouts Ravana's own work in it chose, taking the lists
+    /// before it to leave them there.
+    chose: Vec<usize>,
     /// What its work did to the book of ray-tracing structures, seen by
     /// other lists once it is sent.
     structures: crate::structures::book::Pending,
@@ -635,8 +643,8 @@ struct AliasFill {
     written: bool,
 }
 
-/// A layout the title's barriers in a list leave subresources of a laid
-/// copy in, as the PC has it, with the one they found them in.
+/// A layout a list's barrier leaves subresources of a laid copy in, as
+/// the PC has it, with the one it found them in, and whose barrier it is.
 #[derive(Debug)]
 pub struct Lay {
     /// The copy.
@@ -647,6 +655,9 @@ pub struct Lay {
     pub layout: [u32; 2],
     /// Whether the title writes the copy in the layout after.
     pub written: bool,
+    /// The title's barrier, told or not, Ravana's own work's, or the
+    /// layout the list takes the subresources in at its start.
+    pub how: How,
 }
 
 /// What a list does with a depth copy that has twins, spec 03 3.6 and
@@ -973,6 +984,7 @@ impl HostList {
             binds: crate::draw::sent::Sent::default(),
             moved: Moved::default(),
             handed: Vec::new(),
+            chose: Vec::new(),
             structures: crate::structures::book::Pending::default(),
             structure_work: (0, false),
             raced: crate::list::raced::Held::default(),
@@ -1500,8 +1512,8 @@ impl HostList {
         let Some(host) = crate::host::made() else {
             return;
         };
-        let [write, back] = crate::list::barrier::laid::depth_written(depth);
-        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &[write]);
+        let [write, back] = laid::depth_written(depth);
+        laid::record_textures(counted(&self.list, &self.uses), &[write]);
         self.want_plain(&plane, PIXEL_SHADER_RESOURCE);
         let drawn = super::twins::draw_plane(
             host.device(),
@@ -1510,22 +1522,35 @@ impl HostList {
             plane.texture(),
         );
         self.want_plain(&plane, UNORDERED_ACCESS);
-        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &[back]);
+        laid::record_textures(counted(&self.list, &self.uses), &[back]);
         if drawn {
             super::twins::count(super::twins::Counted::DrawnBeforeCall);
             self.pass_left = true;
         }
     }
 
-    /// Notes that a barrier of the title's just recorded leaves the
-    /// subresources `range` of the laid copy `copy` in `layout[1]`, from
-    /// `layout[0]`, for the list's submission; the copy is marked written by
-    /// the card where the title writes it in that layout, and given the card
-    /// to write ([`HostList::alias_filled`]).
-    pub fn lay(&mut self, copy: Arc<PcTexture>, range: [u32; 6], layout: [u32; 2], written: bool) {
+    /// Notes that a barrier of the title's just recorded, told as `how`
+    /// says, leaves the subresources `range` of the laid copy `copy` in
+    /// `layout[1]`, from `layout[0]`, for the list's submission, and as the
+    /// layout the title's barriers recorded so far leave them in; the copy
+    /// is marked written by the card where the title writes it in that
+    /// layout, and given the card to write ([`HostList::alias_filled`]).
+    pub fn lay(
+        &mut self,
+        copy: Arc<PcTexture>,
+        range: [u32; 6],
+        layout: [u32; 2],
+        written: bool,
+        how: How,
+    ) {
         if written {
             copy.mark_written();
             self.wrote(&copy);
+        }
+        if let Some(kept) = copy.laid() {
+            kept.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .heard(range, layout[1]);
         }
         self.worked = true;
         self.laid.push(Lay {
@@ -1533,52 +1558,141 @@ impl HostList {
             range,
             layout,
             written,
+            how,
         });
     }
 
-    /// The layouts the title's barriers in the list leave laid copies in,
-    /// in the order they were recorded.
+    /// The layouts the list's barriers leave laid copies in, in the order
+    /// they were recorded.
     pub fn laid(&self) -> &[Lay] {
         &self.laid
     }
 
+    /// Whether Ravana's own work in the list chose the layout of some laid
+    /// copy's subresources its barriers had not named.
+    pub fn chose_any(&self) -> bool {
+        !self.chose.is_empty()
+    }
+
+    /// Forgets the layouts its barriers left laid copies in, the copies its
+    /// own work holds and those whose layouts it chose, as it is reset.
+    fn forget_laid(&mut self) {
+        self.laid.clear();
+        self.handed.clear();
+        self.chose.clear();
+    }
+
+    /// What the list knows of each subresource of the laid copy `copy`
+    /// where it has got to, from its barriers naming it in order; none for
+    /// a copy the title's barriers do not lay out.
+    fn here(&self, copy: &Arc<PcTexture>) -> Option<Here> {
+        let shape = copy
+            .laid()?
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shape();
+        let mut here = Here::new(shape);
+        for lay in self.laid.iter().filter(|lay| Arc::ptr_eq(&lay.copy, copy)) {
+            here.step(lay.range, lay.layout[1], lay.how);
+        }
+        Some(here)
+    }
+
+    /// What the list knows of each subresource of the laid copy `copy`
+    /// where it has got to, those its barriers name nowhere first taken in
+    /// the layouts the title's barriers recorded so far leave them in, as
+    /// where the lists before it leave them: the list's start for them,
+    /// chosen by Ravana's own work `own`, which its lead-in makes true at
+    /// submission. None for a copy the title's barriers do not lay out.
+    fn taken_here(&mut self, copy: &Arc<PcTexture>, own: Own) -> Option<Here> {
+        let mut here = self.here(copy)?;
+        let unnamed = {
+            let kept = copy.laid()?.lock().unwrap_or_else(PoisonError::into_inner);
+            here.unnamed(|index| kept.heard_at(index))
+        };
+        if unnamed.is_empty() {
+            return Some(here);
+        }
+        for (range, layout) in unnamed {
+            here.step(range, layout, How::Start(own));
+            self.laid.push(Lay {
+                copy: Arc::clone(copy),
+                range,
+                layout: [layout, layout],
+                written: false,
+                how: How::Start(own),
+            });
+        }
+        self.chosen(copy);
+        Some(here)
+    }
+
+    /// Notes that Ravana's own work in the list chose the layout of some of
+    /// the laid copy `copy`'s subresources.
+    fn chosen(&mut self, copy: &Arc<PcTexture>) {
+        let address = Arc::as_ptr(copy).addr();
+        if !self.chose.contains(&address) {
+            self.chose.push(address);
+        }
+    }
+
     /// With the title's barriers passed with their layouts: takes the laid
     /// copy `copy`, where the list has got to, to a layout holding Ravana's
-    /// own `access` for work of its own in the list, as
+    /// own `access` for the work of its own `own` in the list, as
     /// [`crate::list::barrier::laid::around`] has it, until
-    /// [`HostList::hand_back`]. Its layout there is the one the list's
-    /// barriers last left the whole copy in, else the one the lists
-    /// submitted so far leave it in, a guess its submission checks, as both
-    /// moves are kept with the list's barriers. Nothing for a copy the
+    /// [`HostList::hand_back`], each subresource from the layout the list's
+    /// barriers left it in, or else, where they name it nowhere, from the
+    /// list's start for it, `HostList::taken_here`. Nothing for a copy the
     /// title's barriers do not lay out, one the list holds already, or a
     /// layout that holds the access. A write access, or any, gives the card
     /// the copy to write ([`HostList::alias_filled`]).
-    pub fn use_laid(&mut self, copy: &Arc<PcTexture>, access: u32) {
+    pub fn use_laid(&mut self, copy: &Arc<PcTexture>, access: u32, own: Own) {
         if access == 0 || access & LAID_WRITES != 0 {
             self.wrote(copy);
         }
-        if copy.laid().is_none() || self.handed.iter().any(|(held, _)| Arc::ptr_eq(held, copy)) {
+        if copy.laid().is_none()
+            || self
+                .handed
+                .iter()
+                .any(|(held, _, _)| Arc::ptr_eq(held, copy))
+        {
             return;
         }
-        let now = self.layout_now(copy);
-        if copy.shared() && now == crate::list::barrier::layouts::UNDEFINED {
-            crate::resource::shared::used_given_up();
-        }
-        let whole = crate::list::barrier::layouts::WHOLE;
-        let Some([there, back]) = crate::list::barrier::laid::around(copy, whole, now, access)
-        else {
+        let Some(here) = self.taken_here(copy, own) else {
             return;
         };
-        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &[there]);
-        crate::list::barrier::laid::tally(crate::list::barrier::laid::Counted::Brackets, 1);
+        let now = here.spots(WHOLE);
+        if copy.shared()
+            && now
+                .iter()
+                .any(|&(_, spot)| spot.layout() == Some(UNDEFINED))
+        {
+            crate::resource::shared::used_given_up();
+        }
+        let brackets: Vec<[TitleTexture; 2]> = now
+            .iter()
+            .filter_map(|&(range, spot)| laid::around(copy, range, spot.layout()?, access))
+            .collect();
+        if brackets.is_empty() {
+            return;
+        }
+        let there: Vec<TitleTexture> = brackets.iter().map(|[there, _]| *there).collect();
+        laid::record_textures(counted(&self.list, &self.uses), &there);
+        laid::tally(
+            laid::Counted::Brackets,
+            u64::try_from(there.len()).unwrap_or(u64::MAX),
+        );
         self.worked = true;
-        self.laid.push(Lay {
-            copy: Arc::clone(copy),
-            range: whole,
-            layout: there.layout,
-            written: false,
-        });
-        self.handed.push((Arc::clone(copy), back));
+        for [there, back] in brackets {
+            self.laid.push(Lay {
+                copy: Arc::clone(copy),
+                range: there.range,
+                layout: there.layout,
+                written: false,
+                how: How::Own(own),
+            });
+            self.handed.push((Arc::clone(copy), back, own));
+        }
     }
 
     /// Takes every laid copy [`HostList::use_laid`] moved back to its
@@ -1588,14 +1702,15 @@ impl HostList {
         if handed.is_empty() {
             return;
         }
-        let barriers: Vec<_> = handed.iter().map(|(_, back)| *back).collect();
-        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &barriers);
-        for (copy, back) in handed {
+        let barriers: Vec<_> = handed.iter().map(|(_, back, _)| *back).collect();
+        laid::record_textures(counted(&self.list, &self.uses), &barriers);
+        for (copy, back, own) in handed {
             self.laid.push(Lay {
                 copy,
                 range: back.range,
                 layout: back.layout,
                 written: false,
+                how: How::Own(own),
             });
         }
     }
@@ -1608,21 +1723,20 @@ impl HostList {
         if !copy.shared() {
             return false;
         }
-        let undefined = crate::list::barrier::layouts::UNDEFINED;
         if let Some(lay) = self
             .laid
             .iter()
             .rev()
             .find(|lay| Arc::ptr_eq(&lay.copy, copy))
         {
-            return lay.layout[1] == undefined;
+            return lay.layout[1] == UNDEFINED;
         }
         copy.laid().is_some_and(|kept| {
             kept.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .ranges()
                 .iter()
-                .any(|&(_, layout)| layout == undefined)
+                .any(|&(_, layout)| layout == UNDEFINED)
         })
     }
 
@@ -1631,99 +1745,86 @@ impl HostList {
     /// layout to the one it has where the list has got to, with the discard
     /// flag, so its compression starts afresh rather than from what another
     /// copy left; nothing for one in no layout, which the title's barrier
-    /// taking it into use discards.
+    /// taking it into use discards. Subresources the list's barriers name
+    /// nowhere are taken to the layouts the title's barriers recorded so
+    /// far leave them in, as the discard's own choice.
     pub fn discard(&mut self, copy: &Arc<PcTexture>, ranges: &[[u32; 6]]) {
-        let undefined = crate::list::barrier::layouts::UNDEFINED;
+        let Some(mut here) = self.here(copy) else {
+            return;
+        };
+        let unnamed = match copy.laid() {
+            Some(kept) => {
+                let kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                here.unnamed(|index| kept.heard_at(index))
+            }
+            None => return,
+        };
+        for &(range, layout) in &unnamed {
+            here.step(range, layout, How::Own(Own::Discard));
+        }
         let barriers: Vec<_> = ranges
             .iter()
-            .map(|&range| (range, self.layout_of(copy, range)))
-            .filter(|&(_, layout)| layout != undefined)
-            .map(|(range, layout)| crate::list::barrier::laid::discarded(copy, range, layout))
+            .flat_map(|&range| here.spots(range))
+            .filter_map(|(range, spot)| Some((range, spot.layout()?)))
+            .filter(|&(_, layout)| layout != UNDEFINED)
+            .map(|(range, layout)| laid::discarded(copy, range, layout))
             .collect();
         if barriers.is_empty() {
             return;
         }
-        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &barriers);
+        laid::record_textures(counted(&self.list, &self.uses), &barriers);
         crate::resource::shared::title_discard();
         self.worked = true;
+        if !unnamed.is_empty() {
+            self.chosen(copy);
+        }
         for barrier in barriers {
             self.laid.push(Lay {
                 copy: Arc::clone(copy),
                 range: barrier.range,
                 layout: barrier.layout,
                 written: false,
+                how: How::Own(Own::Discard),
             });
         }
     }
 
-    /// The layout the subresources `range` of the laid copy `copy` have
-    /// where the list has got to: the one its last barrier naming them, or
-    /// the whole copy, left them in, else the one the lists submitted so
-    /// far leave them in, the common layout where they differ.
-    fn layout_of(&self, copy: &Arc<PcTexture>, range: [u32; 6]) -> u32 {
-        let whole = crate::list::barrier::layouts::WHOLE;
-        if let Some(lay) =
-            self.laid.iter().rev().find(|lay| {
-                Arc::ptr_eq(&lay.copy, copy) && (lay.range == range || lay.range == whole)
-            })
-        {
-            return lay.layout[1];
+    /// The barrier `barrier` of the title's on the laid copy `copy` as the
+    /// list records it, in pieces each with how it is told: whole and as
+    /// the title stated it, but where Ravana's own work in the list left
+    /// subresources it names in a layout of the work's choosing other than
+    /// the layout before it states, those apart from the rest and told that
+    /// layout, as [`crate::list::barrier::laid::told`] has it.
+    pub fn truth(&self, copy: &Arc<PcTexture>, barrier: &TitleTexture) -> Vec<(TitleTexture, How)> {
+        let stated = barrier.layout[0];
+        let whole = vec![(*barrier, How::Title)];
+        if stated == UNDEFINED || !self.chose.contains(&Arc::as_ptr(copy).addr()) {
+            return whole;
         }
-        copy.laid()
-            .and_then(|kept| {
-                kept.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .layout_of(range)
-            })
-            .unwrap_or(crate::list::barrier::layouts::COMMON)
-    }
-
-    /// The layout the whole of the laid copy `copy` has where the list has
-    /// got to: the one its barriers last left it in, else the one the lists
-    /// submitted so far leave it in, the common layout where its
-    /// subresources differ.
-    fn layout_now(&self, copy: &Arc<PcTexture>) -> u32 {
-        let whole = crate::list::barrier::layouts::WHOLE;
-        if let Some(lay) = self
-            .laid
-            .iter()
-            .rev()
-            .find(|lay| Arc::ptr_eq(&lay.copy, copy))
-            && lay.range == whole
-        {
-            return lay.layout[1];
+        let Some(here) = self.here(copy) else {
+            return whole;
+        };
+        let spots = here.spots(barrier.range);
+        let elsewhere = |spot: Spot| matches!(spot, Spot::Chosen(layout, _) if layout != stated);
+        if !spots.iter().any(|&(_, spot)| elsewhere(spot)) {
+            return whole;
         }
-        copy.laid()
-            .and_then(|kept| {
-                kept.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .layout_of(whole)
-            })
-            .unwrap_or(crate::list::barrier::layouts::COMMON)
-    }
-
-    /// The list goes to the queue in the title's order: each laid copy's
-    /// subresources take the layouts its barriers leave them in, an entry
-    /// whose layout before is not the one its subresources were in counted
-    /// and, among the first, told.
-    pub fn lay_submitted(&self) {
-        for lay in &self.laid {
-            let Some(kept) = lay.copy.laid() else {
-                continue;
-            };
-            let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-            let before = lay.layout[0];
-            if before != crate::list::barrier::layouts::UNDEFINED
-                && let Some(was) = kept.layout_of(lay.range)
-                && was != before
-            {
-                crate::list::barrier::laid::disagreed(&lay.copy, lay.range, before, was);
-                if lay.copy.shared() && was == crate::list::barrier::layouts::UNDEFINED {
-                    crate::resource::shared::touched_given_up();
+        spots
+            .into_iter()
+            .map(|(range, spot)| match spot {
+                Spot::Chosen(layout, by) if layout != stated => {
+                    (laid::told(barrier, range, layout), How::Told { stated, by })
                 }
-            }
-            kept.stated(lay.range, lay.layout[1]);
-        }
+                _ => (TitleTexture { range, ..*barrier }, How::Title),
+            })
+            .collect()
+    }
+
+    /// The list goes to the queue in the title's order behind its lead-in,
+    /// which recorded `moves` of laid copies, as
+    /// [`crate::list::barrier::laid::lead::submitted`] has it.
+    pub fn lay_submitted(&self, moves: &[laid::lead::Move]) {
+        laid::lead::submitted(&self.laid, moves);
     }
 
     /// Gives back each depth copy whose twins this list wrote or whose
@@ -3117,11 +3218,10 @@ impl HostList {
         self.twins.clear();
         self.one_views.clear();
         self.targets = crate::draw::targets::TargetStates::default();
-        self.laid.clear();
+        self.forget_laid();
         self.pass_left = false;
         self.fixed = crate::list::record::Fixed::default();
         self.binds = crate::draw::sent::Sent::default();
-        self.handed.clear();
         self.structures = crate::structures::book::Pending::default();
         self.structure_work = (0, false);
         self.give_back_pooled();

@@ -144,8 +144,13 @@ pub fn record(host: &Host, list: &mut HostList, request: &Request) -> bool {
     output.mark_written();
     list.want(&colour, 0xC0);
     list.want(&output, 0x8);
-    list.use_laid(&colour, crate::list::barrier::laid::ACCESS_SHADER_RESOURCE);
-    list.use_laid(&output, crate::list::barrier::laid::ACCESS_UNORDERED);
+    let own = crate::list::barrier::laid::own::Own::Scale;
+    list.use_laid(
+        &colour,
+        crate::list::barrier::laid::ACCESS_SHADER_RESOURCE,
+        own,
+    );
+    list.use_laid(&output, crate::list::barrier::laid::ACCESS_UNORDERED, own);
     let pair = NEXT.fetch_add(1, Ordering::Relaxed) % PAIRS;
     let cpu = unsafe { kit.heap.GetCPUDescriptorHandleForHeapStart() };
     let gpu = unsafe { kit.heap.GetGPUDescriptorHandleForHeapStart() };

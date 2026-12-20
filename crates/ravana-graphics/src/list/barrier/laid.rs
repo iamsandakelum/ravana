@@ -16,10 +16,18 @@
 //! twin's ahead of one taking it out. The title's legacy transitions of a
 //! laid copy become the texture barrier between the layouts of their two
 //! states, every stage and access on both sides; of any other texture, one
-//! full barrier. A line a second counts what the calls came to, and the
-//! first entries whose layout before was not the copy's, the first stages
-//! and accesses outside the title's mappings, and the layouts of laid
-//! copies that legacy states stand for only nearly are told as they come.
+//! full barrier. Ravana's own work inside a list takes a laid copy from
+//! the layout the list's barriers left it in to one of its own and back;
+//! where they name it nowhere yet, from the layout the title's barriers
+//! recorded so far leave it in, which the list's lead-in makes true at
+//! submission ([`lead`]), and a barrier of the title's after it in the list
+//! is told where the copy is ([`here`]). A line a second counts what the
+//! calls came to, the lead-ins' moves and the barriers told, by the use of
+//! Ravana's own each was for ([`own`]), and the first entries whose layout
+//! before was not the copy's, with the use that left it there, the first
+//! stages and accesses outside the title's mappings, and the layouts of
+//! laid copies that legacy states stand for only nearly are told as they
+//! come.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,6 +39,8 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
+use self::here::How;
+use self::own::Own;
 use super::layouts::{self, DIRECT_UNORDERED_ACCESS, UNDEFINED, UNORDERED_ACCESS};
 use super::scopes::{self, Read, Scope, TitleTexture};
 use super::{BEGIN_ONLY, TRANSITION, TitleBarrier};
@@ -38,6 +48,9 @@ use crate::list::host::HostList;
 use crate::resource::copies::{self, Ask, PcTexture};
 use crate::resource::shared::keepers::{Touch, touching};
 
+pub mod here;
+pub mod lead;
+pub mod own;
 pub(crate) mod zeros;
 
 const _: () = assert!(size_of::<TitleTexture>() == size_of::<D3D12_TEXTURE_BARRIER>());
@@ -101,6 +114,26 @@ fn taken_into_use(entry: &TitleTexture, copy: &PcTexture) -> bool {
     copy.shared() && entry.layout[0] == UNDEFINED && entry.layout[1] != UNDEFINED
 }
 
+/// `barrier`, a barrier of the title's, for its subresources `range`, told
+/// that they are in `layout` before it, where Ravana's own work in the list
+/// left them: from all work before it, or from none out of no layout, its
+/// side after as the title gave it, with no discard.
+pub fn told(barrier: &TitleTexture, range: [u32; 6], layout: u32) -> TitleTexture {
+    let (sync, access) = if layout == UNDEFINED {
+        (SYNC_NONE, ACCESS_NO_ACCESS)
+    } else {
+        (scopes::SYNC_ALL, scopes::ACCESS_COMMON)
+    };
+    TitleTexture {
+        sync: [sync, barrier.sync[1]],
+        access: [access, barrier.access[1]],
+        layout: [layout, barrier.layout[1]],
+        range,
+        flags: barrier.flags & !DISCARD,
+        ..*barrier
+    }
+}
+
 /// The barrier taking the subresources `range` of `copy`, a copy in the
 /// alias pool's heaps found in `layout`, from no layout to that one with
 /// the discard flag behind all work before it, for a discard of the
@@ -159,6 +192,9 @@ pub fn known_or_any(entry: &TitleTexture) -> TitleTexture {
 /// copied there, as one `Barrier` call of global and texture barriers, the
 /// twins of depth copies brought up ahead of and behind it, and the
 /// layouts the texture barriers leave kept by the list for its submission.
+/// An entry on subresources Ravana's own work in the list left in a layout
+/// of its choosing other than the one the entry states before is told that
+/// layout ([`HostList::truth`]).
 /// A copy in the alias pool's heaps taken into use leaves every copy whose
 /// place overlaps its own, and that the call does not name, in no layout
 /// from there in the list, as the title gave them up; one taken from no
@@ -215,9 +251,9 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
         }
         let barrier = on_copy(entry, &copy);
         named.push(Arc::as_ptr(&copy).addr());
-        let mut recorded = barrier;
         let mut written = layouts::written(entry.layout[1]);
         if taken_into_use(entry, &copy) {
+            let mut recorded = barrier;
             crate::resource::shared::taken_into_use(entry.flags & DISCARD != 0);
             if touch == Touch::Read {
                 crate::resource::shared::taken_to_read();
@@ -228,9 +264,14 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
                 zeroed.push(zeroing);
             }
             taken.push(Arc::clone(&copy));
+            host.lay(copy, barrier.range, barrier.layout, written, How::Title);
+            barriers.push(recorded);
+            continue;
         }
-        host.lay(copy, barrier.range, barrier.layout, written);
-        barriers.push(recorded);
+        for (piece, how) in host.truth(&copy, &barrier) {
+            host.lay(Arc::clone(&copy), piece.range, piece.layout, written, how);
+            barriers.push(piece);
+        }
     }
     give_up(host, &taken, &named);
     tally(
@@ -267,7 +308,13 @@ fn give_up(host: &mut HostList, taken: &[Arc<PcTexture>], named: &[usize]) {
     for copy in taken {
         for other in crate::resource::shared::overlapping(copy) {
             if !named.contains(&Arc::as_ptr(&other).addr()) {
-                host.lay(other, layouts::WHOLE, [UNDEFINED, UNDEFINED], false);
+                host.lay(
+                    other,
+                    layouts::WHOLE,
+                    [UNDEFINED, UNDEFINED],
+                    false,
+                    How::Title,
+                );
             }
         }
     }
@@ -565,10 +612,19 @@ pub enum Counted {
     ZerosCopied = 11,
     /// Those left as they were, their zeros not to be written.
     ZerosLeft = 12,
+    /// Moves lead-ins recorded taking laid copies to where their lists'
+    /// own work took them in.
+    LedIn = 13,
+    /// Moves lead-ins recorded taking laid copies back to where the title
+    /// last stated them, from where an earlier list's own work left them.
+    Returned = 14,
+    /// Barriers of the title's told the layout before that Ravana's own
+    /// work left their copies in, where they stated another.
+    Told = 15,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 13;
+const COUNTED: usize = 16;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -583,8 +639,9 @@ const FIRST_NOTES: usize = 8;
 type Firsts<T> = Mutex<(Vec<T>, usize)>;
 
 /// A disagreement: the copy's PC format, width, height and PC flags, the
-/// range, the layout before stated and the one the copy was in.
-type Disagreement = (u32, u64, u32, u32, [u32; 6], u32, u32);
+/// range, the layout before stated and the one the copy was in, and the
+/// use of Ravana's own that left it there, none for the title's own.
+type Disagreement = (u32, u64, u32, u32, [u32; 6], [u32; 2], Option<Own>);
 
 /// The first entries whose layout before was not the copy's.
 static DISAGREEMENTS: Firsts<Disagreement> = Mutex::new((Vec::new(), 0));
@@ -624,9 +681,11 @@ fn untold<T>(firsts: &Firsts<T>, say: impl Fn(&T) -> String) -> Vec<String> {
 
 /// Counts an entry of a list submitted whose layout before, `stated`, was
 /// not `was`, the one the subresources `range` of the laid copy `copy`
-/// were in, the first kept to be told.
-pub fn disagreed(copy: &PcTexture, range: [u32; 6], stated: u32, was: u32) {
+/// were in, as the use of Ravana's own `by` left them, none for the
+/// title's own barriers; the first kept to be told.
+pub fn disagreed(copy: &PcTexture, range: [u32; 6], [stated, was]: [u32; 2], by: Option<Own>) {
     tally(Counted::Disagreed, 1);
+    own::count(by, own::Fix::Disagreed, 1);
     note(&DISAGREEMENTS, || {
         let description = unsafe { copy.texture().GetDesc() };
         (
@@ -635,8 +694,8 @@ pub fn disagreed(copy: &PcTexture, range: [u32; 6], stated: u32, was: u32) {
             description.Height,
             copy.flags(),
             range,
-            stated,
-            was,
+            [stated, was],
+            by,
         )
     });
 }
@@ -661,9 +720,10 @@ pub fn near_state(layout: Option<u32>) {
 fn tell_notes() {
     let disagreements = untold(
         &DISAGREEMENTS,
-        |&(format, width, height, flags, range, stated, was)| {
+        |&(format, width, height, flags, range, [stated, was], by)| {
             format!(
-                "format {format} {width}x{height} flags {flags:#x} range {range:?}: stated {stated}, was {was}"
+                "format {format} {width}x{height} flags {flags:#x} range {range:?}: stated {stated}, was {was}, left by {}",
+                own::name_of(by)
             )
         },
     );
@@ -730,7 +790,11 @@ fn speak(frames: u64, _long: bool) {
         zeros_cleared = %per(Counted::ZerosCleared),
         zeros_copied = %per(Counted::ZerosCopied),
         zeros_left = %per(Counted::ZerosLeft),
-        "the title's texture barriers per frame on the layouts it states (RAVANA_TITLE_BARRIERS=2), and the pool's textures it took into use for its shaders given zeros, cleared or copied into, and left (RAVANA_POOL_ZEROS)"
+        led_in = counts[Counted::LedIn as usize],
+        returned = counts[Counted::Returned as usize],
+        told = counts[Counted::Told as usize],
+        by_use = %own::words(&own::taken()),
+        "the title's texture barriers per frame on the layouts it states (RAVANA_TITLE_BARRIERS=2), and the pool's textures it took into use for its shaders given zeros, cleared or copied into, and left (RAVANA_POOL_ZEROS); in the second, laid copies the lead-ins took to where their lists' own work took them and back to where the title last stated them, the title's barriers told where Ravana's own work left their copies, and these with the entries that disagreed by the use that left each copy where it was"
     );
     tell_notes();
 }

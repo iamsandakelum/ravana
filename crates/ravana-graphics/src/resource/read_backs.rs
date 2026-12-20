@@ -872,7 +872,7 @@ fn copy_item(host: &mut HostList, copy: &Arc<PcTexture>, item: Arc<ItemBlock>) {
     use crate::list::barrier::laid;
     let before = host.state_of(copy).unwrap_or_else(|| copy.state());
     host.want(copy, COPY_SOURCE);
-    host.use_laid(copy, laid::ACCESS_COPY_SOURCE);
+    host.use_laid(copy, laid::ACCESS_COPY_SOURCE, laid::own::Own::Item);
     let destination = location(&item.buffer.resource, Place::Placed(item.footprint));
     let source = location(copy.texture(), Place::Subresource(item.subresource));
     unsafe {
