@@ -17,7 +17,7 @@
 //!   named while records naming it are written or faults hit it; unused
 //!   for 30 seconds, the map lets it go.
 //! - **Buffer objects under an open write lock.** Once the listing begins,
-//!   an object is listed as a write lock on it opens, and a submission
+//!   an object is listed as its first write lock opens, and a submission
 //!   takes the listed objects whose lock is open still and whose copies
 //!   the map names, but those a list of the submission noted, which go up
 //!   as before, to send them up ahead of its lists.
