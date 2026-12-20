@@ -9,8 +9,11 @@
 //! view's title address, the bytes a raw view begins before its address,
 //! the threads of a dispatch counted in threads, a table's title address,
 //! the groups along X a dispatch folded into rows asked for, the pixels
-//! of each quad a draw under the quad sample mask keeps; and the zero an
-//! NVIDIA card's graphics stages add to the rows they read, always 0.
+//! of each quad a draw under the quad sample mask keeps; the zero an
+//! NVIDIA card's graphics stages add to the rows they read, always 0; and
+//! for a program reading buffers through their records, a table's byte in
+//! the image of the view heap bound, the image's end for a table that heap
+//! does not hold, the fed heap's start and bytes, and the image's slots.
 //! What the title did not bind gives 0, said once a kind.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,6 +76,18 @@ pub trait HostWords {
     /// sample mask keeps, a bit each, every one for any other call.
     fn quad_mask(&self) -> u32 {
         crate::draw::quad_mask::WHOLE
+    }
+
+    /// The slots of the image of the view heap bound that records are read
+    /// from, 0 without one.
+    fn image_slots(&self) -> u32 {
+        0
+    }
+
+    /// The fed heap's first byte in units of 256 bytes and its bytes as
+    /// the copies run's value 1 reads it, both 0 where none is.
+    fn fed(&self) -> (u32, u32) {
+        (0, 0)
     }
 }
 
@@ -180,8 +195,24 @@ fn host_word(
             });
             halves(address)[usize::from(kind == HostWord::TableAddressHigh)]
         }
+        (HostWord::TableRecords, argument) => table_records(argument, bound, host),
+        (HostWord::FedStart, _) => host.fed().0,
+        (HostWord::FedLength, _) => host.fed().1,
+        (HostWord::ImageSlots, _) => host.image_slots(),
         _ => 0,
     }
+}
+
+/// The byte of the image of the view heap bound where the records of the
+/// table `argument` names lie: its byte in that heap; the image's end for
+/// any other argument and a table the heap does not hold, so none of its
+/// records reads by address.
+fn table_records(argument: &Root, bound: &Bound<'_>, host: &dyn HostWords) -> u32 {
+    let held = match argument {
+        Root::Table(table) => bound.heaps[0].and_then(|heap| heap.offset(*table)),
+        _ => None,
+    };
+    held.unwrap_or_else(|| host.image_slots().saturating_mul(32))
 }
 
 /// The `dwords` dwords of user data `words` read, as `bound` and `host`
@@ -230,6 +261,14 @@ mod tests {
         fn dispatch_threads(&self) -> u32 {
             74
         }
+
+        fn image_slots(&self) -> u32 {
+            1000
+        }
+
+        fn fed(&self) -> (u32, u32) {
+            (0x00E0_0000, 4096)
+        }
     }
 
     /// A word of `kind` at `index` of root `slot` and `dword`.
@@ -246,7 +285,10 @@ mod tests {
     /// in the heap holding them, a fresh table's own, 0 where no heap holds
     /// them; a table's list word the place of its list; host words as worked
     /// out, the zero 0 though its slot holds constants; unset arguments and
-    /// unread places 0.
+    /// unread places 0. A table's records lie at its byte in the view heap
+    /// bound, made afresh or not, and at the image's end for a table it does
+    /// not hold or an argument of no table; the fed heap's words and the
+    /// image's slots as the draw gives them.
     #[test]
     fn fills_user_data() {
         let roots = [
@@ -318,6 +360,19 @@ mod tests {
         assert_eq!(
             user_data(&[word(0, 0, WordKind::Table, 0)], 4, &unheld, &Known),
             [0; 4]
+        );
+        let records = [
+            word(0, 1, WordKind::Host(HostWord::TableRecords), 0),
+            word(1, 4, WordKind::Host(HostWord::TableRecords), 0),
+            word(2, 2, WordKind::Host(HostWord::TableRecords), 0),
+            word(3, 0, WordKind::Host(HostWord::TableRecords), 0),
+            word(4, 0, WordKind::Host(HostWord::FedStart), 0),
+            word(5, 0, WordKind::Host(HostWord::FedLength), 0),
+            word(6, 0, WordKind::Host(HostWord::ImageSlots), 0),
+        ];
+        assert_eq!(
+            user_data(&records, 8, &bound, &Known),
+            [7 * 32, 32_000, 32_000, 32_000, 0x00E0_0000, 4096, 1000, 0]
         );
     }
 }

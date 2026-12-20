@@ -3,7 +3,9 @@
 //! words after the record (`super::shader_words`), and the card side of a
 //! shader-visible heap holding the handle follows; a placed shader view of
 //! a buffer has its staged view made there at once with
-//! `RAVANA_VIEWS_AHEAD` (`super::staged::ahead`). Each record written is
+//! `RAVANA_VIEWS_AHEAD` (`super::staged::ahead`), but one whose record
+//! reads by address while programs read buffers through their records,
+//! which no list makes a view of. Each record written is
 //! told to the records' census while it is taken (`super::census`). A view
 //! slot whose bytes the write changed is marked in its heap's image
 //! (`super::heap_image`), its bytes read before the write to tell. A
@@ -76,8 +78,10 @@ unsafe fn put(handle: usize, view: TitleView) {
 /// [`put`] for a view `RAVANA_VIEWS_AHEAD` makes at the write: the record
 /// and its shader words written, the record told to the census as [`put`]
 /// tells it, then the card side follows and the view's staged view is made
-/// in one look at the heaps ([`super::staged::ahead::written`]), the image
-/// marked as [`put`] marks it; nothing for handle 0.
+/// in one look at the heaps ([`super::staged::ahead::written`]), but for a
+/// record read by address, left to records, whose card side follows alone
+/// ([`super::staged::ahead::left_to_records`]); the image marked as [`put`]
+/// marks it; nothing for handle 0.
 ///
 /// # Safety
 ///
@@ -93,7 +97,11 @@ unsafe fn put_ahead(handle: usize, view: TitleView) {
     if super::census::on() {
         super::census::written(words);
     }
-    super::staged::ahead::written(handle);
+    if super::staged::ahead::left_to_records(shader.map(|words| words[0])) {
+        heap::follow(handle);
+    } else {
+        super::staged::ahead::written(handle);
+    }
     if let Some(before) = before {
         unsafe { heap_image::device_wrote(handle, before) };
     }

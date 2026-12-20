@@ -19,11 +19,11 @@ use ravana_programs::cache::Cache;
 use ravana_programs::container::{Container, Tag};
 use ravana_programs::dxil::container::Kind;
 use ravana_programs::dxil::signature::{Component, Semantic};
-use ravana_programs::emit::binding::{ROOT_SPACE, report_from, title_slots};
+use ravana_programs::emit::binding::{ROOT_SPACE, report_from, split_first, title_slots};
 use ravana_programs::emit::console_signature;
 use ravana_programs::emit::feeder;
 use ravana_programs::emit::switches::{
-    host_float, host_wave, ladder_switches, lower_switches, rdna_float,
+    address_run, buffer_records, host_float, host_wave, ladder_switches, lower_switches, rdna_float,
 };
 use ravana_programs::emit::translate::{HostProgram, Options, translate};
 use ravana_programs::fingerprint::fingerprint;
@@ -156,8 +156,10 @@ pub(crate) fn fingerprint_on(gpu: Option<&Gpu>) -> String {
 /// with `RAVANA_SHADER_EVENTS=1` that programs report their events; and
 /// under the compatibility layer on an NVIDIA card, unless
 /// `RAVANA_LAYER_BOUNDED_OFFSETS` is 0, that programs hold raw accesses'
-/// bytes below 2 GiB, as the runtime does; no buffer read through its
-/// record, as the runtime reads none so yet.
+/// bytes below 2 GiB, as the runtime does; and buffers read through their
+/// records where `RAVANA_BUFFER_RECORDS` is `1` and what they stand on is
+/// on, through the fed heap first, the split values those of the run
+/// `RAVANA_ADDRESS_RUN` sizes, as the runtime reads them.
 fn host_facts(gpu: &Gpu) -> HostFacts {
     let capabilities = device_capabilities(gpu.device());
     let vendor = gpu.vendor().ok();
@@ -185,6 +187,7 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
     let asked = DYNAMIC_SLOTS
         .get()
         .and_then(|value| u32::try_from(value).ok());
+    let records = buffer_records(switch);
     HostFacts {
         null_slot,
         title_slots: title_slots(null_slot, asked),
@@ -212,9 +215,13 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
         bounded_offsets: ravana_sys::layer::layered()
             && nvidia
             && switch("RAVANA_LAYER_BOUNDED_OFFSETS").as_deref() != Some("0"),
-        buffer_records: false,
-        split_first: 0,
-        fed_path: false,
+        buffer_records: records,
+        split_first: if records {
+            split_first(address_run(switch))
+        } else {
+            0
+        },
+        fed_path: records,
     }
 }
 

@@ -722,7 +722,8 @@ fn assemble(
                 shader: Arc::clone(shader),
                 plan: TablePlan::of(&translation.resources, &translation.program.views)
                     .given(&translation.program.listed)
-                    .lists_read(translation.program.list_reads.as_deref()),
+                    .lists_read(translation.program.list_reads.as_deref())
+                    .records(&translation.program.record_reads),
                 translation: Arc::clone(translation),
                 roots,
             })

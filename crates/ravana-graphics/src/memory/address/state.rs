@@ -722,9 +722,12 @@ static ASKED: Mutex<Asked> = Mutex::new(Asked {
 /// What wakes the helper.
 static WOKEN: Condvar = Condvar::new();
 
-/// Asks the helper to place `[base, base + size)`, woken for it.
+/// Asks the helper to place `[base, base + size)`, woken for it by the
+/// first ask since its pass began alone, as it takes every ask waiting
+/// once woken: the game's threads asking for each record they write wake
+/// it once.
 pub(super) fn ask(base: u64, size: u64) {
-    {
+    let wake = {
         let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
         if asked.ranges.len() < MOST_ASKED {
             asked.ranges.push((base, size));
@@ -732,9 +735,11 @@ pub(super) fn ask(base: u64, size: u64) {
         } else {
             count(Counted::Dropped, 1);
         }
-        asked.woken = true;
+        !std::mem::replace(&mut asked.woken, true)
+    };
+    if wake {
+        WOKEN.notify_one();
     }
-    WOKEN.notify_one();
     start();
 }
 

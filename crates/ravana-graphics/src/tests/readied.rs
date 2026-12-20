@@ -124,6 +124,7 @@ fn plan_of(kind: ResourceKind) -> SlotPlan {
         given_key: 0,
         listed: None,
         listed_key: 0,
+        records: Vec::new(),
     }
 }
 
@@ -535,6 +536,7 @@ fn plan_reading(read: &[u32]) -> SlotPlan {
         given_key: 0,
         listed: None,
         listed_key: 0,
+        records: Vec::new(),
     }
 }
 

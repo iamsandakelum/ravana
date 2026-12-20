@@ -24,7 +24,8 @@
 //! changed, the staged slots a list readied, so it readies each once, the
 //! barrier the title leaves out before its exposure
 //! histogram's sums, the full barriers an AMD card puts around the light
-//! gathers that trace the host's structures, and, for diagnosis, a full
+//! gathers that trace the host's structures, what a draw binds for programs
+//! reading buffers through their records, and, for diagnosis, a full
 //! barrier before the title's calls and a count of the null views programs
 //! read.
 
@@ -60,6 +61,7 @@ pub mod plan;
 pub mod primitive;
 pub mod quad_mask;
 pub mod reads;
+pub mod records;
 pub mod run;
 pub mod runs;
 pub mod scratch;

@@ -6,14 +6,20 @@
 //! - a constant view, a shader-resource view of a buffer object with a
 //!   buffer description, and a shader-resource view of placed buffer
 //!   memory carry the console's buffer descriptor in dwords 4 to 7. Their
-//!   kind is read by address where the descriptor's whole range lies in
-//!   the fed graphics heap, as no other memory is placed for that yet, and
-//!   not exact anywhere else;
+//!   kind is read by address where the descriptor's whole range reads
+//!   exactly by address now, and not exact anywhere else. While programs
+//!   read buffers through their records (`crate::draw::records`), that is
+//!   the address map's word: the fed graphics heap once the map placed it,
+//!   any other memory once the map's helper placed it, a range not exact
+//!   asked of the helper, with no lock but the asks' own; else a range in
+//!   the fed heap alone;
 //! - every other view carries a kind word of none, its dwords 4 to 7 zero;
 //! - a sampler, whose slot is 16 bytes, carries none.
 //!
 //! A record's kind is decided at its write and never changed, as the game
-//! copies records into its tables at once. Nothing reads the words yet.
+//! copies records into its tables at once. Programs reading buffers
+//! through their records read the words, and the draws give a list no
+//! word for a record read by address.
 //!
 //! A buffer descriptor is the console's: the base address in dword 0 and
 //! the low 16 bits of dword 1, the stride in bits 16 to 29 of dword 1, the
@@ -375,8 +381,8 @@ impl ImageFields {
 /// What the words ask of the memory tables, nothing made for the asking;
 /// the tests answer from a state of their own.
 pub(crate) trait Memory {
-    /// Whether `[at, at + bytes)` lies in the fed graphics heap.
-    fn fed(&self, at: u64, bytes: u64) -> bool;
+    /// Whether `[at, at + bytes)` reads exactly by address now.
+    fn exact(&self, at: u64, bytes: u64) -> bool;
 
     /// The title memory of the buffer object at `resource`, start and
     /// bytes; none for a texture or no object of Ravana's.
@@ -388,8 +394,19 @@ pub(crate) trait Memory {
 struct Live;
 
 impl Memory for Live {
-    fn fed(&self, at: u64, bytes: u64) -> bool {
-        crate::memory::feed::on() && crate::memory::feed::holds(at, bytes.max(1))
+    /// While programs read records, as the address map answers, a range in
+    /// the fed heap the map has not placed yet left to its helper's placing
+    /// of the heap whole, any other not exact asked of the helper, none at
+    /// address 0; else whether the fed heap holds it.
+    fn exact(&self, at: u64, bytes: u64) -> bool {
+        let bytes = bytes.max(1);
+        if !crate::draw::records::on() {
+            return crate::memory::feed::on() && crate::memory::feed::holds(at, bytes);
+        }
+        if at == 0 || crate::memory::feed::holds(at, bytes) {
+            return crate::memory::address::exact(at, bytes);
+        }
+        crate::memory::address::exact_or_ask(at, bytes)
     }
 
     fn buffer(&self, resource: usize) -> Option<(u64, u64)> {
@@ -398,11 +415,11 @@ impl Memory for Live {
 }
 
 /// The kind of a buffer record whose descriptor is `descriptor`, as
-/// `memory` answers: read by address where the whole range it reaches lies
-/// in the fed graphics heap, not exact anywhere else.
+/// `memory` answers: read by address where the whole range it reaches reads
+/// exactly by address, not exact anywhere else.
 fn buffer_kind<M: Memory>(memory: &M, descriptor: [u32; 4]) -> Kind {
     let decoded = Decoded::of(descriptor);
-    if memory.fed(decoded.base, decoded.reach()) {
+    if memory.exact(decoded.base, decoded.reach()) {
         Kind::ByAddress
     } else {
         Kind::Inexact
