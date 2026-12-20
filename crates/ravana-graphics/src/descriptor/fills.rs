@@ -15,7 +15,9 @@
 //! and the tables and slots left to the draws, each thread holding its
 //! counts and adding them in batches (`RAVANA_FILL_COUNTS_HELD`). A table
 //! filled in a heap whose image is its own is marked there whole
-//! (`super::heap_image`).
+//! (`super::heap_image`), its slots named with their records' image
+//! handles first with `RAVANA_IMAGE_HANDLES=1` (`super::image_handles`),
+//! as no round reads them.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -226,14 +228,17 @@ pub fn left(slots: u64) {
 
 /// The game filled the table at processor address `table` whole, as the
 /// layout at `layout` lays it out: the thread's note, replacing one no
-/// bind took, and the table marked in its heap's image where that is one
-/// of its own. Called on the filling thread after the fill returned.
+/// bind took, the table's slots named with their records' image handles
+/// where slots name them and no round reads them, and the table marked in
+/// its heap's image where that is one of its own. Called on the filling
+/// thread after the fill returned.
 pub fn filled(table: u64, layout: u64) {
     tally(Counted::Fills, 1);
     let (left, _) = NOTE.replace((table, layout));
     if left != 0 {
         tally(Counted::Replaced, 1);
     }
+    super::image_handles::filled(table, layout);
     if super::heap_image::on() {
         super::heap_image::table_filled(table, layout);
     }

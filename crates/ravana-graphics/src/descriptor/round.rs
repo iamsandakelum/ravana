@@ -25,7 +25,9 @@
 //! every slot found with a new record is marked in the image, and with the
 //! tables the fills told cut out, those tables whole
 //! (`super::heap_image`); a round that marked any has a pass promised for
-//! its marks.
+//! its marks. With `RAVANA_IMAGE_HANDLES=1` each such slot is named with
+//! its record's image handle first, its words written again where they
+//! name another (`super::image_handles`).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -114,6 +116,13 @@ static FILLS_SEEN: Flag = Flag::new("RAVANA_TABLE_FILLS_SEEN", Rule::OnUnlessZer
 /// `RAVANA_SYNC_COMPARE_AS_READ`: on unless 0. Without it the keys are read
 /// into a list first and compared on the round's thread after.
 static COMPARE_AS_READ: Flag = Flag::new("RAVANA_SYNC_COMPARE_AS_READ", Rule::OnUnlessZero);
+
+/// Whether a round reads the slots of every table the game's fills wrote
+/// into a placed heap: unless rounds leave the tables the fills told to the
+/// draws without reading them, `RAVANA_TABLE_FILLS_SEEN=0`.
+pub fn fills_read() -> bool {
+    !super::fills::rounds_leave() || FILLS_SEEN.on()
+}
 
 /// The tables the game's fills told that the next round leaves to the
 /// draws besides those told since: those told while a round read. By
@@ -751,8 +760,9 @@ fn make_all(host: &Host, title: &DescriptorHeap, card: &PcHeap, slots: &[u32]) {
 /// which the draw makes, one of `told_tables`, the game's fills told, or
 /// a constant or placed view's, which waits 4 frames for a draw; then
 /// made, with those that waited, unless a draw reads them through a table
-/// by then. A heap with an image is looked at whole, and each slot found
-/// with a new record marked in it, `marked` set where any was. Whether any
+/// by then. Each slot found with a new record is named with its image
+/// handle where slots name them; a heap with an image is looked at whole,
+/// each such slot marked in it, `marked` set where any was. Whether any
 /// was made.
 fn round_of(
     host: &Host,
@@ -808,6 +818,9 @@ fn round_of(
     let pieces = pieces(shape, &runs, read_pages());
     let changed = compare(shape, &pieces, &mut seen);
     drop(seen);
+    if let Some(images) = super::image_handles::active() {
+        images.round_changed(title, &changed);
+    }
     let changed = match image {
         Some(image) => {
             *marked |= image.changed(&changed);

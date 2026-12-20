@@ -15,7 +15,8 @@
 //! thread (`RAVANA_COPY_TIMES_SAMPLED`), where every copy read the clock
 //! twice, and the slots rounds made from copies into heaps in Ravana's own
 //! memory. The slots a copy changed are marked in their heap's image
-//! (`super::heap_image`).
+//! (`super::heap_image`), and with `RAVANA_IMAGE_HANDLES=1` named with
+//! their records' image handles first (`super::image_handles`).
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -190,8 +191,9 @@ unsafe fn put(
 
 /// `CopyDescriptorsSimple(count, destination, source, kind)`, device slot
 /// 0xc0: nothing for a kind there are no heaps of; the bytes copied when
-/// both handles are given; the destination's card side follows, made at
-/// once, or left to the rounds and the draws with
+/// both handles are given, the view slots written named with their
+/// records' image handles where slots name them; the destination's card
+/// side follows, made at once, or left to the rounds and the draws with
 /// `RAVANA_COPIES_TO_ROUNDS=1`; the slots written marked in the image of
 /// the heap they lie in; the copy counted for the copies' line.
 ///
@@ -217,6 +219,12 @@ pub unsafe extern "system" fn simple(
     } else {
         None
     };
+    if let Some((first, end)) = written
+        && kind == super::VIEWS
+        && let Some(images) = super::image_handles::active()
+    {
+        images.copied(destination + first * bytes, end - first);
+    }
     if to_rounds() {
         heap::copied_range(destination, count, step);
     } else {

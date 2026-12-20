@@ -26,6 +26,7 @@ mod handles;
 mod heap_buffers;
 mod heap_image;
 pub(crate) mod host;
+mod image_handles;
 mod jobs;
 mod landing;
 mod lead_ins;

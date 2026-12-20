@@ -1,6 +1,8 @@
 //! Writing views, samplers and targets at descriptor handles. A view or
 //! sampler becomes a record naming it, a view's slot whole with its shader
-//! words after the record (`super::shader_words`), and the card side of a
+//! words after the record (`super::shader_words`), a texture's shader view
+//! naming its view's image handle with `RAVANA_IMAGE_HANDLES=1`
+//! (`super::image_handles`), and the card side of a
 //! shader-visible heap holding the handle follows; a placed shader view of
 //! a buffer has its staged view made there at once with
 //! `RAVANA_VIEWS_AHEAD` (`super::staged::ahead`). Each record written is
@@ -48,6 +50,33 @@ unsafe fn before(handle: usize, view: &TitleView) -> Option<[u8; 32]> {
     Some(unsafe { heap_image::slot_bytes(handle) })
 }
 
+/// Writes at `handle` the record naming `view`, a view's with the slot's
+/// shader words: where slots name image handles, a texture's shader view
+/// naming its view's handle (`super::image_handles`), any other view
+/// naming none, a sampler's slot left to its record. The record's words.
+///
+/// # Safety
+///
+/// `handle` is a descriptor slot.
+unsafe fn record_slot(handle: usize, view: TitleView) -> (u32, u32) {
+    let images = super::image_handles::active();
+    if let Some(images) = images
+        && let Some(image) = super::image_handles::image_of(&view)
+    {
+        let words = table::encode(view.clone());
+        unsafe { images.write(handle, words, &image, &view) };
+        return words;
+    }
+    let sampler = matches!(view, TitleView::PcSampler(_) | TitleView::ConsoleSampler(_));
+    let shader = shader_words::of(&view);
+    let words = table::encode(view);
+    match images.filter(|_| !sampler) {
+        Some(images) => unsafe { images.write_unnamed(handle, words, shader) },
+        None => unsafe { shader_words::put(handle, words, shader) },
+    }
+    words
+}
+
 /// Writes the record naming `view` at `handle`, a view's with the slot's
 /// shader words, told to the records' census while it is taken, and makes
 /// the card side follow, the image marked where the slot's bytes changed;
@@ -61,9 +90,7 @@ unsafe fn put(handle: usize, view: TitleView) {
         return;
     }
     let before = unsafe { before(handle, &view) };
-    let shader = shader_words::of(&view);
-    let words = table::encode(view);
-    unsafe { shader_words::put(handle, words, shader) };
+    let words = unsafe { record_slot(handle, view) };
     if super::census::on() {
         super::census::written(words);
     }
@@ -87,9 +114,7 @@ unsafe fn put_ahead(handle: usize, view: TitleView) {
         return;
     }
     let before = unsafe { before(handle, &view) };
-    let shader = shader_words::of(&view);
-    let words = table::encode(view);
-    unsafe { shader_words::put(handle, words, shader) };
+    let words = unsafe { record_slot(handle, view) };
     if super::census::on() {
         super::census::written(words);
     }

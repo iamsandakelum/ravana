@@ -17,17 +17,19 @@
 //! from its first read of a handle until the card has run it or it is
 //! reset ([`Reading`]); then its view is made the null of its kind, what
 //! it showed is let go, its generation moves on, never 0, and its number
-//! goes to the back of the free ones, the oldest taken first. A later
-//! piece makes a handle's view, or makes it again in place over another
-//! copy, a repoint, from a processor-only slot of its own: the registry
-//! copies it into a heap of its own and into every view heap of the card,
-//! and what the view showed before stays alive until every list live then
-//! has run, as the card reads a heap's views when it runs. A view heap
-//! made later takes every handle's view at its making.
+//! goes to the back of the free ones, the oldest taken first. A handle's
+//! view is made, or made again in place over another copy, a repoint, or
+//! made its kind's null, from a processor-only slot of its own: the
+//! registry copies it into a heap of its own and into every view heap of
+//! the card, and what the view showed before stays alive until every list
+//! live then has run, as the card reads a heap's views when it runs. A
+//! view heap made later takes every handle's view at its making.
 //!
-//! Nothing names a slot yet. A line a second tells the handles live and
-//! waiting now, the most live at once, and those assigned, retired, made
-//! again and refused for a full region in the second, when there are any.
+//! The slots holding views of textures name their handles with
+//! `RAVANA_IMAGE_HANDLES=1` (`super::image_handles`), which makes their
+//! views. A line a second tells the handles live and waiting now, the most
+//! live at once, and those assigned, retired, made again and refused for a
+//! full region in the second, when there are any.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
@@ -1071,11 +1073,53 @@ impl<H: Send + std::fmt::Debug + 'static> Registry<H> {
         Ok(again)
     }
 
+    /// Makes `handle` show the null of kind `null`, its view no longer
+    /// made, what it kept alive let go of once every list live now has
+    /// run: a handle whose view cannot be made yet. Whether it is live at
+    /// its generation.
+    pub fn show_null(&self, handle: Handle, null: Null) -> bool {
+        let Some(entry) = self.entry(handle.number) else {
+            return false;
+        };
+        let before = {
+            let mut shown = lock(&entry.shown);
+            if entry.state.load(Ordering::Acquire) != LIVE
+                || entry.generation() != handle.generation
+            {
+                return false;
+            }
+            let place = null_place(null);
+            if let Some(card) = &self.card {
+                card.null(handle.number, place);
+            }
+            entry.null.store(place, Ordering::Release);
+            shown.made = false;
+            shown.held.take()
+        };
+        if let Some(before) = before {
+            self.wait(Waiting::Shown(before));
+        }
+        true
+    }
+
+    /// The key `handle` is held by, where it is live at its generation.
+    pub fn key_of(&self, handle: Handle) -> Option<u64> {
+        let entry = self.entry(handle.number)?;
+        let _shown = lock(&entry.shown);
+        let live =
+            entry.state.load(Ordering::Acquire) == LIVE && entry.generation() == handle.generation;
+        live.then(|| entry.key.load(Ordering::Acquire))
+            .filter(|&key| key != 0)
+    }
+
     /// The live handles whose views keep alive what `picked` picks, for a
-    /// later piece to make again.
+    /// later piece to make again; a handle not live is passed with no lock.
     pub fn shown_where(&self, picked: impl Fn(&H) -> bool) -> Vec<Handle> {
         let mut found = Vec::new();
         for (number, entry) in (0_u32..).zip(self.entries.iter()) {
+            if entry.state.load(Ordering::Acquire) != LIVE {
+                continue;
+            }
             let shown = lock(&entry.shown);
             if entry.state.load(Ordering::Acquire) == LIVE
                 && shown.held.as_ref().is_some_and(&picked)
@@ -1162,6 +1206,28 @@ impl<H: Send + std::fmt::Debug + 'static> Registry<H> {
         };
         let order: Arc<dyn Ends> = Arc::clone(self) as Arc<dyn Ends>;
         reading.place = Some((order, serial));
+    }
+}
+
+impl<H: Clone + Send + std::fmt::Debug + 'static> Registry<H> {
+    /// Copies `handle`'s view into `at` and gives what it keeps alive, both
+    /// taken under the lock its view is made under, so another handle may
+    /// show it while its own view waits; none where the handle is not live
+    /// at its generation, its view was not made, or the registry has no
+    /// views on a card.
+    pub fn shown_into(&self, handle: Handle, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<H> {
+        let entry = self.entry(handle.number)?;
+        let card = self.card.as_ref()?;
+        let shown = lock(&entry.shown);
+        if entry.state.load(Ordering::Acquire) != LIVE
+            || entry.generation() != handle.generation
+            || !shown.made
+        {
+            return None;
+        }
+        let held = shown.held.clone()?;
+        card.copy(1, at, card.past(card.start, handle.number));
+        Some(held)
     }
 }
 

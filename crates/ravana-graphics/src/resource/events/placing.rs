@@ -335,7 +335,8 @@ pub fn released(start: u64, len: u64) {
 /// two frames have gone by, as the console's slot names that memory until
 /// the title writes it again and the title waits so long before it frees
 /// a range; a slot made again from a record since shows what that record
-/// names and is left as it is.
+/// names and is left as it is. The image handles showing such a texture
+/// show their kinds' nulls alike.
 fn null_lingered(host: &Host) {
     let (finished, now) = (host.finished(), frame());
     let over: Vec<Arc<Hosted>> = {
@@ -362,6 +363,9 @@ fn null_lingered(host: &Host) {
             COUNTS[NULLED].fetch_add(1, Ordering::Relaxed);
         }
     });
+    crate::descriptor::image_handles::null_showing(
+        |held| matches!(held, crate::descriptor::pc::Held::Registry(shown) if over.iter().any(|gone| Arc::ptr_eq(shown, gone))),
+    );
 }
 
 /// Takes the entry at `address` out of the registry, its host texture left
@@ -379,8 +383,9 @@ fn take_out(address: u64) {
 /// `record_drain` records it, and the slots the events wrote since are
 /// made again from their records once every submission sent before this
 /// one has finished, as a list sent before the copy must not read the
-/// texture, those of earlier drains whose time has come with them. The
-/// list, when it copies anything, to go ahead of the submission's lists.
+/// texture, those of earlier drains whose time has come with them, the
+/// image handles they name with them. The list, when it copies anything,
+/// to go ahead of the submission's lists.
 pub fn drain(host: &Host) -> Option<HostList> {
     if !on() {
         return None;
@@ -414,6 +419,7 @@ pub fn drain(host: &Host) -> Option<HostList> {
                 crate::descriptor::pc::remake_slot(host, &card, heap, slot, true);
             }
         });
+        crate::descriptor::image_handles::remake_named(host, handle);
     }
     list
 }

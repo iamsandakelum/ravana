@@ -39,7 +39,7 @@ const COPY_SOURCE: u32 = 0x800;
 
 /// The description of a 2D texture of 64 by 64 texels, one slice and seven
 /// levels in RGBA8, laid out in the library's pick.
-fn description() -> [u32; 14] {
+pub(super) fn description() -> [u32; 14] {
     let mut words = [0; 14];
     words[0] = 3;
     words[4] = 64;
@@ -62,7 +62,7 @@ fn texels(level: u32, len: usize) -> Vec<u8> {
 
 /// The image of the texture of `description`, every level's texels tiled
 /// in as [`texels`] gives them.
-fn image() -> Vec<u8> {
+pub(super) fn image() -> Vec<u8> {
     let layout = shape(&description(), 0).unwrap().layout().clone();
     let mut image = vec![0; usize::try_from(layout.size).unwrap()];
     for level in 0..layout.desc.mips {
@@ -99,7 +99,7 @@ fn place(level: u32) -> (usize, usize) {
 
 /// Reads `bytes`, the range's image from `offset`, into `token` of
 /// `tokens`, landing whole with upload memory from the host.
-fn read(tokens: &Layer, token: u64, offset: usize, bytes: &[u8]) {
+pub(super) fn read(tokens: &Layer, token: u64, offset: usize, bytes: &[u8]) {
     let at = tokens.read_into(
         token,
         u64::try_from(offset).unwrap(),
@@ -112,7 +112,7 @@ fn read(tokens: &Layer, token: u64, offset: usize, bytes: &[u8]) {
 }
 
 /// Sends what `tokens` queued in a drain on `host`, run at once.
-fn drain(tokens: &'static Layer, host: &Host) {
+pub(super) fn drain(tokens: &'static Layer, host: &Host) {
     let drained = send_from(tokens, host).unwrap();
     host.run_now(&[drained.command_list()]).unwrap();
     drained.landed(host);
@@ -174,7 +174,7 @@ fn read_back(
 }
 
 /// A token's range of `kind` of the test description from `first`.
-fn range(kind: tokens::Kind, first: u32) -> Range {
+pub(super) fn range(kind: tokens::Kind, first: u32) -> Range {
     Range {
         kind,
         texinfo: 0x3000,

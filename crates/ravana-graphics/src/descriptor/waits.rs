@@ -162,7 +162,8 @@ pub fn made(texture: usize) {
 /// last release: each in the first registered heap holding it, when that
 /// heap has its card side and the slot still names the texture. One
 /// release runs at a time, so another thread's that took the textures
-/// first has made their slots when this one returns.
+/// first has made their slots when this one returns. The image handles
+/// waiting for those textures are made again too.
 pub fn release() {
     let _releasing = RELEASING.lock().unwrap_or_else(PoisonError::into_inner);
     if !ANY_LATE.swap(false, Ordering::AcqRel) {
@@ -172,6 +173,7 @@ pub fn release() {
     let Some(host) = crate::host::host() else {
         return;
     };
+    super::image_handles::made_late(host, &late);
     for texture in late {
         let handles = WAITING
             .lock()
@@ -193,8 +195,10 @@ pub fn release() {
 }
 
 /// Forgets what waits for `texture`, as its object goes: an object made
-/// later at its address starts with nothing waiting and nothing made late.
+/// later at its address starts with nothing waiting and nothing made late,
+/// no image handle waiting either.
 pub fn forget(texture: usize) {
+    super::image_handles::forget(texture);
     WAITING
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

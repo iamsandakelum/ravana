@@ -23,7 +23,7 @@ use crate::resource::placed::{description_of, placed_texture};
 
 /// The words of a texture of `width` by `height` of nine levels in eight-bit
 /// RGBA, laid out in the console's 4 KiB standard swizzle.
-fn texture_words(width: u32, height: u32) -> [u32; 14] {
+pub(super) fn texture_words(width: u32, height: u32) -> [u32; 14] {
     let mut words = [0_u32; 14];
     words[0] = 3;
     words[4] = width;
@@ -40,7 +40,7 @@ fn texture_words(width: u32, height: u32) -> [u32; 14] {
 /// any object an earlier test left at that address let go. A held slot is
 /// made again only by the swap before a submission's lists, so the tests
 /// look at it before any list runs, whenever the upload lands.
-fn in_memory(words: &[u32; 14]) -> (Vec<u8>, u64) {
+pub(super) fn in_memory(words: &[u32; 14]) -> (Vec<u8>, u64) {
     let size = usize::try_from(layout(&description_of(words)).unwrap().size).unwrap();
     let memory = vec![0_u8; size + (64 << 10)];
     let at = u64::try_from(
@@ -55,7 +55,7 @@ fn in_memory(words: &[u32; 14]) -> (Vec<u8>, u64) {
 }
 
 /// A 2D shader view of the texture at `at`, from level `first`.
-fn view_of(at: u64, first: u32) -> [u32; 16] {
+pub(super) fn view_of(at: u64, first: u32) -> [u32; 16] {
     let mut view = [0_u32; 16];
     view[..6].copy_from_slice(&[28, 4, 0x1688, 0, first, u32::MAX]);
     view[10] = u32::try_from(at & 0xFFFF_FFFF).unwrap();
@@ -91,14 +91,14 @@ fn run(host: &Host, mut list: HostList) {
 }
 
 /// Serves the texture events waiting on a list of `host` and runs it.
-fn serve(host: &Host) {
+pub(super) fn serve(host: &Host) {
     let mut list = HostList::fresh(host).unwrap();
     assert!(drain(host, &mut list, None, false) >= 1);
     run(host, list);
 }
 
 /// The copy of the placed texture `words` at `at`.
-fn copy_at(at: u64, words: &[u32; 14]) -> Arc<PcTexture> {
+pub(super) fn copy_at(at: u64, words: &[u32; 14]) -> Arc<PcTexture> {
     let object = placed_texture(at, words).unwrap();
     unsafe { copy_of(object, Ask::Peek) }.unwrap().0
 }
@@ -106,7 +106,7 @@ fn copy_at(at: u64, words: &[u32; 14]) -> Arc<PcTexture> {
 /// Takes `copy` as filled by a submission the card has run, as a lead-in or
 /// an upload ahead that landed leaves it, then makes the held slots again,
 /// as a submission does before its lists.
-fn landed(host: &Host, copy: &PcTexture) {
+pub(super) fn landed(host: &Host, copy: &PcTexture) {
     host.run_now(&[]).unwrap();
     copy.note_uploaded(host.finished());
     crate::descriptor::standin::swap(host);

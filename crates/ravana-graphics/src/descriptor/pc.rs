@@ -21,7 +21,9 @@
 //! where the region of image handles begins, at one place in every view
 //! heap of the card (`super::handles`); the region shows the handles' views
 //! of the process's registry where the heap is its host's, else nulls, and
-//! the nulls of every kind past it.
+//! the nulls of every kind past it. A handle's view is made as a mirrored
+//! slot's is, [`make_for_handle`], and made again with the slots showing
+//! the same copy (`super::image_handles`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1369,7 +1371,8 @@ fn shows_quiet(held: Option<&Held>) -> bool {
 /// Makes again from their records, for draws, the PC slots of every
 /// visible title heap whose views hold a texture's copy `picked` picks,
 /// spec 07 3.5: as the copies held levels replaced give way to filled ones
-/// with more levels, each such slot's record is taken as never built.
+/// with more levels, each such slot's record is taken as never built. The
+/// image handles whose views hold one are made again too, a repoint.
 pub fn remake_holding(host: &Host, picked: impl Fn(&Arc<copies::PcTexture>) -> bool) {
     views_moved();
     super::kept::forget_holding(|held| matches!(held, Held::Texture(copy) if picked(copy)));
@@ -1381,6 +1384,10 @@ pub fn remake_holding(host: &Host, picked: impl Fn(&Arc<copies::PcTexture>) -> b
             remake_slot(host, &pc, title, slot, true);
         }
     });
+    super::image_handles::remake_showing(
+        host,
+        |held| matches!(held, Held::Texture(copy) if picked(copy)),
+    );
 }
 
 /// Makes the slot `slot` of `heap`, whose PC side is `pc`, again from its
@@ -1750,18 +1757,20 @@ fn held_for(shows: Option<&Shows>, old: &TitleView, new: &TitleView, handle: usi
     else {
         return false;
     };
-    let filled_by_title =
-        copy.flags() & (copies::RENDER_TARGET | copies::DEPTH_STENCIL | copies::UNORDERED) == 0;
-    if !standin::holds()
-        || !filled_by_title
-        || copy.card_held()
-        || copies::on_card(copy)
-        || super::kin::kin(old, new) != super::kin::Kin::Same
-    {
+    if !holds_for(copy) || super::kin::kin(old, new) != super::kin::Kin::Same {
         return false;
     }
     standin::hold(handle, copy);
     true
+}
+
+/// Whether a view of the same texture made over `copy` waits for it, as
+/// [`held_for`] holds a slot: holds on, a copy the title fills, held on
+/// the card by nothing and not on it yet.
+pub(super) fn holds_for(copy: &copies::PcTexture) -> bool {
+    let filled_by_title =
+        copy.flags() & (copies::RENDER_TARGET | copies::DEPTH_STENCIL | copies::UNORDERED) == 0;
+    standin::holds() && filled_by_title && !copy.card_held() && !copies::on_card(copy)
 }
 
 /// Whether the slot at title handle `handle`, made from `new`, a view the
@@ -1789,6 +1798,71 @@ fn events_wait(shows: Option<&Shows>, new: &TitleView, handle: usize) -> bool {
         }
         Some(_) => false,
     }
+}
+
+/// The copy an image handle's view of `view`, made as `shows`, waits for, as
+/// [`events_wait`] has a slot wait: a view the texture events serve, holds
+/// on, no list readying it and no bake making it, made over a copy not on
+/// the card yet; none for any other.
+fn events_copy(shows: Option<&Shows>, view: &TitleView) -> Option<Arc<copies::PcTexture>> {
+    if READIED.get()
+        || copies::baking()
+        || !standin::holds()
+        || !crate::resource::events::takes(view)
+    {
+        return None;
+    }
+    match shows {
+        Some(Shows {
+            held: Some(Held::Texture(copy)),
+        }) if !copies::on_card(copy) => Some(Arc::clone(copy)),
+        _ => None,
+    }
+}
+
+/// What making the view of an image handle came to.
+#[derive(Debug)]
+pub(super) enum Making {
+    /// Made in the staging slot, with what it keeps alive.
+    Made(Option<Held>),
+    /// Made over a copy not on the card for every list that may read it,
+    /// which it waits for, as [`standin::holds_back`] and the texture
+    /// events hold a slot: the view made is not to be shown.
+    Waits(Arc<copies::PcTexture>),
+    /// Not made: no copy of its texture yet, not for a draw, a token with
+    /// no texture ahead of its readers, or a view the card cannot take.
+    Unmade,
+}
+
+/// This thread's processor-only view slot on `device`, made at first use,
+/// where an image handle's view is made before the registry copies it;
+/// none where the device refuses it.
+pub(super) fn staging_view(device: &ID3D12Device) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    staging_slot(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+}
+
+/// Makes the view of `view` for an image handle into `at` on `host`, as a
+/// slot the title heap mirrors is made, its texture's copy made only
+/// `for_draw`: shown where it may be, held back where its copy is not on
+/// the card for the lists that may read it, or not made; counted in none
+/// of the slots' counts.
+pub(super) fn make_for_handle(
+    host: &Host,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    view: &TitleView,
+    for_draw: bool,
+) -> Making {
+    levels::take_interim();
+    standin::take_noted();
+    let shows = standin::quietly(|| make_view(host, at, view, for_draw));
+    levels::take_interim();
+    if let Some(copy) = standin::take_noted().and_then(|noted| noted.upgrade()) {
+        return Making::Waits(copy);
+    }
+    if let Some(copy) = events_copy(shows.as_ref(), view) {
+        return Making::Waits(copy);
+    }
+    shows.map_or(Making::Unmade, |shows| Making::Made(shows.held))
 }
 
 /// Notes the slot at title handle `handle` blank after its making when it
@@ -1876,24 +1950,37 @@ fn token_waits(shows: Option<&Shows>, new: &TitleView) -> bool {
 /// one is shown at once rather than the other's picture; such a slot is
 /// counted, [`standin::note_other`], whether it is kept or not.
 fn keeps_streamed(old: &TitleView, new: &TitleView) -> bool {
-    let (TitleView::Placed { view: written, .. }, true) = (new, is_token_view(new)) else {
-        return true;
-    };
-    let same = match old {
-        TitleView::Placed { view: shown, .. } if is_token_view(old) => {
-            tokens::layer().same_texture(placed_address(shown), placed_address(written))
-        }
-        _ => false,
-    };
-    if same {
+    if same_streamed(old, new) != Some(false) {
         return true;
     }
     standin::note_other();
     !super::kin::same_texture_only()
 }
 
+/// Whether `old` shows the streamed texture `new`, a view of a token's
+/// texture, names: a view of a token of the same texture, as
+/// [`tokens::Layer::same_texture`] says; none for a `new` that is no
+/// token's view.
+fn same_streamed(old: &TitleView, new: &TitleView) -> Option<bool> {
+    let (TitleView::Placed { view: written, .. }, true) = (new, is_token_view(new)) else {
+        return None;
+    };
+    Some(match old {
+        TitleView::Placed { view: shown, .. } if is_token_view(old) => {
+            tokens::layer().same_texture(placed_address(shown), placed_address(written))
+        }
+        _ => false,
+    })
+}
+
+/// Whether a view showing `old` may go on showing it for `new` as far as
+/// streamed textures go, as [`keeps_streamed`] says, nothing counted.
+pub(super) fn streamed_alike(old: &TitleView, new: &TitleView) -> bool {
+    same_streamed(old, new).is_none_or(|same| same || !super::kin::same_texture_only())
+}
+
 /// Whether `view` is a shader view of a token's texture.
-fn is_token_view(view: &TitleView) -> bool {
+pub(super) fn is_token_view(view: &TitleView) -> bool {
     matches!(view, TitleView::Placed { unordered: false, resource, view }
         if resource[0] != 1 && tokens::is_token(placed_address(view)))
 }

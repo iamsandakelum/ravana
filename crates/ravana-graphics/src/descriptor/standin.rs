@@ -33,7 +33,9 @@
 //! slots a submission met and the slots the game gave to another streamed
 //! texture while one alike showed there, which show the new texture at
 //! once unless `RAVANA_KEEP_SAME_TEXTURE=0` keeps the other's picture;
-//! another the holds.
+//! another the holds. Image handles are held alike and made again at the
+//! same moments (`super::image_handles`), their views counted in none of
+//! these counts.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -109,6 +111,10 @@ thread_local! {
     /// recorded from now on: a draw's table made afresh, a staged view, a
     /// kept table.
     static OWN: Cell<bool> = const { Cell::new(false) };
+
+    /// Whether the views this thread makes now are counted in none of the
+    /// slots' counts: an image handle's.
+    static QUIET: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Turns the waits for copies on or off for every slot made after.
@@ -155,6 +161,15 @@ pub fn owned() -> bool {
     OWN.get()
 }
 
+/// Runs `work` with the views it makes counted in none of the slots'
+/// counts: an image handle's, made beside the slots that name it.
+pub fn quietly<T>(work: impl FnOnce() -> T) -> T {
+    let before = QUIET.replace(true);
+    let done = work();
+    QUIET.set(before);
+    done
+}
+
 /// Whether a slot this thread makes now over `copy`, a copy of a texture
 /// the title fills, keeps what it showed rather than show the copy: waits
 /// on, a slot other lists may read, made for no bake and readied by no
@@ -178,12 +193,12 @@ pub fn holds_back(copy: &PcTexture, readied: bool) -> bool {
 }
 
 /// Counts a view made over `copy`, a copy of a texture the title fills, in
-/// a slot other lists may read, made for no bake and readied by no list
-/// for itself, while its first upload is on its way and it is not on the
-/// card: a view standing in for an upload to come, which the waits keep
-/// at none.
+/// a slot other lists may read, made for no bake, readied by no list for
+/// itself and no image handle's, while its first upload is on its way and
+/// it is not on the card: a view standing in for an upload to come, which
+/// the waits keep at none.
 pub fn count_shown(copy: &PcTexture, readied: bool) {
-    if OWN.get() || readied || copies::baking() || copies::on_card(copy) {
+    if QUIET.get() || OWN.get() || readied || copies::baking() || copies::on_card(copy) {
         return;
     }
     if copy.asked_within(crate::queue::presents()) {
@@ -321,8 +336,10 @@ pub fn note_send() {
 /// after them, run behind those lead-ins, and no list sent before the
 /// title wrote such a slot names it, so the slot is made readied, as a
 /// draw's own slot is. Each such hold ends as made again once its copy was
-/// on the card, its time counted.
+/// on the card, its time counted. The image handles held showing nothing
+/// for those copies are made alike.
 pub fn sent(copies: &[Arc<PcTexture>], host: &Host) {
+    super::image_handles::sent(copies, host);
     if copies.is_empty() || BLANK_NOW.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -558,7 +575,7 @@ fn holds_over() -> Vec<usize> {
 /// uploads ahead land, the held slots whose copies are on the card now,
 /// gone or held too long, from their records, each in the first registered
 /// heap holding it while it has its card side; each hold is taken by one
-/// caller alone.
+/// caller alone. The image handles held alike are made again too.
 pub fn swap(host: &Host) {
     let over = holds_over();
     for handle in over {
@@ -568,6 +585,7 @@ pub fn swap(host: &Host) {
             }
         });
     }
+    super::image_handles::swap(host);
 }
 
 /// Views made over copies not on the card where other lists may read

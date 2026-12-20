@@ -56,7 +56,7 @@ pub use line::speak;
 pub use loaded::take_placed;
 pub use ops::{Op, Showing, ahead_of_readers};
 pub use record::{Content, Kind, Range};
-pub use views::moved_view;
+pub use views::{clamp_word, moved_view};
 
 use buffers::{Buffer, Memory, cover};
 use detile::{Detile, Detiled, Read};

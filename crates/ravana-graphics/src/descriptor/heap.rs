@@ -17,7 +17,8 @@
 //! made in all of them (`RAVANA_HEAP_REGISTRY_SHARDED`), so the game's
 //! threads writing descriptors at once never meet on the lock's line. A
 //! shader-visible view heap carries its image on the card, made with it
-//! (`super::heap_image`).
+//! (`super::heap_image`); the slots of a heap of views that goes name no
+//! image handle from then on (`super::image_handles`).
 
 use std::alloc::Layout;
 use std::ffi::c_void;
@@ -518,10 +519,18 @@ impl DescriptorHeap {
 
 impl Drop for DescriptorHeap {
     /// Forgets its pass state, before its memory can hold another heap,
-    /// takes it out of the registry and its image out of the sends, and
-    /// gives its own memory back.
+    /// takes it out of the registry and its image out of the sends, has a
+    /// heap of views' slots name no image handle, and gives its own memory
+    /// back.
     fn drop(&mut self) {
         crate::draw::heap_pass::forget_heap(self);
+        if self.kind() == VIEWS {
+            let bytes = u64::from(self.count()) * u64::from(self.increment());
+            let end = self
+                .start
+                .saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX));
+            super::image_handles::heap_gone(self.start, end);
+        }
         if self.visible {
             let object = Object::<Self>::address_of(self);
             REGISTRY.change(|registered| registered.retain(|&(_, _, heap)| heap != object));

@@ -7,7 +7,8 @@
 //! placed heaps through rounds run on a thread of their own. Each
 //! shader-visible view heap's bytes have an image on the card, and every
 //! view heap of the card a region of image handles, views made once and
-//! named by number.
+//! named by number, which the slots holding views of textures name with
+//! `RAVANA_IMAGE_HANDLES=1`.
 
 pub mod aside;
 pub mod census;
@@ -19,6 +20,7 @@ pub mod handles;
 pub mod heap;
 pub mod heap_image;
 pub mod helpers;
+pub mod image_handles;
 pub mod kept;
 pub mod kin;
 pub mod pc;

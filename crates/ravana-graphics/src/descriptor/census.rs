@@ -20,7 +20,10 @@
 //!   wrote in the second (`records`), the buffer records among them
 //!   (`buffers`), by class as above, a second.
 //! - **Textures** (`textures`): texture records read a frame through
-//!   shader-resource and unordered views, their distinct views in the last
+//!   shader-resource and unordered views, the records read a frame whose
+//!   kind word names an image handle (`read_handled`), the handles live,
+//!   the most live at once and those refused for a full region since the
+//!   start (`super::handles`), their distinct views in the last
 //!   frame, the most in a frame so far, in the second and since the start,
 //!   and the views of resource objects the view table holds live, taken
 //!   every fifth second; the texture uploads staged in the second, those a
@@ -54,7 +57,7 @@ use ravana_core::switches::{Flag, Rule};
 use ravana_programs::native::ResourceKind;
 
 use super::pc::{BufferView, view_bytes};
-use super::record::{KIND_DWORD, VIEW_TAG, marked};
+use super::record::{KIND_DWORD, Kind, VIEW_TAG, kind_of, marked};
 use super::view::{TitleView, placed_address};
 use super::{SAMPLERS, VIEWS};
 use crate::draw::plan::SlotPlan;
@@ -436,8 +439,12 @@ const WRITTEN: usize = UNORDERED_TEXTURES + 1;
 /// Where the records read with no kind word after them are counted.
 const UNMARKED: usize = WRITTEN + 1;
 
+/// Where the records read whose kind word names an image handle are
+/// counted.
+const HANDLED: usize = UNMARKED + 1;
+
 /// The counts kept.
-const COUNTED: usize = UNMARKED + 1;
+const COUNTED: usize = HANDLED + 1;
 
 /// The counts, by the places above.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -904,6 +911,9 @@ fn read_slot(context: Context<'_>, words: [u32; 8], (heap, at): (BoundHeap, u64)
         add(RECORDS, 1);
         if context.marked && !marked(words[KIND_DWORD]) {
             add(UNMARKED, 1);
+        }
+        if kind_of(words[KIND_DWORD]).is_some_and(|(kind, _)| kind == Kind::Image) {
+            add(HANDLED, 1);
         }
         read_record(context, (words[1], words[2]));
     } else {
@@ -1452,10 +1462,16 @@ fn speak(frames: u64, long: bool) {
     }
     if counts[TEXTURES] + counts[UNORDERED_TEXTURES] + uploads[STAGED] > 0 {
         let readying: u64 = uploads[READYING_ONLY..].iter().sum();
+        let handles =
+            super::handles::registry().map_or_else(Default::default, |registry| registry.counts());
         tracing::info!(
             target: "d3d12",
             read = %each(TEXTURES),
             read_unordered = %each(UNORDERED_TEXTURES),
+            read_handled = %each(HANDLED),
+            handles_live = handles.live,
+            handles_most = handles.most,
+            handles_refused = handles.refused,
             keys_frame = KEYS.last.load(Ordering::Relaxed),
             keys_frame_most = KEYS.most.load(Ordering::Relaxed),
             keys_second,
@@ -1466,7 +1482,7 @@ fn speak(frames: u64, long: bool) {
             readying_only_at = %readying_field(&uploads),
             elsewhere = uploads[ELSEWHERE],
             unasked = uploads[UNASKED],
-            "textures: texture records the draws read a frame, their distinct views in the last frame, the most in a frame so far, in the second and since the start, the live views of resource objects; texture uploads staged in the second, those a draw's readying alone asked, by where the texture lies, and those asked otherwise (RAVANA_RECORD_CENSUS)"
+            "textures: texture records the draws read a frame, those naming an image handle, the handles live, the most live at once and those refused for a full region since the start, their distinct views in the last frame, the most in a frame so far, in the second and since the start, the live views of resource objects; texture uploads staged in the second, those a draw's readying alone asked, by where the texture lies, and those asked otherwise (RAVANA_RECORD_CENSUS)"
         );
     }
     if counts[DESCRIPTORS] > 0 {

@@ -17,10 +17,10 @@
 //! and is made null just before. Slots go back at each free and at each
 //! frame's first graphics draw (`crate::draw::bake`), not at each
 //! submission, as giving one back makes its card side and lets its
-//! texture go. Past 65,536 slots waiting the oldest go back early,
-//! counted and said once, as the pool keeps no count and hands out
-//! nothing once empty. A line a second tells the slots held back and
-//! given back.
+//! texture go, and its image handle with `RAVANA_IMAGE_HANDLES=1`. Past
+//! 65,536 slots waiting the oldest go back early, counted and said once,
+//! as the pool keeps no count and hands out nothing once empty. A line a
+//! second tells the slots held back and given back.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -235,7 +235,8 @@ pub fn freeing(handle: usize) {
 /// once the card has finished that value; past 65,536 held back the
 /// oldest go back early, counted and said once. Each one's card side is made null
 /// first, as the title may write another view in it the moment it is
-/// back. Nothing, with no lock taken, while none is held.
+/// back, and it names no image handle, its kind word the kind of none.
+/// Nothing, with no lock taken, while none is held.
 pub fn give_back() {
     let Some(&push) = PUSH.get() else {
         return;
@@ -265,6 +266,7 @@ pub fn give_back() {
                 }
             });
         }
+        unsafe { super::image_handles::freed(handle) };
         push(handle);
         COUNTS[GIVEN].fetch_add(1, Ordering::Relaxed);
     }

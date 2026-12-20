@@ -1,14 +1,15 @@
 //! The title's views of a token, moved to the texture a slot shows: a
 //! token's texture holds the levels from its shape's held level on, its
 //! level 0 the shape's base, so the first level a view asks, the levels it
-//! counts and its clamp on the level of detail are moved to it.
+//! counts and its clamp on the level of detail are moved to it, at each
+//! making of its slots and of its image handle's view alike.
 
 use super::Shape;
 
 /// The word of a shader view's clamp on the level of detail, by its view
 /// dimension: 1D, 3D and cube at 6, 1D array and cube array at 8, 2D at 7,
 /// 2D array at 9; none for dimensions without levels.
-const fn clamp_word(dimension: u32) -> Option<usize> {
+pub const fn clamp_word(dimension: u32) -> Option<usize> {
     match dimension {
         2 | 8 | 9 => Some(6),
         3 | 10 => Some(8),
