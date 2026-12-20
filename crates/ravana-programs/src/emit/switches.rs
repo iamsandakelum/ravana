@@ -172,10 +172,10 @@ impl LoopLimit {
 /// `RAVANA_CONSTANT_ROWS` is, without fixed reads where `RAVANA_FIXED_READS`
 /// is and without gates where `RAVANA_SKIP_GATES` is;
 /// `RAVANA_STRICT_JOINS` and `RAVANA_MESH_OUTPUT_STRICT` on at any
-/// value; `RAVANA_F16_NEAREST`, `RAVANA_FILTER_3D` and `RAVANA_FIRSTLANE_OWN`
-/// on at `1`; `RAVANA_MESH_RECORDS`, `RAVANA_FOG_TILE_BOUNDS`,
-/// `RAVANA_EARLY_DEPTH`, `RAVANA_MESH_COUNTS` and `RAVANA_MESH_EARLY_STORES`
-/// on unless `0`;
+/// value; `RAVANA_F16_NEAREST`, `RAVANA_FILTER_3D`, `RAVANA_FIRSTLANE_OWN`
+/// and `RAVANA_SHADOW_PAIRS_OFF` on at `1`; `RAVANA_MESH_RECORDS`,
+/// `RAVANA_FOG_TILE_BOUNDS`, `RAVANA_EARLY_DEPTH`, `RAVANA_MESH_COUNTS`
+/// and `RAVANA_MESH_EARLY_STORES` on unless `0`;
 /// gathers at a level by hand addressing past the level's edges as their
 /// immediate sampler says unless `RAVANA_GATHER_EDGES` is `0`;
 /// `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops fenced
@@ -265,6 +265,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         wave_bases: read("RAVANA_WAVE_BASES").as_deref() != Some("0"),
         mesh_records: read("RAVANA_MESH_RECORDS").as_deref() != Some("0"),
         fog_tile_bounds: read("RAVANA_FOG_TILE_BOUNDS").as_deref() != Some("0"),
+        shadow_pairs_off: one("RAVANA_SHADOW_PAIRS_OFF"),
         fold_groups: read("RAVANA_INDIRECT_FOLD").as_deref() != Some("0"),
         first_thread_setup: read("RAVANA_LDS_FIRST_THREAD").as_deref() != Some("0"),
         start_masks: read("RAVANA_START_MASKS").as_deref() != Some("0"),
@@ -1106,6 +1107,30 @@ mod tests {
             lower_switches(|name| (name == "RAVANA_FIRSTLANE_EMPTY").then(|| String::from("0")));
         assert!(!off.first_lane_empty);
         assert!(off.counter_turns);
+    }
+
+    /// The raster classification gives no tile its paired-pixel class only
+    /// where `RAVANA_SHADOW_PAIRS_OFF` is `1`, apart from the other
+    /// switches.
+    #[test]
+    fn shadow_pairs_are_off_only_with_1() {
+        assert!(!super::LowerSwitches::default().shadow_pairs_off);
+        assert!(!lower_switches(|_| None).shadow_pairs_off);
+        let set = |value: &str| {
+            lower_switches(|name| (name == "RAVANA_SHADOW_PAIRS_OFF").then(|| String::from(value)))
+        };
+        for value in ["0", "2", "on", ""] {
+            assert!(!set(value).shadow_pairs_off, "{value:?}");
+        }
+        let off = set("1");
+        assert!(off.shadow_pairs_off);
+        assert_eq!(
+            super::LowerSwitches {
+                shadow_pairs_off: false,
+                ..off
+            },
+            super::LowerSwitches::default()
+        );
     }
 
     /// The fog's tile classifier keeps its tiles inside the grid unless

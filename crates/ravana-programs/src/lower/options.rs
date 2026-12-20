@@ -473,6 +473,10 @@ pub struct LowerSwitches {
     /// grid, each lane whose tile lies past it taken out before it takes
     /// a place in a list.
     pub fog_tile_bounds: bool,
+    /// The raster classification's two passes over the sun shadow's
+    /// tiles, the count of each class's tiles and the sort into the
+    /// classes' lists, give no tile the paired-pixel class of its pair.
+    pub shadow_pairs_off: bool,
     /// Whether a compute program that reads its group's id works it out
     /// from a dispatch the host folded past 65,535 groups along X, through
     /// the host word holding the groups asked for, and leaves the groups
@@ -717,6 +721,7 @@ impl Default for LowerSwitches {
             wave_bases: true,
             mesh_records: true,
             fog_tile_bounds: true,
+            shadow_pairs_off: false,
             fold_groups: true,
             first_thread_setup: true,
             start_masks: true,

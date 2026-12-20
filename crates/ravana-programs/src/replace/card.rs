@@ -17,7 +17,8 @@ use ravana_d3d::{
 };
 
 use super::{
-    NULL_SLOT, TITLE_SLOTS, other_group, other_interface, read, read_built_in, undeclared,
+    NULL_SLOT, Replacement, TITLE_SLOTS, built_in, other_group, other_interface, read,
+    read_built_in, undeclared,
 };
 use crate::archive;
 use crate::container::Tag;
@@ -454,35 +455,57 @@ fn milliseconds(time: Duration) -> f64 {
     time.as_secs_f64() * 1000.0
 }
 
-/// Runs the built-in replacement of the console program `short` and that
-/// program's translation over `inputs` on the card, and holds what they
-/// write to `rule`; first holds the replacement to the translation it
-/// meets: the interface it names, the bindings it may make and the group
-/// it runs. Skipped without the game's archive or a card whose waves have
-/// 32 lanes.
+/// The built-in replacement of the compute program of short hash `short`
+/// a host told `options` takes, read: the variant they ask for where they
+/// ask for one.
 ///
 /// # Panics
 ///
-/// Panics when the replacement does not fit the translation, or the two
-/// write otherwise than `rule` allows.
+/// Panics when the host takes none for it or it does not read.
+fn taken(options: &Options, short: &str) -> Replacement {
+    let entry = built_in(options, short, "compute")
+        .unwrap_or_else(|| panic!("{short} has no built-in replacement the card takes"));
+    let (_, replacement) = read_built_in(entry).unwrap();
+    replacement
+}
+
+/// Runs the built-in replacement of the console program `short` and that
+/// program's translation over `inputs` on the card, as [`exactly_with`]
+/// does with the options the runtime translates with there.
+///
+/// # Panics
+///
+/// Panics as [`exactly_with`] does.
+pub(crate) fn exactly(short: &str, inputs: &Inputs<'_>, rule: Rule) {
+    exactly_with(short, &card_options(), inputs, rule);
+}
+
+/// Runs the built-in replacement of the console program `short` a host
+/// told `options` takes and that program's translation with `options`
+/// over `inputs` on the card, and holds what they write to `rule`; first
+/// holds the replacement to the translation it meets: the interface it
+/// names, the bindings it may make and the group it runs. Skipped without
+/// the game's archive or a card whose waves have 32 lanes.
+///
+/// # Panics
+///
+/// Panics when the program does not translate, the host takes no built-in
+/// replacement for it, the replacement does not fit the translation, or
+/// the two write otherwise than `rule` allows.
 #[expect(
     clippy::print_stdout,
     reason = "the card time of each is the test's record of what the replacement gains"
 )]
-pub(crate) fn exactly(short: &str, inputs: &Inputs<'_>, rule: Rule) {
+pub(crate) fn exactly_with(short: &str, options: &Options, inputs: &Inputs<'_>, rule: Rule) {
     let Some(container) = console(short) else {
         return;
     };
     let Some(mut gpu) = gpus_of_wave(CARD_WAVE).into_iter().last() else {
         return;
     };
-    let translation = translate(&container, &card_options())
+    let translation = translate(&container, options)
         .unwrap_or_else(|error| panic!("{short} does not translate: {error}"));
-    let entry = super::BUILT_IN
-        .iter()
-        .find(|entry| entry.0 == short)
-        .unwrap_or_else(|| panic!("{short} has no built-in replacement"));
-    let (_, replacement) = read_built_in(entry).unwrap();
+    let replacement = taken(options, short);
     assert_eq!(other_interface(&translation, &replacement), None, "{short}");
     assert_eq!(undeclared(&translation, &replacement), None, "{short}");
     assert_eq!(other_group(&translation, &replacement), None, "{short}");
@@ -504,23 +527,36 @@ pub(crate) fn exactly(short: &str, inputs: &Inputs<'_>, rule: Rule) {
 }
 
 /// What the built-in replacement of the program of short hash `short` and
-/// its translation each write over `inputs` on the card, in that order;
-/// none without the game's archive or a card whose waves have 32 lanes.
+/// its translation each write over `inputs` on the card, as
+/// [`both_written_with`] gives it with the options the runtime translates
+/// with there.
 ///
 /// # Panics
 ///
-/// Panics when the program does not translate or has no built-in
-/// replacement.
+/// Panics as [`both_written_with`] does.
 pub(crate) fn both_written(short: &str, inputs: &Inputs<'_>) -> Option<(Written, Written)> {
+    both_written_with(short, &card_options(), inputs)
+}
+
+/// What the built-in replacement of the program of short hash `short` a
+/// host told `options` takes and its translation with `options` each write
+/// over `inputs` on the card, in that order; none without the game's
+/// archive or a card whose waves have 32 lanes.
+///
+/// # Panics
+///
+/// Panics when the program does not translate or the host takes no
+/// built-in replacement for it.
+pub(crate) fn both_written_with(
+    short: &str,
+    options: &Options,
+    inputs: &Inputs<'_>,
+) -> Option<(Written, Written)> {
     let container = console(short)?;
     let mut gpu = gpus_of_wave(CARD_WAVE).into_iter().last()?;
-    let translation = translate(&container, &card_options())
+    let translation = translate(&container, options)
         .unwrap_or_else(|error| panic!("{short} does not translate: {error}"));
-    let entry = super::BUILT_IN
-        .iter()
-        .find(|entry| entry.0 == short)
-        .unwrap_or_else(|| panic!("{short} has no built-in replacement"));
-    let (_, replacement) = read_built_in(entry).unwrap();
+    let replacement = taken(options, short);
     let (replaced, _) = run(&mut gpu, &translation, &replacement.container, inputs);
     let (translated, _) = run(
         &mut gpu,
@@ -529,6 +565,31 @@ pub(crate) fn both_written(short: &str, inputs: &Inputs<'_>) -> Option<(Written,
         inputs,
     );
     Some((replaced, translated))
+}
+
+/// What the translation with `options` of the console program of short
+/// hash `short` writes over `inputs` on the card; none without the game's
+/// archive or a card whose waves have 32 lanes.
+///
+/// # Panics
+///
+/// Panics when the program does not translate.
+pub(crate) fn translated_written(
+    short: &str,
+    options: &Options,
+    inputs: &Inputs<'_>,
+) -> Option<Written> {
+    let container = console(short)?;
+    let mut gpu = gpus_of_wave(CARD_WAVE).into_iter().last()?;
+    let translation = translate(&container, options)
+        .unwrap_or_else(|error| panic!("{short} does not translate: {error}"));
+    let (written, _) = run(
+        &mut gpu,
+        &translation,
+        &translation.finished.container,
+        inputs,
+    );
+    Some(written)
 }
 
 /// A raw view of `dwords` at `slot`, written when `writable`.
@@ -677,6 +738,39 @@ fn built_in_replacements_meet_their_translations() {
             return;
         };
         let translation = translate(&container, &card_options())
+            .unwrap_or_else(|error| panic!("{} does not translate: {error}", entry.0));
+        let (_, replacement) = read_built_in(entry).unwrap();
+        assert_eq!(
+            other_interface(&translation, &replacement),
+            None,
+            "{}",
+            entry.0
+        );
+        assert_eq!(undeclared(&translation, &replacement), None, "{}", entry.0);
+        assert_eq!(other_group(&translation, &replacement), None, "{}", entry.0);
+    }
+}
+
+/// Every built-in variant is the one the sun shadow's paired pixels off
+/// ask for its program, and meets the translation the runtime then makes
+/// of that program from the game's archive: the interface it was written
+/// against is the one that translation declares, it binds nothing more and
+/// runs the translation's group. Skipped without the game's archive.
+#[test]
+fn built_in_variants_meet_their_translations() {
+    let mut options = card_options();
+    options.switches.shadow_pairs_off = true;
+    for (define, entry) in super::VARIANTS {
+        assert_eq!(
+            super::variant(&options, entry.0),
+            Some(*define),
+            "{}",
+            entry.0
+        );
+        let Some(container) = console(entry.0) else {
+            return;
+        };
+        let translation = translate(&container, &options)
             .unwrap_or_else(|error| panic!("{} does not translate: {error}", entry.0));
         let (_, replacement) = read_built_in(entry).unwrap();
         assert_eq!(

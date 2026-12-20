@@ -2,8 +2,10 @@
 //! as they are read, a replacement held to what its translation declares,
 //! to the group it runs and to the interface it was written against, its
 //! code alone taking the translation's place, a program the PC's shader
-//! compiler makes read and taken, the built-in ones each fitting the
-//! interface it names, and the hosts and digest of the built-in set.
+//! compiler makes read and taken, the built-in ones and their variants
+//! each fitting the interface it names, the hosts and digest of the
+//! built-in set, and the variant a switch asks for taken in place of its
+//! plain one.
 
 use crate::container::Tag;
 use crate::dxil::container::{BoundResource, Kind, Validation, build, program, validation};
@@ -15,8 +17,9 @@ use crate::lower::options::{HostFacts, LowerSwitches};
 
 use super::card::compiled;
 use super::{
-    BUILT_IN, Bound, CASCADES, NULL_SLOT, TITLE_SLOTS, declared, digest, fits, key, other_group,
-    other_interface, read, read_built_in, swapped, undeclared,
+    BUILT_IN, Bound, CASCADES, CLASS_LISTS, NULL_SLOT, PAIRS_OFF, TITLE_SLOTS, VARIANTS, built_in,
+    declared, digest, fits, key, other_group, other_interface, read, read_built_in, read_variant,
+    swapped, undeclared, variant,
 };
 
 /// Bitcode the checks never read.
@@ -405,12 +408,14 @@ fn declared_by(line: &str) -> HostProgram {
     program
 }
 
-/// Every built-in replacement reads, names the interface of the
-/// translation it was written against, and binds only what that interface
-/// declares; the line read back gives the same declarations.
+/// Every built-in replacement and every variant of one reads, names the
+/// interface of the translation it was written against, and binds only
+/// what that interface declares; the line read back gives the same
+/// declarations.
 #[test]
 fn built_in_replacements_fit_their_interfaces() {
-    for entry in BUILT_IN {
+    let variants = VARIANTS.iter().map(|(_, entry)| entry);
+    for entry in BUILT_IN.iter().chain(variants) {
         let (_, replacement) = read_built_in(entry).unwrap();
         assert_eq!(replacement.interface.as_deref(), Some(entry.2));
         let program = declared_by(entry.2);
@@ -557,4 +562,55 @@ fn tile_programs_read_through_views_on_nvidia() {
             "{short}"
         );
     }
+}
+
+/// While the sun shadow's paired pixels are off, a host of the heap the
+/// replacements were written for takes the variant of the class lists'
+/// replacement its define names, said to come from it, which has the plain
+/// one's interface and other code; every other program, and the class
+/// lists with the pairs on, take the plain replacement, a host of another
+/// heap none; the digest of what the host takes is another.
+#[test]
+fn the_class_lists_take_their_variant_while_pairs_are_off() {
+    let capped = told(HostFacts {
+        null_slot: NULL_SLOT,
+        title_slots: TITLE_SLOTS,
+        ..HostFacts::default()
+    });
+    let off = Options {
+        switches: LowerSwitches {
+            shadow_pairs_off: true,
+            ..capped.switches
+        },
+        ..capped
+    };
+    let plain = BUILT_IN
+        .iter()
+        .find(|entry| entry.0 == CLASS_LISTS)
+        .expect("the class lists have a built-in replacement");
+    assert_eq!(VARIANTS.len(), 1);
+    assert_eq!(variant(&capped, CLASS_LISTS), None);
+    assert_eq!(variant(&off, CLASS_LISTS), Some(PAIRS_OFF));
+    assert_eq!(built_in(&capped, CLASS_LISTS, "compute"), Some(plain));
+    let taken = built_in(&off, CLASS_LISTS, "compute").unwrap();
+    assert_eq!(VARIANTS[0], (PAIRS_OFF, *taken));
+    assert_eq!((taken.0, taken.1, taken.2), (plain.0, plain.1, plain.2));
+    assert_ne!(taken.3, plain.3);
+    let (_, replacement) = read_variant(&VARIANTS[0]).unwrap();
+    assert_eq!(replacement.from, format!("built in, {PAIRS_OFF}"));
+    assert_eq!(built_in(&off, CLASS_LISTS, "pixel"), None);
+    for entry in BUILT_IN.iter().filter(|entry| entry.0 != CLASS_LISTS) {
+        assert_eq!(variant(&off, entry.0), None, "{}", entry.0);
+        assert_eq!(built_in(&off, entry.0, entry.1), Some(entry), "{}", entry.0);
+    }
+    let larger = Options {
+        host: HostFacts {
+            null_slot: (1 << 21) - 1,
+            ..HostFacts::default()
+        },
+        ..off
+    };
+    assert_eq!(built_in(&larger, CLASS_LISTS, "compute"), None);
+    assert_ne!(digest(&off), digest(&capped));
+    assert_eq!(digest(&larger), None);
 }

@@ -32,7 +32,10 @@
 //! and `compute`, `pixel`, `vertex` or `mesh`, entry `main`, with a line
 //! `// interface: <line>` giving [`HostProgram::interface`] of the
 //! translation it was written against, compiled for shader model 6.6 by
-//! the PC's shader compiler when Ravana is built (the build script). They
+//! the PC's shader compiler when Ravana is built (the build script). A
+//! replacement may name variants of itself, lines `// variant: <define>`:
+//! the program compiled again with each define, a host taking the variant
+//! its options ask for ([`variant`]) in place of the plain one. They
 //! were written for a view heap of a million views without raw twins, the
 //! heap a card capping it gives, whose null slot their clamps follow, and
 //! for the title slots such a heap keeps by default: a view index of a
@@ -60,6 +63,24 @@ pub type BuiltIn = (&'static str, &'static str, &'static str, &'static [u8]);
 
 /// The replacements built in, from `replace/`.
 pub const BUILT_IN: &[BuiltIn] = include!(concat!(env!("OUT_DIR"), "/replacements.rs"));
+
+/// A variant of a built-in replacement: the define its source was compiled
+/// with again, and the replacement so compiled.
+pub type Variant = (&'static str, BuiltIn);
+
+/// The variants built in, from `replace/`: each source compiled again with
+/// each define a line `// variant: <define>` of it names.
+pub const VARIANTS: &[Variant] = include!(concat!(env!("OUT_DIR"), "/variants.rs"));
+
+/// The raster classification's sort of the sun shadow's tiles into the
+/// lists of their classes, whose built-in replacement has a variant giving
+/// no tile the paired-pixel class of its pair.
+pub const CLASS_LISTS: &str = "b8f3f7979d6bbc50";
+
+/// The define of that variant, taken while the sun shadow's paired pixels
+/// are off (`LowerSwitches::shadow_pairs_off`), as the translation of the
+/// program's console code then gives no tile that class either.
+pub const PAIRS_OFF: &str = "SHADOW_PAIRS_OFF";
 
 /// The null slot of the view heap the built-in replacements were written
 /// for: a million views, the most a capping card gives.
@@ -190,19 +211,46 @@ pub fn through_views(options: &Options, short: &str, tiles: bool) -> bool {
     built_in_for(options, short) || (tiles && options.host.nvidia && TILE_PROGRAMS.contains(&short))
 }
 
+/// The define of the variant of the built-in replacement of `short` a host
+/// told `options` takes: [`PAIRS_OFF`] for [`CLASS_LISTS`] while the sun
+/// shadow's paired pixels are off; none for any other program, or while
+/// they are on.
+pub fn variant(options: &Options, short: &str) -> Option<&'static str> {
+    (options.switches.shadow_pairs_off && short == CLASS_LISTS).then_some(PAIRS_OFF)
+}
+
+/// The built-in replacement of the program of short hash `short` at
+/// `stage` a host told `options` takes: the variant of the define
+/// [`variant`] gives where it gives one, else the plain one; none where the
+/// host takes none for it.
+pub fn built_in(options: &Options, short: &str, stage: &str) -> Option<&'static BuiltIn> {
+    if !takes(options, short) {
+        return None;
+    }
+    let named = |entry: &&BuiltIn| entry.0 == short && entry.1 == stage;
+    match variant(options, short) {
+        Some(define) => VARIANTS
+            .iter()
+            .filter(|(made_with, _)| *made_with == define)
+            .map(|(_, entry)| entry)
+            .find(named),
+        None => BUILT_IN.iter().find(named),
+    }
+}
+
 /// The digest of the built-in replacements a host told `options` takes,
-/// 32 hex digits of the BLAKE3 hash of each one's short hash, stage,
-/// interface and container, each framed by its length; none when it takes
-/// none.
+/// each the variant [`built_in`] gives where it gives one: 32 hex digits
+/// of the BLAKE3 hash of each one's short hash, stage, interface and
+/// container, each framed by its length; none when it takes none.
 pub fn digest(options: &Options) -> Option<String> {
     if !fits(&options.host) || BUILT_IN.is_empty() {
         return None;
     }
     let mut hasher = blake3::Hasher::new();
-    for &(short, stage, interface, container) in BUILT_IN {
-        if !takes(options, short) {
+    for &(short, stage, ..) in BUILT_IN {
+        let Some(&(short, stage, interface, container)) = built_in(options, short, stage) else {
             continue;
-        }
+        };
         for part in [
             short.as_bytes(),
             stage.as_bytes(),
@@ -230,6 +278,19 @@ pub fn read_built_in(entry: &BuiltIn) -> Result<(Key, Replacement), String> {
         String::from("built in"),
     )?;
     replacement.interface = Some(interface.to_owned());
+    Ok((key, replacement))
+}
+
+/// The built-in variant `variant`, read and checked as [`read_built_in`]
+/// reads the plain one, said to come from its define.
+///
+/// # Errors
+///
+/// Returns why it is refused, as [`read`] does.
+pub fn read_variant(variant: &Variant) -> Result<(Key, Replacement), String> {
+    let (define, entry) = variant;
+    let (key, mut replacement) = read_built_in(entry)?;
+    replacement.from = format!("built in, {define}");
     Ok((key, replacement))
 }
 

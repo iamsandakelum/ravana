@@ -296,6 +296,25 @@ mod tests {
         }
     }
 
+    /// The sun shadow's paired pixels off key translations apart: the
+    /// switch is one the fingerprint takes, and at `1`, with the options it
+    /// sets as the runtime reads them, it gives another fingerprint, and
+    /// so another folder of kept translations.
+    #[test]
+    fn shadow_pairs_off_key_translations_apart() {
+        let read = |name: &str| (name == "RAVANA_SHADOW_PAIRS_OFF").then(|| String::from("1"));
+        assert!(switch_names().any(|name| name == "RAVANA_SHADOW_PAIRS_OFF"));
+        let options = Options {
+            switches: crate::emit::switches::lower_switches(read),
+            ..Options::default()
+        };
+        assert!(options.switches.shadow_pairs_off);
+        let plain = fingerprint_with(&Options::default(), |_| None);
+        assert_ne!(fingerprint_with(&options, read), plain);
+        assert_ne!(fingerprint_with(&Options::default(), read), plain);
+        assert_ne!(fingerprint_with(&options, |_| None), plain);
+    }
+
     /// A variable the translator does not read, as the launcher sets for the
     /// game and tests read, leaves the fingerprint as it is, so the game and
     /// `ravana shaders` keep one set of translations.

@@ -25,12 +25,16 @@
 //! console's, so the `precise` its other arithmetic takes, as a
 //! translation's does, never reaches them. It hands the crate the list of
 //! them as `replacements.rs`: each program's
-//! short hash, stage, interface and container (`src/replace.rs`). The
+//! short hash, stage, interface and container (`src/replace.rs`). A line
+//! `// variant: <define>` of a replacement names a variant of it: the
+//! program compiled again with that define, a name of capitals, digits and
+//! underscores, listed with it in `variants.rs`. The
 //! compiler is the one `RAVANA_PC_DXC` names, else the newest Windows
 //! SDK's; with programs to compile and no compiler, a program that does
-//! not compile or one naming no interface, the build stops with the
-//! compiler's words or the file's name. The replacements stay out of the
-//! fingerprint: a translation is the same with or without them.
+//! not compile or one naming no interface or a define of other characters,
+//! the build stops with the compiler's words or the file's name. The
+//! replacements stay out of the fingerprint: a translation is the same
+//! with or without them.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -75,6 +79,10 @@ const COMPILER_SWITCH: &str = "RAVANA_PC_DXC";
 /// What begins the line of a replacement's source naming the interface of
 /// the translation it was written against.
 const INTERFACE: &str = "// interface: ";
+
+/// What begins a line of a replacement's source naming the define of a
+/// variant of it.
+const VARIANT: &str = "// variant: ";
 
 /// The profile replacements and their helper are first compiled for, to be
 /// linked.
@@ -151,17 +159,19 @@ fn main() -> Result<(), String> {
     replacements(&root.join("replace"), &out)
 }
 
-/// Compiles every replacement in `folder` into `out` and writes their list
-/// there as `replacements.rs`: an empty list without a folder.
+/// Compiles every replacement in `folder` into `out`, and each variant its
+/// source names, and writes their lists there as `replacements.rs` and
+/// `variants.rs`: empty lists without a folder.
 ///
 /// # Errors
 ///
 /// Returns a message when the folders cannot be read or written, a source
-/// is misnamed or names no interface, no compiler is found or a program
-/// does not compile.
+/// is misnamed, names no interface or a variant's define of other
+/// characters, no compiler is found or a program does not compile.
 fn replacements(folder: &Path, out: &Path) -> Result<(), String> {
     let sources = sources(folder)?;
     let mut list = String::from("&[\n");
+    let mut variants = String::from("&[\n");
     if !sources.is_empty() {
         let compiler = compiler().ok_or_else(|| {
             format!("replacement programs need the PC shader compiler: install the Windows SDK or set {COMPILER_SWITCH}")
@@ -194,30 +204,109 @@ fn replacements(folder: &Path, out: &Path) -> Result<(), String> {
                     path.display()
                 ));
             }
-            let library = out.join(format!("{short}.{stage}.library.dxil"));
-            run(
-                &compiler,
-                &["-T", LIBRARY, "-HV", "2021", "-O3", "-Qstrip_debug"],
-                &library,
+            let replacement = Replacement {
+                compiler: &compiler,
+                fused: &fused,
                 path,
-            )?;
-            let output = out.join(format!("{short}.{stage}.dxil"));
-            let inputs = format!("{};{}", fused.display(), library.display());
-            run(
-                &compiler,
-                &["-T", profile, "-E", "main", "-link"],
-                &output,
-                Path::new(&inputs),
-            )?;
+                profile,
+                out,
+            };
+            let name = format!("{short}.{stage}");
+            replacement.compile(&name, None)?;
             writeln!(
                 list,
-                "    (\"{short}\", \"{stage}\", {interface:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{short}.{stage}.dxil\"))),"
+                "    (\"{short}\", \"{stage}\", {interface:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}.dxil\"))),"
             )
             .map_err(|error| error.to_string())?;
+            for define in defines(&text, path)? {
+                let named = format!("{name}.{define}");
+                replacement.compile(&named, Some(define))?;
+                writeln!(
+                    variants,
+                    "    (\"{define}\", (\"{short}\", \"{stage}\", {interface:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{named}.dxil\")))),"
+                )
+                .map_err(|error| error.to_string())?;
+            }
         }
     }
     list.push(']');
-    std::fs::write(out.join("replacements.rs"), list).map_err(|error| error.to_string())
+    variants.push(']');
+    std::fs::write(out.join("replacements.rs"), list).map_err(|error| error.to_string())?;
+    std::fs::write(out.join("variants.rs"), variants).map_err(|error| error.to_string())
+}
+
+/// A replacement's source and what it is compiled with: the compiler, the
+/// helper library it is linked with, its profile and the build's output
+/// folder.
+struct Replacement<'a> {
+    /// The PC shader compiler.
+    compiler: &'a Path,
+    /// The helper library exporting `fused`.
+    fused: &'a Path,
+    /// The source.
+    path: &'a Path,
+    /// The profile it is linked for.
+    profile: &'a str,
+    /// The build's output folder.
+    out: &'a Path,
+}
+
+impl Replacement<'_> {
+    /// Compiles the source, with `define` defined where given, as a
+    /// library, `<name>.library.dxil`, then links it with the helper into
+    /// `<name>.dxil`, both in the output folder.
+    ///
+    /// # Errors
+    ///
+    /// Returns the compiler's words when it cannot run or refuses the
+    /// program.
+    fn compile(&self, name: &str, define: Option<&str>) -> Result<(), String> {
+        let library = self.out.join(format!("{name}.library.dxil"));
+        let mut options = vec!["-T", LIBRARY, "-HV", "2021", "-O3", "-Qstrip_debug"];
+        if let Some(define) = define {
+            options.extend(["-D", define]);
+        }
+        run(self.compiler, &options, &library, self.path)?;
+        let output = self.out.join(format!("{name}.dxil"));
+        let inputs = format!("{};{}", self.fused.display(), library.display());
+        run(
+            self.compiler,
+            &["-T", self.profile, "-E", "main", "-link"],
+            &output,
+            Path::new(&inputs),
+        )
+    }
+}
+
+/// The defines of the variants the replacement source `text`, at `path`,
+/// names, a line `// variant: <define>` each, in their order.
+///
+/// # Errors
+///
+/// Returns a message naming the file where a define is empty, starts with
+/// a digit or holds anything but capitals, digits and underscores.
+fn defines<'a>(text: &'a str, path: &Path) -> Result<Vec<&'a str>, String> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix(VARIANT))
+        .map(str::trim)
+        .map(|define| {
+            let named = define
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+                && define
+                    .bytes()
+                    .next()
+                    .is_some_and(|byte| !byte.is_ascii_digit());
+            if named {
+                Ok(define)
+            } else {
+                Err(format!(
+                    "{} names a variant {define:?}: a define of capitals, digits and underscores",
+                    path.display()
+                ))
+            }
+        })
+        .collect()
 }
 
 /// The replacements' sources in `folder`, by name; none without the

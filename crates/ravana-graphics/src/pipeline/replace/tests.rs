@@ -1,7 +1,8 @@
 //! Which replacement a program gets: the folder's first, whatever the
 //! switch says; the built-in one only with the switch on and on a host of
-//! the view heap it was written for; and a built-in one written against
-//! another interface leaving the translation in place.
+//! the view heap it was written for, the variant the translator's switches
+//! ask for in its place; and a built-in one written against another
+//! interface leaving the translation in place.
 
 use ravana_programs::container::Tag;
 use ravana_programs::dxil::container::{Kind, Validation, build, program, validation};
@@ -10,9 +11,9 @@ use ravana_programs::emit::program::Finished;
 use ravana_programs::emit::switches::LadderSwitches;
 use ravana_programs::emit::translate::{HostProgram, Options};
 use ravana_programs::lower::options::{HostFacts, LowerSwitches};
-use ravana_programs::replace::{NULL_SLOT, Replacement, TITLE_SLOTS, read};
+use ravana_programs::replace::{CLASS_LISTS, NULL_SLOT, PAIRS_OFF, Replacement, TITLE_SLOTS, read};
 
-use super::{Found, chosen, fitted};
+use super::{BuiltIns, Found, chosen, fitted};
 
 /// Bitcode the checks never read: a replacement's.
 const BITCODE: [u8; 8] = *b"BC\xC0\xDE\0\0\0\0";
@@ -45,8 +46,13 @@ fn container(bitcode: &[u8]) -> Vec<u8> {
 
 /// A replacement of [`SHORT`] from `from`, written against `interface`.
 fn replacement(from: &str, interface: Option<String>) -> Replacement {
+    replacement_of(SHORT, from, interface)
+}
+
+/// A replacement of `short` from `from`, written against `interface`.
+fn replacement_of(short: &str, from: &str, interface: Option<String>) -> Replacement {
     let (_, mut made) = read(
-        &format!("{SHORT}.compute.dxil"),
+        &format!("{short}.compute.dxil"),
         container(&BITCODE),
         from.to_owned(),
     )
@@ -59,6 +65,13 @@ fn replacement(from: &str, interface: Option<String>) -> Replacement {
 fn found(made: Option<Replacement>) -> Found {
     made.into_iter()
         .map(|replacement| ((SHORT.to_owned(), "compute"), replacement))
+        .collect()
+}
+
+/// The built-in replacements `made` by key, each plain.
+fn plain(made: Found) -> BuiltIns {
+    made.into_iter()
+        .map(|(key, made)| ((key, None), made))
         .collect()
 }
 
@@ -119,7 +132,7 @@ fn replacements_are_chosen_by_switch_and_heap() {
     });
     let none = Found::new();
     let folder = found(Some(replacement("a folder", None)));
-    let built_in = found(Some(replacement("built in", None)));
+    let built_in = plain(found(Some(replacement("built in", None))));
     let from = |options: &Options, on: bool, folder: &Found| {
         chosen(("compute", SHORT), options, on, folder, &built_in)
             .map(|replacement| replacement.from.clone())
@@ -147,4 +160,54 @@ fn replacements_take_only_the_translation_they_were_written_against() {
     moved.user_words[0].index = 1;
     let kept = fitted("compute", SHORT, moved.clone(), &meets);
     assert_eq!(kept, moved);
+}
+
+/// While the sun shadow's paired pixels are off, the class lists take the
+/// built-in variant of their define, with them on the plain replacement;
+/// the folder's comes first either way, and a variant the build lacks
+/// leaves the translation in place.
+#[test]
+fn the_class_lists_take_their_variant_while_pairs_are_off() {
+    let capped = Options {
+        host: HostFacts {
+            null_slot: NULL_SLOT,
+            title_slots: TITLE_SLOTS,
+            ..HostFacts::default()
+        },
+        switches: LowerSwitches::default(),
+        ladder: LadderSwitches::default(),
+    };
+    let off = Options {
+        switches: LowerSwitches {
+            shadow_pairs_off: true,
+            ..LowerSwitches::default()
+        },
+        ..capped
+    };
+    let key = (CLASS_LISTS.to_owned(), "compute");
+    let plain_one = replacement_of(CLASS_LISTS, "built in", None);
+    let variant = replacement_of(CLASS_LISTS, "built in, variant", None);
+    let both: BuiltIns = [
+        ((key.clone(), None), plain_one.clone()),
+        ((key.clone(), Some(PAIRS_OFF)), variant),
+    ]
+    .into_iter()
+    .collect();
+    let none = Found::new();
+    let from = |options: &Options, folder: &Found, built_in: &BuiltIns| {
+        chosen(("compute", CLASS_LISTS), options, true, folder, built_in)
+            .map(|replacement| replacement.from.clone())
+    };
+    assert_eq!(from(&capped, &none, &both).as_deref(), Some("built in"));
+    assert_eq!(
+        from(&off, &none, &both).as_deref(),
+        Some("built in, variant")
+    );
+    let folder: Found = [(key.clone(), replacement_of(CLASS_LISTS, "a folder", None))]
+        .into_iter()
+        .collect();
+    assert_eq!(from(&off, &folder, &both).as_deref(), Some("a folder"));
+    let lacking: BuiltIns = [((key, None), plain_one)].into_iter().collect();
+    assert_eq!(from(&off, &none, &lacking), None);
+    assert_eq!(from(&capped, &none, &lacking).as_deref(), Some("built in"));
 }
