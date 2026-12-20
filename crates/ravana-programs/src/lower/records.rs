@@ -20,6 +20,15 @@
 //! bounded as the console bounds it, out of range reading 0, the view's
 //! index the wave's where the descriptor is. Any other record reads through
 //! the entry's view as before; the two ways branch on the kind word.
+//!
+//! Where buffers are read through their handles
+//! ([`super::options::HostFacts::buffer_handles`]), a record that does not
+//! read by address reads through the view of the buffer handle its kind
+//! word names instead, or the null of a raw view where it names none,
+//! bounded by the view as the entry's view bounds a read, so no such load
+//! reads the entry's view; a typed load of 32-bit channels reads the
+//! handle's view, or a typed null, too. A record at a fixed place has its
+//! handle made at the program's start.
 
 use std::collections::BTreeSet;
 
@@ -33,7 +42,7 @@ use crate::dxil::op::{Operation, properties};
 use crate::dxil::{self, Binary, Block, Cast, Predicate};
 use crate::emit::binding::{
     BY_ADDRESS, BY_HANDLE, DESCRIPTOR_BYTE, FED_START_SHIFT, FED_VALUE, HostWord, IMAGE_SLOT,
-    KIND_BYTE, NOT_EXACT, VIEW_DESCRIPTOR_BYTES,
+    KIND_BYTE, NOT_EXACT, RAW_BUFFER_NULL, TYPED_BUFFER_NULL, VIEW_DESCRIPTOR_BYTES,
 };
 use crate::emit::program::HeapAccess;
 use crate::front::ir::{Op, Site, Value};
@@ -91,6 +100,14 @@ pub(super) struct Records {
     pub(super) viewed: BTreeSet<(u8, u32)>,
     /// How deep in such arms lowering is.
     arms: u32,
+    /// The views of the buffer handles records at places no value moves
+    /// name, made in the entry block, by root parameter, byte, resource
+    /// properties and whether the index may differ between lanes.
+    handles_early: FastMap<(usize, u32, [u32; 2], bool), dxil::Value>,
+    /// The views of the buffer handles records at places the program
+    /// computes name, by the block they are made in, the descriptor load,
+    /// its dword and the resource properties.
+    handles_made: FastMap<(Block, Site, u32, [u32; 2]), dxil::Value>,
 }
 
 /// A buffer's record as an access reads it.
@@ -212,7 +229,9 @@ impl<'a> Attempt<'a> {
     /// `moved` says through the buffer `source` names, whose record the
     /// descriptor load `load` reads from its dword `first`: by address where
     /// the record says so, each dword bounded as the console bounds it;
-    /// else as before through the entry's view; written under the guard.
+    /// else through its buffer handle's view where buffers are read so, or
+    /// as before through the entry's view, either bounded by its view;
+    /// written under the guard.
     ///
     /// # Errors
     ///
@@ -249,7 +268,14 @@ impl<'a> Attempt<'a> {
                 let words = attempt.moved_at(placed.handle, at, moved);
                 Ok(attempt.bounded(&words, &inside))
             },
-            |attempt| attempt.in_entry_arm(|arm| arm.entry_load(op, memory, source, moved)),
+            |attempt| {
+                if attempt.reads_handles() {
+                    let raw = Need::Raw { unordered: false };
+                    let handle = attempt.handled_view(&record, (load, first), raw);
+                    return Ok(attempt.moved_at(handle, offset, moved));
+                }
+                attempt.in_entry_arm(|arm| arm.entry_load(op, memory, source, moved))
+            },
         )?;
         self.keep(record, placed, (load, first));
         for (word, register) in words.into_iter().zip(u16::from(register)..) {
@@ -263,7 +289,9 @@ impl<'a> Attempt<'a> {
     /// the descriptor load `load` reads from its dword `first`: by address
     /// where the record says so, at the base and offsets rounded down to
     /// dwords, each dword past the records, times the stride where it has
-    /// one, read as 0; else as before.
+    /// one, read as 0; else through its buffer handle's view at those
+    /// offsets where buffers are read so, or as before, either bounded by
+    /// its view.
     ///
     /// # Errors
     ///
@@ -289,6 +317,11 @@ impl<'a> Attempt<'a> {
                 Ok(attempt.bounded(&words, &inside))
             },
             |attempt| {
+                if attempt.reads_handles() {
+                    let raw = Need::Raw { unordered: false };
+                    let handle = attempt.handled_view(&record, (load, first), raw);
+                    return Ok(attempt.raw_words(handle, total, count));
+                }
                 attempt.in_entry_arm(|arm| {
                     let resource = arm.resource(source, Need::Raw { unordered: false })?;
                     let byte = arm.scalar_offsets(op, memory, resource.offset)?;
@@ -666,16 +699,7 @@ impl<'a> Attempt<'a> {
         if let Some(&made) = self.records.placed.get(&(self.current, load, first)) {
             return made;
         }
-        let fixed = self
-            .trace
-            .accesses
-            .get(&load)
-            .filter(|address| address.computed.is_none() && self.switches.handles_once)
-            .and_then(|address| {
-                let (place, _) = self.heap_parameter(address).ok()?;
-                Some((place, address.offset.wrapping_add(4 * first)))
-            });
-        let placed = match fixed {
+        let placed = match self.fixed_place(load, first) {
             Some(key) => {
                 let hoisted = self.hoisted(record, key, load);
                 if self.out.reports_views() && self.records.faulted.insert(key) {
@@ -692,6 +716,21 @@ impl<'a> Attempt<'a> {
             .placed
             .insert((self.current, load, first), placed);
         placed
+    }
+
+    /// The root parameter and byte of the record the descriptor load `load`
+    /// reads from its dword `first`, where it lies at a place no value moves
+    /// and handles are made once, so it is read in the entry block; none for
+    /// any other.
+    fn fixed_place(&self, load: Site, first: u32) -> Option<(usize, u32)> {
+        self.trace
+            .accesses
+            .get(&load)
+            .filter(|address| address.computed.is_none() && self.switches.handles_once)
+            .and_then(|address| {
+                let (place, _) = self.heap_parameter(address).ok()?;
+                Some((place, address.offset.wrapping_add(4 * first)))
+            })
     }
 
     /// Where the base of `record`, of the descriptor the load `load` reads
@@ -970,5 +1009,103 @@ impl<'a> Attempt<'a> {
                 self.binary(Binary::And, fits, enough)
             })
             .collect()
+    }
+
+    /// Whether a record that does not read by address reads through the
+    /// buffer handle its kind word names: with records, buffer handles and
+    /// a region of handles.
+    pub(super) const fn reads_handles(&self) -> bool {
+        self.host.buffer_records && self.host.buffer_handles && self.host.handles != 0
+    }
+
+    /// The view a typed load needing `need` through the buffer `source`
+    /// names reads where buffers are read through their handles: for a load
+    /// of four floats through a table's view for reading whose record is
+    /// read, the view of the buffer handle the record names or a typed
+    /// null; none for any other load, which reads as before.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the record cannot be had.
+    pub(super) fn typed_record(
+        &mut self,
+        source: &Source,
+        need: Need,
+    ) -> Result<Option<dxil::Value>, &'static str> {
+        if !self.reads_handles() || need != (Need::Typed { unordered: false }) {
+            return Ok(None);
+        }
+        let Some(entry) = self.record_entry(source) else {
+            return Ok(None);
+        };
+        let record = self.record(entry.0, entry.1)?;
+        Ok(Some(self.handled_view(&record, entry, need)))
+    }
+
+    /// The view of the buffer handle `record` names, of the descriptor the
+    /// load `load` reads from its dword `first`, taken as `need` needs: the
+    /// region's first slot plus the number its kind word gives, or the null
+    /// of `need`'s kind past the handles for a kind word of another kind or
+    /// a number past them. Made once in the entry block for a record at a
+    /// fixed place, else once a block, its index the wave's unless the
+    /// descriptor differs between lanes.
+    fn handled_view(
+        &mut self,
+        record: &Record,
+        (load, first): (Site, u32),
+        need: Need,
+    ) -> dxil::Value {
+        let described = Self::described(need);
+        let per_lane = self.per_lane_load(load);
+        if let Some((place, byte)) = self.fixed_place(load, first) {
+            let key = (place, byte, described, per_lane);
+            if let Some(&made) = self.records.handles_early.get(&key) {
+                return made;
+            }
+            let current = std::mem::replace(&mut self.current, self.out.entry);
+            let made = self.handle_of(record, need, per_lane);
+            self.current = current;
+            self.records.handles_early.insert(key, made);
+            return made;
+        }
+        let key = (self.current, load, first, described);
+        if let Some(&made) = self.records.handles_made.get(&key) {
+            return made;
+        }
+        let made = self.handle_of(record, need, per_lane);
+        self.records.handles_made.insert(key, made);
+        made
+    }
+
+    /// The view [`Attempt::handled_view`] makes, in the current block, its
+    /// index marked as differing between lanes where `per_lane`. The kind
+    /// word less the buffer handle kind's is the handle's number; any word
+    /// of another kind, or none, lies 2^20 or more past it, beyond every
+    /// region, so one comparison with the handles tells both.
+    fn handle_of(&mut self, record: &Record, need: Need, per_lane: bool) -> dxil::Value {
+        let first = self.int(BY_HANDLE);
+        let number = self.binary(Binary::Sub, record.kind, first);
+        let handles = self.int(self.host.handles);
+        let taken = self.compare(Predicate::ULt, number, handles);
+        let base = self.int(self.host.handle_base);
+        let slot = self.binary(Binary::Add, base, number);
+        let place = match need {
+            Need::Typed { .. } => TYPED_BUFFER_NULL,
+            Need::TypedWord { .. } => TYPED_BUFFER_NULL + 1,
+            _ => RAW_BUFFER_NULL,
+        };
+        let nulls = self.host.handle_base.saturating_add(self.host.handles);
+        let null = self.int(nulls.saturating_add(place));
+        let index = self.select(taken, slot, null);
+        self.out.heap(
+            self.current,
+            index,
+            HeapAccess {
+                sampler: false,
+                non_uniform: per_lane,
+                properties: Self::described(need),
+                bounded: false,
+            },
+        )
     }
 }

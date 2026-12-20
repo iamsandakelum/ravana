@@ -530,6 +530,7 @@ impl Drop for DescriptorHeap {
                 .start
                 .saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX));
             super::image_handles::heap_gone(self.start, end);
+            super::buffer_handles::heap_gone(self.start, end);
         }
         if self.visible {
             let object = Object::<Self>::address_of(self);

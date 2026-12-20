@@ -8,9 +8,11 @@
 //! shader-visible view heap's bytes have an image on the card, and every
 //! view heap of the card a region of image handles, views made once and
 //! named by number, which the slots holding views of textures name with
-//! `RAVANA_IMAGE_HANDLES=1`.
+//! `RAVANA_IMAGE_HANDLES=1` and those holding views of buffers a card
+//! cannot read by address with `RAVANA_BUFFER_HANDLES=1`.
 
 pub mod aside;
+pub mod buffer_handles;
 pub mod census;
 pub mod copy;
 pub mod fills;

@@ -66,6 +66,14 @@ pub const FED_VALUE: u32 = 1;
 /// of 256 bytes.
 pub const FED_START_SHIFT: u32 = 8;
 
+/// The place among the nulls past the handles of the null of a raw buffer
+/// view for reading, past every texture's null.
+pub const RAW_BUFFER_NULL: u32 = 42;
+
+/// The place among the nulls past the handles of the null of a typed
+/// buffer view for reading of floats, of unsigned words one past it.
+pub const TYPED_BUFFER_NULL: u32 = 43;
+
 /// The bytes of a split page's slot in the memory directory: its entries,
 /// then a nibble for each sub-page.
 pub const SPLIT_SLOT_BYTES: u32 = SPLIT_ENTRIES * 8 + SUB_PAGES / 2;

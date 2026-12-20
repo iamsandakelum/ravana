@@ -7,11 +7,13 @@
 //! buffer's rows. Each goes through the resource its descriptor names; a
 //! raw load, or one of a byte or 16 bits, through a table's view for
 //! reading reads the view's record where the host reads records
-//! ([`Attempt::record_entry`]).
+//! ([`Attempt::record_entry`]), and so does a typed load of 32-bit
+//! channels there where the host reads buffers through their handles
+//! ([`Attempt::typed_record`]).
 
 use super::atomic::atomic;
 use super::attempt::Attempt;
-use super::descriptor::Need;
+use super::descriptor::{Need, Resource};
 use super::operand::UNREAD;
 use super::records::Moved;
 use crate::dxil::{self, Binary, Predicate, op::Operation};
@@ -467,7 +469,9 @@ impl<'a> Attempt<'a> {
     /// program reports its events ([`Attempt::note_floats`]). At the
     /// program's view of one unsigned 32-bit channel, as
     /// [`Attempt::word_view_at`] finds it, 32-bit channels go as integers,
-    /// bit for bit.
+    /// bit for bit. A load of 32-bit channels through a table's view for
+    /// reading takes the view its record names where buffers are read
+    /// through their handles ([`Attempt::typed_record`]).
     ///
     /// # Errors
     ///
@@ -502,7 +506,7 @@ impl<'a> Attempt<'a> {
         } else {
             (Need::Typed { unordered }, self.out.types.float)
         };
-        let resource = self.resource(source, need)?;
+        let resource = self.typed_resource(source, need, access.d16)?;
         let index = match (memory.flags.idxen, memory.address[0]) {
             (true, Some(field)) => self.dword(op, field, 0)?,
             (true, None) => return Err(UNREAD),
@@ -582,6 +586,34 @@ impl<'a> Attempt<'a> {
             self.write_vgpr(op, Register::vector(register), word, guard);
         }
         Ok(())
+    }
+
+    /// The resource a typed access needing `need` through the buffer
+    /// `source` names goes through: where its channels are not of 16 bits,
+    /// the view its record names where buffers are read through their
+    /// handles ([`Attempt::typed_record`]); else the one `source` gives.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the record or the resource cannot be had.
+    fn typed_resource(
+        &mut self,
+        source: &'a Source,
+        need: Need,
+        d16: bool,
+    ) -> Result<Resource, &'static str> {
+        let handled = if d16 {
+            None
+        } else {
+            self.typed_record(source, need)?
+        };
+        match handled {
+            Some(handle) => Ok(Resource {
+                handle,
+                offset: None,
+            }),
+            None => self.resource(source, need),
+        }
     }
 
     /// Whether the typed access through the view `source` names, used as

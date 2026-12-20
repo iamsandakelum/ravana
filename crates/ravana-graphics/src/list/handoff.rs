@@ -2046,11 +2046,13 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 /// whose newest texture is ahead of every reader now, those kept on what
 /// they showed whose copies are on the card now and those made on the
 /// copies of buffer objects and of buffers taken as the card's that left
-/// their class.
+/// their class; and the buffer handles' views whose memory the memory
+/// table's answers moved over.
 pub(super) fn remake_slots(host: &Host) {
     crate::resource::tokens::settle(host);
     crate::descriptor::waits::release();
     crate::descriptor::standin::swap(host);
+    crate::descriptor::buffer_handles::keep(host);
     let mut left = crate::memory::uploaded::take_left();
     left.extend(crate::memory::taken::take_left());
     if !left.is_empty() {

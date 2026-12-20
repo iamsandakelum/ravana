@@ -136,6 +136,15 @@ pub struct HostFacts {
     /// bounded as the console bounds it; elsewhere as before. The entries
     /// are named to the host ([`crate::lower::LowerOutput::record_reads`]).
     pub buffer_records: bool,
+    /// With [`Self::buffer_records`], whether a buffer whose record does
+    /// not read by address reads through the view of the buffer handle its
+    /// kind word names, the view at [`Self::handle_base`] plus its number,
+    /// rather than through the entry's view: raw, of a byte or 16 bits, by
+    /// index and by scalar loads as the records' are, and loads through a
+    /// format of 32-bit channels too. A record naming no buffer handle, or
+    /// one past [`Self::handles`], reads the null of the access's kind past
+    /// the handles, so no such load reads a table's list.
+    pub buffer_handles: bool,
     /// With [`Self::buffer_records`], the copies run's first split value:
     /// a page entry naming one at or past it names a split page's slot in
     /// the directory past its page entries, one a split value, read for
@@ -149,6 +158,12 @@ pub struct HostFacts {
     /// the fed heap's value, the place of its base found with no directory
     /// read where a branch can be made.
     pub fed_path: bool,
+    /// The view heap slot of handle 0 of the region of handles, views made
+    /// once that records name by number.
+    pub handle_base: u32,
+    /// The handles the region holds, the nulls of every kind of view from
+    /// the slot past them; 0 for no region.
+    pub handles: u32,
 }
 
 impl HostFacts {

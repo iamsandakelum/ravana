@@ -267,6 +267,7 @@ pub fn give_back() {
             });
         }
         unsafe { super::image_handles::freed(handle) };
+        unsafe { super::buffer_handles::freed(handle) };
         push(handle);
         COUNTS[GIVEN].fetch_add(1, Ordering::Relaxed);
     }

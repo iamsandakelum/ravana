@@ -213,8 +213,11 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
             && nvidia
             && switch("RAVANA_LAYER_BOUNDED_OFFSETS").as_deref() != Some("0"),
         buffer_records: false,
+        buffer_handles: false,
         split_first: 0,
         fed_path: false,
+        handle_base: 0,
+        handles: 0,
     }
 }
 

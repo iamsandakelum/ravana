@@ -821,6 +821,9 @@ fn round_of(
     if let Some(images) = super::image_handles::active() {
         images.round_changed(title, &changed);
     }
+    if let Some(buffers) = super::buffer_handles::active() {
+        buffers.round_changed(title, &changed);
+    }
     let changed = match image {
         Some(image) => {
             *marked |= image.changed(&changed);

@@ -363,6 +363,15 @@ pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches 
     }
 }
 
+/// Whether buffers whose records do not read by address are read through
+/// the buffer handles their records name
+/// ([`crate::lower::options::HostFacts::buffer_handles`]), as `read` gives
+/// `RAVANA_BUFFER_HANDLES`: only at `1`, and only where buffers are read
+/// through their records.
+pub fn buffer_handles(read: impl Fn(&str) -> Option<String>) -> bool {
+    buffer_records(&read) && read("RAVANA_BUFFER_HANDLES").as_deref() == Some("1")
+}
+
 /// Whether buffers read through a table's entries are read through their
 /// records ([`crate::lower::options::HostFacts::buffer_records`]), as
 /// `read` gives `RAVANA_BUFFER_RECORDS`: only at `1`, until the runtime's
@@ -1330,5 +1339,27 @@ mod tests {
         assert_eq!(LoopsWave::parse(Some(" 0 ")), LoopsWave::Never);
         assert_eq!(LoopsWave::parse(Some("2")), LoopsWave::Compute);
         assert_eq!(LoopsWave::parse(Some("1")), LoopsWave::Halves);
+    }
+
+    /// Buffers are read through their handles only where
+    /// `RAVANA_BUFFER_HANDLES` is `1` and they are read through their
+    /// records.
+    #[test]
+    fn buffer_handles_only_at_one_with_records() {
+        let read = |records: &'static str, handles: &'static str| {
+            move |name: &str| match name {
+                "RAVANA_BUFFER_RECORDS" => Some(String::from(records)),
+                "RAVANA_BUFFER_HANDLES" => Some(String::from(handles)),
+                _ => None,
+            }
+        };
+        assert!(super::buffer_handles(read("1", "1")));
+        for (records, handles) in [("1", "0"), ("1", "2"), ("0", "1"), ("", "1")] {
+            assert!(
+                !super::buffer_handles(read(records, handles)),
+                "{records:?} {handles:?}"
+            );
+        }
+        assert!(!super::buffer_handles(|_| None));
     }
 }

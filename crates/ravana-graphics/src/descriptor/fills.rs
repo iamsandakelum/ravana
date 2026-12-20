@@ -239,6 +239,7 @@ pub fn filled(table: u64, layout: u64) {
         tally(Counted::Replaced, 1);
     }
     super::image_handles::filled(table, layout);
+    super::buffer_handles::filled(table, layout);
     if super::heap_image::on() {
         super::heap_image::table_filled(table, layout);
     }

@@ -463,8 +463,11 @@ impl Host {
             events: crate::draw::shader_events::on(),
             bounded_offsets: crate::layer::bounded_offsets(self),
             buffer_records: false,
+            buffer_handles: false,
             split_first: 0,
             fed_path: false,
+            handle_base: 0,
+            handles: 0,
         }
     }
 

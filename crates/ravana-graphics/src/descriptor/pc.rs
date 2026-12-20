@@ -1406,12 +1406,17 @@ pub fn remake_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, f
 /// visible title heap whose views hold a copy of title memory `picked`
 /// picks, each slot's record taken as never built: a buffer object's copy
 /// that left its class, whose memory another copy answers for from then on.
+/// The buffer handles whose views hold one are made again too, a repoint.
 pub fn remake_holding_memory(
     host: &Host,
     picked: impl Fn(&Arc<crate::memory::copy::Copy>) -> bool,
 ) {
     views_moved();
     super::kept::forget_holding(|held| matches!(held, Held::Memory(copy) if picked(copy)));
+    super::buffer_handles::remake_showing(
+        host,
+        |held| matches!(held, Held::Memory(copy) if picked(copy)),
+    );
     super::heap::each_visible(|title| {
         let Some(pc) = title.card_side() else {
             return;
