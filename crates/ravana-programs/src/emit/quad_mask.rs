@@ -111,6 +111,7 @@ pub fn mask_stage(row: u32) -> HostProgram {
         listed: Vec::new(),
         list_reads: Some(Vec::new()),
         record_reads: Vec::new(),
+        image_reads: Vec::new(),
         effects: None,
     }
 }

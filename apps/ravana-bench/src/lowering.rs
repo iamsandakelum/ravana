@@ -27,13 +27,17 @@ use std::path::Path;
 use crate::exact::{Found, Wanted};
 use crate::unread::Capped;
 use ravana_d3d::sign_dxil;
+use ravana_graphics::descriptor::handles::{Layout, layout_for};
 use ravana_graphics::pipeline::root::{Visibility, layout};
+use ravana_graphics::views::{ViewLimit, WHOLE};
 use ravana_programs::container::Container as ProgramContainer;
 use ravana_programs::emit::binding::{HostWord, WordKind, split_first};
 use ravana_programs::emit::console_signature::ConsoleSignatures;
 use ravana_programs::emit::ladder::Rung;
 use ravana_programs::emit::named::{WaterSwitches, patch_water};
-use ravana_programs::emit::switches::{buffer_records, ladder_switches, lower_switches};
+use ravana_programs::emit::switches::{
+    buffer_records, image_records, ladder_switches, lower_switches,
+};
 use ravana_programs::emit::translate::{HostProgram, Options, TranslateError, translate_ranked};
 use ravana_programs::lower::options::float_forms::{FRACT, LEGACY, MAX_MIN, MED3, ZERO_SIGN};
 use ravana_programs::lower::options::{HostFacts, LowerModes};
@@ -447,8 +451,10 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 /// game run reads them, their constant buffers as root constant views
 /// unless `RAVANA_LISTS_BY_ADDRESS` is `0`, buffers read through their
 /// records with the fed heap first and split pages where
-/// `RAVANA_BUFFER_RECORDS` is `1`, and the lowering's and the ladder's
-/// switches as the environment sets them,
+/// `RAVANA_BUFFER_RECORDS` is `1`, textures through their records where
+/// `RAVANA_IMAGE_RECORDS` is `1`, the region of handles laid out in the
+/// capped heap or the whole one as a game run lays it out, and the
+/// lowering's and the ladder's switches as the environment sets them,
 /// so a corpus can be taken in another order, with other forms or with a
 /// lowering switch on.
 pub(crate) fn card_options() -> Options {
@@ -459,6 +465,7 @@ pub(crate) fn card_options() -> Options {
     let amd = RDNA_CARD.load(std::sync::atomic::Ordering::Relaxed);
     let layered = LAYERED.load(std::sync::atomic::Ordering::Relaxed);
     let records = buffer_records(read);
+    let region = image_records(read).then(|| handle_region(capped)).flatten();
     let (float_forms, widest_wave) = if amd {
         (RDNA, RDNA_WAVE)
     } else {
@@ -493,11 +500,25 @@ pub(crate) fn card_options() -> Options {
             buffer_records: records,
             split_first: if records { split_first(ADDRESS_RUN) } else { 0 },
             fed_path: records,
+            image_records: region.is_some(),
+            handle_base: region.map_or(0, |region| region.base),
+            handles: region.map_or(0, |region| region.handles),
             ..HostFacts::default()
         },
         switches: lower_switches(read),
         ladder: ladder_switches(read),
     }
+}
+
+/// The region of image handles a game run's view heaps hold, as
+/// `RAVANA_HANDLE_SLOTS` asks: in a heap capped at a million views where
+/// `capped`, else in one of every slot the title may use; none for 0.
+fn handle_region(capped: bool) -> Option<Layout> {
+    let views = if capped { CAPPED_NULL + 1 } else { WHOLE };
+    layout_for(ViewLimit {
+        views,
+        twins: false,
+    })
 }
 
 /// The rows of `roots`, each lowered program's dwords of a root signature

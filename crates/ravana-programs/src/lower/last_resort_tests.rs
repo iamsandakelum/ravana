@@ -148,6 +148,7 @@ fn output_of(made: &HostProgram) -> LowerOutput {
         listed: Vec::new(),
         list_reads: Vec::new(),
         record_reads: Vec::new(),
+        image_reads: Vec::new(),
         mesh: crate::lower::meshes::MeshMade::default(),
     }
 }

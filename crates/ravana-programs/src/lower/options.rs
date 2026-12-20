@@ -149,6 +149,25 @@ pub struct HostFacts {
     /// the fed heap's value, the place of its base found with no directory
     /// read where a branch can be made.
     pub fed_path: bool,
+    /// Whether a texture a table's entry holds as a view for reading of
+    /// eight dwords, loaded, sampled, gathered, asked its size or level of
+    /// detail or read as numbers, takes its view from the entry's record in
+    /// the image of the title's view heap at root SRV
+    /// [`crate::emit::binding::IMAGE_SLOT`]: where its kind word names an
+    /// image handle below [`Self::handles`], the view at
+    /// [`Self::handle_base`] plus its number; where it names a view of
+    /// another kind or a handle past them, the null of the texture's
+    /// dimension among the nulls past the handles; where it names none, or
+    /// the slot lies past the image, the entry's view as before. The
+    /// entries are named to the host
+    /// ([`crate::lower::LowerOutput::image_reads`]). Nothing changes
+    /// without handles.
+    pub image_records: bool,
+    /// With [`Self::image_records`], the view heap slot of image handle 0.
+    pub handle_base: u32,
+    /// With [`Self::image_records`], the image handles the region holds,
+    /// the nulls of every kind of view from the slot past them.
+    pub handles: u32,
 }
 
 impl HostFacts {

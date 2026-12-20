@@ -553,7 +553,8 @@ impl<'a> Attempt<'a> {
     /// from the descriptor's heap index, or the raw twin of that slot where
     /// the host keeps raw twins and the access reads raw bytes, or a
     /// constant buffer from the view heap; an ordered view at that index of
-    /// the table of its kind.
+    /// the table of its kind; for a texture read through its record
+    /// ([`Attempt::image_entry`]), the view its record picks.
     ///
     /// # Errors
     ///
@@ -573,6 +574,11 @@ impl<'a> Attempt<'a> {
         let key = (self.current, load, first, described);
         if let Some(&made) = self.heap_handles.get(&key) {
             return Ok(made);
+        }
+        if self.image_entry(load, first, need) {
+            let handle = self.image_handle((load, first), need, described)?;
+            self.heap_handles.insert(key, handle);
+            return Ok(handle);
         }
         let slot = self.heap_slot(load, first, Pick::Reported)?;
         let slot = self.buffer_slot(load, first, slot, need)?;

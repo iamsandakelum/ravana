@@ -371,6 +371,14 @@ pub fn buffer_records(read: impl Fn(&str) -> Option<String>) -> bool {
     read("RAVANA_BUFFER_RECORDS").as_deref() == Some("1")
 }
 
+/// Whether textures read through a table's entries take their views from
+/// their records ([`crate::lower::options::HostFacts::image_records`]), as
+/// `read` gives `RAVANA_IMAGE_RECORDS`: only at `1`, until the runtime's
+/// draws bind what such programs read.
+pub fn image_records(read: impl Fn(&str) -> Option<String>) -> bool {
+    read("RAVANA_IMAGE_RECORDS").as_deref() == Some("1")
+}
+
 /// The float forms an NVIDIA host takes, as `RAVANA_HOST_FLOAT`'s `text`
 /// sets them: masked to the bits exact there; all of them when unset or
 /// unreadable, none at 0.
@@ -674,8 +682,8 @@ fn number(text: &str) -> Option<u32> {
 mod tests {
     use super::{
         GroupSync, LadderSwitches, LoopLimit, LoopsWave, Optimisation, SeeThrough, Steps,
-        WaveForms, WaveLocal, WaveWide, host_float, host_wave, ladder_switches, lower_switches,
-        rdna_float,
+        WaveForms, WaveLocal, WaveWide, host_float, host_wave, image_records, ladder_switches,
+        lower_switches, rdna_float,
     };
     use crate::dxil::Passes;
     use crate::dxil::container::Kind;
@@ -1044,6 +1052,17 @@ mod tests {
         assert!(lower_switches(|_| None).lane_loops);
         let off = lower_switches(|name| (name == "RAVANA_LANE_LOOPS").then(|| String::from("0")));
         assert!(!off.lane_loops);
+    }
+
+    /// Textures take their views from their records only where
+    /// `RAVANA_IMAGE_RECORDS` is `1`.
+    #[test]
+    fn image_records_only_at_one() {
+        assert!(!image_records(|_| None));
+        for (value, on) in [("1", true), ("0", false), ("2", false), ("", false)] {
+            let read = |name: &str| (name == "RAVANA_IMAGE_RECORDS").then(|| String::from(value));
+            assert_eq!(image_records(read), on, "{value:?}");
+        }
     }
 
     /// The tile count and the tiled renderer read the tile flags as words

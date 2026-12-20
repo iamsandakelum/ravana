@@ -14,6 +14,7 @@ use super::gone::{Marked, Marks, reserve_answers};
 use super::halves::{
     HALF, Halves, Numbers, Pairs, WIDE, WaveBases, Weighed, decide, reserve_bases, takes_turns,
 };
+use super::image_records::Images;
 use super::joined::IndexJoin;
 use super::kills::kills_of;
 use super::lds::lds_reach;
@@ -252,6 +253,9 @@ pub(super) struct Attempt<'a> {
     /// The records read and the fed heap's handle, made once, and the
     /// entries read through records.
     pub(super) records: Records,
+    /// The kind words of textures' records and the handles made of them
+    /// once, and the entries whose textures are read through records.
+    pub(super) images: Images,
     /// The numbers of lane masks read as numbers, and the bits of SCCs
     /// that say whether some lane of a mask is set, by value.
     pub(super) ballots: FastMap<Value, dxil::Value>,
@@ -564,6 +568,7 @@ impl<'a> Attempt<'a> {
             early: Early::default(),
             listed: ListedReads::default(),
             records: Records::default(),
+            images: Images::default(),
             ballots: FastMap::default(),
             some_lane_refusals: FastMap::default(),
             host_ballots: FastMap::default(),
@@ -644,6 +649,12 @@ impl<'a> Attempt<'a> {
             list_reads: self.listed.words.into_iter().collect(),
             record_reads: self
                 .records
+                .read
+                .difference(&self.records.viewed)
+                .copied()
+                .collect(),
+            image_reads: self
+                .images
                 .read
                 .difference(&self.records.viewed)
                 .copied()

@@ -90,6 +90,9 @@ mod heap_tests;
 #[cfg(test)]
 mod host_wave_tests;
 mod image;
+mod image_records;
+#[cfg(test)]
+mod image_records_tests;
 #[cfg(test)]
 mod image_tests;
 mod inputs;
@@ -301,6 +304,12 @@ pub struct LowerOutput {
     /// whose views it reads nowhere else: a list word of one is read only
     /// where its record does not read by address.
     pub record_reads: Vec<(u8, u32)>,
+    /// The entries of its tables, by root slot and number, sorted, whose
+    /// textures it reads through their records
+    /// ([`HostFacts::image_records`]) at a place it names outright and
+    /// whose views it reads nowhere else: a list word of one is read only
+    /// where its record names no view.
+    pub image_reads: Vec<(u8, u32)>,
     /// What it made of a mesh program's counts and outputs.
     pub mesh: MeshMade,
 }

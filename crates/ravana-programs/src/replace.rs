@@ -278,6 +278,7 @@ pub fn swapped(mut program: HostProgram, replacement: &Replacement) -> HostProgr
     program.listed.clear();
     program.list_reads = None;
     program.record_reads.clear();
+    program.image_reads.clear();
     program
 }
 

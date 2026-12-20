@@ -58,6 +58,39 @@ pub const BY_HANDLE: u32 = 0x5220_0000;
 /// address as it stands: kind 4.
 pub const NOT_EXACT: u32 = 0x5240_0000;
 
+/// The kind word of a texture read through the view of the image handle
+/// whose number is in its low 20 bits: kind 3, the view at the handles'
+/// first slot plus the number.
+pub const IMAGE_KIND: u32 = 0x5230_0000;
+
+/// The kind word of a slot whose view no record names: kind 0, its view
+/// read through its table's list or title slot as before.
+pub const NO_KIND: u32 = 0x5200_0000;
+
+/// The classes of channels each texture dimension has a null of past the
+/// image handles: float, unsigned and signed.
+const NULL_CLASSES: u32 = 3;
+
+/// The place among the nulls past the image handles of the null of a view
+/// for reading of a texture of the DXIL resource kind `kind`, its channels
+/// of class `class`, 0 float, 1 unsigned and 2 signed: by D3D12's number of
+/// such a view's dimension, from 1D, then by class, as the host lays the
+/// nulls out. A kind of no texture takes a 2D texture's.
+pub const fn texture_null(kind: u32, class: u32) -> u32 {
+    let dimension = match kind {
+        1 => 2,
+        6 => 3,
+        7 => 5,
+        3 => 6,
+        8 => 7,
+        4 => 8,
+        5 => 9,
+        9 => 10,
+        _ => 4,
+    };
+    (dimension - 2) * NULL_CLASSES + class % NULL_CLASSES
+}
+
 /// The copies run's value of the fed graphics heap's first 512 MiB, its
 /// view at the copies' base plus this.
 pub const FED_VALUE: u32 = 1;
@@ -504,6 +537,25 @@ mod tests {
         assert_eq!(super::NOT_EXACT >> 20 & 0xF, 4);
         assert_eq!(super::DESCRIPTOR_BYTE, super::KIND_BYTE + 4);
         assert_eq!(super::split_first(16_384), 14_336);
+        assert_eq!(super::IMAGE_KIND >> 20 & 0xF, 3);
+        assert_eq!(super::NO_KIND >> 20 & 0xF, 0);
+        assert_eq!(super::NO_KIND >> 24, super::BY_ADDRESS >> 24);
+    }
+
+    /// A texture's null lies where the host's handle region lays it, by
+    /// D3D12's dimension from 1D, three classes each: a 1D texture's at 0,
+    /// a 2D texture's at 6, a 2D array's at 9, a volume's at 18, a cube's
+    /// at 21 and a cube array's at 24, the unsigned and signed ones after
+    /// each float one; a kind of no texture takes a 2D texture's.
+    #[test]
+    fn places_texture_nulls_as_the_host_does() {
+        let places = [(1, 0), (6, 3), (2, 6), (7, 9), (3, 12), (8, 15), (4, 18)];
+        for (kind, place) in places.into_iter().chain([(5, 21), (9, 24)]) {
+            assert_eq!(super::texture_null(kind, 0), place, "kind {kind}");
+            assert_eq!(super::texture_null(kind, 1), place + 1, "kind {kind}");
+            assert_eq!(super::texture_null(kind, 2), place + 2, "kind {kind}");
+        }
+        assert_eq!(super::texture_null(11, 0), 6);
     }
 
     /// The user data covers the highest word, in rows of four; spilled

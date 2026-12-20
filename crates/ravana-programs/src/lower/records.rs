@@ -249,7 +249,7 @@ impl<'a> Attempt<'a> {
                 let words = attempt.moved_at(placed.handle, at, moved);
                 Ok(attempt.bounded(&words, &inside))
             },
-            |attempt| attempt.in_entry_arm(|arm| arm.entry_load(op, memory, source, moved)),
+            |attempt| attempt.in_arm(|arm| arm.entry_load(op, memory, source, moved)),
         )?;
         self.keep(record, placed, (load, first));
         for (word, register) in words.into_iter().zip(u16::from(register)..) {
@@ -289,7 +289,7 @@ impl<'a> Attempt<'a> {
                 Ok(attempt.bounded(&words, &inside))
             },
             |attempt| {
-                attempt.in_entry_arm(|arm| {
+                attempt.in_arm(|arm| {
                     let resource = arm.resource(source, Need::Raw { unordered: false })?;
                     let byte = arm.scalar_offsets(op, memory, resource.offset)?;
                     Ok(arm.raw_words(resource.handle, byte, count))
@@ -301,16 +301,10 @@ impl<'a> Attempt<'a> {
     }
 
     /// What `emit` gives, lowered as the arm of a record that does not read
-    /// by address, so the views it reads leave their entries among those
-    /// read through records.
-    ///
-    /// # Errors
-    ///
-    /// As `emit`.
-    fn in_entry_arm(
-        &mut self,
-        emit: impl FnOnce(&mut Self) -> Result<Vec<dxil::Value>, &'static str>,
-    ) -> Result<Vec<dxil::Value>, &'static str> {
+    /// by address, or as the way a texture's record takes where it names no
+    /// view, so the views it reads leave their entries among those read
+    /// through records.
+    pub(super) fn in_arm<T>(&mut self, emit: impl FnOnce(&mut Self) -> T) -> T {
         self.records.arms += 1;
         let made = emit(self);
         self.records.arms -= 1;
@@ -544,26 +538,8 @@ impl<'a> Attempt<'a> {
         byte: u32,
         computed: Option<Value>,
     ) -> Result<Record, &'static str> {
-        let slot = self
-            .native
-            .layout
-            .get(place)
-            .map(|parameter| u32::from(parameter.slot))
-            .ok_or(OUTSIDE_HEAPS)?;
-        let start = self.host_word(HostWord::TableRecords, slot, 0);
-        let skip = self.int(byte);
-        let mut at = self.binary(Binary::Add, start, skip);
-        if let Some(computed) = computed {
-            let computed = self.number(computed)?;
-            at = self.binary(Binary::Add, at, computed);
-        }
-        let shift = self.int(VIEW_SHIFT);
-        let index = self.binary(Binary::LShr, at, shift);
-        let slots = self.host_word(HostWord::ImageSlots, 0, 0);
-        let held = self.compare(Predicate::ULt, index, slots);
-        let slot_start = self.masked(at, !IN_SLOT);
+        let [slot_start, held] = self.record_slot(place, byte, computed)?;
         let zero = self.int(0);
-        let slot_start = self.select(held, slot_start, zero);
         let image = self.out.root_srv(IMAGE_SLOT);
         let undefined = self.out.module.undef(self.out.types.int);
         let [kind_at, words_at] = [KIND_BYTE, DESCRIPTOR_BYTE].map(|skip| {
@@ -596,6 +572,45 @@ impl<'a> Attempt<'a> {
             fed,
             bounds,
         })
+    }
+
+    /// Where the record at byte `byte`, plus the value `computed` where
+    /// there is one, of the table of the root parameter at `place` lies in
+    /// the image, in the current block: the byte its slot starts at, the
+    /// table's place in the image its [`HostWord::TableRecords`] word, slot
+    /// 0's for a slot at or past the image's [`HostWord::ImageSlots`]; and
+    /// whether the image holds it.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a place past the layout, and returns why the computed part
+    /// is missing.
+    pub(super) fn record_slot(
+        &mut self,
+        place: usize,
+        byte: u32,
+        computed: Option<Value>,
+    ) -> Result<[dxil::Value; 2], &'static str> {
+        let slot = self
+            .native
+            .layout
+            .get(place)
+            .map(|parameter| u32::from(parameter.slot))
+            .ok_or(OUTSIDE_HEAPS)?;
+        let start = self.host_word(HostWord::TableRecords, slot, 0);
+        let skip = self.int(byte);
+        let mut at = self.binary(Binary::Add, start, skip);
+        if let Some(computed) = computed {
+            let computed = self.number(computed)?;
+            at = self.binary(Binary::Add, at, computed);
+        }
+        let shift = self.int(VIEW_SHIFT);
+        let index = self.binary(Binary::LShr, at, shift);
+        let slots = self.host_word(HostWord::ImageSlots, 0, 0);
+        let held = self.compare(Predicate::ULt, index, slots);
+        let slot_start = self.masked(at, !IN_SLOT);
+        let zero = self.int(0);
+        Ok([self.select(held, slot_start, zero), held])
     }
 
     /// What the out-of-range select of the descriptor whose dword 3 is

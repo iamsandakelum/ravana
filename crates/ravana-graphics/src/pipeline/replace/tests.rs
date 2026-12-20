@@ -94,6 +94,7 @@ fn translation() -> HostProgram {
         listed: Vec::new(),
         list_reads: Some(Vec::new()),
         record_reads: Vec::new(),
+        image_reads: Vec::new(),
         effects: None,
     }
 }

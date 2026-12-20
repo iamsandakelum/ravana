@@ -70,7 +70,7 @@ use crate::trace::View;
 const MAGIC: [u8; 4] = *b"RVPG";
 
 /// The layout version of the files.
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 
 /// The folder of the kept translations, under the cache.
 pub const FOLDER: &str = "shaders";
@@ -641,6 +641,7 @@ pub fn encode(result: &Result<HostProgram, String>) -> Vec<u8> {
                 }
             }
             out.entries(&program.record_reads);
+            out.entries(&program.image_reads);
             match program.effects {
                 None => out.0.push(0),
                 Some(EffectsLeftOut::Changed(effects)) => out.0.extend([1, effects.bits()]),
@@ -763,9 +764,29 @@ fn traced_structures(
 }
 
 /// The table entries a program reads as root constant views, the list
-/// words its code reads where they are known, and the entries it reads
-/// through records, as a kept file holds them.
-type ListedEntries = (Vec<(u8, u32)>, Option<Vec<(u8, u32)>>, Vec<(u8, u32)>);
+/// words its code reads where they are known, and the entries whose
+/// buffers and those whose textures it reads through records, as a kept
+/// file holds them.
+type ListedEntries = (
+    Vec<(u8, u32)>,
+    Option<Vec<(u8, u32)>>,
+    Vec<(u8, u32)>,
+    Vec<(u8, u32)>,
+);
+
+/// The static samplers of the immediate samplers' `words`, by slot, each
+/// comparing where its bit of `comparisons` is set.
+fn static_samplers(words: &[[u32; 4]], comparisons: u64) -> Vec<StaticSampler> {
+    (0_u32..)
+        .zip(words)
+        .map(|(slot, &words)| {
+            let compares = comparisons
+                .checked_shr(slot)
+                .is_some_and(|bits| bits & 1 == 1);
+            StaticSampler::decode(words, compares)
+        })
+        .collect()
+}
 
 /// The [`ListedEntries`] `reader` holds next.
 fn listed_entries(reader: &mut Reader<'_>) -> Option<ListedEntries> {
@@ -775,7 +796,8 @@ fn listed_entries(reader: &mut Reader<'_>) -> Option<ListedEntries> {
         1 => Some(reader.entries()?),
         _ => return None,
     };
-    Some((listed, list_reads, reader.entries()?))
+    let record_reads = reader.entries()?;
+    Some((listed, list_reads, record_reads, reader.entries()?))
 }
 
 /// The translation `reader` holds next.
@@ -839,20 +861,12 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
         .collect::<Option<Vec<_>>>()?;
     let (structures, traced, lift) = traced_structures(reader)?;
     let copies = reader.words()?;
-    let (listed, list_reads, record_reads) = listed_entries(reader)?;
+    let (listed, list_reads, record_reads, image_reads) = listed_entries(reader)?;
     let effects = match reader.byte()? {
         0 => None,
         kind => Some(effects_note(kind, reader.byte()?)?),
     };
-    let static_samplers = (0_u32..)
-        .zip(&sampler_words)
-        .map(|(slot, &words)| {
-            let compares = comparisons
-                .checked_shr(slot)
-                .is_some_and(|bits| bits & 1 == 1);
-            StaticSampler::decode(words, compares)
-        })
-        .collect();
+    let static_samplers = static_samplers(&sampler_words, comparisons);
     Some(HostProgram {
         kind,
         finished: Finished {
@@ -878,6 +892,7 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
         listed,
         list_reads,
         record_reads,
+        image_reads,
         effects,
     })
 }
@@ -974,6 +989,7 @@ mod tests {
             listed: vec![(1, 4)],
             list_reads: Some(vec![(0, 3), (1, 4), (1, 9)]),
             record_reads: vec![(1, 2), (1, 4)],
+            image_reads: vec![(1, 3)],
             effects: Some(EffectsLeftOut::Changed(
                 ScreenEffects::DEPTH_OF_FIELD.union(ScreenEffects::HEAT_HAZE),
             )),
@@ -994,11 +1010,12 @@ mod tests {
         let unknown = HostProgram {
             list_reads: None,
             record_reads: Vec::new(),
+            image_reads: Vec::new(),
             effects: None,
             ..program()
         };
         let mut bytes = encode(&Ok(unknown));
-        let note = bytes.len() - 6;
+        let note = bytes.len() - 10;
         assert_eq!(bytes[note], 0);
         bytes[note] = 2;
         assert_eq!(decode(&bytes), None);
@@ -1017,6 +1034,31 @@ mod tests {
         }
         let none = HostProgram {
             record_reads: Vec::new(),
+            image_reads: Vec::new(),
+            effects: None,
+            ..program()
+        };
+        let mut bytes = encode(&Ok(none));
+        let count = bytes.len() - 9;
+        assert_eq!(bytes[count..count + 4], [0; 4]);
+        bytes[count] = 1;
+        assert_eq!(decode(&bytes), None);
+    }
+
+    /// The entries whose textures a program reads through records read back
+    /// as they were kept, some or none, after those of its buffers; a count
+    /// past the bytes left does not read.
+    #[test]
+    fn keeps_the_textures_read_through_records() {
+        for image_reads in [vec![(2, 3), (4, 0), (4, 9)], Vec::new()] {
+            let made = Ok(HostProgram {
+                image_reads,
+                ..program()
+            });
+            assert_eq!(decode(&encode(&made)), Some(made));
+        }
+        let none = HostProgram {
+            image_reads: Vec::new(),
             effects: None,
             ..program()
         };

@@ -94,6 +94,12 @@ pub struct HostProgram {
     /// nowhere else: each entry's list word is read only where its record
     /// does not read by address, so a record that does needs none.
     pub record_reads: Vec<(u8, u32)>,
+    /// The entries of its tables, by root slot and number, sorted, whose
+    /// textures its code reads through their records in the image at
+    /// [`crate::emit::binding::IMAGE_SLOT`] and whose views it reads
+    /// nowhere else: each entry's list word is read only where its record
+    /// names no view, so a record naming an image handle needs none.
+    pub image_reads: Vec<(u8, u32)>,
     /// What leaving screen effects out did to it, where it draws one of
     /// those left out.
     pub effects: Option<EffectsLeftOut>,
@@ -490,6 +496,7 @@ fn host_program(
         listed: lowered.listed,
         list_reads: Some(lowered.list_reads),
         record_reads: lowered.record_reads,
+        image_reads: lowered.image_reads,
         effects: None,
     }
 }

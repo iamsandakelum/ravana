@@ -1209,6 +1209,24 @@ pub(super) fn lanes_ran_listed(
     lanes_ran_all(gpu, output, user_data, (lanes, blocks), bound)
 }
 
+/// As [`lanes_ran_in_heap`], with the tables' lists of `lists` where given
+/// and the image of the title's view heap `image`.
+pub(super) fn lanes_ran_imaged(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    (lanes, blocks): (&[[u32; 4]], usize),
+    (views, lists, image): (&[HeapView<'_>], Option<&[u32]>, &[u32]),
+) -> Vec<Vec<u32>> {
+    let bound = Bound {
+        views,
+        lists,
+        image: Some(image),
+        ..Bound::default()
+    };
+    lanes_ran_all(gpu, output, user_data, (lanes, blocks), bound)
+}
+
 /// As [`lanes_ran_in_heap`], with the root views `extras` and no heap.
 pub(super) fn lanes_ran_rooted(
     gpu: &mut Gpu,

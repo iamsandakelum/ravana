@@ -442,8 +442,8 @@ impl Host {
     /// programs report their events, `RAVANA_SHADER_EVENTS=1`, and whether
     /// they hold raw accesses' bytes below 2 GiB, under the compatibility
     /// layer on an NVIDIA card unless `RAVANA_LAYER_BOUNDED_OFFSETS` is 0.
-    /// Buffers are not read through their records, as no draw binds the
-    /// heap image yet.
+    /// Neither buffers nor textures are read through their records, as no
+    /// draw binds the heap image yet.
     pub fn facts(&self) -> HostFacts {
         HostFacts {
             null_slot: self.views.null_slot(),
@@ -465,6 +465,9 @@ impl Host {
             buffer_records: false,
             split_first: 0,
             fed_path: false,
+            image_records: false,
+            handle_base: 0,
+            handles: 0,
         }
     }
 

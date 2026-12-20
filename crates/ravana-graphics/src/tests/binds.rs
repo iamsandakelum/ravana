@@ -477,6 +477,7 @@ fn bench_program(user_words: Vec<UserWord>, rooted: bool) -> HostProgram {
         listed: if rooted { ROOTED.to_vec() } else { Vec::new() },
         list_reads: None,
         record_reads: Vec::new(),
+        image_reads: Vec::new(),
         effects: None,
     }
 }
