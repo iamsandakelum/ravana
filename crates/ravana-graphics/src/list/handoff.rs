@@ -382,6 +382,14 @@ pub(crate) fn once_each<'a, T: 'a>(
 /// Whether the line was given to the meter.
 static AHEAD_SPEAKING: AtomicBool = AtomicBool::new(false);
 
+/// Waits for `round`, then has what rounds marked in the view heaps'
+/// images since `noted` sent on `host` before the lists of the submission
+/// prepared here, its time counted with the round's wait.
+fn round_then_images(host: &Host, round: Ticket, noted: u64) {
+    round.wait();
+    crate::descriptor::heap_image::after_round(host, noted, None, true);
+}
+
 /// Runs `work`, its time counted as `piece` of what goes ahead of a
 /// submission's lists; what it gives.
 fn timed_ahead<T>(piece: Ahead, work: impl FnOnce() -> T) -> T {
@@ -970,7 +978,10 @@ impl Run {
     /// what its lists bring up, the fills the card copies in front of their
     /// lists are planned and recorded,
     /// [`super::fills_after::behind::take`], and the steps on the card
-    /// leave those fills.
+    /// leave those fills. The rounds that marked the view heaps' images are
+    /// noted as it takes its copies' pass, and what rounds marked since goes
+    /// before its lists once its round is done
+    /// (`crate::descriptor::heap_image::after_round`).
     fn run_in_turn(mut self, host: &Host, early: Option<Ticket>, parts: &[usize]) {
         let started = Instant::now();
         let mut behind = costs::timed(Part::Clearing, || self.fills_in_front(host));
@@ -1008,7 +1019,7 @@ impl Run {
         let round = self.round_for(host, early);
         let (plan, spans) =
             costs::timed_outer(Part::Plans, || self.plans(host, steps.as_mut(), handed));
-        let (registry, drained) = costs::timed_outer(Part::Ahead, || self.ahead(host));
+        let ((registry, drained), noted) = costs::timed_outer(Part::Ahead, || self.ahead(host));
         let ahead_on_main = super::beside::routing().1 == HostQueue::Second
             && host.has_second()
             && self.structure_work().0 == 0;
@@ -1051,7 +1062,7 @@ impl Run {
             });
             return;
         }
-        costs::timed(Part::RoundWait, || round.wait());
+        costs::timed(Part::RoundWait, || round_then_images(host, round, noted));
         costs::timed(Part::Remakes, || {
             remake_slots_sending(host, &landing.firsts);
         });
@@ -1091,11 +1102,16 @@ impl Run {
     /// repeats counted either way, and the registry's and the streamed
     /// levels' sends, as [`send_ahead`] gives them. With
     /// `RAVANA_RACED_CONSTANTS=1`, the bytes of the constants each list
-    /// reads through the fed heap are taken once the copies are sent.
+    /// reads through the fed heap are taken once the copies are sent. Also
+    /// the rounds that had marked the view heaps' images as its copies'
+    /// pass was taken, noted for a submission sent apart too.
     fn ahead(
         &mut self,
         host: &Host,
-    ) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
+    ) -> (
+        (Option<HostList>, Option<crate::resource::tokens::Drained>),
+        u64,
+    ) {
         timed_ahead(Ahead::Closes, crate::memory::uploaded::closes_ahead);
         timed_ahead(Ahead::Structures, || self.send_structures());
         timed_ahead(Ahead::Clamps, || {
@@ -1115,13 +1131,15 @@ impl Run {
                 crate::memory::uploaded::submitting(side.host.open_uses());
             }
         });
+        let noted = crate::descriptor::heap_image::rounds();
+        super::send::collect_rounds(noted);
         let sent = send_ahead(host);
         if crate::list::raced::on() {
             for side in &mut self.sides {
                 side.host.raced.take();
             }
         }
-        sent
+        (sent, noted)
     }
 
     /// What its lists' shaders, and the title copies `steps` did on the

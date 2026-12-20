@@ -16,7 +16,10 @@
 //! there go up as an announcement does. Without the hooks, all in, the
 //! heap is not fed, nor with `RAVANA_HEAP_FEED=0`; it is fed by default,
 //! on in every combined run since combined-27 and cleared of combined-22's
-//! card removal.
+//! card removal. The view heaps' images go up with its sends: each send
+//! takes what they were marked for before it takes the copies cut, the
+//! slots of one in the heap announced, those of one outside it copied in
+//! the same send (`crate::descriptor::heap_image`).
 //!
 //! The feed's lock holds what the feed holds; upload memory is made with
 //! no lock held, as every submission takes the lock, and a range waiting
@@ -264,10 +267,13 @@ pub enum Event {
     InstanceLists,
     /// A write of Ravana's own into title memory.
     Layer,
+    /// Slots of a view heap's image here, which a send took from their
+    /// marks (`crate::descriptor::heap_image`).
+    Images,
 }
 
 /// How many kinds of [`Event`] there are.
-const EVENTS: usize = 9;
+const EVENTS: usize = 10;
 
 /// Whether the title-side hooks are all in.
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -1154,6 +1160,16 @@ pub fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
+/// Slots of a view heap's image were marked after their bytes: the next
+/// send takes them with the copies queued, as a send looks at the images
+/// once it cleared the mark that tells copies wait
+/// (`crate::descriptor::heap_image`).
+pub(crate) fn wake() {
+    if !QUEUED.load(Ordering::SeqCst) {
+        QUEUED.store(true, Ordering::SeqCst);
+    }
+}
+
 /// The turn of sends: one at a time, from taking the copies to their
 /// send's fence, so copies cut earlier never go up after later ones and a
 /// submission's send waits for one the sender has begun; with the grains
@@ -1300,15 +1316,19 @@ pub fn cut_until() -> u64 {
 /// next: at once where sends took them all, else, in the turn of sends
 /// once a sender pass that has it is done, by a send of every copy cut so
 /// far, as [`send`], its wait for bytes counted as another thread's than
-/// the submitting thread's. Returns whether it sent anything.
+/// the submitting thread's. Where view heaps have images, whose marks
+/// carry no number, it looks in the turn of sends, which no send holds
+/// while it takes marks, and sends where any wait; nothing where no copy is
+/// needed, `needed` 0. Returns whether it sent anything.
 pub fn send_through(host: &Host, needed: u64) -> bool {
-    if SENT_THROUGH.load(Ordering::Acquire) >= needed {
+    let images = crate::descriptor::heap_image::any();
+    if needed == 0 || (!images && SENT_THROUGH.load(Ordering::Acquire) >= needed) {
         return false;
     }
     WANTING.fetch_add(1, Ordering::AcqRel);
     let mut turn = turn();
     WANTING.fetch_sub(1, Ordering::AcqRel);
-    if SENT_THROUGH.load(Ordering::Acquire) >= needed {
+    if SENT_THROUGH.load(Ordering::Acquire) >= needed && !crate::descriptor::heap_image::pending() {
         return false;
     }
     let sent = if lane() == Lane::Fed {
@@ -1433,7 +1453,7 @@ pub fn promised_for(host: &Host) -> u64 {
     }
     if let Some(mut turn) = try_turn() {
         let owed = copy_queue::owed_fed() != 0;
-        if !owed && !QUEUED.load(Ordering::Acquire) {
+        if !owed && !QUEUED.load(Ordering::Acquire) && !crate::descriptor::heap_image::pending() {
             return copy_queue::sent_on(Lane::Fed);
         }
         if owed || feed().backlog.1 > HELP_BYTES {
@@ -1497,23 +1517,37 @@ pub fn settle_made() {
 /// before those taken, or before the first held again, is then sent,
 /// [`SENT_THROUGH`]. The wait for bytes is counted in `waits`, [`WAITED`]
 /// for the submitting thread's sends while it prepares a submission, else
-/// [`OTHERS_WAITED`]. Returns whether anything was sent.
+/// [`OTHERS_WAITED`]. First it takes what the view heaps' images were
+/// marked for: the runs in the heap announced, cut before the mark that
+/// copies wait is cleared and so before the send's cut, and the copies
+/// into images of their own, read now, put in the same send
+/// (`crate::descriptor::heap_image::flush`). Returns whether anything was
+/// sent.
 fn send_cut(
     turn: &mut MutexGuard<'static, merge::Grains>,
     (holding, capped): (bool, bool),
     waits: &AtomicU64,
     send: impl FnOnce(&[Up<'_>], Vec<factory::Buffer>) -> Option<u64>,
 ) -> bool {
-    if !QUEUED.swap(false, Ordering::AcqRel) {
+    let images = crate::descriptor::heap_image::flush();
+    for &(at, length) in images.fed() {
+        written(at, length, Event::Images);
+    }
+    if !QUEUED.swap(false, Ordering::SeqCst) && images.is_empty() {
         return false;
     }
     let (entries, until) = take_until_now(capped, waits);
-    let Some(copy) = FED.get() else {
+    let fed = FED.get();
+    if fed.is_none() && images.is_empty() {
         SENT_THROUGH.fetch_max(until, Ordering::AcqRel);
         return false;
-    };
+    }
     let taken = entries.len();
-    let (outs, kept) = lay_out(entries, holding, turn);
+    let (outs, kept) = if fed.is_some() {
+        lay_out(entries, holding, turn)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let through = kept
         .iter()
         .map(|held| held.small.number)
@@ -1527,31 +1561,57 @@ fn send_cut(
         feed().held.extend(kept);
         QUEUED.store(true, Ordering::Release);
     }
-    let to = &copy.shader_buffer().resource;
-    let base = copy.shader_buffer().at;
-    let ups: Vec<Up<'_>> = outs
-        .iter()
-        .map(|(at, length, piece)| Up {
+    let image_piece = image_piece(&images);
+    let mut ups: Vec<Up<'_>> = Vec::with_capacity(outs.len());
+    if let Some(copy) = fed {
+        let to = &copy.shader_buffer().resource;
+        let base = copy.shader_buffer().at;
+        ups.extend(outs.iter().map(|(at, length, piece)| Up {
             to,
             at: base + *at,
             from: &piece.buffer.resource,
             offset: piece.offset,
             length: *length,
-        })
-        .collect();
-    let own: Vec<factory::Buffer> = outs
+        }));
+    }
+    if let Some(piece) = &image_piece {
+        ups.extend(images.ups(piece));
+    }
+    let mut own: Vec<factory::Buffer> = outs
         .iter()
         .filter(|(_, _, piece)| piece.arena.is_none())
         .map(|(_, _, piece)| piece.buffer.clone())
         .collect();
+    if let Some(piece) = image_piece.as_ref().filter(|piece| piece.arena.is_none()) {
+        own.push(piece.buffer.clone());
+    }
     let value = send(&ups, own).unwrap_or(u64::MAX);
     let mut held = feed();
     for (_, _, piece) in &outs {
         held.arenas.taken(piece.arena, value);
     }
+    if let Some(piece) = &image_piece {
+        held.arenas.taken(piece.arena, value);
+    }
     drop(held);
     SENT_THROUGH.fetch_max(through, Ordering::AcqRel);
-    !outs.is_empty()
+    !outs.is_empty() || image_piece.is_some()
+}
+
+/// Upload memory from the feed's arenas with the bytes of `images` laid
+/// in, the copies a send makes into view heaps' images of their own; none
+/// where there are none, or where none could be made, their slots then
+/// marked for the next send.
+fn image_piece(images: &crate::descriptor::heap_image::Flushed) -> Option<Piece> {
+    if images.is_empty() {
+        return None;
+    }
+    let Some(piece) = span_pieces(&[images.length()]).pop() else {
+        images.unsent();
+        return None;
+    };
+    images.lay(&piece);
+    Some(piece)
 }
 
 /// A copy taken by a send, as seen by the planner.
@@ -1854,6 +1914,7 @@ fn speak(frames: u64, _long: bool) {
         record_pool = event(Event::RecordPool),
         instance_lists = event(Event::InstanceLists),
         ours = event(Event::Layer),
+        images = event(Event::Images),
         refused = counts[REFUSED],
         refused_kib = counts[REFUSED + 1] >> 10,
         dropped = counts[DROPPED],

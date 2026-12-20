@@ -4,7 +4,9 @@
 //! shader-visible heap holding the handle follows; a placed shader view of
 //! a buffer has its staged view made there at once with
 //! `RAVANA_VIEWS_AHEAD` (`super::staged::ahead`). Each record written is
-//! told to the records' census while it is taken (`super::census`). A
+//! told to the records' census while it is taken (`super::census`). A view
+//! slot whose bytes the write changed is marked in its heap's image
+//! (`super::heap_image`), its bytes read before the write to tell. A
 //! render-target or depth view becomes a target record of 40 bytes: tag,
 //! whether the title described it, the resource and the six description
 //! words; targets have no card side of their own. Handle 0 writes nothing.
@@ -12,6 +14,7 @@
 use std::ffi::c_void;
 
 use super::heap;
+use super::heap_image;
 use super::record::{self, DEPTH_TAG, TARGET_TAG, VIEW_TAG};
 use super::shader_words;
 use super::table;
@@ -32,9 +35,23 @@ pub struct TargetRecord {
     pub words: [u32; 6],
 }
 
+/// The bytes of the view slot at `handle` before a write, where the heaps
+/// have images and `view` is no sampler, whose slot is 16 bytes.
+///
+/// # Safety
+///
+/// `handle` is a descriptor slot of `view`'s kind.
+unsafe fn before(handle: usize, view: &TitleView) -> Option<[u8; 32]> {
+    if !heap_image::on() || matches!(view, TitleView::PcSampler(_) | TitleView::ConsoleSampler(_)) {
+        return None;
+    }
+    Some(unsafe { heap_image::slot_bytes(handle) })
+}
+
 /// Writes the record naming `view` at `handle`, a view's with the slot's
 /// shader words, told to the records' census while it is taken, and makes
-/// the card side follow; nothing for handle 0.
+/// the card side follow, the image marked where the slot's bytes changed;
+/// nothing for handle 0.
 ///
 /// # Safety
 ///
@@ -43,6 +60,7 @@ unsafe fn put(handle: usize, view: TitleView) {
     if handle == 0 {
         return;
     }
+    let before = unsafe { before(handle, &view) };
     let shader = shader_words::of(&view);
     let words = table::encode(view);
     unsafe { shader_words::put(handle, words, shader) };
@@ -50,13 +68,16 @@ unsafe fn put(handle: usize, view: TitleView) {
         super::census::written(words);
     }
     heap::follow(handle);
+    if let Some(before) = before {
+        unsafe { heap_image::device_wrote(handle, before) };
+    }
 }
 
 /// [`put`] for a view `RAVANA_VIEWS_AHEAD` makes at the write: the record
 /// and its shader words written, the record told to the census as [`put`]
 /// tells it, then the card side follows and the view's staged view is made
-/// in one look at the heaps ([`super::staged::ahead::written`]); nothing
-/// for handle 0.
+/// in one look at the heaps ([`super::staged::ahead::written`]), the image
+/// marked as [`put`] marks it; nothing for handle 0.
 ///
 /// # Safety
 ///
@@ -65,6 +86,7 @@ unsafe fn put_ahead(handle: usize, view: TitleView) {
     if handle == 0 {
         return;
     }
+    let before = unsafe { before(handle, &view) };
     let shader = shader_words::of(&view);
     let words = table::encode(view);
     unsafe { shader_words::put(handle, words, shader) };
@@ -72,6 +94,9 @@ unsafe fn put_ahead(handle: usize, view: TitleView) {
         super::census::written(words);
     }
     super::staged::ahead::written(handle);
+    if let Some(before) = before {
+        unsafe { heap_image::device_wrote(handle, before) };
+    }
 }
 
 /// The `N` words at `words`, when it is not null.
