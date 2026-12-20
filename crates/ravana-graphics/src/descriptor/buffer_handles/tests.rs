@@ -29,12 +29,13 @@ const IDENTITY_MAPPING: u32 = 0x1688;
 /// The fed heap of the tests' memory.
 const FED: (u64, u64) = (0xE000_0000, 0xF000_0000);
 
-/// The tests' memory: the fed heap and one buffer object.
+/// The tests' memory: the fed heap, which alone reads exactly by address,
+/// and one buffer object.
 #[derive(Debug)]
 struct Fake;
 
 impl Memory for Fake {
-    fn fed(&self, at: u64, bytes: u64) -> bool {
+    fn exact(&self, at: u64, bytes: u64) -> bool {
         at >= FED.0 && at.saturating_add(bytes.max(1)) <= FED.1
     }
 
