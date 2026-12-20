@@ -18,13 +18,18 @@
 //! or brings it back. A list that reads it while a write lock on it is
 //! open is noted, and its bytes as they are then go up ahead of that
 //! list's submission, taken on the helpers and the submitting thread
-//! together, a megabyte a piece of work. Every upload's piece of upload
-//! memory is cut and its copy queued under the uploads' lock and its bytes
-//! taken with the lock let go, so the threads taking objects' bytes wait
-//! for none of one another's, and a send waits for the bytes of every
-//! upload cut before it. A read lock on it, shader writes declared on its
-//! copy, a title copy into it, or a write of Ravana's into its title memory
-//! take it out of the class for good: the slots made on its copy are made
+//! together, a megabyte a piece of work. Programs reading it through a
+//! record by address name it to no list: while the address map's places
+//! are kept current for them, an object is listed as a write lock on it
+//! opens, and each submission keeping them current sends up so the listed
+//! ones still open whose copies the map names (`super::address::keep`).
+//! Every upload's piece of upload memory is cut and its copy queued under
+//! the uploads' lock and its bytes taken with the lock let go, so the
+//! threads taking objects' bytes wait for none of one another's, and a
+//! send waits for the bytes of every upload cut before it. A read lock on
+//! it, shader writes declared on its copy, a title copy into it, or a
+//! write of Ravana's into its title memory take it out of the class for
+//! good: the slots made on its copy are made
 //! again at their next use, and from then on it is copied as any other
 //! buffer. A copy or upload memory that cannot be had takes it out too,
 //! so no copy is ever read before its bytes are there. Its release takes
@@ -312,6 +317,8 @@ pub struct Object {
     /// helper; held while that upload is taken, so a lock on it waits for
     /// it.
     closing: Mutex<bool>,
+    /// Whether it is among the objects listed open, [`OPEN_OBJECTS`].
+    listed: AtomicBool,
 }
 
 /// What an object's write locks did since its last upload: the title
@@ -428,6 +435,7 @@ impl Object {
             parts: Mutex::new(Parts::default()),
             stamp: AtomicU64::new(0),
             closing: Mutex::new(false),
+            listed: AtomicBool::new(false),
         })
     }
 }
@@ -452,6 +460,12 @@ static BORROWED_RELEASES: AtomicBool = AtomicBool::new(false);
 /// The copies of objects that left the class, whose slots are to be made
 /// again.
 static LEFT_COPIES: Mutex<Vec<Weak<Copy>>> = Mutex::new(Vec::new());
+
+/// The objects of the class a write lock opened on while they are listed
+/// (`super::address::lists_open_objects`), each once, until a submission
+/// that keeps the address map's places current finds every lock on one
+/// closed, the object out of the class or its memory released.
+static OPEN_OBJECTS: Mutex<Vec<Arc<Object>>> = Mutex::new(Vec::new());
 
 /// What [`COUNTS`] counts, in order.
 #[derive(Debug, Clone, Copy)]
@@ -724,6 +738,7 @@ fn register(start: usize, length: usize, heap: Heap, borrowed: bool) -> Arc<Obje
         parts: Mutex::new(Parts::default()),
         stamp: AtomicU64::new(0),
         closing: Mutex::new(false),
+        listed: AtomicBool::new(false),
     });
     let (stale, span) = {
         let mut map = objects_mut();
@@ -1022,9 +1037,9 @@ fn lock_object(lock: &Lock) -> Option<Arc<Object>> {
 /// The game opened `lock`: on an object of the class, the upload of a
 /// close still waiting for a helper taken first; a read lock takes it out
 /// of the class and any other is noted open on it, with
-/// `RAVANA_LOCKED_PARTS=1` the part of it the lock reaches noted written.
-/// Whether the lock was on an object of the class, so nothing else is made
-/// of it.
+/// `RAVANA_LOCKED_PARTS=1` the part of it the lock reaches noted written,
+/// and the object listed open while such objects are listed. Whether the
+/// lock was on an object of the class, so nothing else is made of it.
 pub fn locked(lock: &Lock) -> bool {
     let Some(object) = lock_object(lock).filter(|object| object.in_class()) else {
         return false;
@@ -1043,12 +1058,73 @@ pub fn locked(lock: &Lock) -> bool {
             parts.open.push(range);
             joined(&mut parts.written, range);
         }
-        object.open.fetch_add(1, Ordering::AcqRel);
+        object.open.fetch_add(1, Ordering::SeqCst);
+        if super::address::lists_open_objects() {
+            note_open(&object);
+        }
         object.events.fetch_add(1, Ordering::AcqRel);
         OPENED.fetch_add(1, Ordering::Release);
         tally(Counted::Opened, 1);
     }
     true
+}
+
+/// Lists `object`, a write lock on it open, among the objects listed
+/// open, once.
+fn note_open(object: &Arc<Object>) {
+    let mut open = OPEN_OBJECTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if !object.listed.swap(true, Ordering::AcqRel) {
+        open.push(Arc::clone(object));
+    }
+}
+
+/// Lists every object of the class with a write lock open now among the
+/// objects listed open, as the listing begins; a lock opening meanwhile
+/// is listed by its opening or found here, as its count is moved before
+/// the opening looks whether objects are listed.
+pub fn note_open_now() {
+    if !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let open: Vec<Arc<Object>> = objects()
+        .values()
+        .filter(|object| object.in_class() && object.open.load(Ordering::SeqCst) > 0)
+        .cloned()
+        .collect();
+    for object in &open {
+        note_open(object);
+    }
+}
+
+/// The objects of the class with a write lock open now whose copies
+/// `named` takes, by the copy's serial, for a submission that keeps the
+/// address map's places current to send up ahead of its lists; the
+/// objects listed open whose locks are all closed, that left the class or
+/// whose memory went are let go of first, to be listed again at their
+/// next lock.
+pub fn open_named(named: impl Fn(u64) -> bool) -> Vec<Arc<Object>> {
+    let mut open = OPEN_OBJECTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if open.is_empty() {
+        return Vec::new();
+    }
+    {
+        let registered = objects();
+        open.retain(|object| {
+            let still = object.in_class()
+                && object.lock_open()
+                && registered
+                    .get(&object.start)
+                    .is_some_and(|known| Arc::ptr_eq(known, object));
+            if !still {
+                object.listed.store(false, Ordering::Release);
+            }
+            still
+        });
+    }
+    open.iter()
+        .filter(|object| object.copy().is_some_and(|copy| named(copy.serial())))
+        .cloned()
+        .collect()
 }
 
 /// The game is about to close `lock`: on an object of the class, a write

@@ -52,6 +52,13 @@
 //!   addresses in root constants, which keep the 4 GiB floor; the fed heap
 //!   is placed whole once made; entries follow the memory table's moves.
 //! - **Faults** stay as a counted safety net.
+//! - **Places kept current**, `RAVANA_ADDRESS_KEPT`: a submission whose
+//!   lists bound the map for programs reading descriptor records by
+//!   address ([`bind_records`]) brings up every run of a window or other
+//!   copy the write log keeps that the map names, asked of the write log
+//!   with the rest of its question, and sends up the buffer objects under
+//!   an open write lock whose copies the map names, as no readying per
+//!   draw asks for either ([`keep`]).
 //!
 //! With `RAVANA_ADDRESS_MAP=0` the directory is kept as it was before the
 //! map: one lock for every by-address draw, 4,095 copies numbered once,
@@ -59,6 +66,7 @@
 //! one copy a page.
 
 mod directory;
+mod kept;
 mod legacy;
 mod live;
 mod map;
@@ -79,6 +87,9 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
 pub use directory::{SPLIT_BYTES, SUB_PAGE};
+pub use kept::keep;
+#[cfg(test)]
+pub(crate) use kept::{MODE_TESTED, Mode, counted_tested};
 pub use live::Live;
 
 use super::factory::Buffer;
@@ -289,6 +300,24 @@ pub fn bind(host: &Host, list: &mut HostList, heap: &Arc<PcHeap>) -> Option<Read
         group: [0; 3],
     };
     legacy::ready(host, list, heap, &inputs)
+}
+
+/// What a stage of `list` binds to read descriptor records by address in
+/// `heap`, as [`bind`] gives it, the list noted as reading records so its
+/// submission keeps the map's places current ([`keep`]). None where they
+/// cannot be had.
+pub fn bind_records(host: &Host, list: &mut HostList, heap: &Arc<PcHeap>) -> Option<Ready> {
+    let ready = bind(host, list, heap)?;
+    list.address.read_records();
+    Some(ready)
+}
+
+/// Whether buffer objects under an open write lock are listed as their
+/// locks open, for the submissions that keep the map's places current to
+/// send up: with the map on, once a list bound it for records, from the
+/// start with `RAVANA_ADDRESS_KEPT=1`, never with `0`.
+pub fn lists_open_objects() -> bool {
+    on() && kept::listing()
 }
 
 /// Whether title memory `[base, base + size)` reads exactly by address
