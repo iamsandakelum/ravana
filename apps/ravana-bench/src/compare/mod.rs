@@ -739,7 +739,9 @@ fn number(text: &str) -> Result<u32> {
 /// tables' constant buffers read through views, its events reported where
 /// `cut_offs`, its buffers read through their records with the fed heap
 /// first and split pages where `RAVANA_BUFFER_RECORDS` is `1`, as a game
-/// run's address map lays them out, and the switches `read` gives by name,
+/// run's address map lays them out, no texture or buffer read through a
+/// handle, as the made-up heap lays out no region of handles whatever a
+/// game run's switches ask, and the switches `read` gives by name,
 /// `RAVANA_HOST_FLOAT` among them setting an NVIDIA card's float forms as a
 /// game run's switch does.
 fn options(read: impl Fn(&str) -> Option<String> + Copy, cut_offs: bool) -> Options {
@@ -759,6 +761,10 @@ fn options(read: impl Fn(&str) -> Option<String> + Copy, cut_offs: bool) -> Opti
             buffer_records: records,
             split_first: if records { split_first(ADDRESS_RUN) } else { 0 },
             fed_path: records,
+            image_records: false,
+            buffer_handles: false,
+            handle_base: 0,
+            handles: 0,
             ..card.host
         },
         switches: lower_switches(read),
