@@ -629,7 +629,7 @@ upscaling = "dlss-balanced"
 | `[graphics] texture_detail` | `auto`, `all`, `on-demand`, `larp mode` | `auto` is the best way to get the console experience: full texture detail, kept on demand below 12 GB. `on-demand` keeps the console's full texture detail, lowered only while the GPU's memory is short. `all` keeps every level. `larp mode` reduces texture quality by your GPU's memory, as other builds do: two levels down at 6 GB or less, one at 8 or 10 GB, full at 12 GB or more. It also keeps 512 MB more VRAM free on GPUs with 8 GB or less, and lets go of Ravana's caches in VRAM before it fills. |
 | `[graphics] vram_limit` | `auto`, `6` to `24` | `auto` uses what Windows reports. Lower it, in GB, to leave VRAM for other programs. |
 | `[graphics] dark_areas` | `0` to `4` | `0.8`. Estimated light added to shaded areas without hardware ray tracing, less smooth than the console's traced light. `0` leaves black or blocky patches indoors. |
-| `[graphics] vignette`, `depth_of_field`, `heat_haze`, `dark_edges` | `true`, `false` | `true` keeps each of the game's screen effects. `false` leaves it out, for taste or some GPU time; the next start translates only the shaders that draw it again. |
+| `[graphics] vignette`, `depth_of_field`, `heat_haze`, `dark_edges` | `true`, `false` | `true` keeps each of the game's screen effects. `false` leaves it out, for taste; the depth of field and heat haze then skip their passes, which saves their GPU time. The next start translates only the shaders that draw it again. |
 | `[play] warm` | `true`, `false` | `true` builds missing pipelines before each start. |
 | `[overlay] size` | `small`, `medium`, `large` | `medium` |
 

@@ -30,6 +30,7 @@ mod copy_back;
 mod cpu;
 mod crash;
 mod driver_threads;
+mod effects;
 mod exit;
 mod first_person;
 mod frame_loop;
@@ -493,8 +494,9 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// unsubscribes, the size of its pool of draw records, its constant
 /// heap's overflow, the lock held across its vehicle updates, the
 /// scene kept behind glass seen from under water, the exposure kept
-/// easing as the phone comes up and the saved HDR calibration held for
-/// the renderer's listeners.
+/// easing as the phone comes up, the saved HDR calibration held for the
+/// renderer's listeners and the game's own skip of the depth of field and
+/// heat haze left out.
 ///
 /// # Errors
 ///
@@ -542,6 +544,7 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     glass::install(base, BUILD.get());
     phone::install(base, BUILD.get());
     calibration::install(base, BUILD.get());
+    effects::install(base, BUILD.get());
     join_wake::install(base, BUILD.get());
     title_jobs::install(base, BUILD.get());
     frame_watch::install(base, BUILD.get());
