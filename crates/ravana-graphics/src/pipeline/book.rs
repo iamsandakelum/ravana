@@ -8,9 +8,12 @@
 //! shaders first, so a pipeline never names a shader the file does not
 //! hold yet; the first note learns what the files hold and cuts a torn
 //! tail. A pipeline is read back by its number in the pipelines file, its
-//! shaders from the shaders file. A run started to record the book,
-//! `RAVANA_RECORD_BOOK=1`, ends itself once the game has made its render
-//! phases and the book has then taken nothing new for 30 s, or after 5
+//! shaders from the shaders file. The warm adds the quad-mask variants
+//! earlier play asked for, each an entry of its pipeline's stages and state
+//! under the variant's own key, which reads back as the variant. A run
+//! started to record the book, `RAVANA_RECORD_BOOK=1`, ends itself once
+//! the game has made its render phases and the book has then taken
+//! nothing new for 30 s, or after 5
 //! minutes, the book appended first: the title makes most of its pipelines
 //! as it starts and the rest as it makes its render phases, after the
 //! start press, which the run reaches by pressing past the game's first
@@ -664,7 +667,9 @@ pub fn container(file: &mut File, shaders: &ShaderIndex, hash: &[u8; 32]) -> Opt
 
 /// The record of the pipeline `entry` read back from the book in
 /// `folder`, its shaders interned from their containers there, given the
-/// `shaders` index; none when a shader or the state does not read.
+/// `shaders` index: the quad-mask variant of its stages and state where the
+/// entry holds the variant's key; none when a shader or the state does not
+/// read, or the key is neither the record's nor its variant's.
 pub fn record_of(folder: &Path, entry: &Entry, shaders: &ShaderIndex) -> Option<Record> {
     let mut file = File::open(folder.join(SHADERS)).ok()?;
     let mut stages = Vec::with_capacity(entry.stages.len());
@@ -677,7 +682,11 @@ pub fn record_of(folder: &Path, entry: &Entry, shaders: &ShaderIndex) -> Option<
         None => None,
     };
     let record = Record::new(stages, state);
-    (record.key() == entry.key).then_some(record)
+    if record.key() == entry.key {
+        return Some(record);
+    }
+    let variant = record.variant();
+    (variant.key() == entry.key).then_some(variant)
 }
 
 #[cfg(test)]

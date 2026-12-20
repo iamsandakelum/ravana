@@ -403,6 +403,7 @@ fn during_way(ready: &Ready, way: &Way, quiet: &Quiet) -> Result<Vec<(String, u6
         naming: names::wanted().then(|| names::Naming::read(&folder, &named)),
         keyed: ready.keyed.clone(),
         named,
+        variants: AtomicU64::new(0),
     };
     let mut shipping = Vec::new();
     let mut taken = HashSet::new();

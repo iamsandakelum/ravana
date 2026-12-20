@@ -1,6 +1,7 @@
 //! Spec 09 3.17's book in a folder of its own: a graphics pipeline and a
 //! compute one noted, their shared shader held once, read back by number
-//! into records of the same keys; a torn tail cut when the book opens; an
+//! into records of the same keys; a quad-mask variant's entry read back as
+//! the variant; a torn tail cut when the book opens; an
 //! entry that does not read whole refused; the book's files counted as a
 //! recording starts as the open book counts them; the containers a flush
 //! appends read back where they lie, their hashes checked.
@@ -67,6 +68,42 @@ fn keeps_and_reads_back() {
     assert_eq!(reopened.keys.len(), 2);
     let (entries, _) = read_book(&folder).unwrap();
     assert_eq!(entries.len(), 2);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// An entry of a pipeline's stages and state under its quad-mask variant's
+/// key, as the warm adds one, reads back as the variant; under a key that
+/// is neither the pipeline's nor its variant's it does not read.
+#[test]
+fn reads_back_quad_mask_variants() {
+    let folder = folder("variants");
+    let state = GraphicsState {
+        target_count: 1,
+        topology: 3,
+        sample_mask: 0b0101,
+        ..GraphicsState::default()
+    };
+    let graphics = Record::new(
+        vec![intern("vertex", &[0xB4; 40]), intern("pixel", &[0xB5; 44])],
+        Some(state.clone()),
+    );
+    let mut open = open_in(&folder).unwrap();
+    let masked = graphics.masked();
+    for key in [graphics.key(), masked.key(), [9; 16]] {
+        note_in(&mut open, key, graphics.stages(), graphics.state());
+    }
+    assert!(flush(&mut open));
+    let (entries, shaders) = read_book(&folder).unwrap();
+    assert_eq!(entries.len(), 3);
+    let plain = record_of(&folder, &entries[0], &shaders).unwrap();
+    assert!(!plain.quad_mask());
+    let variant = record_of(&folder, &entries[1], &shaders).unwrap();
+    assert!(variant.quad_mask());
+    assert_eq!(variant.key(), masked.key());
+    assert_eq!(variant.key_hex(), graphics.masked_key_hex());
+    assert_eq!(variant.state(), Some(&state));
+    assert_eq!(variant.stages().len(), 2);
+    assert!(record_of(&folder, &entries[2], &shaders).is_none());
     let _ = std::fs::remove_dir_all(&folder);
 }
 

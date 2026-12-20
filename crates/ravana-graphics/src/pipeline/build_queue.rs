@@ -51,7 +51,9 @@
 //! A thread of the game's may be held until nothing is queued, for a
 //! longest time, as the making of its render phases is with
 //! `RAVANA_PHASES_HOLD=1`, and the records created and those started at
-//! their creation are counted for it.
+//! their creation are counted for it; each build is noted with the
+//! library's word on it for the hold's line of what the driver built while
+//! the game loaded (`super::missed`).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -62,6 +64,7 @@ use ravana_core::switches::{Flag, Number, Rule};
 use ravana_sys::memory::{Tier, Tiered};
 
 use super::host_build::{self, HostPipeline};
+use super::library::Word;
 use super::record::{EARLY, MAKING, NOT_QUEUED, REQUESTED, Record};
 use crate::output::costs::{self, Cost};
 
@@ -633,32 +636,36 @@ fn make_taken(record: &Arc<Record>) {
         super::admission::end(ticket);
         let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         super::history::note_made(&record.key_hex(), ms);
-        tell_built(record, ms, made.is_err());
+        tell_built(record, ms, &made);
         made
     });
     made(record, result);
 }
 
-/// Says, with `RAVANA_LOG_PIPELINES=1`, that `record` was built in `ms`
-/// milliseconds, `refused` or not: its key, whether the pipeline library
-/// held it, whether a draw had asked for it by then, whether it is a
-/// quad-mask variant, and its programs. The library's word is taken either
-/// way, so this thread's next build starts without it.
-fn tell_built(record: &Record, ms: u64, refused: bool) {
+/// Notes that `record` was built in `ms` milliseconds, coming to `made`,
+/// with the pipeline library's word on it: for the hold's line of what the
+/// driver built while the game loaded ([`super::missed`]), and with
+/// `RAVANA_LOG_PIPELINES=1` said, its key, the library's part, whether a
+/// draw had asked for it by then, whether it is a quad-mask variant,
+/// whether it was refused, and its programs. The library's word is taken
+/// either way, so this thread's next build starts without it.
+fn tell_built(record: &Record, ms: u64, made: &super::record::Made) {
     let held = super::library::take_held();
+    super::missed::note(record, made, held);
     if !LOG_PIPELINES.on() {
         return;
     }
-    tracing::info!(target: "pipelines", key = %record.key_hex(), ms, library = library_word(held), asked = record.was_asked(), quad = record.quad_mask(), refused, programs = %host_build::shaders(record), "a pipeline is built");
+    tracing::info!(target: "pipelines", key = %record.key_hex(), ms, library = library_word(held), asked = record.was_asked(), quad = record.quad_mask(), refused = made.is_err(), programs = %host_build::shaders(record), "a pipeline is built");
 }
 
-/// The log's word for the pipeline library's part in a build, `held`
-/// telling whether it held the pipeline: `held`, `not held`, or `none`
-/// where the build did not ask it.
-const fn library_word(held: Option<bool>) -> &'static str {
-    match held {
-        Some(true) => "held",
-        Some(false) => "not held",
+/// The log's word for the pipeline library's part in a build, as its
+/// `word` says: `held`, `not held`, `around` where the build went around
+/// it, or `none` where the build did not ask it.
+const fn library_word(word: Option<Word>) -> &'static str {
+    match word {
+        Some(Word::Held) => "held",
+        Some(Word::NotHeld) => "not held",
+        Some(Word::Around) => "around",
         None => "none",
     }
 }
@@ -873,7 +880,7 @@ pub fn start(record: &Arc<Record>, priority: u8) {
             let result = host_build::make(record);
             let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             tracing::debug!(target: "pipelines", ms, "a pipeline made on the asking thread");
-            tell_built(record, ms, result.is_err());
+            tell_built(record, ms, &result);
             record.publish(result);
         }
         return;
@@ -1265,7 +1272,7 @@ fn late(record: &Arc<Record>, patience: Duration, rush: bool) -> Option<&super::
     tell_built(
         record,
         u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
-        result.is_err(),
+        &result,
     );
     record.publish(result);
     costs::add(Cost::PipelineHold, took, 0);
@@ -1366,8 +1373,11 @@ mod tests {
     /// The log names the pipeline library's part in a build in a word.
     #[test]
     fn names_the_library_part_in_a_word() {
-        assert_eq!(super::library_word(Some(true)), "held");
-        assert_eq!(super::library_word(Some(false)), "not held");
+        use crate::pipeline::library::Word;
+
+        assert_eq!(super::library_word(Some(Word::Held)), "held");
+        assert_eq!(super::library_word(Some(Word::NotHeld)), "not held");
+        assert_eq!(super::library_word(Some(Word::Around)), "around");
         assert_eq!(super::library_word(None), "none");
     }
 
