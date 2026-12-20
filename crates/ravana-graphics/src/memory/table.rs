@@ -608,6 +608,16 @@ pub fn existing(address: u64, length: u64) -> Option<Arc<Copy>> {
         .cloned()
 }
 
+/// The copy [`find`] would give for `[address, address + length)` when one
+/// was made, an allotment's first, as [`find`] looks there first; never
+/// makes one.
+pub fn answering(address: u64, length: u64) -> Option<Arc<Copy>> {
+    if let Some(allotted) = super::allotted::answer(address, length.max(1)) {
+        return Some(allotted);
+    }
+    existing(address, length)
+}
+
 /// The window holding `[address, end)` on the grid: its start and length.
 pub const fn window_of(address: u64, end: u64) -> (u64, u64) {
     let from = address / WINDOW * WINDOW;
