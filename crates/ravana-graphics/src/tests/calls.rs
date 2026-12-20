@@ -1814,13 +1814,10 @@ fn painter(host: &crate::host::Host, made: HostPipeline) -> HostPipeline {
         .stages
         .first()
         .is_some_and(|stage| !stage.roots.table_cbvs.is_empty());
-    let records = made.stages.first().is_some_and(|stage| {
-        stage
-            .roots
-            .srvs
-            .iter()
-            .any(|view| view.slot == ravana_programs::emit::binding::IMAGE_SLOT)
-    });
+    let records = made
+        .stages
+        .first()
+        .is_some_and(|stage| stage.roots.own.is_some());
     let source = match (records, rooted) {
         (true, _) => format!(
             "#define BENCH_ROOT \"{}\"\n{PAINT_BODY}",
