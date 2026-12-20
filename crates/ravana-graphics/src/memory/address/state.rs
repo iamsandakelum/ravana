@@ -621,29 +621,66 @@ impl Made {
             return;
         }
         self.swept = now;
-        let mut parts = self.map.parts();
-        let idle = now.saturating_sub(WINDOW_IDLE_S);
-        for &(value, used, window) in &parts {
-            if window && used < idle {
-                self.map.unplace(value, views);
-                count(Counted::Idle, 1);
-            }
-        }
         let run = usize::try_from(self.map.shared().run).unwrap_or(0);
-        if self.map.spare() < run / 32 {
-            parts.sort_unstable_by_key(|&(_, used, _)| used);
-            let recent = now.saturating_sub(2);
-            for &(value, used, _) in &parts {
-                if self.map.spare() >= run / 16 || used >= recent {
-                    break;
-                }
-                self.map.unplace(value, views);
-                count(Counted::Pressed, 1);
-            }
+        let (chosen, idle) = to_let_go(&self.map.parts(), now, self.map.spare(), run);
+        for &value in &chosen {
+            self.map.unplace(value, views);
         }
+        count(Counted::Idle, u64::try_from(idle).unwrap_or(0));
+        count(
+            Counted::Pressed,
+            u64::try_from(chosen.len() - idle).unwrap_or(0),
+        );
         let map = &self.map;
         self.faulted.retain(|&page| map.has(page));
         self.asked.clear();
+    }
+}
+
+/// The values of `parts`, each its value, the second it was last used in
+/// and whether its copy is a window, to let go at second `now` with
+/// `spare` values spare of a run of `run`: the windows unused for 30
+/// seconds, then, while fewer than a thirty-second are spare, those unused
+/// longest, none used in the last two seconds, until a sixteenth are, as
+/// each let go comes spare; with how many of them were idle windows.
+pub(super) fn to_let_go(
+    parts: &[(u32, u32, bool)],
+    now: u32,
+    spare: usize,
+    run: usize,
+) -> (Vec<u32>, usize) {
+    let before = now.saturating_sub(WINDOW_IDLE_S);
+    let idle = |&&(_, used, window): &&(u32, u32, bool)| window && used < before;
+    let mut chosen: Vec<u32> = parts
+        .iter()
+        .filter(idle)
+        .map(|&(value, ..)| value)
+        .collect();
+    let windows = chosen.len();
+    let mut spare = spare + windows;
+    if spare < run / 32 {
+        let mut rest: Vec<&(u32, u32, bool)> = parts.iter().filter(|part| !idle(part)).collect();
+        rest.sort_unstable_by_key(|&&(_, used, _)| used);
+        let recent = now.saturating_sub(2);
+        for &&(value, used, _) in &rest {
+            if spare >= run / 16 || used >= recent {
+                break;
+            }
+            chosen.push(value);
+            spare += 1;
+        }
+    }
+    (chosen, windows)
+}
+
+/// Writes page `page` into the fault buffer where a program finding it
+/// with no place would, for the tests.
+#[cfg(test)]
+pub(crate) fn fault(page: u32) {
+    if let Standing::Made(made) = &*locked() {
+        let slot = usize::try_from(page % 4095 + 1).unwrap_or(0);
+        let at = std::ptr::with_exposed_provenance_mut::<u32>(made.faults.cpu + slot * 4);
+        unsafe { at.write_volatile(page) };
     }
 }
 

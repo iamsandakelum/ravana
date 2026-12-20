@@ -14,6 +14,7 @@ use super::directory::{Directory, Run, SUB_PAGES, Spec, slot_words};
 use super::legacy::{Directory as Before, to_place};
 use super::live::{Live, Order, RING};
 use super::map::{Change, Map, Piece, Shared, Shown, Views, spec_of};
+use super::state::to_let_go;
 use super::{
     FED_VALUE, LAST_PAGE, LOWEST_PAGE, PAGE, PART, READ_ONLY, VIEW_ELEMENTS, both_halves, halves,
     page_holders, part_words, store_entry, title_memory,
@@ -774,4 +775,24 @@ fn runs_past_the_slot_are_never_exact() {
     let words = slot_words(&spec);
     assert_eq!(words[16 + 160 / 16] & 0xF, 2);
     assert_eq!(SUB_PAGES, 4096);
+}
+
+/// Once a second the sweep lets go of the windows unused for 30 seconds,
+/// and while fewer than a thirty-second of the run's values are spare, of
+/// those unused longest, none used in the last two seconds, until a
+/// sixteenth are, each let go coming spare.
+#[test]
+fn the_sweep_lets_go_of_idle_windows_and_old_values() {
+    let parts = [
+        (10, 5, true),
+        (11, 50, true),
+        (12, 1, false),
+        (13, 3, false),
+        (14, 40, false),
+    ];
+    assert_eq!(to_let_go(&parts, 60, 1000, 4096), (vec![10], 1));
+    assert_eq!(to_let_go(&parts, 20, 1000, 4096), (vec![], 0));
+    assert_eq!(to_let_go(&parts, 60, 1, 64), (vec![10], 1));
+    assert_eq!(to_let_go(&parts, 60, 0, 64), (vec![10, 12, 13, 14], 1));
+    assert_eq!(to_let_go(&parts, 41, 0, 64), (vec![10, 12, 13], 1));
 }

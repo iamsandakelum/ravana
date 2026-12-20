@@ -352,6 +352,13 @@ pub(crate) fn named(value: u32) -> Option<(Arc<super::copy::Copy>, u32)> {
     state::named(value)
 }
 
+/// Writes page `page` into the map's fault buffer as a program finding it
+/// with no place would, for the tests.
+#[cfg(test)]
+pub(crate) fn fault(page: u32) {
+    state::fault(page);
+}
+
 /// The address map's directory on the card, for the tests that copy it
 /// back.
 #[cfg(test)]

@@ -28,8 +28,8 @@ use crate::list::host::{HostList, Step};
 use crate::list::upload::{self, BLOCK};
 use crate::memory::address::{
     ENTRIES, OFF_TESTED, PAGE, PART, READ_ONLY, ReadyInputs, SPLIT_BYTES, Use, VIEW_ELEMENTS, bind,
-    constant_addresses, directory_buffer, entry_at, exact, exact_or_ask, named, numbered, pass,
-    ready, split_first,
+    constant_addresses, directory_buffer, entry_at, exact, exact_or_ask, fault, named, numbered,
+    pass, ready, split_first,
 };
 use crate::memory::factory::{self, Buffer, Kind};
 use crate::object::S_OK;
@@ -499,6 +499,46 @@ fn the_map_splits_pages_below_4_gib_on_the_card() {
     drop(below);
     pass(host);
     assert_eq!(entry_at(page), Some((0, 0)));
+    drop(card);
+    release(views);
+}
+
+/// On the card, through the address map: a page a program read with no
+/// place, found in the fault buffer at the next frame, is placed by the
+/// helper for the frames after, its whole object's copy at its offset.
+#[test]
+fn faults_place_pages_for_the_frames_after() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some((card, views)) = card_heap() else {
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(below) = Below::make(2, &[(0, 2 * PAGE, WHOLE_OBJECT)]) else {
+        drop(card);
+        release(views);
+        return;
+    };
+    let base = below.base;
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(bind(host, &mut list, &card).is_some());
+    let page = base / PAGE;
+    assert_eq!(entry_at(page + 1), Some((0, 0)));
+    fault(u32::try_from(page + 1).unwrap());
+    crate::queue::count_present();
+    pass(host);
+    let (value, offset) = entry_at(page + 1).unwrap();
+    assert_ne!(value & !READ_ONLY, 0);
+    assert_eq!(offset, u32::try_from(PAGE).unwrap());
+    assert!(exact(base + PAGE, PAGE));
+    assert_eq!(entry_at(page), Some((0, 0)));
+    drop(list);
+    drop(below);
+    pass(host);
+    assert_eq!(entry_at(page + 1), Some((0, 0)));
     drop(card);
     release(views);
 }
