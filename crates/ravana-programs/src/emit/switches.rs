@@ -377,7 +377,7 @@ const RECORDS_NEED: [&str; 4] = [
 /// Whether buffers read through a table's entries are read through their
 /// records ([`crate::lower::options::HostFacts::buffer_records`]), as
 /// `read` gives the switches: `RAVANA_BUFFER_RECORDS` at `1`, with none of
-/// what they stand on ([`RECORDS_NEED`]) at `0`, so the stage turns on
+/// what they stand on (`RECORDS_NEED`) at `0`, so the stage turns on
 /// whole or not at all.
 pub fn buffer_records(read: impl Fn(&str) -> Option<String>) -> bool {
     read("RAVANA_BUFFER_RECORDS").as_deref() == Some("1")
@@ -711,7 +711,7 @@ const IMAGES_NEED: [&str; 3] = [
 ];
 
 /// Whether what reading textures through their records stands on is on,
-/// as `read` gives the switches ([`IMAGES_NEED`]): the slots' shader words,
+/// as `read` gives the switches (`IMAGES_NEED`): the slots' shader words,
 /// the view heaps' images and the fed heap, each unless `0`; and the
 /// handles `RAVANA_HANDLE_SLOTS` asks a region to hold
 /// ([`crate::emit::binding::handles_asked`]). With `RAVANA_IMAGE_RECORDS`
