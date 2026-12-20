@@ -1,25 +1,26 @@
 //! Descriptor records read by address, on the card: the address map's
 //! places kept current at each submission with no readying per draw,
-//! `RAVANA_ADDRESS_KEPT`. A window the map names is asked of the write
-//! log and brought up at the submission of a list bound for records with
-//! no step of its own, and at none of a list that is not; a buffer object
+//! `RAVANA_ADDRESS_KEPT`. A window the map names is asked of the write log
+//! and brought up at the submission of a list bound for records with no
+//! step of its own, and at none of a list that is not; a buffer object
 //! under an open write lock whose copy the map names goes up ahead of such
-//! a submission, found open as the first such bind begins the listing;
-//! with the switch at `1` every submission keeps them current, at `0`
-//! none does. With `RAVANA_BUFFER_RECORDS`, in processes of their own: a
-//! table's list gives an entry whose record reads by address the null
-//! slot, stages no view of it and readies nothing for it, and is found
-//! where it lies when only such records change; and a dispatch reading a
-//! buffer in the fed heap, one of a buffer object and one in a split page
-//! through their records reads what it reads through its lists. With
-//! `RAVANA_IMAGE_RECORDS`, nothing readied for textures whose records name
-//! handles: a list gives such an entry the null slot, stages and readies
-//! nothing for it and leaves its slot to the texture pass; a dispatch reads
-//! a texture through its handle, the copy the handle waits for made at its
-//! submission and a processor's texture following its writes with no
-//! readying; a handle let go waits for the lists live then; and a handle
-//! of a placed texture whose memory is away shows its null past the wait
-//! and is made again as the memory comes back.
+//! a submission, found open as the first such bind begins the listing; with
+//! the switch at `1` every submission keeps them current, at `0` none does.
+//! A window a buffer handle's view shows is kept current so too, though no
+//! record asks it of the map. With `RAVANA_BUFFER_RECORDS`, in processes of
+//! their own: a table's list gives an entry whose record reads by address
+//! the null slot, stages no view of it and readies nothing for it, and is
+//! found where it lies when only such records change; and a dispatch
+//! reading a buffer in the fed heap, one of a buffer object and one in a
+//! split page through their records reads what it reads through its lists.
+//! With `RAVANA_IMAGE_RECORDS`, nothing readied for textures whose records
+//! name handles: a list gives such an entry the null slot, stages and
+//! readies nothing for it and leaves its slot to the texture pass; a
+//! dispatch reads a texture through its handle, the copy the handle waits
+//! for made at its submission and a processor's texture following its
+//! writes with no readying; a handle let go waits for the lists live then;
+//! and a handle of a placed texture whose memory is away shows its null
+//! past the wait and is made again as the memory comes back.
 
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
@@ -38,6 +39,8 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::address::{card_heap, release};
+use crate::descriptor::buffer_handles::{self, Buffers, Tested};
+use crate::descriptor::handles::{Handle, Layout, Registry};
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::heap_image;
 use crate::descriptor::write::placed_resource;
@@ -279,6 +282,79 @@ fn windows_are_kept_current_without_readying() {
     submit(host, bound(host, &card));
     let held = read_back(host, copy.shader_buffer(), offset, PAGE);
     assert!(held == second, "the window's new bytes were not brought up");
+    drop(copy);
+    free(memory);
+    drop(card);
+    release(views);
+}
+
+/// On the card, a window a buffer handle's view shows is kept current
+/// with no readying, as one the address map names is: a window of the
+/// tests' write-watched memory that no record asks of the map, shown by a
+/// handle, is asked of the write log and brought up at the submission of a
+/// list bound for records, the card reading the bytes written and the
+/// window counted; while no handle shows it, such a submission leaves its
+/// new bytes out, and once one shows it again they come in.
+#[test]
+fn windows_buffer_handles_show_are_kept_current() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some((card, views)) = card_heap() else {
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        drop(card);
+        release(views);
+        return;
+    };
+    let Some(memory) = watched(0x1C_0000_0000) else {
+        drop(card);
+        release(views);
+        return;
+    };
+    let page = memory as u64 + PAGE;
+    let copy = table::find(host, page, PAGE).unwrap();
+    assert!(copy.is_window() && !copy.is_fed());
+    let offset = page - copy.range().0;
+    let layout = Layout {
+        base: 900_000,
+        handles: 8,
+    };
+    let registry: &'static Arc<Registry<crate::descriptor::pc::Held>> = Box::leak(Box::new(
+        Arc::new(Registry::new(layout, crate::descriptor::pc::let_go)),
+    ));
+    let buffers = Buffers::of(registry);
+    let handle = Handle {
+        number: 3,
+        generation: 1,
+    };
+    buffers.shows_tested(handle, &copy, (page, page + PAGE));
+    buffer_handles::TESTED.set(Tested::With(buffers));
+    let length = usize::try_from(PAGE).unwrap();
+    let first = pattern(length, 3);
+    put(page, &first);
+    let before = counted_tested();
+    submit(host, bound(host, &card));
+    let held = read_back(host, copy.shader_buffer(), offset, PAGE);
+    assert!(
+        held == first,
+        "the window a handle shows was not brought up"
+    );
+    let [submissions, windows, _, bytes, _, _] = moved(before);
+    assert_eq!(submissions, 1);
+    assert!(windows >= 1 && bytes >= PAGE, "{windows} {bytes}");
+    buffer_handles::TESTED.set(Tested::Off);
+    let second = pattern(length, 4);
+    put(page, &second);
+    submit(host, bound(host, &card));
+    let held = read_back(host, copy.shader_buffer(), offset, PAGE);
+    assert!(held == first, "a window no handle shows was kept");
+    buffer_handles::TESTED.set(Tested::With(buffers));
+    submit(host, bound(host, &card));
+    let held = read_back(host, copy.shader_buffer(), offset, PAGE);
+    assert!(held == second, "the window's new bytes were not brought up");
+    buffer_handles::TESTED.set(Tested::Switch);
     drop(copy);
     free(memory);
     drop(card);

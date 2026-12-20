@@ -33,7 +33,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -232,6 +232,22 @@ impl Span {
     }
 }
 
+/// The copy of title memory a handle's view was made over, for a
+/// submission to keep current (`crate::memory::address::kept`): the
+/// handle's generation, the copy, not kept alive by this, and the title
+/// memory the view reaches.
+#[derive(Debug)]
+struct Shown {
+    /// The handle's generation.
+    generation: u16,
+    /// The copy.
+    copy: Weak<crate::memory::copy::Copy>,
+    /// The memory's first byte.
+    start: u64,
+    /// The byte past its last.
+    end: u64,
+}
+
 /// The handles of `spans` whose memory any of the ranges `moved` meets, as
 /// `(start, bytes)`, at the generations noted; every one where the ranges
 /// are not known.
@@ -253,14 +269,16 @@ fn due(spans: &BTreeMap<u32, Span>, moved: Option<&[(u64, u64)]>) -> Vec<Handle>
 }
 
 /// The buffer handles of a registry: the memory each handle's view shows,
-/// by number, whether any is noted, and where the memory table's answers
-/// stood when they were last looked at.
+/// by number, and the copy it was made over, whether any is noted, and
+/// where the memory table's answers stood when they were last looked at.
 #[derive(Debug)]
 pub struct Buffers {
     /// The registry.
     registry: &'static Arc<Registry<Held>>,
     /// The memory each buffer handle's view shows, by number.
     spans: Mutex<BTreeMap<u32, Span>>,
+    /// The copy each buffer handle's view was made over, by number.
+    shown: Mutex<BTreeMap<u32, Shown>>,
     /// Whether any is noted, read with no lock.
     any: AtomicBool,
     /// The memory table's answers when they were last looked at.
@@ -274,6 +292,7 @@ impl Buffers {
         Self {
             registry,
             spans: Mutex::new(BTreeMap::new()),
+            shown: Mutex::new(BTreeMap::new()),
             any: AtomicBool::new(false),
             kept: AtomicU64::new(crate::memory::table::answers()),
         }
@@ -350,7 +369,8 @@ impl Buffers {
     /// what it shows, a repoint: shown where it can be made over the copy of
     /// title memory holding the buffer, else its kind's null; made again
     /// where the memory table's answers moved over the buffer while it was
-    /// made. The memory it shows is noted for [`Buffers::keep`].
+    /// made. The memory it shows is noted for [`Buffers::keep`], and the
+    /// copy it was made over for the submissions that keep it current.
     fn make(&self, host: &Host, handle: Handle, view: &TitleView) {
         let null = null_of(view);
         let span = self.note(handle, view);
@@ -361,8 +381,15 @@ impl Buffers {
             let before = crate::memory::table::answers();
             match pc::make_for_handle(host, at, view, true) {
                 Making::Made(Some(held)) => {
+                    let copy = match &held {
+                        Held::Memory(copy) => Some(Arc::downgrade(copy)),
+                        Held::Texture(_) | Held::Registry(_) => None,
+                    };
                     match self.registry.show(handle, null, Some(at), held) {
-                        Ok(_) => count(Counted::Made),
+                        Ok(_) => {
+                            count(Counted::Made);
+                            self.shows(handle, copy, span);
+                        }
                         Err(held) => {
                             pc::let_go(held);
                             return;
@@ -385,8 +412,9 @@ impl Buffers {
     }
 
     /// Makes `handle` show its kind's null `null`, counted where it is live
-    /// at its generation.
+    /// at its generation, the copy it showed forgotten.
     fn null(&self, handle: Handle, null: Null) {
+        self.forget_shown(handle);
         if self.registry.show_null(handle, null) {
             count(Counted::Nulled);
         }
@@ -419,6 +447,8 @@ impl Buffers {
             {
                 spans.remove(&handle.number);
             }
+            drop(spans);
+            self.forget_shown(handle);
             return false;
         };
         let (i, g) = (
@@ -556,6 +586,87 @@ impl Buffers {
     fn followed(&self) -> usize {
         lock(&self.spans).len()
     }
+
+    /// Notes that `handle`'s view shows `copy` over the memory of `span`,
+    /// in place of what it showed; where either is unknown, that it shows
+    /// no copy.
+    fn shows(
+        &self,
+        handle: Handle,
+        copy: Option<Weak<crate::memory::copy::Copy>>,
+        span: Option<Span>,
+    ) {
+        let mut shown = lock(&self.shown);
+        match (copy, span) {
+            (Some(copy), Some(span)) => {
+                shown.insert(
+                    handle.number,
+                    Shown {
+                        generation: handle.generation,
+                        copy,
+                        start: span.start,
+                        end: span.end,
+                    },
+                );
+            }
+            _ => {
+                shown.remove(&handle.number);
+            }
+        }
+    }
+
+    /// Notes, for a test, that `handle`'s view shows `copy` over the title
+    /// memory from `start` to `end`, as a view made over it is noted.
+    #[cfg(test)]
+    pub(crate) fn shows_tested(
+        &self,
+        handle: Handle,
+        copy: &Arc<crate::memory::copy::Copy>,
+        (start, end): (u64, u64),
+    ) {
+        let span = Span {
+            generation: handle.generation,
+            start,
+            end,
+        };
+        self.shows(handle, Some(Arc::downgrade(copy)), Some(span));
+    }
+
+    /// Forgets the copy `handle`'s view showed, where it is the one noted
+    /// at its generation.
+    fn forget_shown(&self, handle: Handle) {
+        let mut shown = lock(&self.shown);
+        if shown
+            .get(&handle.number)
+            .is_some_and(|held| held.generation == handle.generation)
+        {
+            shown.remove(&handle.number);
+        }
+    }
+
+    /// The copies the handles' views were made over that stand, each with
+    /// the title memory a view reaches; those let go since forgotten.
+    fn shown_copies(&self) -> Vec<(Arc<crate::memory::copy::Copy>, u64, u64)> {
+        let mut copies = Vec::new();
+        lock(&self.shown).retain(|_, held| match held.copy.upgrade() {
+            Some(copy) => {
+                copies.push((copy, held.start, held.end));
+                true
+            }
+            None => false,
+        });
+        copies
+    }
+}
+
+/// The copies of title memory the views of the active buffer handles were
+/// made over, each with the title memory a view reaches, for a submission
+/// whose lists read records to keep current as it keeps the address map's
+/// places (`crate::memory::address::keep`): a window's bytes, or a buffer
+/// object's under an open write lock, readied for no draw, as a list gives
+/// such an entry no word. None where slots name no buffer handles.
+pub fn shown() -> Vec<(Arc<crate::memory::copy::Copy>, u64, u64)> {
+    active().map_or_else(Vec::new, Buffers::shown_copies)
 }
 
 /// Names, where slots name buffer handles, the slots of the table at

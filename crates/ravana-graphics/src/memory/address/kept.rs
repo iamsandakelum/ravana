@@ -22,6 +22,13 @@
 //!   the map names, but those a list of the submission noted, which go up
 //!   as before, to send them up ahead of its lists.
 //!
+//! The copies the buffer handles' views show are kept so too
+//! (`crate::descriptor::buffer_handles::shown`): a program reads such a
+//! buffer through its handle, and its list gives the entry no word, so no
+//! draw readies the copy either. A window's or another copy's run the view
+//! reaches is asked and brought up with the map's, and a buffer object
+//! under an open write lock a view shows is sent as one the map names.
+//!
 //! A submission keeps the places current where one of its lists bound the
 //! map for programs that read descriptor records by address
 //! ([`super::bind_records`]); the first such bind of the run begins the
@@ -351,18 +358,43 @@ fn read_of(page: u64, pieces: &[(Arc<Copy>, u32, u32)]) -> Read {
         objects: Vec::new(),
     };
     for (copy, from, to) in pieces {
-        if !copy.is_fed() {
-            read.logged.push(Held {
+        match keeping(copy) {
+            Keeping::Logged => read.logged.push(Held {
                 copy: Arc::downgrade(copy),
                 serial: copy.serial(),
                 from: start + u64::from(*from),
                 to: start + u64::from(*to),
-            });
-        } else if copy.has_object() && !read.objects.contains(&copy.serial()) {
-            read.objects.push(copy.serial());
+            }),
+            Keeping::Object if !read.objects.contains(&copy.serial()) => {
+                read.objects.push(copy.serial());
+            }
+            Keeping::Object | Keeping::Itself => {}
         }
     }
     read
+}
+
+/// What keeping a copy current asks of a submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keeping {
+    /// A copy the write log keeps, a window or another buffer's: its runs
+    /// asked of the write log and brought up.
+    Logged,
+    /// A buffer object's copy: sent while a write lock on it is open.
+    Object,
+    /// Current by itself, as the fed heap is.
+    Itself,
+}
+
+/// What keeping `copy` current asks of a submission.
+fn keeping(copy: &Copy) -> Keeping {
+    if !copy.is_fed() {
+        Keeping::Logged
+    } else if copy.has_object() {
+        Keeping::Object
+    } else {
+        Keeping::Itself
+    }
 }
 
 /// The runs of `held`, every page's pieces of copies the write log keeps:
@@ -391,30 +423,76 @@ fn names_object(serial: u64) -> bool {
     pages().names(serial)
 }
 
+/// The runs a submission keeps current, those of the map's pages `paged`
+/// and those of the copies the buffer handles' views show, `shown`, each
+/// with the title memory a view reaches, `of` giving a copy's serial and
+/// what keeping it asks ([`keeping`]): the copies the write log keeps among
+/// `shown` taken as the pages' pieces are and joined with `paged` where
+/// they meet; and the serials of the buffer objects' copies among them,
+/// each once, sent while a write lock on them is open as those the map
+/// names are. A copy current by itself asks nothing.
+fn with_shown<W: Clone>(
+    paged: impl Iterator<Item = (W, u64, u64)>,
+    shown: Vec<(W, u64, u64)>,
+    of: impl Fn(&W) -> (u64, Keeping),
+) -> (Runs<W>, Vec<u64>) {
+    if shown.is_empty() {
+        return (paged.collect(), Vec::new());
+    }
+    let mut pieces: Vec<Held<W>> = paged
+        .map(|(copy, from, to)| Held {
+            serial: of(&copy).0,
+            copy,
+            from,
+            to,
+        })
+        .collect();
+    let mut objects = Vec::new();
+    for (copy, from, to) in shown {
+        match of(&copy) {
+            (serial, Keeping::Logged) => pieces.push(Held {
+                copy,
+                serial,
+                from,
+                to,
+            }),
+            (serial, Keeping::Object) if !objects.contains(&serial) => objects.push(serial),
+            (_, Keeping::Object | Keeping::Itself) => {}
+        }
+    }
+    (join(&pieces), objects)
+}
+
 /// Keeps the map's places current for a submission of `lists`, where
 /// `keeps` says it does: every run of a copy the write log keeps that
-/// the map names asked of the write log and brought up to date, and the
-/// buffer objects under an open write lock whose copies the map names
-/// taken to go up ahead of its lists, but those its lists noted, which go
-/// up as before; the time counted as the refreshes' part of preparing.
-/// Called after its lists' steps, while its question to the write log
-/// stands. The bytes brought up.
+/// the map or a buffer handle's view names asked of the write log and
+/// brought up to date, and the buffer objects under an open write lock
+/// whose copies the map or a buffer handle's view names taken to go up
+/// ahead of its lists, but those its lists noted, which go up as before;
+/// the time counted as the refreshes' part of preparing. Called after its
+/// lists' steps, while its question to the write log stands. The bytes
+/// brought up.
 pub fn keep(lists: &[&HostList]) -> u64 {
     if !keeps(lists) {
         return 0;
     }
     let began = Instant::now();
     let joined = pages().runs();
-    let runs: Vec<(Arc<Copy>, u64, u64)> = joined
+    let paged = joined
         .iter()
-        .filter_map(|(copy, from, to)| Some((copy.upgrade()?, *from, *to)))
-        .collect();
+        .filter_map(|(copy, from, to)| Some((copy.upgrade()?, *from, *to)));
+    let (runs, objects) = with_shown(
+        paged,
+        crate::descriptor::buffer_handles::shown(),
+        |copy: &Arc<Copy>| (copy.serial(), keeping(copy)),
+    );
     ask(&runs);
     let bytes = bring_up(&runs);
-    let open: Vec<Arc<Object>> = uploaded::open_named(names_object)
-        .into_iter()
-        .filter(|object| !noted(lists, object))
-        .collect();
+    let open: Vec<Arc<Object>> =
+        uploaded::open_named(|serial| objects.contains(&serial) || names_object(serial))
+            .into_iter()
+            .filter(|object| !noted(lists, object))
+            .collect();
     if !open.is_empty() {
         uploaded::submitting(&open);
     }
@@ -561,7 +639,7 @@ pub(crate) fn counted_tested() -> [u64; COUNTED] {
 
 #[cfg(test)]
 mod tests {
-    use super::{Held, Mode, Pages, Read, join};
+    use super::{Held, Keeping, Mode, Pages, Read, join, with_shown};
 
     /// A piece of copy `serial` over `[from, to)`.
     fn piece(serial: u64, (from, to): (u64, u64)) -> Held<u64> {
@@ -647,5 +725,46 @@ mod tests {
         assert!(!pages.names(7));
         assert_eq!(*pages.runs(), []);
         assert!(pages.logged.is_empty() && pages.objects.is_empty() && pages.named.is_empty());
+    }
+
+    /// The copies buffer handles' views show join the pages' runs: a piece
+    /// of a copy the write log keeps meeting a page's run of the same copy
+    /// joins it, one apart stays apart, another copy's stands alone; a
+    /// buffer object's copy is named once however many views show it, and
+    /// a copy current by itself asks nothing; with nothing shown the pages'
+    /// runs stand as they are.
+    #[test]
+    fn shown_copies_join_the_pages_runs() {
+        let of = |copy: &u64| {
+            let kept = match *copy {
+                1..=5 => Keeping::Logged,
+                7 | 8 => Keeping::Object,
+                _ => Keeping::Itself,
+            };
+            (*copy, kept)
+        };
+        let paged = [(4, 0x1_0000, 0x2_0000), (5, 0x8_0000, 0x9_0000)];
+        let shown = vec![
+            (4, 0x1_8000, 0x2_8000),
+            (4, 0x4_0000, 0x4_1000),
+            (2, 0x10_0000, 0x10_0100),
+            (7, 0, 64),
+            (7, 64, 128),
+            (9, 0, 64),
+        ];
+        let (runs, objects) = with_shown(paged.into_iter(), shown, of);
+        assert_eq!(
+            runs,
+            [
+                (2, 0x10_0000, 0x10_0100),
+                (4, 0x1_0000, 0x2_8000),
+                (4, 0x4_0000, 0x4_1000),
+                (5, 0x8_0000, 0x9_0000),
+            ]
+        );
+        assert_eq!(objects, [7]);
+        let (runs, objects) = with_shown(paged.into_iter(), Vec::new(), of);
+        assert_eq!(runs, paged);
+        assert_eq!(objects, [0_u64; 0]);
     }
 }
