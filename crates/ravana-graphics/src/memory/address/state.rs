@@ -210,6 +210,16 @@ pub(super) fn shared() -> Option<&'static Arc<Shared>> {
     SHARED.get()
 }
 
+/// The directory's card buffer and the fault buffer, once the map is made,
+/// taken under the map's lock.
+pub(super) fn buffers() -> Option<(Buffer, Buffer)> {
+    let directory = shared()?.directory.card()?.clone();
+    match &*locked() {
+        Standing::Made(made) => Some((directory, made.faults.clone())),
+        Standing::Unmade | Standing::Refused => None,
+    }
+}
+
 /// What the map's readers read, the map made on `host` at the first ask:
 /// its directory, a fault buffer and the run's values; none, said once,
 /// where the host gives no memory.

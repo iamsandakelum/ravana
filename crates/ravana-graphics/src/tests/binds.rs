@@ -431,8 +431,8 @@ fn program(host: &Host, rooted: bool) -> (ID3D12RootSignature, ID3D12PipelineSta
 
 /// The root signature of the bench's programs reading their tables'
 /// buffers through their records: sixteen user dwords, [`PROGRAM`]'s root
-/// views, the two root constant views more where `rooted`, then the image
-/// of the view heap, the directory and the fault list.
+/// views, the two root constant views more where `rooted`, then the table
+/// of Ravana's own views (`crate::pipeline::root::OWN_TABLE`).
 pub(super) fn records_root(rooted: bool) -> String {
     let constants = if rooted {
         ", CBV(b128, space=1), CBV(b129, space=1)"
@@ -440,7 +440,7 @@ pub(super) fn records_root(rooted: bool) -> String {
         ""
     };
     format!(
-        "RootConstants(num32BitConstants=16, b0), CBV(b1), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)){constants}, SRV(t246, space=1), SRV(t254, space=1), UAV(u253, space=1)"
+        "RootConstants(num32BitConstants=16, b0), CBV(b1), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)){constants}, DescriptorTable(SRV(t246, space=1), SRV(t254, space=1), UAV(u253, space=1), SRV(t255, space=1), SRV(t252, space=1))"
     )
 }
 
@@ -587,6 +587,7 @@ pub(super) fn pipeline_with(
             copies: Vec::new(),
             ordered: None,
             table_cbvs,
+            own: None,
         },
     };
     HostPipeline {
@@ -610,11 +611,11 @@ pub(super) fn pipeline_with(
 
 /// [`pipeline_with`] reading all three tables through lists, as a program
 /// translated to read buffers through their records reads them: every
-/// shader view of its tables through its record, the image, the directory
-/// and the fault list bound as root views after its other parameters, and
-/// sixteen user dwords, the copies' base, the fed heap's start and bytes,
-/// the image's slots and each table's byte in it among them; its constant
-/// buffers as root constant views where `rooted`.
+/// shader view of its tables through its record, the table of Ravana's own
+/// views bound after its other parameters, and sixteen user dwords, the
+/// copies' base, the fed heap's start and bytes, the image's slots and each
+/// table's byte in it among them; its constant buffers as root constant
+/// views where `rooted`.
 pub(super) fn pipeline_reading_records(host: &Host, rooted: bool) -> HostPipeline {
     let mut made = pipeline_with(host, [true; 3], true, rooted);
     let rooted = made
@@ -666,18 +667,8 @@ pub(super) fn pipeline_reading_records(host: &Host, rooted: bool) -> HostPipelin
         resources,
     ));
     stage.plan = std::mem::take(&mut stage.plan).records(&reads);
-    let own = if rooted { 6 } else { 4 };
-    let view = |slot: u32, parameter: u32| RootView {
-        slot,
-        parameter,
-        tabled: false,
-    };
     stage.roots.user = Some((0, 16));
-    stage
-        .roots
-        .srvs
-        .extend([view(IMAGE_SLOT, own), view(DIRECTORY_SLOT, own + 1)]);
-    stage.roots.uavs.push(view(FAULTS_SLOT, own + 2));
+    stage.roots.own = Some(if rooted { 6 } else { 4 });
     made
 }
 

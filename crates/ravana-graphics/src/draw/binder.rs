@@ -11,9 +11,11 @@
 //! memory by address, readied for the stage, and the view heap's stride
 //! table; a call that cannot have them is dropped. A stage whose program
 //! reads buffers through their records (`super::records`) binds the
-//! address map with no readying, unless its program guesses addresses too,
-//! and the image of the view heap bound; an entry whose record reads by
-//! address is readied for no table. What the binder asks of
+//! address map with no readying, unless its program guesses addresses too;
+//! in a pipeline reading records every stage reads the image of the view
+//! heap bound, the directory, the faults and the strides tables through one
+//! table of Ravana's own views; an entry whose record reads by address is
+//! readied for no table. What the binder asks of
 //! descriptor heaps and what it records go through traits, so its
 //! decisions stand on their own.
 
@@ -67,14 +69,17 @@ static UNSTRUCTURED_SAID: AtomicBool = AtomicBool::new(false);
 static UNCOPIED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Ravana's own root view slots.
-const OWN_SLOTS: [u32; 6] = [
+const OWN_SLOTS: [u32; 5] = [
     STRIDES_SLOT,
     TABLE_STRIDES_SLOT,
     DIRECTORY_SLOT,
     FAULTS_SLOT,
     LISTS_SLOT,
-    IMAGE_SLOT,
 ];
+
+/// Whether a call dropped for want of the table of Ravana's own views was
+/// said.
+static NO_OWN_TABLE_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Whether a call dropped for want of a table's list was said.
 static UNLISTED_SAID: AtomicBool = AtomicBool::new(false);
@@ -337,6 +342,13 @@ pub trait Heaps: Copies {
     /// ([`Image::of`]); none of either without.
     fn image(&mut self) -> Image {
         Image::default()
+    }
+    /// The handle of the table of Ravana's own views of the view heap bound
+    /// (`crate::pipeline::root::OWN_TABLE`), its image as `image` gives it:
+    /// made once for the heap and the image and never written again, the
+    /// address map made for it; none when it cannot be had.
+    fn own_table(&mut self, _image: &Image) -> Option<u64> {
+        None
     }
     /// Whether the descriptor at dword `dword` of the table from title
     /// handle `handle` is a buffer whose record reads by address, in a view
@@ -639,22 +651,19 @@ fn unbound_constants(view: &TableCbv) -> bool {
 /// spec 06 3.6 steps 8.8 and 8.9: the directory and the fault buffer of
 /// title memory by address as `memory` readied them, the call's tables'
 /// lists where they lie, `lists`, or zeros where the call read no table
-/// through one, the image of the view heap bound records are read from,
-/// `image`, or zeros, all of them at least 32 bytes, where it has none, and
-/// the stride table of the view heap bound at both strides slots. False,
-/// said once, when what it binds is not there, as the program would read
-/// whatever the parameter held.
+/// through one, and the stride table of the view heap bound at both
+/// strides slots. False, said once, when what it binds is not there, as
+/// the program would read whatever the parameter held.
 fn bind_own(
     view: &RootView,
     kind: ViewKind,
-    (memory, lists, image, compute): (Option<Ready>, Option<u64>, Option<u64>, bool),
+    (memory, lists, compute): (Option<Ready>, Option<u64>, bool),
     (heaps, recorder): (&mut dyn Heaps, &mut dyn Recorder),
 ) -> bool {
     let gpu = match view.slot {
         DIRECTORY_SLOT => memory.map(|ready| ready.directory),
         FAULTS_SLOT => memory.map(|ready| ready.faults),
         LISTS_SLOT => lists.or_else(|| heaps.zeros()),
-        IMAGE_SLOT => image.or_else(|| heaps.zeros()),
         _ => heaps.strides(view.slot == STRIDES_SLOT),
     };
     let Some(gpu) = gpu else {
@@ -761,19 +770,52 @@ fn bind_copies(
 }
 
 /// Whether `stage` reads title memory by address: its root views take the
-/// directory.
+/// directory, or its program does through the table of Ravana's own views.
 fn reads_memory(stage: &StageBinding) -> bool {
     stage
         .roots
         .srvs
         .iter()
         .any(|view| view.slot == DIRECTORY_SLOT)
+        || owns(stage, DIRECTORY_SLOT)
 }
 
-/// Whether `stage` reads buffers through their records: its root views take
-/// the image of the view heap.
+/// Whether `stage` reads buffers through their records: its program reads
+/// the image of the view heap through the table of Ravana's own views.
 fn reads_records(stage: &StageBinding) -> bool {
-    stage.roots.srvs.iter().any(|view| view.slot == IMAGE_SLOT)
+    owns(stage, IMAGE_SLOT)
+}
+
+/// Whether `stage` reads its own view at root SRV `slot` through the table
+/// of Ravana's own views.
+fn owns(stage: &StageBinding, slot: u32) -> bool {
+    stage.roots.own.is_some() && stage.translation.program.finished.root_srvs.contains(&slot)
+}
+
+/// Binds the table of Ravana's own views at `parameter` for `stage`: the
+/// one `heaps` has for the view heap bound and its image, `image`, the
+/// strides table's bind first asked for its heap buffer pass where the
+/// stage's program reads the strides table at 255, the pass's time left
+/// out of `laps`. False, said once, where none can be had.
+fn bind_own_table(
+    (stage, parameter, image): (&StageBinding, u32, &Image),
+    compute: bool,
+    (heaps, recorder): (&mut dyn Heaps, &mut dyn Recorder),
+    laps: &mut Laps<'_, PARTS>,
+) -> bool {
+    if owns(stage, STRIDES_SLOT) {
+        laps.lap(Part::Views as usize);
+        let _ = heaps.strides(true);
+        laps.lap(PARTS);
+    }
+    let Some(gpu) = heaps.own_table(image) else {
+        if !NO_OWN_TABLE_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "a call whose pipeline reads buffers through their records, with no table of Ravana's own views to bind, is dropped");
+        }
+        return false;
+    };
+    recorder.bind(compute, Bind::Table { parameter, gpu });
+    true
 }
 
 /// Whether `stage`'s program guesses title memory by address besides what
@@ -1278,6 +1320,34 @@ fn note_records(stage: &StageBinding, inputs: &Inputs<'_>, bound: Option<BoundHe
     }
 }
 
+/// What `stage` binds of title memory by address from `inputs`, as
+/// [`stage_memory`] binds it where its program reads the directory, none
+/// where it reads none, and of the image of the view heap bound and the fed
+/// heap where its pipeline reads records. None, said once, dropping the
+/// call, where the memory cannot be had.
+fn memory_of(
+    stage: &StageBinding,
+    inputs: &Inputs<'_>,
+    heaps: &mut dyn Heaps,
+    host: &dyn HostWords,
+) -> Option<(Option<Ready>, Image)> {
+    let memory = if reads_memory(stage) {
+        let ready = stage_memory(stage, inputs, heaps, host);
+        if ready.is_none() && !UNBOUND_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "a call whose program reads title memory by address, which could not be readied, is dropped");
+        }
+        Some(ready?)
+    } else {
+        None
+    };
+    let image = if stage.roots.own.is_some() {
+        heaps.image()
+    } else {
+        Image::default()
+    };
+    Some((memory, image))
+}
+
 /// Binds the stage `stage` from `inputs`, the bound heaps being `bound`:
 /// its tables, title memory by address when it reads it, its user data,
 /// its root views, then the host top levels its ray queries trace, each
@@ -1315,22 +1385,8 @@ fn bind_stage_parts(
     };
     note_null_reads(stage, inputs, (bound[0], &made), &*heaps);
     note_records(stage, inputs, bound[0]);
-    let memory = if reads_memory(stage) {
-        let ready = stage_memory(stage, inputs, heaps, host);
-        if ready.is_none() {
-            if !UNBOUND_SAID.swap(true, Ordering::Relaxed) {
-                tracing::warn!(target: "d3d12", "a call whose program reads title memory by address, which could not be readied, is dropped");
-            }
-            return false;
-        }
-        ready
-    } else {
-        None
-    };
-    let image = if reads_records(stage) {
-        heaps.image()
-    } else {
-        Image::default()
+    let Some((memory, image)) = memory_of(stage, inputs, heaps, host) else {
+        return false;
     };
     laps.lap(Part::Memory as usize);
     if let Some((parameter, dwords)) = stage.roots.user {
@@ -1359,6 +1415,16 @@ fn bind_stage_parts(
         );
     }
     laps.lap(Part::Words as usize);
+    if let Some(parameter) = stage.roots.own
+        && !bind_own_table(
+            (stage, parameter, &image),
+            inputs.compute,
+            (&mut *heaps, &mut *recorder),
+            &mut laps,
+        )
+    {
+        return false;
+    }
     let views = stage
         .roots
         .cbvs
@@ -1375,7 +1441,7 @@ fn bind_stage_parts(
             let set = bind_own(
                 view,
                 kind,
-                (memory, made.lists_at, image.gpu, inputs.compute),
+                (memory, made.lists_at, inputs.compute),
                 (&mut *heaps, &mut *recorder),
             );
             if sweeps {

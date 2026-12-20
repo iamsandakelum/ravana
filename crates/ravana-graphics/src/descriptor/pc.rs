@@ -477,6 +477,11 @@ impl PcHeap {
         self.strides.as_ref().map(|buffer| buffer.gpu)
     }
 
+    /// Its stride table's buffer, for views of it; none for a sampler heap.
+    pub const fn strides_buffer(&self) -> Option<&Buffer> {
+        self.strides.as_ref()
+    }
+
     /// Puts `word` into its stride table at `slot`, as the slot's view
     /// gives it ([`stride_word`]), unless with `RAVANA_STRIDES_KEPT` the
     /// table holds it already; nothing past the table or without one. A

@@ -760,7 +760,8 @@ fn a_dispatch_reads_through_records_as_through_lists() {
 }
 
 /// A program reading three buffers of a table as a program translated to
-/// read them through their records does: each entry's kind word and
+/// read them through their records does, Ravana's own views in the table
+/// its pipeline takes them in first: each entry's kind word and
 /// descriptor from the image at its table's byte, a buffer read by address
 /// through the fed heap's value or the directory, a split page by its
 /// sub-page's entry, and any other through its list word; sixteen dwords of
@@ -768,7 +769,7 @@ fn a_dispatch_reads_through_records_as_through_lists() {
 /// the copies' base, the fed heap's start and bytes, the image's slots and
 /// the table's list; the split values from `SPLIT_FIRST`.
 const READER: &str = r#"
-#define ROOT "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=8, b0), SRV(t246, space=1), SRV(t254, space=1), UAV(u253, space=1), SRV(t247, space=1), UAV(u0)"
+#define ROOT "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), DescriptorTable(SRV(t246, space=1), SRV(t254, space=1), UAV(u253, space=1), SRV(t255, space=1), SRV(t252, space=1)), RootConstants(num32BitConstants=8, b0), SRV(t247, space=1), UAV(u0)"
 struct Words { uint table_records; uint copies_base; uint fed_start; uint fed_length; uint image_slots; uint table_list; uint unused0; uint unused1; };
 ConstantBuffer<Words> words : register(b0);
 ByteAddressBuffer image : register(t246, space1);
@@ -875,10 +876,10 @@ fn reader(host: &Host) -> Option<HostPipeline> {
     })
 }
 
-/// The reader's stage as its translation would bind it: its words, the
-/// image, the directory and the lists as root views 1, 2 and 4, the fault
-/// list as root view 3, its table's three entries read through their
-/// records and their list words.
+/// The reader's stage as its translation would bind it: the table of
+/// Ravana's own views at parameter 0, its words at 1, the lists as root
+/// view 2, its table's three entries read through their records and their
+/// list words.
 fn reader_stage() -> StageBinding {
     let host_word = |index: u32, slot: u32, kind: HostWord| UserWord {
         index,
@@ -952,18 +953,15 @@ fn reader_stage() -> StageBinding {
             resources,
         )),
         roots: StageRoots {
-            user: Some((0, 8)),
+            user: Some((1, 8)),
             cbvs: Vec::new(),
-            srvs: vec![
-                view(IMAGE_SLOT, 1),
-                view(DIRECTORY_SLOT, 2),
-                view(LISTS_SLOT, 4),
-            ],
-            uavs: vec![view(FAULTS_SLOT, 3)],
+            srvs: vec![view(LISTS_SLOT, 2)],
+            uavs: Vec::new(),
             structures: Vec::new(),
             copies: Vec::new(),
             ordered: None,
             table_cbvs: Vec::new(),
+            own: Some(0),
         },
     }
 }
@@ -989,7 +987,7 @@ fn dispatched(host: &Host, made: &HostPipeline, views: *mut c_void) -> (Vec<u32>
     );
     assert!(bound, "the reader was not bound");
     let words = list.listed.taken(0).unwrap().to_vec();
-    unsafe { list.list().SetComputeRootUnorderedAccessView(5, output.gpu) };
+    unsafe { list.list().SetComputeRootUnorderedAccessView(3, output.gpu) };
     unsafe { list.list().Dispatch(1, 1, 1) };
     submit(host, list);
     let bytes = read_back(host, &output, 0, 48 * 4);

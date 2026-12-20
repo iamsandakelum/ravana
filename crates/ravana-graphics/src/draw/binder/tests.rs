@@ -123,7 +123,17 @@ struct Slots {
     /// The table entries whose records read by address: table handle and
     /// dword.
     by_record: Vec<(u64, u32)>,
+    /// The handles it gives tables of Ravana's own views at, for a view heap
+    /// with an image and for one without; none where it gives none.
+    own_tables: Option<[u64; 2]>,
 }
+
+/// The handle the stand-ins give the table of Ravana's own views of a view
+/// heap with an image.
+const OWN: u64 = 0x0A0A_0000;
+
+/// The handle they give it for a view heap with no image.
+const OWN_UNIMAGED: u64 = 0x0A0B_0000;
 
 /// What title memory by address was asked with.
 #[derive(Debug, PartialEq, Eq)]
@@ -247,6 +257,16 @@ impl Heaps for Slots {
 
     fn by_record(&self, handle: u64, dword: u32) -> bool {
         self.by_record.contains(&(handle, dword))
+    }
+
+    fn own_table(&mut self, image: &Image) -> Option<u64> {
+        self.own_tables.map(|[imaged, unimaged]| {
+            if image.gpu.is_some() {
+                imaged
+            } else {
+                unimaged
+            }
+        })
     }
 
     fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready> {
@@ -411,6 +431,7 @@ fn stage_storing(
             copies: Vec::new(),
             ordered: None,
             table_cbvs: Vec::new(),
+            own: None,
         },
     }
 }
@@ -1192,33 +1213,41 @@ fn binds_own_slots() {
 
 /// A stage of eight user dwords reading `words`, three shader views of the
 /// table at root slot 1, the first and the last through their records, the
-/// image and the directory as root views 5 and 6 and the fault list as 7.
+/// image, the directory and the fault list through the table of Ravana's
+/// own views at parameter 5.
 fn reading_records(words: Vec<UserWord>) -> StageBinding {
     let resources = vec![
         entry(1, 0, ResourceKind::Srv),
         entry(1, 8, ResourceKind::Srv),
         entry(1, 16, ResourceKind::Srv),
     ];
-    let own = (
-        Vec::new(),
-        vec![view(246, 5, false), view(254, 6, false)],
-        vec![view(253, 7, false)],
-    );
-    let mut stage = program_stage(words, resources, own, Vec::new());
+    let none = (Vec::new(), Vec::new(), Vec::new());
+    let mut stage = program_stage(words, resources.clone(), none, Vec::new());
+    let mut program = stage.translation.program.clone();
+    program.finished.root_srvs = vec![246, 254];
+    program.finished.root_uavs = vec![253];
+    stage.translation = Arc::new(Translation::held_whole(
+        program,
+        Stores::default(),
+        [0; 3],
+        resources,
+    ));
     stage.roots.user = Some((0, 8));
+    stage.roots.own = Some(5);
     stage.plan = std::mem::take(&mut stage.plan).records(&[(1, 0), (1, 2)]);
     stage
 }
 
 /// A stage reading buffers through their records binds the address map
-/// with nothing readied, the image of the view heap at t246 and its words:
-/// the table's byte in the view heap, the copies' base, the fed heap's
-/// start and bytes, and the image's slots; a table no bound view heap holds
-/// reads its records from the image's end. A table read where it lies
-/// readies its entries but those its program reads through records whose
-/// records read by address. A program guessing addresses too is readied as
-/// before first; a heap with no image binds zeros there, its slots 0; a
-/// map that cannot be had drops the call.
+/// with nothing readied, the table of Ravana's own views of the view heap
+/// bound and its image, and its words: the table's byte in the view heap,
+/// the copies' base, the fed heap's start and bytes, and the image's
+/// slots; a table no bound view heap holds reads its records from the
+/// image's end. A table read where it lies readies its entries but those
+/// its program reads through records whose records read by address. A
+/// program guessing addresses too is readied as before first; a heap with
+/// no image binds its own table of no image, its slots 0; a map or a table
+/// that cannot be had drops the call.
 #[test]
 fn binds_what_records_read() {
     let words = vec![
@@ -1250,8 +1279,10 @@ fn binds_what_records_read() {
         },
         mirrored: Some(1000),
         by_record: vec![(table, 0)],
+        own_tables: Some([OWN, OWN_UNIMAGED]),
         ..Slots::default()
     };
+    let owned = |gpu: u64| (false, Bind::Table { parameter: 5, gpu });
     let words_bound = |image_slots: u32| Bind::Constants {
         parameter: 0,
         words: vec![
@@ -1267,12 +1298,7 @@ fn binds_what_records_read() {
     };
     assert_eq!(
         held_bound(&stage, &inputs, &mut heaps).unwrap(),
-        [
-            (false, words_bound(1000)),
-            root_view(5, ViewKind::Srv, 0x1A1A_0000),
-            root_view(6, ViewKind::Srv, 0xD1D1_0000),
-            root_view(7, ViewKind::Uav, 0xFA00_0000),
-        ]
+        [(false, words_bound(1000)), owned(OWN)]
     );
     assert_eq!((heaps.asked.len(), heaps.recorded), (0, 1));
     assert_eq!(heaps.readied, [(table, 8), (table, 16)]);
@@ -1284,9 +1310,13 @@ fn binds_what_records_read() {
     assert_eq!((heaps.asked.len(), heaps.recorded), (1, 2));
     heaps.image.gpu = None;
     heaps.image.slots = 0;
-    let unimaged = held_bound(&stage, &inputs, &mut heaps).unwrap();
-    assert_eq!(unimaged[0], (false, words_bound(0)));
-    assert_eq!(unimaged[1], root_view(5, ViewKind::Srv, ZEROS));
+    assert_eq!(
+        held_bound(&stage, &inputs, &mut heaps).unwrap(),
+        [(false, words_bound(0)), owned(OWN_UNIMAGED)]
+    );
+    heaps.own_tables = None;
+    assert_eq!(held_bound(&stage, &inputs, &mut heaps), None);
+    heaps.own_tables = Some([OWN, OWN_UNIMAGED]);
     heaps.records = None;
     assert_eq!(held_bound(&stage, &inputs, &mut heaps), None);
 }
