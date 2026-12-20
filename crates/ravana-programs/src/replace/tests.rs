@@ -546,6 +546,48 @@ fn the_cascade_renderer_is_replaced_while_its_switch_is_on() {
     assert_ne!(digest(&off), digest(&capped));
 }
 
+/// A program a built-in replacement the host takes is written for is told
+/// to read its tables' constant buffers through views and its buffers and
+/// textures through its tables' lists rather than their records, as the
+/// replacements were written against; any other program is told as every
+/// program is, records and all, and a host taking no replacement tells the
+/// replaced programs alike.
+#[test]
+fn replaced_programs_are_told_as_the_replacements_were_written() {
+    let host = HostFacts {
+        null_slot: NULL_SLOT,
+        title_slots: TITLE_SLOTS,
+        lists_by_address: true,
+        buffer_records: true,
+        buffer_handles: true,
+        image_records: true,
+        copies_run: 16_384,
+        ..HostFacts::default()
+    };
+    let capped = told(host);
+    for &(short, ..) in BUILT_IN {
+        let options = super::options_for(&capped, short, false);
+        let host = options.host;
+        assert!(!host.lists_by_address, "{short}");
+        assert!(!host.buffer_records, "{short}");
+        assert!(!host.buffer_handles, "{short}");
+        assert!(!host.image_records, "{short}");
+    }
+    let other = super::options_for(&capped, "0123456789abcdef", false);
+    assert_eq!(other.host, capped.host);
+    let wider = told(HostFacts {
+        null_slot: NULL_SLOT + 1,
+        ..host
+    });
+    for &(short, ..) in BUILT_IN {
+        assert_eq!(
+            super::options_for(&wider, short, false).host,
+            wider.host,
+            "{short}"
+        );
+    }
+}
+
 /// On an NVIDIA GPU the deferred lighting's tile depth program and the sun
 /// shadow's tile classifier read their tables' constants through views
 /// unless the switch says not, on any other GPU never; another program only

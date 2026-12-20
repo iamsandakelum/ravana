@@ -544,22 +544,16 @@ impl Translator {
 
     /// What the translation of the program whose short hash is `short` is
     /// told: what every translation is, but that a program a built-in
-    /// replacement is written for reads its tables' constant buffers
-    /// through views, as the replacements were written against, and on an
-    /// NVIDIA GPU the tile programs too, with `RAVANA_TILE_VIEWS`, as
-    /// `ravana warm` translates them.
+    /// replacement is written for is translated as the replacements were
+    /// written against, and on an NVIDIA GPU the tile programs read their
+    /// tables' constant buffers through views, with `RAVANA_TILE_VIEWS`, as
+    /// `ravana warm` translates them ([`ravana_programs::replace::options_for`]).
     fn options_of(&self, short: &str) -> Options {
-        let mut options = self.options;
-        if options.host.lists_by_address
-            && ravana_programs::replace::through_views(
-                &self.options,
-                short,
-                crate::draw::lists::tile_views(),
-            )
-        {
-            options.host.lists_by_address = false;
-        }
-        options
+        ravana_programs::replace::options_for(
+            &self.options,
+            short,
+            crate::draw::lists::tile_views(),
+        )
     }
 
     /// The fingerprint of its translations.

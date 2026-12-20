@@ -211,6 +211,26 @@ pub fn through_views(options: &Options, short: &str, tiles: bool) -> bool {
     built_in_for(options, short) || (tiles && options.host.nvidia && TILE_PROGRAMS.contains(&short))
 }
 
+/// What the translation of the program of short hash `short` is told on a
+/// host told `options`: a program a built-in replacement the host takes is
+/// written for is translated as the replacements were written against,
+/// reading its tables' constant buffers through views and its buffers and
+/// textures through its tables' lists rather than their records, so the
+/// replacement takes its place; on an NVIDIA GPU, with `tiles`, each of
+/// the tile programs reads its constant buffers through views too.
+pub fn options_for(options: &Options, short: &str, tiles: bool) -> Options {
+    let mut told = *options;
+    if told.host.lists_by_address && through_views(options, short, tiles) {
+        told.host.lists_by_address = false;
+    }
+    if built_in_for(options, short) {
+        told.host.buffer_records = false;
+        told.host.buffer_handles = false;
+        told.host.image_records = false;
+    }
+    told
+}
+
 /// The define of the variant of the built-in replacement of `short` a host
 /// told `options` takes: [`PAIRS_OFF`] for [`CLASS_LISTS`] while the sun
 /// shadow's paired pixels are off; none for any other program, or while

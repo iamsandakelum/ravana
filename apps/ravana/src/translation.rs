@@ -98,16 +98,13 @@ impl Translator {
 
     /// The translation of the container `data`, or why it is refused, and
     /// whether it was kept before: a program a built-in replacement is
-    /// written for reads its tables' constant buffers through views, and on
-    /// an NVIDIA GPU the tile programs too, with `RAVANA_TILE_VIEWS`, as the
-    /// runtime translates them.
+    /// written for is translated as the replacements were written against,
+    /// and on an NVIDIA GPU the tile programs read their tables' constant
+    /// buffers through views, with `RAVANA_TILE_VIEWS`, as the runtime
+    /// translates them ([`replace::options_for`]).
     pub(crate) fn translate(&self, data: &[u8]) -> (Result<HostProgram, String>, bool) {
-        let mut options = self.options;
         let short = blake3::hash(data).to_hex()[..16].to_string();
-        let tiles = TILE_VIEWS.on();
-        if options.host.lists_by_address && replace::through_views(&options, &short, tiles) {
-            options.host.lists_by_address = false;
-        }
+        let options = replace::options_for(&self.options, &short, TILE_VIEWS.on());
         match &self.cache {
             Some(cache) => cache.translate(data, &options),
             None => (

@@ -24,9 +24,10 @@
 //!   buffer view every driver must take, though the debug layer refuses
 //!   none larger that fits its buffer. A larger copy takes a value for
 //!   each 512 MiB of it, and a range across two is never exact. Value 1
-//!   is the fed heap's first 512 MiB. Each view has a twin for reading
-//!   the run's length past it, a raw view for reading of the same words,
-//!   which loads through descriptor records read.
+//!   is the fed heap's first 512 MiB. Where buffers are read through
+//!   their descriptor records, each view has a twin for reading the run's
+//!   length past it, a raw view for reading of the same words, which those
+//!   loads read.
 //! - **Split pages.** A page more than one copy answers takes a value of
 //!   the run's last eighth, from [`split_first`]. Its entry's offset and
 //!   guard, and the view at its value, are those of the piece at the

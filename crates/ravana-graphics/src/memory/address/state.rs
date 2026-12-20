@@ -129,11 +129,13 @@ struct RunViews<'a> {
 }
 
 impl Views<Copy> for RunViews<'_> {
-    /// Writes `value`'s view and its twin into every run.
+    /// Writes `value`'s view, and its twin where there are twins, into
+    /// every run.
     fn show(&mut self, value: u32, shown: Option<(&Copy, u32)>) {
         let run = super::run_slots();
+        let twins = twinned();
         for (heap, base) in RUNS.each() {
-            write_views(self.device, heap, (base, run), value, shown);
+            write_views(self.device, heap, (base, run, twins), value, shown);
         }
     }
 
@@ -144,33 +146,43 @@ impl Views<Copy> for RunViews<'_> {
     }
 }
 
+/// Whether the runs keep a twin for reading of each view: where buffers
+/// are read through their records, whose loads read the twins.
+fn twinned() -> bool {
+    crate::draw::records::on()
+}
+
 /// Writes value `value`'s views in the run of `run` views at slot `base`
 /// of `heap`: at `base + value` the raw view of part `part` of `copy`, or
-/// the null raw view, and at `base + run + value` its twin for reading,
-/// the raw view for reading of the same words, which loads through
-/// records read.
+/// the null raw view, and where `twins`, at `base + run + value` its twin
+/// for reading, the raw view for reading of the same words, which loads
+/// through records read.
 fn write_views(
     device: &ID3D12Device,
     heap: &PcHeap,
-    (base, run): (u32, u32),
+    (base, run, twins): (u32, u32, bool),
     value: u32,
     shown: Option<(&Copy, u32)>,
 ) {
     let (slot, twin) = (heap.cpu(base + value), heap.cpu(base + run + value));
     let Some((copy, part)) = shown else {
         let null = raw_view(0, 4);
-        let read = read_words(0, 1);
         unsafe { device.CreateUnorderedAccessView(None, None, Some(&raw const null), slot) };
-        unsafe { device.CreateShaderResourceView(None, Some(&raw const read), twin) };
+        if twins {
+            let read = read_words(0, 1);
+            unsafe { device.CreateShaderResourceView(None, Some(&raw const read), twin) };
+        }
         return;
     };
     let buffer = copy.shader_buffer();
     let length = copy.range().1;
     let view = part_view(buffer, length, part);
-    let read = part_read_view(buffer, length, part);
     let resource = &buffer.resource;
     unsafe { device.CreateUnorderedAccessView(resource, None, Some(&raw const view), slot) };
-    unsafe { device.CreateShaderResourceView(resource, Some(&raw const read), twin) };
+    if twins {
+        let read = part_read_view(buffer, length, part);
+        unsafe { device.CreateShaderResourceView(resource, Some(&raw const read), twin) };
+    }
 }
 
 /// The map with what its writer keeps beside it.
@@ -309,10 +321,11 @@ pub(super) fn bind(host: &Host, list: &mut HostList, heap: &Arc<PcHeap>) -> Opti
     })
 }
 
-/// Makes `heap`'s run under the map's lock: twice its views' scratch
-/// slots taken for good, the run's and the twins' for reading past it,
-/// each a null raw view, then every value's view and twin; none, said
-/// once, where the heap has no room or the runs are full.
+/// Makes `heap`'s run under the map's lock: its views' scratch slots taken
+/// for good, and as many again past them for their twins for reading
+/// where there are twins, each a null raw view, then every value's view
+/// and twin; none, said once, where the heap has no room or the runs are
+/// full.
 fn add_run(host: &Host, heap: &Arc<PcHeap>) -> Option<u32> {
     let held = locked();
     let Standing::Made(made) = &*held else {
@@ -323,17 +336,18 @@ fn add_run(host: &Host, heap: &Arc<PcHeap>) -> Option<u32> {
     }
     let run = made.map.shared().run;
     let device = host.device();
-    let Some(base) = heap.take(2 * run) else {
+    let twins = twinned();
+    let Some(base) = heap.take(if twins { 2 * run } else { run }) else {
         if !NO_RUN_SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(target: "d3d12", run, "a view heap has no room for the address map's run of views and their twins: programs reading by address in it are dropped");
+            tracing::warn!(target: "d3d12", run, "a view heap has no room for the address map's run of views: programs reading by address in it are dropped");
         }
         return None;
     };
     for value in 0..run {
-        write_views(device, heap, (base, run), value, None);
+        write_views(device, heap, (base, run, twins), value, None);
     }
     made.map
-        .each_shown(|value, shown| write_views(device, heap, (base, run), value, shown));
+        .each_shown(|value, shown| write_views(device, heap, (base, run, twins), value, shown));
     fence(Ordering::SeqCst);
     if !RUNS.add(heap, base) {
         if !NO_RUN_SAID.swap(true, Ordering::Relaxed) {
