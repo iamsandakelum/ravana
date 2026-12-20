@@ -396,8 +396,8 @@ pub fn address_run(read: impl Fn(&str) -> Option<String>) -> u32 {
 
 /// Whether textures read through a table's entries take their views from
 /// their records ([`crate::lower::options::HostFacts::image_records`]), as
-/// `read` gives `RAVANA_IMAGE_RECORDS`: only at `1`, until the runtime's
-/// draws bind what such programs read.
+/// `read` gives `RAVANA_IMAGE_RECORDS`: only at `1`, what that stands on
+/// read apart ([`images_need`]).
 pub fn image_records(read: impl Fn(&str) -> Option<String>) -> bool {
     read("RAVANA_IMAGE_RECORDS").as_deref() == Some("1")
 }

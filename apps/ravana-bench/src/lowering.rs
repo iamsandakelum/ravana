@@ -36,7 +36,7 @@ use ravana_programs::emit::console_signature::ConsoleSignatures;
 use ravana_programs::emit::ladder::Rung;
 use ravana_programs::emit::named::{WaterSwitches, patch_water};
 use ravana_programs::emit::switches::{
-    address_run, buffer_records, image_records, ladder_switches, lower_switches,
+    address_run, buffer_records, image_records, images_need, ladder_switches, lower_switches,
 };
 use ravana_programs::emit::translate::{HostProgram, Options, TranslateError, translate_ranked};
 use ravana_programs::lower::options::float_forms::{FRACT, LEGACY, MAX_MIN, MED3, ZERO_SIGN};
@@ -449,10 +449,10 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 /// records with the fed heap first and split pages where
 /// `RAVANA_BUFFER_RECORDS` is `1` and what they stand on is on, the split
 /// values those of the run `RAVANA_ADDRESS_RUN` sizes, textures through
-/// their records where `RAVANA_IMAGE_RECORDS` is `1`, the region of handles
-/// laid out in the capped heap or the whole one as a game run lays it out,
-/// and the lowering's and the ladder's switches as the environment sets
-/// them,
+/// their records where `RAVANA_IMAGE_RECORDS` is `1` and what they stand on
+/// is on, the region of handles laid out in the capped heap or the whole
+/// one as a game run lays it out, and the lowering's and the ladder's
+/// switches as the environment sets them,
 /// so a corpus can be taken in another order, with other forms or with a
 /// lowering switch on.
 pub(crate) fn card_options() -> Options {
@@ -463,7 +463,9 @@ pub(crate) fn card_options() -> Options {
     let amd = RDNA_CARD.load(std::sync::atomic::Ordering::Relaxed);
     let layered = LAYERED.load(std::sync::atomic::Ordering::Relaxed);
     let records = buffer_records(read);
-    let region = image_records(read).then(|| handle_region(capped)).flatten();
+    let region = (image_records(read) && images_need(read).0)
+        .then(|| handle_region(capped))
+        .flatten();
     let (float_forms, widest_wave) = if amd {
         (RDNA, RDNA_WAVE)
     } else {
