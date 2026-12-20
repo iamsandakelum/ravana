@@ -6,7 +6,8 @@
 //! that found none never sleeps past it. A record's quad-mask variant,
 //! made when a draw under the console's quad sample mask first needs it,
 //! is a record of its own beside it, of the same stages and state under a
-//! key of its own.
+//! key of its own: the first 16 bytes of the BLAKE3 hash of the record's
+//! key and `quad-mask variant`, which the warm gives the book the same way.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -183,28 +184,33 @@ impl Record {
     /// Its quad-mask variant, made the first time: its stages and state,
     /// a key of its own, not queued.
     pub fn masked(&self) -> &Arc<Self> {
-        self.masked.get_or_init(|| {
-            Arc::new(Self {
-                key: masked_key(self.key),
-                stages: self.stages.clone(),
-                state: self.state.clone(),
-                screen: self.screen,
-                scene_input: self.scene_input,
-                left_out: self.left_out,
-                builds: self.builds,
-                queued: AtomicU8::new(NOT_QUEUED),
-                from_slow: AtomicBool::new(false),
-                result: OnceLock::new(),
-                done: Mutex::new(()),
-                ready: Condvar::new(),
-                asked: OnceLock::new(),
-                late: AtomicBool::new(false),
-                left_out_asks: AtomicU64::new(0),
-                left_out_asked: AtomicBool::new(false),
-                quad_mask: true,
-                masked: OnceLock::new(),
-            })
-        })
+        self.masked.get_or_init(|| Arc::new(self.variant()))
+    }
+
+    /// Its quad-mask variant made now and kept apart from it, as a book's
+    /// entry of the variant reads back: its stages and state under the
+    /// variant's key, not queued.
+    pub(super) fn variant(&self) -> Self {
+        Self {
+            key: masked_key(self.key),
+            stages: self.stages.clone(),
+            state: self.state.clone(),
+            screen: self.screen,
+            scene_input: self.scene_input,
+            left_out: self.left_out,
+            builds: self.builds,
+            queued: AtomicU8::new(NOT_QUEUED),
+            from_slow: AtomicBool::new(false),
+            result: OnceLock::new(),
+            done: Mutex::new(()),
+            ready: Condvar::new(),
+            asked: OnceLock::new(),
+            late: AtomicBool::new(false),
+            left_out_asks: AtomicU64::new(0),
+            left_out_asked: AtomicBool::new(false),
+            quad_mask: true,
+            masked: OnceLock::new(),
+        }
     }
 
     /// Its quad-mask variant's key as 32 hex digits, whether it is made
@@ -479,7 +485,8 @@ mod tests {
 
     /// A record's quad-mask variant is made once, of the same stages and
     /// state under a key of its own, which the record tells before it is
-    /// made; the variant stands unqueued.
+    /// made; the variant stands unqueued. One made apart, as a book's
+    /// entry reads back, is the same variant.
     #[test]
     fn quad_mask_variants() {
         let record = Record::new(
@@ -495,5 +502,26 @@ mod tests {
         assert_eq!(masked.stages().len(), 2);
         assert_eq!(masked.state(), record.state());
         assert_eq!(masked.priority(), NOT_QUEUED);
+        let apart = record.variant();
+        assert!(apart.quad_mask());
+        assert_eq!(apart.key(), masked.key());
+        assert_eq!(apart.state(), record.state());
+        assert_eq!(apart.stages().len(), 2);
+    }
+
+    /// A variant's key is the first 16 bytes of the BLAKE3 hash of its
+    /// record's key and `quad-mask variant`, as the warm's test of the key
+    /// it gives the book pins it too.
+    #[test]
+    fn variant_keys_are_pinned() {
+        let ramp: [u8; 16] = std::array::from_fn(|at| u8::try_from(at).unwrap());
+        assert_eq!(
+            super::hex(super::masked_key([0; 16])),
+            "e7a1c3fd7ef9239532a528fcec77d8f2"
+        );
+        assert_eq!(
+            super::hex(super::masked_key(ramp)),
+            "7b456af49142f3bb983b87a602d3a5b4"
+        );
     }
 }

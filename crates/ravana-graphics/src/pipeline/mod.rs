@@ -34,6 +34,7 @@ pub mod history;
 pub mod host_build;
 pub mod left_out;
 pub mod library;
+pub mod missed;
 pub mod pack;
 pub mod record;
 pub mod replace;

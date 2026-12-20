@@ -14,18 +14,21 @@
 //! ships are built too, with no earlier run, from books a process of the
 //! image writes of the game's files, see [`shipped`]: every compute pipeline of
 //! its shader archive and executable, and the graphics pipelines of its
-//! pipeline pack, before play only those play asks for first. A record
-//! whose pipeline was built before, by what the pipeline is rather than by
-//! the record, counts as built without a build, see [`names`]. Last,
-//! every pipeline built and not yet in the pipeline library goes into it,
-//! see [`keep`]. What the warm before play left of those books is built
-//! while the game plays, quietly, see [`during`].
+//! pipeline pack, before play only those play asks for first. Before the
+//! book is read it gains the quad-mask variants earlier play asked for,
+//! which the runtime starts as the game creates their pipelines, see
+//! [`variants`]. A record whose pipeline was built before, by what the
+//! pipeline is rather than by the record, counts as built without a build,
+//! see [`names`]. Last, every pipeline built and not yet in the pipeline
+//! library goes into it, see [`keep`]. What the warm before play left of
+//! those books is built while the game plays, quietly, see [`during`].
 
 mod builders;
 pub(crate) mod during;
 mod keep;
 mod names;
 mod shipped;
+mod variants;
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -414,6 +417,9 @@ struct Outcome {
     /// The one count of every book's pipelines, those ready and those
     /// taken in, when the books were counted together.
     counted: Option<(u64, u64)>,
+    /// The quad-mask variants earlier play asked for that the book of
+    /// created pipelines gained in this warm, among its records.
+    variants: u64,
     /// How long the warm took from its start.
     took: Duration,
     /// How long translating the game's shaders took, beside the builds;
@@ -435,7 +441,8 @@ impl Outcome {
     /// What it did as a line's fields for the logs, T8 F6: the records
     /// ready of those it took in, those built, found by their names,
     /// refused and set aside now and before, and those left, each book the
-    /// game's files give, and how long it took, translating and building.
+    /// game's files give, the quad-mask variants the book gained, and how
+    /// long it took, translating and building.
     fn fields(&self) -> Vec<(&'static str, String)> {
         let (ready, total) = self.counted.unwrap_or((self.ready(), self.total));
         let books: Vec<String> = self
@@ -454,6 +461,7 @@ impl Outcome {
             ("set_aside_before", self.earlier.to_string()),
             ("left", self.left().to_string()),
             ("books", books.join(", ")),
+            ("variants", self.variants.to_string()),
             ("took_s", seconds(self.took)),
             ("translating_s", seconds(self.translating)),
             ("building_s", seconds(self.building)),
@@ -1195,9 +1203,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Builds the pipelines not yet built for `game` on this PC, where `shows`
 /// says: on a live panel when its surface is a console, else told in lines,
-/// or watched by the run's panel. A panel is left with the rows of what the
-/// warm did, or with the error that stopped it, whose hint says that a key
-/// closes the window when Ravana has its console to itself. A warm with
+/// or watched by the run's panel. The book of created pipelines first gains
+/// the quad-mask variants earlier play asked for, [`variants`], which a
+/// book it cannot write goes without. A panel is left with the rows of what
+/// the warm did, or with the error that stopped it, whose hint says that a
+/// key closes the window when Ravana has its console to itself. A warm with
 /// nothing to build starts no panel.
 ///
 /// # Errors
@@ -1220,11 +1230,12 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     config.create_dir(&folder)?;
     first_samplers(&folder).with_context(|| format!("{}", folder.join(BOOK_SAMPLERS).display()))?;
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, options.again);
+    let asked = Order::read(&folder).asked;
+    let gained = variants::add(&folder.join(BOOK_PIPELINES), &asked).unwrap_or(0) as u64;
     let total = book_records(&folder.join(BOOK_PIPELINES)).unwrap_or(0);
     let built = (0..total).all(|record| done.contains(&record) || bad.contains(&record));
     let records = wants_record(&folder, options.mode);
     let shipped = plans(&folder, (game, &archive), (&translator, &card), options);
-    let asked = Order::read(&folder).asked;
     let kept = keep::wanted();
     let books = kept_books(&fingerprint, &marks, &shipped);
     if built
@@ -1282,6 +1293,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         naming,
         keyed,
         named,
+        variants: AtomicU64::new(gained),
     };
     match work.build(&progress, &lines) {
         Ok(outcome) => {
@@ -1356,6 +1368,9 @@ struct Work<'a> {
     /// What the warm knows of the pipelines built by their names; none with
     /// names off.
     naming: Option<names::Naming>,
+    /// The quad-mask variants earlier play asked for that the book of
+    /// created pipelines gained in this warm.
+    variants: AtomicU64,
 }
 
 impl Work<'_> {
@@ -1507,6 +1522,7 @@ impl Work<'_> {
             end_count(&counted, self.set_aside.load(Ordering::Relaxed));
         }
         outcome.shipped = shipped;
+        outcome.variants = self.variants.load(Ordering::Relaxed);
         if let Some(place) = self.places.library {
             let books = kept_books(&self.fingerprint, &self.marks, &self.shipped);
             let again = keep::over_cap(&self.folder);
@@ -1626,9 +1642,39 @@ impl Work<'_> {
         }
     }
 
-    /// Records the book when it is empty and the warm records it, reads it,
-    /// and readies its records to build on `progress`: those not built or
-    /// set aside before but those whose keys are in `taken`, pipelines a
+    /// Records the book on `progress` when it is empty and the warm records
+    /// it, the book then gaining the quad-mask variants the recording asked
+    /// for, counted on the one count where the books count together; else
+    /// counts the records it holds as kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the game cannot be started to record the book.
+    fn record_first(&self, progress: &Progress) -> Result<()> {
+        let recorded = progress.stage(self.places.record);
+        let known = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
+        if !wants_record(&self.folder, self.options.mode) {
+            recorded.kept(known as u64);
+            return Ok(());
+        }
+        progress.done_doing();
+        let line = progress.line(0);
+        let now = record_book(self.config, self.game, &self.folder, (&recorded, &line))?;
+        let asked = Order::read(&self.folder).asked;
+        let gained = variants::add(&self.folder.join(BOOK_PIPELINES), &asked).unwrap_or(0) as u64;
+        self.variants.fetch_add(gained, Ordering::Relaxed);
+        if self.together {
+            progress
+                .stage(self.places.pipelines)
+                .grow(now.saturating_sub(known as u64) + gained);
+        }
+        Ok(())
+    }
+
+    /// Records the book when it is empty and the warm records it, the book
+    /// then gaining the quad-mask variants the recording asked for, reads
+    /// it, and readies its records to build on `progress`: those not built
+    /// or set aside before but those whose keys are in `taken`, pipelines a
     /// book the game's files give built or builds in this warm, which count
     /// as built before; counted with those books, only records play asks
     /// for first count among those built before. An empty book readies
@@ -1643,20 +1689,7 @@ impl Work<'_> {
         progress: &'s Progress,
         taken: &HashSet<String>,
     ) -> Result<Booking<'s>> {
-        let recorded = progress.stage(self.places.record);
-        let known = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
-        if wants_record(&self.folder, self.options.mode) {
-            progress.done_doing();
-            let line = progress.line(0);
-            let now = record_book(self.config, self.game, &self.folder, (&recorded, &line))?;
-            if self.together {
-                progress
-                    .stage(self.places.pipelines)
-                    .grow(now.saturating_sub(known as u64));
-            }
-        } else {
-            recorded.kept(known as u64);
-        }
+        self.record_first(progress)?;
         let reading = progress.stage(self.places.book);
         let bytes = book_bytes(&self.folder);
         reading.begin(bytes);
@@ -3514,8 +3547,8 @@ pub(crate) mod tests {
     /// T8 F6: a warm's line in the logs tells the records ready of those it
     /// took in, from the one count when its books were counted together,
     /// what became of them and those left, each book the game's files give,
-    /// and how long it took, translating and building; one that could not
-    /// go on tells why.
+    /// the quad-mask variants the book gained, and how long it took,
+    /// translating and building; one that could not go on tells why.
     #[test]
     fn tells_a_warm_in_one_line() {
         let outcome = Outcome {
@@ -3532,6 +3565,7 @@ pub(crate) mod tests {
                 set_aside: 0,
             }],
             counted: Some((12, 20)),
+            variants: 3,
             took: Duration::from_millis(66_600),
             translating: Duration::from_millis(1_300),
             building: Duration::from_secs(60),
@@ -3548,6 +3582,7 @@ pub(crate) mod tests {
             ("set_aside_before", "0"),
             ("left", "2"),
             ("books", "compute 4/5"),
+            ("variants", "3"),
             ("took_s", "66.6"),
             ("translating_s", "1.3"),
             ("building_s", "60.0"),
