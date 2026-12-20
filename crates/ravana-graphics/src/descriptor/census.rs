@@ -29,11 +29,15 @@
 //!   events, the pass over textures picked by index, title copies, bakes),
 //!   and those none asked the census saw.
 //! - **Slots** (`slots`): the view slots the draws read a frame, the
-//!   records among them and those naming no view; the slots holding no
-//!   record of Ravana's: nothing past the first word, a record under the
-//!   slot pool's link, or bytes no device method wrote, the first 16 of
-//!   those and 8 of the freed logged whole; by heap; and the game's
-//!   shader-visible heaps by kind, slots, address and place.
+//!   records among them, those naming no view and, where the device
+//!   methods write shader words (`super::shader_words`), those with no
+//!   kind word after them; the slots holding no record of Ravana's:
+//!   nothing past the first word, a record under the slot pool's link, or
+//!   bytes no device method wrote, the first 16 of those and 8 of the
+//!   freed logged whole; by heap; and the game's shader-visible heaps by
+//!   kind, slots, address and place. Where shader words are written, a
+//!   slot with no record is told freed or foreign by the kind word's magic
+//!   alone, which the pool's link leaves; else by its record's words.
 //!
 //! A record is sorted once a second on each thread that meets it, kept in
 //! 8,192 places by a hash of its words, so the memory a buffer shows may
@@ -50,7 +54,7 @@ use ravana_core::switches::{Flag, Rule};
 use ravana_programs::native::ResourceKind;
 
 use super::pc::{BufferView, view_bytes};
-use super::record::VIEW_TAG;
+use super::record::{KIND_DWORD, VIEW_TAG, marked};
 use super::view::{TitleView, placed_address};
 use super::{SAMPLERS, VIEWS};
 use crate::draw::plan::SlotPlan;
@@ -429,8 +433,11 @@ const UNORDERED_TEXTURES: usize = TEXTURES + 1;
 /// Where the view records written are counted.
 const WRITTEN: usize = UNORDERED_TEXTURES + 1;
 
+/// Where the records read with no kind word after them are counted.
+const UNMARKED: usize = WRITTEN + 1;
+
 /// The counts kept.
-const COUNTED: usize = WRITTEN + 1;
+const COUNTED: usize = UNMARKED + 1;
 
 /// The counts, by the places above.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -814,7 +821,7 @@ fn distinct(set: u64, bits: u64) -> u64 {
 }
 
 /// What a reading of slots counts with: the memory tables, the pages and
-/// keys maps, and the frame.
+/// keys maps, the frame, and whether the device methods write shader words.
 #[derive(Clone, Copy)]
 struct Context<'a> {
     /// The memory tables.
@@ -825,6 +832,8 @@ struct Context<'a> {
     keys: &'a Keys,
     /// The frame begun.
     frame: u64,
+    /// Whether every view slot a device method writes has a kind word.
+    marked: bool,
 }
 
 /// Notes the descriptors the stage's program `program` reads from the
@@ -837,6 +846,7 @@ pub fn table(handle: u64, plan: &SlotPlan, heap: BoundHeap, program: &str) {
         pages: &PAGES,
         keys: &KEYS,
         frame: crate::frames_begun(),
+        marked: super::shader_words::on(),
     };
     table_in(context, (handle, plan), heap, program);
 }
@@ -885,15 +895,19 @@ unsafe fn slot_words(at: u64) -> Option<[u32; 8]> {
 }
 
 /// Notes the view slot at `at` of `heap` holding `words`, read by a draw of
-/// `program`: a record of Ravana's sorted and counted, any other slot by
-/// what it holds.
+/// `program`: a record of Ravana's sorted and counted, and counted apart
+/// where kind words are written and it has none; any other slot by what
+/// it holds.
 fn read_slot(context: Context<'_>, words: [u32; 8], (heap, at): (BoundHeap, u64), program: &str) {
     add(DESCRIPTORS, 1);
     if words[0] == VIEW_TAG {
         add(RECORDS, 1);
+        if context.marked && !marked(words[KIND_DWORD]) {
+            add(UNMARKED, 1);
+        }
         read_record(context, (words[1], words[2]));
     } else {
-        unrecorded(&words, (heap, at), program);
+        unrecorded(&words, (heap, at), program, context.marked);
     }
 }
 
@@ -971,12 +985,15 @@ enum Unrecorded {
 const UNRECORDED_NAMES: [&str; 3] = ["unwritten", "freed", "foreign"];
 
 /// What the slot `words`, holding no record of Ravana's, holds: nothing
-/// past its first word, the words of a record naming a view after it, or
-/// anything else.
-fn held_by(words: &[u32; 8]) -> Unrecorded {
+/// past its first word; a record under the pool's link, told by the kind
+/// word's magic, or where kind words are not written, `marked_slots`
+/// false, by words after the first naming a view; or anything else.
+fn held_by(words: &[u32; 8], marked_slots: bool) -> Unrecorded {
     if words[1..].iter().all(|&word| word == 0) {
         Unrecorded::Unwritten
-    } else if super::table::decode(words[1], words[2]).is_some() {
+    } else if marked(words[KIND_DWORD])
+        || (!marked_slots && super::table::decode(words[1], words[2]).is_some())
+    {
         Unrecorded::Freed
     } else {
         Unrecorded::Foreign
@@ -1040,9 +1057,10 @@ const MOST_FREED_SAID: u64 = 8;
 
 /// Notes the view slot at `at` of `heap` holding `words`, no record of
 /// Ravana's, read by a draw of `program`: counted by its heap and by what
-/// it holds, the first foreign and freed ones logged whole.
-fn unrecorded(words: &[u32; 8], (heap, at): (BoundHeap, u64), program: &str) {
-    let held = held_by(words);
+/// it holds, as [`held_by`] tells it with `marked_slots`, the first
+/// foreign and freed ones logged whole.
+fn unrecorded(words: &[u32; 8], (heap, at): (BoundHeap, u64), program: &str, marked_slots: bool) {
+    let held = held_by(words, marked_slots);
     if let Some(place) = heap_place(heap) {
         BY_HEAP.counts[place][held as usize].fetch_add(1, Ordering::Relaxed);
     }
@@ -1458,12 +1476,13 @@ fn speak(frames: u64, long: bool) {
             descriptors = %each(DESCRIPTORS),
             records = %each(RECORDS),
             gone = %each(GONE),
+            unmarked = %each(UNMARKED),
             unwritten = format_args!("{:.1}", unwritten as f64 / frames),
             freed = format_args!("{:.1}", freed as f64 / frames),
             foreign = format_args!("{:.1}", foreign as f64 / frames),
             by_heap = %by_heap,
             heaps = %heaps_field(),
-            "slots: view slots the draws read a frame, the records of Ravana's among them and those naming no view; the slots holding none, never written, freed under the slot pool's link or holding bytes no device method wrote, by heap; the game's shader-visible heaps (RAVANA_RECORD_CENSUS)"
+            "slots: view slots the draws read a frame, the records of Ravana's among them, those naming no view and those with no kind word where shader words are written; the slots holding none, never written, freed under the slot pool's link or holding bytes no device method wrote, by heap; the game's shader-visible heaps (RAVANA_RECORD_CENSUS)"
         );
     }
 }
