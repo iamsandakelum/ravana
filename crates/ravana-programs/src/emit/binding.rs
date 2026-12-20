@@ -31,6 +31,60 @@ pub const TABLE_STRIDES_SLOT: u32 = 252;
 /// the place its [`HostWord::TableList`] word gives in steps of 32.
 pub const LISTS_SLOT: u32 = 247;
 
+/// The root SRV register, in the root views' space, of the image of the
+/// title's view heap a call binds: its bytes as the title's slots hold
+/// them from slot 0, 32 a slot, each slot's record then its shader words,
+/// a table's slots from the byte its [`HostWord::TableRecords`] word gives,
+/// [`HostWord::ImageSlots`] of them.
+pub const IMAGE_SLOT: u32 = 246;
+
+/// The byte of a view slot its kind word lies at.
+pub const KIND_BYTE: u32 = 12;
+
+/// The byte of a view slot the console's buffer descriptor starts at, its
+/// four dwords in order.
+pub const DESCRIPTOR_BYTE: u32 = 16;
+
+/// The kind word of a buffer whose descriptor's whole range reads by
+/// address: the mark `0x52` in the top byte, kind 1 in bits 20 to 23, no
+/// heap index.
+pub const BY_ADDRESS: u32 = 0x5210_0000;
+
+/// The kind word of a buffer read through the view at the heap index in
+/// its low 20 bits: kind 2.
+pub const BY_HANDLE: u32 = 0x5220_0000;
+
+/// The kind word of a buffer whose descriptor's range cannot be read by
+/// address as it stands: kind 4.
+pub const NOT_EXACT: u32 = 0x5240_0000;
+
+/// The copies run's value of the fed graphics heap's first 512 MiB, its
+/// view at the copies' base plus this.
+pub const FED_VALUE: u32 = 1;
+
+/// The bits [`HostWord::FedStart`] counts the fed heap's start in: units
+/// of 256 bytes.
+pub const FED_START_SHIFT: u32 = 8;
+
+/// The bytes of a split page's slot in the memory directory: its entries,
+/// then a nibble for each sub-page.
+pub const SPLIT_SLOT_BYTES: u32 = SPLIT_ENTRIES * 8 + SUB_PAGES / 2;
+
+/// The entries of a split page's slot, entry 0 naming nothing.
+pub const SPLIT_ENTRIES: u32 = 16;
+
+/// The bytes of a sub-page of a split page, as a shift.
+pub const SUB_PAGE_SHIFT: u32 = 4;
+
+/// The sub-pages of a 64 KiB page.
+pub const SUB_PAGES: u32 = 1 << (16 - SUB_PAGE_SHIFT);
+
+/// The first split value of a copies run of `run` views: its last
+/// eighth's.
+pub const fn split_first(run: u32) -> u32 {
+    run - run / 8
+}
+
 /// The first root CBV register, in the root views' space, of the constant
 /// buffers a program reads from its tables' entries as root constant views
 /// (`HostFacts::lists_by_address`): the program's `k`-th such entry, as
@@ -311,11 +365,27 @@ pub enum HostWord {
     /// mesh pipelines, which draws objects black or flashing; reads at a
     /// row they cannot know are right.
     Zero,
+    /// The byte offset of a descriptor table's first descriptor in its
+    /// title heap, in the console's descriptor sizes: where its records lie
+    /// in the image at root SRV [`IMAGE_SLOT`], whether the table is read
+    /// at its place or made afresh.
+    TableRecords,
+    /// The fed graphics heap's first byte as the copies run's value
+    /// [`FED_VALUE`] reads it, in units of 256 bytes.
+    FedStart,
+    /// The bytes of the fed graphics heap value [`FED_VALUE`] reads from
+    /// [`HostWord::FedStart`], at most 512 MiB; 0 where none is.
+    FedLength,
+    /// The slots of the image at root SRV [`IMAGE_SLOT`]: a record at or
+    /// past them is not read, its buffer read as one not by address, the
+    /// read taken at slot 0, which the host binds whatever the heap; 0
+    /// where the heap has no image.
+    ImageSlots,
 }
 
 impl HostWord {
     /// Every host word, by code.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 17] = [
         Self::CopiesBase,
         Self::ViewAddressLow,
         Self::ViewAddressHigh,
@@ -329,6 +399,10 @@ impl HostWord {
         Self::QuadMask,
         Self::TableList,
         Self::Zero,
+        Self::TableRecords,
+        Self::FedStart,
+        Self::FedLength,
+        Self::ImageSlots,
     ];
 
     /// Its code.
@@ -407,13 +481,29 @@ mod tests {
     #[test]
     fn numbers_host_words() {
         let codes: Vec<u32> = HostWord::ALL.iter().map(|word| word.code()).collect();
-        assert_eq!(codes, (0x100..=0x10C).collect::<Vec<_>>());
+        assert_eq!(codes, (0x100..=0x110).collect::<Vec<_>>());
         for word in HostWord::ALL {
             assert_eq!(HostWord::of(word.code()), Some(word));
         }
         assert_eq!(HostWord::Zero.code(), 0x10C);
-        assert_eq!(HostWord::of(0x10D), None);
+        assert_eq!(HostWord::TableRecords.code(), 0x10D);
+        assert_eq!(HostWord::ImageSlots.code(), 0x110);
+        assert_eq!(HostWord::of(0x111), None);
         assert_eq!(HostWord::of(0xFF), None);
+    }
+
+    /// A split page's slot is 2,176 bytes: 16 entries of eight bytes, then
+    /// a nibble for each of a page's 4,096 sub-pages of 16 bytes; the kind
+    /// words carry the mark in their top byte and the kind in bits 20 to 23.
+    #[test]
+    fn lays_out_records_and_split_slots() {
+        assert_eq!(super::SPLIT_SLOT_BYTES, 2176);
+        assert_eq!(super::SUB_PAGES, 4096);
+        assert_eq!(super::BY_ADDRESS >> 24, 0x52);
+        assert_eq!(super::BY_ADDRESS >> 20 & 0xF, 1);
+        assert_eq!(super::NOT_EXACT >> 20 & 0xF, 4);
+        assert_eq!(super::DESCRIPTOR_BYTE, super::KIND_BYTE + 4);
+        assert_eq!(super::split_first(16_384), 14_336);
     }
 
     /// The user data covers the highest word, in rows of four; spilled

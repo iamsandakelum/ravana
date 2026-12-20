@@ -93,6 +93,7 @@ fn translation() -> HostProgram {
         lift: None,
         listed: Vec::new(),
         list_reads: Some(Vec::new()),
+        record_reads: Vec::new(),
         effects: None,
     }
 }

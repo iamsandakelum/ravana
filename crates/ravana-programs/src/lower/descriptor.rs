@@ -543,7 +543,7 @@ impl<'a> Attempt<'a> {
     /// `load`: one a waterfall loop serves, or one in the body of a walk
     /// stepping through its triangles or of a capped walk of the 64-bit
     /// form ([`Attempt::site_in_stepped_body`]).
-    fn per_lane_load(&self, load: Site) -> bool {
+    pub(super) fn per_lane_load(&self, load: Site) -> bool {
         self.trace.waterfall.loads.contains(&load) || self.site_in_stepped_body(load)
     }
 
@@ -965,6 +965,7 @@ impl<'a> Attempt<'a> {
     ) -> Result<HeapSlot, &'static str> {
         if pick != Pick::Sampler {
             self.note_listed_view(load, first);
+            self.note_viewed(load, first);
         }
         if self.switches.handles_once {
             return self.slot_once(load, first, pick);

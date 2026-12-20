@@ -216,6 +216,7 @@ fn widens_the_skip_before_a_join_of_some_lane() {
             structures: made.structures.clone(),
             listed: made.listed.clone(),
             list_reads: made.list_reads.clone().unwrap_or_default(),
+            record_reads: made.record_reads.clone(),
             mesh: crate::lower::meshes::MeshMade::default(),
         };
         let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [0, lane, 0, 0]).collect();

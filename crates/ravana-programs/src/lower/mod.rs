@@ -152,6 +152,9 @@ pub mod reads;
 mod reciprocal;
 #[cfg(test)]
 mod reciprocal_tests;
+mod records;
+#[cfg(test)]
+mod records_tests;
 mod request;
 #[cfg(test)]
 mod request_tests;
@@ -292,6 +295,12 @@ pub struct LowerOutput {
     /// reads, each a load naming its place outright; a word the finished
     /// program no longer reads may stay among them.
     pub list_reads: Vec<(u8, u32)>,
+    /// The entries of its tables, by root slot and number, sorted, whose
+    /// buffers it reads through their records
+    /// ([`HostFacts::buffer_records`]) at a place it names outright and
+    /// whose views it reads nowhere else: a list word of one is read only
+    /// where its record does not read by address.
+    pub record_reads: Vec<(u8, u32)>,
     /// What it made of a mesh program's counts and outputs.
     pub mesh: MeshMade,
 }

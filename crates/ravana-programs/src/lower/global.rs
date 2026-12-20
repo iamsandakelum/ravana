@@ -6,14 +6,18 @@
 //! page's entry gives its copy's place in the heap past the copies' base
 //! and the byte the page starts at there. A page without a copy reads
 //! zeros through the null view at the base and drops what is written, and
-//! is recorded in the fault list for the host to copy for later frames.
+//! is recorded in the fault list for the host to copy for later frames. A
+//! buffer read through its record reads a split page's entry for the
+//! sub-page its base lies in.
 
 use super::atomic::{Atomic, atomic_operation};
 use super::attempt::Attempt;
 use super::reads;
 use crate::dxil::op::properties;
 use crate::dxil::{self, Binary, Cast, Predicate};
-use crate::emit::binding::HostWord;
+use crate::emit::binding::{
+    DIRECTORY_PAGES, HostWord, SPLIT_ENTRIES, SPLIT_SLOT_BYTES, SUB_PAGE_SHIFT,
+};
 use crate::emit::program::HeapAccess;
 use crate::front::ir::Op;
 use crate::isa::effects::Register;
@@ -76,6 +80,17 @@ const IN_PAGE: u32 = 0xFFFF;
 
 /// The most dwords one load of title memory moves.
 const GROUP: u8 = 4;
+
+/// What title memory a buffer's record reads by address reads through.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BaseEntry {
+    /// The copies run's value, 0 for none.
+    pub(super) value: dxil::Value,
+    /// The address's byte in that value's view.
+    pub(super) byte: dxil::Value,
+    /// The address's page, the directory's last for one past it.
+    pub(super) page: dxil::Value,
+}
 
 /// What a global load moves: its dwords, or one field of a dword of its
 /// width in bits and whether its sign widens it.
@@ -515,20 +530,7 @@ impl Attempt<'_> {
         guard: Option<dxil::Value>,
         store: bool,
     ) -> (dxil::Value, dxil::Value, dxil::Value) {
-        let sixteen = self.int(16);
-        let low_page = self.binary(Binary::LShr, low, sixteen);
-        let high_byte = self.masked(high, 0xFF);
-        let high_page = self.binary(Binary::Shl, high_byte, sixteen);
-        let page = self.binary(Binary::Or, low_page, high_page);
-        let last = self.int(LAST_PAGE);
-        let inside = self.compare(Predicate::ULt, page, last);
-        let page = self.select(inside, page, last);
-        let eight = self.int(8);
-        let entry = self.binary(Binary::Mul, page, eight);
-        reads::unseen(BY_ADDRESS);
-        let directory = self.out.root_srv(DIRECTORY);
-        let undefined = self.out.module.undef(self.out.types.int);
-        let found = self.load_raw(directory, [entry, undefined], 2);
+        let (page, _, found) = self.page_entry([low, high]);
         let (first, start) = (found[0], found[1]);
         let copy = self.masked(first, !READ_ONLY);
         let zero = self.int(0);
@@ -538,17 +540,7 @@ impl Attempt<'_> {
             Some(guard) => self.binary(Binary::And, absent, guard),
             None => absent,
         };
-        let faults = self.out.root_uav(FAULTS);
-        self.guarded(Some(missing), |attempt| {
-            let slots = attempt.int(FAULT_SLOTS);
-            let slot = attempt.binary(Binary::URem, page, slots);
-            let one = attempt.int(1);
-            let dword = attempt.binary(Binary::Add, slot, one);
-            let four = attempt.int(4);
-            let at = attempt.binary(Binary::Mul, dword, four);
-            let undefined = attempt.out.module.undef(attempt.out.types.int);
-            attempt.store_raw(faults, [at, undefined], &[page]);
-        });
+        self.fault_at(page, missing);
         let copy = if store {
             let marked = self.masked(first, READ_ONLY);
             let read_only = self.compare(Predicate::Ne, marked, zero);
@@ -572,6 +564,153 @@ impl Attempt<'_> {
         let within = self.masked(low, IN_PAGE);
         let byte = self.binary(Binary::Add, start, within);
         (handle, byte, present)
+    }
+
+    /// The page of the 40-bit address `[low, high]`, the directory's last
+    /// for one past it, the byte of its entry in the directory, and the
+    /// entry: its value and the byte the page starts at in the value's
+    /// view.
+    fn page_entry(
+        &mut self,
+        [low, high]: [dxil::Value; 2],
+    ) -> (dxil::Value, dxil::Value, Vec<dxil::Value>) {
+        let sixteen = self.int(16);
+        let low_page = self.binary(Binary::LShr, low, sixteen);
+        let high_byte = self.masked(high, 0xFF);
+        let high_page = self.binary(Binary::Shl, high_byte, sixteen);
+        let page = self.binary(Binary::Or, low_page, high_page);
+        let last = self.int(LAST_PAGE);
+        let inside = self.compare(Predicate::ULt, page, last);
+        let page = self.select(inside, page, last);
+        let eight = self.int(8);
+        let entry = self.binary(Binary::Mul, page, eight);
+        reads::unseen(BY_ADDRESS);
+        let directory = self.out.root_srv(DIRECTORY);
+        let undefined = self.out.module.undef(self.out.types.int);
+        let found = self.load_raw(directory, [entry, undefined], 2);
+        (page, entry, found)
+    }
+
+    /// Records page `page` in the fault list in the lanes `missing` holds
+    /// in, lowering going on after it.
+    pub(super) fn fault_at(&mut self, page: dxil::Value, missing: dxil::Value) {
+        let faults = self.out.root_uav(FAULTS);
+        self.guarded(Some(missing), |attempt| {
+            let slots = attempt.int(FAULT_SLOTS);
+            let slot = attempt.binary(Binary::URem, page, slots);
+            let one = attempt.int(1);
+            let dword = attempt.binary(Binary::Add, slot, one);
+            let four = attempt.int(4);
+            let at = attempt.binary(Binary::Mul, dword, four);
+            let undefined = attempt.out.module.undef(attempt.out.types.int);
+            attempt.store_raw(faults, [at, undefined], &[page]);
+        });
+    }
+
+    /// What title memory at the 40-bit address `[low, high]` a buffer's
+    /// record reads by address reads through: the copy the memory
+    /// directory gives the page, or where the host has split pages and the
+    /// page's entry names a split page's slot, the one the slot gives the
+    /// sub-page the address lies in, read with no branch where `flat`, a
+    /// page not split then reading its own entry again for nothing; its
+    /// value 0, the view of nothing, where no copy is.
+    pub(super) fn base_entry(&mut self, [low, high]: [dxil::Value; 2], flat: bool) -> BaseEntry {
+        let (page, at, found) = self.page_entry([low, high]);
+        let entry = [found[0], found[1]];
+        let [first, start] = match (self.host.split_first, flat) {
+            (0, _) => entry,
+            (_, false) => self.split_entry(entry, low),
+            (_, true) => self.split_flat(entry, at, low),
+        };
+        let value = self.masked(first, !READ_ONLY);
+        let within = self.masked(low, IN_PAGE);
+        BaseEntry {
+            value,
+            byte: self.binary(Binary::Add, start, within),
+            page,
+        }
+    }
+
+    /// The entry the sub-page of the address whose low dword is `low` reads
+    /// through, where the page's entry `entry` names a split page's slot,
+    /// read in a block only such lanes enter; `entry` itself for any other
+    /// page.
+    fn split_entry(&mut self, entry: [dxil::Value; 2], low: dxil::Value) -> [dxil::Value; 2] {
+        let value = self.masked(entry[0], !READ_ONLY);
+        let first = self.int(self.host.split_first);
+        let split = self.compare(Predicate::UGe, value, first);
+        let made = self.when(split, &entry, |attempt| {
+            attempt.slot_entry(value, low, None).to_vec()
+        });
+        [made[0], made[1]]
+    }
+
+    /// As [`Attempt::split_entry`], with no branch: a page not split reads
+    /// its own entry, at byte `at` of the directory, in place of the
+    /// slot's nibble and entry, so no read leaves the page entries, and
+    /// keeps `entry`.
+    fn split_flat(
+        &mut self,
+        entry: [dxil::Value; 2],
+        at: dxil::Value,
+        low: dxil::Value,
+    ) -> [dxil::Value; 2] {
+        let value = self.masked(entry[0], !READ_ONLY);
+        let first = self.int(self.host.split_first);
+        let split = self.compare(Predicate::UGe, value, first);
+        let held = self.select(split, value, first);
+        let [named, start] = self.slot_entry(held, low, Some((split, at)));
+        [
+            self.select(split, named, entry[0]),
+            self.select(split, start, entry[1]),
+        ]
+    }
+
+    /// The entry of the split slot of split value `value` that the
+    /// sub-page of the address whose low dword is `low` names: the slot's
+    /// nibble for the sub-page picks one of its entries, 0 naming nothing.
+    /// Where `kept` gives a condition and a byte, each read is made at that
+    /// byte of the directory where the condition does not hold.
+    fn slot_entry(
+        &mut self,
+        value: dxil::Value,
+        low: dxil::Value,
+        kept: Option<(dxil::Value, dxil::Value)>,
+    ) -> [dxil::Value; 2] {
+        let directory = self.out.root_srv(DIRECTORY);
+        let first = self.int(self.host.split_first);
+        let index = self.binary(Binary::Sub, value, first);
+        let bytes = self.int(SPLIT_SLOT_BYTES);
+        let into = self.binary(Binary::Mul, index, bytes);
+        let slots = self.int(DIRECTORY_PAGES * 8);
+        let slot = self.binary(Binary::Add, slots, into);
+        let within = self.masked(low, IN_PAGE);
+        let shift = self.int(SUB_PAGE_SHIFT);
+        let sub = self.binary(Binary::LShr, within, shift);
+        let three = self.int(3);
+        let dword = self.binary(Binary::LShr, sub, three);
+        let four = self.int(4);
+        let skip = self.binary(Binary::Mul, dword, four);
+        let nibbles = self.int(SPLIT_ENTRIES * 8);
+        let at = self.binary(Binary::Add, slot, nibbles);
+        let at = self.binary(Binary::Add, at, skip);
+        let kept_at = |attempt: &mut Self, at: dxil::Value| match kept {
+            Some((held, other)) => attempt.select(held, at, other),
+            None => at,
+        };
+        let at = kept_at(self, at);
+        let undefined = self.out.module.undef(self.out.types.int);
+        let word = self.load_raw(directory, [at, undefined], 1)[0];
+        let place = self.masked(sub, 7);
+        let bits = self.binary(Binary::Mul, place, four);
+        let shifted = self.binary(Binary::LShr, word, bits);
+        let named = self.masked(shifted, 0xF);
+        let eight = self.int(8);
+        let skip = self.binary(Binary::Mul, named, eight);
+        let at = self.binary(Binary::Add, slot, skip);
+        let at = kept_at(self, at);
+        let pair = self.load_raw(directory, [at, undefined], 2);
+        [pair[0], pair[1]]
     }
 
     /// The field of `bits` bits at `byte` of the constant table, read from

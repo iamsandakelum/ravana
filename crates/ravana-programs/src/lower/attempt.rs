@@ -22,6 +22,7 @@ use super::operand::Unchosen;
 use super::options::{AmdForms, HostFacts, LayerForms, LeftOut, LowerModes, LowerSwitches};
 use super::order::{LdsOrder, lds_order, orders, wave_ordered};
 use super::packed::{HalfRows, half_rows};
+use super::records::Records;
 use super::request::Request;
 use super::slots::Early;
 use super::smem::CodeTable;
@@ -248,6 +249,9 @@ pub(super) struct Attempt<'a> {
     /// The entries of its tables read by address, those read as views and
     /// those read only as views.
     pub(super) listed: ListedReads,
+    /// The records read and the fed heap's handle, made once, and the
+    /// entries read through records.
+    pub(super) records: Records,
     /// The numbers of lane masks read as numbers, and the bits of SCCs
     /// that say whether some lane of a mask is set, by value.
     pub(super) ballots: FastMap<Value, dxil::Value>,
@@ -559,6 +563,7 @@ impl<'a> Attempt<'a> {
             heap_handles: FastMap::default(),
             early: Early::default(),
             listed: ListedReads::default(),
+            records: Records::default(),
             ballots: FastMap::default(),
             some_lane_refusals: FastMap::default(),
             host_ballots: FastMap::default(),
@@ -637,6 +642,12 @@ impl<'a> Attempt<'a> {
             structures,
             listed: self.listed.given,
             list_reads: self.listed.words.into_iter().collect(),
+            record_reads: self
+                .records
+                .read
+                .difference(&self.records.viewed)
+                .copied()
+                .collect(),
             finished: self.out.finish(self.switches.optimisation.passes()),
             mesh,
         };

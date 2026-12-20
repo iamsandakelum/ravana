@@ -120,6 +120,9 @@ pub(super) struct Bound<'a> {
     pub(super) samplers: &'a [SamplerState],
     /// The title memory the program reaches by address.
     pub(super) reached: Option<Reached<'a>>,
+    /// The image of the title's view heap, its dwords, bound as root SRV
+    /// [`crate::emit::binding::IMAGE_SLOT`].
+    pub(super) image: Option<&'a [u32]>,
     /// The groups dispatched along X; 0 for one.
     pub(super) groups: u32,
     /// The groups dispatched along Y; 0 for one.
@@ -533,6 +536,7 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgr
         lists,
         samplers,
         reached,
+        image,
         groups: _,
         rows: _,
         traced,
@@ -573,6 +577,13 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgr
         parameters.push(Root::View {
             kind: RootView::Srv,
             register: crate::emit::binding::LISTS_SLOT,
+            space: ROOT_SPACE,
+        });
+    }
+    if image.is_some() {
+        parameters.push(Root::View {
+            kind: RootView::Srv,
+            register: crate::emit::binding::IMAGE_SLOT,
             space: ROOT_SPACE,
         });
     }
@@ -689,12 +700,14 @@ fn run(
         lists,
         samplers,
         reached,
+        image,
         groups,
         rows,
         traced,
     } = bound;
     let stride_table = strides.map(|dwords| filled(gpu, dwords, VIEW_BYTES));
     let list_buffer = lists.map(|dwords| filled(gpu, dwords, VIEW_BYTES));
+    let image_buffer = image.map(|dwords| filled(gpu, dwords, VIEW_BYTES));
     let memory = reached.map(|reached| {
         (
             filled(gpu, reached.directory, VIEW_BYTES),
@@ -748,6 +761,10 @@ fn run(
         }
         if let Some(listed) = &list_buffer {
             commands.root_srv(index, listed);
+            index += 1;
+        }
+        if let Some(imaged) = &image_buffer {
+            commands.root_srv(index, imaged);
             index += 1;
         }
         if let Some((top, registers)) = traced {
@@ -1086,6 +1103,46 @@ pub(super) fn lanes_ran_reaching(
     let bound = Bound {
         views,
         reached: Some(reached),
+        ..Bound::default()
+    };
+    let program = program_on(gpu, output, bound);
+    let mut start = vec![0; BLOCK_DWORDS * (1 + blocks)];
+    for (place, lane) in start.chunks_mut(4).zip(lanes) {
+        place.copy_from_slice(lane);
+    }
+    let (after, faults, _) = run(gpu, &program, user_data, &start, bound);
+    let stored = (0..lanes.len())
+        .map(|index| {
+            (1..=blocks)
+                .flat_map(|block| {
+                    let at = BLOCK_DWORDS * block + 4 * index;
+                    after[at..at + 4].iter().copied()
+                })
+                .collect()
+        })
+        .collect();
+    (stored, faults)
+}
+
+/// The dwords each of `lanes`, one group, stores, `blocks` blocks of four,
+/// when the lane program `output` runs on `gpu` with `user_data` as its
+/// first root constants, the view heap holding `views`, the title memory
+/// `reached` behind the memory directory, the tables' lists of `lists`
+/// where given and the image of the title's view heap `image`; and the
+/// fault list's dwords after the run.
+pub(super) fn lanes_ran_recorded(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    (lanes, blocks): (&[[u32; 4]], usize),
+    (views, reached): (&[HeapView<'_>], Reached<'_>),
+    (lists, image): (Option<&[u32]>, &[u32]),
+) -> (Vec<Vec<u32>>, Vec<u32>) {
+    let bound = Bound {
+        views,
+        reached: Some(reached),
+        lists,
+        image: Some(image),
         ..Bound::default()
     };
     let program = program_on(gpu, output, bound);

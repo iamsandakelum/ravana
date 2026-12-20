@@ -156,7 +156,8 @@ pub(crate) fn fingerprint_on(gpu: Option<&Gpu>) -> String {
 /// with `RAVANA_SHADER_EVENTS=1` that programs report their events; and
 /// under the compatibility layer on an NVIDIA card, unless
 /// `RAVANA_LAYER_BOUNDED_OFFSETS` is 0, that programs hold raw accesses'
-/// bytes below 2 GiB, as the runtime does.
+/// bytes below 2 GiB, as the runtime does; no buffer read through its
+/// record, as the runtime reads none so yet.
 fn host_facts(gpu: &Gpu) -> HostFacts {
     let capabilities = device_capabilities(gpu.device());
     let vendor = gpu.vendor().ok();
@@ -211,6 +212,9 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
         bounded_offsets: ravana_sys::layer::layered()
             && nvidia
             && switch("RAVANA_LAYER_BOUNDED_OFFSETS").as_deref() != Some("0"),
+        buffer_records: false,
+        split_first: 0,
+        fed_path: false,
     }
 }
 
