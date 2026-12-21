@@ -38,7 +38,6 @@ use ravana_core::config::{Config, ConfigOverrides};
 use ravana_core::switches::{Flag, Rule, Text};
 use ravana_programs::cache::Cache;
 use ravana_programs::container::{Container, Tag};
-use ravana_programs::dxil::container::Kind as ProgramKind;
 use ravana_programs::emit::exports::written_in;
 use ravana_programs::emit::quad_mask;
 use ravana_programs::emit::screen_effects::EffectsLeftOut;
@@ -415,20 +414,16 @@ fn form_of(shader: &Shader, form: Form) -> Translated {
 /// The pixel stage of pipelines without one, for their draws the console
 /// limits to some pixels of each quad, reading the position the stage
 /// before writes in `row`: a shader of its own, its translation made at
-/// once, one for each row. It reads the mask at a row the driver cannot
-/// know where the run's pixel programs hide their rows
-/// ([`Translator::hides_pixel_rows`]).
+/// once, one for each row.
 pub fn mask_stage(row: u32) -> Arc<Shader> {
     static STAGES: Mutex<Vec<(u32, Arc<Shader>)>> = Mutex::new(Vec::new());
     let mut stages = STAGES.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((_, shader)) = stages.iter().find(|(made_for, _)| *made_for == row) {
         return Arc::clone(shader);
     }
-    let hide = translator().is_some_and(Translator::hides_pixel_rows);
     let mut bytes = MASK_STAGE.to_vec();
     bytes.extend(row.to_le_bytes());
-    bytes.push(u8::from(hide));
-    let program = quad_mask::mask_stage(row, hide);
+    let program = quad_mask::mask_stage(row);
     let translation = Arc::new(Translation::new(
         program,
         (Stores::default(), [0; 3], Vec::new()),
@@ -564,15 +559,6 @@ impl Translator {
     /// The fingerprint of its translations.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
-    }
-
-    /// Whether its pixel programs read their user words at their rows plus
-    /// the host's zero word, so the driver cannot know the rows: on an
-    /// NVIDIA card unless `RAVANA_USER_ZERO` is `0`.
-    pub const fn hides_pixel_rows(&self) -> bool {
-        self.options
-            .host
-            .hides_rows(&self.options.switches, ProgramKind::Pixel)
     }
 
     /// The translation of the container `data` of a shader of `stage`
@@ -929,7 +915,7 @@ mod tests {
     /// says.
     fn masked(again: Option<Asked>) -> Translation {
         Translation::new(
-            quad_mask::mask_stage(0, false),
+            quad_mask::mask_stage(0),
             (Stores::default(), [0; 3], Vec::new()),
             again,
         )

@@ -465,8 +465,7 @@ fn static_samplers_go_around_the_library() {
 /// mask stage for the row its vertex program writes its position in, 0
 /// here, with every sample written: on WARP and the card it is made as the
 /// plain pipeline is, under a name of its own, its pixel stage reading the
-/// quad-mask word, and the host's zero word too where the run's pixel
-/// programs hide their rows from the driver.
+/// quad-mask word.
 #[test]
 fn quad_mask_variants_take_the_mask_stage() {
     let Some(vertex) = compiled(VERTEX, "vs_6_6") else {
@@ -505,13 +504,8 @@ fn quad_mask_variants_take_the_mask_stage() {
         assert_ne!(plain_made.key, masked_made.key);
         assert_eq!(masked_made.stages.len(), 2);
         let words = &masked_made.stages[1].translation.program.user_words;
+        assert_eq!(words.len(), 1);
         assert_eq!(words[0].kind, WordKind::Host(HostWord::QuadMask));
-        let hides = crate::pipeline::translation::translator()
-            .is_some_and(crate::pipeline::translation::Translator::hides_pixel_rows);
-        assert_eq!(words.len(), if hides { 2 } else { 1 });
-        if hides {
-            assert_eq!(words[1].kind, WordKind::Host(HostWord::Zero));
-        }
         drop(kept);
         let _ = std::fs::remove_dir_all(&place);
     }

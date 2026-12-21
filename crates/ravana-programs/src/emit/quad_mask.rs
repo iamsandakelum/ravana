@@ -81,50 +81,28 @@ pub fn position_row(container: &[u8]) -> Option<u32> {
         .map(|(row, _)| row)
 }
 
-/// The user word the stage reads the host's zero word as, where it hides
-/// the mask's row ([`HostWord::Zero`]).
-const ZERO_INDEX: u32 = 1;
-
 /// The pixel stage of a pipeline without one, for its draws the console
 /// limits to some pixels of each quad: it reads the position the stage
 /// before writes in `row`, discards each pixel the host word leaves out
 /// and writes nothing, so what the draw leaves is the depth and stencil of
-/// the pixels kept. Where `hide`, as for every pixel program on a card
-/// whose driver hands some reads of a root constant at a row it knows an
-/// earlier draw's value, it reads the mask at its row plus the host's zero
-/// word, user word 1, so the driver cannot know the row when it builds the
-/// pipeline.
-pub fn mask_stage(row: u32, hide: bool) -> HostProgram {
+/// the pixels kept.
+pub fn mask_stage(row: u32) -> HostProgram {
     let mut program = Program::new(Shape::Pixel { early_depth: false }, 0);
     program.inputs = vec![position(row)];
     let entry = program.entry;
-    let mask = if hide {
-        let zero = program.user_word(ZERO_INDEX);
-        program.user_word_hidden(0, zero)
-    } else {
-        program.user_word(0)
-    };
+    let mask = program.user_word(0);
     program.discard_outside_quad(entry, 0, mask);
     program.module.ret(entry);
     let finished: Finished = program.finish(Passes::ALL);
-    let mut user_words = vec![UserWord {
-        index: 0,
-        slot: 0,
-        kind: WordKind::Host(HostWord::QuadMask),
-        dword: 0,
-    }];
-    if hide {
-        user_words.push(UserWord {
-            index: ZERO_INDEX,
-            slot: 0,
-            kind: WordKind::Host(HostWord::Zero),
-            dword: 0,
-        });
-    }
     HostProgram {
         kind: Kind::Pixel,
         finished,
-        user_words,
+        user_words: vec![UserWord {
+            index: 0,
+            slot: 0,
+            kind: WordKind::Host(HostWord::QuadMask),
+            dword: 0,
+        }],
         sampler_words: Vec::new(),
         static_samplers: Vec::new(),
         views: Vec::new(),
