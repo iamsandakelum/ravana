@@ -26,9 +26,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_TYPE_GLOBAL, D3D12_GLOBAL_BARRIER, ID3D12GraphicsCommandList7,
 };
 
-/// How far the title's barriers are passed: `RAVANA_TITLE_BARRIERS`, 1 for
-/// their scopes, the default, 2 for their textures' layouts too, 0 for
-/// neither.
+/// How far the title's barriers are passed: `RAVANA_TITLE_BARRIERS`, 0 for
+/// neither, the default, 1 for their scopes, 2 for their textures' layouts
+/// too.
 static TITLE_BARRIERS: Number = Number::new("RAVANA_TITLE_BARRIERS");
 
 /// The level that passes the title's barriers with their own scopes.
@@ -413,7 +413,7 @@ pub fn level() -> u8 {
         0 => {}
         tested => return tested,
     }
-    match TITLE_BARRIERS.or(1) {
+    match TITLE_BARRIERS.or(0) {
         1 => SCOPES,
         2 => LAYOUTS,
         _ => 0,
