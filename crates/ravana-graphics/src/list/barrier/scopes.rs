@@ -7,8 +7,11 @@
 //! entry gives its sync and access too, which orders writes the layout
 //! does not change for, two dispatches writing one texture among them;
 //! its layout stays with the list, which moves each copy to what its uses
-//! ask. An entry that orders nothing, its sync before or after none, is
-//! dropped; a value outside the title's own mappings of its states, a
+//! ask. An entry whose sync before is none, the acquire that follows a
+//! release, is dropped; one whose sync after is none, a release, waits for
+//! the work of its own stages before all work after it
+//! (`RAVANA_TITLE_RELEASES`), as the global barrier it becomes cannot tie
+//! it to its acquire on the same texture; a value outside the title's own mappings of its states, a
 //! group of a kind not known or of more than 1,024 records, and a call of
 //! more than 256 groups become one full barrier. An entry ordering the
 //! argument fetch also orders the clamp's read of the record, a compute
@@ -20,7 +23,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use ravana_core::switches::Number;
+use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
     D3D12_BARRIER_TYPE_GLOBAL, D3D12_GLOBAL_BARRIER, ID3D12GraphicsCommandList7,
@@ -33,6 +36,11 @@ static TITLE_BARRIERS: Number = Number::new("RAVANA_TITLE_BARRIERS");
 
 /// The level that passes the title's barriers with their own scopes.
 pub const SCOPES: u8 = 1;
+
+/// Whether an entry of the title's whose sync after is none, a release,
+/// waits for its stages' work before all work after it, rather than being
+/// dropped: `RAVANA_TITLE_RELEASES`, on unless 0.
+static RELEASES: Flag = Flag::new("RAVANA_TITLE_RELEASES", Rule::OnUnlessZero);
 
 /// The level that passes their textures' layouts too, [`super::layouts`].
 pub const LAYOUTS: u8 = 2;
@@ -226,6 +234,8 @@ pub struct Read {
     pub kept: Vec<Scope>,
     /// Entries dropped as ordering nothing.
     pub dropped: u64,
+    /// Releases kept as waits for their stages before all later work.
+    pub released: u64,
     /// Entries or groups made full.
     pub full: u64,
     /// Entries given any access.
@@ -266,18 +276,31 @@ impl Read {
 
     /// Takes one entry of `scope`: made full, dropped, or kept for the
     /// clamp and with any access where no global barrier may have its
-    /// pair.
+    /// pair, a release kept as `RAVANA_TITLE_RELEASES` says.
     pub fn take(&mut self, scope: Scope) {
+        self.take_with(scope, RELEASES.on());
+    }
+
+    /// Takes one entry of `scope` as [`Read::take`] does, a release, its
+    /// sync after none, kept as a wait for its stages before all later work
+    /// with any access after where `keep_releases`, else dropped; an
+    /// entry whose sync before is none is dropped.
+    pub fn take_with(&mut self, scope: Scope, keep_releases: bool) {
         if !scope.known() {
             self.full += 1;
             self.keep(FULL);
             return;
         }
-        if scope.sync[0] == SYNC_NONE || scope.sync[1] == SYNC_NONE {
+        if scope.sync[0] == SYNC_NONE || (scope.sync[1] == SYNC_NONE && !keep_releases) {
             self.dropped += 1;
             return;
         }
         let mut scope = scope.for_the_clamp();
+        if scope.sync[1] == SYNC_NONE {
+            scope.sync[1] = SYNC_ALL;
+            scope.access[1] = ACCESS_COMMON;
+            self.released += 1;
+        }
         if !scope.global_takes() {
             scope.access = [ACCESS_COMMON, ACCESS_COMMON];
             self.any_access += 1;
@@ -586,10 +609,12 @@ enum Counted {
     /// Those moved at the point of the move before them, nothing but state
     /// calls and barriers recorded between.
     JoinedMoves = 12,
+    /// Releases kept as waits for their stages before all later work.
+    Released = 13,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 13;
+const COUNTED: usize = 14;
 
 /// How many kinds of a list's moves of textures by legacy barriers
 /// [`moved`] takes, in order: every move; those for a call of the title's
@@ -643,6 +668,7 @@ pub fn counted(read: &Read) {
         u64::try_from(read.kept.len()).unwrap_or(u64::MAX),
     );
     tally(Counted::Dropped, read.dropped);
+    tally(Counted::Released, read.released);
     tally(Counted::Full, read.full);
     tally(Counted::AnyAccess, read.any_access);
     tally(Counted::Textures, read.textures);
@@ -702,6 +728,7 @@ fn speak(frames: u64, _long: bool) {
         calls = %per(Counted::Calls),
         kept = %per(Counted::Kept),
         dropped = %per(Counted::Dropped),
+        released = %per(Counted::Released),
         full = %per(Counted::Full),
         any_access = %per(Counted::AnyAccess),
         textures = %per(Counted::Textures),

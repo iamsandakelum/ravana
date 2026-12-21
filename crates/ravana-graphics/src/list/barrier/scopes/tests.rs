@@ -148,18 +148,20 @@ fn global_barriers_take_pairs_one_layout_allows() {
 }
 
 /// An entry with a value the title's mappings do not give is a full
-/// barrier; one ordering nothing is dropped; one ordering the argument
-/// fetch orders the clamp's read too; a pair no global barrier takes keeps
-/// its syncs with any access; a scope is kept once.
+/// barrier; one whose sync before is none, an acquire, is dropped; a
+/// release, its sync after none, is dropped where releases are not kept;
+/// one ordering the argument fetch orders the clamp's read too; a pair no
+/// global barrier takes keeps its syncs with any access; a scope is kept
+/// once.
 #[test]
 fn entries_are_taken_by_their_values() {
     let mut read = Read::default();
-    read.take(scope([0x2, 0x1], [0, 0]));
-    read.take(scope([0, 0x80], [0x8000_0000, 0x10]));
-    read.take(scope([0x80, 0], [0x10, 0x8000_0000]));
-    read.take(scope([0x80, 0x800], [0x10, 0x200]));
-    read.take(scope([0x40, 0x10], [0x8, 0x80]));
-    read.take(scope([0x40, 0x10], [0x8, 0x80]));
+    read.take_with(scope([0x2, 0x1], [0, 0]), false);
+    read.take_with(scope([0, 0x80], [0x8000_0000, 0x10]), false);
+    read.take_with(scope([0x80, 0], [0x10, 0x8000_0000]), false);
+    read.take_with(scope([0x80, 0x800], [0x10, 0x200]), false);
+    read.take_with(scope([0x40, 0x10], [0x8, 0x80]), false);
+    read.take_with(scope([0x40, 0x10], [0x8, 0x80]), false);
     assert_eq!(
         read.kept,
         [
@@ -169,6 +171,27 @@ fn entries_are_taken_by_their_values() {
         ]
     );
     assert_eq!((read.full, read.dropped, read.any_access), (1, 2, 2));
+    assert_eq!(read.released, 0);
+}
+
+/// Where releases are kept, a release becomes a wait for its own stages'
+/// work before all later work, with any access after, counted, while the
+/// acquire after it, its sync before none, is still dropped: the order a
+/// read of a texture and the next write of it had through the pair stays.
+#[test]
+fn releases_wait_for_their_stages() {
+    let mut read = Read::default();
+    read.take_with(scope([0x80, 0], [0x80, 0x8000_0000]), true);
+    read.take_with(scope([0, 0x20], [0x8000_0000, 0x200]), true);
+    read.take_with(scope([0x10 | 0x80, 0], [0x80, 0x8000_0000]), true);
+    assert_eq!(
+        read.kept,
+        [
+            scope([0x80, 0x1], [0x80, 0]),
+            scope([0x10 | 0x80, 0x1], [0x80, 0]),
+        ]
+    );
+    assert_eq!((read.released, read.dropped, read.any_access), (2, 1, 0));
 }
 
 /// Entries are counted by kind: a UAV write ordered without a layout
