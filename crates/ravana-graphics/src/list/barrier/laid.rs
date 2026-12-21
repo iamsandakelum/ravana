@@ -642,13 +642,19 @@ const FIRST_NOTES: usize = 8;
 /// Notes kept to be told as they come, each once, and how many were told.
 type Firsts<T> = Mutex<(Vec<T>, usize)>;
 
-/// A disagreement: the copy's PC format, width, height and PC flags, the
-/// range, the layout before stated and the one the copy was in, and the
-/// use of Ravana's own that left it there, none for the title's own.
-type Disagreement = (u32, u64, u32, u32, [u32; 6], [u32; 2], Option<Own>);
+/// A note of a laid copy's subresources: the copy's PC format, width,
+/// height and PC flags, the range, two layouts, and the use of Ravana's
+/// own that left them where they were, none for the title's own.
+type CopyNote = (u32, u64, u32, u32, [u32; 6], [u32; 2], Option<Own>);
 
-/// The first entries whose layout before was not the copy's.
-static DISAGREEMENTS: Firsts<Disagreement> = Mutex::new((Vec::new(), 0));
+/// The first entries whose layout before was not the copy's: the layout
+/// stated and the one the copy was in.
+static DISAGREEMENTS: Firsts<CopyNote> = Mutex::new((Vec::new(), 0));
+
+/// The first moves lead-ins recorded to where a barrier of the title's
+/// states a copy, elsewhere than the title last stated it: the layout it
+/// was in and the one stated.
+static STATED: Firsts<CopyNote> = Mutex::new((Vec::new(), 0));
 
 /// The first stages, accesses and layouts outside the title's mappings,
 /// each side's: syncs, accesses and layouts.
@@ -690,18 +696,33 @@ fn untold<T>(firsts: &Firsts<T>, say: impl Fn(&T) -> String) -> Vec<String> {
 pub fn disagreed(copy: &PcTexture, range: [u32; 6], [stated, was]: [u32; 2], by: Option<Own>) {
     tally(Counted::Disagreed, 1);
     own::count(by, own::Fix::Disagreed, 1);
-    note(&DISAGREEMENTS, || {
-        let description = unsafe { copy.texture().GetDesc() };
-        (
-            copy.format(),
-            description.Width,
-            description.Height,
-            copy.flags(),
-            range,
-            [stated, was],
-            by,
-        )
-    });
+    note(&DISAGREEMENTS, || copy_note(copy, range, [stated, was], by));
+}
+
+/// Counts a lead-in's move of the subresources `range` of the laid copy
+/// `copy` from `layout[0]` to `layout[1]`, where a barrier of the title's
+/// states them, elsewhere than the title last stated them, as the use of
+/// Ravana's own `by` left them, none where none did; the first kept to be
+/// told.
+pub fn led_to_stated(copy: &PcTexture, range: [u32; 6], layout: [u32; 2], by: Option<Own>) {
+    tally(Counted::Stated, 1);
+    own::count(None, own::Fix::Stated, 1);
+    note(&STATED, || copy_note(copy, range, layout, by));
+}
+
+/// The note of `copy`'s subresources `range` with `layouts`, left where
+/// they were by `by`.
+fn copy_note(copy: &PcTexture, range: [u32; 6], layouts: [u32; 2], by: Option<Own>) -> CopyNote {
+    let description = unsafe { copy.texture().GetDesc() };
+    (
+        copy.format(),
+        description.Width,
+        description.Height,
+        copy.flags(),
+        range,
+        layouts,
+        by,
+    )
 }
 
 /// Counts a legacy state given for a laid copy in `layout`, `None` for
@@ -718,9 +739,9 @@ pub fn near_state(layout: Option<u32>) {
     NEAR_SEEN.fetch_or(bit, Ordering::Relaxed);
 }
 
-/// Tells the first notes not told yet: disagreements as warnings, stages
-/// and accesses outside the mappings and the layouts legacy states stand
-/// for only nearly as they come.
+/// Tells the first notes not told yet: disagreements as warnings, moves to
+/// stated layouts, stages and accesses outside the mappings and the
+/// layouts legacy states stand for only nearly as they come.
 fn tell_notes() {
     let disagreements = untold(
         &DISAGREEMENTS,
@@ -733,6 +754,18 @@ fn tell_notes() {
     );
     if !disagreements.is_empty() {
         tracing::warn!(target: "host", entries = %disagreements.join("; "), "entries of the title's barriers stated a layout before that a laid copy was not in (RAVANA_TITLE_BARRIERS=2)");
+    }
+    let stated = untold(
+        &STATED,
+        |&(format, width, height, flags, range, [was, stated], by)| {
+            format!(
+                "format {format} {width}x{height} flags {flags:#x} range {range:?}: was {was}, stated {stated}, left by {}",
+                own::name_of(by)
+            )
+        },
+    );
+    if !stated.is_empty() {
+        tracing::info!(target: "host", moves = %stated.join("; "), "laid copies the lead-ins moved to where a barrier of the title's states them, elsewhere than the title last stated them (RAVANA_TITLE_BARRIERS=2)");
     }
     let unknowns = untold(&UNKNOWNS, |side| {
         format!(

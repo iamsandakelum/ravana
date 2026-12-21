@@ -550,8 +550,10 @@ unsafe fn move_copies(host: &mut HostList, barriers: &[TitleBarrier]) -> bool {
 }
 
 /// Whether the title's barriers are passed with their own scopes: asked
-/// for, [`scopes::wanted`], on a device that takes enhanced barriers. The
-/// first ask with a host tells the level in use, [`tell_level`].
+/// for, [`scopes::wanted`], on a device that takes enhanced barriers, and
+/// with their layouts asked for too, on one that makes resources in a
+/// layout, as the scopes alone let the sun's shadows flicker. The first ask
+/// with a host tells the level in use, [`tell_level`].
 fn with_scopes() -> bool {
     let Some(host) = crate::host::host() else {
         return false;
@@ -559,7 +561,15 @@ fn with_scopes() -> bool {
     if !LEVEL_TOLD.load(Ordering::Relaxed) {
         tell_level(host);
     }
-    scopes::wanted() && *ENHANCED.get_or_init(|| takes_enhanced(host.device()))
+    scopes::wanted()
+        && *ENHANCED.get_or_init(|| takes_enhanced(host.device()))
+        && (!layouts::wanted() || lays(host))
+}
+
+/// Whether `host`'s device makes resources in a layout,
+/// `ID3D12Device10`, asked once.
+fn lays(host: &crate::host::Host) -> bool {
+    *LAID.get_or_init(|| host.device().cast::<ID3D12Device10>().is_ok())
 }
 
 /// Whether the host's device makes resources in a layout, asked once.
@@ -571,17 +581,17 @@ static LEVEL_TOLD: AtomicBool = AtomicBool::new(false);
 /// Tells once the level of the title's barriers asked for,
 /// `RAVANA_TITLE_BARRIERS`, and the one in use on `host`'s device: scopes
 /// need enhanced barriers, layouts a device that makes resources in a
-/// layout too.
+/// layout too, else neither is used.
 fn tell_level(host: &crate::host::Host) {
     if LEVEL_TOLD.swap(true, Ordering::Relaxed) {
         return;
     }
     let asked = scopes::level();
     let enhanced = *ENHANCED.get_or_init(|| takes_enhanced(host.device()));
-    let laid = *LAID.get_or_init(|| host.device().cast::<ID3D12Device10>().is_ok());
+    let laid = lays(host);
     let used = match asked {
         scopes::LAYOUTS if enhanced && laid => scopes::LAYOUTS,
-        scopes::SCOPES | scopes::LAYOUTS if enhanced => scopes::SCOPES,
+        scopes::SCOPES if enhanced => scopes::SCOPES,
         _ => 0,
     };
     tracing::info!(target: "host", asked, used, enhanced, laid, "the title's barriers: the level asked for and the one in use (RAVANA_TITLE_BARRIERS), the device taking enhanced barriers and making resources in a layout");
@@ -599,10 +609,7 @@ pub fn with_layouts() -> bool {
 /// `with_scopes`, on a device that makes resources in a layout,
 /// `ID3D12Device10`.
 pub fn may_lay() -> bool {
-    with_scopes()
-        && crate::host::host().is_some_and(|host| {
-            *LAID.get_or_init(|| host.device().cast::<ID3D12Device10>().is_ok())
-        })
+    with_scopes() && crate::host::host().is_some_and(lays)
 }
 
 /// `SyncTopOfPipeX(flags, control, address, size)`, a cache action: 0;

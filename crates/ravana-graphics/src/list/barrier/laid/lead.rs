@@ -21,7 +21,7 @@ use windows::core::Interface;
 
 use super::here::How;
 use super::own::{self, Fix, Own};
-use super::{ACCESS_NO_ACCESS, Counted, SYNC_NONE, disagreed, tally};
+use super::{ACCESS_NO_ACCESS, Counted, SYNC_NONE, disagreed, led_to_stated, tally};
 use crate::list::barrier::layouts::{self, UNDEFINED, WHOLE};
 use crate::list::barrier::scopes::{self, TitleTexture};
 use crate::list::host::Lay;
@@ -223,9 +223,8 @@ pub fn submitted(laid: &[Lay], moves: &[Move]) {
                 tally(Counted::Returned, 1);
             }
             Why::Stated => {
+                led_to_stated(&moved.copy, moved.range, moved.layout, kept.left_by());
                 kept.returned(moved.range, moved.layout[1]);
-                own::count(None, Fix::Stated, 1);
-                tally(Counted::Stated, 1);
             }
         }
         name(&mut named, any_astray, &moved.copy, kept.astray());

@@ -30,8 +30,8 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 /// How far the title's barriers are passed: `RAVANA_TITLE_BARRIERS`, 0 for
-/// neither, the default, 1 for their scopes, 2 for their textures' layouts
-/// too.
+/// neither, 1 for their scopes, 2, the default, for their textures'
+/// layouts too.
 static TITLE_BARRIERS: Number = Number::new("RAVANA_TITLE_BARRIERS");
 
 /// The level that passes the title's barriers with their own scopes.
@@ -47,7 +47,7 @@ pub const LAYOUTS: u8 = 2;
 
 /// The level a test holding the card passes the title's barriers at
 /// whatever the switch says, on every thread, the list threads among them;
-/// 0 to leave it to the switch.
+/// 0 to leave it to the switch, [`UNASKED`] under test.
 #[cfg(test)]
 pub(crate) static TESTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -441,15 +441,21 @@ unsafe fn read_into(
     read
 }
 
+/// The level where `RAVANA_TITLE_BARRIERS` asks none: layouts; under test
+/// neither, as the tests that set no level, [`TESTED`], record none of the
+/// title's barriers and check Ravana's own moves at each use.
+const UNASKED: i64 = if cfg!(test) { 0 } else { 2 };
+
 /// How far the title's barriers are passed, [`SCOPES`], [`LAYOUTS`] or 0
-/// for neither: as `RAVANA_TITLE_BARRIERS` asks, or a test on this thread.
+/// for neither: as `RAVANA_TITLE_BARRIERS` asks, [`UNASKED`] where it asks
+/// none, or a test on this thread.
 pub fn level() -> u8 {
     #[cfg(test)]
     match TESTED.load(Ordering::Relaxed) {
         0 => {}
         tested => return tested,
     }
-    match TITLE_BARRIERS.or(0) {
+    match TITLE_BARRIERS.or(UNASKED) {
         1 => SCOPES,
         2 => LAYOUTS,
         _ => 0,

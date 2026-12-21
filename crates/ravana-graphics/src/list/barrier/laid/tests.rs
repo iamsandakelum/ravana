@@ -882,6 +882,14 @@ fn title_barriers_stating_elsewhere_are_led_there() {
     };
     run_alone(host, stating);
     assert_eq!(fixed_since(before), [0, 0, 0, 0, 1]);
+    assert!(
+        super::STATED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .iter()
+            .any(|note| note.0 == 19 && note.5 == [DIRECT_GENERIC_READ, GENERIC_READ])
+    );
     assert_eq!(kept_layout(&copy), Some(DEPTH_STENCIL_WRITE));
     assert!(where_stated(&copy));
     let before = fixes();
