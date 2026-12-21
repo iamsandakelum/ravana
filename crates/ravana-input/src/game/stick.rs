@@ -176,9 +176,12 @@ impl Readers {
     /// The input the stick is the game's for, by its name's hash, while it
     /// is the game's for something other than its camera: a minigame's
     /// input that reads it, or, while none looks around, the wheel's
-    /// selection on foot, `seated` saying whether the player sits in a
-    /// vehicle, where a pointer held on the radio's list would keep
-    /// changing the station. Another input leaves the mouse to the camera.
+    /// selection or any other input that reads it, on foot, `seated` saying
+    /// whether the player sits in a vehicle, where a pointer held on the
+    /// radio's list would keep changing the station. Scripts' minigames
+    /// read the stick through inputs of their own: a breathing exercise
+    /// turned the camera's look off and left the mouse turning a camera
+    /// that no longer looked.
     #[must_use]
     pub(crate) const fn given_to(self, seated: bool) -> Option<u32> {
         if let Some(hash) = self.minigame {
@@ -187,7 +190,10 @@ impl Readers {
         if self.look || seated {
             return None;
         }
-        self.wheel
+        if let Some(hash) = self.wheel {
+            return Some(hash);
+        }
+        self.other
     }
 
     /// The inputs that read the stick, by their names' hashes, the first
@@ -461,9 +467,9 @@ mod tests {
         );
     }
 
-    /// The stick is given while a minigame's input or another input with
-    /// no look is live and on, and not otherwise; a table past its bounds
-    /// reads as nothing.
+    /// The stick is given while a minigame's input is live and on, or
+    /// another input with no look live, and not otherwise; a table past its
+    /// bounds reads as nothing.
     #[test]
     fn gives_the_stick_to_minigames_and_inputs_without_look() {
         assert!(ravana_sys::probe::install());
@@ -488,9 +494,10 @@ mod tests {
             "the camera keeps it while it looks"
         );
         set_live(&mut memory, 1, false);
-        assert!(
-            live.stick_readers().unwrap().given_to(false).is_none(),
-            "an input of no minigame leaves the mouse to the camera"
+        assert_eq!(
+            live.stick_readers().unwrap().given_to(false),
+            Some(0x1234_5678),
+            "with no look live, any input that reads the stick has the mouse"
         );
         turn_off(&mut memory, 3);
         assert!(
@@ -566,6 +573,23 @@ mod tests {
         looking.note(WHEEL[4]);
         looking.note(LOOK[0]);
         assert_eq!(looking.given_to(false), None);
+    }
+
+    /// A script's own input that reads the stick, with no look live, gives
+    /// it the pointer on foot, as a breathing exercise needs; not in a
+    /// vehicle, not while a look is live, and the wheel's selection first.
+    #[test]
+    fn scripts_own_inputs_take_the_stick_without_a_look() {
+        use super::WHEEL;
+        let mut script = Readers::default();
+        script.note(0xa6b7_69e9);
+        assert_eq!(script.given_to(false), Some(0xa6b7_69e9));
+        assert_eq!(script.given_to(true), None);
+        let mut looking = script;
+        looking.note(LOOK[0]);
+        assert_eq!(looking.given_to(false), None);
+        script.note(WHEEL[5]);
+        assert_eq!(script.given_to(false), Some(WHEEL[5]));
     }
 
     /// The left button is the melee attack's while the game has a melee
