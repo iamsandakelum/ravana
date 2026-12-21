@@ -523,20 +523,22 @@ fn own_work_takes_laid_copies_and_gives_them_back() {
     release_last(target);
 }
 
-/// The disagreements, moves led in, moves returned and barriers told
-/// counted since the meter last spoke.
-fn fixes() -> [u64; 4] {
+/// The disagreements, moves led in, moves returned, barriers told and
+/// moves led to where the title's barriers state counted since the meter
+/// last spoke.
+fn fixes() -> [u64; 5] {
     [
         Counted::Disagreed,
         Counted::LedIn,
         Counted::Returned,
         Counted::Told,
+        Counted::Stated,
     ]
     .map(|what| super::COUNTS[what as usize].load(Ordering::Relaxed))
 }
 
 /// What `fixes` counted from `before` to now.
-fn fixed_since(before: [u64; 4]) -> [u64; 4] {
+fn fixed_since(before: [u64; 5]) -> [u64; 5] {
     let now = fixes();
     std::array::from_fn(|at| now[at] - before[at])
 }
@@ -635,9 +637,9 @@ fn upscaler_outputs_are_led_in_and_told() {
     }
     TESTED.store(LAYOUTS, Ordering::Relaxed);
     let rounds = [
-        (GENERIC_READ, false, [0, 1, 0, 1]),
-        (RENDER_TARGET, false, [0, 1, 0, 1]),
-        (GENERIC_READ, true, [0, 0, 0, 0]),
+        (GENERIC_READ, false, [0, 1, 0, 1, 0]),
+        (RENDER_TARGET, false, [0, 1, 0, 1, 0]),
+        (GENERIC_READ, true, [0, 0, 0, 0, 0]),
     ];
     for (round, (stale, in_order, wanted)) in (0_u64..).zip(rounds) {
         let target = title_texture(
@@ -748,7 +750,7 @@ fn upscaler_outputs_left_elsewhere_are_returned() {
     run_in_order(host, vec![ahead, work]);
     assert!(!where_stated(&copy));
     run_alone(host, later);
-    assert_eq!(fixed_since(before), [0, 1, 1, 0]);
+    assert_eq!(fixed_since(before), [0, 1, 1, 0, 0]);
     assert_eq!(kept_layout(&copy), Some(GENERIC_READ));
     assert!(where_stated(&copy));
     assert_eq!(read_out(host, &copy), bytes);
@@ -823,7 +825,7 @@ fn upscaler_depths_are_led_in_and_told() {
         let mut ahead = HostList::fresh(host).unwrap();
         unsafe { record(&mut ahead, &[], &[anywhere(resource, [stale, now])]) };
         run_in_order(host, vec![ahead, work]);
-        assert_eq!(fixed_since(before), [0, 1, 0, 1], "round {round}");
+        assert_eq!(fixed_since(before), [0, 1, 0, 1, 0], "round {round}");
         assert_eq!(kept_layout(&copy), Some(DEPTH_STENCIL_WRITE));
         assert!(where_stated(&copy));
         drop(copy);
@@ -831,4 +833,71 @@ fn upscaler_depths_are_led_in_and_told() {
     }
     assert_eq!(crate::removal::layer_messages(host.device()), None);
     TESTED.store(0, Ordering::Relaxed);
+}
+
+/// On the card with the title's barriers passed with their layouts, the
+/// shape a session found on the scene's depth, a depth texture with a
+/// stencil plane: the title's barriers take it from depth write to generic
+/// read, then on to the direct queue's generic read, and a later barrier
+/// of the title's states it in generic read again, stated 1 was 19, left
+/// by the title. That list's lead-in takes the depth to generic read
+/// first, so the barrier finds it where it states: one move led to the
+/// stated layout, nothing disagreeing, and the depth ends in depth write,
+/// where that barrier put it and the title stated it. A barrier stating
+/// where the title left it leads nothing. The debug layer, when it is on,
+/// says nothing.
+#[test]
+fn title_barriers_stating_elsewhere_are_led_there() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    TESTED.store(LAYOUTS, Ordering::Relaxed);
+    let depth = title_texture(0x7721_0100_0000, 19, 0x2, DEPTH_STENCIL_WRITE);
+    let resource = depth.expose_provenance();
+    let (copy, _) = unsafe { copy_of(resource, Ask::Make) }.unwrap();
+    for layout in [
+        [DEPTH_STENCIL_WRITE, GENERIC_READ],
+        [GENERIC_READ, DIRECT_GENERIC_READ],
+    ] {
+        let mut list = HostList::fresh(host).unwrap();
+        unsafe { record(&mut list, &[], &[anywhere(resource, layout)]) };
+        run_alone(host, list);
+    }
+    assert_eq!(kept_layout(&copy), Some(DIRECT_GENERIC_READ));
+    let before = fixes();
+    let mut stating = HostList::fresh(host).unwrap();
+    unsafe {
+        record(
+            &mut stating,
+            &[],
+            &[anywhere(resource, [GENERIC_READ, DEPTH_STENCIL_WRITE])],
+        );
+    };
+    run_alone(host, stating);
+    assert_eq!(fixed_since(before), [0, 0, 0, 0, 1]);
+    assert_eq!(kept_layout(&copy), Some(DEPTH_STENCIL_WRITE));
+    assert!(where_stated(&copy));
+    let before = fixes();
+    let mut agreeing = HostList::fresh(host).unwrap();
+    unsafe {
+        record(
+            &mut agreeing,
+            &[],
+            &[anywhere(resource, [DEPTH_STENCIL_WRITE, GENERIC_READ])],
+        );
+    };
+    run_alone(host, agreeing);
+    assert_eq!(fixed_since(before), [0, 0, 0, 0, 0]);
+    assert_eq!(kept_layout(&copy), Some(GENERIC_READ));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+    TESTED.store(0, Ordering::Relaxed);
+    drop(copy);
+    release_last(depth);
 }

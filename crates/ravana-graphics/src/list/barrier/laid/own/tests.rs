@@ -10,7 +10,14 @@ fn counts_are_said_by_use() {
     assert_eq!(name_of(None), "the title");
     assert_eq!(name_of(Some(Own::Upscale)), "upscaler");
     assert_eq!(
-        words(&[("upscaler", [2, 0, 1, 0]), ("the title", [0, 0, 0, 3])]),
+        words(&[
+            ("upscaler", [2, 0, 1, 0, 0]),
+            ("the title", [0, 0, 0, 3, 0])
+        ]),
         "upscaler: led in 2, told 1; the title: disagreed 3"
+    );
+    assert_eq!(
+        words(&[("the title", [0, 0, 0, 0, 30])]),
+        "the title: led to stated 30"
     );
 }

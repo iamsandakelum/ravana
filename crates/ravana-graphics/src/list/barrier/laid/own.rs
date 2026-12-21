@@ -71,10 +71,13 @@ pub enum Fix {
     Told = 2,
     /// An entry stated a layout before that the copy was not in.
     Disagreed = 3,
+    /// A lead-in moved a copy to where a barrier of the title's states it,
+    /// elsewhere than the title last stated it.
+    Stated = 4,
 }
 
 /// How many kinds [`Fix`] names.
-const FIXES: usize = 4;
+const FIXES: usize = 5;
 
 /// The counts since the line last spoke, by use, the title's last.
 static BY_USE: [[AtomicU64; FIXES]; USES + 1] =
@@ -87,8 +90,9 @@ pub fn count(by: Option<Own>, fix: Fix, amount: u64) {
 }
 
 /// The counts since the last time asked, taken: for each use with any, its
-/// name and its moves led in and returned, barriers told and entries
-/// disagreeing, the title's last.
+/// name and its moves led in and returned, barriers told, entries
+/// disagreeing and moves led to where the title's barriers state, the
+/// title's last.
 pub fn taken() -> Vec<(&'static str, [u64; FIXES])> {
     let names = Own::ALL.map(Some);
     names
@@ -110,7 +114,7 @@ pub fn words(taken: &[(&'static str, [u64; FIXES])]) -> String {
     let said: Vec<String> = taken
         .iter()
         .map(|(name, counts)| {
-            let parts: Vec<String> = ["led in", "returned", "told", "disagreed"]
+            let parts: Vec<String> = ["led in", "returned", "told", "disagreed", "led to stated"]
                 .iter()
                 .zip(counts)
                 .filter(|&(_, &amount)| amount > 0)

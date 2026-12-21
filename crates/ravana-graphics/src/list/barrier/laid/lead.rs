@@ -2,9 +2,11 @@
 //! A list's own work on a copy its barriers had not named yet took the
 //! copy to be where the title's barriers recorded so far leave it, its
 //! start; the list's lead-in moves the copy there where the lists before
-//! left it elsewhere, and back to where the title last stated any copy an
-//! earlier list's own work left elsewhere, so no barrier of the list states
-//! a layout its copy is not in. The list's barriers then take each copy in
+//! left it elsewhere, back to where the title last stated any copy an
+//! earlier list's own work left elsewhere, and to where the list's first
+//! barrier naming a copy, one of the title's, states it where that is not
+//! where the title last stated it, so no barrier of the list states a
+//! layout its copy is not in. The list's barriers then take each copy in
 //! order, the title's putting it where they state, Ravana's own leaving
 //! where the title last stated it as it was; an entry whose layout before
 //! is not the copy's is counted with the use that left the copy there, and
@@ -46,6 +48,9 @@ pub enum Why {
     /// Back to where the title last stated it, from where an earlier list's
     /// own work left it.
     Back(Option<Own>),
+    /// To where the list's first barrier naming it, one of the title's,
+    /// states it, from where the title last stated it.
+    Stated,
 }
 
 /// The laid copies the lists submitted so far leave elsewhere than the
@@ -58,9 +63,11 @@ static ANY_ASTRAY: AtomicBool = AtomicBool::new(false);
 /// The moves the lead-in of a list whose barriers are `laid` records, the
 /// list's own work having chosen where it takes some copy in when
 /// `chose`: each copy left elsewhere than the title last stated it back
-/// there, and each subresource the list's own work took in a layout of
-/// its choosing moved to it, where the lists submitted so far leave them
-/// elsewhere; none to no layout, which any layout stands in for.
+/// there, each subresource the list's own work took in a layout of its
+/// choosing moved to it, and each the list's first barrier naming it, one
+/// of the title's, states elsewhere than the title last stated it moved
+/// there, where the lists submitted so far leave them elsewhere; none to
+/// no layout, which any layout stands in for.
 pub fn moves(laid: &[Lay], chose: bool) -> Vec<Move> {
     let mut copies: Vec<Arc<PcTexture>> = if ANY_ASTRAY.load(Ordering::Acquire) {
         ASTRAY
@@ -72,13 +79,14 @@ pub fn moves(laid: &[Lay], chose: bool) -> Vec<Move> {
     } else {
         Vec::new()
     };
-    if chose {
-        for lay in laid {
-            if matches!(lay.how, How::Start(_))
-                && !copies.iter().any(|known| Arc::ptr_eq(known, &lay.copy))
-            {
-                copies.push(Arc::clone(&lay.copy));
-            }
+    for lay in laid {
+        let leads = match lay.how {
+            How::Start(_) => chose,
+            How::Title => lay.layout[0] != UNDEFINED,
+            How::Told { .. } | How::Own(_) => false,
+        };
+        if leads && !copies.iter().any(|known| Arc::ptr_eq(known, &lay.copy)) {
+            copies.push(Arc::clone(&lay.copy));
         }
     }
     copies
@@ -88,8 +96,9 @@ pub fn moves(laid: &[Lay], chose: bool) -> Vec<Move> {
 }
 
 /// The moves of the lead-in of a list whose barriers are `laid` for
-/// `copy`, as [`moves`] has them: the whole copy where every subresource
-/// moves alike, else each by its index.
+/// `copy`, as [`moves`] has them, each subresource's by the list's first
+/// entry naming it: the whole copy where every subresource moves alike,
+/// else each by its index.
 fn moves_of(copy: &Arc<PcTexture>, laid: &[Lay]) -> Vec<Move> {
     let Some(kept) = copy.laid() else {
         return Vec::new();
@@ -101,18 +110,28 @@ fn moves_of(copy: &Arc<PcTexture>, laid: &[Lay]) -> Vec<Move> {
     let mut targets: Vec<Option<(u32, Why)>> = (0..count)
         .map(|index| kept.back(index).map(|layout| (layout, back)))
         .collect();
+    let mut named_yet = vec![false; targets.len()];
     for lay in laid.iter().filter(|lay| Arc::ptr_eq(&lay.copy, copy)) {
-        let How::Start(own) = lay.how else {
-            continue;
-        };
-        let target = (lay.layout[0] != UNDEFINED).then_some((lay.layout[0], Why::Start(own)));
+        let before = lay.layout[0];
         let named = layouts::named(shape, lay.range).unwrap_or_else(|| (0..count).collect());
         for index in named {
-            if let Some(place) = usize::try_from(index)
-                .ok()
-                .and_then(|index| targets.get_mut(index))
-            {
-                *place = target;
+            let Some(at) = usize::try_from(index).ok() else {
+                continue;
+            };
+            let (Some(seen), Some(place)) = (named_yet.get_mut(at), targets.get_mut(at)) else {
+                continue;
+            };
+            if std::mem::replace(seen, true) {
+                continue;
+            }
+            match lay.how {
+                How::Start(own) => {
+                    *place = (before != UNDEFINED).then_some((before, Why::Start(own)));
+                }
+                How::Title if before != UNDEFINED && before != kept.title_at(index) => {
+                    *place = Some((before, Why::Stated));
+                }
+                How::Title | How::Told { .. } | How::Own(_) => {}
             }
         }
     }
@@ -202,6 +221,11 @@ pub fn submitted(laid: &[Lay], moves: &[Move]) {
                 kept.returned(moved.range, moved.layout[1]);
                 own::count(by, Fix::Returned, 1);
                 tally(Counted::Returned, 1);
+            }
+            Why::Stated => {
+                kept.returned(moved.range, moved.layout[1]);
+                own::count(None, Fix::Stated, 1);
+                tally(Counted::Stated, 1);
             }
         }
         name(&mut named, any_astray, &moved.copy, kept.astray());

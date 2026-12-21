@@ -621,10 +621,14 @@ pub enum Counted {
     /// Barriers of the title's told the layout before that Ravana's own
     /// work left their copies in, where they stated another.
     Told = 15,
+    /// Moves lead-ins recorded taking laid copies to where their lists'
+    /// first barriers naming them, the title's, state them, elsewhere than
+    /// the title last stated them.
+    Stated = 16,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 16;
+const COUNTED: usize = 17;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -793,8 +797,9 @@ fn speak(frames: u64, _long: bool) {
         led_in = counts[Counted::LedIn as usize],
         returned = counts[Counted::Returned as usize],
         told = counts[Counted::Told as usize],
+        stated = counts[Counted::Stated as usize],
         by_use = %own::words(&own::taken()),
-        "the title's texture barriers per frame on the layouts it states (RAVANA_TITLE_BARRIERS=2), and the pool's textures it took into use for its shaders given zeros, cleared or copied into, and left (RAVANA_POOL_ZEROS); in the second, laid copies the lead-ins took to where their lists' own work took them and back to where the title last stated them, the title's barriers told where Ravana's own work left their copies, and these with the entries that disagreed by the use that left each copy where it was"
+        "the title's texture barriers per frame on the layouts it states (RAVANA_TITLE_BARRIERS=2), and the pool's textures it took into use for its shaders given zeros, cleared or copied into, and left (RAVANA_POOL_ZEROS); in the second, laid copies the lead-ins took to where their lists' own work took them, back to where the title last stated them, and to where a barrier of the title's states them elsewhere than it last stated them, the title's barriers told where Ravana's own work left their copies, and these with the entries that disagreed by the use that left each copy where it was"
     );
     tell_notes();
 }

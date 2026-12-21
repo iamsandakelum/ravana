@@ -398,8 +398,9 @@ impl Kept {
         self.settle();
     }
 
-    /// A lead-in, submitted, takes the subresources `range` names back to
-    /// `layout` on the card, where the title last stated them.
+    /// A lead-in, submitted, takes the subresources `range` names to
+    /// `layout` on the card: back where the title last stated them, or
+    /// where the title's next barrier naming them states them.
     pub fn returned(&mut self, range: [u32; 6], layout: u32) {
         self.real.set(self.shape, range, layout);
         self.settle();
@@ -443,6 +444,11 @@ impl Kept {
     /// The layout on the card of subresource `index`.
     pub fn at(&self, index: u32) -> u32 {
         self.real.at(index)
+    }
+
+    /// The layout the title last stated subresource `index` in.
+    pub fn title_at(&self, index: u32) -> u32 {
+        self.title.as_ref().unwrap_or(&self.real).at(index)
     }
 
     /// The use of Ravana's own that left subresources elsewhere than the
