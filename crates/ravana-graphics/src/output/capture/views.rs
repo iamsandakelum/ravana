@@ -34,7 +34,7 @@ static CONSTANTS: Text = Text::new("RAVANA_CAPTURE_CONSTANTS");
 /// The most bytes of one constant view told.
 pub const CONSTANT_BYTES_MOST: u32 = 4096;
 
-/// The constant views [`CONSTANTS`] names.
+/// The constant views `CONSTANTS` names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Named {
     /// Every constant view.

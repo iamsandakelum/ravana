@@ -442,12 +442,12 @@ unsafe fn read_into(
 }
 
 /// The level where `RAVANA_TITLE_BARRIERS` asks none: layouts; under test
-/// neither, as the tests that set no level, [`TESTED`], record none of the
+/// neither, as the tests that set no level, `TESTED`, record none of the
 /// title's barriers and check Ravana's own moves at each use.
 const UNASKED: i64 = if cfg!(test) { 0 } else { 2 };
 
 /// How far the title's barriers are passed, [`SCOPES`], [`LAYOUTS`] or 0
-/// for neither: as `RAVANA_TITLE_BARRIERS` asks, [`UNASKED`] where it asks
+/// for neither: as `RAVANA_TITLE_BARRIERS` asks, `UNASKED` where it asks
 /// none, or a test on this thread.
 pub fn level() -> u8 {
     #[cfg(test)]

@@ -251,8 +251,8 @@ const fn may_begin_for(next: u64, last: u64, (from, frames): (u64, u64)) -> bool
     !in_burst(next, from, frames) && (last == NOT_BEGUN || next >= last + BEGUN_FOR_APART)
 }
 
-/// Begins a burst of `frames` frames, at most [`MOST_BURST`], at the next
-/// frame, for `why`, said, where [`may_begin_for`] lets it: for what the
+/// Begins a burst of `frames` frames, at most `MOST_BURST`, at the next
+/// frame, for `why`, said, where `may_begin_for` lets it: for what the
 /// runtime finds wrong while nobody is there to ask for one.
 pub fn begin_for(frames: u64, why: &str) {
     let next = crate::queue::presents() + 1;
