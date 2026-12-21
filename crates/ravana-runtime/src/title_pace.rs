@@ -5,8 +5,8 @@
 //! game's name. Code put in front of the movie thread's slot update notes
 //! the game's frame whenever a card the game's scenes show plays: a movie
 //! the scenes made or a timeline clip's movie (any but the world's screens
-//! and textures kept in time by their own clock), not stood at its last
-//! frame for more than 90 game frames. The movies the movie system plays by
+//! and textures kept in time by their own clock), not stood at one frame,
+//! its last or any other, for more than 90 game frames. The movies the movie system plays by
 //! itself in free play never count, so free play keeps its pace. Code put in
 //! the place of the timelines' clock picker holds every timeline's step to
 //! a thirtieth of a second while such a card has played within the last two
@@ -142,9 +142,9 @@ struct Playing {
     slot: usize,
     /// The card.
     card: Card,
-    /// The game frame since which it has stood at its last frame,
-    /// [`NEVER`] while it has not.
-    last_since: u64,
+    /// The game frame since which it has shown the same frame, [`NEVER`]
+    /// while it moves.
+    still_since: u64,
 }
 
 /// The cards playing, by slot, the cards told once, by type and hash, and
@@ -166,9 +166,11 @@ static CARDS: Mutex<Cards> = Mutex::new(Cards {
     pacing: None,
 });
 
-/// The game frames a scene's card may stand at its last frame and still
-/// keep the pacing on: three seconds at 30 frames a second, longer than
-/// any of the opening's cards stands there before its scene lets it go.
+/// The game frames a scene's card may stand at one frame, its last or any
+/// other, and still keep the pacing on: three seconds at 30 frames a
+/// second, longer than any of the opening's cards stands at its last frame
+/// before its scene lets it go; a card standing that long at its start
+/// plays nothing the timelines could wait for.
 const STUCK_FRAMES: u64 = 90;
 
 /// The slots the movie thread updated, by address, and the movies told as
@@ -226,32 +228,30 @@ fn is_card(kind: u16, state: u8) -> bool {
     PLAYING.contains(&state) && !NOT_CARDS.contains(&kind)
 }
 
-/// Whether `card` stands at its last frame: its frames known and its frame
-/// at or past the last, a frame of none (every bit set) not counted.
-const fn at_last(card: Card) -> bool {
-    card.frames != 0 && card.frame >= card.frames && card.frame != u32::MAX
-}
-
-/// The game frame since which `card`, seen at game frame `frame`, has stood
-/// at its last frame, `since` being the one noted before: kept while it
-/// stays there, `frame` when it has just come to it, [`NEVER`] while it is
-/// elsewhere or the game's frame is unknown.
-const fn last_since(since: u64, card: Card, frame: Option<u64>) -> u64 {
-    if !at_last(card) {
-        return NEVER;
-    }
-    if since != NEVER {
-        return since;
-    }
-    match frame {
-        Some(frame) => frame,
-        None => NEVER,
+/// The game frame since which `card`, seen at game frame `frame`, has
+/// stood at one frame, `since` being the one noted before and `before` the
+/// frame it showed then: kept while it shows the same frame, its last or
+/// any other, a frame of none (every bit set) among them; `frame` when it
+/// has just been seen standing; [`NEVER`] while it moves, when it is first
+/// seen, or while the game's frame is unknown.
+const fn still_since(since: u64, before: Option<u32>, card: Card, frame: Option<u64>) -> u64 {
+    match before {
+        Some(shown) if shown == card.frame => {
+            if since != NEVER {
+                return since;
+            }
+            match frame {
+                Some(frame) => frame,
+                None => NEVER,
+            }
+        }
+        _ => NEVER,
     }
 }
 
 /// Whether a card seen at game frame `frame` keeps the pacing on: one the
-/// game's scenes show (`scene`), and not stood at its last frame for more
-/// than [`STUCK_FRAMES`] since game frame `since`.
+/// game's scenes show (`scene`), and not stood at one frame for more than
+/// [`STUCK_FRAMES`] since game frame `since`.
 const fn paces(scene: bool, since: u64, frame: u64) -> bool {
     scene && (since == NEVER || frame.saturating_sub(since) <= STUCK_FRAMES)
 }
@@ -321,7 +321,7 @@ fn tell_plays(cards: &mut Cards, card: Card, scene: bool) {
 
 /// Notes the slot at `slot` as the movie thread updates it: a card playing
 /// is told the first time, and keeps the pacing on when a scene shows it
-/// and it has not stood at its last frame for more than [`STUCK_FRAMES`]; a
+/// and it has not stood at one frame for more than [`STUCK_FRAMES`]; a
 /// card that stopped is told with the frame it reached.
 fn note(slot: usize) {
     let card = card_of(slot);
@@ -335,30 +335,31 @@ fn note(slot: usize) {
     let since = match (card, at) {
         (Some(card), Some(at)) if cards.playing[at].card.hash == card.hash => {
             let entry = &mut cards.playing[at];
+            let before = entry.card.frame;
             entry.card = card;
-            entry.last_since = last_since(entry.last_since, card, frame);
-            entry.last_since
+            entry.still_since = still_since(entry.still_since, Some(before), card, frame);
+            entry.still_since
         }
         (Some(card), Some(at)) => {
             let entry = Playing {
                 slot,
                 card,
-                last_since: last_since(NEVER, card, frame),
+                still_since: NEVER,
             };
             let last = std::mem::replace(&mut cards.playing[at], entry).card;
             tracing::info!(target: "host", hash = format_args!("{:#010x}", last.hash), kind = last.kind, frame = last.frame, frames = last.frames, "a movie card stopped, its slot taken by the next (RAVANA_TITLE_PACE)");
             tell_plays(&mut cards, card, scene);
-            entry.last_since
+            entry.still_since
         }
         (Some(card), None) => {
             let entry = Playing {
                 slot,
                 card,
-                last_since: last_since(NEVER, card, frame),
+                still_since: NEVER,
             };
             tell_plays(&mut cards, card, scene);
             cards.playing.push(entry);
-            entry.last_since
+            entry.still_since
         }
         (None, Some(at)) => {
             let last = cards.playing.swap_remove(at).card;
@@ -527,8 +528,8 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Card, NEVER, STEP, STUCK_FRAMES, armed, at_last, hold_of, is_card, last_since, paced_step,
-        paces, within,
+        Card, NEVER, STEP, STUCK_FRAMES, armed, hold_of, is_card, paced_step, paces, still_since,
+        within,
     };
 
     /// A card of 300 frames showing `frame`.
@@ -541,29 +542,28 @@ mod tests {
         }
     }
 
-    /// A card stands at its last frame at or past its frames; not before,
-    /// not with its frames unknown, and not on a frame of none.
+    /// The game frame a card was first seen standing is kept while it shows
+    /// the same frame, its last, its start or none, and forgotten when it
+    /// moves; a card first seen, or an unknown game frame, notes nothing.
+    /// A scene's card that stood at its start, frame 2 of 1,088, held every
+    /// timeline for the rest of a mission before this.
     #[test]
-    fn cards_stand_at_their_last_frame_only_there() {
-        assert!(at_last(card(300)));
-        assert!(!at_last(card(299)));
-        assert!(!at_last(card(u32::MAX)));
-        assert!(!at_last(Card {
-            frames: 0,
-            ..card(1)
-        }));
-    }
-
-    /// The game frame a card came to its last frame is kept while it stays
-    /// there and forgotten when it leaves it; an unknown game frame notes
-    /// nothing.
-    #[test]
-    fn the_last_frame_is_timed_from_its_first_sight() {
-        assert_eq!(last_since(NEVER, card(300), Some(1_000)), 1_000);
-        assert_eq!(last_since(1_000, card(300), Some(1_050)), 1_000);
-        assert_eq!(last_since(1_000, card(1), Some(1_060)), NEVER);
-        assert_eq!(last_since(NEVER, card(120), Some(1_000)), NEVER);
-        assert_eq!(last_since(NEVER, card(300), None), NEVER);
+    fn a_card_standing_still_is_timed_from_its_first_sight() {
+        assert_eq!(still_since(NEVER, Some(300), card(300), Some(1_000)), 1_000);
+        assert_eq!(still_since(1_000, Some(300), card(300), Some(1_050)), 1_000);
+        assert_eq!(still_since(NEVER, Some(2), card(2), Some(1_000)), 1_000);
+        assert_eq!(
+            still_since(NEVER, Some(u32::MAX), card(u32::MAX), Some(1_000)),
+            1_000
+        );
+        assert_eq!(still_since(1_000, Some(120), card(121), Some(1_060)), NEVER);
+        assert_eq!(still_since(NEVER, None, card(300), Some(1_000)), NEVER);
+        assert_eq!(still_since(NEVER, Some(300), card(300), None), NEVER);
+        assert!(!paces(
+            true,
+            still_since(1_000, Some(2), card(2), Some(1_091)),
+            1_091
+        ));
     }
 
     /// Only a card the game's scenes show keeps the pacing on, at its last
