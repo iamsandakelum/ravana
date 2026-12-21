@@ -34,6 +34,11 @@ use ravana_title::hooks::{
 /// `RAVANA_TITLE_PACE`, on unless 0: timelines wait for the movie cards.
 static TITLE_PACE: Flag = Flag::new("RAVANA_TITLE_PACE", Rule::OnUnlessZero);
 
+/// `RAVANA_STEP_CAP`, a diagnostic on only at 1: every timeline's step held
+/// to a thirtieth of a second, a card playing or not, for measuring what
+/// the hold does to a frame's cost and to the game's pace.
+static STEP_CAP: Flag = Flag::new("RAVANA_STEP_CAP", Rule::OnlyIfOne);
+
 /// `RAVANA_HOLD`: from when, in seconds after the game opens its input,
 /// and for how long every timeline stands still.
 static HOLD: Text = Text::new("RAVANA_HOLD");
@@ -413,7 +418,8 @@ fn count(frame: u64, asked: f32) {
 
 /// In place of the timelines' clock picker: its step, nothing while
 /// `RAVANA_HOLD` holds every timeline still or `RAVANA_FREEZE` the whole
-/// world, else held to a thirtieth of a second while a card plays.
+/// world, else held to a thirtieth of a second while a card plays, or
+/// always with `RAVANA_STEP_CAP`.
 extern "system" fn clock_step(kind: u64, custom: f32, r8: u64, r9: u64) -> f32 {
     let at = ORIGINALS[CLOCK].load(Ordering::Acquire);
     let original = unsafe { std::mem::transmute::<usize, Clock>(at) };
@@ -422,11 +428,12 @@ extern "system" fn clock_step(kind: u64, custom: f32, r8: u64, r9: u64) -> f32 {
         return 0.0;
     }
     let frame = frame_count().unwrap_or(0);
-    let on = armed(
-        frame,
-        CARD.load(Ordering::Relaxed),
-        SPENT.load(Ordering::Relaxed),
-    );
+    let on = STEP_CAP.on()
+        || armed(
+            frame,
+            CARD.load(Ordering::Relaxed),
+            SPENT.load(Ordering::Relaxed),
+        );
     let step = paced_step(asked, on);
     if step < asked {
         count(frame, asked);
