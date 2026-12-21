@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7;
 use windows::core::Interface;
 
 use super::{
-    FULL, MOST_MERGED, Read, Scope, TitleBuffer, TitleGroup, TitleTexture, merged,
+    ACCESSES_KNOWN, FULL, MOST_MERGED, Read, Scope, TitleBuffer, TitleGroup, TitleTexture, merged,
     orders_arguments, read, record,
 };
 use crate::list::handoff::{Run, Side};
@@ -145,6 +145,12 @@ fn global_barriers_take_pairs_one_layout_allows() {
     assert!(!scope([1, 1], [0x8, 0x80]).global_takes());
     assert!(!scope([1, 1], [0x20, 0x80]).global_takes());
     assert!(scope([1, 1], [0x1, 0x2 | 0x4]).global_takes());
+    assert!(!scope([1, 1], [0x20, 0]).global_takes());
+    assert!(!scope([1, 1], [0x20, 0x1]).global_takes());
+    assert!(!scope([1, 1], [0x20, 0x200]).global_takes());
+    assert!(scope([1, 1], [0x20, 0x40]).global_takes());
+    assert!(scope([1, 1], [0x20 | 0x40, 0x20]).global_takes());
+    assert!(scope([1, 1], [0x40, 0x1]).global_takes());
 }
 
 /// An entry with a value the title's mappings do not give is a full
@@ -178,20 +184,24 @@ fn entries_are_taken_by_their_values() {
 /// work before all later work, with any access after, counted, while the
 /// acquire after it, its sync before none, is still dropped: the order a
 /// read of a texture and the next write of it had through the pair stays.
+/// A release of depth writes, whose pair with any access after no global
+/// barrier takes, waits with any access before too.
 #[test]
 fn releases_wait_for_their_stages() {
     let mut read = Read::default();
     read.take_with(scope([0x80, 0], [0x80, 0x8000_0000]), true);
     read.take_with(scope([0, 0x20], [0x8000_0000, 0x200]), true);
     read.take_with(scope([0x10 | 0x80, 0], [0x80, 0x8000_0000]), true);
+    read.take_with(scope([0x20, 0], [0x20, 0x8000_0000]), true);
     assert_eq!(
         read.kept,
         [
             scope([0x80, 0x1], [0x80, 0]),
             scope([0x10 | 0x80, 0x1], [0x80, 0]),
+            scope([0x20, 0x1], [0, 0]),
         ]
     );
-    assert_eq!((read.released, read.dropped, read.any_access), (2, 1, 0));
+    assert_eq!((read.released, read.dropped, read.any_access), (3, 1, 1));
 }
 
 /// Entries are counted by kind: a UAV write ordered without a layout
@@ -350,4 +360,48 @@ fn title_lists_take_their_groups_and_syncs() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
     assert_eq!(unsafe { release::<List>(list) }, 0);
     super::TESTED.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// On the card: the scope kept from an entry of every pair of single
+/// accesses the title's mappings give, any access and no access, and from
+/// a release of each, recorded alone as a global barrier, closes its list:
+/// one pair the runtime refuses fails the whole list at its close, as a
+/// release of depth writes kept with any access after did.
+#[test]
+fn every_scope_kept_is_one_the_card_takes() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    let accesses: Vec<u32> = (0..32)
+        .map(|bit| 1_u32 << bit)
+        .filter(|access| access & ACCESSES_KNOWN != 0)
+        .chain([0, 0x8000_0000])
+        .collect();
+    let mut read = Read::default();
+    for &before in &accesses {
+        read.take_with(scope([0x1, 0], [before, 0x8000_0000]), true);
+        for &after in &accesses {
+            read.take_with(scope([0x1, 0x1], [before, after]), true);
+        }
+    }
+    let refused: Vec<Scope> = read
+        .kept
+        .iter()
+        .copied()
+        .filter(|&kept| {
+            let mut list = HostList::fresh(host).unwrap();
+            let newer = list.list().cast::<ID3D12GraphicsCommandList7>().unwrap();
+            record(&newer, &[kept]);
+            list.close().is_err()
+        })
+        .collect();
+    assert!(read.kept.len() > accesses.len());
+    assert_eq!(refused, []);
 }

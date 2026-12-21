@@ -75,6 +75,12 @@ const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 /// No access, which goes alone.
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 
+/// Depth writes.
+const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+
+/// The depth layouts' accesses: writes and reads.
+const DEPTH_ACCESSES: u32 = 0x20 | 0x40;
+
 /// The syncs the title's mapping of its states gives: all, index input,
 /// vertex, pixel, depth, targets, compute, copy, resolve, argument fetch
 /// and all shading.
@@ -196,14 +202,21 @@ impl Scope {
             && self.access.iter().all(|&each| access(each))
     }
 
-    /// Whether a global barrier may have its access pair: any access before
-    /// only with any after, no access never, else a pair one layout allows.
+    /// Whether a global barrier may have its access pair, as the runtime
+    /// takes them: any access before only with any after, depth writes
+    /// before only with depth accesses after, no access never, else a pair
+    /// one layout allows.
     pub fn global_takes(&self) -> bool {
         let [before, after] = self.access;
         if before == ACCESS_COMMON || after == ACCESS_COMMON {
-            return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
+            return after == ACCESS_COMMON
+                && before != ACCESS_NO_ACCESS
+                && before & ACCESS_DEPTH_STENCIL_WRITE == 0;
         }
         if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
+            return false;
+        }
+        if before & ACCESS_DEPTH_STENCIL_WRITE != 0 && (before | after) & !DEPTH_ACCESSES != 0 {
             return false;
         }
         let textured =
