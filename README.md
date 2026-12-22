@@ -148,7 +148,7 @@ The doctor checks Windows, the CPU, memory, the page file, power, the sound devi
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.9.0-beta2 · doctor                          1.0.2.1 · Xbox Series X │
+│ RAVANA 0.9.0-beta3 · doctor                          1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ windows     Windows 11 Pro 26H2 · build 26300.10075                        │
 │ » processor   Intel(R) Core(TM) i9-14900HX · 16 performance and 16           │
@@ -216,7 +216,7 @@ ravana get bcpack "D:\Files\bcpack-tables.bin"
 ```text
 > ravana get bcpack D:\Files\bcpack-tables.bin
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.9.0-beta2 · get bcpack                        BCPack decoder tables │
+│ RAVANA 0.9.0-beta3 · get bcpack                        BCPack decoder tables │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      D:\Files\bcpack-tables.bin                                         │
 │ into      %LOCALAPPDATA%\Ravana\data                                         │
@@ -300,7 +300,7 @@ The launch screen shows your PC and game, and lists Ravana's settings with the v
 
 ```text
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.9.0-beta2 · ready to play                                  1.0.2.1 · Xbox Series X │
+│ RAVANA 0.9.0-beta3 · ready to play                                  1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Ravana keeps the console's picture and gets its frame rate from efficient work.             │
@@ -366,7 +366,7 @@ One row of workers follows the step at hand: the workers busy, the count done, t
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.9.0-beta2 · warming pipelines               1.0.2.1 · Xbox Series X │
+│ RAVANA 0.9.0-beta3 · warming pipelines               1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -386,7 +386,7 @@ The window then shows the run panel:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.9.0-beta2 · start screen                    1.0.2.1 · Xbox Series X │
+│ RAVANA 0.9.0-beta3 · start screen                    1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 │ display   2560x1600 @ 240 Hz · ASUS ROG Strix G16 display · 1440p output     │
@@ -943,7 +943,7 @@ Ravana is not affiliated with any of their makers. You are responsible for using
 | RAM used by the game | About 11 GB, up to 16 GB | 12 GB |
 | Pipeline stalls | Every pipeline is built before play | None |
 
-Today's figures are from 97 minutes of play in a two-hour session with 0.9.0-beta2, mostly in the city: Series S profile, DLSS Performance, ray tracing on the hardware, frame rate capped at 60. Menus and loading screens are left out. The game ran at 30 fps or more for 29% of that time, and the session's 1% low was 12.4 fps. These scenes are busier than those of the earlier figures: a median of 5,500 draws a frame, 8,800 in the busiest tenth.
+Today's figures are from 97 minutes of play in a two-hour session with 0.9.0-beta3, mostly in the city: Series S profile, DLSS Performance, ray tracing on the hardware, frame rate capped at 60. Menus and loading screens are left out. The game ran at 30 fps or more for 29% of that time, and the session's 1% low was 12.4 fps. These scenes are busier than those of the earlier figures: a median of 5,500 draws a frame, 8,800 in the busiest tenth.
 
 In the busiest scenes the GPU waits on the CPU, not the other way round: on Ravana's threads that apply the game's command lists, and on the game's own threads, which spend part of their time in Ravana's code.
 
