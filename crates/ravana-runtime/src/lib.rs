@@ -269,7 +269,9 @@ fn console() -> Console {
 }
 
 /// The title's record from `MicrosoftGame.config` in `game`, its storage
-/// folder made under `RAVANA_SAVES`, or else under the home's data folder.
+/// folder made under `RAVANA_SAVES`, or else under the home's data folder,
+/// its system settings file starting the renderer with its async compute
+/// queue ([`settings::start`]).
 ///
 /// # Errors
 ///
@@ -284,6 +286,7 @@ fn title_record(game: &Path, home: &Path) -> Result<record::Record, String> {
     std::fs::create_dir_all(&storage)
         .map_err(|error| format!("{} cannot be made: {error}", storage.display()))?;
     tracing::info!(target: "host", title = format_args!("{:08X}", read.title_id), storage = %storage.display(), "the title's record is read");
+    settings::start::mend(&storage, game);
     Ok(record::Record {
         title_id: read.title_id,
         store_id: read.store_id,

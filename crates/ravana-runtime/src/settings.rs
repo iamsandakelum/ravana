@@ -536,5 +536,7 @@ fn install_live(base: usize, settings: &SettingsManager) {
     }
 }
 
+pub(crate) mod start;
+
 #[cfg(test)]
 mod tests;

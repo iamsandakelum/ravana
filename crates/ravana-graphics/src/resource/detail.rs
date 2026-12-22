@@ -20,7 +20,8 @@
 //! drop that freed less than [`EARNS`] is given back as that ends and its
 //! level is barred, so a second level follows only a first that freed
 //! memory, while the use stands past halfway from the target to the
-//! budget, before it reaches the budget. A barred level is taken again
+//! budget, before it reaches the budget, and only with
+//! `RAVANA_TEXTURE_DETAIL_MOST=2`: by default one level is the most. A barred level is taken again
 //! [`BARRED_MS`] on at the earliest, while the use stands past halfway from
 //! the target to the budget and [`RISE`] above where it stood as the level
 //! was barred: a level that freed too little as a scene loaded may free
@@ -75,6 +76,26 @@ static EMPTIED: Flag = Flag::new("RAVANA_TEXTURE_DETAIL_EMPTIED", Rule::OnUnless
 /// Whether a first level taken under halfway from the target to the budget
 /// comes a quarter at a time: `RAVANA_TEXTURE_DETAIL_STEPS`, on unless 0.
 static STEPS: Flag = Flag::new("RAVANA_TEXTURE_DETAIL_STEPS", Rule::OnUnlessZero);
+
+/// `RAVANA_TEXTURE_DETAIL_MOST`: the most levels the drops on demand take
+/// off, 1 or 2.
+static MOST: Text = Text::new("RAVANA_TEXTURE_DETAIL_MOST");
+
+/// The most levels the drops on demand take off unless
+/// `RAVANA_TEXTURE_DETAIL_MOST` says 2: one, as other builds take on a card
+/// of 8 GB. Two left every streamed texture a quarter of its sharpness
+/// near and far for whole sessions on a full 8 GB card.
+pub const MOST_ON_DEMAND: u32 = 1;
+
+/// The most levels the drops on demand take off, as
+/// `RAVANA_TEXTURE_DETAIL_MOST` says, [`MOST_ON_DEMAND`] when it says
+/// nothing taken.
+fn most_on_demand() -> u32 {
+    MOST.get()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .filter(|most| (1..=MOST_BELOW).contains(most))
+        .unwrap_or(MOST_ON_DEMAND)
+}
 
 /// The most levels taken off: the bands are four and the coarsest stays.
 pub const MOST_BELOW: u32 = 2;
@@ -157,6 +178,9 @@ pub struct Drops {
     /// The most levels that may be taken off: one less than a drop that
     /// freed under [`EARNS`] took.
     pub most: u32,
+    /// The most levels that may ever be taken off, a barred level taken
+    /// again included.
+    pub cap: u32,
     /// When the last level barred was barred, in milliseconds, and the use
     /// then; none for no level barred.
     pub barred: (u64, u64),
@@ -247,6 +271,7 @@ impl Drops {
             quarters: 0,
             stepped: 0,
             most: MOST_BELOW,
+            cap: MOST_BELOW,
             barred: (0, 0),
             since: 0,
             settled: true,
@@ -398,6 +423,16 @@ impl Drops {
         (kept, if ends { Change::Measured } else { Change::Same })
     }
 
+    /// These drops held to at most `cap` levels taken off, ever.
+    #[must_use]
+    pub const fn capped(self, cap: u32) -> Self {
+        Self {
+            cap,
+            most: if self.most > cap { cap } else { self.most },
+            ..self
+        }
+    }
+
     /// These drops with `quarters` of their deepest level taken off at
     /// `look`: the level's measure begins again there, carrying what its
     /// parts before freed, emptied and opened, so the level is judged
@@ -454,7 +489,7 @@ impl Drops {
     #[must_use]
     pub const fn retries(&self, look: Look) -> bool {
         self.below == self.most
-            && self.most < MOST_BELOW
+            && self.most < self.cap
             && self.settled
             && look.now >= self.barred.0.saturating_add(BARRED_MS)
             && look.used > look.second_line()
@@ -650,6 +685,7 @@ pub fn look(host: &Host, (used, budget, line): (u64, u64, u64), now: u64) {
         now,
     };
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    *state = state.capped(most_on_demand());
     let before = *state;
     let by_blocks = EMPTIED.on();
     let (after, change) = before.after_steps(seen, by_blocks, STEPS.on());
@@ -711,8 +747,8 @@ fn tell(change: Change, before: Drops, after: Drops, look: Look) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BARRED_MS, Change, Drops, HOLD_MS, Look, MARGIN, MOST_BELOW, QUARTERS, SETTLE_MS, STEP_MS,
-        band, on_demand, whole_band,
+        BARRED_MS, Change, Drops, HOLD_MS, Look, MARGIN, MOST_BELOW, MOST_ON_DEMAND, QUARTERS,
+        SETTLE_MS, STEP_MS, band, on_demand, whole_band,
     };
     use ravana_core::graphics::TextureDetail;
 
@@ -857,6 +893,27 @@ mod tests {
         assert_eq!(steps[3].0.freed[1], 300 << 20);
         assert_eq!(steps[6].0.freed[2], 400 << 20);
         assert_eq!(steps[7].0.below, MOST_BELOW);
+    }
+
+    /// Held to one level, the looks that take a second uncapped keep the
+    /// first alone, and none is taken again past it a minute on.
+    #[test]
+    fn capped_drops_never_take_a_second_level() {
+        let mut drops = Drops::new().capped(MOST_ON_DEMAND);
+        let looks = [
+            look(6_500, 0, 1_000),
+            look(7_200, 0, 1_000 + SETTLE_MS),
+            look(7_200, 0, 1_000 + SETTLE_MS + 1),
+            look(9_000, 0, 1_000 + 2 * SETTLE_MS + 1),
+            look(9_000, 0, 1_000 + 10 * SETTLE_MS),
+        ];
+        for look in looks {
+            drops = drops.after(look, false).0;
+            assert!(drops.below <= MOST_ON_DEMAND, "{drops:?}");
+        }
+        assert_eq!(drops.below, MOST_ON_DEMAND);
+        assert_eq!((drops.most, drops.cap), (MOST_ON_DEMAND, MOST_ON_DEMAND));
+        assert_eq!(Drops::new().capped(2).most, MOST_BELOW);
     }
 
     /// The second level comes before the use reaches the budget: halfway
