@@ -1408,20 +1408,18 @@ fn keeps_programs_built_in_replacements_stand_in_for_in_their_forms() {
     assert_eq!(other, Rung::LanePairs);
 }
 
-/// The short key of the sun's tiled cascade shadow renderer, ruled to run
-/// two console lanes a host thread and widened first, which a built-in
+/// The short key of the sun's tiled cascade shadow renderer, widened first
+/// and never run two console lanes a host thread, which a built-in
 /// replacement is written for under a switch of its own.
 const CASCADES: u64 = 0x191E_CAED_66EE_A3B1;
 
-/// A program ruled to run two console lanes a host thread keeps the form
-/// of a host thread a console lane on a host that takes the built-in
-/// replacement written for it, as the replacement runs only in its
-/// translation's group of threads: the wave OR keyed as the sun's cascade
-/// renderer is widened there while its switch is on, and runs two console
-/// lanes a host thread with the switch off and on a host of another view
+/// The sun's cascade renderer keeps the form of a host thread a console
+/// lane whether or not its built-in replacement is taken: the wave OR
+/// keyed as that renderer is widened on a host that takes the replacement
+/// with its switch on, with the switch off, and on a host of another view
 /// heap, which takes none.
 #[test]
-fn a_replaced_program_ruled_to_lane_pairs_keeps_a_thread_a_lane() {
+fn the_cascade_renderer_keeps_a_thread_a_lane() {
     let native = program(&words(&ored_below(true)), WAVE, 0);
     let taking = HostFacts {
         null_slot: NULL_SLOT,
@@ -1435,9 +1433,9 @@ fn a_replaced_program_ruled_to_lane_pairs_keeps_a_thread_a_lane() {
     let (_, kept) = laddered_with(&native, CASCADES, taking, switched(true));
     assert_eq!(kept, Rung::Widened);
     let (_, off) = laddered_with(&native, CASCADES, taking, switched(false));
-    assert_eq!(off, Rung::LanePairs);
+    assert_eq!(off, Rung::Widened);
     let (_, elsewhere) = laddered_with(&native, CASCADES, host(), switched(true));
-    assert_eq!(elsewhere, Rung::LanePairs);
+    assert_eq!(elsewhere, Rung::Widened);
 }
 
 /// The ladder's result for `native`, whose container's short key is `key`,

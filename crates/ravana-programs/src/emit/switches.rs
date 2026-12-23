@@ -346,7 +346,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
 /// water's volumetrics widened first unless `RAVANA_WATER_WIDE` is `0`,
 /// the branches every stripped form leaves out kept only where
 /// `RAVANA_SKIPS_KEPT` is `1`, and the sun's cascade shadow renderer
-/// replaced unless `RAVANA_CASCADE_LANES` is `0`.
+/// replaced only where `RAVANA_CASCADE_LANES` is `1`.
 pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches {
     LadderSwitches {
         local: WaveLocal::parse(read("RAVANA_WAVE_LOCAL").as_deref()),
@@ -360,7 +360,7 @@ pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches 
         pairs_first: read("RAVANA_LANE_PAIRS_FIRST").as_deref() != Some("0"),
         water_first: read("RAVANA_WATER_WIDE").as_deref() != Some("0"),
         skips_kept: read("RAVANA_SKIPS_KEPT").as_deref() == Some("1"),
-        cascade_lanes: read("RAVANA_CASCADE_LANES").as_deref() != Some("0"),
+        cascade_lanes: read("RAVANA_CASCADE_LANES").as_deref() == Some("1"),
     }
 }
 
@@ -676,7 +676,9 @@ pub struct LadderSwitches {
     /// built-in replacements: its translation is then made in the group of
     /// threads the replacement runs, a host thread a console lane, rather
     /// than two console lanes a host thread, and reads its tables' constant
-    /// buffers through views, as the replacement does.
+    /// buffers through views, as the replacement does. Off by default: the
+    /// sun's shadow mask it wrote lost the shadows of whole palms and bushes
+    /// on some frames in play.
     pub cascade_lanes: bool,
 }
 
@@ -694,7 +696,7 @@ impl Default for LadderSwitches {
             pairs_first: true,
             water_first: true,
             skips_kept: false,
-            cascade_lanes: true,
+            cascade_lanes: false,
         }
     }
 }
@@ -1113,17 +1115,17 @@ mod tests {
         assert!(other.cascade_lanes);
     }
 
-    /// The sun's cascade shadow renderer is replaced unless
-    /// `RAVANA_CASCADE_LANES` is `0`, apart from the lane pairs.
+    /// The sun's cascade shadow renderer is replaced only where
+    /// `RAVANA_CASCADE_LANES` is `1`, apart from the lane pairs.
     #[test]
-    fn cascade_lanes_are_on_unless_switched_off() {
-        assert!(LadderSwitches::default().cascade_lanes);
-        assert!(ladder_switches(|_| None).cascade_lanes);
-        let off =
-            ladder_switches(|name| (name == "RAVANA_CASCADE_LANES").then(|| String::from("0")));
-        assert!(!off.cascade_lanes);
-        assert!(off.lane_pairs);
-        assert!(off.pairs_first);
+    fn cascade_lanes_are_off_unless_switched_on() {
+        assert!(!LadderSwitches::default().cascade_lanes);
+        assert!(!ladder_switches(|_| None).cascade_lanes);
+        let on =
+            ladder_switches(|name| (name == "RAVANA_CASCADE_LANES").then(|| String::from("1")));
+        assert!(on.cascade_lanes);
+        assert!(on.lane_pairs);
+        assert!(on.pairs_first);
     }
 
     /// The spec's forms: the marks alone unset; none at `0`, `none` or for

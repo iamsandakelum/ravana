@@ -501,11 +501,12 @@ fn an_amd_card_leaves_reads_across_barriers_to_translations() {
         amd: true,
         ..capped
     };
-    for &(short, _, _, _) in BUILT_IN {
+    for &(short, _, _, _) in BUILT_IN.iter().filter(|&&(short, ..)| short != CASCADES) {
         let across = super::READ_ACROSS_BARRIERS.contains(&short);
         assert!(super::takes(&told(capped), short), "{short}");
         assert_eq!(super::takes(&told(amd), short), !across, "{short}");
     }
+    assert!(!super::takes(&told(capped), CASCADES));
     let shared = BUILT_IN
         .iter()
         .any(|&(short, _, _, _)| super::READ_ACROSS_BARRIERS.contains(&short));
@@ -521,11 +522,18 @@ fn an_amd_card_leaves_reads_across_barriers_to_translations() {
 /// replacement is taken as before and the digest is another.
 #[test]
 fn the_cascade_renderer_is_replaced_while_its_switch_is_on() {
-    let capped = told(HostFacts {
+    let heap = told(HostFacts {
         null_slot: NULL_SLOT,
         title_slots: TITLE_SLOTS,
         ..HostFacts::default()
     });
+    let capped = Options {
+        ladder: LadderSwitches {
+            cascade_lanes: true,
+            ..heap.ladder
+        },
+        ..heap
+    };
     let off = Options {
         ladder: LadderSwitches {
             cascade_lanes: false,
@@ -565,7 +573,11 @@ fn replaced_programs_are_told_as_the_replacements_were_written() {
         ..HostFacts::default()
     };
     let capped = told(host);
-    for &(short, ..) in BUILT_IN {
+    assert_eq!(
+        super::options_for(&capped, CASCADES, false).host,
+        capped.host
+    );
+    for &(short, ..) in BUILT_IN.iter().filter(|&&(short, ..)| short != CASCADES) {
         let options = super::options_for(&capped, short, false);
         let host = options.host;
         assert!(!host.lists_by_address, "{short}");
@@ -649,10 +661,14 @@ fn the_class_lists_take_their_variant_while_pairs_are_off() {
     let (_, replacement) = read_variant(&VARIANTS[0]).unwrap();
     assert_eq!(replacement.from, format!("built in, {PAIRS_OFF}"));
     assert_eq!(built_in(&off, CLASS_LISTS, "pixel"), None);
-    for entry in BUILT_IN.iter().filter(|entry| entry.0 != CLASS_LISTS) {
+    for entry in BUILT_IN
+        .iter()
+        .filter(|entry| entry.0 != CLASS_LISTS && entry.0 != CASCADES)
+    {
         assert_eq!(variant(&off, entry.0), None, "{}", entry.0);
         assert_eq!(built_in(&off, entry.0, entry.1), Some(entry), "{}", entry.0);
     }
+    assert_eq!(built_in(&off, CASCADES, "compute"), None);
     let larger = Options {
         host: HostFacts {
             null_slot: (1 << 21) - 1,
