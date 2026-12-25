@@ -78,6 +78,12 @@ static WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// Frames to keep found while playing.
 static FOUND: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+/// Whether [`FOUND`] has held a frame yet, read with no lock: [`wanted`]
+/// is asked at every slot of every bind while kept frames keep their
+/// textures, so it takes [`FOUND`]'s lock only once a frame was put
+/// there, and the apply threads meet on no lock in a run that keeps none.
+static FOUND_ANY: AtomicBool = AtomicBool::new(false);
+
 /// Whether a frame kept has shown more than one colour yet.
 static SHOWN_SOMETHING: AtomicBool = AtomicBool::new(false);
 
@@ -220,7 +226,8 @@ fn count(switch: &Number) -> u64 {
         .unwrap_or(0)
 }
 
-/// Whether the title's frame `number` is one to keep.
+/// Whether the title's frame `number` is one to keep: with no lock taken
+/// unless a frame was found while playing ([`FOUND_ANY`]).
 pub fn wanted(number: u64) -> bool {
     let every = count(&EVERY);
     let burst = in_burst(
@@ -231,10 +238,21 @@ pub fn wanted(number: u64) -> bool {
     named().contains(&number)
         || (every > 0 && number.is_multiple_of(every))
         || burst
-        || FOUND
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&number)
+        || (FOUND_ANY.load(Ordering::Acquire)
+            && FOUND
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&number))
+}
+
+/// Puts `frames` among the frames found while playing, telling
+/// [`wanted`] to look there from now on.
+fn found(frames: impl IntoIterator<Item = u64>) {
+    FOUND
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(frames);
+    FOUND_ANY.store(true, Ordering::Release);
 }
 
 /// The least frames between the starts of two bursts [`begin_for`] begins.
@@ -343,10 +361,7 @@ pub fn presented(number: u64, draws: u64) {
         if !after.is_empty() {
             let kept: Vec<u64> = after.iter().map(|&frames| number + frames).collect();
             tracing::info!(target: "host", first = number, ?kept, "the first frame of the world: frames after it are to be kept");
-            FOUND
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(kept);
+            found(kept);
         }
     }
     let every = count(&WORLD);
@@ -357,9 +372,9 @@ pub fn presented(number: u64, draws: u64) {
     if !seen.is_multiple_of(every) {
         return;
     }
-    let mut found = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
-    if found.len() < MOST_WORLD {
-        found.push(number + 1);
+    let room = FOUND.lock().unwrap_or_else(PoisonError::into_inner).len() < MOST_WORLD;
+    if room {
+        found([number + 1]);
         tracing::info!(target: "host", frame = number + 1, draws, "a frame of the world is to be kept");
     }
 }
