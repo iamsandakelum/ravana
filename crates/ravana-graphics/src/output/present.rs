@@ -860,10 +860,11 @@ impl Presenter {
     }
 
     /// Tells the frames kept of the draws the title made for its frame
-    /// `number`.
+    /// `number`, and looks for the refresh trigger (`super::refresh`).
     fn note_draws(&mut self, number: u64) {
         let (draws, _) = crate::list::state::called();
         capture::presented(number, draws.saturating_sub(self.drawn));
+        super::refresh::presented(number);
         self.drawn = draws;
     }
 

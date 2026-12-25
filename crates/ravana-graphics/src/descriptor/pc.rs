@@ -670,6 +670,14 @@ impl PcHeap {
             .map_or(0, |built| built.load(Ordering::Acquire))
     }
 
+    /// Takes every mirrored slot as made from no record, so each is made
+    /// again from its record the next time a list readies it.
+    fn forget_built(&self) {
+        for built in &self.built {
+            built.store(0, Ordering::Release);
+        }
+    }
+
     /// The slots whose views hold a texture's copy `picked` picks.
     pub fn holding(&self, picked: impl Fn(&Arc<copies::PcTexture>) -> bool) -> Vec<u32> {
         let mut slots = Vec::new();
@@ -1595,6 +1603,18 @@ static VIEWS_MOVED: AtomicU64 = AtomicU64::new(0);
 /// Notes that slots are made again or null by an event.
 fn views_moved() {
     VIEWS_MOVED.fetch_add(1, Ordering::Release);
+}
+
+/// Takes every mirrored slot of every visible heap as made from no record,
+/// so each is made again from its record at its next readying, and notes
+/// the slots moved, so no view made readable before is trusted.
+pub(crate) fn forget_all_built() {
+    super::heap::each_visible(|title| {
+        if let Some(pc) = title.card_side() {
+            pc.forget_built();
+        }
+    });
+    views_moved();
 }
 
 /// The moves of slots made again or null by events so far, read before a

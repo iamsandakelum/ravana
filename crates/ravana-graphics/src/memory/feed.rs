@@ -583,6 +583,14 @@ pub fn heap() -> Vec<(usize, usize)> {
     ravana_watch::reservations::with_flags(HEAP_FLAGS)
 }
 
+/// Sends the whole heap up again from title memory, as Ravana's own write
+/// of every byte, the card's own ranges left as the card wrote them.
+pub fn written_whole() {
+    for (start, end) in heap() {
+        written(start, end.saturating_sub(start), Event::Layer);
+    }
+}
+
 /// The run of the heap holding `[at, end)`, if one does.
 pub fn heap_holding(at: usize, end: usize) -> Option<(usize, usize)> {
     heap()
