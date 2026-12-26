@@ -15,6 +15,13 @@
 //! of every draw, dispatch and indirect execution of the game's; `fills`
 //! copies every constant view at its sending rather than binding it where
 //! it lies.
+//!
+//! Two words turn the frame capture's parts on mid-run, so a fault that a
+//! run started with them never shows can be caught once it shows:
+//! `targets` keeps the textures and the order of calls of the frames a
+//! burst keeps, as `RAVANA_CAPTURE_TARGETS`, and `constants` the bytes of
+//! every constant view those frames bind, as `RAVANA_CAPTURE_CONSTANTS=all`,
+//! until `targets-off` and `constants-off`.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,6 +47,12 @@ static BARRIERS: AtomicBool = AtomicBool::new(false);
 
 /// Whether constant views are copied at their sending: `fills`.
 static FILLS: AtomicBool = AtomicBool::new(false);
+
+/// Whether kept frames keep their textures and order of calls: `targets`.
+static TARGETS: AtomicBool = AtomicBool::new(false);
+
+/// Whether kept frames keep every constant view's bytes: `constants`.
+static CONSTANTS: AtomicBool = AtomicBool::new(false);
 
 /// The fence [`finish`] signals and waits on, made at its first use; none
 /// where the device makes none.
@@ -84,6 +97,16 @@ pub fn fills() -> bool {
     FILLS.load(Ordering::Relaxed)
 }
 
+/// Whether kept frames keep their textures and order of calls.
+pub fn targets() -> bool {
+    TARGETS.load(Ordering::Relaxed)
+}
+
+/// Whether kept frames keep every constant view's bytes.
+pub fn constants() -> bool {
+    CONSTANTS.load(Ordering::Relaxed)
+}
+
 /// Signals a fence of its own on `queue` of `device` and waits until the
 /// card passes it, everything put on the queue before then run.
 pub fn finish(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
@@ -110,7 +133,8 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The switch `word` sets and the value it sets, for the words that make
-/// a part safe or let it go.
+/// a part safe or let it go and those that turn a part of the capture on
+/// or off.
 fn safety(word: &str) -> Option<(&'static AtomicBool, bool)> {
     match word {
         "serial" => Some((&SERIAL, true)),
@@ -119,6 +143,10 @@ fn safety(word: &str) -> Option<(&'static AtomicBool, bool)> {
         "barriers-off" => Some((&BARRIERS, false)),
         "fills" => Some((&FILLS, true)),
         "fills-off" => Some((&FILLS, false)),
+        "targets" => Some((&TARGETS, true)),
+        "targets-off" => Some((&TARGETS, false)),
+        "constants" => Some((&CONSTANTS, true)),
+        "constants-off" => Some((&CONSTANTS, false)),
         _ => None,
     }
 }
@@ -128,7 +156,7 @@ fn safety(word: &str) -> Option<(&'static AtomicBool, bool)> {
 fn renew(word: &str, number: u64) {
     if let Some((switch, on)) = safety(word) {
         switch.store(on, Ordering::Relaxed);
-        tracing::info!(target: "host", word, frame = number, serial = serial(), barriers = barriers(), fills = fills(), "a part made safe or let go (RAVANA_REFRESH_TRIGGER)");
+        tracing::info!(target: "host", word, frame = number, serial = serial(), barriers = barriers(), fills = fills(), targets = targets(), constants = constants(), "a part made safe or let go, or the capture's part turned on or off (RAVANA_REFRESH_TRIGGER)");
         return;
     }
     match word {
@@ -166,10 +194,11 @@ mod tests {
         assert_eq!(found, ["feed", "slots", "answers", "all"]);
     }
 
-    /// Each safe part has a word that sets it and one that lets it go.
+    /// Each safe part and each part of the capture has a word that sets it
+    /// and one that lets it go.
     #[test]
     fn safe_parts_have_words_both_ways() {
-        for word in ["serial", "barriers", "fills"] {
+        for word in ["serial", "barriers", "fills", "targets", "constants"] {
             assert_eq!(safety(word).map(|(_, on)| on), Some(true));
             let off = format!("{word}-off");
             assert_eq!(safety(&off).map(|(_, on)| on), Some(false));

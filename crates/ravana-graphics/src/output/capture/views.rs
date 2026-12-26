@@ -85,8 +85,12 @@ fn named() -> &'static Named {
 }
 
 /// Whether a constant view at `address` of `size` bytes has its bytes
-/// told: `RAVANA_CAPTURE_CONSTANTS` names it.
+/// told: `RAVANA_CAPTURE_CONSTANTS` names it, or the refresh trigger's
+/// `constants` holds (`crate::output::refresh`).
 pub fn constant_named(address: u64, size: u32) -> bool {
+    if crate::output::refresh::constants() {
+        return true;
+    }
     let named = named();
     !named.none() && named.names(address, size)
 }

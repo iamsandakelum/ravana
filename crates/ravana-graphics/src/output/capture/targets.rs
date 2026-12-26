@@ -99,13 +99,14 @@ static NOTED: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
 /// Whether textures a list wants are noted for the frame being built:
 /// the switch is on and `RAVANA_CAPTURE` keeps that frame.
 pub(super) fn noting(frame: u64) -> bool {
-    TARGETS.on() && super::wanted(frame)
+    switched_on() && super::wanted(frame)
 }
 
 /// Whether kept frames keep the textures they drew too, as
-/// `RAVANA_CAPTURE_TARGETS` says: where not, nothing is noted for any frame.
+/// `RAVANA_CAPTURE_TARGETS` says or the refresh trigger's `targets` since
+/// (`crate::output::refresh`): where not, nothing is noted for any frame.
 pub(super) fn switched_on() -> bool {
-    TARGETS.on()
+    TARGETS.on() || crate::output::refresh::targets()
 }
 
 /// The textures `text` names, comma-separated: shapes as
