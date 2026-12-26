@@ -25,7 +25,7 @@ use super::beside::Reach;
 use super::fills_after::behind::InFront;
 use super::flights::{Reached, Why};
 use super::host::{HostList, Noted, Step};
-use super::object::List;
+use super::object::{List, ListState};
 use super::pending::Phase;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
@@ -3120,6 +3120,37 @@ fn record_moves(lead: &HostList, pending: &[Move]) {
     copies::transitions(lead.list(), &batch);
 }
 
+/// Lists submitted again since their last reset, and of them those whose
+/// first submission since the reset held work.
+static AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Notes that the list whose fields are `state` goes to a submission: one
+/// submitted again since its last reset is counted ([`again`]), as only
+/// the empty PC list put in place of the first goes with it.
+fn note_taken(state: &mut ListState) {
+    if std::mem::replace(&mut state.taken, true) {
+        again(state.taken_worked);
+        return;
+    }
+    state.taken_worked =
+        !state.earlier.is_empty() || state.host.as_ref().is_some_and(HostList::worked);
+}
+
+/// Counts a list submitted again since its last reset, `worked` where its
+/// first submission since the reset held work: the first sixteen of those
+/// are said, and the count at each power of two.
+fn again(worked: bool) {
+    let all = AGAIN[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let with_work = if worked {
+        AGAIN[1].fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        AGAIN[1].load(Ordering::Relaxed)
+    };
+    if (worked && with_work <= 16) || all.is_power_of_two() {
+        tracing::warn!(target: "d3d12", again = all, with_work, worked, frame = crate::queue::presents(), "a title list submitted again since its last reset goes as an empty list: its calls do not run again");
+    }
+}
+
 /// Swaps a fresh PC list, left open, for the list's current one, taken
 /// as `what`, closing the current one when it is open, left so itself (a
 /// list submitted again without a reset) or still recorded: the current
@@ -3146,6 +3177,7 @@ pub fn is_cut(list: &List) -> bool {
 /// one put in its place; `None` when it has no PC list or none is fresh.
 pub fn detach(list: &List, host: &Host) -> Option<Side> {
     let mut state = list.lock();
+    note_taken(&mut state);
     let taken = swap_out(&mut state.host, host, "a title list taken whole")?;
     let uploads = std::mem::take(&mut state.uploads);
     Some(Side {
@@ -3159,6 +3191,7 @@ pub fn detach(list: &List, host: &Host) -> Option<Side> {
 /// its work and the upload memory, a fresh one put in its place.
 pub fn detach_parts(list: &List, host: &Host) -> Vec<(Vec<ValueWait>, Side)> {
     let mut state = list.lock();
+    note_taken(&mut state);
     let mut parts: Vec<(Vec<ValueWait>, Side)> = state
         .earlier
         .drain(..)

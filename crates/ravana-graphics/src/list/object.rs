@@ -149,6 +149,11 @@ pub struct ListState {
     pub heaps: [usize; 2],
     /// What the list binds for its draws and dispatches.
     pub state: DrawState,
+    /// Whether the list went to a submission since its last reset.
+    pub taken: bool,
+    /// Whether the PC list it first went with since its last reset held
+    /// work.
+    pub taken_worked: bool,
 }
 
 impl Drop for ListState {
@@ -185,6 +190,8 @@ impl List {
                 recorded: Recorded::default(),
                 heaps: [0; 2],
                 state: DrawState::default(),
+                taken: false,
+                taken_worked: false,
             }),
             thin: Stream::opened(),
         }
@@ -319,6 +326,8 @@ unsafe fn reset_now(this: *mut c_void, pipeline: *mut c_void) {
         part.host.recycle();
     }
     fields.gate.clear();
+    fields.taken = false;
+    fields.taken_worked = false;
     fields.recorded = Recorded::default();
     fields.heaps = [0; 2];
     fields.state = DrawState::default();
