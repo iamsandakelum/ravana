@@ -87,9 +87,11 @@ pub fn wants<'a>(every: &Every, call: Call, mut shorts: impl Iterator<Item = &'a
 }
 
 /// Whether this run puts a barrier before a call of kind `call` of a
-/// pipeline whose stages' programs have the short hashes `shorts`.
+/// pipeline whose stages' programs have the short hashes `shorts`: as the
+/// switch names, or before every call while the refresh trigger's
+/// `barriers` holds (`crate::output::refresh`).
 pub fn stands_before<'a>(call: Call, shorts: impl Iterator<Item = &'a str>) -> bool {
-    wants(every(), call, shorts)
+    crate::output::refresh::barriers() || wants(every(), call, shorts)
 }
 
 /// Records on `pc`, of `host`'s device, one full barrier before a call of

@@ -115,9 +115,10 @@ fn tally(what: Counted) {
 }
 
 /// Whether constants are on 256 bytes and bound in place:
-/// `RAVANA_CONSTANTS_ALIGNED`.
+/// `RAVANA_CONSTANTS_ALIGNED`, unless the refresh trigger's `fills` holds
+/// (`crate::output::refresh`), which fills every view.
 pub fn aligned() -> bool {
-    CONSTANTS_ALIGNED.on()
+    CONSTANTS_ALIGNED.on() && !crate::output::refresh::fills()
 }
 
 /// Where a table's constant view of `bytes` bytes, a multiple of 256, reads

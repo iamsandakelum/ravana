@@ -522,7 +522,9 @@ impl Host {
     /// wait `after` gives, the lists waiting on the card for the pass of
     /// the fed heap's lane of the copy queue of `need`, the one promised to
     /// their submission, where one is given, rather than for every pass of
-    /// that lane so far (`RAVANA_FEED_PROMISED`).
+    /// that lane so far (`RAVANA_FEED_PROMISED`). While the refresh
+    /// trigger's `serial` holds, the card is waited for once they are on
+    /// the queue (`crate::output::refresh`).
     pub fn queue_lists_needing(
         &self,
         (which, after): (HostQueue, Option<u64>),
@@ -547,6 +549,9 @@ impl Host {
         between::sending(queue, which, lists);
         let began = Instant::now();
         unsafe { queue.ExecuteCommandLists(lists) };
+        if crate::output::refresh::serial() {
+            crate::output::refresh::finish(&self.device, queue);
+        }
         crate::queue::jobs::note_execute(began.elapsed());
         crate::queue::jobs::card_fed();
         self.sent(lists, "a submission");
