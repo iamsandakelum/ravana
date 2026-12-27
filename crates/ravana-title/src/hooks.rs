@@ -24,6 +24,7 @@ mod passes;
 mod phases;
 mod rain;
 mod releases;
+mod scripts;
 mod settings;
 mod shape;
 mod slots;
@@ -92,6 +93,10 @@ pub use passes::{GRAPH_LIST_BYTES, Passes, RECORD_NUMBER, RECORD_OBJECT};
 pub use phases::RenderPhases;
 pub use rain::RainRange;
 pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
+pub use scripts::{
+    INSTANCE_ID, SCRIPT_ID_NOW, SCRIPT_THREAD_NOW, SCRIPTS_READY, ScriptCalls, THREAD_CALLS,
+    THREAD_INSTANCE,
+};
 pub use settings::{
     BLOCK_SIZE, LOWEST_QUALITY, LightGates, LiveChanges, RayFields, SettingsManager,
 };
@@ -274,6 +279,9 @@ pub struct Hooks {
     pub slot_free: SlotFree,
     /// The video player's write-back of a decoded set of planes.
     pub video_planes: VideoPlanes,
+    /// The script engine's call into a program and two functions programs
+    /// call, for the key that ends the player's life.
+    pub script_calls: ScriptCalls,
     /// The render phases' records as the game runs them.
     pub passes: Passes,
     /// The movie slots' update and the timelines' clock.
@@ -426,6 +434,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     unbuilt_work: unbuilt::UNBUILT_WORK_1_0_2_1,
     slot_free: slots::SLOT_FREE_1_0_2_1,
     video_planes: video::VIDEO_PLANES_1_0_2_1,
+    script_calls: scripts::SCRIPT_CALLS_1_0_2_1,
     passes: passes::PASSES_1_0_2_1,
     movie_cards: movies::MOVIE_CARDS_1_0_2_1,
     movie_clips: movies::MOVIE_CLIPS_1_0_2_1,
@@ -515,6 +524,7 @@ mod tests {
             .chain(HOOKS_1_0_2_1.pager_releases.functions())
             .chain(HOOKS_1_0_2_1.slot_free.functions())
             .chain(HOOKS_1_0_2_1.video_planes.functions())
+            .chain(HOOKS_1_0_2_1.script_calls.functions())
         {
             assert!(function.offset < CODE_END);
             assert!((5..=19).contains(&function.start.len()));

@@ -29,6 +29,7 @@ mod constants;
 mod copy_back;
 mod cpu;
 mod crash;
+mod die_key;
 mod driver_threads;
 mod effects;
 mod exit;
@@ -532,6 +533,7 @@ fn install_hooks(image: LoadedImage) -> Result<(), String> {
     unbuilt::install(base, BUILD.get());
     slots::install(base, BUILD.get());
     video::install(base, BUILD.get());
+    die_key::install(base, BUILD.get());
     records::install(base, BUILD.get());
     title_pace::install(base, BUILD.get());
     title_sync::install(base, BUILD.get());
