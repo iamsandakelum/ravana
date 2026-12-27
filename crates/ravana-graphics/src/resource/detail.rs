@@ -21,7 +21,10 @@
 //! level is barred, so a second level follows only a first that freed
 //! memory, while the use stands past halfway from the target to the
 //! budget, before it reaches the budget, and only with
-//! `RAVANA_TEXTURE_DETAIL_MOST=2`: by default one level is the most. A barred level is taken again
+//! `RAVANA_TEXTURE_DETAIL_MOST=2` or from the use passing the budget, where
+//! Windows pages the card's memory and a frame can stand until the card is
+//! reset, until it stands under the target again: otherwise one level is
+//! the most. A barred level is taken again
 //! [`BARRED_MS`] on at the earliest, while the use stands past halfway from
 //! the target to the budget and [`RISE`] above where it stood as the level
 //! was barred: a level that freed too little as a scene loaded may free
@@ -95,6 +98,36 @@ fn most_on_demand() -> u32 {
         .and_then(|text| text.trim().parse::<u32>().ok())
         .filter(|most| (1..=MOST_BELOW).contains(most))
         .unwrap_or(MOST_ON_DEMAND)
+}
+
+/// Whether the card's use passed its budget, past which Windows pages the
+/// card's memory and a frame can stand for seconds until the card is
+/// reset, since it last stood under the target: a second level may then be
+/// taken off whatever `RAVANA_TEXTURE_DETAIL_MOST` says.
+static PAST_BUDGET: AtomicBool = AtomicBool::new(false);
+
+/// The most levels the drops on demand may take off at `seen`: as
+/// `RAVANA_TEXTURE_DETAIL_MOST` says, or [`MOST_BELOW`] from the use
+/// passing the budget until it stands under the target again, each change
+/// told.
+fn most_at(seen: Look) -> u32 {
+    let past = PAST_BUDGET.load(Ordering::Relaxed);
+    let now = if seen.used > seen.budget {
+        true
+    } else if seen.target > 0 && seen.used < seen.target {
+        false
+    } else {
+        past
+    };
+    if now != past {
+        PAST_BUDGET.store(now, Ordering::Relaxed);
+        if now {
+            tracing::warn!(target: "d3d12", used_mib = seen.used >> 20, budget_mib = seen.budget >> 20, "the card's use passed its budget: a second level of streamed textures may go until it stands under the target");
+        } else {
+            tracing::info!(target: "d3d12", used_mib = seen.used >> 20, target_mib = seen.target >> 20, "the card's use stands under its target again: one level at most goes, as before");
+        }
+    }
+    if now { MOST_BELOW } else { most_on_demand() }
 }
 
 /// The most levels taken off: the bands are four and the coarsest stays.
@@ -685,7 +718,7 @@ pub fn look(host: &Host, (used, budget, line): (u64, u64, u64), now: u64) {
         now,
     };
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    *state = state.capped(most_on_demand());
+    *state = state.capped(most_at(seen));
     let before = *state;
     let by_blocks = EMPTIED.on();
     let (after, change) = before.after_steps(seen, by_blocks, STEPS.on());
