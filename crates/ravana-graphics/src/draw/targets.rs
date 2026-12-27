@@ -202,6 +202,7 @@ pub unsafe fn bind_targets(host: &Host, list: &mut HostList, handles: &[usize], 
         list.want(copy, *state);
         tested = Some((Arc::clone(copy), *state));
     }
+    crate::output::capture::targets::op(list.number(), || targets_line(&colours, tested.as_ref()));
     list.targets.bound(colours, tested);
     let count = u32::try_from(views.len()).unwrap_or(0);
     let colours = (!views.is_empty()).then_some(views.as_ptr());
@@ -210,4 +211,25 @@ pub unsafe fn bind_targets(host: &Host, list: &mut HostList, handles: &[usize], 
         list.state_list()
             .OMSetRenderTargets(count, colours, false, depth);
     }
+}
+
+/// The kept frame's line for targets bound: each colour target's title
+/// address and format, and the depth target's with the state it is held
+/// in, so a draw is found in the texture it renders to.
+fn targets_line(colours: &[Arc<PcTexture>], depth: Option<&(Arc<PcTexture>, u32)>) -> String {
+    let colours: Vec<String> = colours
+        .iter()
+        .map(|copy| format!("{:#x} f{}", copy.title_address(), copy.format()))
+        .collect();
+    let depth = depth.map_or_else(
+        || "none".to_owned(),
+        |(copy, state)| {
+            format!(
+                "{:#x} f{} in state {state:#x}",
+                copy.title_address(),
+                copy.format()
+            )
+        },
+    );
+    format!("targets colours [{}] depth {depth}", colours.join(" "))
 }

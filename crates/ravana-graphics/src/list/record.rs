@@ -361,6 +361,7 @@ fn apply_viewports(host: &mut HostList, viewports: &[D3D12_VIEWPORT]) {
     if viewports.is_empty() {
         return;
     }
+    crate::output::capture::targets::op(host.number(), || viewports_line(viewports));
     let Fixed {
         viewports: kept,
         calls,
@@ -369,6 +370,27 @@ fn apply_viewports(host: &mut HostList, viewports: &[D3D12_VIEWPORT]) {
     if Fixed::sends_run(kept, viewports, viewport_bits, calls) {
         unsafe { host.state_list().RSSetViewports(viewports) };
     }
+}
+
+/// The kept frame's line for viewports set: each as its corner, size
+/// and depth range, so a draw is found in the part of its target it
+/// renders to.
+fn viewports_line(viewports: &[D3D12_VIEWPORT]) -> String {
+    let each: Vec<String> = viewports
+        .iter()
+        .map(|viewport| {
+            format!(
+                "{},{} {}x{} {}-{}",
+                viewport.TopLeftX,
+                viewport.TopLeftY,
+                viewport.Width,
+                viewport.Height,
+                viewport.MinDepth,
+                viewport.MaxDepth
+            )
+        })
+        .collect();
+    format!("viewports {}", each.join(" "))
 }
 
 /// Sets `scissors` on `host`, unless it holds the same: as given, or with

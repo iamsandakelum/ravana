@@ -11,8 +11,9 @@
 //! its range, so a pass whose output went wrong shows in what it wrote; a
 //! line names each with the state and the list it was first wanted in,
 //! and `frame-<process>-<frame>-calls.txt` keeps the order of the frame's
-//! calls, each with its list and its stages' short hashes, and of the first
-//! writes among them, each with the title address of the texture written,
+//! calls, each with its list and its stages' short hashes, the targets
+//! and viewports each list sets, and the first writes among them, each
+//! with the title address of the texture written,
 //! so one texture is found in every kept frame whatever order the lists
 //! first write in. With `RAVANA_CAPTURE_ONLY` naming title addresses, a
 //! kept frame keeps only the textures at those addresses and no order of
@@ -67,7 +68,7 @@ const MOST: usize = 512;
 
 /// The most lines of the order of calls, first writes and views read a
 /// kept frame keeps.
-const MOST_OPS: usize = 250_000;
+const MOST_OPS: usize = 600_000;
 
 /// The order of calls, first writes and views read of kept frames not
 /// presented yet.
