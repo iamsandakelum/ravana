@@ -181,6 +181,12 @@ struct Input {
     stick: Option<u32>,
     /// The readings of the input the right stick is given to, held a while.
     stick_steady: Steady<u32>,
+    /// The input turning what a screen shows with the right stick beside
+    /// the camera's live look, by its name's hash, as last read: the mouse
+    /// pushes the stick then rather than turn the camera.
+    turned: Option<u32>,
+    /// The readings of that input, held a while.
+    turned_steady: Steady<u32>,
     /// The readings of the game having a melee attack on and its attack
     /// off, held a while.
     melee_steady: Steady<()>,
@@ -281,6 +287,8 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         wheel_up: false,
         stick: None,
         stick_steady: Steady::new(),
+        turned: None,
+        turned_steady: Steady::new(),
         melee_steady: Steady::new(),
         stick_read: 0,
         heard: Vec::new(),
@@ -799,6 +807,16 @@ impl Input {
             }
             self.stick = given;
         }
+        let turned = readers.and_then(Readers::turned_while_looking);
+        let turned = self.turned_steady.step(turned, now, read_hold());
+        if turned != self.turned {
+            if let Some(input) = turned {
+                tracing::info!(target: "input", input = format_args!("{input:#010x}"), "an input turns what a screen shows with the right stick beside the camera's look; the mouse pushes the stick (RAVANA_MINIGAME_STICK)");
+            } else {
+                tracing::info!(target: "input", "no input turns a screen with the right stick beside the look; the camera takes the mouse again");
+            }
+            self.turned = turned;
+        }
     }
 
     /// Reads at `now`, at most every [`STICK_EVERY`], whether the game has a
@@ -1060,7 +1078,7 @@ impl Input {
                     camera::clear();
                     let read = crate::gameinput::delivery().at;
                     self.speed.step(motion, now, read, look)
-                } else if camera::takes(now) {
+                } else if camera::takes(now) && self.turned.is_none() {
                     self.speed.reset();
                     camera::feed(motion, look, (base, &mouse), now);
                     (0.0, 0.0)

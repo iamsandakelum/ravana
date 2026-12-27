@@ -117,6 +117,11 @@ const WHEEL: [u32; 8] = [
     0x3909_48DC,
 ];
 
+/// The hashes of the names of the inputs that turn what a screen shows
+/// with the right stick while the camera's look stays live: a drone's
+/// turn and a shop's preview.
+const TURNED: [u32; 1] = [0x60c6_5eb4];
+
 /// The hash of the name of the game's attack input, which shoots or, with
 /// empty hands, punches.
 const ATTACK: u32 = 0x07ce_1e61;
@@ -167,6 +172,8 @@ pub struct Readers {
     pub wheel: Option<u32>,
     /// The first other input, by its name's hash.
     pub other: Option<u32>,
+    /// The first input that turns what a screen shows, by its name's hash.
+    pub turned: Option<u32>,
     /// Every input that reads it, by its name's hash, the first eight, the
     /// rest 0.
     pub heard: [u32; 8],
@@ -196,6 +203,16 @@ impl Readers {
         self.other
     }
 
+    /// The input that turns what a screen shows with the stick while the
+    /// camera's look stays live, by its name's hash: a drone flown from a
+    /// camera the game still turns behind it, whose turn the stick alone
+    /// reaches; none while no look is live, where [`Self::given_to`] gives
+    /// it the stick.
+    #[must_use]
+    pub(crate) const fn turned_while_looking(self) -> Option<u32> {
+        if self.look { self.turned } else { None }
+    }
+
     /// The inputs that read the stick, by their names' hashes, the first
     /// eight.
     pub(crate) fn heard(&self) -> impl Iterator<Item = u32> + '_ {
@@ -208,6 +225,9 @@ impl Readers {
             && let Some(free) = self.heard.iter_mut().find(|known| **known == 0)
         {
             *free = hash;
+        }
+        if TURNED.contains(&hash) {
+            self.turned.get_or_insert(hash);
         }
         if MINIGAME.contains(&hash) {
             self.minigame.get_or_insert(hash);
@@ -483,6 +503,7 @@ mod tests {
             look: true,
             wheel: None,
             other: Some(0x1234_5678),
+            turned: None,
             heard: [LOOK[0], MINIGAME[40], 0x1234_5678, 0, 0, 0, 0, 0],
         };
         assert_eq!(readers, all);
@@ -509,6 +530,27 @@ mod tests {
         assert!(live.stick_readers().unwrap().given_to(false).is_none());
         put(&mut memory, 0xA8, &5000_u32.to_le_bytes());
         assert_eq!(live.stick_readers(), None);
+    }
+
+    /// An input that turns what a screen shows is named only while a look
+    /// is live beside it; with none live the stick is given to it as any
+    /// other input.
+    #[test]
+    fn a_screen_turned_beside_the_look_is_named() {
+        let beside = Readers {
+            look: true,
+            other: Some(super::TURNED[0]),
+            turned: Some(super::TURNED[0]),
+            ..Readers::default()
+        };
+        assert_eq!(beside.turned_while_looking(), Some(super::TURNED[0]));
+        assert_eq!(beside.given_to(false), None);
+        let alone = Readers {
+            look: false,
+            ..beside
+        };
+        assert_eq!(alone.turned_while_looking(), None);
+        assert_eq!(alone.given_to(false), Some(super::TURNED[0]));
     }
 
     /// A script reads both triggers while its left trigger input has a
