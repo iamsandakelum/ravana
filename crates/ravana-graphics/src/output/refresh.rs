@@ -8,13 +8,15 @@
 //! `all` does the three. A picture fault a stale copy keeps alive stops at
 //! the word that renews that copy.
 //!
-//! Three more words make a part of the work safe until their `-off` word
+//! Four more words make a part of the work safe until their `-off` word
 //! or `safe-off`, so a fault of timing stops at the word that orders its
 //! part: `serial` waits for the card to finish each submission of the
 //! game's before the next is sent; `barriers` records a full barrier ahead
 //! of every draw, dispatch and indirect execution of the game's; `fills`
 //! copies every constant view at its sending rather than binding it where
-//! it lies.
+//! it lies; `feeds` sends the whole fed heap up again at every submission
+//! of the game's, so a fault of a stale copy that the game rewrites each
+//! frame stops while it is on, where `feed` renews it only once.
 //!
 //! Two words turn the frame capture's parts on mid-run, so a fault that a
 //! run started with them never shows can be caught once it shows:
@@ -47,6 +49,10 @@ static BARRIERS: AtomicBool = AtomicBool::new(false);
 
 /// Whether constant views are copied at their sending: `fills`.
 static FILLS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the whole fed heap goes up again at every submission of the
+/// game's: `feeds`.
+static FEEDS: AtomicBool = AtomicBool::new(false);
 
 /// Whether kept frames keep their textures and order of calls: `targets`.
 static TARGETS: AtomicBool = AtomicBool::new(false);
@@ -97,6 +103,20 @@ pub fn fills() -> bool {
     FILLS.load(Ordering::Relaxed)
 }
 
+/// Whether the whole fed heap goes up again at every submission of the
+/// game's.
+pub fn feeds() -> bool {
+    FEEDS.load(Ordering::Relaxed)
+}
+
+/// Sends the whole fed heap up again from title memory when `feeds` is
+/// on, as the game submits.
+pub fn submitted() {
+    if feeds() {
+        crate::memory::feed::written_whole();
+    }
+}
+
 /// Whether kept frames keep their textures and order of calls.
 pub fn targets() -> bool {
     TARGETS.load(Ordering::Relaxed)
@@ -143,6 +163,8 @@ fn safety(word: &str) -> Option<(&'static AtomicBool, bool)> {
         "barriers-off" => Some((&BARRIERS, false)),
         "fills" => Some((&FILLS, true)),
         "fills-off" => Some((&FILLS, false)),
+        "feeds" => Some((&FEEDS, true)),
+        "feeds-off" => Some((&FEEDS, false)),
         "targets" => Some((&TARGETS, true)),
         "targets-off" => Some((&TARGETS, false)),
         "constants" => Some((&CONSTANTS, true)),
@@ -156,7 +178,7 @@ fn safety(word: &str) -> Option<(&'static AtomicBool, bool)> {
 fn renew(word: &str, number: u64) {
     if let Some((switch, on)) = safety(word) {
         switch.store(on, Ordering::Relaxed);
-        tracing::info!(target: "host", word, frame = number, serial = serial(), barriers = barriers(), fills = fills(), targets = targets(), constants = constants(), "a part made safe or let go, or the capture's part turned on or off (RAVANA_REFRESH_TRIGGER)");
+        tracing::info!(target: "host", word, frame = number, serial = serial(), barriers = barriers(), fills = fills(), feeds = feeds(), targets = targets(), constants = constants(), "a part made safe or let go, or the capture's part turned on or off (RAVANA_REFRESH_TRIGGER)");
         return;
     }
     match word {
@@ -169,7 +191,7 @@ fn renew(word: &str, number: u64) {
             crate::descriptor::pc::forget_all_built();
         }
         "safe-off" => {
-            for switch in [&SERIAL, &BARRIERS, &FILLS] {
+            for switch in [&SERIAL, &BARRIERS, &FILLS, &FEEDS] {
                 switch.store(false, Ordering::Relaxed);
             }
             tracing::info!(target: "host", word, frame = number, "every part made safe let go (RAVANA_REFRESH_TRIGGER)");
@@ -198,7 +220,14 @@ mod tests {
     /// and one that lets it go.
     #[test]
     fn safe_parts_have_words_both_ways() {
-        for word in ["serial", "barriers", "fills", "targets", "constants"] {
+        for word in [
+            "serial",
+            "barriers",
+            "fills",
+            "feeds",
+            "targets",
+            "constants",
+        ] {
             assert_eq!(safety(word).map(|(_, on)| on), Some(true));
             let off = format!("{word}-off");
             assert_eq!(safety(&off).map(|(_, on)| on), Some(false));

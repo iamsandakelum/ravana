@@ -513,6 +513,7 @@ const CUT_SUBMISSIONS_TOLD: u32 = 8;
 /// or a live list.
 unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *mut c_void) {
     crate::upscale::markers::game_submits();
+    crate::output::refresh::submitted();
     if lists.is_null() {
         return;
     }
