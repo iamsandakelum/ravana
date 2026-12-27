@@ -51,11 +51,16 @@
 //! on a card of 6 GB or less, one under 12 GB and none from 12 GB, as other
 //! builds reduce texture quality, and takes none on demand.
 //!
-//! The band choice in the game's place ([`band`]) takes these levels off
-//! the band the game's rule gives, at least band 0. A part of a level taken
-//! off scales the squared distance by the square root of two for each
-//! quarter of it, so the textures farthest within their band go a level
-//! coarser first, never coarser than the whole level would make them.
+//! The band choice in the game's place ([`band`]) takes a level off as the
+//! game's rule for four times the squared distance, as the thresholds stand
+//! four times apart, never coarser than the band the rule gives less the
+//! levels, at least band 0: every texture goes a band coarser but those
+//! within half the finest band's distance, which keep their finest level,
+//! so what the camera stands close to, a board read in a close look, stays
+//! sharp while the levels of all the rest go. A part of a level taken off
+//! scales the squared distance by the square root of two for each quarter
+//! of it, so the textures farthest within their band go a level coarser
+//! first, never coarser than the whole level would make them.
 
 use std::f32::consts::SQRT_2;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -135,6 +140,10 @@ pub const MOST_BELOW: u32 = 2;
 
 /// The finest band.
 pub const FINEST: u32 = 3;
+
+/// The factor a whole level scales the squared distance by: four, as the
+/// thresholds stand four times apart.
+const LEVEL_SCALE: f32 = 4.0;
 
 /// The factor a part of a level scales the squared distance by, by its
 /// quarters: a whole level is four times the squared distance, as the
@@ -600,10 +609,10 @@ pub const fn on_demand(setting: TextureDetail, own: u64) -> bool {
 
 /// The band of a streamed texture at squared distance `d2` against the
 /// game's `thresholds`, scaled by `scale`, `quarters` quarters of a level
-/// coarser: the game's rule with its whole levels off, the same to the
-/// bit; with a part of a level besides, the rule for the squared distance
-/// scaled by the square root of two for each quarter of the part, no
-/// coarser than the rule with one level more off.
+/// coarser: the game's rule with its whole levels off as [`whole_band`]
+/// takes them; with a part of a level besides, the rule for the squared
+/// distance scaled by the square root of two for each quarter of the part,
+/// no coarser than the rule with one level more off.
 pub fn band(d2: f32, thresholds: &[f32], scale: f32, quarters: u32) -> u32 {
     let levels = quarters / QUARTERS;
     let plain = whole_band(d2, thresholds, scale, levels);
@@ -617,18 +626,29 @@ pub fn band(d2: f32, thresholds: &[f32], scale: f32, quarters: u32) -> u32 {
 }
 
 /// The band of a streamed texture at squared distance `d2` against the
-/// game's `thresholds`, scaled by `scale`: the finest less the thresholds
-/// before the first over `d2 * scale`, a comparison with a NaN counting as
-/// not over, then `below` levels coarser, at least 0 each way.
+/// game's `thresholds`, scaled by `scale`, `below` levels coarser: the
+/// game's rule for the squared distance four times larger for each level,
+/// as the thresholds stand four times apart, never coarser than the rule's
+/// band less `below`, at least 0. A texture within half the finest band's
+/// distance for each level keeps the finest band; with thresholds four
+/// times apart every other goes exactly `below` bands coarser.
 fn whole_band(d2: f32, thresholds: &[f32], scale: f32, below: u32) -> u32 {
-    let at = d2 * scale;
+    let near = rule(d2 * scale, thresholds);
+    if below == 0 {
+        return near;
+    }
+    let factor = LEVEL_SCALE.powi(i32::try_from(below).unwrap_or(i32::MAX));
+    rule(d2 * scale * factor, thresholds).max(near.saturating_sub(below))
+}
+
+/// The game's rule: the finest band less the `thresholds` before the first
+/// over `at`, a comparison with a NaN counting as not over, at least 0.
+fn rule(at: f32, thresholds: &[f32]) -> u32 {
     let first = thresholds
         .iter()
         .position(|&threshold| threshold > at)
         .unwrap_or(thresholds.len());
-    FINEST
-        .saturating_sub(u32::try_from(first).unwrap_or(u32::MAX))
-        .saturating_sub(below)
+    FINEST.saturating_sub(u32::try_from(first).unwrap_or(u32::MAX))
 }
 
 /// Sets the levels every streamed texture is asked below the game's
@@ -805,6 +825,34 @@ mod tests {
         );
         assert_eq!(whole_band(0.25, &thresholds, 2.0, 1), 2);
         assert_eq!(whole_band(5.0, &thresholds, 2.0, 2), 0);
+    }
+
+    /// A level off leaves a texture within half the finest band's distance
+    /// its finest band and takes every other a band coarser, two levels a
+    /// quarter of the distance; never coarser than the band less the
+    /// levels, with thresholds four times apart or not.
+    #[test]
+    fn the_nearest_keep_their_finest_level() {
+        let fours = [1.0, 4.0, 16.0];
+        assert_eq!(whole_band(0.2, &fours, 1.0, 1), 3);
+        assert_eq!(whole_band(0.3, &fours, 1.0, 1), 2);
+        assert_eq!(whole_band(2.0, &fours, 1.0, 1), 1);
+        assert_eq!(whole_band(8.0, &fours, 1.0, 1), 0);
+        assert_eq!(whole_band(0.05, &fours, 1.0, 2), 3);
+        assert_eq!(whole_band(0.1, &fours, 1.0, 2), 2);
+        assert_eq!(whole_band(0.5, &fours, 1.0, 2), 1);
+        let uneven = [1.0, 1.5, 16.0];
+        assert_eq!(whole_band(0.3, &uneven, 1.0, 1), 2);
+        for step in 0_u16..400 {
+            let d2 = f32::from(step) * 0.07;
+            for below in 0..3 {
+                for thresholds in [&fours[..], &uneven[..]] {
+                    let plain = whole_band(d2, thresholds, 1.0, 0);
+                    let banded = whole_band(d2, thresholds, 1.0, below);
+                    assert!(banded >= plain.saturating_sub(below) && banded <= plain);
+                }
+            }
+        }
     }
 
     /// Whole levels give the game's rule to the bit; a part of a level

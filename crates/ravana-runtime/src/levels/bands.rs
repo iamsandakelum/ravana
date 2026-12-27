@@ -1,7 +1,8 @@
 //! The game's band choice of streamed textures, replaced whole when the
 //! texture detail asks: a streamed texture's band of levels as
 //! `ravana_graphics::resource::detail::band` gives it, the game's own rule
-//! less the levels the texture detail takes off, at least 0. Every request
+//! with the levels the texture detail takes off, at least 0, the textures
+//! the camera stands closest to keeping their finest level. Every request
 //! path of the game's mip streaming asks it and caps the answer by the view
 //! after, so the game drops and loads the levels through its own jobs and
 //! sets its own views, as when a texture moves away or comes near.
