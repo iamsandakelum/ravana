@@ -9,9 +9,14 @@
 //! a write. A Map open more than two frames is one its owner keeps and does
 //! not hold the event back. A texture the card renders, writes or wrote is
 //! the card's and is left as it is. Video planes, which the decoder writes
-//! through pointers it keeps with no lock, are filled again at the player's
-//! write-back of each decoded set, every texture object the title fills at
-//! a plane's address.
+//! through pointers it keeps with no lock, in a window of the pager's other
+//! than the one the textures lie in, so the write log never sees them, are
+//! filled again at the player's write-back of each decoded set, every
+//! texture object the title fills at a plane's address, with
+//! `RAVANA_VIDEO_WRITEBACK` (on unless 0) or while the registry serves
+//! slots: otherwise only the every-eighth-frame look at a texture the log
+//! saw no write to found a new frame, and the screens in the world played
+//! their videos at a few frames a second.
 //!
 //! The title's own texture objects at addresses, those it makes there
 //! through its device, own the placed views of their memory: the registry
@@ -24,6 +29,8 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
+
+use ravana_core::switches::{Flag, Rule};
 
 use super::copies::{self, Ask, DEPTH_STENCIL, RENDER_TARGET, UNORDERED};
 use super::events::placing;
@@ -60,6 +67,16 @@ static ADDRESSED: LazyLock<Mutex<HashMap<u64, Vec<usize>>>> =
 
 /// Video write-backs that took a copy as never uploaded, since the start.
 static VIDEO: AtomicU64 = AtomicU64::new(0);
+
+/// Whether video planes are filled again at the player's write-back with
+/// the registry not serving slots: `RAVANA_VIDEO_WRITEBACK`, on unless 0.
+static VIDEO_WRITEBACK: Flag = Flag::new("RAVANA_VIDEO_WRITEBACK", Rule::OnUnlessZero);
+
+/// Whether the video player's write-backs fill its planes again:
+/// `RAVANA_VIDEO_WRITEBACK` on or the registry serving slots.
+pub fn video_writebacks() -> bool {
+    VIDEO_WRITEBACK.on() || placing::serving()
+}
 
 /// Copies taken as never uploaded at lock events, since the start.
 static FILLED: AtomicU64 = AtomicU64::new(0);
@@ -147,12 +164,19 @@ pub fn object_at(address: u64) -> Option<ObjectAt> {
 
 /// The video player wrote back a plane whose memory starts at `address`:
 /// every texture object the title fills there has its copy taken as never
-/// uploaded, as at a lock's event, while the registry serves slots.
+/// uploaded, as at a lock's event, while [`video_writebacks`] says so;
+/// the copies so taken since the start told as their count passes each
+/// power of two.
 pub fn video_written(address: u64) {
-    if !placing::serving() {
+    if !video_writebacks() {
         return;
     }
-    VIDEO.fetch_add(refill_at(address), Ordering::Relaxed);
+    let taken = refill_at(address);
+    let before = VIDEO.fetch_add(taken, Ordering::Relaxed);
+    let total = before.saturating_add(taken);
+    if taken > 0 && before.leading_zeros() != total.leading_zeros() {
+        tracing::info!(target: "d3d12", total, "video planes filled again at the player's write-backs since the start (RAVANA_VIDEO_WRITEBACK)");
+    }
 }
 
 /// Takes as never uploaded the copy of every texture object the title

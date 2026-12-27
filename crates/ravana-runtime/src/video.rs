@@ -5,13 +5,16 @@
 //! by its address moved from the pager's processor window to its card
 //! window, where the textures of the planes lie, so their copies are filled
 //! again. A player with no plane textures of its own, one that is not
-//! playing, or a set number past the player's sets is passed by. Only while
-//! the registry serves slots.
+//! playing, or a set number past the player's sets is passed by. With
+//! `RAVANA_VIDEO_WRITEBACK` (on unless 0) or while the registry serves
+//! slots, as `locks::video_writebacks` says: the decoder writes through the
+//! processor window, which the write log does not watch, so without it a
+//! screen in the world showed a new frame only at the look every eighth
+//! frame.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ravana_graphics::resource::events::placing;
 use ravana_graphics::resource::locks;
 use ravana_title::hooks::{
     PLANE_BYTES, PLANES, PLAYER_OWN_TEXTURES, PLAYER_PLANES, PLAYER_SET, PLAYER_STATE, PLAYING,
@@ -94,11 +97,11 @@ extern "system" fn writeback(player: u64, second: u64, third: u64, fourth: u64) 
 }
 
 /// Puts code in the place of the player's write-back in the image at
-/// `base`, whose executable hashes to `build`, when the registry serves
-/// slots and Ravana knows the build: the start checked first, not taken
-/// over when it differs, said. Called before the game runs.
+/// `base`, whose executable hashes to `build`, when write-backs fill the
+/// planes again and Ravana knows the build: the start checked first, not
+/// taken over when it differs, said. Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    if !placing::serving() {
+    if !locks::video_writebacks() {
         return;
     }
     let Some(hooks) = build.and_then(ravana_title::hooks::hooks) else {

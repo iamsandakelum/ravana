@@ -2220,10 +2220,10 @@ fn write_locks_fill_copies_again() {
     drop(memory);
 }
 
-/// On the card, while the registry serves slots: the video player's
-/// write-back of a plane takes the copy of the texture object the title
-/// fills at the plane's address as never uploaded, so its next upload reads
-/// the memory whole; without serving it does nothing.
+/// On the card, with `RAVANA_VIDEO_WRITEBACK` on as by default or while the
+/// registry serves slots: the video player's write-back of a plane takes
+/// the copy of the texture object the title fills at the plane's address
+/// as never uploaded, so its next upload reads the memory whole.
 #[test]
 fn video_write_backs_fill_planes_again() {
     use super::copy_slots::{pattern, release, title_texture};
@@ -2254,13 +2254,14 @@ fn video_write_backs_fill_planes_again() {
     .run(host);
     let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
     assert!(copy.filled());
-    video_written(address);
-    assert!(copy.filled());
-    TESTED.store(2, Ordering::Relaxed);
     let before = video();
     video_written(address);
     assert!(!copy.filled());
     assert_eq!(video(), before + 1);
+    TESTED.store(2, Ordering::Relaxed);
+    video_written(address);
+    assert!(!copy.filled());
+    assert_eq!(video(), before + 2);
     TESTED.store(0, Ordering::Relaxed);
     drop(copy);
     assert_eq!(release(texture), 0);
