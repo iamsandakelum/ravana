@@ -195,6 +195,9 @@ struct Input {
     /// The inputs seen reading the right stick so far, by their names'
     /// hashes, each logged once.
     heard: Vec<u32>,
+    /// The inputs that read the right stick as last told, by their names'
+    /// hashes, sorted, the rest 0, and how many changes were told.
+    readers_told: ([u32; 8], u32),
     /// When the game's attack and melee inputs were last read, and whether
     /// it then had a melee attack on and its attack off.
     melee: (Micros, bool),
@@ -292,6 +295,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         melee_steady: Steady::new(),
         stick_read: 0,
         heard: Vec::new(),
+        readers_told: ([0; 8], 0),
         melee: (0, false),
         drill: (0, false),
         layout_read: 0,
@@ -797,6 +801,7 @@ impl Input {
                 tracing::info!(target: "input", input = format_args!("{hash:#010x}"), "an input of the game reads the right stick");
             }
         }
+        self.tell_readers(readers);
         let read = readers.and_then(|readers| readers.given_to(seated && wheel_stick()));
         let given = self.stick_steady.step(read, now, read_hold());
         if given != self.stick {
@@ -817,6 +822,26 @@ impl Input {
             }
             self.turned = turned;
         }
+    }
+
+    /// Tells each change of the inputs `readers` names reading the right
+    /// stick, with whether a look is among them and the situation, the
+    /// first [`READERS_TOLD_MOST`] changes: which input a screen turns
+    /// with the stick is found by playing it once.
+    fn tell_readers(&mut self, readers: Option<Readers>) {
+        let mut now = readers.map_or([0; 8], |readers| readers.heard);
+        now.sort_unstable();
+        if now == self.readers_told.0 || self.readers_told.1 >= READERS_TOLD_MOST {
+            return;
+        }
+        self.readers_told = (now, self.readers_told.1 + 1);
+        let named: Vec<String> = now
+            .iter()
+            .filter(|hash| **hash != 0)
+            .map(|hash| format!("{hash:#010x}"))
+            .collect();
+        let look = readers.is_some_and(|readers| readers.look);
+        tracing::info!(target: "input", inputs = named.join(","), look, situation = ?self.context.current().stack, "the inputs reading the right stick changed");
     }
 
     /// Reads at `now`, at most every [`STICK_EVERY`], whether the game has a
@@ -1040,6 +1065,7 @@ impl Input {
         let wheel = matches!(context.stack, Stack::Base(_, Some(Layer::Wheel)));
         let held = self.camera_held(context, now);
         let pointing = self.mapper.pointer() && pointer_key();
+        let turning = crate::prompted::look_flying_in(context.stack);
         let given = (self.stick.is_some() || held || pointing)
             && matches!(context.stack, Stack::Base(_, None))
             && !context.soft_menu;
@@ -1047,7 +1073,7 @@ impl Input {
             Stack::Base(base, overlay)
                 if overlay != Some(Layer::Wheel) && !context.soft_menu && !given =>
             {
-                motion::steers(&mouse, base, self.mapper.free_look())
+                motion::steers(&mouse, base, self.mapper.free_look()) && !turning
             }
             _ => false,
         };
@@ -1078,7 +1104,7 @@ impl Input {
                     camera::clear();
                     let read = crate::gameinput::delivery().at;
                     self.speed.step(motion, now, read, look)
-                } else if camera::takes(now) && self.turned.is_none() {
+                } else if camera::takes(now) && self.turned.is_none() && !turning {
                     self.speed.reset();
                     camera::feed(motion, look, (base, &mouse), now);
                     (0.0, 0.0)
@@ -1139,6 +1165,9 @@ const STICK_EVERY: Micros = 50_000;
 
 /// How many inputs reading the right stick are logged, each once.
 const HEARD_MOST: usize = 64;
+
+/// The most changes of the inputs reading the right stick told in a run.
+const READERS_TOLD_MOST: u32 = 400;
 
 /// How often the game's live mappings are read for its layout: twice a
 /// second.

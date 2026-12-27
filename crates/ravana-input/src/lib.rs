@@ -37,6 +37,7 @@ pub mod native;
 pub mod pad;
 pub mod panels;
 pub mod press;
+pub mod prompted;
 mod raw;
 pub mod settings;
 mod sony;

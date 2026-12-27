@@ -410,6 +410,9 @@ unsafe extern "system" fn draw_icons(
         }
         let drawn = remap::joined(&kept[..count], &pictures[..count], input);
         trace::unknown(Path::Text, input, &kept[..count], &drawn);
+        if let Some(hash) = input {
+            ravana_input::prompted::drawn(hash);
+        }
         for (at, number) in drawn.iter().enumerate() {
             let icon = unsafe { list.add(at) };
             unsafe { icon.write(*number) };
@@ -559,6 +562,9 @@ fn widget_icon(icon: u64, input: Option<u32>) -> u64 {
     let picture = shown(low, input);
     trace::prompt(Path::Widget, input, low, picture);
     trace::unknown(Path::Widget, input, &[low], &[picture.number]);
+    if let Some(hash) = input {
+        ravana_input::prompted::drawn(hash);
+    }
     (icon & !0xFFFF_FFFF) | u64::from(picture.number.cast_unsigned())
 }
 
