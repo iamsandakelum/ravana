@@ -397,6 +397,9 @@ fn viewports_line(viewports: &[D3D12_VIEWPORT]) -> String {
 /// `RAVANA_SCISSOR_TEST=full` as many each over the whole target; none
 /// given, one over everything a target can hold.
 fn apply_scissors(host: &mut HostList, scissors: &[RECT]) {
+    if !scissors.is_empty() {
+        crate::output::capture::targets::op(host.number(), || scissors_line(scissors));
+    }
     let wide = [WHOLE; MOST_RECTANGLES];
     let sent: &[RECT] = if scissors.is_empty() {
         &wide[..1]
@@ -413,6 +416,16 @@ fn apply_scissors(host: &mut HostList, scissors: &[RECT]) {
     if Fixed::sends_run(kept, sent, rectangle_bits, calls) {
         unsafe { host.state_list().RSSetScissorRects(sent) };
     }
+}
+
+/// The kept frame's line for scissors set: each as its corners, so a
+/// draw clipped away is found by the rectangle its list set.
+fn scissors_line(scissors: &[RECT]) -> String {
+    let each: Vec<String> = scissors
+        .iter()
+        .map(|rect| format!("{},{}-{},{}", rect.left, rect.top, rect.right, rect.bottom))
+        .collect();
+    format!("scissors {}", each.join(" "))
 }
 
 /// Gives `host`, a PC list starting a title list's recording, what the

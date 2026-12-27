@@ -11,8 +11,8 @@
 //! its range, so a pass whose output went wrong shows in what it wrote; a
 //! line names each with the state and the list it was first wanted in,
 //! and `frame-<process>-<frame>-calls.txt` keeps the order of the frame's
-//! calls, each with its list and its stages' short hashes, the targets
-//! and viewports each list sets, and the first writes among them, each
+//! calls, each with its list and its stages' short hashes, the targets,
+//! viewports and scissors each list sets, and the first writes among them, each
 //! with the title address of the texture written,
 //! so one texture is found in every kept frame whatever order the lists
 //! first write in. With `RAVANA_CAPTURE_ONLY` naming title addresses, a

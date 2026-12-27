@@ -22,7 +22,9 @@
 //! flags, scale and pixel aspect. Code put in place of the scale mode
 //! setter tells each mode a movie is asked for that differs from the last
 //! one asked. Every read of the game's memory is guarded. At most
-//! [`LINES_A_MOVIE`] lines a movie and [`LINES`] in all are told.
+//! [`LINES_A_MOVIE`] lines a movie and [`LINES`] in all are told, but a
+//! movie's first view is told past [`LINES`] too, so a menu opened late in
+//! a session is still named.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -309,10 +311,10 @@ fn asked(movies: &InterfaceMovies, movie: usize, mode: u32) {
 }
 
 /// Tells the layout of the movie at `movie`, when it differs from the one
-/// last told and lines are left.
+/// last told and lines are left, or when it is the movie's first.
 fn viewed(movies: &InterfaceMovies, movie: usize) {
     let layout = layout_of(movies, movie);
-    let (index, identity) = {
+    let (index, identity, first) = {
         let mut told = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
         let record = record_of(told.get_or_insert_with(HashMap::new), movie);
         if !record.tells_layout(layout) {
@@ -321,9 +323,10 @@ fn viewed(movies: &InterfaceMovies, movie: usize) {
         (
             record.index,
             record.identity(movies, layout.definition).clone(),
+            record.lines == 1,
         )
     };
-    if !line_left() {
+    if !line_left() && !first {
         return;
     }
     tracing::info!(
