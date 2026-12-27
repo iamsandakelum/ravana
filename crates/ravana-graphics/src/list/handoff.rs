@@ -3138,7 +3138,7 @@ fn note_taken(state: &mut ListState) {
 
 /// Counts a list submitted again since its last reset, `worked` where its
 /// first submission since the reset held work: the first sixteen of those
-/// are said, and the count at each power of two.
+/// are warned of, and the count is said at each power of two.
 fn again(worked: bool) {
     let all = AGAIN[0].fetch_add(1, Ordering::Relaxed) + 1;
     let with_work = if worked {
@@ -3146,8 +3146,10 @@ fn again(worked: bool) {
     } else {
         AGAIN[1].load(Ordering::Relaxed)
     };
-    if (worked && with_work <= 16) || all.is_power_of_two() {
-        tracing::warn!(target: "d3d12", again = all, with_work, worked, frame = crate::queue::presents(), "a title list submitted again since its last reset goes as an empty list: its calls do not run again");
+    if worked && with_work <= 16 {
+        tracing::warn!(target: "d3d12", again = all, with_work, frame = crate::queue::presents(), "a title list that held work, submitted again since its last reset, goes as an empty list: its calls do not run again");
+    } else if all.is_power_of_two() {
+        tracing::info!(target: "d3d12", again = all, with_work, frame = crate::queue::presents(), "title lists submitted again since their last reset, and of them those that held work");
     }
 }
 
