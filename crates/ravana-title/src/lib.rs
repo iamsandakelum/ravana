@@ -4,6 +4,7 @@
 
 pub mod dump;
 pub mod frame_rate;
+pub mod graphics_pool;
 pub mod hooks;
 pub mod identity;
 pub mod manifest;

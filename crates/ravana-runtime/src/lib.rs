@@ -40,6 +40,7 @@ mod frame_watch;
 mod game_clock;
 mod glass;
 mod graph;
+mod graphics_pool;
 mod heap;
 mod image;
 mod interface_movies;
@@ -660,6 +661,7 @@ fn bootstrap() -> Result<u32, String> {
     tracing::info!(target: "imports", ravana = report.ravana, pc = report.host, game = report.game, missing = report.missing, "the executable's imports are bound");
     install_hooks(image)?;
     output::apply(image, console);
+    graphics_pool::apply(image.base_address(), BUILD.get(), console);
     upscaler::apply(image, console);
     changes::write_sites(image);
     changes::frame_rate(image);

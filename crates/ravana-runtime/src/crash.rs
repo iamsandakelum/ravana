@@ -68,7 +68,7 @@ const ENDING: [(u32, &str); 6] = [
 const KNOWN: [(usize, &str); 13] = [
     (
         0x221_9650,
-        "Series S with a 1920x1080 (DLAA) scene stops at boot",
+        "the game's main graphics heap had no room for a block: a Series S's 1,277 MiB filled by settings heavier than the console's, ray tracing among them (RAVANA_SERIES_S_POOL, on unless 0, gives it the Series X's 2,199 MiB), or a scene too large for the heap",
     ),
     (
         0x223_7178,
