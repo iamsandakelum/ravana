@@ -227,7 +227,7 @@ fn count(switch: &Number) -> u64 {
 }
 
 /// Whether the title's frame `number` is one to keep: with no lock taken
-/// unless a frame was found while playing ([`FOUND_ANY`]).
+/// unless a frame was found while playing (`FOUND_ANY`).
 pub fn wanted(number: u64) -> bool {
     let every = count(&EVERY);
     let burst = in_burst(

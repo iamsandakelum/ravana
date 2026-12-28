@@ -67,7 +67,7 @@ static FENCE: OnceLock<Option<ID3D12Fence>> = OnceLock::new();
 /// The last value [`finish`] signalled.
 static SIGNALLED: AtomicU64 = AtomicU64::new(0);
 
-/// Looks for the file at frame `number`, every [`EVERY`] frames, and does
+/// Looks for the file at frame `number`, every `EVERY` frames, and does
 /// what its words name, each said; the file is removed first, so one
 /// appearing asks once.
 pub fn presented(number: u64) {

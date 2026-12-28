@@ -18,7 +18,7 @@ const LOOK_LR: u32 = 0xa987_235f;
 static LOOK_FLYING: AtomicBool = AtomicBool::new(false);
 
 /// Notes that the game drew a prompt for `input`: the look's, while the
-/// player flies, holds the mouse on the right stick ([`look_flying`]).
+/// player flies, holds the mouse on the right stick (`look_flying`).
 pub fn drawn(input: u32) {
     if input == LOOK_LR && flying(crate::context::current().0.stack) && !look_flying() {
         LOOK_FLYING.store(true, Ordering::Release);

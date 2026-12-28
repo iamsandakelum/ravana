@@ -609,7 +609,7 @@ pub const fn on_demand(setting: TextureDetail, own: u64) -> bool {
 
 /// The band of a streamed texture at squared distance `d2` against the
 /// game's `thresholds`, scaled by `scale`, `quarters` quarters of a level
-/// coarser: the game's rule with its whole levels off as [`whole_band`]
+/// coarser: the game's rule with its whole levels off as `whole_band`
 /// takes them; with a part of a level besides, the rule for the squared
 /// distance scaled by the square root of two for each quarter of the part,
 /// no coarser than the rule with one level more off.
