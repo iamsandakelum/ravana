@@ -1,18 +1,18 @@
 //! The pool cue's stroke on the left button, while the game reads the
 //! stroke on the left stick's up and down (`RAVANA_CUE_STROKE`, on unless
 //! 0): holding the button pulls the stick back, further the longer it is
-//! held, full after [`PULL`], and letting it go pushes the stick all the
-//! way forward for [`STRIKE`], as a pad's stroke does, where the game
-//! showed W and S for it.
+//! held, all the way after 1.2 seconds, and letting it go pushes the stick
+//! all the way forward for 0.15 seconds, as a pad's stroke does, where the
+//! game showed W and S for it.
 
 use crate::context::Micros;
 
 /// How long the button is held for the stick to be pulled all the way
 /// back.
-pub const PULL: Micros = 1_200_000;
+const PULL: Micros = 1_200_000;
 
 /// How long the stick is pushed forward once the button goes up.
-pub const STRIKE: Micros = 150_000;
+const STRIKE: Micros = 150_000;
 
 /// Where a stroke stands.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

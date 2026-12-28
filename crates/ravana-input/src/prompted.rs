@@ -11,7 +11,7 @@ use crate::layer::{Layer, Stack};
 
 /// The hash of the name of the camera's left and right look,
 /// `INPUT_LOOK_LR`.
-pub const LOOK_LR: u32 = 0xa987_235f;
+const LOOK_LR: u32 = 0xa987_235f;
 
 /// Whether the game drew a prompt for its look while the player flew,
 /// since the player last left the pilot's seat.
