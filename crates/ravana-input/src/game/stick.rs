@@ -119,8 +119,13 @@ const WHEEL: [u32; 8] = [
 
 /// The hashes of the names of the inputs that turn what a screen shows
 /// with the right stick while the camera's look stays live: a drone's
-/// turn and a shop's preview.
-const TURNED: [u32; 1] = [0x60c6_5eb4];
+/// turn and a shop's preview, and the pool cue's aim, which reads the
+/// stick's across beside the look.
+const TURNED: [u32; 2] = [0x60c6_5eb4, 0xeafa_d9ba];
+
+/// The hash of the name of the pool cue's stroke, which the game reads on
+/// the left stick's up and down.
+const STROKE: u32 = 0x0a44_dca3;
 
 /// The hash of the name of the game's attack input, which shoots or, with
 /// empty hands, punches.
@@ -276,6 +281,19 @@ impl Live {
             }
         }
         Some(melee && attack == Some(false))
+    }
+
+    /// Whether the game has the pool cue's stroke on, as while the cue is
+    /// aimed at the ball; `None` when its inputs cannot be read.
+    pub(crate) fn stroke_on(&self) -> Option<bool> {
+        let (values, count) = self.inputs()?;
+        for input in 0..count {
+            let value = values + input * INPUT_VALUE_SIZE;
+            if probe::read_u32(value + INPUT_HASH_AT)? == STROKE {
+                return Some(probe::read_u8(value + INPUT_FLAGS_AT)? & INPUT_ENABLED != 0);
+            }
+        }
+        Some(false)
     }
 
     /// Hands `visit` the address of each mapping the game's table of
@@ -551,6 +569,10 @@ mod tests {
         };
         assert_eq!(alone.turned_while_looking(), None);
         assert_eq!(alone.given_to(false), Some(super::TURNED[0]));
+        let mut cue = Readers::default();
+        cue.note(LOOK[0]);
+        cue.note(0xeafa_d9ba);
+        assert_eq!(cue.turned_while_looking(), Some(0xeafa_d9ba));
     }
 
     /// A script reads both triggers while its left trigger input has a
@@ -660,5 +682,26 @@ mod tests {
         assert_eq!(live.melee_only(), Some(true), "attack off, melee on");
         turn_off(&mut memory, 2);
         assert_eq!(live.melee_only(), Some(false), "neither on");
+    }
+
+    /// The cue's stroke reads as on while the game has its input on, off
+    /// once the input is off, and off while the game has no such input.
+    #[test]
+    fn stroke_on_while_its_input_is() {
+        use super::STROKE;
+        assert!(ravana_sys::probe::install());
+        let mut memory = vec![0_u64; 0x2000];
+        let base = memory.as_mut_ptr().addr();
+        made_up(&mut memory, base);
+        let live = Live::new(base, sites());
+        assert_eq!(live.stroke_on(), Some(false), "no such input");
+        put(
+            &mut memory,
+            VALUES + INPUT_VALUE_SIZE + INPUT_HASH_AT,
+            &STROKE.to_le_bytes(),
+        );
+        assert_eq!(live.stroke_on(), Some(true), "on");
+        turn_off(&mut memory, 1);
+        assert_eq!(live.stroke_on(), Some(false), "off");
     }
 }

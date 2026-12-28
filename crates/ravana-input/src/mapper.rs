@@ -846,6 +846,12 @@ impl Mapper {
         self.modes.pointer
     }
 
+    /// Whether `key` is held.
+    #[must_use]
+    pub(crate) fn held(&self, key: Key) -> bool {
+        self.keys.get(key.index()).is_some_and(|state| state.down)
+    }
+
     /// Whether a key held now went down as the D-pad's left, the button
     /// that holds the vehicle's radio and vehicle menu open; the weapon and
     /// item wheel opened in a vehicle is held by another.

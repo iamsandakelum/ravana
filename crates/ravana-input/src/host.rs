@@ -187,6 +187,9 @@ struct Input {
     turned: Option<u32>,
     /// The readings of that input, held a while.
     turned_steady: Steady<u32>,
+    /// Whether the game reads the pool cue's stroke, as last read, and the
+    /// stroke on the left button.
+    cue: (bool, crate::cue::Stroke),
     /// The readings of the game having a melee attack on and its attack
     /// off, held a while.
     melee_steady: Steady<()>,
@@ -292,6 +295,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         stick_steady: Steady::new(),
         turned: None,
         turned_steady: Steady::new(),
+        cue: (false, crate::cue::Stroke::Idle),
         melee_steady: Steady::new(),
         stick_read: 0,
         heard: Vec::new(),
@@ -409,6 +413,7 @@ impl Input {
             motion::aims(motion::pull(&keys, aims_with).max(motion::pull(&controllers, aims_with)));
         self.aiming = aiming;
         self.move_sticks(&mut keys, motion, (context, aiming, looks_with), now, table);
+        self.stroke_cue(&mut keys, now);
         let merged = if recording() {
             scripted
         } else if open {
@@ -822,6 +827,32 @@ impl Input {
             }
             self.turned = turned;
         }
+        let stroke = cue_stroke()
+            && crate::game_view()
+                .and_then(crate::game::Live::stroke_on)
+                .unwrap_or(false);
+        if stroke != self.cue.0 {
+            if stroke {
+                tracing::info!(target: "input", "the game reads the cue's stroke: the left button held pulls the cue back, the longer the harder, and strikes as it goes up (RAVANA_CUE_STROKE)");
+            } else {
+                tracing::info!(target: "input", "the game no longer reads the cue's stroke; the left button attacks again");
+            }
+            self.cue.0 = stroke;
+        }
+    }
+
+    /// The pool cue's stroke on the left button at `now`, while the game
+    /// reads it: the left stick pulled back while the button is held and
+    /// pushed forward as it goes up, in `keys`, the right trigger the button
+    /// pulls let go meanwhile.
+    fn stroke_cue(&mut self, keys: &mut Pad, now: Micros) {
+        let held = self.mapper.held(Key::mouse(1));
+        let (cue, push) = self.cue.1.step(self.cue.0, held, now);
+        self.cue.1 = cue;
+        if let Some(push) = push {
+            keys.left_y = push;
+            keys.right_trigger = 0.0;
+        }
     }
 
     /// Tells each change of the inputs `readers` names reading the right
@@ -1227,6 +1258,13 @@ fn pointer_key() -> bool {
 fn minigame_stick() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAVANA_MINIGAME_STICK").is_none_or(|value| value != "0"))
+}
+
+/// Whether the left button strokes the pool cue while the game reads its
+/// stroke on the left stick, `RAVANA_CUE_STROKE`, on unless 0.
+fn cue_stroke() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_CUE_STROKE").is_none_or(|value| value != "0"))
 }
 
 /// Whether keys raise the triggers gradually while a script of the game

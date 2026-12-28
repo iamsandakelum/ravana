@@ -675,6 +675,17 @@ fn the_weapon_wheel_in_a_vehicle_keeps_its_item_steps() {
     assert_eq!(pulled(|pad| pad.left_trigger), 1);
 }
 
+/// A key reads as held from its going down to its going up.
+#[test]
+fn keys_read_as_held() {
+    let mut run = Run::new(ON_FOOT);
+    assert!(!run.mapper.held(key("Mouse1")));
+    run.step(&[Event::Down(key("Mouse1"))]);
+    assert!(run.mapper.held(key("Mouse1")));
+    run.step(&[Event::Up(key("Mouse1"))]);
+    assert!(!run.mapper.held(key("Mouse1")));
+}
+
 /// Toggle aim: a click aims until the next click, and a menu ends it.
 #[test]
 fn toggle_aim() {
