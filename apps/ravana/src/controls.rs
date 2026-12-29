@@ -364,7 +364,7 @@ pub(crate) mod tests {
     /// square set.
     const HEAD: &str = "\
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.9.0-beta4 · controls                                       defaults │
+│ RAVANA 1.0.0 · controls                                             defaults │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ prompts   the device used last                                               │
 │ pointer   shown in menus and kept in the window · F9 lets it go              │
@@ -503,10 +503,7 @@ pub(crate) mod tests {
             ravana_input::controls("[controls.on_foot]\njump = [\"Space\", \"Mouse4\"]\n").unwrap();
         let drawn = sheet(&changed, Some(file), false);
         let lines = drawn.lines();
-        assert_eq!(
-            lines[0],
-            "RAVANA 0.9.0-beta4 · controls · defaults + 1 change"
-        );
+        assert_eq!(lines[0], "RAVANA 1.0.0 · controls · defaults + 1 change");
         assert!(lines.contains(&String::from(
             r"settings  D:\Games\MyDump\ravana.toml · 1 change"
         )));
